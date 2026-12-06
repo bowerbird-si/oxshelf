@@ -52,8 +52,18 @@ See the [guide](docs/index.md).
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-90 tests (counted by `kit readme`)
+91 tests (counted by `kit readme`)
 <!-- /kit:counts -->
+
+<!-- kit:related -->
+## Related packages
+
+- [`oxblade`](https://github.com/bowerbird-si/oxblade) ([docs](https://oss.bowerbird.si/oxblade/)): blade template engine rendering wiki pages and UI views.
+- [`laravel-rust-purifier`](https://github.com/bowerbird-si/laravel-rust-purifier) ([docs](https://oss.bowerbird.si/purifier/)): allow-list HTML sanitization for user-authored wiki pages.
+- [`laravel-rust-image`](https://github.com/bowerbird-si/laravel-rust-image) ([docs](https://oss.bowerbird.si/image/)): image resizing, thumbnailing and encoding for wiki uploads.
+- [`laravel-rust-pdf`](https://github.com/bowerbird-si/laravel-rust-pdf): pure-Rust HTML-to-PDF export for books, chapters and pages.
+- [`laravel-rust-format`](https://github.com/bowerbird-si/laravel-rust-format) ([docs](https://oss.bowerbird.si/format/)): string, number and date formatting helpers across wiki views.
+<!-- /kit:related -->
 
 ## Contributing
 

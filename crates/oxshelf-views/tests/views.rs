@@ -654,3 +654,27 @@ fn page_show_expands_the_current_chapter_in_book_navigation() -> Result<(), oxsh
     assert!(toggles[1].starts_with("\n            aria-expanded=\"false\""));
     Ok(())
 }
+
+#[test]
+fn oxblade_icons_blade_directive_and_component_render_on_oxblade_034()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+    use std::fs;
+
+    let theme = tempfile::tempdir()?;
+    let views = theme.path().join("views");
+    fs::create_dir(&views)?;
+    fs::write(
+        views.join("icon-check.blade.html"),
+        r#"@svg('book')|<x-icon name="book" class="custom-icon" />"#,
+    )?;
+    let engine = ViewEngine::new(root(), Some(theme.path()))?;
+    let html = engine.render("icon-check", json!({}), &RenderRequestContext::default())?;
+    let mut parts = html.split('|');
+    let directive = parts.next().ok_or("missing @svg output")?;
+    let component = parts.next().ok_or("missing <x-icon> output")?;
+    assert!(directive.contains("<svg") && directive.contains("svg-icon"));
+    assert!(component.contains("<svg") && component.contains("custom-icon"));
+    Ok(())
+}

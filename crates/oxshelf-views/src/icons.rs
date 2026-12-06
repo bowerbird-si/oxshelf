@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// SVG registry over trusted BookStack and optional theme directories.
@@ -75,5 +76,9 @@ impl IconRegistry {
             attrs.set("data-icon", name).set("role", "presentation"),
         )?;
         Ok(svg.to_html())
+    }
+
+    pub(crate) fn shared(&self) -> Arc<Icons> {
+        Arc::new(self.0.clone())
     }
 }

@@ -4,22 +4,151 @@
 #
 #   scripts/kit ci            everything CI runs
 #   scripts/kit ci --list     the steps; scripts/kit ci <step> runs one
+#   scripts/kit upgrade --to kit-vX.Y.Z   move to an official kit tag (or full commit SHA)
 #   scripts/kit --help        every command
 #
 # Needs git and Python 3.11 or newer. KIT_HOME=<kit checkout> runs that checkout instead (kit development).
 set -eu
 export BOWERBIRD_KIT_WRAPPER=1
-root=$(cd "$(dirname "$0")/.." && pwd)
-if [ -n "${KIT_HOME:-}" ]; then exec python3 "$KIT_HOME/bin/kit" --root "$root" "$@"; fi
-commit=$(sed -n 's/^commit *= *"\([0-9a-f]\{40\}\)".*/\1/p' "$root/kit.toml" | head -n 1)
-if [ -z "$commit" ]; then echo "scripts/kit: kit.toml has no [kit] commit" >&2; exit 1; fi
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/bowerbird-kit/kit-$commit"
-if [ ! -f "$cache/bin/kit" ]; then
-  tmp="$cache.tmp.$$"
-  rm -rf "$tmp" && mkdir -p "$tmp"
-  git -C "$tmp" init -q
-  git -C "$tmp" fetch -q --depth 1 https://github.com/bowerbird-si/package-kit "$commit"
-  git -C "$tmp" checkout -q FETCH_HEAD
-  mv "$tmp" "$cache" 2>/dev/null || rm -rf "$tmp"
+root=$(cd -P "$(dirname "$0")/.." && pwd -P)
+
+fail() { echo "scripts/kit: $*" >&2; exit 1; }
+
+isolated() {
+  # Ignore Git's config injection, repository selection and transport overrides from the caller.
+  env -i "PATH=$PATH" "HOME=$HOME" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 BOWERBIRD_KIT_WRAPPER=1 "$@"
+}
+
+kit_git() {
+  isolated git -C "$tmp" -c protocol.allow=never -c protocol.https.allow=always \
+    -c http.followRedirects=false "$@"
+}
+
+fetch_kit() {
+  kit_git fetch -q --no-tags --depth 1 https://github.com/bowerbird-si/package-kit "$1"
+}
+
+check_cache_dir() {
+  python3 -I -c '
+import os, stat, sys
+path = sys.argv[1]
+info = os.lstat(path)
+sys.exit(not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022))
+' "$1" || fail "unsafe cache directory $1 (must be owned by you, not symlinked or writable by others)"
+}
+
+prepare_cache_base() {
+  # Validate top-down before creating or trusting each child. A root-owned sticky
+  # ancestor (such as /tmp) also protects the next checked entry from replacement.
+  python3 -I -c '
+import os, stat, sys
+from pathlib import Path
+
+upgrade = sys.argv[2] == "upgrade"
+label = "upgrade cache directory" if upgrade else "cache directory"
+base = Path(sys.argv[1]) / "bowerbird-kit"
+if upgrade:
+    base /= "runs"
+if not base.is_absolute() or ".." in base.parts:
+    sys.exit(f"scripts/kit: unsafe {label} {base} (expected an absolute path without ..)")
+base = Path("/", *base.parts[1:])
+
+uid = os.geteuid()
+os.umask(0o077)
+for path in (*reversed(base.parents), base):
+    private = path == base or (upgrade and path == base.parent)
+    try:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            path.mkdir(mode=0o700, exist_ok=True)
+            info = path.lstat()
+    except OSError as error:
+        sys.exit(f"scripts/kit: cannot prepare {label} {path}: {error.strerror}")
+    sticky = not private and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+    owners = (uid,) if private else (uid, 0)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+            or (info.st_mode & 0o022 and not sticky) or (upgrade and path == base and info.st_mode & 0o077)):
+        sys.exit(f"scripts/kit: unsafe {label} {path} (check owner, permissions and symlinks)")
+print(base)
+' "${XDG_CACHE_HOME:-$HOME/.cache}" "$1"
+}
+
+check_entrypoint() {
+  [ ! -L "$1/bin" ] && [ ! -L "$1/bin/kit" ] && [ -f "$1/bin/kit" ] &&
+    [ ! -L "$1/kit" ] && [ -d "$1/kit" ] || fail "missing or symlinked kit entry point in $1"
+}
+
+read_pin() {
+  python3 -I -c '
+import re, sys, tomllib
+with open(sys.argv[1], "rb") as file:
+    pin = tomllib.load(file).get("kit", {}).get("commit")
+if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{40}", pin):
+    sys.exit("kit.toml needs a full [kit] commit SHA")
+print(pin)
+' "$root/kit.toml"
+}
+
+ref=
+commit=
+if [ "${1:-}" = upgrade ] && [ "${2:-}" = --to ]; then
+  usage='use scripts/kit upgrade --to <kit-vX.Y.Z | full commit SHA>'
+  [ "$#" -eq 3 ] || fail "$usage"
+  case "$3" in *[!a-zA-Z0-9.-]*) fail "$usage";; esac
+  if printf '%s\n' "$3" | grep -Eq '^kit-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    ref="refs/tags/$3"
+  elif printf '%s\n' "$3" | grep -Eq '^[0-9a-fA-F]{40}$'; then
+    commit=$(printf '%s' "$3" | tr 'A-F' 'a-f')
+  else
+    fail "$usage"
+  fi
+  # A verified HEAD does not authenticate cached working-tree files. Always upgrade
+  # with a fresh checkout, even if the resolved commit is already cached.
+  old_commit=$(read_pin)
+  temp_base=$(prepare_cache_base upgrade)
+  tmp=$(umask 077; mktemp -d "$temp_base/bowerbird-kit.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  kit_git init -q --template=
+  fetch_kit "${ref:-$commit}"
+  resolved=$(kit_git rev-parse --verify 'FETCH_HEAD^{commit}') || fail "${ref:-$commit} is not a kit commit"
+  [ -z "$commit" ] || [ "$resolved" = "$commit" ] || fail "expected kit commit $commit, got $resolved"
+  if ! kit_git cat-file -e "$old_commit^{commit}" 2>/dev/null; then
+    # Older pins may no longer be reachable. In that case the kit keeps existing skills.
+    fetch_kit "$old_commit" || true
+  fi
+  kit_git checkout -q --detach "$resolved"
+  check_entrypoint "$tmp"
+  # No imports from outside the verified tree, and no caller Git overrides on the history lookup.
+  links=$(find "$tmp/kit" -type l -print)
+  [ -z "$links" ] || fail "symlinked code in kit commit $resolved"
+  isolated python3 -I -B "$tmp/bin/kit" --root "$root" upgrade
+  exit
+elif [ -n "${KIT_HOME:-}" ]; then
+  exec python3 "$KIT_HOME/bin/kit" --root "$root" "$@"
 fi
+
+commit=$(read_pin)
+cache_dir=$(prepare_cache_base ordinary)
+cache="$cache_dir/kit-$commit"
+if [ ! -e "$cache" ] && [ ! -L "$cache" ]; then
+  tmp=$(mktemp -d "$cache_dir/.fetch.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  kit_git init -q --template=
+  fetch_kit "$commit"
+  resolved=$(kit_git rev-parse --verify 'FETCH_HEAD^{commit}')
+  [ "$resolved" = "$commit" ] || fail "expected kit commit $commit, got $resolved"
+  kit_git checkout -q --detach "$commit"
+  check_entrypoint "$tmp"
+  # Rename without moving into the destination if another process filled the cache first.
+  python3 -I -c 'import os, sys; os.rename(*sys.argv[1:])' "$tmp" "$cache" 2>/dev/null ||
+    [ -d "$cache" ] || fail "could not populate $cache"
+  rm -rf "$tmp"
+  trap - EXIT
+fi
+check_cache_dir "$cache"
+check_entrypoint "$cache"
+[ "$(isolated git -C "$cache" rev-parse --verify HEAD)" = "$commit" ] || fail "$cache does not contain kit commit $commit"
 exec python3 "$cache/bin/kit" --root "$root" "$@"

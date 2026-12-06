@@ -50,6 +50,14 @@ means a major bump, framework and toolchain changes included.
 `kit release` proposes the bump from Conventional Commits; check its proposal against the list above.
 Commits don't always say what the diff does: a `fix:` that changes a default is breaking.
 
+## Applications
+
+Apply section 15 to the operator contract and every published library API. Check the data and schema,
+configuration, HTTP API, CLI and MSRV. An automatic migration is breaking if the old version can no
+longer read the data. Use the largest bump any part needs for the shared release. Mark operator
+breaks in the changelog and show how to migrate. The API checker still compares every library target,
+including one in the binary crate. It does not check the operator contract.
+
 ## Check it
 
 ```sh

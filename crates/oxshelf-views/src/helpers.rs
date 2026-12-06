@@ -145,6 +145,7 @@ pub(crate) fn register<L: Loader>(
     builder: EnvironmentBuilder<L>,
     icons: IconRegistry,
 ) -> Result<EnvironmentBuilder<L>> {
+    let builder = oxblade_icons::blade::register(builder, icons.shared())?;
     let icon = move |args: &[Value<'_>]| {
         let name = text(args, 0);
         let mut attrs = Attributes::new();

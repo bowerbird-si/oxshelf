@@ -94,6 +94,34 @@ gh workflow run release.yml --ref main -f version=X.Y.Z
   `source-vX.Y.Z.tar.gz` archive for Go, created by `git archive` from the checked dispatch
   commit on the finalize runner. Keep that commit at the tip of `main` until the run finishes.
 
+### Application ports
+
+Commit `Cargo.lock`. Set `[app] bin` to the crate with the executable of the same name.
+Every crate publishes to crates.io. The `binaries` and `image` flags default to true.
+The default targets are Linux x86-64 and arm64. Run `scripts/kit readme` after changing channels.
+Release binaries and the image are built with the binary crate's default features; put everything users need in `default`.
+
+In the binary manifest, list packaged files under `[package.metadata.kit]` as `runtime-assets`
+and `asset-licences`, relative to the crate. Include them in the crate's Cargo package.
+Verify installs the packaged binary at its MSRV with `cargo install --locked`. It uses
+the verified sibling archives as a local Cargo source before they exist on crates.io.
+Set `smoke-args` there and document the command if `--version` does not apply.
+Verify tests the shipped GNU Linux binaries against Ubuntu 24.04, using pinned QEMU for arm64.
+
+For an image, pin the Dockerfile frontend and external image sources by digest. Write image flags
+as literal, unquoted values. Use script files for multiline commands instead of heredocs.
+Verify adds the executable and bundled files to `/opt/app` and exports the OCI index. The image
+publishing job uses checksum-pinned ORAS to copy the image and push its attestation to GHCR. It
+refuses to overwrite a different version-tag digest.
+GHCR does not offer a conditional tag write. Do not write the same tag outside this workflow.
+Link the GHCR package to the repository and set its visibility to public after the first push.
+
+Recovery uses the original crate bundle, binary archives and OCI layout. It checks every enabled
+channel, including the image's GHCR attestation. It can finish a missing upload, image push or
+attestation. It will not replace conflicting bytes. Recovery still requires every crate to be
+published. To recover an image release, keep the image channel enabled on the dispatch branch.
+Keep the original artifacts until the release is complete.
+
 ## 4. Bootstrap a new Rust crate
 
 The workflow claims the verified tag before uploading. A crate name that has yet to be
@@ -163,8 +191,8 @@ bundle and matching registry checksums. Go needs all recorded module versions on
 Each version must resolve to the tagged commit, using the proxy origin or, when origin fields
 are missing, the checksum database's module ZIP hash. The clean consumer must also build.
 
-Recovery creates no tags and uploads no packages. It stops if the GitHub release is a draft or
-prerelease. A published stable release with matching notes and assets is a no-op after GitHub CLI
+Recovery creates no tags and uploads no crates. For library releases, it stops if the GitHub release
+is a draft or prerelease. A published stable release with matching notes and assets is a no-op after GitHub CLI
 verifies provenance for every asset digest. It accepts SLSA build provenance for the tagged commit
 or recovery provenance that matches the original receipt. An empty attestation lookup or a missing
 matching statement reports the asset name and digest. A verifier failure or timeout reports that

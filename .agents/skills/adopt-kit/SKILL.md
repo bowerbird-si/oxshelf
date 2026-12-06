@@ -13,25 +13,20 @@ Packages take kit releases when someone next works on them. No bot opens upgrade
 
 ## Upgrade a package to a newer kit
 
-1. Get the kit at the release you want:
+1. In the package, on a branch, run:
 
    ```sh
-   git clone https://github.com/bowerbird-si/package-kit bowerbird-kit   # or: git -C bowerbird-kit fetch --tags
-   git -C bowerbird-kit checkout kit-vX.Y.Z
+   scripts/kit upgrade --to kit-vX.Y.Z
    ```
 
-2. In the package, on a branch:
-
-   ```sh
-   ../bowerbird-kit/bin/kit upgrade
-   ```
-
-   It updates, in one change: the pin in `kit.toml`, the workflow pin in `.github/workflows/ci.yml`, the
-   vendored skills in `.agents/skills/` and the skills index. It prints the kit's changelog since your
-   old pin.
-3. Read that changelog. Apply any manual steps it lists.
-4. Run `scripts/kit ci`. Every test the package had must still pass.
-5. Commit as `chore: upgrade the package kit to vX.Y.Z` and open a pull request.
+   The wrapper fetches the release from the official kit repository. You can also pass a full commit
+   SHA. If your wrapper predates `--to`, check out the target kit yourself and run its
+   `bin/kit upgrade` from the package. With a local checkout, `KIT_HOME=/path/to/kit scripts/kit upgrade`
+   also works.
+2. Read the changelog printed by the upgrade and apply any manual steps. The upgrade updates the pins,
+   workflow wrappers, vendored skills and their index.
+3. Run `scripts/kit ci`. Every test the package had must still pass.
+4. Commit as `chore: upgrade the package kit to vX.Y.Z` and open a pull request.
 
 Never edit vendored skills in place: `oss-check` compares them with the pinned kit. Package-specific
 skills live in `.agents/skills/` under names the kit doesn't use.

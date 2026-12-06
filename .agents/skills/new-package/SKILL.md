@@ -10,14 +10,15 @@ description: >-
 
 An original package has no PHP oracle. Its promise is its own spec, so the spec comes first and the
 tests prove it. The rules are in `STANDARDS.md`; the port-only rules (parity, upstream tracking) don't
-apply.
+apply. Use the `port-package` skill for `kind = "port"` or the Rust-only `kind = "app-port"`.
 
 ## 1. Check the name and the need
 
 - Search crates.io, pkg.go.dev, GitHub and the docs site for the name and for existing packages that
   do the job. If one exists and is maintained, contribute there instead.
-- Laravel-shaped packages use `laravel-rust-<thing>` or `laravel-go-<thing>`; a package that isn't tied
-  to Laravel may use its own name.
+- Laravel-shaped packages use `laravel-rust-<thing>` or `laravel-go-<thing>`, Blade companions use
+  `oxblade-<thing>`, and application ports use `ox<name>` (`STANDARDS.md` section 1). A package that isn't
+  tied to Laravel may use its own name.
 
 ## 2. Generate the repository
 

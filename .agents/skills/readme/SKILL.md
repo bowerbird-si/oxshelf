@@ -25,16 +25,25 @@ and backed by a check (`STANDARDS.md` sections 4 and 16).
 4. **Differences from PHP** (ports): each `diverged` row, plainly.
 5. **Installation and configuration.**
 6. **Compatibility**: the framework range, MSRV or Go version.
-7. **Contributing**: a short, plain welcome. Contributions of every size are welcome, AI-assisted ones
+7. **Related packages**: the public Rust or Go twin and other packages from `kit.toml`.
+8. **Contributing**: a short, plain welcome. Contributions of every size are welcome, AI-assisted ones
    included ("please say what you checked"); run `scripts/kit ci`; link `CONTRIBUTING.md`; open an issue
    if unsure.
-8. **Credits**: the PHP package and other upstream projects, by name and link. Legally required notices
+9. **Credits**: the PHP package and other upstream projects, by name and link. Legally required notices
    stay in `NOTICE`.
-9. **Status and licence**: the maintenance status, "Community package, not affiliated with Laravel.",
+10. **Status and licence**: the maintenance status, "Community package, not affiliated with Laravel.",
    MIT, and the trust line only if `kit.toml` opts in. Generated icon data crates distinguish MIT code
    from the licence terms of each asset set and point to the crate's `NOTICE` and `LICENSES/`.
 
 Longer material goes in `docs/` (the `package-docs` skill).
+
+## Related packages
+
+Add a `[[readme.related]]` entry in `kit.toml` with `package = "oxblade-icons"` and
+`why = "Icon components for oxblade templates"`. Use a public `bowerbird-si` repository and a single
+line of up to 80 characters, with no links or final period. You can list up to six, with no repeats.
+The twin comes first: paired names are automatic, or set `[readme] twin` for a differently named
+package in the other language. Run `scripts/kit readme` online to update the section.
 
 ## The badge row
 

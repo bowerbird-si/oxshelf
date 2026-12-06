@@ -14,7 +14,7 @@ rules are in `STANDARDS.md` (sections 2, 5, 15 and 16); this skill is the order 
 ## 1. Read the PHP package at a pinned commit
 
 1. Pick the upstream version to follow (the latest stable release) and record its full commit SHA.
-2. Check the licence first, before anyone reads the source. `kit new` records it from Packagist in
+2. Check the licence first, before anyone reads the source. `kit new` looks it up on Packagist or GitHub and records it in
    `parity.toml` (`[upstream] license`) and fetches the licence text into `NOTICE`. Check both against the
    licence files at the pinned commit.
    - **MIT-style** (MIT, BSD, ISC and similar): you may translate code. `NOTICE` keeps the upstream's
@@ -40,6 +40,16 @@ bowerbird-kit/bin/kit new laravel-rust-<thing> --lang rust --kind port --upstrea
 Use `--lang go` and `laravel-go-<thing>` for Go. The generator writes the workspace, `kit.toml`,
 `parity.toml`, `conformance/`, the docs skeleton, the thin CI wrapper and the vendored skills. Commit the
 scaffold on its own before any feature.
+
+For a Rust application, name it `ox<name>` and use `--kind app-port`. For example:
+
+```sh
+bowerbird-kit/bin/kit new oxsample --lang rust --kind app-port --upstream github.com/owner/app@v1.2.3
+```
+
+The kit resolves the tag to a commit and regenerates fixtures from that commit. Check the pin and
+licence when updating them. Record the pinned source, licence and porting method of each
+reimplemented dependency in `design/`. Apply the same licence and independent implementation rules.
 
 ## 3. Write the coverage matrix
 
@@ -77,7 +87,8 @@ a reason a reviewer accepted).
 - User docs in `docs/` (the `package-docs` skill).
 - The README follows the contract and the badge rules (the `readme` skill). Run `scripts/kit readme`
   to regenerate the parity table and counts.
-- Every public item has a doc comment naming the PHP equivalent, with an example.
+- Public library items have doc comments naming the PHP equivalent, with an example. Document an
+  application binary by its CLI and operator contract.
 
 ## 7. The publish bar
 

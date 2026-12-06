@@ -2659,9 +2659,9 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oxblade"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c03a0d837ba1d8027291b2b12b6fd734a438f8174a124bb84ede68b9a7dd3d2"
+checksum = "590ed3ba6cf1c711671e97674003f7b8d9e98b6c2dfd5634482955d90ca3a42b"
 dependencies = [
  "blake3",
  "indexmap",
@@ -2675,15 +2675,19 @@ dependencies = [
 
 [[package]]
 name = "oxblade-icons"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69da50fb5bb7db13c97aa01c45dc1652565a4bbb60648248f25b58cc3e3f6c18"
+checksum = "477fadd54df2c054c37ac4d988f2202c4a76793e7833d4b120322e04d444b173"
+dependencies = [
+ "oxblade",
+ "serde",
+]
 
 [[package]]
 name = "oxblade-macros"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b85de628b88f4c465d368cae8ddfe5b2f26ea717ccddf2d98d3271a02436162"
+checksum = "8820361b5a67b589dadbcdd2bf95115fd49503507ae7f9b1b982e76faf76db5c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

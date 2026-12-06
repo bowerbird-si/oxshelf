@@ -8,7 +8,7 @@ other names.
 | --- | --- | --- |
 | [`adopt-kit`](adopt-kit/SKILL.md) | Bring an existing bowerbird-si repository onto the package kit, or take a newer kit release in a package. | kit |
 | [`new-package`](new-package/SKILL.md) | Start an original (non-port) bowerbird-si package for Laravel for Rust or Laravel for Go. | kit |
-| [`package-docs`](package-docs/SKILL.md) | Write the user documentation of a bowerbird-si package in docs/, in the format the docs site at oss.bowerbird.si publishes. | kit |
+| [`package-docs`](package-docs/SKILL.md) | Write and review the user documentation of a bowerbird-si package in docs/, in the format the docs site at oss.bowerbird.si publishes. | kit |
 | [`php-parity`](php-parity/SKILL.md) | Prove a bowerbird-si port matches PHP. | kit |
 | [`port-package`](port-package/SKILL.md) | Port a PHP (Laravel) package to Laravel for Rust or Laravel for Go in a bowerbird-si repository. | kit |
 | [`readme`](readme/SKILL.md) | Write or review the README of a bowerbird-si package: the section order, the fixed badge row, the evidence sections (parity table, differences from PHP, benchmarks with method, counts), and the voice with its banned words. | kit |

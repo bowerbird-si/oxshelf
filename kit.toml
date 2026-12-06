@@ -2,8 +2,8 @@
 # `kit upgrade` updates [kit]; the rest is yours. Reference: the kit's README.
 
 [kit]
-version = "0.2.8"
-commit = "20bae50ff528a04c8f11b943d0d52dbf24b9e2d8"
+version = "0.3.3"
+commit = "58d5ddf4e363465e2fab70f4f7cf2a3f63d8c8e8"
 
 [package]
 name = "oxshelf"
@@ -21,6 +21,26 @@ used_in_bowerbird = false       # true only when Bowerbird runs it
 [readme]
 listed = false                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
 scorecard_badge = false         # true once an OpenSSF Scorecard report is published
+
+[[readme.related]]
+package = "oxblade"
+why = "Blade template engine rendering wiki pages and UI views"
+
+[[readme.related]]
+package = "laravel-rust-purifier"
+why = "Allow-list HTML sanitization for user-authored wiki pages"
+
+[[readme.related]]
+package = "laravel-rust-image"
+why = "Image resizing, thumbnailing and encoding for wiki uploads"
+
+[[readme.related]]
+package = "laravel-rust-pdf"
+why = "Pure-Rust HTML-to-PDF export for books, chapters and pages"
+
+[[readme.related]]
+package = "laravel-rust-format"
+why = "String, number and date formatting helpers across wiki views"
 
 [ci]
 services = ["mysql"]                   # postgres, redis, mysql: started by `kit ci` in CI

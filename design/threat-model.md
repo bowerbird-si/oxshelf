@@ -48,15 +48,42 @@ This document describes the security boundaries, threats, and mitigations for `o
   - Require TLS (`tls`/`smtps` or `starttls`) for all non-loopback SMTP hosts (both authenticated and unauthenticated); plaintext `none` is permitted only for unauthenticated loopback relays (`localhost`, `127.0.0.1`, `::1`).
   - Use `rustls` exclusively (no native OpenSSL dependency).
 
-### T5. Authorization bypass and stored XSS (M1–M6 forward invariants)
+### T5. Authorization bypass, privilege escalation, and draft/visibility leaks (M1)
 
-- **Risk:** Missing `joint_permissions` joins, permissive HTML sanitization, or subpath `APP_URL` redirect bugs can expose restricted wiki pages or execute script in users' browsers.
+- **Risk:** Missing `joint_permissions` joins, stale rows after role removal, mismatched direct vs SQL authorization, missing source `Delete` checks on moves, hidden parent-book slug leaks on `/link/{id}`, or non-admin `UsersManage` users inviting/altering administrators can expose private wiki content or escalate privileges.
 - **Mitigation:**
-  - Centralize entity visibility checks in `oxshelf-core` so every web, search, API, export, and MCP query passes through the same `joint_permissions` filter.
-  - Sanitize all untrusted rich HTML via `laravel-rust-purifier` (`GIN-3153`) and validate `APP_URL` subpath normalization strictly to prevent open redirects or prefix-bypass routing.
+  - `JointPermissionBuilder` and `PermissionApplicator` centralize all entity visibility checks (`entities`, `entity_container_data`, `entity_page_data`, `slug_history`, `page_revisions`, `/link/{id}`, profiles, and recycle bin) using strict `ONLY_FULL_GROUP_BY` `MAX(status)` / `MAX(owner_id)` aggregation.
+  - Accounts with zero roles fail closed across both direct checks and SQL queries. Entity-scoped rebuilds delete existing rows for affected composite keys `(entity_type, entity_id)` inside the transaction before reinserting.
+  - All 35 scenarios of BookStack's `tests/Permissions/Scenarios/` match 100% between pinned BookStack `v26.09.3` PHP and OxShelf Rust across `func_view`, `query_view`, and all 189 materialized `joint_permissions` rows.
+  - Page/chapter moves require source `View`, `Update`, and `Delete` plus destination `Create`; shelf permission copying requires shelf `View` and `RestrictionsManage`; container default-template assignment checks actor visibility; numeric AJAX routes resolve visible scope first (returning `404` for hidden or other-user drafts); public/guest actors are unconditionally excluded from drafts even if `owned_by` matches the public user ID; `/link/{id}` requires parent book visibility.
+  - Non-admin user managers cannot invite, edit, or delete administrators and cannot strip roles without `UserRolesManage`. Deleting the `admin`/`public` system roles, the sole admin, or an active registration role is blocked inside the write transaction.
+
+### T6. Credential theft, collation email hijack, session fixation, and stale sessions (M1)
+
+- **Risk:** Collation-equivalent `utf8mb4_unicode_ci` email lookups could deliver password-reset tokens to attacker-controlled mailboxes; compromised sessions could survive password recovery or MFA-enforcement changes; unthrottled auth endpoints invite online brute-forcing or account enumeration via SMTP latency; pending invites could remain redeemable after a password is set.
+- **Mitigation:**
+  - Passwords use `$2y$` bcrypt (min 8 characters, max 71 bytes for new hashes, 72 bytes for legacy verification, configurable cost defaulting to 12 for both real and dummy timing hashes), rejecting `'!'`/empty hashes and system `public` logins.
+  - `create_password_reset` returns the stored canonical `users.email` inside the issuance transaction, and both SMTP delivery and reset URLs use strictly that stored address. Reset delivery runs asynchronously on a bounded task without logging tokens; public auth endpoints enforce bounded sliding-window throttling (`429` before bcrypt).
+  - Sessions rotate ID and CSRF token on login, logout, registration, password reset, invite redemption, and password change, and bind to a password-derived authentication fingerprint so any password change immediately invalidates all other active sessions. Session restoration rechecks account existence, MFA enforcement, and email-confirmation policy.
+  - Password reset, email confirmation, and invite tokens use `subtle::ConstantTimeEq`, expiry checks, and transactional single-use consumption; setting a password invalidates outstanding invites and password-reset rows in the same transaction.
+
+### T7. CSRF, `_method` spoofing, open redirects, CSP bypass, and form/session DoS (M1)
+
+- **Risk:** Cross-site form posts, `GET` state mutations, unvalidated `intended`/`_return` redirect parameters, missing CSP nonces, oversized form field allocations, or unbounded anonymous session-file creation can hijack user actions or exhaust server resources.
+- **Mitigation:**
+  - Every state-changing HTTP request (`POST`, `PUT`, `PATCH`, `DELETE`) enforces bounded body and form parsing (4 MiB body cap, field-count/key/value caps) and constant-time `subtle` CSRF token verification **before** applying `_method` form overrides (`PUT`/`PATCH`/`DELETE` on `POST` only). `GET /create-page` is strictly read-only; draft creation and publishing require CSRF-protected `POST`.
+  - Cookies set `HttpOnly`, `SameSite=Lax`, mount-scoped `Path`, and `Secure` on HTTPS (`SESSION_SECURE_COOKIE=true`). Flashed `old_input` strips `password`, `password_confirmation`, and `current_password` case-insensitively and enforces byte budgets. Static/status routes bypass session creation; expired sessions are reaped via throttled periodic GC.
+  - `url()`, `entity_url()`, `intended`, and `_return` strictly enforce origin and mount confinement (rejecting external origins, `//`, `\`, control chars, and dot segments). Dynamic responses emit per-request CSPRNG CSP nonces (`script-src 'nonce-...' 'strict-dynamic' 'self'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: same-origin`, and `Cache-Control: private, no-store`.
+
+### T8. Stored XSS and view/asset/icon path traversal (M1)
+
+- **Risk:** Untrusted wiki HTML/Markdown or migrated legacy content can inject scripts; malicious asset, icon, or theme view paths could traverse outside configured directories or follow symlinks.
+- **Mitigation:**
+  - Non-empty Markdown renders via `comrak` before HTML purification; page HTML, revisions, autosaves, and container `description_html` pass through published `laravel-rust-purifier` on write and display projection (forbidding scripts, event attributes, SVG/MathML, iframes, forms, and `javascript:`/`data:` URIs).
+  - `oxshelf-views` uses descriptor-relative `O_NOFOLLOW` confined file opens on Unix for static public assets (`public/dist/` and root images), SVG icons (via `oxblade-icons`), and migrated `.blade.html` templates (for both `compile_all()` and runtime `render()`), with explicit `oxblade` depth, output, iteration, expansion, and work budgets. Non-Unix platforms rely on the documented read-only application-owned deployment tree.
   - Maintain `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and `cargo-deny` across all workspace crates.
 
-## 4. Residual risks and non-goals (M0 scope)
+## 4. Residual risks and non-goals (M1 scope)
 
-- M0 implements the schema baseline, repositories, configuration, translation/cache/mail adapters, and health/status endpoint only; full authentication, RBAC enforcement, HTML sanitization, SSO, and MCP authorization land in M1–M6 and will expand this threat model with concrete route-level invariants and fuzz targets for each parser added.
+- M1 covers core wiki entities, `joint_permissions`, drafts/revisions, standard `$2y$` auth, roles, users, settings, recycle bin, `oxblade` views with `oxblade-icons`, and stock BookStack `public/dist/` assets. M2–M6 will extend this threat model for full editor/upload storage modes (`local_secure_restricted`), attachments, REST API, PDF/ZIP exports (SSRF/decompression bounds), enterprise SSO/MFA (SAML/OIDC/LDAP/legacy `mfa_values`), and OAuth 2.1 MCP authorization, adding dedicated fuzz targets for each new parser boundary.
 - Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, and filesystem permissions on the host.
