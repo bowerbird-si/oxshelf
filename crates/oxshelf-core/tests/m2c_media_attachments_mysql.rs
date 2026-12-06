@@ -348,16 +348,22 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
             .read_to_string(&mut result)
             .await?;
         assert_eq!(result, "content");
-        let trigger = f.table("refuse_attachment_delete");
+        let guard = f.table("att_guard");
         let table = f.table("attachments");
         sqlx::raw_sql(AssertSqlSafe(format!(
-            "CREATE TRIGGER {trigger} BEFORE DELETE ON {table} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'"
+            "CREATE TABLE {guard} (attachment_id INT UNSIGNED NOT NULL, FOREIGN KEY (attachment_id) REFERENCES {table}(id) ON DELETE RESTRICT) ENGINE=InnoDB"
         )))
+        .execute(&f.pool)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {guard} (attachment_id) VALUES (?)"
+        )))
+        .bind(row.id)
         .execute(&f.pool)
         .await?;
         assert!(attachments.delete(&admin, row.id).await.is_err());
         assert!(attachments.download(&admin, row.id).await.is_ok());
-        sqlx::raw_sql(AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {guard}")))
             .execute(&f.pool)
             .await?;
         attachments.delete(&admin, row.id).await?;
@@ -396,10 +402,10 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
         assert_ne!(first.path, second.path);
         assert_ne!(first.path, image.path);
         assert_ne!(second.path, image.path);
-        let trigger = f.table("refuse_image_insert");
+        let check = f.table("chk_img");
         let table = f.table("images");
         sqlx::raw_sql(AssertSqlSafe(format!(
-            "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'"
+            "ALTER TABLE {table} ADD CONSTRAINT {check} CHECK (name NOT LIKE 'Rollback%')"
         )))
         .execute(&f.pool)
         .await?;
@@ -416,7 +422,7 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
         };
         let dirs = [parent.to_path_buf(), parent.join("thumbs-150-150"), parent.join("scaled-1680-")];
         let before = dirs.iter().map(|dir| files(dir)).collect::<Result<Vec<_>>>()?;
-        assert!(images.create(&admin, PageImageKind::Gallery, page, "Safe Name.png", png.clone()).await.is_err());
+        assert!(images.create(&admin, PageImageKind::Gallery, page, "Rollback Name.png", png.clone()).await.is_err());
         let after = dirs.iter().map(|dir| files(dir)).collect::<Result<Vec<_>>>()?;
         assert_eq!(before, after);
         assert_eq!(std::fs::read(&target)?, png);
