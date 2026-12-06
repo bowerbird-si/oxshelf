@@ -238,20 +238,39 @@ async fn content(
     .await?)
 }
 
+#[derive(sqlx::FromRow)]
+struct Candidate {
+    #[sqlx(flatten)]
+    key: EntityKey,
+    is_live: i64,
+    has_edge: i64,
+}
+
 async fn resolve(
     db: &mut MySqlConnection,
     prefix: &TablePrefix,
     target: Target,
     source: EntityKey,
+    permalink_targets: &HashSet<EntityKey>,
 ) -> DomainResult<Option<EntityKey>> {
     let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
+    let r = prefix.table("references");
     let mut q = QueryBuilder::new(format!(
-        "SELECT e.id,e.type FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-         WHERE (e.type<>'page' OR p.draft=0) AND "
+        "SELECT e.id,e.type,(e.deleted_at IS NULL) AS is_live,
+         EXISTS (SELECT 1 FROM {r} r WHERE r.to_id=e.id AND r.to_type=e.type AND r.from_id="
     ));
+    q.push_bind(source.id)
+        .push(" AND r.from_type=")
+        .push_bind(source.kind.as_str())
+        .push(format!(
+            ") AS has_edge FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
+             WHERE (e.type<>'page' OR p.draft=0) AND "
+        ));
     match target {
         Target::Permalink(id) => {
             q.push("e.type='page' AND e.id=").push_bind(id);
+            let rows: Vec<Candidate> = q.build_query_as().fetch_all(db).await?;
+            return Ok(rows.into_iter().next().map(|row| row.key));
         }
         Target::Shelf(slug) => {
             q.push("e.type='bookshelf' AND e.slug=").push_bind(slug);
@@ -272,17 +291,91 @@ async fn resolve(
         }
     }
     // Slugs can be reused while a target is trashed, and restore keeps its slug.
-    // If the URL still matches, prefer the existing edge over a new claimant.
-    // Links without a prior edge resolve to the live target first.
+    // Prefer an existing edge that is not already explained by a permalink in the same
+    // source, then live targets, then candidates not already claimed by a permalink.
+    let candidates: Vec<Candidate> = q.build_query_as().fetch_all(db).await?;
+    Ok(candidates
+        .into_iter()
+        .min_by_key(|c| {
+            let via_permalink = permalink_targets.contains(&c.key);
+            let retained_slug_edge = c.has_edge != 0 && !via_permalink;
+            (!retained_slug_edge, c.is_live == 0, via_permalink, c.key.id)
+        })
+        .map(|c| c.key))
+}
+
+async fn live_rivals(
+    db: &mut MySqlConnection,
+    prefix: &TablePrefix,
+    target: &Target,
+    excluded_entity: EntityKey,
+    excluded_book: Option<u64>,
+) -> DomainResult<Vec<EntityKey>> {
+    let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
+    let mut q = QueryBuilder::new(format!(
+        "SELECT e.id,e.type FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
+         WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0) AND "
+    ));
+    match target {
+        Target::Permalink(_) => return Ok(Vec::new()),
+        Target::Shelf(slug) => {
+            q.push("e.type='bookshelf' AND e.slug=")
+                .push_bind(slug)
+                .push(" AND e.id<>")
+                .push_bind(excluded_entity.id);
+        }
+        Target::Book(slug) => {
+            q.push("e.type='book' AND e.slug=")
+                .push_bind(slug)
+                .push(" AND e.id<>")
+                .push_bind(excluded_entity.id);
+        }
+        Target::Child { book, kind, slug } => {
+            q.push("e.type=")
+                .push_bind(kind.as_str())
+                .push(" AND e.slug=")
+                .push_bind(slug);
+            if let Some(book_id) = excluded_book {
+                q.push(" AND e.book_id<>").push_bind(book_id);
+            } else {
+                q.push(" AND e.id<>").push_bind(excluded_entity.id);
+            }
+            q.push(format!(
+                " AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL AND b.slug="
+            ))
+            .push_bind(book)
+            .push(")");
+        }
+    }
+    Ok(q.build_query_as().fetch_all(db).await?)
+}
+
+async fn has_edge_to_any(
+    db: &mut MySqlConnection,
+    prefix: &TablePrefix,
+    source: EntityKey,
+    targets: &[EntityKey],
+) -> DomainResult<bool> {
+    if targets.is_empty() {
+        return Ok(false);
+    }
     let r = prefix.table("references");
-    q.push(format!(
-        " ORDER BY EXISTS (SELECT 1 FROM {r} r WHERE r.to_id=e.id AND r.to_type=e.type AND r.from_id="
-    ))
-    .push_bind(source.id)
-    .push(" AND r.from_type=")
-    .push_bind(source.kind.as_str())
-    .push(") DESC,e.deleted_at IS NOT NULL,e.id LIMIT 1");
-    Ok(q.build_query_as().fetch_optional(db).await?)
+    let mut q = QueryBuilder::new(format!("SELECT EXISTS(SELECT 1 FROM {r} WHERE from_id="));
+    q.push_bind(source.id)
+        .push(" AND from_type=")
+        .push_bind(source.kind.as_str())
+        .push(" AND (to_id,to_type) IN (");
+    let mut sep = q.separated(",");
+    for target in targets {
+        sep.push("(")
+            .push_bind_unseparated(target.id)
+            .push_unseparated(",")
+            .push_bind_unseparated(target.kind.as_str())
+            .push_unseparated(")");
+    }
+    q.push("))");
+    let found: i64 = q.build_query_scalar().fetch_one(db).await?;
+    Ok(found != 0)
 }
 
 async fn refresh(
@@ -294,13 +387,28 @@ async fn refresh(
     let table = prefix.table("references");
     let mut targets = HashSet::new();
     if let Some(source) = content(db, prefix, key).await? {
+        let mut permalinks = Vec::new();
+        let mut slug_targets = Vec::new();
         let paths: HashSet<_> = parser
             .links(&source.html)
             .iter()
             .filter_map(|href| parser.target(href))
             .collect();
         for path in paths {
-            if let Some(target) = resolve(db, prefix, path, key).await? {
+            match path {
+                Target::Permalink(_) => permalinks.push(path),
+                other => slug_targets.push(other),
+            }
+        }
+        let mut permalink_targets = HashSet::new();
+        for path in permalinks {
+            if let Some(target) = resolve(db, prefix, path, key, &permalink_targets).await? {
+                permalink_targets.insert(target);
+                targets.insert(target);
+            }
+        }
+        for path in slug_targets {
+            if let Some(target) = resolve(db, prefix, path, key, &permalink_targets).await? {
                 targets.insert(target);
             }
         }
@@ -499,12 +607,44 @@ impl ReferenceUpdater {
         if !sources.contains(&key) {
             sources.push(key);
         }
+        let excluded_book = (key.kind == EntityType::Book).then_some(key.id);
+        let mut rivals = HashMap::new();
+        for old_id in paths.keys() {
+            let found = live_rivals(db, prefix, old_id, key, excluded_book).await?;
+            if !found.is_empty() {
+                rivals.insert(old_id.clone(), found);
+            }
+        }
         for source_key in sources {
             if let Some(source) = content(db, prefix, source_key).await? {
-                // Outgoing keys don't change during a rename. Retain the graph
-                // while processing a move's subsequent descendant hook events.
-                self.rewrite(db, prefix, &source, &paths, current.entity.updated_by)
-                    .await?;
+                if rivals.is_empty() {
+                    // Outgoing keys don't change during a rename. Retain the graph
+                    // while processing a move's subsequent descendant hook events.
+                    self.rewrite(db, prefix, &source, &paths, current.entity.updated_by)
+                        .await?;
+                    continue;
+                }
+                let has_target_permalink = key.kind == EntityType::Page
+                    && self
+                        .parser
+                        .links(&source.html)
+                        .iter()
+                        .filter_map(|href| self.parser.target(href))
+                        .any(|target| target == Target::Permalink(key.id));
+                let mut filtered = HashMap::new();
+                for (old_id, new_target) in &paths {
+                    if let Some(rival_keys) = rivals.get(old_id)
+                        && (has_target_permalink
+                            || has_edge_to_any(db, prefix, source_key, rival_keys).await?)
+                    {
+                        continue;
+                    }
+                    filtered.insert(old_id.clone(), new_target.clone());
+                }
+                if !filtered.is_empty() {
+                    self.rewrite(db, prefix, &source, &filtered, current.entity.updated_by)
+                        .await?;
+                }
             }
         }
         Ok(())

@@ -328,17 +328,25 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
             .await?
             .entity
             .key;
+        let permalink = format!("/link/{}", target.entity.key.id);
+        let mixed_body = format!("<a href='{permalink}'>Original by permalink</a>{link}");
+        let mixed_source = repo
+            .create_page(&admin, book.id, None, &page("Mixed source", &mixed_body))
+            .await?
+            .entity
+            .key;
         store.regenerate(&admin, &CrossLinkParser::default()).await?;
         assert!(store.incoming(&admin, target.entity.key).await.is_err());
-        assert_eq!(
-            store
-                .incoming(&admin, replacement.entity.key)
-                .await?
-                .iter()
-                .map(|(row, _)| row.key)
-                .collect::<Vec<_>>(),
-            [new_source]
-        );
+        let mut repl_in: Vec<_> = store
+            .incoming(&admin, replacement.entity.key)
+            .await?
+            .iter()
+            .map(|(row, _)| row.key)
+            .collect();
+        repl_in.sort_by_key(|k| k.id);
+        let mut expected_repl = vec![new_source, mixed_source];
+        expected_repl.sort_by_key(|k| k.id);
+        assert_eq!(repl_in, expected_repl);
         trash.restore_from_deletion(&admin, deletion).await?;
         let restored = repo
             .page(target.entity.key.id)
@@ -346,24 +354,24 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
             .ok_or("lost restored target")?;
         assert_eq!(restored.entity.slug, replacement.entity.slug);
         store.regenerate(&admin, &CrossLinkParser::default()).await?;
-        assert_eq!(
-            store
-                .incoming(&admin, target.entity.key)
-                .await?
-                .iter()
-                .map(|(row, _)| row.key)
-                .collect::<Vec<_>>(),
-            [source]
-        );
-        assert_eq!(
-            store
-                .incoming(&admin, replacement.entity.key)
-                .await?
-                .iter()
-                .map(|(row, _)| row.key)
-                .collect::<Vec<_>>(),
-            [new_source]
-        );
+        let mut target_in: Vec<_> = store
+            .incoming(&admin, target.entity.key)
+            .await?
+            .iter()
+            .map(|(row, _)| row.key)
+            .collect();
+        target_in.sort_by_key(|k| k.id);
+        let mut expected_target = vec![source, mixed_source];
+        expected_target.sort_by_key(|k| k.id);
+        assert_eq!(target_in, expected_target);
+        let mut repl_after: Vec<_> = store
+            .incoming(&admin, replacement.entity.key)
+            .await?
+            .iter()
+            .map(|(row, _)| row.key)
+            .collect();
+        repl_after.sort_by_key(|k| k.id);
+        assert_eq!(repl_after, expected_repl);
         repo.update_page(&admin, target.entity.key.id, &page("Renamed page", ""))
             .await?;
         assert!(
@@ -372,6 +380,16 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
                 .ok_or("lost new source")?
                 .html
                 .contains(old_href)
+        );
+        let mixed_html = repo.page(mixed_source.id).await?.ok_or("lost mixed source")?.html;
+        assert!(mixed_html.contains(&permalink), "{mixed_html}");
+        assert!(
+            mixed_html.contains(old_href),
+            "mixed source slug link to live replacement must not be rewritten: {mixed_html}"
+        );
+        assert!(
+            !mixed_html.contains("renamed-page"),
+            "mixed source must not retarget replacement link: {mixed_html}"
         );
         repo.update_container(&admin, book, &container("Renamed book"))
             .await?;
@@ -390,6 +408,12 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
                 .ok_or("lost new source")?
                 .html
                 .contains("/books/renamed-book/page/my-page#part")
+        );
+        let mixed_after_book = repo.page(mixed_source.id).await?.ok_or("lost mixed source")?.html;
+        assert!(mixed_after_book.contains(&permalink), "{mixed_after_book}");
+        assert!(
+            mixed_after_book.contains("/books/renamed-book/page/my-page#part"),
+            "{mixed_after_book}"
         );
         Ok(())
     })
