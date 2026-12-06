@@ -105,10 +105,7 @@ fn compare_names(left: &str, right: &str) -> Ordering {
     // `BookSorter::sort` can compose multiple stable passes in sequence (e.g.,
     // `name_asc,name_numeric_asc`), matching BookStack's sequential `usort`.
     match (key(left), key(right)) {
-        (Ok((a, ai)), Ok((b, bi))) => a
-            .total_cmp(&b)
-            .then_with(|| ai.cmp(&bi))
-            .then_with(|| left.cmp(right)),
+        (Ok((a, ai)), Ok((b, bi))) => a.total_cmp(&b).then_with(|| ai.cmp(&bi)),
         (Err(a), Err(b)) => a.cmp(b),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
@@ -205,7 +202,20 @@ mod tests {
             assert!(rows.windows(2).all(|pair| op.compare(&pair[0], &pair[1]).is_le()));
         }
         assert_eq!(compare_names("10", "10a"), Ordering::Less);
-        assert_eq!(compare_names("02", "2"), Ordering::Less);
+        assert_eq!(compare_names("02", "2"), Ordering::Equal);
+        // BookStack compares numeric-equal names ("2" vs "02") as tied, so a prior pass keeps its order.
+        let mut tied = vec![
+            entity(EntityType::Page, "02", 2, 2)?,
+            entity(EntityType::Page, "2", 1, 1)?,
+        ];
+        sort(
+            &mut tied,
+            &[SortRuleOperation::CreatedDateAsc, SortRuleOperation::NameAsc],
+        );
+        assert_eq!(
+            tied.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["2", "02"]
+        );
         assert_eq!(
             compare_names("9007199254740992", "9007199254740993"),
             Ordering::Less
