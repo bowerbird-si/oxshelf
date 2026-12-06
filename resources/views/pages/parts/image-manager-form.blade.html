@@ -26,8 +26,8 @@
           option:ajax-form:url="{{ php::echo(url(context('app_url'), format('images/{}', php::strval(image.id)))) }}">
 
         <div class="image-manager-viewer">
-            <a href="{{ php::echo(image.url) }}" target="_blank" rel="noopener" class="block">
-                <img src="{{ php::echo(php::offset_coalesce(image.thumbs ?? None, 'display') ?? image.url) }}"
+            <a href="{{ php::echo(external_url(context('app_url'), image.url)) }}" target="_blank" rel="noopener" class="block">
+                <img src="{{ php::echo(external_url(context('app_url'), php::offset_coalesce(image.thumbs ?? None, 'display') ?? image.url)) }}"
                      alt="{{ php::echo(image.name) }}"
                      class="anim fadeIn"
                      title="{{ php::echo(image.name) }}">
@@ -72,7 +72,7 @@
             <ul class="text-neg">
                 @foreach(page in dependant_pages)
                     <li>
-                        <a href="{{ php::echo(page.url) }}"
+                        <a href="{{ php::echo(url(context('app_url'), page.url)) }}"
                            target="_blank"
                            rel="noopener"
                            class="text-neg">{{ php::echo(page.name) }}</a>

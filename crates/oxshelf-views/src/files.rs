@@ -32,7 +32,7 @@ pub struct PublicAsset {
 }
 
 pub(crate) fn invalid_path() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "invalid asset path")
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid deployment path")
 }
 
 pub(crate) fn safe_parts(path: &str) -> bool {
@@ -49,14 +49,20 @@ pub(crate) fn safe_parts(path: &str) -> bool {
 
 // Use descriptor-relative opens on Unix so a symlink swap cannot escape the tree.
 #[cfg(unix)]
-pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
+fn directory_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+pub(crate) fn confined_dir(root: &Path) -> io::Result<File> {
+    use rustix::fs::{CWD, Mode, openat};
     use std::{ffi::OsStr, path::Component};
 
-    if !safe_parts(relative) || root.as_os_str().is_empty() {
+    if root.as_os_str().is_empty() {
         return Err(invalid_path());
     }
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_flags = directory_flags();
     let mut directory = openat(
         CWD,
         if root.is_absolute() { "/" } else { "." },
@@ -72,7 +78,17 @@ pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
         };
         directory = openat(&directory, name, dir_flags, Mode::empty())?;
     }
+    Ok(File::from(directory))
+}
 
+#[cfg(unix)]
+pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    if !safe_parts(relative) {
+        return Err(invalid_path());
+    }
+    let mut directory = confined_dir(root)?;
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
         if parts.peek().is_none() {
@@ -89,11 +105,13 @@ pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
                 .then_some(file)
                 .ok_or_else(invalid_path);
         }
-        directory = openat(&directory, part, dir_flags, Mode::empty())?;
+        directory = File::from(openat(&directory, part, directory_flags(), Mode::empty())?);
     }
     Err(invalid_path())
 }
 
+// Metadata checks and path-based opens are separate on non-Unix. The deployment
+// tree must be application-owned and read-only to untrusted users.
 #[cfg(not(unix))]
 pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
     use std::fs;
@@ -116,6 +134,9 @@ pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
 /// Opens a known public asset from an operator-managed, read-only deployment tree.
 /// Paths are unescaped and relative to the public root. Symlinks within the tree
 /// (including its root), unknown extensions and ambiguous paths are rejected.
+/// Unix enforces this with descriptor-relative `O_NOFOLLOW` opens. Other platforms
+/// use metadata checks followed by a path-based open and rely on the application-owned
+/// tree remaining read-only to untrusted users between the check and open.
 ///
 /// ```
 /// assert!(oxshelf_views::resolve_public_asset("public", "../secret.js").is_err());

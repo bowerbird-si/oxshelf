@@ -5,7 +5,7 @@
             <ul class="sidebar-page-nav menu">
                 @foreach(nav_item in page_nav)
                     <li class="page-nav-item h{{ php::echo(php::offset_get(nav_item, 'level')) }}">
-                        <a href="{{ php::echo(php::offset_get(nav_item, 'link')) }}" class="text-limit-lines-1 block">{{ php::echo(php::offset_get(nav_item, 'text')) }}</a>
+                        <a href="{{ if nav_item.link.starts_with('#') { nav_item.link } else { '#' } }}" class="text-limit-lines-1 block">{{ php::echo(php::offset_get(nav_item, 'text')) }}</a>
                         <div class="link-background sidebar-page-nav-bullet"></div>
                     </li>
                 @endforeach

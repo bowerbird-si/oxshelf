@@ -21,7 +21,7 @@
                             <p class="small">{{ php::echo(trans('settings.users_avatar_desc')) }}</p>
                         </div>
                         <div>
-                            @include('form.image-picker', { resize_height: '512', resize_width: '512', show_remove: false, default_image: url(context('app_url'), '/user_avatar.png'), current_image: url(context('app_url'), user.avatar_url ?? '/user_avatar.png'), current_id: user.image_id, name: 'profile_image', image_class: 'avatar large' })
+                            @include('form.image-picker', { resize_height: '512', resize_width: '512', show_remove: false, default_image: '/user_avatar.png', current_image: user.avatar_url ?? '/user_avatar.png', current_id: user.image_id, name: 'profile_image', image_class: 'avatar large' })
                         </div>
                     </div>
 

@@ -21,12 +21,12 @@
     <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/styles.css')) }}">
 
     <!-- Icons -->
-    <link rel="icon" type="image/png" sizes="256x256" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon.png') })(setting(context('settings'), 'app-icon'))) }}">
-    <link rel="icon" type="image/png" sizes="180x180" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-180.png') })(setting(context('settings'), 'app-icon-180'))) }}">
-    <link rel="apple-touch-icon" sizes="180x180" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-180.png') })(setting(context('settings'), 'app-icon-180'))) }}">
-    <link rel="icon" type="image/png" sizes="128x128" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-128.png') })(setting(context('settings'), 'app-icon-128'))) }}">
-    <link rel="icon" type="image/png" sizes="64x64" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-64.png') })(setting(context('settings'), 'app-icon-64'))) }}">
-    <link rel="icon" type="image/png" sizes="32x32" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-32.png') })(setting(context('settings'), 'app-icon-32'))) }}">
+    <link rel="icon" type="image/png" sizes="256x256" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon.png') })(setting(context('settings'), 'app-icon'))) }}">
+    <link rel="icon" type="image/png" sizes="180x180" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon-180.png') })(setting(context('settings'), 'app-icon-180'))) }}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon-180.png') })(setting(context('settings'), 'app-icon-180'))) }}">
+    <link rel="icon" type="image/png" sizes="128x128" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon-128.png') })(setting(context('settings'), 'app-icon-128'))) }}">
+    <link rel="icon" type="image/png" sizes="64x64" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon-64.png') })(setting(context('settings'), 'app-icon-64'))) }}">
+    <link rel="icon" type="image/png" sizes="32x32" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon-32.png') })(setting(context('settings'), 'app-icon-32'))) }}">
 
     <!-- PWA -->
     <link rel="manifest" href="{{ php::echo(url(context('app_url'), '/manifest.json')) }}" crossorigin="use-credentials">

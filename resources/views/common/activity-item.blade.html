@@ -3,7 +3,7 @@
 
 <div>
     @if(php::boolval(activity.user))
-    <img class="avatar" src="{{ php::echo(url(context('app_url'), activity.user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(activity.user.name) }}">
+    <img class="avatar" src="{{ php::echo(external_url(context('app_url'), activity.user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(activity.user.name) }}">
     @endif
 </div>
 

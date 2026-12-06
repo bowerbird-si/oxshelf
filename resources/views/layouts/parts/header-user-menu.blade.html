@@ -3,7 +3,7 @@
           aria-haspopup="menu"
           aria-expanded="false"
           aria-label="{{ php::echo(trans('common.profile_menu')) }}">
-        <img class="avatar" src="{{php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png'))}}" alt="{{ php::echo(user.name) }}">
+        <img class="avatar" src="{{php::echo(external_url(context('app_url'), user.avatar_url ?? '/user_avatar.png'))}}" alt="{{ php::echo(user.name) }}">
         <span class="name">{{ php::echo(limit(user.name, 9)) }}</span> @icon('caret-down')
     </button>
     <ul refs="dropdown@menu" class="dropdown-menu" role="menu" aria-label="{{ php::echo(trans('common.profile_menu')) }}">

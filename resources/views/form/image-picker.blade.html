@@ -1,11 +1,11 @@
 <div component="image-picker"
-     option:image-picker:default-image="{{ php::echo(default_image) }}"
+     option:image-picker:default-image="{{ php::echo(external_url(context('app_url'), default_image)) }}"
      class="image-picker @if(errors.has(name)) has-error @endif">
 
     <div class="grid half">
         <div class="text-center">
             <img refs="image-picker@image"
-                @if(php::boolval(current_image) && ![current_image].contains_strict('none')) src="{{php::echo(current_image)}}" @else src="{{php::echo(default_image)}}" @endif
+                @if(php::boolval(current_image) && ![current_image].contains_strict('none')) src="{{php::echo(external_url(context('app_url'), current_image))}}" @else src="{{php::echo(external_url(context('app_url'), default_image))}}" @endif
                 class="{{php::echo(image_class)}} @if([current_image].contains_strict('none')) none @endif" alt="{{ php::echo(trans('components.image_preview')) }}">
         </div>
         <div class="text-center">

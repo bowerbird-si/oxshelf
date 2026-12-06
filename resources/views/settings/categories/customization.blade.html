@@ -26,9 +26,8 @@
                 </div>
                 <div>
                     <select name="setting-app-editor" id="setting-app-editor">
-                        <option @if([setting(context('settings'), 'app-editor')].contains_strict('wysiwyg')) selected @endif value="wysiwyg">WYSIWYG</option>
-                        <option @if([setting(context('settings'), 'app-editor')].contains_strict('markdown')) selected @endif value="markdown">Markdown</option>
-                        <option @if([setting(context('settings'), 'app-editor')].contains_strict('wysiwyg2024')) selected @endif value="wysiwyg2024">New WYSIWYG (beta testing)</option>
+                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('markdown')) selected @endif value="markdown">Markdown</option>
+                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg2024')) selected @endif value="wysiwyg2024">New WYSIWYG (beta testing)</option>
                     </select>
                 </div>
             </div>
@@ -39,7 +38,7 @@
                     <p class="small">{!! trusted_html(trans('settings.app_logo_desc')) !!}</p>
                 </div>
                 <div class="pt-xs">
-                    @include('form.image-picker', { remove_name: 'setting-app-logo', remove_value: 'none', default_image: url(context('app_url'), '/logo.png'), current_image: setting(context('settings'), 'app-logo'), name: 'app_logo', image_class: 'logo-image' })
+                    @include('form.image-picker', { remove_name: 'setting-app-logo', remove_value: 'none', default_image: '/logo.png', current_image: setting(context('settings'), 'app-logo'), name: 'app_logo', image_class: 'logo-image' })
                 </div>
             </div>
 
@@ -49,7 +48,7 @@
                     <p class="small">{{ php::echo(trans('settings.app_icon_desc')) }}</p>
                 </div>
                 <div class="pt-xs">
-                    @include('form.image-picker', { remove_value: 'none', default_image: url(context('app_url'), '/icon.png'), current_image: setting(context('settings'), 'app-icon'), name: 'app_icon', image_class: 'logo-image' })
+                    @include('form.image-picker', { remove_value: 'none', default_image: '/icon.png', current_image: setting(context('settings'), 'app-icon'), name: 'app_icon', image_class: 'logo-image' })
                 </div>
             </div>
 

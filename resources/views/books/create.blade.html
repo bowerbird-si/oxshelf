@@ -13,7 +13,7 @@
         <main class="content-wrap card">
             <h1 class="list-heading">{{ php::echo(trans('entities.books_create')) }}</h1>
             <form action="{{ php::echo(entity_url(context('app_url'), bookshelf, '/create-book') ?? url(context('app_url'), '/books')) }}" method="POST" enctype="multipart/form-data">
-                @include('books.parts.form', { return_location: entity_url(context('app_url'), bookshelf) ?? url(context('app_url'), '/books') })
+                @include('books.parts.form', { return_location: bookshelf?.url ?? '/books' })
             </form>
         </main>
     </div>

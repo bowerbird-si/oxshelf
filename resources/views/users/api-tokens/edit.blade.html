@@ -52,7 +52,7 @@
                     </div>
 
                     <div class="form-group text-right">
-                        <a href="{{  php::echo(back) }}" class="button outline">{{ php::echo(trans('common.back')) }}</a>
+                        <a href="{{  php::echo(url(context('app_url'), back)) }}" class="button outline">{{ php::echo(trans('common.back')) }}</a>
                         <a href="{{  php::echo(entity_url(context('app_url'), token, '/delete')) }}" class="button outline">{{ php::echo(trans('settings.user_api_token_delete')) }}</a>
                         <button class="button" type="submit">{{ php::echo(trans('common.save')) }}</button>
                     </div>

@@ -1,4 +1,4 @@
-use crate::{IconRegistry, constants};
+use crate::{DEFAULT_ASSET_VERSION, IconRegistry, constants};
 use oxblade::{
     encode::escape_html_bytes,
     engine::EnvironmentBuilder,
@@ -25,18 +25,101 @@ fn lookup<'a>(args: &[Value<'a>]) -> Result<Value<'a>> {
         .unwrap_or(Value::Null))
 }
 
+fn clean_url_text(path: &str) -> bool {
+    path.trim() == path && !path.chars().any(|ch| ch == '\\' || ch.is_control())
+}
+
+fn split_url_tail(path: &str) -> (&str, &str) {
+    path.split_at(path.find(['?', '#']).unwrap_or(path.len()))
+}
+
+fn valid_internal(path: &str) -> bool {
+    let (route, _) = split_url_tail(path);
+    clean_url_text(path)
+        && !route.starts_with("//")
+        && !route.split('/').next().is_some_and(|part| part.contains(':'))
+        && route.split('/').all(|segment| {
+            let mut rest = segment.as_bytes();
+            let mut dots = 0;
+            let mut only_dots = true;
+            while let Some((&first, remaining)) = rest.split_first() {
+                let (byte, consumed) = match (first, remaining) {
+                    (b'%', [high, low, ..]) => {
+                        let decoded = char::from(*high).to_digit(16).zip(char::from(*low).to_digit(16));
+                        match decoded {
+                            Some((high, low)) => (high * 16 + low, 2),
+                            None => (u32::from(first), 0),
+                        }
+                    }
+                    _ => (u32::from(first), 0),
+                };
+                if matches!(byte, 0..=31 | 47 | 92 | 127) {
+                    return false;
+                }
+                only_dots &= byte == u32::from(b'.');
+                dots += usize::from(byte == u32::from(b'.'));
+                rest = &remaining[consumed..];
+            }
+            !(only_dots && matches!(dots, 1 | 2))
+        })
+}
+
 fn url(base: &str, path: &str) -> String {
-    if url::Url::parse(path).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
-        return path.to_owned();
+    // APP_URL is trusted controller configuration. Invalid projections fall back
+    // to the mount root, never to an empty (current-document) form action.
+    let base = base.trim_end_matches('/');
+    if !valid_internal(path) {
+        return format!("{base}/");
     }
-    format!("{base}/{}", path.trim_start_matches('/'))
+    let mount = url::Url::parse(base).ok().map_or_else(
+        || base.to_owned(),
+        |absolute| absolute.path().trim_end_matches('/').to_owned(),
+    );
+    let (route, tail) = split_url_tail(path);
+    let route = route.trim_start_matches('/');
+    let route = if mount.is_empty() {
+        route
+    } else {
+        let prefix = mount.trim_start_matches('/');
+        match route.strip_prefix(prefix) {
+            Some("") => "",
+            Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/'),
+            _ => route,
+        }
+    };
+    let mut result = format!("{base}/");
+    let mut segments = route.split('/').filter(|part| !part.is_empty()).peekable();
+    while let Some(segment) = segments.next() {
+        result.push_str(segment);
+        if segments.peek().is_some() || route.ends_with('/') {
+            result.push('/');
+        }
+    }
+    result.push_str(tail);
+    result
+}
+
+fn external_url(base: &str, path: &str) -> String {
+    if clean_url_text(path)
+        && let Some((scheme, _)) = path.split_once("://")
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && let Ok(parsed) = url::Url::parse(path)
+        && parsed.has_host()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+    {
+        return parsed.into();
+    }
+    url(base, path)
 }
 
 fn asset(base: &str, version: &str, path: &str) -> String {
     let path = url(base, path);
-    if version.is_empty() {
-        return path;
-    }
+    let version = if version.is_empty() {
+        DEFAULT_ASSET_VERSION
+    } else {
+        version
+    };
     let version = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("version", version)
         .finish();
@@ -91,6 +174,10 @@ pub(crate) fn register<L: Loader>(
             Arc::new(|args| Ok(Value::string(url(text(args, 0), text(args, 1))))),
         )
         .helper(
+            "external_url",
+            Arc::new(|args| Ok(Value::string(external_url(text(args, 0), text(args, 1))))),
+        )
+        .helper(
             "versioned_asset",
             Arc::new(|args| Ok(Value::string(asset(text(args, 0), text(args, 1), text(args, 2))))),
         )
@@ -109,6 +196,16 @@ pub(crate) fn register<L: Loader>(
         .helper(
             "permission",
             Arc::new(|args| Ok(Value::string(constants::permission(text(args, 0)).to_owned()))),
+        )
+        .helper(
+            "supported_editor",
+            Arc::new(|args| {
+                Ok(Value::string(if text(args, 0) == "markdown" {
+                    "markdown"
+                } else {
+                    "wysiwyg2024"
+                }))
+            }),
         )
         .helper(
             "page_editor_type",
@@ -164,9 +261,19 @@ pub(crate) fn register<L: Loader>(
             "matches_or_contains",
             Arc::new(|args| {
                 let current = args.get(1);
-                let parent = current.and_then(|entity| entity.field("parent"));
+                let entity = args.first();
+                let kind = entity.and_then(|entity| entity.field("type"));
+                let ancestor = match kind.as_ref().and_then(Value::as_str) {
+                    Some("chapter") => "chapter",
+                    Some("book") => "book",
+                    _ => "parent",
+                };
+                let matches_field = |field| {
+                    let relative = current.and_then(|current| current.field(field));
+                    same_entity(entity, relative.as_ref())
+                };
                 Ok(Value::Bool(
-                    same_entity(args.first(), current) || same_entity(args.first(), parent.as_ref()),
+                    same_entity(entity, current) || matches_field("parent") || matches_field(ancestor),
                 ))
             }),
         )
@@ -186,7 +293,7 @@ pub(crate) fn register<L: Loader>(
                 let result = if path.is_empty() {
                     String::new()
                 } else {
-                    url(text(args, 0), path)
+                    external_url(text(args, 0), path)
                 };
                 Ok(Value::string(
                     result
@@ -278,19 +385,26 @@ pub(crate) fn register<L: Loader>(
                 let Some(path) = path.as_ref().and_then(Value::as_str) else {
                     return Ok(Value::Null);
                 };
+                let base = text(args, 0);
                 let suffix = text(args, 2);
+                if !valid_internal(path) || !valid_internal(suffix) {
+                    return Ok(Value::string(url(base, "/")));
+                }
+                let (route, tail) = split_url_tail(path);
                 let path = if suffix.is_empty() {
                     path.to_owned()
                 } else if suffix.starts_with(['?', '#']) {
-                    format!("{path}{suffix}")
+                    format!("{route}{suffix}")
                 } else {
+                    let (extra, extra_tail) = split_url_tail(suffix);
+                    let tail = if extra_tail.is_empty() { tail } else { extra_tail };
                     format!(
-                        "{}/{}",
-                        path.trim_end_matches('/'),
-                        suffix.trim_start_matches('/')
+                        "{}/{}{tail}",
+                        route.trim_end_matches('/'),
+                        extra.trim_start_matches('/')
                     )
                 };
-                Ok(Value::string(url(text(args, 0), &path)))
+                Ok(Value::string(url(base, &path)))
             }),
         )
         .helper(
@@ -305,4 +419,61 @@ pub(crate) fn register<L: Loader>(
             }),
         );
     builder.directive_helper("icon", false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{external_url, url};
+
+    #[test]
+    fn internal_urls_confine_paths_to_the_configured_mount() {
+        for base in ["", "/", "/kb", "https://app.example.test/kb/"] {
+            let mount = base.trim_end_matches('/');
+            for invalid in [
+                "https://evil.test/",
+                "http://evil.test/",
+                "//evil.test/",
+                "..\\evil.test",
+                "javascript:alert(1)",
+                "/kb/../outside",
+                "/kb/./inside",
+                "/kb/%2e%2E/outside",
+                "/kb/.%2e/outside",
+                "/%2f%2fevil.test",
+                "/books/%5cevil.test",
+                "/books/%00",
+                "/books\t/hidden",
+                " /books",
+            ] {
+                assert_eq!(url(base, invalid), format!("{mount}/"), "{invalid:?}");
+            }
+            assert_eq!(
+                url(base, "/books//guide/?next=%2F%2Fexample.test#title"),
+                format!("{mount}/books/guide/?next=%2F%2Fexample.test#title")
+            );
+        }
+        assert_eq!(url("/kb", "/kb/books"), "/kb/books");
+        assert_eq!(url("/kb", "/kb?x=3"), "/kb/?x=3");
+        assert_eq!(url("/kb", "/kb2"), "/kb/kb2");
+        assert_eq!(
+            url("https://app.example.test/kb", "/kb/books"),
+            "https://app.example.test/kb/books"
+        );
+    }
+
+    #[test]
+    fn external_urls_require_explicit_http_or_https() {
+        assert_eq!(
+            external_url("/kb", "https://cdn.example.test/logo.png"),
+            "https://cdn.example.test/logo.png"
+        );
+        assert_eq!(
+            external_url("/kb", "http://cdn.example.test/logo.png"),
+            "http://cdn.example.test/logo.png"
+        );
+        assert_eq!(external_url("/kb", "/uploads/logo.png"), "/kb/uploads/logo.png");
+        for invalid in ["//evil.test", "javascript:alert(1)", "data:image/svg+xml,test"] {
+            assert_eq!(external_url("/kb", invalid), "/kb/");
+        }
+    }
 }

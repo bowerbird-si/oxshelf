@@ -289,3 +289,324 @@ fn theme_overrides_base_view_icon_and_catalog() -> Result<(), Box<dyn std::error
     assert!(html.contains("data-icon=\"book\""));
     Ok(())
 }
+
+fn edit_data(page: serde_json::Value, editor: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "page": page, "editor": editor, "is_draft": false, "is_draft_revision": false,
+        "drafts_enabled": true, "image_types": [],
+    })
+}
+
+#[test]
+fn failed_login_renders_email_but_never_passwords() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+    use std::fs;
+
+    let theme = tempfile::tempdir()?;
+    fs::create_dir(theme.path().join("views"))?;
+    fs::write(
+        theme.path().join("views/probe.blade.html"),
+        "{{ old('email') }}|{{ old('password', 'filtered') }}|{{ old('PaSsWoRd_CoNfIrMaTiOn', 'filtered') }}|{{ old('CURRENT_PASSWORD', 'filtered') }} @include('form.password', {name: 'pin'})",
+    )?;
+    let request = RenderRequestContext {
+        old_input: [
+            ("email".into(), json!("saved@example.test")),
+            ("password".into(), json!("submitted-password-marker")),
+            ("PaSsWoRd_CoNfIrMaTiOn".into(), json!("confirmation-marker")),
+            ("CURRENT_PASSWORD".into(), json!("current-password-marker")),
+            ("pin".into(), json!("pin-marker")),
+        ]
+        .into_iter()
+        .collect(),
+        errors: [("default".into(), json!({"email": ["Invalid login"]}))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let engine = ViewEngine::new(root(), Some(theme.path()))?;
+    let html = engine.render(
+        "auth.login",
+        json!({"auth_method": "standard", "social_drivers": {}}),
+        &request,
+    )?;
+    assert!(html.contains("Invalid login"));
+    assert!(html.contains(r#"value="saved@example.test""#));
+    assert!(html.contains(r#"type="password""#));
+    assert!(!html.contains("submitted-password-marker"));
+
+    let probe = engine.render("probe", json!({}), &request)?;
+    assert!(
+        probe.contains("saved@example.test|filtered|filtered|filtered"),
+        "{probe}"
+    );
+    assert!(probe.contains(r#"type="password" id="pin""#));
+    for secret in [
+        "submitted-password-marker",
+        "confirmation-marker",
+        "current-password-marker",
+        "pin-marker",
+    ] {
+        assert!(!probe.contains(secret), "{probe}");
+    }
+    Ok(())
+}
+
+#[test]
+fn page_edit_action_cannot_leave_the_mount() -> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    for (app_url, mount) in [
+        ("/", ""),
+        ("/kb", "/kb"),
+        ("https://app.example.test/kb", "https://app.example.test/kb"),
+    ] {
+        let request = RenderRequestContext {
+            app_url: app_url.into(),
+            ..Default::default()
+        };
+        for (path, expected) in [
+            ("https://evil.test/post", "/"),
+            ("//evil.test/post", "/"),
+            ("..\\evil.test", "/"),
+            ("javascript:alert(1)", "/"),
+            ("/kb/%2e%2e/outside", "/"),
+            ("/books/guide/page/start", "/books/guide/page/start"),
+        ] {
+            let html = engine.render(
+                "pages.edit",
+                edit_data(json!({"id": 5, "url": path, "name": "Welcome", "tags": []}), None),
+                &request,
+            )?;
+            assert!(
+                html.contains(&format!(
+                    r#"<form action="{mount}{expected}" autocomplete="off" data-page-id="5" method="POST""#
+                )),
+                "{app_url} {path}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn projected_links_respect_root_and_subdirectory_mounts() -> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    for mount in ["/", "/kb"] {
+        let base = mount.trim_end_matches('/');
+        let request = RenderRequestContext {
+            app_url: mount.into(),
+            permissions: [("users-manage".into(), true)].into_iter().collect(),
+            ..Default::default()
+        };
+        let row = engine.render(
+            "settings.parts.table-user",
+            json!({"user": {
+                "edit_url": "/settings/users/7", "name": "Sam"
+            }}),
+            &request,
+        )?;
+        assert!(row.contains(&format!(r#"href="{base}/settings/users/7""#)));
+        let features = engine.render(
+            "settings.categories.features",
+            json!({"category": "features", "version": "0.1.0", "guest_user": {
+                "edit_url": format!("{base}/settings/users/8")
+            }}),
+            &request,
+        )?;
+        assert!(features.contains(&format!(r#"href="{base}/settings/users/8""#)));
+        let tag = engine.render(
+            "entities.tag",
+            json!({"tag": {
+                "name": "team", "value": "engineering", "highlight_name": false, "highlight_value": false,
+                "name_url": "/tags?name=team",
+                "value_url": format!("{base}/tags?name=team&value=engineering")
+            }}),
+            &request,
+        )?;
+        assert!(tag.contains(&format!(r#"href="{base}/tags?name=team""#)));
+        assert!(tag.contains(&format!(r#"href="{base}/tags?name=team&amp;value=engineering""#)));
+    }
+    Ok(())
+}
+
+#[test]
+fn asset_version_is_present_by_default_and_when_explicitly_empty() -> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let mut request = RenderRequestContext {
+        csp_nonce: "nonce-123".into(),
+        ..Default::default()
+    };
+    assert!(!request.asset_version.is_empty());
+    for clear in [false, true] {
+        if clear {
+            request.asset_version.clear();
+        }
+        let html = engine.render("errors.404", json!({}), &request)?;
+        assert!(html.contains(r#"href="/dist/styles.css?version=v26.09.3""#));
+        assert!(html.contains(r#"src="/dist/app.js?version=v26.09.3" type="module" nonce="nonce-123""#));
+    }
+    Ok(())
+}
+
+#[test]
+fn editors_only_offer_supported_choices_and_legacy_pages_render_lexical()
+-> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let request = RenderRequestContext {
+        app_url: "/kb".into(),
+        csp_nonce: "nonce-123".into(),
+        permissions: [("editor-change".into(), true)].into_iter().collect(),
+        settings: [("app-editor".into(), json!("wysiwyg"))].into_iter().collect(),
+        ..Default::default()
+    };
+    let html = engine.render(
+        "settings.categories.customization",
+        json!({"category": "customization", "version": "0.1.0"}),
+        &request,
+    )?;
+    assert!(!html.contains(r#"value="wysiwyg""#));
+    assert!(html.contains(r#"value="markdown""#));
+    assert!(html.contains(r#"selected  value="wysiwyg2024""#), "{html}");
+
+    let model = json!({"id": 5, "url": "/books/guide/page/start", "editor": "wysiwyg", "name": "Welcome", "tags": [], "markdown": "Welcome"});
+    let legacy = engine.render("pages.edit", edit_data(model.clone(), None), &request)?;
+    let projected_legacy =
+        engine.render("pages.edit", edit_data(model.clone(), Some("wysiwyg")), &request)?;
+    for html in [&legacy, &projected_legacy] {
+        assert!(html.contains(r#"component="wysiwyg-editor""#));
+        assert!(html.contains(r#"name="editor" value="wysiwyg2024""#));
+        assert!(html.contains("?editor=markdown-clean"));
+        assert!(!html.contains("/libs/tinymce"));
+    }
+    let markdown = engine.render("pages.edit", edit_data(model, Some("markdown")), &request)?;
+    assert!(markdown.contains(r#"component="markdown-editor""#));
+    assert!(markdown.contains("?editor=wysiwyg2024"));
+    assert!(!markdown.contains(r#"?editor=wysiwyg""#));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn render_and_compile_reject_symlinked_templates_and_roots() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink};
+
+    let theme = tempfile::tempdir()?;
+    let views = theme.path().join("views");
+    fs::create_dir_all(views.join("errors"))?;
+    let template = views.join("errors/404.blade.html");
+    // A symlinked theme override must fail, not fall back to the real base template.
+    let target = root().join("resources/views/errors/404.blade.html");
+    let engine = ViewEngine::new(root(), Some(theme.path()))?;
+    symlink(&target, &template)?;
+    assert!(
+        engine
+            .render("errors.404", json!({}), &RenderRequestContext::default())
+            .is_err()
+    );
+    let compile = engine.compile_all();
+    assert!(
+        matches!(compile, Err(oxshelf_views::ViewError::Compile(msg)) if msg.contains("symlinks are not allowed"))
+    );
+
+    fs::remove_file(template)?;
+    fs::remove_dir_all(&views)?;
+    symlink(root().join("resources/views"), &views)?;
+    assert!(
+        engine
+            .render("errors.404", json!({}), &RenderRequestContext::default())
+            .is_err()
+    );
+    assert!(engine.compile_all().is_err());
+    assert!(ViewEngine::new(root(), Some(theme.path())).is_err());
+    Ok(())
+}
+
+#[test]
+fn empty_and_archived_only_comments_use_the_empty_active_state() -> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let request = RenderRequestContext {
+        permissions: [("comment-create-all".into(), true)].into_iter().collect(),
+        ..Default::default()
+    };
+    let branch = json!({"comment": {"id": 8, "local_id": 1, "archived": true, "created_by": null, "created_at_absolute": "", "created_at_relative": "", "is_updated": false, "parent_id": null, "content_ref": null, "safe_html": "<p>Archived note</p>"}, "children": []});
+    for archived in [vec![], vec![branch]] {
+        let has_archive = !archived.is_empty();
+        let comments = json!({
+            "enabled": true, "active": [], "active_thread_count": 0,
+            "archived_thread_count": archived.len(), "archived": archived
+        });
+        let page = engine.render(
+            "pages.show",
+            json!({"page": {"id": 5, "type": "page", "name": "Welcome", "book": {"id": 3, "type": "book", "name": "Handbook", "url": "/books/guide"}, "has_chapter": false, "text": "Welcome", "html": "<p>Welcome</p>"}, "comment_tree": comments}),
+            &request,
+        )?;
+        assert!(page.contains(r#"refs="page-comments@add-button-container""#));
+        assert!(!page.contains(r#"refs="page-comments@addButtonContainer""#));
+        assert_eq!(page.contains("Archived note"), has_archive);
+        let toolbox = engine.render(
+            "pages.parts.toolbox-comments",
+            json!({"comments": comments}),
+            &request,
+        )?;
+        assert!(toolbox.contains(r#"<p class="italic text-muted">No comments to display</p>"#));
+        assert_eq!(toolbox.contains("Archived note"), has_archive);
+    }
+    Ok(())
+}
+
+#[test]
+fn page_show_expands_the_current_chapter_in_book_navigation() -> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let request = RenderRequestContext {
+        app_url: "/kb".into(),
+        ..Default::default()
+    };
+    let book = json!({"id": 3, "type": "book", "name": "Handbook", "url": "/books/guide"});
+    let chapter =
+        json!({"id": 4, "type": "chapter", "name": "Getting started", "url": "/books/guide/chapter/start"});
+    let page = json!({"id": 5, "type": "page", "name": "Welcome", "url": "/books/guide/page/start",
+        "chapter": chapter, "book": book, "has_chapter": true, "draft": false, "text": "Welcome", "html": "<p>Welcome</p>"});
+    let current_chapter = json!({
+        "id": 4, "type": "chapter", "name": "Getting started", "url": "/books/guide/chapter/start", "visible_pages": [page]
+    });
+    let other_chapter = json!({
+        "id": 6, "type": "chapter", "name": "Next steps", "url": "/books/guide/chapter/next",
+        "visible_pages": [{"id": 7, "type": "page", "name": "Next", "draft": false, "url": "/books/guide/page/next"}]
+    });
+    let html = engine.render(
+        "pages.show",
+        json!({
+            "page": page, "comment_tree": {"enabled": false},
+            "view_blocks": {"pages-show:left": [{
+                "view": "entities.book-tree",
+                "data": {"current": page, "book": book, "book_tree": [current_chapter, other_chapter]}
+            }]}
+        }),
+        &request,
+    )?;
+    let toggles: Vec<_> = html.split(r#"refs="chapter-contents@toggle""#).skip(1).collect();
+    assert_eq!(toggles.len(), 2);
+    assert!(toggles[0].starts_with("\n            aria-expanded=\"true\""));
+    assert!(toggles[1].starts_with("\n            aria-expanded=\"false\""));
+    Ok(())
+}

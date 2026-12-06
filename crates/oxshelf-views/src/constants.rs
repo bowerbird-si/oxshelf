@@ -97,7 +97,6 @@ pub(crate) fn permission(key: &str) -> &str {
 
 pub(crate) fn page_editor_type(key: &str) -> &str {
     match key {
-        "WysiwygTinymce" => "wysiwyg",
         "WysiwygLexical" => "wysiwyg2024",
         "Markdown" => "markdown",
         _ => "",

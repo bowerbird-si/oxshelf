@@ -16,7 +16,7 @@
     <div refs="collapsible@content" class="collapse-content">
         <p class="small">{{ php::echo(trans('common.cover_image_description')) }}</p>
 
-        @include('form.image-picker', { default_image: url(context('app_url'), '/book_default_cover.png'), current_image: model?.cover_url ?? url(context('app_url'), '/book_default_cover.png'), name: 'image', image_class: 'cover' })
+        @include('form.image-picker', { default_image: '/book_default_cover.png', current_image: model?.cover_url ?? '/book_default_cover.png', name: 'image', image_class: 'cover' })
     </div>
 </div>
 
@@ -39,7 +39,7 @@
 </div>
 
 <div class="form-group text-right">
-    <a href="{{ php::echo(return_location) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+    <a href="{{ php::echo(url(context('app_url'), return_location)) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
     <button type="submit" class="button">{{ php::echo(trans('entities.books_save')) }}</button>
 </div>
 

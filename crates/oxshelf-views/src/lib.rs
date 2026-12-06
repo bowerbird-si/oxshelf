@@ -6,14 +6,15 @@ mod constants;
 mod files;
 mod helpers;
 mod icons;
+mod loader;
 
 pub use files::{PublicAsset, resolve_public_asset};
 pub use icons::IconRegistry;
+use loader::{ConfinedLoader, EntryKind};
 use oxblade::{
     compile::Program,
     engine::{Environment, Limits, Options, RequestContext},
     lexer::DirectiveTable,
-    loader::{FilesystemLoader, Loader},
     span::FileId,
     value::{Value, ValueMap},
 };
@@ -25,6 +26,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const DEFAULT_ASSET_VERSION: &str = "v26.09.3";
+
+/// Previously submitted form fields with credential fields discarded on construction.
+///
+/// ```
+/// use oxshelf_views::OldInput;
+/// use serde_json::json;
+/// let fields = [("email".into(), json!("sam@example.test"))];
+/// let input: OldInput = fields.into_iter().collect();
+/// ```
+#[derive(Clone, Default)]
+pub struct OldInput(Map<String, Json>);
+
+impl FromIterator<(String, Json)> for OldInput {
+    fn from_iter<T: IntoIterator<Item = (String, Json)>>(fields: T) -> Self {
+        Self(
+            fields
+                .into_iter()
+                .filter(|(key, _)| {
+                    !["password", "password_confirmation", "current_password"]
+                        .iter()
+                        .any(|name| key.eq_ignore_ascii_case(name))
+                })
+                .collect(),
+        )
+    }
+}
+
+impl From<Map<String, Json>> for OldInput {
+    fn from(fields: Map<String, Json>) -> Self {
+        fields.into_iter().collect()
+    }
+}
+
 /// Request metadata supplied by the controller, never copied directly from a request body.
 ///
 /// ```
@@ -34,12 +69,12 @@ use std::{
 /// };
 /// assert_eq!(request.app_url, "https://example.test/kb");
 /// ```
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RenderRequestContext {
     /// Canonical APP_URL including any mount path, or a root-relative mount path.
     /// For example, `"/kb"` keeps links on the current origin.
     pub app_url: String,
-    /// Current URL for canonical and return links, for example `"/kb/books"`.
+    /// Current root-relative URL for canonical and return links, for example `"/kb/books"`.
     pub current_url: String,
     /// Policy-generated script nonce, for example `"abc123"`.
     pub csp_nonce: String,
@@ -52,7 +87,7 @@ pub struct RenderRequestContext {
     /// Session values and flash messages, for example `{"success": "Saved"}`.
     pub session: Map<String, Json>,
     /// Previously submitted fields, for example `{"name": "Guide"}`.
-    pub old_input: Map<String, Json>,
+    pub old_input: OldInput,
     /// Named validation bags, for example `{"default": {"name": ["Required"]}}`.
     pub errors: Map<String, Json>,
     /// User summary fields, for example `{"id": 42, "name": "Sam"}`.
@@ -73,6 +108,30 @@ pub struct RenderRequestContext {
     pub route_name: String,
     /// Trusted theme output keyed by hook name, for example `{"head": "<meta ...>"}`.
     pub theme: BTreeMap<String, String>,
+}
+
+impl Default for RenderRequestContext {
+    fn default() -> Self {
+        Self {
+            app_url: Default::default(),
+            current_url: Default::default(),
+            csp_nonce: Default::default(),
+            csrf_token: Default::default(),
+            locale: Default::default(),
+            asset_version: DEFAULT_ASSET_VERSION.into(),
+            session: Default::default(),
+            old_input: Default::default(),
+            errors: Default::default(),
+            user: Default::default(),
+            permissions: Default::default(),
+            settings: Default::default(),
+            config: Default::default(),
+            preferences: Default::default(),
+            query: Default::default(),
+            route_name: Default::default(),
+            theme: Default::default(),
+        }
+    }
 }
 
 /// Errors arising from loading or rendering views.
@@ -115,7 +174,7 @@ impl From<oxblade::error::Error> for ViewError {
 /// # Ok::<(), oxshelf_views::ViewError>(())
 /// ```
 pub struct ViewEngine {
-    environment: Environment<FilesystemLoader>,
+    environment: Environment<ConfinedLoader>,
     roots: Vec<PathBuf>,
     editor_strings: Json,
 }
@@ -130,6 +189,9 @@ fn values(fields: &Map<String, Json>) -> ValueMap<'_> {
 impl ViewEngine {
     /// Loads the deployment's `resources/views`, `resources/icons` and `lang`.
     /// A trusted theme directory may provide `views`, `icons` and `lang` overrides.
+    /// View and icon loading uses descriptor-relative `O_NOFOLLOW` opens on Unix.
+    /// On other platforms it uses metadata checks and requires an application-owned,
+    /// read-only deployment tree to prevent concurrent changes between check and open.
     ///
     /// ```no_run
     /// let engine = oxshelf_views::ViewEngine::new(".", Some(std::path::Path::new("themes/custom")))?;
@@ -139,10 +201,16 @@ impl ViewEngine {
         let root = root.as_ref();
         let base = root.join("resources/views");
         let theme_dir = |name| theme.map(|root| root.join(name)).filter(|dir| dir.is_dir());
-        let (loader, roots) = match theme_dir("views") {
-            Some(theme) => (FilesystemLoader::new(&theme).root(&base), vec![base, theme]),
-            None => (FilesystemLoader::new(&base), vec![base]),
-        };
+        loader::validate_root(&base)?;
+        let mut roots = vec![base];
+        if let Some(overrides) = theme.map(|path| path.join("views")) {
+            match loader::validate_root(&overrides) {
+                Ok(()) => roots.insert(0, overrides),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let loader = ConfinedLoader { roots: roots.clone() };
         let icons = IconRegistry::new(root.join("resources/icons"), theme_dir("icons").as_deref())?;
         let editor_strings =
             serde_json::from_slice(&fs::read(root.join("lang/en/editor.json"))?).map_err(io::Error::other)?;
@@ -227,13 +295,13 @@ impl ViewEngine {
         ] {
             context.insert(key.into(), Value::string(value));
         }
-        context.insert("has_old_input".into(), Value::Bool(!req.old_input.is_empty()));
+        context.insert("has_old_input".into(), Value::Bool(!req.old_input.0.is_empty()));
         let mut session = values(&req.session);
         session.insert("_token".into(), Value::string(req.csrf_token.as_str()));
         let request = RequestContext {
             locale: Some(locale.to_owned()),
             session,
-            old_input: values(&req.old_input),
+            old_input: values(&req.old_input.0),
             errors: values(&req.errors),
             context,
             user: req.user.as_ref().map(|_| user),
@@ -262,38 +330,33 @@ impl ViewEngine {
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```
     pub fn compile_all(&self) -> Result<usize, ViewError> {
-        fn walk(
-            loader: &FilesystemLoader,
-            dir: &Path,
-            prefix: &str,
-            errors: &mut Vec<String>,
-        ) -> io::Result<usize> {
+        fn walk(root: &Path, prefix: &str, errors: &mut Vec<String>) -> io::Result<usize> {
             let mut count = 0;
             let mut directives = DirectiveTable::new();
             directives.register_directive("icon", false);
-            for item in fs::read_dir(dir)? {
-                let item = item?;
-                let kind = item.file_type()?;
-                let filename = item.file_name();
-                let Some(filename) = filename.to_str() else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    count += walk(loader, &item.path(), &format!("{prefix}{filename}."), errors)?;
-                } else if kind.is_file()
-                    && let Some(name) = filename.strip_suffix(".blade.html")
-                {
-                    let result = loader.load(&format!("{prefix}{name}")).and_then(|source| {
-                        if source.text.contains("RUST-BLADE-TODO") || source.text.contains("todo(") {
-                            return Err(helpers::fault("unresolved migration placeholder"));
+            for (name, kind) in loader::entries(&root.join(prefix))? {
+                let relative = format!("{prefix}{name}");
+                match kind {
+                    EntryKind::Directory => count += walk(root, &format!("{relative}/"), errors)?,
+                    EntryKind::Symlink => errors.push(format!(
+                        "{}: symlinks are not allowed in view directories",
+                        root.join(relative).display()
+                    )),
+                    EntryKind::File if name.ends_with(".blade.html") => {
+                        let result = (|| -> Result<(), ViewError> {
+                            let source = ConfinedLoader::read(root, &relative)?;
+                            if source.text.contains("RUST-BLADE-TODO") || source.text.contains("todo(") {
+                                return Err(helpers::fault("unresolved migration placeholder").into());
+                            }
+                            Program::compile(FileId(0), &source.text, &directives)?;
+                            Ok(())
+                        })();
+                        if let Err(error) = result {
+                            errors.push(format!("{}: {error}", root.join(relative).display()));
                         }
-                        Program::compile(FileId(0), &source.text, &directives)?;
-                        Ok(())
-                    });
-                    if let Err(error) = result {
-                        errors.push(format!("{}: {error}", item.path().display()));
+                        count += 1;
                     }
-                    count += 1;
+                    _ => {}
                 }
             }
             Ok(count)
@@ -301,7 +364,7 @@ impl ViewEngine {
         let mut count = 0;
         let mut errors = Vec::new();
         for root in &self.roots {
-            count += walk(&FilesystemLoader::new(root), root, "", &mut errors)?;
+            count += walk(root, "", &mut errors)?;
         }
         if !errors.is_empty() {
             errors.sort();

@@ -1,3 +1,4 @@
+@let(editor = supported_editor(editor ?? model.editor ?? ''))
 <div component="page-editor" class="page-editor page-editor-{{ php::echo(editor) }} flex-fill flex"
      option:page-editor:drafts-enabled="{{ if php::boolval(drafts_enabled) { 'true' } else { 'false' } }}"
      @if(php::boolval(config(context('config'), 'services.drawio')))
@@ -36,11 +37,6 @@
 
                     @if([editor].contains_strict(page_editor_type('WysiwygLexical')))
                         @include('pages.parts.wysiwyg-editor', { model })
-                    @endif
-
-                    {{--WYSIWYG Editor (TinyMCE - Deprecated)--}}
-                    @if([editor].contains_strict(page_editor_type('WysiwygTinymce')))
-                        @include('pages.parts.wysiwyg-editor-tinymce', { model })
                     @endif
 
                     {{--Markdown Editor--}}

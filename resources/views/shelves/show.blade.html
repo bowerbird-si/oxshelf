@@ -3,7 +3,7 @@
 @push('social-meta')
     <meta property="og:description" content="{{ php::echo(limit(shelf.description ?? '', 100, '...')) }}">
     @if(php::boolval(isset(shelf.cover_url)))
-        <meta property="og:image" content="{{ php::echo(shelf.cover_url) }}">
+        <meta property="og:image" content="{{ php::echo(external_url(context('app_url'), shelf.cover_url)) }}">
     @endif
 @endpush
 

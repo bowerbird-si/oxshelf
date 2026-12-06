@@ -11,7 +11,7 @@
     <div class="flex-3 px-m py-xs min-width-l">
         <div class="flex-container-row items-center gap-s">
             @if(php::boolval(revision.created_by))
-                <img class="avatar flex-none" height="30" width="30" src="{{ php::echo(url(context('app_url'), revision.created_by.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(revision.created_by.name) }}">
+                <img class="avatar flex-none" height="30" width="30" src="{{ php::echo(external_url(context('app_url'), revision.created_by.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(revision.created_by.name) }}">
             @endif
             <div>
                 @if(php::boolval(revision.created_by)) {{ php::echo(revision.created_by.name) }} @else {{ php::echo(trans('common.deleted_user')) }} @endif

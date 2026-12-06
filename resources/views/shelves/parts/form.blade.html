@@ -65,7 +65,7 @@
     <div refs="collapsible@content" class="collapse-content">
         <p class="small">{{ php::echo(trans('common.cover_image_description')) }}</p>
 
-        @include('form.image-picker', { default_image: url(context('app_url'), '/book_default_cover.png'), current_image: shelf?.cover_url ?? url(context('app_url'), '/book_default_cover.png'), name: 'image', image_class: 'cover' })
+        @include('form.image-picker', { default_image: '/book_default_cover.png', current_image: shelf?.cover_url ?? '/book_default_cover.png', name: 'image', image_class: 'cover' })
     </div>
 </div>
 

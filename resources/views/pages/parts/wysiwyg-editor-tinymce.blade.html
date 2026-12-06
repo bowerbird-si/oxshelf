@@ -1,21 +1,2 @@
-@push('head')
-    <script src="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'libs/tinymce/tinymce.min.js')) }}" nonce="{{ php::echo(csp_nonce) }}"></script>
-@endpush
-
-<div component="wysiwyg-editor-tinymce"
-     option:wysiwyg-editor-tinymce:language="{{ php::echo(locale.html_lang) }}"
-     option:wysiwyg-editor-tinymce:page-id="{{ php::echo(model.id ?? 0) }}"
-     option:wysiwyg-editor-tinymce:text-direction="{{ php::echo(locale.html_direction) }}"
-     option:wysiwyg-editor-tinymce:image-upload-error-text="{{ php::echo(trans('errors.image_upload_error')) }}"
-     option:wysiwyg-editor-tinymce:server-upload-limit-text="{{ php::echo(trans('errors.server_upload_limit')) }}"
-     class="flex-fill flex">
-
-    <textarea id="html-editor"  name="html" rows="5"
-          @if(errors.has('html')) class="text-neg" @endif>@if(isset(model) || php::boolval(old('html'))){{ php::echo(if php::boolval(old('html')) { old('html') } else { model.html }) }}@endif</textarea>
-</div>
-
-@if(errors.has('html'))
-    <div class="text-neg text-small">{{ php::echo(errors.first('html')) }}</div>
-@endif
-
-@include('form.editor-translations')
+{{-- Legacy view name retained for theme compatibility. M1 ships only Lexical and Markdown. --}}
+@include('pages.parts.wysiwyg-editor', { model })

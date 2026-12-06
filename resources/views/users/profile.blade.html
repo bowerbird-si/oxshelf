@@ -18,7 +18,7 @@
                     <div class="grid half v-center">
                         <div>
                             <div class="mr-m float left">
-                                <img class="avatar square huge" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
+                                <img class="avatar square huge" src="{{ php::echo(external_url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
                             </div>
                             <div>
                                 <h4 class="mt-md">{{ php::echo(user.name) }}</h4>

@@ -1,7 +1,7 @@
 <a href="{{ php::echo(url(context('app_url'), '/')) }}" data-shortcut="home_view" class="logo">
     @if(![setting(context('settings'), 'app-logo', '')].contains_strict('none'))
         <img class="logo-image"
-             src="{{ php::echo(if [setting(context('settings'), 'app-logo', '')].contains_strict('') { url(context('app_url'), '/logo.png') } else { url(context('app_url'), setting(context('settings'), 'app-logo', '')) }) }}"
+             src="{{ php::echo(if [setting(context('settings'), 'app-logo', '')].contains_strict('') { url(context('app_url'), '/logo.png') } else { external_url(context('app_url'), setting(context('settings'), 'app-logo', '')) }) }}"
              alt="{{ php::echo(if php::boolval(setting(context('settings'), 'app-name-header')) { '' } else { setting(context('settings'), 'app-name') }) }}">
     @endif
     @if (php::boolval(setting(context('settings'), 'app-name-header')))

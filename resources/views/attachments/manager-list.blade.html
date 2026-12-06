@@ -8,7 +8,7 @@
              class="card drag-card">
             <div class="handle">@icon('grip')</div>
             <div class="py-s">
-                <a href="{{ php::echo(entity_url(context('app_url'), attachment)) }}" target="_blank" rel="noopener">{{ php::echo(attachment.name) }}</a>
+                <a href="{{ php::echo(if php::boolval(attachment.external) { external_url(context('app_url'), attachment.url) } else { entity_url(context('app_url'), attachment) }) }}" target="_blank" rel="noopener">{{ php::echo(attachment.name) }}</a>
             </div>
             <div class="flex-fill justify-flex-end">
                 <button component="event-emit-select"

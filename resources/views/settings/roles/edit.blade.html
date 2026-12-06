@@ -32,7 +32,7 @@
                     @foreach(user in role.users)
                         <div class="user-list-item">
                             <div>
-                                <img class="avatar small" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
+                                <img class="avatar small" src="{{ php::echo(external_url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
                             </div>
                             <div>
                                 @if(php::boolval(user_can(context('permissions'), permission('UsersManage'))) || php::loose_eq(current_user(context('user')).id, user.id))

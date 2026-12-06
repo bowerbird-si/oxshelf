@@ -3,7 +3,7 @@
 </a>
 @foreach(user in users)
     <a href="#" class="flex-container-row items-center dropdown-search-item" data-id="{{ php::echo(user.id) }}">
-        <img class="avatar mr-m" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
+        <img class="avatar mr-m" src="{{ php::echo(external_url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
         <span>{{ php::echo(user.name) }}</span>
     </a>
 @endforeach

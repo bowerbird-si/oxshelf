@@ -11,7 +11,7 @@
 
             <div class="text-right">
                 @if(php::boolval(has_more_link))
-                    <a href="{{ php::echo(has_more_link) }}" class="button outline">{{ php::echo(trans('common.more')) }}</a>
+                    <a href="{{ php::echo(url(context('app_url'), has_more_link)) }}" class="button outline">{{ php::echo(trans('common.more')) }}</a>
                 @endif
             </div>
         </main>

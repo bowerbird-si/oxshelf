@@ -1,7 +1,7 @@
 {{--
 $user - User to display.
 --}}
-<a href="{{ php::echo(user.edit_url) }}" class="flex-container-row inline gap-s items-center">
-    <div class="flex-none"><img width="40" height="40" class="avatar block" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png'))}}" alt="{{ php::echo(user.name) }}"></div>
+<a href="{{ php::echo(url(context('app_url'), user.edit_url)) }}" class="flex-container-row inline gap-s items-center">
+    <div class="flex-none"><img width="40" height="40" class="avatar block" src="{{ php::echo(external_url(context('app_url'), user.avatar_url ?? '/user_avatar.png'))}}" alt="{{ php::echo(user.name) }}"></div>
     <div class="flex">{{ php::echo(user.name) }}</div>
 </a>

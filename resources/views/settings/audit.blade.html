@@ -28,11 +28,11 @@
                             class="input-base text-left">{{ php::echo(if php::boolval(php::offset_get(filters, 'event')) { php::offset_get(filters, 'event') } else { trans('settings.audit_event_filter_no_filter') }) }}</button>
                     <ul refs="dropdown@menu" class="dropdown-menu">
                         <li @if([php::offset_get(filters, 'event')].contains_strict('')) class="active" @endif><a
-                                    href="{{ php::echo(audit_filter_all_url) }}"
+                                    href="{{ php::echo(url(context('app_url'), audit_filter_all_url)) }}"
                                     class="text-item">{{ php::echo(trans('settings.audit_event_filter_no_filter')) }}</a></li>
                         @foreach(type in activity_types)
                             <li @if([type].contains_strict(php::offset_get(filters, 'event'))) class="active" @endif><a
-                                        href="{{ php::echo(php::offset_get(audit_filter_urls ?? {}, type)) }}"
+                                        href="{{ php::echo(url(context('app_url'), php::offset_get(audit_filter_urls ?? {}, type))) }}"
                                         class="text-item">{{ php::echo(type) }}</a></li>
                         @endforeach
                     </ul>

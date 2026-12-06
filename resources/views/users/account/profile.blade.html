@@ -50,7 +50,7 @@
                         <p class="text-small">{{ php::echo(trans('preferences.profile_avatar_desc')) }}</p>
                     </div>
                     <div>
-                        @include('form.image-picker', { resize_height: '512', resize_width: '512', show_remove: false, default_image: url(context('app_url'), '/user_avatar.png'), current_image: url(context('app_url'), current_user(context('user')).avatar_url ?? '/user_avatar.png'), current_id: current_user(context('user')).image_id, name: 'profile_image', image_class: 'avatar large' })
+                        @include('form.image-picker', { resize_height: '512', resize_width: '512', show_remove: false, default_image: '/user_avatar.png', current_image: current_user(context('user').avatar_url ?? '/user_avatar.png'), current_id: current_user(context('user')).image_id, name: 'profile_image', image_class: 'avatar large' })
                     </div>
                 </div>
 
@@ -74,7 +74,7 @@
                     <p class="text-small">{{ php::echo(trans('preferences.profile_admin_options_desc')) }}</p>
                 </div>
                 <div class="text-m-right">
-                    <a class="button outline" href="{{ php::echo(current_user(context('user')).edit_url) }}">{{ php::echo(trans('common.open')) }}</a>
+                    <a class="button outline" href="{{ php::echo(url(context('app_url'), current_user(context('user')).edit_url)) }}">{{ php::echo(trans('common.open')) }}</a>
                 </div>
             </div>
         </section>

@@ -12,7 +12,7 @@
         <div class="flex-container-row wrap items-center gap-x-xs">
             @if (php::boolval(comment.created_by))
                 <div>
-                    <img width="50" src="{{ php::echo(url(context('app_url'), comment.created_by.avatar_url ?? '/user_avatar.png')) }}" class="avatar block mr-xs"
+                    <img width="50" src="{{ php::echo(external_url(context('app_url'), comment.created_by.avatar_url ?? '/user_avatar.png')) }}" class="avatar block mr-xs"
                          alt="{{ php::echo(comment.created_by.name) }}">
                 </div>
             @endif

@@ -9,7 +9,7 @@
 @push('social-meta')
     <meta property="og:description" content="{{ php::echo(limit(book.description ?? '', 100, '...')) }}">
     @if(php::boolval(isset(book.cover_url)))
-        <meta property="og:image" content="{{ php::echo(book.cover_url) }}">
+        <meta property="og:image" content="{{ php::echo(external_url(context('app_url'), book.cover_url)) }}">
     @endif
 @endpush
 

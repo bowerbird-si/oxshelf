@@ -11,7 +11,7 @@ $comments - CommentTree
         @foreach(branch in comments.active)
             @include('comments.comment-branch', { branch, read_only: true })
         @endforeach
-        @if(php::boolval(is_empty(comments)))
+        @if(php::boolval(is_empty(comments.active)))
             <p class="italic text-muted">{{ php::echo(trans('entities.comment_none')) }}</p>
         @endif
         @if(comments.archived_thread_count > 0)

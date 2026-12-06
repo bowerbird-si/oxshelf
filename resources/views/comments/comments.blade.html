@@ -22,7 +22,7 @@
                     refs="page-comments@archived-tab"
                     aria-selected="false">{{ php::echo(trans_choice('entities.comment_archived_count', comment_tree.archived.len())) }}</button>
         </div>
-        @if (php::boolval(is_empty(comment_tree)) && php::boolval(user_can(context('permissions'), permission('CommentCreateAll'))))
+        @if (php::boolval(is_empty(comment_tree.active)) && php::boolval(user_can(context('permissions'), permission('CommentCreateAll'))))
             <div refs="page-comments@add-button-container" class="ml-m flex-container-row" >
                 <button type="button"
                         refs="page-comments@add-comment-button"
@@ -47,7 +47,7 @@
 
         @if(php::boolval(user_can(context('permissions'), permission('CommentCreateAll'))))
             @include('comments.create')
-            @if (!php::boolval(is_empty(comment_tree)))
+            @if (!php::boolval(is_empty(comment_tree.active)))
                 <div refs="page-comments@addButtonContainer" class="ml-m flex-container-row">
                     <button type="button"
                             refs="page-comments@add-comment-button"
