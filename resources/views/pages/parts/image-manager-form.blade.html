@@ -109,7 +109,7 @@
         @if(isset(image.page) && user_can(context('permissions'), 'page-view', image.page))
             <div>
                 @icon('page')
-                {!! trusted_html(trans('components.image_uploaded_to', { pageLink: '<a class="text-page" href="' + e(entity_url(context('app_url'), page)) + '" target="_blank">' + e(page.name) + '</a>' })) !!}
+                {!! trusted_html(trans('components.image_uploaded_to', { pageLink: format('<a class="text-page" href="{}" target="_blank">{}</a>', e(entity_url(context('app_url'), page)), e(page.name)) })) !!}
             </div>
         @endif
     </div>

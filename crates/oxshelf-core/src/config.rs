@@ -21,6 +21,38 @@ pub enum ConfigError {
     Prefix(#[from] InvalidPrefix),
 }
 
+/// Effective disk chosen by the BookStack storage environment settings.
+///
+/// ```
+/// use oxshelf_core::config::{OxShelfConfig, StorageMode};
+/// let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local_secure")])?;
+/// assert_eq!(config.image_storage(), StorageMode::LocalSecure);
+/// # Ok::<(), oxshelf_core::config::ConfigError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageMode {
+    /// Public local image files. Attachments are always private.
+    Local,
+    /// Local images gated by the application's public access setting.
+    LocalSecure,
+    /// Local images additionally gated by their owning entity.
+    LocalSecureRestricted,
+    /// S3-compatible object storage.
+    S3,
+}
+
+impl StorageMode {
+    fn parse(value: &str, key: &'static str) -> Result<Self, ConfigError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "local_secure" => Ok(Self::LocalSecure),
+            "local_secure_restricted" => Ok(Self::LocalSecureRestricted),
+            "s3" => Ok(Self::S3),
+            _ => Err(ConfigError::Invalid(key)),
+        }
+    }
+}
+
 /// Parsed OxShelf configuration. Debug output redacts environment settings.
 ///
 /// ```
@@ -38,6 +70,8 @@ pub struct OxShelfConfig {
     db_port: u16,
     file_upload_limit_bytes: u64,
     upload_spool_limit_bytes: u64,
+    image_storage: StorageMode,
+    attachment_storage: StorageMode,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -108,6 +142,14 @@ impl OxShelfConfig {
         if file_upload_limit_bytes > upload_spool_limit_bytes {
             return Err(ConfigError::Invalid("FILE_UPLOAD_SIZE_LIMIT"));
         }
+        let storage = get("STORAGE_TYPE").unwrap_or("local");
+        StorageMode::parse(storage, "STORAGE_TYPE")?;
+        let image_storage =
+            StorageMode::parse(get("STORAGE_IMAGE_TYPE").unwrap_or(storage), "STORAGE_IMAGE_TYPE")?;
+        let attachment_storage = StorageMode::parse(
+            get("STORAGE_ATTACHMENT_TYPE").unwrap_or(storage),
+            "STORAGE_ATTACHMENT_TYPE",
+        )?;
         Ok(Self {
             values,
             app_url,
@@ -117,6 +159,8 @@ impl OxShelfConfig {
             db_port,
             file_upload_limit_bytes,
             upload_spool_limit_bytes,
+            image_storage,
+            attachment_storage,
         })
     }
 
@@ -171,6 +215,16 @@ impl OxShelfConfig {
     /// ```
     pub fn upload_spool_limit_bytes(&self) -> u64 {
         self.upload_spool_limit_bytes
+    }
+
+    /// The effective image disk after applying the `STORAGE_TYPE` fallback.
+    pub fn image_storage(&self) -> StorageMode {
+        self.image_storage
+    }
+
+    /// The effective attachment disk after applying the `STORAGE_TYPE` fallback.
+    pub fn attachment_storage(&self) -> StorageMode {
+        self.attachment_storage
     }
 
     /// Builds an absolute application URL from unescaped path segments.

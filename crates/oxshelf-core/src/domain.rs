@@ -16,6 +16,9 @@ pub enum DomainError {
     /// Storage failure.
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
+    /// Media storage operation failed.
+    #[error("media storage operation failed")]
+    Storage,
     /// No matching record, or a record not visible to the caller.
     #[error("record not found")]
     NotFound,

@@ -3,10 +3,12 @@
 #![deny(missing_docs)]
 
 pub mod config;
+pub mod media;
 pub mod models;
 pub mod repository;
 pub mod schema;
 
+pub mod attachments;
 pub mod auth;
 pub mod collaboration;
 pub mod entities;

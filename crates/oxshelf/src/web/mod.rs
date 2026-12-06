@@ -63,6 +63,7 @@ pub struct WebApp {
     services: Services,
     views: ViewEngine,
     public: PathBuf,
+    media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
     locks: [tokio::sync::Mutex<()>; 64],
     session_io: Arc<tokio::sync::RwLock<()>>,
@@ -110,7 +111,10 @@ impl WebApp {
                 "FILE_UPLOAD_SIZE_LIMIT exceeds OXSHELF_UPLOAD_SPOOL_LIMIT_MIB",
             )
         })?;
+        let media_storage = oxshelf_core::media::MediaStorage::new(&config, root)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
+            media_storage,
             repo: repo
                 .with_auth_options(&config)
                 .with_content_options(ContentOptions::from_config(&config)),
@@ -278,10 +282,9 @@ struct WebRequest<'a> {
     form: Fields,
     // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
-    #[expect(dead_code)]
     files: Vec<UploadedFile>,
-    #[expect(dead_code)]
-    upload_permit: Option<UploadPermit>,
+    _upload_permit: Option<UploadPermit>,
+    headers: &'a HeaderMap,
     query: QueryParams,
     method: Method,
 }
@@ -762,7 +765,8 @@ async fn dynamic(
         form: parsed.form,
         json_body: parsed.json_body,
         files: parsed.files,
-        upload_permit: parsed.upload_permit,
+        _upload_permit: parsed.upload_permit,
+        headers: &parts.headers,
         query,
         method,
     };
@@ -821,6 +825,12 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         Some(&("login" | "logout" | "register" | "password"))
     ) {
         return auth::dispatch(req, segments).await;
+    }
+    // Public disks and system logos are available even on a private wiki.
+    if matches!(segments, ["uploads", "images", ..]) {
+        return m2::dispatch(req, segments)
+            .await
+            .unwrap_or_else(|| Err(missing()));
     }
     if req.actor.is_none() {
         if ajax {

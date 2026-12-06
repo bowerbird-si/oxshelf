@@ -35,8 +35,13 @@ oxshelf-mail = { path = "../oxshelf-mail", version = "0.1.0" }
 oxshelf-views = { path = "../oxshelf-views", version = "0.1.0" }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tempfile.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
+hex = "0.4"
+hmac = "0.13"
+sha2 = "0.11"
+laravel-rust-image = "0.1"
 futures-util = "0.3"
 bcrypt = "0.19"
 tower = { version = "0.5", features = ["util"] }

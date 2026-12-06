@@ -1,0 +1,493 @@
+use std::collections::HashSet;
+
+use serde::Serialize;
+use sqlx::{AssertSqlSafe, MySqlConnection};
+use tokio::fs::File;
+use url::Url;
+
+use crate::{
+    DomainError, DomainResult,
+    auth::UserContext,
+    media::{
+        MediaStorage, StoredObject, owns,
+        storage::{Disk, nonce, upload_folder},
+    },
+    models::{Entity, EntityKey, EntityType},
+    permissions::{Permission, PermissionApplicator},
+    repository::Repository,
+};
+
+const SELECT: &str = "id,name,path,extension,uploaded_to,external,`order`,created_by,updated_by,DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s') AS created_at,DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_at";
+
+/// Attachment metadata. JSON deliberately omits the private storage path.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct Attachment {
+    /// Attachment ID.
+    pub id: u32,
+    /// Display name.
+    pub name: String,
+    path: String,
+    /// Client filename extension.
+    pub extension: String,
+    /// Owning page.
+    pub uploaded_to: u64,
+    /// Whether the path is an external link instead of a stored object.
+    pub external: bool,
+    /// Order within the owning page.
+    pub order: i32,
+    /// Uploading user.
+    pub created_by: Option<u32>,
+    updated_by: Option<u32>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+impl Attachment {
+    /// Returns a sanitized external link for editing, or `None` for files or unsafe old data.
+    pub fn external_url(&self) -> Option<Url> {
+        self.external.then(|| safe_link(&self.path).ok()).flatten()
+    }
+
+    /// Download name, retaining the original extension after an extensionless rename.
+    pub fn file_name(&self) -> String {
+        if self.extension.is_empty() || self.name.contains('.') {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.name, self.extension)
+        }
+    }
+}
+
+/// A streamed request-owned attachment file.
+pub struct AttachmentUpload {
+    /// Filename supplied by the multipart part.
+    pub name: String,
+    /// Temporary file, positioned at offset zero.
+    pub file: File,
+    /// Exact length of the temporary file.
+    pub len: u64,
+}
+
+/// Resolved result for GET or HEAD of a visible attachment.
+pub enum AttachmentDownload {
+    /// Redirect to a validated URL. No external fetch is made.
+    Link(Url),
+    /// Send a file from private storage.
+    File {
+        /// Download filename.
+        name: String,
+        /// Opened object with representation metadata.
+        object: StoredObject,
+    },
+}
+
+/// Attachment operations sharing the BookStack page and permission model.
+///
+/// ```
+/// # fn example(repo: &oxshelf_core::repository::Repository, disks: &oxshelf_core::media::MediaStorage) {
+/// let _attachments = oxshelf_core::attachments::AttachmentService::new(repo, disks);
+/// # }
+/// ```
+pub struct AttachmentService<'a> {
+    repo: &'a Repository,
+    disks: &'a MediaStorage,
+}
+
+impl<'a> AttachmentService<'a> {
+    /// Constructs the attachment service.
+    pub fn new(repo: &'a Repository, disks: &'a MediaStorage) -> Self {
+        Self { repo, disks }
+    }
+
+    async fn row(&self, db: &mut MySqlConnection, id: u32, lock: bool) -> DomainResult<Attachment> {
+        let table = self.repo.prefix.table("attachments");
+        let suffix = if lock { " FOR UPDATE" } else { "" };
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {table} WHERE id=?{suffix}"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(DomainError::NotFound)
+    }
+
+    async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
+        let page = self
+            .repo
+            .visible_entity(actor, EntityKey::new(id, EntityType::Page))
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        if update
+            && !PermissionApplicator::new(self.repo, actor)
+                .check_ownable_user_access(&page, Permission::Update)
+                .await?
+        {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(page)
+    }
+
+    /// Checks the owning page's Update action for attachment edit controls.
+    pub async fn can_edit_page(&self, actor: &UserContext, page: u64) -> DomainResult<bool> {
+        match self.page(actor, page, true).await {
+            Ok(_) => Ok(true),
+            Err(DomainError::Forbidden) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns whether the actor can update attachment metadata, independent of page permissions.
+    pub fn can_update(&self, actor: &UserContext, row: &Attachment) -> bool {
+        owns(
+            actor,
+            row.created_by,
+            Permission::AttachmentUpdateOwn,
+            Permission::AttachmentUpdateAll,
+        )
+    }
+
+    /// Returns whether the actor has delete permission for the attachment.
+    pub fn can_delete(&self, actor: &UserContext, row: &Attachment) -> bool {
+        owns(
+            actor,
+            row.created_by,
+            Permission::AttachmentDeleteOwn,
+            Permission::AttachmentDeleteAll,
+        )
+    }
+
+    /// Returns a visible page's ordered attachments.
+    pub async fn list(&self, actor: &UserContext, page: u64) -> DomainResult<Vec<Attachment>> {
+        self.page(actor, page, false).await?;
+        let table = self.repo.prefix.table("attachments");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {table} WHERE uploaded_to=? ORDER BY `order`,id"
+        )))
+        .bind(page)
+        .fetch_all(&self.repo.pool)
+        .await?)
+    }
+
+    /// Opens a visible attachment or resolves its external URL without fetching it.
+    pub async fn download(&self, actor: &UserContext, id: u32) -> DomainResult<AttachmentDownload> {
+        let row = self.row(&mut *self.repo.pool.acquire().await?, id, false).await?;
+        self.page(actor, row.uploaded_to, false).await?;
+        if row.external {
+            Ok(AttachmentDownload::Link(
+                row.external_url().ok_or(DomainError::NotFound)?,
+            ))
+        } else {
+            let object = self.disks.open(Disk::Attachment, &row.path).await?;
+            Ok(AttachmentDownload::File {
+                name: row.file_name(),
+                object,
+            })
+        }
+    }
+
+    /// Gets metadata for the edit form after checking all edit permissions.
+    pub async fn editable(&self, actor: &UserContext, id: u32) -> DomainResult<Attachment> {
+        let row = self.row(&mut *self.repo.pool.acquire().await?, id, false).await?;
+        self.check_edit(actor, &row).await?;
+        Ok(row)
+    }
+
+    async fn check_edit(&self, actor: &UserContext, row: &Attachment) -> DomainResult<()> {
+        self.page(actor, row.uploaded_to, true).await?;
+        if self.can_update(actor, row) {
+            Ok(())
+        } else {
+            Err(DomainError::Forbidden)
+        }
+    }
+
+    /// Uploads a new attachment using the private disk and BookStack key structure.
+    pub async fn upload(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        input: AttachmentUpload,
+    ) -> DomainResult<Attachment> {
+        actor.require(Permission::AttachmentCreateAll)?;
+        self.page(actor, page, true).await?;
+        let (name, ext, path) = self.store(input).await?;
+        match self.insert(actor, page, &name, &path, &ext, false).await {
+            Ok(record) => Ok(record),
+            Err(error) => {
+                let _ = self.disks.delete(Disk::Attachment, &path).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Creates an external link attachment.
+    pub async fn link(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        name: &str,
+        link: &str,
+    ) -> DomainResult<Attachment> {
+        actor.require(Permission::AttachmentCreateAll)?;
+        self.page(actor, page, true).await?;
+        let link = safe_link(link)?;
+        self.insert(actor, page, name_field(name)?, link.as_str(), "", true)
+            .await
+    }
+
+    async fn insert(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        name: &str,
+        path: &str,
+        extension: &str,
+        external: bool,
+    ) -> DomainResult<Attachment> {
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo
+            .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
+            .await?;
+        let table = self.repo.prefix.table("attachments");
+        let order = sqlx::query_scalar::<_, Option<i32>>(AssertSqlSafe(format!(
+            "SELECT MAX(`order`) FROM {table} WHERE uploaded_to=?"
+        )))
+        .bind(page)
+        .fetch_one(&mut *tx)
+        .await?
+        .unwrap_or(0i32);
+        let order = order
+            .checked_add(1)
+            .ok_or(DomainError::Invalid("too many attachments on this page"))?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,`order`,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
+        ))).bind(name).bind(path).bind(extension).bind(external).bind(page)
+            .bind(actor.id()).bind(actor.id()).bind(order).execute(&mut *tx).await?;
+        let row = self.row(&mut tx, result.last_insert_id() as u32, false).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Replaces the content of an existing attachment, preserving the ID and sort order.
+    /// BookStack's replace action requires update-own/all in addition to page Update.
+    pub async fn replace(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        input: AttachmentUpload,
+    ) -> DomainResult<Attachment> {
+        actor.require(Permission::AttachmentCreateAll)?;
+        // The parent and creator are immutable for this attachment ID.
+        self.editable(actor, id).await?;
+        let mut tx = self.repo.pool.begin().await?;
+        let row = self.row(&mut tx, id, true).await?;
+        let (name, ext, path) = self.store(input).await?;
+        let replacement = async {
+            self.update_row(&mut tx, &row, actor, &name, Some((&path, &ext, false)))
+                .await?;
+            let out = self.row(&mut tx, id, false).await?;
+            tx.commit().await?;
+            Ok(out)
+        }
+        .await;
+        if replacement.is_err() {
+            let _ = self.disks.delete(Disk::Attachment, &path).await;
+        } else if !row.external {
+            self.disks.delete(Disk::Attachment, &row.path).await?;
+        }
+        replacement
+    }
+
+    /// Updates display details or converts the attachment into an external link.
+    pub async fn update(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        name: &str,
+        link: Option<&str>,
+    ) -> DomainResult<Attachment> {
+        let name = name_field(name)?;
+        let link = link.map(safe_link).transpose()?;
+        // The parent and creator are immutable for this attachment ID.
+        self.editable(actor, id).await?;
+        let mut tx = self.repo.pool.begin().await?;
+        let row = self.row(&mut tx, id, true).await?;
+        self.update_row(
+            &mut tx,
+            &row,
+            actor,
+            name,
+            link.as_ref().map(|link| (link.as_str(), "", true)),
+        )
+        .await?;
+        let out = self.row(&mut tx, id, false).await?;
+        tx.commit().await?;
+        if link.is_some() && !row.external {
+            self.disks.delete(Disk::Attachment, &row.path).await?;
+        }
+        Ok(out)
+    }
+
+    async fn update_row(
+        &self,
+        db: &mut MySqlConnection,
+        row: &Attachment,
+        actor: &UserContext,
+        name: &str,
+        replacement: Option<(&str, &str, bool)>,
+    ) -> DomainResult<()> {
+        let (path, ext, external) = replacement.unwrap_or((&row.path, &row.extension, row.external));
+        let table = self.repo.prefix.table("attachments");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=?,path=?,extension=?,external=?,updated_by=?,updated_at=NOW() WHERE id=?"
+        )))
+        .bind(name)
+        .bind(path)
+        .bind(ext)
+        .bind(external)
+        .bind(actor.id())
+        .bind(row.id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Changes attachment ordering atomically. All supplied entries must be on
+    /// the specified page and editable by the actor.
+    pub async fn sort(&self, actor: &UserContext, page: u64, order: &[u32]) -> DomainResult<()> {
+        self.page(actor, page, true).await?;
+        if order.len() > 4096 || order.is_empty() || order.iter().collect::<HashSet<_>>().len() != order.len()
+        {
+            return Err(DomainError::Invalid("invalid attachment order"));
+        }
+        let table = self.repo.prefix.table("attachments");
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo
+            .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
+            .await?;
+        for (position, id) in order.iter().copied().enumerate() {
+            let row = self.row(&mut tx, id, true).await?;
+            if row.uploaded_to != page {
+                return Err(DomainError::NotFound);
+            }
+            if !self.can_update(actor, &row) {
+                return Err(DomainError::Forbidden);
+            }
+            sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET `order`=? WHERE id=?")))
+                .bind(position as i32)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Deletes an attachment visible to the actor, checking delete-own/all separately.
+    pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
+        let row = self.row(&mut *self.repo.pool.acquire().await?, id, false).await?;
+        self.page(actor, row.uploaded_to, false).await?;
+        if !self.can_delete(actor, &row) {
+            return Err(DomainError::Forbidden);
+        }
+        let mut tx = self.repo.pool.begin().await?;
+        let row = self.row(&mut tx, id, true).await?;
+        if !row.external {
+            self.disks.delete(Disk::Attachment, &row.path).await?;
+        }
+        let table = self.repo.prefix.table("attachments");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn store(&self, input: AttachmentUpload) -> DomainResult<(String, String, String)> {
+        let name = name_field(&input.name)?.to_owned();
+        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        if ext.chars().count() > 20 {
+            return Err(DomainError::Invalid("attachment filename extension is too long"));
+        }
+        let nonce = nonce(16);
+        let suffix: String = ext
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let suffix = if suffix.is_empty() {
+            String::new()
+        } else {
+            format!("-{suffix}")
+        };
+        let path = format!("{}/{}{}", upload_folder("uploads/files", true), nonce, suffix);
+        self.disks
+            .put(
+                Disk::Attachment,
+                &path,
+                input.file,
+                input.len,
+                "application/octet-stream",
+            )
+            .await?;
+        let ext = ext.to_owned();
+        Ok((name, ext, path))
+    }
+}
+
+fn name_field(value: &str) -> DomainResult<&str> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().count() > 191
+        || value.chars().any(char::is_control)
+        || value.contains(['/', '\\'])
+    {
+        return Err(DomainError::Invalid("invalid attachment name"));
+    }
+    Ok(value)
+}
+
+fn safe_link(value: &str) -> DomainResult<Url> {
+    let invalid = DomainError::Invalid("attachment link must use http or https");
+    if value.len() > 2000 || value.contains('\\') || value.chars().any(char::is_control) {
+        return Err(invalid);
+    }
+    let url = Url::parse(value.trim()).map_err(|_| DomainError::Invalid("invalid attachment link"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid);
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_cannot_use_active_schemes_or_bypass_the_parser() {
+        for url in [
+            "javascript:alert(1)",
+            "vbscript:bad",
+            "data:text/html,hi",
+            "file:///etc/hosts",
+            "javas\tcript:bad",
+            "https:\\evil.test",
+            "//example.test",
+            "https://user@evil.test",
+        ] {
+            assert!(safe_link(url).is_err(), "{url:?}");
+        }
+        assert!(safe_link("https://example.test/a?b=c#d").is_ok());
+    }
+}
