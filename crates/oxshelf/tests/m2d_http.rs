@@ -375,6 +375,30 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
         browser.get(&format!("{path}/edit")).await?.status(StatusCode::OK);
         let purified = browser.send(Some(ADMIN), Method::GET, &ajax, None).await?.value()?;
         assert!(!purified["html"].as_str().unwrap_or_default().contains("legacy source"));
+        // Even with non-empty published Markdown, AJAX discard filters stored HTML directly
+        // instead of regenerating HTML from Markdown.
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {} SET html=?,markdown=? WHERE page_id=?",
+            f.table("entity_page_data")
+        )))
+        .bind("<p>Stored published HTML</p><input value=\"legacy source\" type=\"text\">")
+        .bind("## Markdown that must not replace stored HTML")
+        .bind(page.key.id)
+        .execute(&f.pool)
+        .await?;
+        let mixed = browser.send(Some(ADMIN), Method::GET, &ajax, None).await?.value()?;
+        assert!(mixed["html"].as_str().unwrap_or_default().contains("Stored published HTML"));
+        assert!(!mixed["html"].as_str().unwrap_or_default().contains("legacy source"));
+        assert!(!mixed["html"].as_str().unwrap_or_default().contains("Markdown that must not replace"));
+        assert_eq!(mixed["markdown"], "## Markdown that must not replace stored HTML");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {} SET html=?,markdown='' WHERE page_id=?",
+            f.table("entity_page_data")
+        )))
+        .bind(raw)
+        .bind(page.key.id)
+        .execute(&f.pool)
+        .await?;
         assert_eq!(browser.get(&format!("{ajax}?editor=markdown-stable")).await?.value()?["html"], raw);
         assert_eq!(f.repo.page(page.key.id).await?.ok_or("missing page")?.html, raw);
         Ok(())

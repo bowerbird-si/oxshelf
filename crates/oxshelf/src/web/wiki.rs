@@ -1298,7 +1298,16 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
         .map(|(_, value)| value.as_str());
     let fallback = referring_editor(req).unwrap_or(session_override);
     let (editor, _) = editor(req, &page.editor, fallback);
-    let (html, markdown) = editor_content(actor, editor, None, entity.updated_by, page.html, page.markdown)?;
+    let html = if editor != Editor::Markdown
+        && entity
+            .updated_by
+            .is_some_and(|updated_by| updated_by != actor.id())
+    {
+        ContentOptions::default().prepare(&page.html)?.1
+    } else {
+        page.html
+    };
+    let markdown = page.markdown;
     let timestamp = |value: Option<time::OffsetDateTime>| {
         value.and_then(|time| time.format(&time::format_description::well_known::Rfc3339).ok())
     };
