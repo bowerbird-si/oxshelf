@@ -65,29 +65,25 @@ fn valid_internal(path: &str) -> bool {
 }
 
 fn url(base: &str, path: &str) -> String {
-    // APP_URL is trusted controller configuration. Invalid projections fall back
-    // to the mount root, never to an empty (current-document) form action.
-    let base = base.trim_end_matches('/');
-    if !valid_internal(path) {
-        return format!("{base}/");
-    }
-    let mount = url::Url::parse(base).ok().map_or_else(
-        || base.to_owned(),
-        |absolute| absolute.path().trim_end_matches('/').to_owned(),
-    );
-    let (route, tail) = split_url_tail(path);
-    let route = route.trim_start_matches('/');
-    let route = if mount.is_empty() {
-        route
+    // Use only the mount path from APP_URL for same-origin links.
+    let absolute = url::Url::parse(base).ok().filter(url::Url::has_host);
+    let mount = absolute
+        .as_ref()
+        .map_or(base, url::Url::path)
+        .trim_end_matches('/');
+    let mount = if mount.starts_with('/') && valid_internal(mount) {
+        mount
     } else {
-        let prefix = mount.trim_start_matches('/');
-        match route.strip_prefix(prefix) {
-            Some("") => "",
-            Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/'),
-            _ => route,
-        }
+        ""
     };
-    let mut result = format!("{base}/");
+    if !valid_internal(path) {
+        // Never fall back to an empty (current-document) form action.
+        return format!("{mount}/");
+    }
+    let (route, tail) = split_url_tail(path);
+    // The route is application-relative even if its first segments match the mount.
+    let route = route.trim_start_matches('/');
+    let mut result = format!("{mount}/");
     let mut segments = route.split('/').filter(|part| !part.is_empty()).peekable();
     while let Some(segment) = segments.next() {
         result.push_str(segment);
@@ -123,7 +119,9 @@ fn asset(base: &str, version: &str, path: &str) -> String {
     let version = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("version", version)
         .finish();
-    format!("{path}?{version}")
+    let (query, fragment) = path.split_at(path.find('#').unwrap_or(path.len()));
+    let separator = if query.contains('?') { '&' } else { '?' };
+    format!("{query}{separator}{version}{fragment}")
 }
 
 fn int(value: &Value<'_>) -> Option<i64> {
@@ -423,12 +421,16 @@ pub(crate) fn register<L: Loader>(
 
 #[cfg(test)]
 mod tests {
-    use super::{external_url, url};
+    use super::{asset, external_url, url};
 
     #[test]
     fn internal_urls_confine_paths_to_the_configured_mount() {
-        for base in ["", "/", "/kb", "https://app.example.test/kb/"] {
-            let mount = base.trim_end_matches('/');
+        for (base, mount) in [
+            ("", ""),
+            ("/", ""),
+            ("/kb", "/kb"),
+            ("https://app.example.test/kb/", "/kb"),
+        ] {
             for invalid in [
                 "https://evil.test/",
                 "http://evil.test/",
@@ -452,13 +454,34 @@ mod tests {
                 format!("{mount}/books/guide/?next=%2F%2Fexample.test#title")
             );
         }
-        assert_eq!(url("/kb", "/kb/books"), "/kb/books");
-        assert_eq!(url("/kb", "/kb?x=3"), "/kb/?x=3");
+        assert_eq!(url("/kb", "/kb/books"), "/kb/kb/books");
+        assert_eq!(url("/kb", "/kb?x=3"), "/kb/kb?x=3");
         assert_eq!(url("/kb", "/kb2"), "/kb/kb2");
-        assert_eq!(
-            url("https://app.example.test/kb", "/kb/books"),
-            "https://app.example.test/kb/books"
-        );
+        assert_eq!(url("https://app.example.test/kb", "/kb/books"), "/kb/kb/books");
+        assert_eq!(url("http://localhost//example.test", "/books"), "/books");
+    }
+
+    #[test]
+    fn route_matching_the_mount_is_not_stripped() {
+        assert_eq!(url("http://localhost/books", "/books"), "/books/books");
+    }
+
+    #[test]
+    fn versioned_asset_preserves_query_and_fragment() {
+        for (path, expected) in [
+            ("dist/styles.css", "/dist/styles.css?version=v26.09.3"),
+            (
+                "dist/styles.css?theme=dark",
+                "/dist/styles.css?theme=dark&version=v26.09.3",
+            ),
+            ("dist/styles.css#print", "/dist/styles.css?version=v26.09.3#print"),
+            (
+                "dist/styles.css?theme=dark#print",
+                "/dist/styles.css?theme=dark&version=v26.09.3#print",
+            ),
+        ] {
+            assert_eq!(asset("", "v26.09.3", path), expected);
+        }
     }
 
     #[test]

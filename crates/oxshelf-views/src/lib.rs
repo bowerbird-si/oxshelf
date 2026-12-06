@@ -72,7 +72,7 @@ impl From<Map<String, Json>> for OldInput {
 #[derive(Clone)]
 pub struct RenderRequestContext {
     /// Canonical APP_URL including any mount path, or a root-relative mount path.
-    /// For example, `"/kb"` keeps links on the current origin.
+    /// Internal links use only the mount path and stay on the current origin.
     pub app_url: String,
     /// Current root-relative URL for canonical and return links, for example `"/kb/books"`.
     pub current_url: String,

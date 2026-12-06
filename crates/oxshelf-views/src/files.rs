@@ -41,9 +41,8 @@ pub(crate) fn safe_parts(path: &str) -> bool {
             && part != "."
             && part != ".."
             && part
-                .as_bytes()
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
     })
 }
 
@@ -142,6 +141,9 @@ pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
 /// assert!(oxshelf_views::resolve_public_asset("public", "../secret.js").is_err());
 /// ```
 pub fn resolve_public_asset(public_root: impl AsRef<Path>, rel_path: &str) -> io::Result<PublicAsset> {
+    if !rel_path.is_ascii() {
+        return Err(invalid_path());
+    }
     let content_type = match Path::new(rel_path).extension().and_then(|ext| ext.to_str()) {
         Some("js") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",

@@ -358,11 +358,7 @@ fn page_edit_action_cannot_leave_the_mount() -> Result<(), oxshelf_views::ViewEr
     use serde_json::json;
 
     let engine = ViewEngine::new(root(), None)?;
-    for (app_url, mount) in [
-        ("/", ""),
-        ("/kb", "/kb"),
-        ("https://app.example.test/kb", "https://app.example.test/kb"),
-    ] {
+    for (app_url, mount) in [("/", ""), ("/kb", "/kb"), ("https://app.example.test/kb", "/kb")] {
         let request = RenderRequestContext {
             app_url: app_url.into(),
             ..Default::default()
@@ -392,6 +388,25 @@ fn page_edit_action_cannot_leave_the_mount() -> Result<(), oxshelf_views::ViewEr
 }
 
 #[test]
+fn header_books_link_keeps_route_when_mount_is_books() -> Result<(), oxshelf_views::ViewError> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let request = RenderRequestContext {
+        app_url: "http://localhost/books".into(),
+        settings: [("app-public".into(), json!(true))].into_iter().collect(),
+        ..Default::default()
+    };
+    let html = engine.render("layouts.parts.header-links", json!({}), &request)?;
+    assert!(
+        html.contains(r#"href="/books/books" data-shortcut="books_view""#),
+        "{html}"
+    );
+    Ok(())
+}
+
+#[test]
 fn projected_links_respect_root_and_subdirectory_mounts() -> Result<(), oxshelf_views::ViewError> {
     use oxshelf_views::RenderRequestContext;
     use serde_json::json;
@@ -415,7 +430,7 @@ fn projected_links_respect_root_and_subdirectory_mounts() -> Result<(), oxshelf_
         let features = engine.render(
             "settings.categories.features",
             json!({"category": "features", "version": "0.1.0", "guest_user": {
-                "edit_url": format!("{base}/settings/users/8")
+                "edit_url": "/settings/users/8"
             }}),
             &request,
         )?;
@@ -425,7 +440,7 @@ fn projected_links_respect_root_and_subdirectory_mounts() -> Result<(), oxshelf_
             json!({"tag": {
                 "name": "team", "value": "engineering", "highlight_name": false, "highlight_value": false,
                 "name_url": "/tags?name=team",
-                "value_url": format!("{base}/tags?name=team&value=engineering")
+                "value_url": "/tags?name=team&value=engineering"
             }}),
             &request,
         )?;
@@ -494,6 +509,35 @@ fn editors_only_offer_supported_choices_and_legacy_pages_render_lexical()
     assert!(markdown.contains(r#"component="markdown-editor""#));
     assert!(markdown.contains("?editor=wysiwyg2024"));
     assert!(!markdown.contains(r#"?editor=wysiwyg""#));
+    Ok(())
+}
+
+#[test]
+fn unicode_theme_views_compile_and_render() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+    use std::fs;
+
+    let theme = tempfile::tempdir()?;
+    let views = theme.path().join("views");
+    fs::create_dir(&views)?;
+    let template = views.join("café.blade.html");
+    fs::write(&template, "<p>Café</p>")?;
+
+    let engine = ViewEngine::new(root(), Some(theme.path()))?;
+    let base_count = ViewEngine::new(root(), None)?.compile_all()?;
+    assert_eq!(engine.compile_all()?, base_count + 1);
+    let request = RenderRequestContext::default();
+    assert_eq!(engine.render("café", json!({}), &request)?, "<p>Café</p>");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&template, views.join("café-lié.blade.html"))?;
+        assert!(engine.render("café-lié", json!({}), &request).is_err());
+        assert!(
+            matches!(engine.compile_all(), Err(oxshelf_views::ViewError::Compile(msg)) if msg.contains("symlinks are not allowed"))
+        );
+    }
     Ok(())
 }
 

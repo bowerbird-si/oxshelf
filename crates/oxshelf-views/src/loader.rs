@@ -16,8 +16,8 @@ pub(crate) struct ConfinedLoader {
 fn segment(name: &str) -> bool {
     !name.is_empty()
         && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
 impl ConfinedLoader {
