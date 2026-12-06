@@ -1,0 +1,330 @@
+//! User administration and membership invariants.
+
+use crate::{
+    DomainError, DomainResult,
+    auth::{UserContext, hash_in_background},
+    entities::SlugGenerator,
+    models::User,
+    permissions::{JointPermissionBuilder, Permission},
+    repository::Repository,
+};
+use sqlx::{AssertSqlSafe, MySqlConnection};
+use std::collections::BTreeSet;
+
+pub(crate) const USER_COLUMNS: &str = "id,name,email,slug,external_auth_id,system_name,email_confirmed";
+
+/// User input for administrative writes. Not printable or serializable.
+///
+/// ```
+/// use oxshelf_core::users::UserInput;
+/// let account = UserInput { name: "Example", email: "example@example.test", password: None, role_ids: &[3] };
+/// assert_eq!(account.role_ids, &[3]);
+/// ```
+pub struct UserInput<'a> {
+    /// Display name.
+    pub name: &'a str,
+    /// Unique email address.
+    pub email: &'a str,
+    /// Password, or none to keep the current hash (unusable for a new account).
+    pub password: Option<&'a str>,
+    /// Complete replacement role membership.
+    pub role_ids: &'a [u32],
+}
+
+fn validate(input: &UserInput<'_>) -> DomainResult<()> {
+    let name = input.name.trim();
+    let email = input.email.trim();
+    if name.is_empty() || name.chars().count() > 191 {
+        return Err(DomainError::Invalid("invalid account name"));
+    }
+    if email.chars().count() > 191
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'))
+    {
+        return Err(DomainError::Invalid("invalid email address"));
+    }
+    Ok(())
+}
+
+impl Repository {
+    /// Lists accounts without returning secret fields.
+    pub async fn list_users(&self, actor: &UserContext) -> DomainResult<Vec<User>> {
+        actor.require(Permission::UsersManage)?;
+        let users = self.prefix.table("users");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM {users} ORDER BY name,id"
+        )))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Creates an account with the supplied memberships.
+    pub async fn create_user(&self, actor: &UserContext, input: &UserInput<'_>) -> DomainResult<User> {
+        actor.require(Permission::UsersManage)?;
+        self.authorize_roles(actor, input.role_ids).await?;
+        let hash = match input.password {
+            Some(password) => hash_in_background(password).await?,
+            None => "!".into(),
+        };
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let id = self
+            .insert_user(&mut tx, input, &hash, input.password.is_some())
+            .await?;
+        tx.commit().await?;
+        self.user(id).await?.ok_or(DomainError::NotFound)
+    }
+
+    pub(crate) async fn insert_user(
+        &self,
+        db: &mut MySqlConnection,
+        input: &UserInput<'_>,
+        hash: &str,
+        confirmed: bool,
+    ) -> DomainResult<u32> {
+        validate(input)?;
+        let users = self.prefix.table("users");
+        let slug = SlugGenerator(self).user_slug(db, input.name, None).await?;
+        let result = sqlx::query(AssertSqlSafe(format!("INSERT INTO {users} (name,email,slug,password,email_confirmed,external_auth_id,created_at,updated_at) VALUES (?,?,?,?,?,?,NOW(),NOW())")))
+            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(confirmed).bind("").execute(&mut *db).await?;
+        let id = u32::try_from(result.last_insert_id())
+            .map_err(|_| DomainError::Invalid("user ID out of range"))?;
+        self.sync_user_roles(db, id, input.role_ids).await?;
+        Ok(id)
+    }
+
+    /// Updates a non-public account while preserving at least one system admin.
+    pub async fn update_user(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        input: &UserInput<'_>,
+    ) -> DomainResult<User> {
+        actor.require(Permission::UsersManage)?;
+        self.authorize_roles(actor, input.role_ids).await?;
+        validate(input)?;
+        let hash = match input.password {
+            Some(password) => Some(hash_in_background(password).await?),
+            None => None,
+        };
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let user = self.lock_account(&mut tx, id).await?;
+        self.guard_admin(&mut tx, id, input.role_ids, actor).await?;
+        let users = self.prefix.table("users");
+        let slug = if user.name != input.name.trim() {
+            SlugGenerator(self)
+                .user_slug(&mut tx, input.name, Some(id))
+                .await?
+        } else {
+            user.slug
+        };
+        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),updated_at=NOW() WHERE id=?")))
+            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(id).execute(&mut *tx).await?;
+        if user.email != input.email.trim() {
+            let resets = self.prefix.table("password_resets");
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
+                .bind(user.email)
+                .execute(&mut *tx)
+                .await?;
+            for table in ["email_confirmations", "user_invites"] {
+                let table = self.prefix.table(table);
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        self.sync_user_roles(&mut tx, id, input.role_ids).await?;
+        tx.commit().await?;
+        self.user(id).await?.ok_or(DomainError::NotFound)
+    }
+
+    /// Deletes an account and transfers entity ownership to the given user, or clears it.
+    pub async fn delete_user(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        new_owner: Option<u32>,
+    ) -> DomainResult<()> {
+        actor.require(Permission::UsersManage)?;
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let user = self.lock_account(&mut tx, id).await?;
+        self.guard_admin(&mut tx, id, &[], actor).await?;
+        if let Some(owner) = new_owner {
+            if id == owner {
+                return Err(DomainError::Invalid(
+                    "cannot transfer ownership to the deleted user",
+                ));
+            }
+            let users = self.prefix.table("users");
+            sqlx::query_scalar::<_, u32>(AssertSqlSafe(format!(
+                "SELECT id FROM {users} WHERE id=? FOR UPDATE"
+            )))
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        }
+        for table in [
+            "api_tokens",
+            "social_accounts",
+            "favourites",
+            "mfa_values",
+            "watches",
+            "email_confirmations",
+            "user_invites",
+            "views",
+            "sessions",
+        ] {
+            let table = self.prefix.table(table);
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mentions = self.prefix.table("mention_history");
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {mentions} WHERE from_user_id=? OR to_user_id=?"
+        )))
+        .bind(id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        for (table, cols) in [
+            ("attachments", &["created_by", "updated_by"][..]),
+            ("comments", &["created_by", "updated_by"]),
+            ("deletions", &["deleted_by"]),
+            ("entities", &["created_by", "updated_by"]),
+            ("images", &["created_by", "updated_by"]),
+            ("imports", &["created_by"]),
+            ("page_revisions", &["created_by"]),
+        ] {
+            let table = self.prefix.table(table);
+            for col in cols {
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET {col}=NULL WHERE {col}=?"
+                )))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        let resets = self.prefix.table("password_resets");
+        let settings = self.prefix.table("settings");
+        let users = self.prefix.table("users");
+        let entities = self.prefix.table("entities");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
+            .bind(user.email)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {settings} WHERE setting_key LIKE ?"
+        )))
+        .bind(format!("user:{id}:%"))
+        .execute(&mut *tx)
+        .await?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {entities} SET owned_by=? WHERE owned_by=?"
+        )))
+        .bind(new_owner)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {users} WHERE id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() > 0 {
+            JointPermissionBuilder(self).rebuild(&mut tx, None, None).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn lock_account(&self, db: &mut MySqlConnection, id: u32) -> DomainResult<User> {
+        let users = self.prefix.table("users");
+        let user: User = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM {users} WHERE id=? FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(DomainError::NotFound)?;
+        if user.system_name.is_some() {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(user)
+    }
+
+    async fn sync_user_roles(&self, db: &mut MySqlConnection, user: u32, roles: &[u32]) -> DomainResult<()> {
+        let pivot = self.prefix.table("role_user");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE user_id=?")))
+            .bind(user)
+            .execute(&mut *db)
+            .await?;
+        for role in roles.iter().copied().collect::<BTreeSet<_>>() {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {pivot} (user_id,role_id) VALUES (?,?)"
+            )))
+            .bind(user)
+            .bind(role)
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn authorize_roles(&self, actor: &UserContext, roles: &[u32]) -> DomainResult<()> {
+        if actor.is_admin() {
+            return Ok(());
+        }
+        let table = self.prefix.table("roles");
+        let admin: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE system_name=?"
+        )))
+        .bind("admin")
+        .fetch_one(&self.pool)
+        .await?;
+        if roles.contains(&admin) {
+            return Err(DomainError::Forbidden);
+        }
+        if !actor.has(Permission::UserRolesManage) && !roles.is_empty() {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn guard_admin(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+        new_roles: &[u32],
+        actor: &UserContext,
+    ) -> DomainResult<()> {
+        let roles = self.prefix.table("roles");
+        let pivot = self.prefix.table("role_user");
+        let admin: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {roles} WHERE system_name=? FOR UPDATE"
+        )))
+        .bind("admin")
+        .fetch_one(&mut *db)
+        .await?;
+        let ids: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT user_id FROM {pivot} WHERE role_id=? FOR UPDATE"
+        )))
+        .bind(admin)
+        .fetch_all(db)
+        .await?;
+        if ids.contains(&id) && !actor.is_admin() {
+            return Err(DomainError::Forbidden);
+        }
+        if ids.as_slice() == [id] && !new_roles.contains(&admin) {
+            return Err(DomainError::Invalid("cannot remove the last admin"));
+        }
+        Ok(())
+    }
+}

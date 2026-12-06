@@ -15,15 +15,21 @@ authors.workspace = true
 
 [dependencies]
 dotenvy.workspace = true
+bcrypt = "0.19"
+comrak = { version = "0.57", default-features = false }
+deunicode = "1"
+laravel-rust-purifier = "0.1"
+rand = "0.10"
+html5ever = "0.40"
+sha2 = "0.11"
+subtle = "2"
+serde_json.workspace = true
+tokio.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 time.workspace = true
 url.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

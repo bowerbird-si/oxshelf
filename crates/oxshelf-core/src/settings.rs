@@ -1,0 +1,232 @@
+//! Typed application and per-user settings backed by BookStack's settings table.
+
+use crate::{models::Setting, repository::Repository};
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, MySqlConnection};
+
+/// Converts a stored setting to its BookStack value, using the supplied fallback for empty strings.
+///
+/// ```
+/// use oxshelf_core::settings::coerce;
+/// use serde_json::json;
+/// assert_eq!(coerce("true", "string", json!(false)), json!(true));
+/// ```
+pub fn coerce(value: &str, kind: &str, default: Value) -> Value {
+    match (kind, value) {
+        ("array", s) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(|v| v.is_array() || v.is_object())
+            .unwrap_or_else(|| json!([])),
+        (_, "") => default,
+        (_, "true") => json!(true),
+        (_, "false") => json!(false),
+        ("boolean", "1") => json!(true),
+        ("boolean", "0") => json!(false),
+        ("integer", s) => s.parse::<i64>().map_or(default, |n| json!(n)),
+        (_, s) => json!(s),
+    }
+}
+
+/// Returns the defaults from the pinned BookStack setting configuration.
+pub fn default_value(key: &str) -> Value {
+    match key {
+        "app-name" => json!("BookStack"),
+        "app-logo" => json!(""),
+        "app-name-header" | "notifications#comment-mentions" => json!(true),
+        "app-editor" => json!("wysiwyg"),
+        "app-homepage-type" => json!("default"),
+        "bookshelves_view_type" | "bookshelf_view_type" | "books_view_type" => json!("grid"),
+        "ui-shortcuts" => json!("{}"),
+        "app-color" | "link-color" | "page-color" => json!("#206ea7"),
+        "app-color-light" | "app-color-light-dark" => json!("rgba(32,110,167,0.15)"),
+        "bookshelf-color" => json!("#a94747"),
+        "book-color" => json!("#077b70"),
+        "chapter-color" => json!("#af4d0d"),
+        "page-draft-color" => json!("#7e50b1"),
+        "app-color-dark" => json!("#195785"),
+        "link-color-dark" | "page-color-dark" => json!("#429fe3"),
+        "bookshelf-color-dark" => json!("#ff5454"),
+        "book-color-dark" => json!("#389f60"),
+        "chapter-color-dark" => json!("#ee7a2d"),
+        "page-draft-color-dark" => json!("#a66ce8"),
+        _ => json!(false),
+    }
+}
+
+impl Repository {
+    pub(crate) fn with_setting_defaults(mut self, config: &crate::config::OxShelfConfig) -> Self {
+        self.setting_defaults = std::sync::Arc::new(
+            [
+                ("dark-mode-enabled", "APP_DEFAULT_DARK_MODE"),
+                ("bookshelves_view_type", "APP_VIEWS_BOOKSHELVES"),
+                ("bookshelf_view_type", "APP_VIEWS_BOOKSHELF"),
+                ("books_view_type", "APP_VIEWS_BOOKS"),
+            ]
+            .into_iter()
+            .filter_map(|(key, env)| {
+                let value = config.get(env)?;
+                let value = if key == "dark-mode-enabled" {
+                    json!(matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "(true)" | "1"
+                    ))
+                } else {
+                    coerce(value, "string", default_value(key))
+                };
+                Some((key, value))
+            })
+            .collect(),
+        );
+        self
+    }
+}
+
+/// Reads and writes settings for a namespace. Callers authorize writes.
+pub struct SettingsRepo<'a>(pub(crate) &'a Repository);
+
+impl<'a> SettingsRepo<'a> {
+    /// Associates the settings store with a repository.
+    pub fn new(repo: &'a Repository) -> Self {
+        Self(repo)
+    }
+
+    /// Reads an application setting using its built-in default when absent.
+    pub async fn get(&self, key: &str) -> sqlx::Result<Value> {
+        self.get_with_default(key, default_value(key)).await
+    }
+
+    /// Reads a stored setting with a caller-provided fallback.
+    pub async fn get_with_default(&self, key: &str, fallback: Value) -> sqlx::Result<Value> {
+        Ok(match self.0.setting(key).await? {
+            Some(row) => coerce(&row.value, &row.value_type, fallback),
+            None => fallback,
+        })
+    }
+
+    pub(crate) async fn get_on(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<Value> {
+        let table = self.0.prefix.table("settings");
+        let row: Option<Setting> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE setting_key=?"
+        )))
+        .bind(key)
+        .fetch_optional(db)
+        .await?;
+        Ok(match row {
+            Some(row) => coerce(&row.value, &row.value_type, default_value(key)),
+            None => default_value(key),
+        })
+    }
+
+    /// Reads a bounded integer, accepting numeric strings used by BookStack.
+    pub async fn get_integer(&self, key: &str, fallback: i64, min: i64, max: i64) -> sqlx::Result<i64> {
+        Ok(integer(&self.get_with_default(key, json!(fallback)).await?)
+            .map_or(fallback, |v| v.max(min).min(max)))
+    }
+
+    /// Writes a value in BookStack's string or JSON array encoding.
+    pub async fn set(&self, key: &str, value: &Value) -> sqlx::Result<()> {
+        let table = self.0.prefix.table("settings");
+        let (encoded, kind) = match value {
+            Value::String(s) => (s.clone(), "string"),
+            Value::Array(items) => {
+                let items: Vec<_> = items
+                    .iter()
+                    .filter(|v| match v {
+                        Value::Array(values) => values.iter().any(truthy),
+                        Value::Object(values) => values.values().any(truthy),
+                        other => truthy(other),
+                    })
+                    .collect();
+                (json!(items).to_string(), "array")
+            }
+            Value::Object(_) => (value.to_string(), "array"),
+            Value::Null => (String::new(), "string"),
+            value => (value.to_string(), "string"),
+        };
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (setting_key,value,type,created_at,updated_at) VALUES (?,?,?,NOW(),NOW()) ON DUPLICATE KEY UPDATE value=VALUES(value),type=VALUES(type),updated_at=NOW()")))
+            .bind(key).bind(encoded).bind(kind).execute(&self.0.pool).await?;
+        Ok(())
+    }
+
+    /// Removes an explicit setting so its default applies again.
+    pub async fn remove(&self, key: &str) -> sqlx::Result<()> {
+        let table = self.0.prefix.table("settings");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
+            .bind(key)
+            .execute(&self.0.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Lists stored app settings or the settings for one user.
+    pub async fn list(&self, user: Option<u32>) -> sqlx::Result<Vec<Setting>> {
+        let table = self.0.prefix.table("settings");
+        Ok(if let Some(id) = user {
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT * FROM {table} WHERE setting_key LIKE ? ORDER BY setting_key"
+            )))
+            .bind(format!("user:{id}:%"))
+            .fetch_all(&self.0.pool)
+            .await?
+        } else {
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT * FROM {table} WHERE setting_key NOT LIKE ? ORDER BY setting_key"
+            )))
+            .bind("user:%")
+            .fetch_all(&self.0.pool)
+            .await?
+        })
+    }
+
+    /// Reads a persisted user setting. Guest settings belong in the web session.
+    pub async fn get_user(&self, id: u32, key: &str) -> sqlx::Result<Value> {
+        let fallback = self
+            .0
+            .setting_defaults
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default_value(key));
+        self.get_with_default(&format!("user:{id}:{key}"), fallback).await
+    }
+
+    /// Writes a persisted user setting.
+    pub async fn set_user(&self, id: u32, key: &str, value: &str) -> sqlx::Result<()> {
+        self.set(&format!("user:{id}:{key}"), &json!(value)).await
+    }
+
+    /// Removes a persisted user setting.
+    pub async fn remove_user(&self, id: u32, key: &str) -> sqlx::Result<()> {
+        self.remove(&format!("user:{id}:{key}")).await
+    }
+}
+
+pub(crate) fn integer(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        let n = v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok())?;
+        n.is_finite().then_some(n as i64)
+    })
+}
+
+pub(crate) fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(v) => *v,
+        Value::Number(v) => v.as_f64() != Some(0.0),
+        Value::String(v) => !matches!(v.as_str(), "" | "0"),
+        Value::Array(v) => !v.is_empty(),
+        Value::Object(v) => !v.is_empty(),
+        Value::Null => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bookstack_coercion() {
+        assert_eq!(coerce("", "string", json!(42)), 42);
+        assert_eq!(coerce("false", "string", json!(true)), false);
+        assert_eq!(coerce("broken", "array", json!(false)), json!([]));
+        assert_eq!(coerce("25", "integer", json!(false)), 25);
+        assert_eq!(integer(&json!("2.9")), Some(2));
+    }
+}

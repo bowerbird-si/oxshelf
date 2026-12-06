@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use time::{Date, PrimitiveDateTime};
+use time::{Date, OffsetDateTime};
 
 /// The four BookStack entity morph types.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -100,11 +100,11 @@ pub struct Entity {
     /// Current owner user ID.
     pub owned_by: Option<u32>,
     /// Creation time.
-    pub created_at: Option<PrimitiveDateTime>,
+    pub created_at: Option<OffsetDateTime>,
     /// Last update time.
-    pub updated_at: Option<PrimitiveDateTime>,
+    pub updated_at: Option<OffsetDateTime>,
     /// Soft deletion time, when deleted.
-    pub deleted_at: Option<PrimitiveDateTime>,
+    pub deleted_at: Option<OffsetDateTime>,
 }
 
 /// Container-only metadata, shared by shelves, books and chapters.
@@ -246,7 +246,7 @@ pub struct Activity {
     /// Optional polymorphic object type.
     pub loggable_type: Option<String>,
     /// When the activity was recorded.
-    pub created_at: Option<PrimitiveDateTime>,
+    pub created_at: Option<OffsetDateTime>,
 }
 
 /// An inverted-index entry keyed to the entity's type and ID.

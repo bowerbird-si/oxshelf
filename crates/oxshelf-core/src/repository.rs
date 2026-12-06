@@ -1,4 +1,7 @@
-//! Prefix-aware read queries. Authorization is the caller's responsibility.
+//! Prefix-aware storage projections and the shared handle for domain operations.
+//!
+//! Raw reads such as [Repository::page] do not enforce user visibility. Use the
+//! `visible_*` methods for request-facing content queries.
 
 use crate::config::OxShelfConfig;
 use crate::models::{
@@ -21,8 +24,10 @@ use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 /// ```
 #[derive(Clone)]
 pub struct Repository {
-    pool: MySqlPool,
-    prefix: TablePrefix,
+    pub(crate) pool: MySqlPool,
+    pub(crate) prefix: TablePrefix,
+    pub(crate) content: crate::entities::ContentOptions,
+    pub(crate) setting_defaults: std::sync::Arc<std::collections::BTreeMap<&'static str, serde_json::Value>>,
 }
 
 impl Repository {
@@ -42,12 +47,22 @@ impl Repository {
             .connect_with(config.database_options())
             .await?;
         let baseline = schema::migrate(&pool, config.table_prefix()).await?;
-        Ok((Self::new(pool, config.table_prefix().clone()), baseline))
+        Ok((
+            Self::new(pool, config.table_prefix().clone())
+                .with_content_options(crate::entities::ContentOptions::from_config(config))
+                .with_setting_defaults(config),
+            baseline,
+        ))
     }
 
     /// Wraps a pool and validated prefix.
     pub fn new(pool: MySqlPool, prefix: TablePrefix) -> Self {
-        Self { pool, prefix }
+        Self {
+            pool,
+            prefix,
+            content: Default::default(),
+            setting_defaults: Default::default(),
+        }
     }
 
     /// Looks up a non-deleted entity by both key components.
@@ -83,9 +98,10 @@ impl Repository {
         let page = self.prefix.table("entity_page_data");
         sqlx::query_as(AssertSqlSafe(format!(
             "SELECT e.*, p.* FROM {entities} e JOIN {page} p ON p.page_id = e.id
-             WHERE e.id = ? AND e.type = 'page' AND e.deleted_at IS NULL",
+             WHERE e.id = ? AND e.type = ? AND e.deleted_at IS NULL",
         )))
         .bind(id)
+        .bind(EntityType::Page.as_str())
         .fetch_optional(&self.pool)
         .await
     }

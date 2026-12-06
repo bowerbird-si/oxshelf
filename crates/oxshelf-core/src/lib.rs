@@ -6,3 +6,15 @@ pub mod config;
 pub mod models;
 pub mod repository;
 pub mod schema;
+
+pub mod auth;
+pub mod entities;
+pub mod permissions;
+pub mod revisions;
+pub mod roles;
+pub mod settings;
+pub mod trash;
+pub mod users;
+
+mod domain;
+pub use domain::{DomainError, DomainResult};

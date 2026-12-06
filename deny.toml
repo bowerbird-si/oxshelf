@@ -14,6 +14,10 @@ allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", 
 exceptions = [
     { name = "finl_unicode", allow = ["Unicode-DFS-2016"] },
     { name = "quoted_printable", allow = ["0BSD"] },
+    # CSS parsing and numeric formatting in the published HTML purifier.
+    { name = "cssparser", allow = ["MPL-2.0"] },
+    { name = "cssparser-macros", allow = ["MPL-2.0"] },
+    { name = "dtoa-short", allow = ["MPL-2.0"] },
 ]
 confidence-threshold = 0.9
 

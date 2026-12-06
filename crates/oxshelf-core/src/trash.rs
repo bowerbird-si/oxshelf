@@ -1,0 +1,423 @@
+//! Recycle bin operations for the four entity types.
+
+use crate::{
+    DomainError, DomainResult,
+    auth::UserContext,
+    models::{Entity, EntityKey, EntityType},
+    permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
+    repository::Repository,
+    settings::{SettingsRepo, integer},
+};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
+use std::collections::HashMap;
+use time::OffsetDateTime;
+
+/// A soft-deletion record. Cascaded children do not get new records.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct Deletion {
+    /// Recycle bin record ID.
+    pub id: u32,
+    /// Actor who deleted the root entity, if still available.
+    pub deleted_by: Option<u32>,
+    /// Entity ID within its type.
+    pub deletable_id: u64,
+    /// Entity morph type.
+    #[sqlx(try_from = "String")]
+    pub deletable_type: EntityType,
+    /// Deletion time.
+    pub created_at: Option<OffsetDateTime>,
+}
+
+impl Deletion {
+    /// Returns the composite key of the deleted entity.
+    pub fn key(&self) -> EntityKey {
+        EntityKey::new(self.deletable_id, self.deletable_type)
+    }
+}
+
+/// Manages the database side of the recycle bin. Media filesystem removal is deferred to the media adapter.
+///
+/// ```no_run
+/// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+/// use oxshelf_core::trash::TrashCan;
+/// let deletions = TrashCan::new(repo).list_deletions(admin).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct TrashCan<'a>(&'a Repository);
+
+impl<'a> TrashCan<'a> {
+    /// Associates the recycle bin with a repository namespace.
+    pub fn new(repo: &'a Repository) -> Self {
+        Self(repo)
+    }
+
+    /// Sends a shelf to the recycle bin without deleting its books.
+    pub async fn soft_destroy_shelf(&self, actor: &UserContext, id: u64) -> DomainResult<u32> {
+        self.soft_destroy(actor, EntityKey::new(id, EntityType::Shelf))
+            .await
+    }
+
+    /// Sends a book and its children to the recycle bin.
+    pub async fn soft_destroy_book(&self, actor: &UserContext, id: u64) -> DomainResult<u32> {
+        self.soft_destroy(actor, EntityKey::new(id, EntityType::Book))
+            .await
+    }
+
+    /// Sends a chapter and its pages to the recycle bin.
+    pub async fn soft_destroy_chapter(&self, actor: &UserContext, id: u64) -> DomainResult<u32> {
+        self.soft_destroy(actor, EntityKey::new(id, EntityType::Chapter))
+            .await
+    }
+
+    /// Sends one page to the recycle bin.
+    pub async fn soft_destroy_page(&self, actor: &UserContext, id: u64) -> DomainResult<u32> {
+        self.soft_destroy(actor, EntityKey::new(id, EntityType::Page))
+            .await
+    }
+
+    /// Sends the specified composite entity to the recycle bin.
+    pub async fn soft_destroy(&self, actor: &UserContext, key: EntityKey) -> DomainResult<u32> {
+        let repo = self.0;
+        let mut tx = repo.pool.begin().await?;
+        repo.lock_domain(&mut tx).await?;
+        let root = repo.lock_entity(&mut tx, key).await?;
+        let access = PermissionApplicator::new(repo, actor);
+        access.require(&mut tx, &root, Permission::View).await?;
+        if key.kind == EntityType::Page {
+            repo.require_draft_owner(&mut tx, actor, &root).await?;
+        }
+        access.require(&mut tx, &root, Permission::Delete).await?;
+        let tree = self.tree(&mut tx, key).await?;
+        self.guard_homepage(&mut tx, &tree).await?;
+        let entities = repo.prefix.table("entities");
+        for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {entities} SET deleted_at=NOW(),updated_at=NOW() WHERE id=? AND type=?"
+            )))
+            .bind(entity.key.id)
+            .bind(entity.key.kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let deletions = repo.prefix.table("deletions");
+        let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {deletions} (deletable_type,deletable_id,deleted_by,created_at,updated_at) VALUES (?,?,?,NOW(),NOW())")))
+            .bind(key.kind.as_str()).bind(key.id).bind(actor.id()).execute(&mut *tx).await?.last_insert_id();
+        let event = match key.kind {
+            EntityType::Page => "page_delete",
+            EntityType::Chapter => "chapter_delete",
+            EntityType::Book => "book_delete",
+            EntityType::Shelf => "bookshelf_delete",
+        };
+        repo.record_activity(&mut tx, actor.id(), event, key, "").await?;
+        tx.commit().await?;
+        u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))
+    }
+
+    async fn guard_homepage(&self, db: &mut MySqlConnection, rows: &[Entity]) -> DomainResult<()> {
+        let settings = SettingsRepo(self.0);
+        let value = settings.get_on(db, "app-homepage").await?;
+        let id = value
+            .as_str()
+            .and_then(|s| s.split(':').next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .or_else(|| integer(&value).and_then(|n| u64::try_from(n).ok()));
+        if rows
+            .iter()
+            .any(|e| e.key.kind == EntityType::Page && Some(e.key.id) == id && e.deleted_at.is_none())
+        {
+            if settings.get_on(db, "app-homepage-type").await? == "page" {
+                return Err(DomainError::Invalid("cannot delete the active custom homepage"));
+            }
+            let table = self.0.prefix.table("settings");
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
+                .bind("app-homepage")
+                .execute(db)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Lists pending deletions, newest first. Requires settings management.
+    pub async fn list_deletions(&self, actor: &UserContext) -> DomainResult<Vec<Deletion>> {
+        actor.require(Permission::SettingsManage)?;
+        let deletions = self.0.prefix.table("deletions");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {deletions} ORDER BY id DESC"
+        )))
+        .fetch_all(&self.0.pool)
+        .await?)
+    }
+
+    /// Counts all trashed entities, including children of trashed books and chapters.
+    pub async fn trashed_counts(&self, actor: &UserContext) -> DomainResult<HashMap<EntityType, u64>> {
+        actor.require(Permission::SettingsManage)?;
+        let entities = self.0.prefix.table("entities");
+        let rows: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT type,COUNT(*) FROM {entities} WHERE deleted_at IS NOT NULL GROUP BY type"
+        )))
+        .fetch_all(&self.0.pool)
+        .await?;
+        let mut counts = HashMap::from([
+            (EntityType::Shelf, 0),
+            (EntityType::Book, 0),
+            (EntityType::Chapter, 0),
+            (EntityType::Page, 0),
+        ]);
+        for (kind, count) in rows {
+            let kind = EntityType::try_from(kind)
+                .map_err(|_| DomainError::Invalid("unknown trashed entity type"))?;
+            counts.insert(kind, count as u64);
+        }
+        Ok(counts)
+    }
+
+    /// Restores a deletion and its descendants. Refuses when its parent is still trashed.
+    pub async fn restore_from_deletion(&self, actor: &UserContext, id: u32) -> DomainResult<usize> {
+        actor.require(Permission::SettingsManage)?;
+        let repo = self.0;
+        let mut tx = repo.pool.begin().await?;
+        repo.lock_domain(&mut tx).await?;
+        let deletion = self
+            .deletion_on(&mut tx, id)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        let key = deletion.key();
+        let tree = self.tree(&mut tx, key).await?;
+        let root = tree
+            .iter()
+            .find(|row| row.key == key)
+            .ok_or(DomainError::NotFound)?;
+        if let Some(book) = root.book_id
+            && matches!(key.kind, EntityType::Page | EntityType::Chapter)
+        {
+            match repo
+                .lock_parent(&mut tx, book, root.chapter_id.filter(|id| *id != 0))
+                .await
+            {
+                Err(DomainError::NotFound) => {
+                    return Err(DomainError::Invalid(
+                        "restore the parent before restoring this entity",
+                    ));
+                }
+                other => {
+                    other?;
+                }
+            }
+        }
+        let entities = repo.prefix.table("entities");
+        for row in &tree {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {entities} SET deleted_at=NULL,updated_at=NOW() WHERE id=? AND type=?"
+            )))
+            .bind(row.key.id)
+            .bind(row.key.kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+            self.remove_deletions(&mut tx, row.key).await?;
+        }
+        JointPermissionBuilder(repo)
+            .rebuild(&mut tx, Some(key), None)
+            .await?;
+        repo.record_activity(&mut tx, actor.id(), "recycle_bin_restore", key, "")
+            .await?;
+        tx.commit().await?;
+        Ok(tree.len())
+    }
+
+    /// Permanently destroys one deletion and its dependent database rows.
+    pub async fn destroy_from_deletion(&self, actor: &UserContext, id: u32) -> DomainResult<usize> {
+        actor.require(Permission::SettingsManage)?;
+        let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
+        let deletion = self
+            .deletion_on(&mut tx, id)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        let count = self.destroy(&mut tx, &deletion).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    /// Permanently removes all pending deletions.
+    pub async fn empty_recycle_bin(&self, actor: &UserContext) -> DomainResult<usize> {
+        actor.require(Permission::SettingsManage)?;
+        let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
+        let table = self.0.prefix.table("deletions");
+        let deletions: Vec<Deletion> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} ORDER BY id FOR UPDATE"
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut count = 0;
+        for deletion in deletions {
+            count += self.destroy(&mut tx, &deletion).await?;
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    async fn deletion_on(&self, db: &mut MySqlConnection, id: u32) -> sqlx::Result<Option<Deletion>> {
+        let table = self.0.prefix.table("deletions");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id=? FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+    }
+
+    async fn tree(&self, db: &mut MySqlConnection, key: EntityKey) -> sqlx::Result<Vec<Entity>> {
+        let entities = self.0.prefix.table("entities");
+        let mut q = QueryBuilder::<MySql>::new(format!("SELECT * FROM {entities} WHERE (id="));
+        q.push_bind(key.id)
+            .push(" AND type=")
+            .push_bind(key.kind.as_str())
+            .push(")");
+        if key.kind == EntityType::Book {
+            q.push(" OR (book_id=")
+                .push_bind(key.id)
+                .push(" AND type IN (")
+                .push_bind("chapter")
+                .push(",")
+                .push_bind("page")
+                .push("))");
+        } else if key.kind == EntityType::Chapter {
+            q.push(" OR (chapter_id=")
+                .push_bind(key.id)
+                .push(" AND type=")
+                .push_bind("page")
+                .push(")");
+        }
+        q.push(" ORDER BY id,type FOR UPDATE");
+        q.build_query_as().fetch_all(db).await
+    }
+
+    async fn destroy(&self, db: &mut MySqlConnection, deletion: &Deletion) -> DomainResult<usize> {
+        let key = deletion.key();
+        let mut tree = self.tree(db, key).await?;
+        if let Some(root) = tree.iter().find(|row| row.key == key) {
+            if root.deleted_at.is_none() {
+                return Err(DomainError::Invalid("cannot permanently delete an active entity"));
+            }
+        } else {
+            tree.clear();
+        }
+        tree.sort_by_key(|row| match row.key.kind {
+            EntityType::Page => 0,
+            EntityType::Chapter => 1,
+            _ => 2,
+        });
+        for row in &tree {
+            self.delete_rows(db, row.key).await?;
+        }
+        self.remove_deletions(db, key).await?;
+        Ok(tree.len())
+    }
+
+    async fn remove_deletions(&self, db: &mut MySqlConnection, key: EntityKey) -> sqlx::Result<()> {
+        self.delete_for_key(db, key, "deletions", "deletable_id", "deletable_type")
+            .await
+    }
+
+    async fn delete_for_key(
+        &self,
+        db: &mut MySqlConnection,
+        key: EntityKey,
+        table: &'static str,
+        id: &'static str,
+        kind: &'static str,
+    ) -> sqlx::Result<()> {
+        let table = self.0.prefix.table(table);
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE {id}=? AND {kind}=?"
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_rows(&self, db: &mut MySqlConnection, key: EntityKey) -> DomainResult<()> {
+        let prefix = &self.0.prefix;
+        for (table, id, kind) in [
+            ("activities", "loggable_id", "loggable_type"),
+            ("views", "viewable_id", "viewable_type"),
+            ("entity_permissions", "entity_id", "entity_type"),
+            ("tags", "entity_id", "entity_type"),
+            ("comments", "commentable_id", "commentable_type"),
+            ("joint_permissions", "entity_id", "entity_type"),
+            ("search_terms", "entity_id", "entity_type"),
+            ("deletions", "deletable_id", "deletable_type"),
+            ("favourites", "favouritable_id", "favouritable_type"),
+            ("watches", "watchable_id", "watchable_type"),
+            ("references", "from_id", "from_type"),
+            ("references", "to_id", "to_type"),
+            ("slug_history", "sluggable_id", "sluggable_type"),
+            ("mention_history", "mentionable_id", "mentionable_type"),
+        ] {
+            self.delete_for_key(db, key, table, id, kind).await?;
+        }
+        let containers = prefix.table("entity_container_data");
+        let images = prefix.table("images");
+        let membership = prefix.table("bookshelves_books");
+
+        if key.kind == EntityType::Page {
+            for (table, field) in [
+                ("entity_page_data", "page_id"),
+                ("page_revisions", "page_id"),
+                ("attachments", "uploaded_to"),
+            ] {
+                let table = prefix.table(table);
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {field}=?")))
+                    .bind(key.id)
+                    .execute(&mut *db)
+                    .await?;
+            }
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {containers} SET default_template_id=NULL WHERE default_template_id=?"
+            )))
+            .bind(key.id)
+            .execute(&mut *db)
+            .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {images} SET uploaded_to=NULL WHERE uploaded_to=? AND type IN (?,?)"
+            )))
+            .bind(key.id)
+            .bind("gallery")
+            .bind("drawio")
+            .execute(&mut *db)
+            .await?;
+        } else {
+            let image: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT image_id FROM {containers} WHERE entity_id=? AND entity_type=?"
+            )))
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .fetch_optional(&mut *db)
+            .await?
+            .flatten();
+            self.delete_for_key(db, key, "entity_container_data", "entity_id", "entity_type")
+                .await?;
+            if let Some(id) = image {
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=? AND type=? AND NOT EXISTS (SELECT 1 FROM {containers} WHERE image_id=?)")))
+                    .bind(id).bind(if key.kind == EntityType::Shelf { "cover_bookshelf" } else { "cover_book" }).bind(id).execute(&mut *db).await?;
+            }
+            let field = match key.kind {
+                EntityType::Book => Some("book_id"),
+                EntityType::Shelf => Some("bookshelf_id"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {membership} WHERE {field}=?")))
+                    .bind(key.id)
+                    .execute(&mut *db)
+                    .await?;
+            }
+        }
+        self.delete_for_key(db, key, "entities", "id", "type").await?;
+        Ok(())
+    }
+}
