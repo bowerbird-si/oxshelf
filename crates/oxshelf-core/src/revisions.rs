@@ -216,7 +216,7 @@ impl Repository {
         self.save_entity_tags(&mut tx, key(id), input.tags.as_deref())
             .await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, page.entity.book_id)
+            .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
             .await?;
         let page = self.page_on(&mut tx, id).await?;
         tx.commit().await?;
@@ -445,7 +445,7 @@ impl Repository {
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
             .await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, page.entity.book_id)
+            .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
         tx.commit().await?;
@@ -503,7 +503,7 @@ impl Repository {
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
             .await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, page.entity.book_id)
+            .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
         tx.commit().await?;
@@ -860,7 +860,7 @@ impl Repository {
         let previous = current.entity.clone();
         let mut out = self.update_version(&mut tx, actor, current, &input, true).await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, out.entity.book_id)
+            .run_assigned_on(&mut tx, out.entity.book_id, &[out.entity.key])
             .await?;
         out.entity = self.lock_entity(&mut tx, out.entity.key).await?;
         self.record_revision_activity(&mut tx, actor, "revision_restore", &old)

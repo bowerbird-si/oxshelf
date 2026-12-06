@@ -241,6 +241,7 @@ impl<'a> BookSorter<'a> {
         &self,
         db: &mut MySqlConnection,
         book: Option<u64>,
+        skip_events: &[EntityKey],
     ) -> DomainResult<()> {
         let Some(book) = book else {
             return Ok(());
@@ -255,7 +256,8 @@ impl<'a> BookSorter<'a> {
                 .split(',')
                 .filter_map(|value| value.parse().ok())
                 .collect();
-            self.auto_sort(db, book, &operations).await?;
+            self.auto_sort_excluding(db, book, &operations, skip_events)
+                .await?;
         }
         Ok(())
     }
@@ -266,8 +268,20 @@ impl<'a> BookSorter<'a> {
         book: u64,
         sequence: &[SortRuleOperation],
     ) -> DomainResult<()> {
+        self.auto_sort_excluding(db, book, sequence, &[]).await
+    }
+
+    async fn auto_sort_excluding(
+        &self,
+        db: &mut MySqlConnection,
+        book: u64,
+        sequence: &[SortRuleOperation],
+        skip_events: &[EntityKey],
+    ) -> DomainResult<()> {
         for row in self.auto_sort_changes(db, book, sequence).await? {
-            self.0.emit_entity_event(db, EntityEvent::Updated(&row)).await?;
+            if !skip_events.contains(&row.key) {
+                self.0.emit_entity_event(db, EntityEvent::Updated(&row)).await?;
+            }
         }
         Ok(())
     }

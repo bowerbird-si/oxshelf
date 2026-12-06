@@ -901,7 +901,7 @@ impl Repository {
         self.emit_entity_event(&mut tx, EntityEvent::Created(key)).await?;
         self.save_entity_tags(&mut tx, key, input.tags.as_deref()).await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, book)
+            .run_assigned_on(&mut tx, book, &[key])
             .await?;
         tx.commit().await?;
         Ok(id)
@@ -979,7 +979,7 @@ impl Repository {
             .await?;
         self.save_entity_tags(&mut tx, key, input.tags.as_deref()).await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, row.book_id)
+            .run_assigned_on(&mut tx, row.book_id, &[key])
             .await?;
         let row = self.lock_entity(&mut tx, key).await?;
         tx.commit().await?;
@@ -1124,8 +1124,11 @@ impl Repository {
         for page in &moved_children {
             self.emit_entity_event(&mut tx, EntityEvent::Moved(page)).await?;
         }
+        let mut moved_keys = Vec::with_capacity(1 + moved_children.len());
+        moved_keys.push(key);
+        moved_keys.extend(moved_children.iter().map(|page| page.key));
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, Some(book))
+            .run_assigned_on(&mut tx, Some(book), &moved_keys)
             .await?;
         let out = self.lock_entity(&mut tx, key).await?;
         tx.commit().await?;

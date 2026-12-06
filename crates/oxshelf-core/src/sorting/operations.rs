@@ -101,8 +101,14 @@ fn compare_names(left: &str, right: &str) -> Ordering {
         }
         Err(name)
     }
+    // Each operation defines a Rust-valid total preorder (strict weak ordering) so
+    // `BookSorter::sort` can compose multiple stable passes in sequence (e.g.,
+    // `name_asc,name_numeric_asc`), matching BookStack's sequential `usort`.
     match (key(left), key(right)) {
-        (Ok((a, ai)), Ok((b, bi))) => a.total_cmp(&b).then_with(|| ai.cmp(&bi)),
+        (Ok((a, ai)), Ok((b, bi))) => a
+            .total_cmp(&b)
+            .then_with(|| ai.cmp(&bi))
+            .then_with(|| left.cmp(right)),
         (Err(a), Err(b)) => a.cmp(b),
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
@@ -199,6 +205,7 @@ mod tests {
             assert!(rows.windows(2).all(|pair| op.compare(&pair[0], &pair[1]).is_le()));
         }
         assert_eq!(compare_names("10", "10a"), Ordering::Less);
+        assert_eq!(compare_names("02", "2"), Ordering::Less);
         assert_eq!(
             compare_names("9007199254740992", "9007199254740993"),
             Ordering::Less

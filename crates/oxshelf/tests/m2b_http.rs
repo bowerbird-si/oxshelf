@@ -546,6 +546,11 @@ async fn duplicate_page_and_chapter_sort_entries_reject_the_whole_map() -> Resul
                 item(duplicated,source.key.id,5),
             ]});
             browser.json(ADMIN, Method::PUT, "/books/source/sort", map, StatusCode::UNPROCESSABLE_ENTITY).await?;
+            let malformed_dup = json!({"sort-tree":[
+                item(duplicated,target.key.id,4),
+                {"type":duplicated.key.kind.as_str(),"id":duplicated.key.id,"book":source.key.id},
+            ]});
+            browser.json(ADMIN, Method::PUT, "/books/source/sort", malformed_dup, StatusCode::UNPROCESSABLE_ENTITY).await?;
             for row in [&page, &chapter] {
                 assert_eq!(repo.entity(row.key).await?.as_ref(), Some(row));
             }

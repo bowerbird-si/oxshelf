@@ -589,7 +589,10 @@ fn empty_and_archived_only_comments_use_the_empty_active_state() -> Result<(), o
         permissions: [("comment-create-all".into(), true)].into_iter().collect(),
         ..Default::default()
     };
-    let branch = json!({"comment": {"id": 8, "local_id": 1, "archived": true, "created_by": null, "created_at_absolute": "", "created_at_relative": "", "is_updated": false, "parent_id": null, "content_ref": null, "safe_html": "<p>Archived note</p>"}, "children": []});
+    let branch = json!([
+        {"comment": {"id": 8, "local_id": 1, "archived": true, "created_by": null, "created_at_absolute": "", "created_at_relative": "", "is_updated": false, "parent_id": null, "content_ref": null, "safe_html": "<p>Archived note</p>"}},
+        null
+    ]);
     for archived in [vec![], vec![branch]] {
         let has_archive = !archived.is_empty();
         let comments = json!({

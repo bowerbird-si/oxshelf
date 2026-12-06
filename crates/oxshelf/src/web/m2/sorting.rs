@@ -256,25 +256,40 @@ fn map_from_request(req: &WebRequest<'_>) -> Result<Vec<SortItem>> {
         }
     };
     let rows = map.as_array().ok_or(Failure::Invalid("invalid sort tree"))?;
-    Ok(rows
-        .iter()
-        .filter_map(|row| {
-            let num = |key| {
-                row.get(key)
-                    .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
-            };
-            let kind = EntityType::try_from(row.get("type")?.as_str()?.to_owned()).ok()?;
-            let chapter = match row.get("parentChapter") {
-                None | Some(Value::Null | Value::Bool(false)) => None,
-                Some(Value::String(value)) if value.is_empty() => None,
-                Some(_) => Some(num("parentChapter")?).filter(|id| *id != 0),
-            };
-            Some(SortItem {
-                key: EntityKey::new(num("id")?, kind),
-                position: u32::try_from(num("sort")?).ok()?,
-                book: num("book")?,
-                chapter,
-            })
-        })
-        .collect())
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let num = |key| {
+            row.get(key)
+                .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+        };
+        let kind = row
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|value| EntityType::try_from(value.to_owned()).ok())
+            .ok_or(Failure::Invalid("invalid sort tree"))?;
+        let id = num("id").ok_or(Failure::Invalid("invalid sort tree"))?;
+        let key = EntityKey::new(id, kind);
+        if !seen.insert(key) {
+            return Err(Failure::Invalid("duplicate sort item"));
+        }
+        let position = num("sort")
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or(Failure::Invalid("invalid sort tree"))?;
+        let book = num("book").ok_or(Failure::Invalid("invalid sort tree"))?;
+        let chapter = match row.get("parentChapter") {
+            None | Some(Value::Null | Value::Bool(false)) => None,
+            Some(Value::String(value)) if value.is_empty() => None,
+            Some(_) => {
+                Some(num("parentChapter").ok_or(Failure::Invalid("invalid sort tree"))?).filter(|id| *id != 0)
+            }
+        };
+        items.push(SortItem {
+            key,
+            position,
+            book,
+            chapter,
+        });
+    }
+    Ok(items)
 }

@@ -433,13 +433,23 @@ async fn revision_restore_reruns_the_assigned_book_rule() -> Result {
             repo.entity(changing).await?.ok_or("missing page")?.priority,
             Some(2)
         );
-        let restored = repo.restore_revision(&admin, changing.id, old).await?;
+        let observed = repo.clone().with_domain_hook(ObserveChanges);
+        let restored = observed.restore_revision(&admin, changing.id, old).await?;
         assert_eq!(restored.entity.name, "Alpha");
         assert_eq!(restored.entity.priority, Some(1));
         assert_eq!(
             repo.entity(stable).await?.ok_or("missing sibling")?.priority,
             Some(2)
         );
+        for key in [changing, stable] {
+            assert_eq!(
+                repo.setting(&format!("updated-count:{}", key.id))
+                    .await?
+                    .ok_or("missing update event")?
+                    .value,
+                "1"
+            );
+        }
         Ok(())
     })
     .await
