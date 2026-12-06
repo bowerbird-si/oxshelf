@@ -14,4 +14,4 @@ pub use links::CrossLinkParser;
 pub use store::{ReferenceStore, ReferenceUpdater};
 
 pub(crate) use includes::blank_include_tags;
-pub(crate) use store::published_keys;
+pub(crate) use store::{entity_batch, prune_orphans};

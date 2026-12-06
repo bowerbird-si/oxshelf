@@ -246,3 +246,162 @@ async fn reference_graph_rewrites_book_children_markdown_and_copy_mapping() -> R
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn batched_rebuilds_replace_edges_and_prune_orphans_past_first_batch() -> Result {
+    live(|f| async move {
+        use oxshelf_core::models::{EntityKey, EntityType};
+        let admin = f.repo.user_context(1).await?;
+        let entities = f.table("entities");
+        let mut batch = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "INSERT INTO {entities} (id,type,name,slug) "
+        ));
+        batch.push_values(10_000..10_260u64, |mut row, id| {
+            row.push_bind(id).push_bind("book").push_bind("BatchMarker").push_bind(format!("batch-{id}"));
+        });
+        batch.build().execute(&f.pool).await?;
+        let book = f.repo.create_book(&admin, &container("Late book")).await?.entity.key;
+        let target = f.repo.create_page(&admin, book.id, None, &page("Late target", "")).await?.entity.key;
+        let source = f.repo.create_page(&admin, book.id, None, &page("Late source", &format!("<a href='/link/{}'>LatestMarker</a>", target.id))).await?.entity.key;
+        let terms = f.table("search_terms");
+        let edges = f.table("references");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {terms} (term,entity_type,entity_id,score) VALUES ('stale','page',?,1),('orphan','page',10000,1)"
+        ))).bind(source.id).execute(&f.pool).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {edges} (from_id,from_type,to_id,to_type) VALUES (?,'page',?,'page'),(10000,'page',?,'page'),(?,'page',10000,'page')"
+        ))).bind(source.id).bind(target.id).bind(target.id).bind(source.id).execute(&f.pool).await?;
+        SearchIndex::backfill(&f.repo).await?;
+        let store = ReferenceStore::new(&f.repo);
+        store.regenerate(&admin, &CrossLinkParser::default()).await?;
+        let late = f.repo.search_terms(source).await?;
+        assert!(late.iter().any(|term| term.term == "latestmarker"));
+        assert!(!late.iter().any(|term| term.term == "stale"));
+        assert!(f.repo.search_terms(EntityKey::new(10_000, EntityType::Page)).await?.is_empty());
+        assert_eq!(store.incoming_count(&admin, target).await?, 1);
+        let edge_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {edges}")))
+            .fetch_one(&f.pool).await?;
+        assert_eq!(edge_count, 1);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Result {
+    live(|f| async move {
+        let repo = f.repo.clone().with_domain_hook(ReferenceUpdater::default());
+        let admin = repo.user_context(1).await?;
+        let book = repo.create_book(&admin, &container("My Book")).await?.entity.key;
+        let target = repo.create_page(&admin, book.id, None, &page("My Page", "")).await?.entity.key;
+        let source = repo.create_page(&admin, book.id, None, &page("Source", "<a href='/books/My-Book/page/My-Page#part'>Example</a><a href='/books/My-Book/references?sort=1#top'>Book links</a>")).await?.entity.key;
+        let store = ReferenceStore::new(&repo);
+        assert_eq!(store.incoming_count(&admin, target).await?, 1);
+        assert_eq!(store.incoming_count(&admin, book).await?, 1);
+        let trash = TrashCan::new(&repo);
+        let deletion = trash.soft_destroy_page(&admin, target.id).await?;
+        store.regenerate(&admin, &CrossLinkParser::default()).await?;
+        assert!(store.incoming(&admin, target).await.is_err());
+        trash.restore_from_deletion(&admin, deletion).await?;
+        assert_eq!(store.incoming(&admin, target).await?[0].0.key, source);
+        repo.update_page(&admin, target.id, &page("Renamed page", "")).await?;
+        repo.update_container(&admin, book, &container("Renamed book")).await?;
+        let html = repo.page(source.id).await?.ok_or("lost source")?.html;
+        assert!(html.contains("/books/renamed-book/page/renamed-page#part"), "{html}");
+        assert!(html.contains("/books/renamed-book/references?sort=1#top"), "{html}");
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn dates_filter_results_instead_of_broadening_them() -> Result {
+    live(|f| async move {
+        let admin = f.repo.user_context(1).await?;
+        let book = f.repo.create_book(&admin, &container("Dates")).await?.entity.key;
+        let old = f.repo.create_page(&admin, book.id, None, &page("Old", "")).await?.entity.key;
+        let new = f.repo.create_page(&admin, book.id, None, &page("New", "")).await?.entity.key;
+        let entities = f.table("entities");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {entities} SET created_at='2025-01-01 09:00:00',updated_at=UTC_TIMESTAMP()-INTERVAL 3 DAY WHERE id=?"
+        ))).bind(old.id).execute(&f.pool).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {entities} SET created_at='2025-01-02 12:00:00',updated_at=UTC_TIMESTAMP() WHERE id=?"
+        ))).bind(new.id).execute(&f.pool).await?;
+        let runner = SearchRunner::new(&f.repo, &admin);
+        for (filter, expected) in [
+            ("{updated_after:yesterday}", Some(new)),
+            ("{updated_before:yesterday}", Some(old)),
+            ("{created_after:2025-01-02}", Some(new)),
+            ("{created_after:2025-01-02 12:00:00}", Some(new)),
+            ("{created_before:2025-01-02T12:00:00}", Some(old)),
+            ("{created_after:invalid}", None),
+            ("-{updated_before:invalid}", None),
+        ] {
+            let hits = runner.run(&SearchOptions::parse(filter, true), SearchScope::Book(book.id), 1, 25).await?;
+            assert_eq!(hits.results.into_iter().map(|hit| hit.entity.key).collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>(), "{filter}");
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn production_copy_remaps_links_and_graph_in_one_transaction() -> Result {
+    live(|f| async move {
+        use oxshelf_core::{
+            DomainError,
+            config::OxShelfConfig,
+            entities::CopyInput,
+            hooks::{DomainHook, EntityEvent, HookFuture},
+            schema::TablePrefix,
+        };
+        struct RejectCreate;
+        impl DomainHook for RejectCreate {
+            fn on_entity_event<'a>(
+                &'a self, _: &'a mut sqlx::MySqlConnection, _: &'a TablePrefix, _: EntityEvent<'a>,
+            ) -> HookFuture<'a> {
+                Box::pin(async { Err(DomainError::Invalid("test hook aborts copy")) })
+            }
+        }
+        let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test/wiki")])?;
+        let updater = ReferenceUpdater::from_config(&config);
+        let repo = f.repo.clone().with_domain_hook(ReferenceUpdater::from_config(&config)).with_domain_hook(SearchIndex);
+        let admin = repo.user_context(1).await?;
+        let guest = repo.public_user().await?;
+        let original = repo.create_book(&admin, &container("Original")).await?.entity.key;
+        let chapter = repo.create_chapter(&admin, original.id, &container("Grouped")).await?.entity.key;
+        let target = repo.create_page(&admin, original.id, Some(chapter.id), &page("Target", "")).await?.entity.key;
+        let source = repo.create_page(&admin, original.id, Some(chapter.id), &PageInput {
+            name: Some("Source"), markdown: Some(&format!(
+                "[sibling](https://wiki.test/wiki/books/Original/page/Target#frag) [jump](/wiki/link/{}) [chapter](/wiki/books/original/chapter/grouped/references)",
+                target.id,
+            )), ..Default::default()
+        }).await?.entity.key;
+        repo.create_draft_page_with_input(&admin, original.id, Some(chapter.id), &page("Draft", "excluded")).await?;
+        let input = CopyInput { name: "Library copy", book_id: None, chapter_id: None };
+        assert!(repo.clone().with_domain_hook(RejectCreate).copy_entity(&admin, original, &input, &updater).await.is_err());
+        assert!(!repo.list_visible_entities(&admin, original.kind).await?.iter().any(|row| row.name == input.name));
+        let copy = repo.copy_entity(&admin, original, &input, &updater).await?;
+        let runner = SearchRunner::new(&repo, &admin);
+        let children = runner.run(&SearchOptions::default(), SearchScope::Book(copy.key.id), 1, 20).await?.results;
+        assert_eq!(children.len(), 3);
+        let copied = |name| children.iter().find(|row| row.entity.name == name).map(|row| row.entity.key).ok_or("missing copied child");
+        let copied_page = repo.page(copied("Source")?.id).await?.ok_or("missing copy")?;
+        assert!(copied_page.markdown.contains("/library-copy/page/target#frag"), "{}", copied_page.markdown);
+        assert!(copied_page.html.contains(&format!("/wiki/link/{}", copied("Target")?.id)));
+        assert!(copied_page.html.contains("/library-copy/chapter/grouped/references"));
+        let store = ReferenceStore::new(&repo);
+        assert_eq!(store.incoming(&guest, copied("Target")?).await?[0].0.key, copied("Source")?);
+        assert_eq!(store.incoming(&guest, target).await?[0].0.key, source);
+
+        let chapter_copy = repo.copy_entity(&admin, chapter, &CopyInput {
+            name: "Chapter copy", book_id: Some(original.id), chapter_id: None,
+        }, &updater).await?;
+        let siblings = runner.run(&SearchOptions::default(), SearchScope::Chapter(chapter_copy.key.id), 1, 10).await?.results;
+        assert_eq!(siblings.len(), 2);
+        let page_copy = repo.copy_entity(&admin, source, &CopyInput {
+            name: "Only source", book_id: Some(original.id), chapter_id: Some(chapter_copy.key.id),
+        }, &updater).await?;
+        assert_eq!(page_copy.chapter_id, Some(chapter_copy.key.id));
+        assert_eq!(store.incoming_count(&guest, target).await?, 2);
+        Ok(())
+    }).await
+}

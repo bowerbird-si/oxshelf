@@ -1,6 +1,6 @@
 use super::{SearchOptions, options::tag_parts};
 use crate::{
-    DomainResult,
+    DomainError, DomainResult,
     auth::UserContext,
     models::{Entity, EntityKey, EntityType},
     permissions::PermissionApplicator,
@@ -30,6 +30,8 @@ pub enum SearchScope {
     SiblingType(EntityType),
     /// Direct children of a book, in priority order.
     BookSiblings(u64),
+    /// Visible books within a shelf, in membership order.
+    ShelfBooks(u64),
 }
 
 /// A tag label and value, with optional search-match flags.
@@ -86,7 +88,7 @@ pub struct SearchResult {
 /// # }
 /// ```
 pub struct SearchPage {
-    /// Number of visible matches before pagination.
+    /// Number of visible matches before pagination, or the number returned by suggestions.
     pub total: i64,
     /// Rows in ranked order, limited to the requested page.
     pub results: Vec<SearchResult>,
@@ -107,6 +109,13 @@ pub struct SearchRunner<'a> {
     viewer: &'a UserContext,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preview {
+    Context,
+    Ordinary,
+    Metadata,
+}
+
 impl<'a> SearchRunner<'a> {
     /// Associates the search runner with a repository and its current viewer.
     pub fn new(repo: &'a Repository, viewer: &'a UserContext) -> Self {
@@ -121,12 +130,96 @@ impl<'a> SearchRunner<'a> {
         page: u32,
         count: u32,
     ) -> DomainResult<SearchPage> {
-        self.run_inner(options, scope, page, count, false).await
+        self.run_inner(options, scope, Some((page, count)), false, Preview::Context)
+            .await
     }
 
     /// Finds the most viewed entities of the selected types, for the empty entity selector.
     pub async fn popular(&self, options: &SearchOptions) -> DomainResult<SearchPage> {
-        self.run_inner(options, SearchScope::All, 1, 20, true).await
+        self.run_inner(options, SearchScope::All, Some((1, 20)), true, Preview::Ordinary)
+            .await
+    }
+
+    /// Finds matches with ordinary plain-text excerpts for AJAX listings.
+    ///
+    /// ```no_run
+    /// # async fn read(runner: &oxshelf_core::search::SearchRunner<'_>, query: &oxshelf_core::search::SearchOptions) -> oxshelf_core::DomainResult<()> {
+    /// let page = runner.fragment(query, oxshelf_core::search::SearchScope::Book(1)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn fragment(&self, options: &SearchOptions, scope: SearchScope) -> DomainResult<SearchPage> {
+        self.run_inner(options, scope, Some((1, 20)), false, Preview::Ordinary)
+            .await
+    }
+
+    /// Returns ranked suggestions without selecting entity bodies.
+    ///
+    /// ```no_run
+    /// # async fn read(runner: &oxshelf_core::search::SearchRunner<'_>, query: &oxshelf_core::search::SearchOptions) -> oxshelf_core::DomainResult<()> {
+    /// let suggestions = runner.suggest(query).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn suggest(&self, options: &SearchOptions) -> DomainResult<SearchPage> {
+        self.run_inner(options, SearchScope::All, Some((1, 5)), false, Preview::Metadata)
+            .await
+    }
+
+    /// Returns the complete ordered, visible sibling list for a published entity.
+    ///
+    /// ```no_run
+    /// # async fn read(runner: &oxshelf_core::search::SearchRunner<'_>, book: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let books = runner.siblings(book, Some(12)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn siblings(&self, key: EntityKey, shelf: Option<u64>) -> DomainResult<SearchPage> {
+        let mut q = QueryBuilder::new("SELECT e.*");
+        self.append_visible_from(&mut q);
+        q.push(" AND e.id=")
+            .push_bind(key.id)
+            .push(" AND e.type=")
+            .push_bind(key.kind.as_str());
+        let row: Entity = q
+            .build_query_as()
+            .fetch_optional(&self.repo.pool)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        let options = SearchOptions::default();
+        let scope = match key.kind {
+            EntityType::Page | EntityType::Chapter => {
+                let book = row.book_id.ok_or(DomainError::NotFound)?;
+                if let Some(chapter) = row
+                    .chapter_id
+                    .filter(|id| *id != 0 && key.kind == EntityType::Page)
+                {
+                    SearchScope::Chapter(chapter)
+                } else {
+                    SearchScope::BookSiblings(book)
+                }
+            }
+            EntityType::Book => {
+                if let Some(shelf) = shelf {
+                    let rows = self
+                        .run_inner(
+                            &options,
+                            SearchScope::ShelfBooks(shelf),
+                            None,
+                            false,
+                            Preview::Metadata,
+                        )
+                        .await?;
+                    if rows.results.iter().any(|book| book.entity.key == key) {
+                        return Ok(rows);
+                    }
+                }
+                SearchScope::SiblingType(key.kind)
+            }
+            EntityType::Shelf => SearchScope::SiblingType(key.kind),
+        };
+        self.run_inner(&options, scope, None, false, Preview::Metadata)
+            .await
     }
 
     /// Loads visible tag previews for the returned results in a single query.
@@ -244,18 +337,38 @@ impl<'a> SearchRunner<'a> {
         &self,
         options: &SearchOptions,
         scope: SearchScope,
-        page: u32,
-        count: u32,
+        pagination: Option<(u32, u32)>,
         popular: bool,
+        preview: Preview,
     ) -> DomainResult<SearchPage> {
+        if let SearchScope::ShelfBooks(shelf) = scope
+            && self
+                .repo
+                .visible_entity(self.viewer, EntityKey::new(shelf, EntityType::Shelf))
+                .await?
+                .is_none()
+        {
+            return Ok(SearchPage {
+                results: Vec::new(),
+                total: 0,
+            });
+        }
         let terms: Vec<_> = options.terms.iter().map(|term| prefix(term)).collect();
         let weighted = self.adjustments(&terms).await?;
-        let mut count_query = QueryBuilder::new("SELECT COUNT(*)");
-        self.query(&mut count_query, options, scope, &terms, popular);
-        let total = count_query
-            .build_query_scalar()
-            .fetch_one(&self.repo.pool)
-            .await?;
+        let now = time::OffsetDateTime::now_utc();
+        let now = time::PrimitiveDateTime::new(now.date(), now.time());
+        let total = if preview != Preview::Metadata {
+            let mut count_query = QueryBuilder::new("SELECT COUNT(*)");
+            self.query(&mut count_query, options, scope, &terms, popular, now);
+            Some(
+                count_query
+                    .build_query_scalar()
+                    .fetch_one(&self.repo.pool)
+                    .await?,
+            )
+        } else {
+            None
+        };
 
         let ns = &self.repo.prefix;
         let terms_table = ns.table("search_terms");
@@ -264,7 +377,20 @@ impl<'a> SearchRunner<'a> {
             "SELECT e.*,b.slug AS book_slug,b.name AS book_name, (SELECT visible_ch.name FROM (SELECT e.id,e.name,e.book_id FROM {chapter} e WHERE e.type='chapter' AND e.deleted_at IS NULL"
         ));
         PermissionApplicator::new(self.repo, self.viewer).restrict_entity_sql(&mut q);
-        q.push(") visible_ch WHERE visible_ch.id=e.chapter_id AND visible_ch.book_id=e.book_id) AS chapter_name,COALESCE(p.text,c.description,'') AS body");
+        q.push(") visible_ch WHERE visible_ch.id=e.chapter_id AND visible_ch.book_id=e.book_id) AS chapter_name,");
+        q.push(match preview {
+            Preview::Context => "COALESCE(p.text,c.description,'') AS body",
+            Preview::Ordinary => "LEFT(COALESCE(p.text,c.description,''),101) AS body",
+            Preview::Metadata => "'' AS body",
+        });
+        if let SearchScope::ShelfBooks(shelf) = scope {
+            let membership = ns.table("bookshelves_books");
+            q.push(format!(
+                ",(SELECT MIN(m.`order`) FROM {membership} m WHERE m.book_id=e.id AND m.bookshelf_id="
+            ))
+            .push_bind(shelf)
+            .push(") AS shelf_order");
+        }
         if !weighted.is_empty() {
             q.push(", (SELECT SUM(s.score * CASE");
             for (pattern, multiplier) in &weighted {
@@ -288,7 +414,7 @@ impl<'a> SearchRunner<'a> {
             let views = ns.table("views");
             q.push(format!(", (SELECT SUM(v.views) FROM {views} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type) AS popularity"));
         }
-        self.query(&mut q, options, scope, &terms, popular);
+        self.query(&mut q, options, scope, &terms, popular, now);
         q.push(" ORDER BY ");
         if !weighted.is_empty() {
             q.push("relevance DESC,");
@@ -305,23 +431,36 @@ impl<'a> SearchRunner<'a> {
         }
         match scope {
             SearchScope::SiblingType(_) => q.push("e.name ASC,"),
+            SearchScope::ShelfBooks(_) => q.push("shelf_order ASC,"),
             SearchScope::BookSiblings(_) | SearchScope::Chapter(_) if terms.is_empty() => {
                 q.push("e.priority ASC,")
             }
             _ => q.push("e.updated_at DESC,"),
         };
-        let count = u64::from(count.clamp(1, 1000));
-        q.push("e.id ASC,e.type ASC LIMIT ")
-            .push_bind(count)
-            .push(" OFFSET ")
-            .push_bind(u64::from(page.saturating_sub(1)) * count);
-        let mut results: Vec<SearchResult> = q.build_query_as().fetch_all(&self.repo.pool).await?;
-        let formatter = SearchResultsFormatter::new(options);
-        for result in &mut results {
-            result.preview_name = formatter.excerpt(&result.entity.name, usize::MAX);
-            result.excerpt = formatter.excerpt(&blank_include_tags(&result.body), 260);
+        q.push("e.id ASC,e.type ASC");
+        if let Some((page, count)) = pagination {
+            let count = u64::from(count.clamp(1, 1000));
+            q.push(" LIMIT ")
+                .push_bind(count)
+                .push(" OFFSET ")
+                .push_bind(u64::from(page.saturating_sub(1)) * count);
         }
-        Ok(SearchPage { results, total })
+        let mut results: Vec<SearchResult> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+        if preview != Preview::Metadata {
+            let formatter = SearchResultsFormatter::new(options);
+            for result in &mut results {
+                result.excerpt = if preview == Preview::Context {
+                    result.preview_name = formatter.excerpt(&result.entity.name, usize::MAX);
+                    formatter.excerpt(&blank_include_tags(&result.body), 260)
+                } else {
+                    ordinary_excerpt(&result.body)
+                };
+            }
+        }
+        Ok(SearchPage {
+            total: total.unwrap_or(results.len() as i64),
+            results,
+        })
     }
 
     fn append_visible_from(&self, q: &mut QueryBuilder<MySql>) {
@@ -401,6 +540,7 @@ impl<'a> SearchRunner<'a> {
         scope: SearchScope,
         terms: &[String],
         popular: bool,
+        now: time::PrimitiveDateTime,
     ) {
         self.append_visible_from(q);
         match scope {
@@ -417,6 +557,11 @@ impl<'a> SearchRunner<'a> {
             }
             SearchScope::Templates => {
                 q.push(" AND e.type='page' AND p.template=1");
+            }
+            SearchScope::ShelfBooks(shelf) => {
+                let membership = self.repo.prefix.table("bookshelves_books");
+                q.push(format!(" AND e.type='book' AND EXISTS (SELECT 1 FROM {membership} m WHERE m.book_id=e.id AND m.bookshelf_id="))
+                    .push_bind(shelf).push(")");
             }
             SearchScope::SiblingType(kind) => {
                 q.push(" AND e.type=").push_bind(kind.as_str());
@@ -546,7 +691,7 @@ impl<'a> SearchRunner<'a> {
                     }
                 }
                 "created_after" | "created_before" | "updated_after" | "updated_before" => {
-                    if let Some(date) = parse_date(val) {
+                    if let Some(date) = parse_date(val, now) {
                         negate(q, not);
                         q.push(if f.key.starts_with("created") {
                             "e.created_at"
@@ -556,6 +701,9 @@ impl<'a> SearchRunner<'a> {
                         .push(if f.key.ends_with("after") { ">=" } else { "<" })
                         .push_bind(date)
                         .push(")");
+                    } else {
+                        // An invalid input must not remove the filter, even if negated.
+                        q.push(" AND 1=0");
                     }
                 }
                 _ => {}
@@ -576,22 +724,93 @@ impl<'a> SearchRunner<'a> {
     }
 }
 
-fn parse_date(input: &str) -> Option<time::Date> {
-    let (year, rest) = input.split_once('-')?;
-    let (month, day) = rest.split_once('-')?;
-    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
-        return None;
+fn parse_date(input: &str, now: time::PrimitiveDateTime) -> Option<time::PrimitiveDateTime> {
+    use time::{Date, Duration, Month, Time};
+    let input = input.trim().to_ascii_lowercase();
+    let midnight = now.date().midnight();
+    let parsed = match input.as_str() {
+        "now" => Some(now),
+        "today" => Some(midnight),
+        "yesterday" => midnight.checked_sub(Duration::DAY),
+        "tomorrow" => midnight.checked_add(Duration::DAY),
+        _ if input.starts_with(['+', '-']) => {
+            let mut parts = input.split_whitespace();
+            let amount: i32 = parts.next()?.parse().ok()?;
+            let unit = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let n = i64::from(amount);
+            match unit.strip_suffix('s').unwrap_or(unit) {
+                "minute" => now.checked_add(Duration::minutes(n)),
+                "hour" => now.checked_add(Duration::hours(n)),
+                "day" => now.checked_add(Duration::days(n)),
+                "week" => now.checked_add(Duration::weeks(n)),
+                "month" | "year" => {
+                    let months = i64::from(now.year()) * 12 + i64::from(u8::from(now.month())) - 1
+                        + n * if unit.starts_with("year") { 12 } else { 1 };
+                    let year = i32::try_from(months.div_euclid(12)).ok()?;
+                    let month = Month::try_from((months.rem_euclid(12) + 1) as u8).ok()?;
+                    // PHP's date arithmetic carries excess days into the following month.
+                    Date::from_calendar_date(year, month, 1)
+                        .ok()?
+                        .with_time(now.time())
+                        .checked_add(Duration::days(i64::from(now.day()) - 1))
+                }
+                _ => None,
+            }
+        }
+        _ => {
+            let date = input.get(..10)?;
+            let (year, rest) = date.split_once('-')?;
+            let (month, day) = rest.split_once('-')?;
+            if year.len() != 4
+                || month.len() != 2
+                || day.len() != 2
+                || !date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            {
+                return None;
+            }
+            let date = Date::from_calendar_date(
+                year.parse().ok()?,
+                Month::try_from(month.parse::<u8>().ok()?).ok()?,
+                day.parse().ok()?,
+            )
+            .ok()?;
+            let timestamp = input.get(10..)?;
+            if timestamp.is_empty() {
+                Some(date.midnight())
+            } else {
+                let clock = timestamp.strip_prefix(['t', ' '])?;
+                let clock = clock.strip_suffix('z').unwrap_or(clock);
+                let mut parts = clock.split(':');
+                let mut component = || {
+                    let part = parts.next()?;
+                    (part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| part.parse::<u8>().ok())
+                        .flatten()
+                };
+                let time = Time::from_hms(component()?, component()?, component()?).ok()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(date.with_time(time))
+            }
+        }
+    }?;
+    (1000..=9999).contains(&parsed.year()).then_some(parsed)
+}
+
+fn ordinary_excerpt(text: &str) -> String {
+    let mut out = String::new();
+    if text.chars().nth(100).is_some() {
+        let end = text.char_indices().nth(97).map_or(text.len(), |(i, _)| i);
+        escape_html_into(&text[..end], &mut out);
+        out.push_str("...");
+    } else {
+        escape_html_into(text.trim(), &mut out);
     }
-    let year = year.parse().ok()?;
-    if !(1000..=9999).contains(&year) {
-        return None;
-    }
-    time::Date::from_calendar_date(
-        year,
-        time::Month::try_from(month.parse::<u8>().ok()?).ok()?,
-        day.parse().ok()?,
-    )
-    .ok()
+    out
 }
 
 fn sort_filter(options: &SearchOptions) -> Option<bool> {
@@ -686,37 +905,95 @@ impl SearchResultsFormatter {
 
     /// Escapes an excerpt, adding highlight markup around matching terms.
     pub fn excerpt(&self, input: &str, limit: usize) -> String {
-        let first = self.0.as_ref().and_then(|re| re.find(input));
-        let start = first.map_or(0, |m| {
-            let before = &input[..m.start()];
-            before.char_indices().rev().nth(limit / 3).map_or(0, |(i, _)| i)
-        });
-        let remaining = &input[start..];
-        let end = remaining
-            .char_indices()
-            .nth(limit)
-            .map_or(remaining.len(), |(i, _)| i);
-        let content = &remaining[..end];
         let mut out = String::new();
-        if start > 0 {
-            out.push('…');
-        }
-        let mut last = 0;
-        if let Some(re) = &self.0 {
-            for found in re.find_iter(content) {
-                escape_html_into(&content[last..found.start()], &mut out);
-                out.push_str("<strong>");
-                escape_html_into(found.as_str(), &mut out);
-                out.push_str("</strong>");
-                last = found.end();
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        if let Some(re) = &self.0
+            && limit != usize::MAX
+        {
+            let context = (limit / 3).min(32);
+            let mut covered = 0usize;
+            for hit in overlapping_matches(re, input) {
+                let left = input[..hit.start]
+                    .char_indices()
+                    .rev()
+                    .nth(context.saturating_sub(1))
+                    .map_or(0, |(i, _)| i);
+                let right = hit.end + char_end(&input[hit.end..], context);
+                let start = if let Some(last) = windows.last_mut()
+                    && left <= last.1
+                {
+                    let end = last.1;
+                    last.1 = last.1.max(right);
+                    end
+                } else {
+                    windows.push((left, right));
+                    left
+                };
+                if start < right {
+                    covered = covered.saturating_add(input[start..right].chars().count());
+                }
+                if covered >= limit.saturating_add(32) {
+                    break;
+                }
             }
         }
-        escape_html_into(&content[last..], &mut out);
-        if end < remaining.len() {
-            out.push('…');
+        if windows.is_empty() {
+            windows.push((0, input.len()));
+        }
+        let mut remaining = limit;
+        let mut end = 0;
+        for (start, stop) in windows {
+            if remaining == 0 {
+                break;
+            }
+            if start > end {
+                out.push_str("...");
+            }
+            let window = &input[start..stop];
+            let clipped = &window[..char_end(window, remaining)];
+            end = start + clipped.len();
+            if remaining != usize::MAX {
+                remaining -= clipped.chars().count();
+            }
+            let mut last = 0;
+            if let Some(re) = &self.0 {
+                let mut matches = overlapping_matches(re, clipped).peekable();
+                while let Some(mut found) = matches.next() {
+                    while matches.peek().is_some_and(|next| next.start < found.end) {
+                        if let Some(next) = matches.next() {
+                            found.end = found.end.max(next.end);
+                        }
+                    }
+                    escape_html_into(&clipped[last..found.start], &mut out);
+                    out.push_str("<strong>");
+                    escape_html_into(&clipped[found.clone()], &mut out);
+                    out.push_str("</strong>");
+                    last = found.end;
+                }
+            }
+            escape_html_into(&clipped[last..], &mut out);
+        }
+        if end < input.len() {
+            out.push_str("...");
         }
         out
     }
+}
+
+fn overlapping_matches<'a>(
+    re: &'a regex::Regex,
+    text: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let found = re.find_at(text, next)?;
+        next = found.start() + text.get(found.start()..)?.chars().next()?.len_utf8();
+        Some(found.range())
+    })
+}
+
+fn char_end(text: &str, chars: usize) -> usize {
+    text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i)
 }
 
 pub(crate) fn escape_html_into(input: &str, out: &mut String) {
@@ -729,5 +1006,61 @@ pub(crate) fn escape_html_into(input: &str, out: &mut String) {
             '\'' => out.push_str("&#39;"),
             _ => out.push(ch),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_and_absolute_date_formats_share_a_clock() {
+        let now = time::Date::from_calendar_date(2026, time::Month::March, 31)
+            .unwrap()
+            .with_hms(15, 20, 45)
+            .unwrap();
+        for (relative, absolute) in [
+            ("now", "2026-03-31 15:20:45"),
+            ("today", "2026-03-31"),
+            ("yesterday", "2026-03-30T00:00:00"),
+            ("tomorrow", "2026-04-01"),
+            ("-2 weeks", "2026-03-17 15:20:45"),
+            ("+1 day", "2026-04-01 15:20:45"),
+            ("-1 month", "2026-03-03 15:20:45"),
+            ("+1 year", "2027-03-31 15:20:45"),
+            ("-2 hours", "2026-03-31 13:20:45"),
+            ("+2 minutes", "2026-03-31T15:22:45Z"),
+        ] {
+            let time = parse_date(relative, now);
+            assert!(time.is_some(), "{relative}");
+            assert_eq!(time, parse_date(absolute, now), "{relative}");
+        }
+        for invalid in [
+            "",
+            "+999999999 weeks",
+            "yesterdday",
+            "2026-02-29",
+            "2026-03-31T25:00:00",
+        ] {
+            assert_eq!(parse_date(invalid, now), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn full_preview_merges_nearby_hits_and_skips_distant_gaps() {
+        let gap = "skip this ".repeat(80);
+        let text = format!("< BETA and alpha before {gap}after beta 🦆 alpha &");
+        let formatter = SearchResultsFormatter::new(&SearchOptions::parse("alpha beta", true));
+        let out = formatter.excerpt(&text, 260);
+        assert_eq!(out.matches("<strong>").count(), 4);
+        assert!(out.contains("&lt; <strong>BETA</strong> and <strong>alpha</strong>"));
+        assert!(out.contains("...") && !out.contains(&gap));
+        assert!(out.ends_with("<strong>alpha</strong> &amp;"));
+        let overlap = SearchResultsFormatter::new(&SearchOptions::parse("abc bcd", true));
+        assert_eq!(overlap.excerpt("abcd", 260), "<strong>abcd</strong>");
+        let ordinary = ordinary_excerpt(&format!("{}tail", "é".repeat(100)));
+        assert_eq!(ordinary.chars().count(), 100);
+        assert!(ordinary.ends_with("..."));
+        assert!(!ordinary.contains("<strong>"));
     }
 }

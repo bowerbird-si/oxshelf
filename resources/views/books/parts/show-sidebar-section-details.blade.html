@@ -2,7 +2,7 @@
     <h5>{{ php::echo(trans('common.details')) }}</h5>
     <div class="blended-links">
         @include('entities.meta', { entity: book, watch_options: watch_options, reference_count: reference_count })
-        @if(php::boolval(book.has_permissions))
+        @if(php::boolval(book.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), book)))
                     <a href="{{ php::echo(entity_url(context('app_url'), book, '/permissions')) }}" class="entity-meta-item">

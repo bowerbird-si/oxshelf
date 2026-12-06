@@ -1,9 +1,9 @@
 <div class="mb-xl">
     <h5>{{ php::echo(trans('common.details')) }}</h5>
     <div class="blended-links">
-        @include('entities.meta', { entity: chapter, watch_options: watch_options })
+        @include('entities.meta', { entity: chapter, watch_options: watch_options, reference_count: reference_count })
 
-        @if(php::boolval(book.has_permissions))
+        @if(php::boolval(book.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), book)))
                     <a href="{{ php::echo(entity_url(context('app_url'), book, '/permissions')) }}" class="entity-meta-item">
@@ -19,7 +19,7 @@
             </div>
         @endif
 
-        @if(php::boolval(chapter.has_permissions))
+        @if(php::boolval(chapter.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), chapter)))
                     <a href="{{ php::echo(entity_url(context('app_url'), chapter, '/permissions')) }}" class="entity-meta-item">

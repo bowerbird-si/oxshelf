@@ -29,17 +29,10 @@ pub struct SearchOptions {
     pub(super) filters: Vec<Filter>,
 }
 
-static EXACT: LazyLock<Regex> = LazyLock::new(|| pattern(r#"(-?)"((?:\\.|[^"\\])*)""#));
-static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"(-?)\[((?:\\.|[^\]\\\r\n])*)\]"));
-static FILTER: LazyLock<Regex> = LazyLock::new(|| pattern(r"(-?)\{((?:\\.|[^}\\\r\n])*)\}"));
-static OPERATOR: LazyLock<Regex> = LazyLock::new(|| pattern(r"<=|>=|!=|=|<|>|like"));
-
-fn pattern(s: &str) -> Regex {
-    match Regex::new(s) {
-        Ok(re) => re,
-        Err(e) => unreachable!("invalid static search pattern: {e}"),
-    }
-}
+static EXACT: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(-?)"((?:\\.|[^"\\])*)""#).ok());
+static TAG: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(-?)\[((?:\\.|[^\]\\\r\n])*)\]").ok());
+static FILTER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(-?)\{((?:\\.|[^}\\\r\n])*)\}").ok());
+static OPERATOR: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"<=|>=|!=|=|<|>|like").ok());
 
 fn decode_escapes(text: &str) -> String {
     let mut chars = text.chars();
@@ -162,23 +155,32 @@ impl SearchOptions {
     }
 
     fn add_string(&mut self, query: &str) {
-        for cap in EXACT.captures_iter(query) {
-            let text = decode_escapes(&cap[2]);
-            if !matches!(text.as_str(), "" | "0") {
-                self.exacts.push(value(&text, &cap[1] == "-"));
+        let mut query = std::borrow::Cow::Borrowed(query);
+        for (regex, category) in [(&EXACT, "exact"), (&TAG, "tag"), (&FILTER, "filter")] {
+            let Some(regex) = regex.as_ref() else { continue };
+            for cap in regex.captures_iter(&query) {
+                let Some(text) = cap.get(2).map(|m| m.as_str()) else {
+                    continue;
+                };
+                let negated = cap.get(1).is_some_and(|m| m.as_str() == "-");
+                match category {
+                    "exact" => {
+                        let decoded = decode_escapes(text);
+                        if !matches!(decoded.as_str(), "" | "0") {
+                            self.exacts.push(value(&decoded, negated));
+                        }
+                    }
+                    "tag" => self.tags.push(value(&decode_brace_escapes(text, ']'), negated)),
+                    _ => self
+                        .filters
+                        .push(Filter::parse(&decode_brace_escapes(text, '}'), negated)),
+                }
+            }
+            if regex.is_match(&query) {
+                query = std::borrow::Cow::Owned(regex.replace_all(&query, "").into_owned());
             }
         }
-        let query = EXACT.replace_all(query, "");
-        for cap in TAG.captures_iter(&query) {
-            self.tags
-                .push(value(&decode_brace_escapes(&cap[2], ']'), &cap[1] == "-"));
-        }
-        let query = TAG.replace_all(&query, "");
-        for cap in FILTER.captures_iter(&query) {
-            self.filters
-                .push(Filter::parse(&decode_brace_escapes(&cap[2], '}'), &cap[1] == "-"));
-        }
-        self.add_standard(&FILTER.replace_all(&query, ""));
+        self.add_standard(&query);
     }
 
     fn add_standard(&mut self, query: &str) {
@@ -325,7 +327,7 @@ impl fmt::Display for SearchOptions {
 }
 
 pub(super) fn tag_parts(tag: &str) -> (&str, &'static str, &str) {
-    if let Some(found) = OPERATOR.find(tag) {
+    if let Some(found) = OPERATOR.as_ref().and_then(|re| re.find(tag)) {
         let right = tag[found.end()..].trim();
         if !right.is_empty() {
             let op = match found.as_str() {

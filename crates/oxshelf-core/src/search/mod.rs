@@ -11,5 +11,4 @@ mod query;
 
 pub use index::SearchIndex;
 pub use options::SearchOptions;
-pub(crate) use query::escape_html_into;
 pub use query::{SearchPage, SearchResult, SearchResultsFormatter, SearchRunner, SearchScope, SearchTag};

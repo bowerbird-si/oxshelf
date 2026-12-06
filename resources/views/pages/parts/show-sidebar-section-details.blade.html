@@ -1,9 +1,9 @@
 <div id="page-details" class="entity-details mb-xl">
     <h5>{{ php::echo(trans('common.details')) }}</h5>
     <div class="blended-links">
-        @include('entities.meta', { entity: page, watch_options: watch_options })
+        @include('entities.meta', { entity: page, watch_options: watch_options, reference_count: reference_count })
 
-        @if(php::boolval(book.has_permissions))
+        @if(php::boolval(book.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), book)))
                     <a href="{{ php::echo(entity_url(context('app_url'), book, '/permissions')) }}" class="entity-meta-item">
@@ -19,7 +19,7 @@
             </div>
         @endif
 
-        @if(php::boolval(page.chapter) && php::boolval(page.chapter.has_permissions))
+        @if(php::boolval(page.chapter?.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), page.chapter)))
                     <a href="{{ php::echo(entity_url(context('app_url'), page.chapter, '/permissions')) }}" class="entity-meta-item">
@@ -35,7 +35,7 @@
             </div>
         @endif
 
-        @if(php::boolval(page.has_permissions))
+        @if(php::boolval(page.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), page)))
                     <a href="{{ php::echo(entity_url(context('app_url'), page, '/permissions')) }}" class="entity-meta-item">
@@ -51,7 +51,7 @@
             </div>
         @endif
 
-        @if(php::boolval(page.template))
+        @if(php::boolval(page.template ?? false))
             <div class="entity-meta-item">
                 @icon('template')
                 <div>{{ php::echo(trans('entities.pages_is_template')) }}</div>

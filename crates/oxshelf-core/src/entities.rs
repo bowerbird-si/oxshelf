@@ -6,6 +6,7 @@ use crate::{
     hooks::EntityEvent,
     models::{Book, Chapter, Entity, EntityKey, EntityType, Page, Shelf},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
+    references::ReferenceUpdater,
     repository::Repository,
 };
 use rand::distr::{Alphanumeric, SampleString};
@@ -311,6 +312,13 @@ pub enum FieldUpdate<T> {
     Set(T),
 }
 
+struct CopyRow<'a> {
+    name: &'a str,
+    book: Option<u64>,
+    chapter: Option<u64>,
+    priority: Option<u32>,
+}
+
 /// Full input for a shelf, book or chapter.
 #[derive(Default)]
 pub struct ContainerInput<'a> {
@@ -326,6 +334,21 @@ pub struct ContainerInput<'a> {
     pub sort_rule_id: Option<u32>,
     /// Replacement tags when supplied, including an explicit empty list.
     pub tags: Option<Vec<crate::collaboration::Tag>>,
+}
+
+/// Destination and display name for a new copy.
+///
+/// ```
+/// use oxshelf_core::entities::CopyInput;
+/// let copy = CopyInput { name: "New chapter", book_id: Some(12), chapter_id: None };
+/// ```
+pub struct CopyInput<'a> {
+    /// Name of the copied root. Descendants keep their names.
+    pub name: &'a str,
+    /// Destination book for pages and chapters. Omit for a book copy.
+    pub book_id: Option<u64>,
+    /// Optional destination chapter for a page copy.
+    pub chapter_id: Option<u64>,
 }
 
 /// A visible chapter and its visible pages.
@@ -1182,6 +1205,201 @@ impl Repository {
             }
         }
         Ok(Some(pages))
+    }
+
+    /// Copies a published page, chapter, or book, along with visible published descendants.
+    ///
+    /// The new entities inherit destination permissions. Links between copies are
+    /// remapped in the same transaction, using the supplied app URL configuration.
+    ///
+    /// ```no_run
+    /// # async fn copy(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, source: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::{entities::CopyInput, references::ReferenceUpdater};
+    /// let input = CopyInput { name: "Handbook copy", book_id: None, chapter_id: None };
+    /// repo.copy_entity(actor, source, &input, &ReferenceUpdater::default()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn copy_entity(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+        input: &CopyInput<'_>,
+        references: &ReferenceUpdater,
+    ) -> DomainResult<Entity> {
+        validate_name(input.name)?;
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
+        let mut tx = self.begin_domain_transaction().await?;
+        let db = tx.conn();
+        let source = self.lock_entity(db, key).await?;
+        let access = PermissionApplicator::new(self, actor);
+        access.require(db, &source, Permission::View).await?;
+        if let Some(book) = source.book_id {
+            let book = self
+                .lock_entity(db, EntityKey::new(book, EntityType::Book))
+                .await?;
+            access.require(db, &book, Permission::View).await?;
+        }
+        let priority = match (key.kind, input.book_id, input.chapter_id) {
+            (EntityType::Book, None, None) => {
+                actor.require(Permission::BookCreateAll)?;
+                None
+            }
+            (EntityType::Chapter, Some(book), None) | (EntityType::Page, Some(book), _) => {
+                let book_row = self
+                    .lock_entity(db, EntityKey::new(book, EntityType::Book))
+                    .await?;
+                access.require(db, &book_row, Permission::View).await?;
+                let parent = self.lock_parent(db, book, input.chapter_id).await?;
+                access.require(db, &parent, Permission::View).await?;
+                let permission = if key.kind == EntityType::Page {
+                    Permission::PageCreate
+                } else {
+                    Permission::ChapterCreate
+                };
+                access.require(db, &parent, permission).await?;
+                Some(self.next_priority(db, book, input.chapter_id).await?)
+            }
+            _ => return Err(DomainError::Invalid("invalid copy destination")),
+        };
+        let request = CopyRow {
+            name: input.name,
+            book: input.book_id,
+            chapter: input.chapter_id,
+            priority,
+        };
+        // Read descendants before adding anything (the copy may be in the same book).
+        let entities = self.prefix.table("entities");
+        let pages = self.prefix.table("entity_page_data");
+        let mut descendants = QueryBuilder::new(format!(
+            "SELECT e.* FROM {entities} e LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
+             WHERE e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=0))"
+        ));
+        let children: Vec<Entity> = match key.kind {
+            EntityType::Page | EntityType::Shelf => Vec::new(),
+            kind => {
+                descendants
+                    .push(" AND e.book_id=")
+                    .push_bind(if kind == EntityType::Book {
+                        key.id
+                    } else {
+                        source.book_id.ok_or(DomainError::NotFound)?
+                    });
+                if kind == EntityType::Chapter {
+                    descendants
+                        .push(" AND e.type='page' AND e.chapter_id=")
+                        .push_bind(key.id);
+                }
+                access.restrict_entity_sql(&mut descendants);
+                descendants.push(" ORDER BY e.type,e.priority,e.id");
+                descendants.build_query_as().fetch_all(&mut *db).await?
+            }
+        };
+        let root = self.insert_copy(db, actor, key, request).await?;
+        let mut copies = vec![(key, root)];
+        let mut chapters = HashMap::new();
+        if key.kind == EntityType::Chapter {
+            chapters.insert(key.id, root.id);
+        }
+        let book = if key.kind == EntityType::Book {
+            Some(root.id)
+        } else {
+            input.book_id
+        };
+        for child in children {
+            let chapter = match child.chapter_id.filter(|id| *id != 0) {
+                Some(id) => {
+                    let Some(&copy) = chapters.get(&id) else { continue };
+                    Some(copy)
+                }
+                None => None,
+            };
+            let new = self
+                .insert_copy(
+                    db,
+                    actor,
+                    child.key,
+                    CopyRow {
+                        name: &child.name,
+                        book,
+                        chapter,
+                        priority: child.priority,
+                    },
+                )
+                .await?;
+            if child.key.kind == EntityType::Chapter {
+                chapters.insert(child.key.id, new.id);
+            }
+            copies.push((child.key, new));
+        }
+        let root = self.lock_entity(db, root).await?;
+        // Parents have already been inserted. Rebuild permissions and then
+        // maintain the derived indexes only after the links point at the copies.
+        for &(_, copy) in &copies {
+            JointPermissionBuilder(self).rebuild(db, Some(copy), None).await?;
+        }
+        self.record_activity(db, actor.id(), event(key.kind, true), root.key, "")
+            .await?;
+        references.remap_copy(&mut tx, &copies).await?;
+        for (_, copy) in copies {
+            self.emit_entity_event(tx.conn(), EntityEvent::Created(copy))
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(root)
+    }
+
+    async fn insert_copy(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        source: EntityKey,
+        input: CopyRow<'_>,
+    ) -> DomainResult<EntityKey> {
+        let slug = SlugGenerator(self)
+            .entity_slug(db, source.kind, input.book, input.name, None)
+            .await?;
+        let entities = self.prefix.table("entities");
+        let id = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {entities} (type,name,slug,book_id,chapter_id,priority,created_by,updated_by,owned_by,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,?,NOW(),NOW())"
+        ))).bind(source.kind.as_str()).bind(input.name.trim()).bind(slug)
+            .bind(input.book).bind(input.chapter).bind(input.priority)
+            .bind(actor.id()).bind(actor.id()).bind(actor.id())
+            .execute(&mut *db).await?.last_insert_id();
+        let inserted = if source.kind == EntityType::Page {
+            let pages = self.prefix.table("entity_page_data");
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown)
+                 SELECT ?,false,template,0,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=0"
+            )))
+            .bind(id)
+            .bind(source.id)
+            .execute(&mut *db)
+            .await?
+        } else {
+            let data = self.prefix.table("entity_container_data");
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {data} (entity_id,entity_type,description,description_html,image_id,sort_rule_id)
+                 SELECT ?,entity_type,description,description_html,image_id,sort_rule_id FROM {data} WHERE entity_id=? AND entity_type=?"
+            ))).bind(id).bind(source.id).bind(source.kind.as_str()).execute(&mut *db).await?
+        };
+        if inserted.rows_affected() != 1 {
+            return Err(DomainError::NotFound);
+        }
+        let tags = self.prefix.table("tags");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {tags} (entity_id,entity_type,name,value,`order`)
+             SELECT ?,entity_type,name,value,`order` FROM {tags} WHERE entity_id=? AND entity_type=?"
+        )))
+        .bind(id)
+        .bind(source.id)
+        .bind(source.kind.as_str())
+        .execute(db)
+        .await?;
+        Ok(EntityKey::new(id, source.kind))
     }
 
     pub(crate) async fn move_row(

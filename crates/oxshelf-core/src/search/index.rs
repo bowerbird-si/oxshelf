@@ -33,15 +33,21 @@ impl SearchIndex {
     /// # }
     /// ```
     pub async fn backfill(repo: &Repository) -> DomainResult<()> {
-        let mut tx = repo.begin_domain_transaction().await?;
-        let terms = repo.prefix.table("search_terms");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {terms}")))
-            .execute(tx.conn())
-            .await?;
-        for key in super::super::references::published_keys(tx.conn(), &repo.prefix).await? {
-            Self::refresh(tx.conn(), &repo.prefix, key).await?;
+        let mut cursor = None;
+        loop {
+            let mut tx = repo.begin_domain_transaction().await?;
+            let batch = crate::references::entity_batch(tx.conn(), &repo.prefix, cursor, 250).await?;
+            for &key in &batch {
+                Self::refresh(tx.conn(), &repo.prefix, key).await?;
+            }
+            tx.commit().await?;
+            cursor = batch.last().copied();
+            if batch.len() < 250 {
+                break;
+            }
         }
-        tx.commit().await
+        let terms = repo.prefix.table("search_terms");
+        crate::references::prune_orphans(repo, &terms, "entity_id", "entity_type").await
     }
 
     pub(crate) async fn refresh(

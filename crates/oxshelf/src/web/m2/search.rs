@@ -38,7 +38,9 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         ["search", scope @ ("book" | "chapter"), id] => {
             let id = number(id)?;
             let scope = if *scope == "book" {
-                repo.visible_book(actor, id).await?.ok_or_else(missing)?;
+                repo.visible_entity(actor, EntityKey::new(id, EntityType::Book))
+                    .await?
+                    .ok_or_else(missing)?;
                 SearchScope::Book(id)
             } else {
                 let chapter = repo.visible_chapter(actor, id).await?.ok_or_else(missing)?;
@@ -47,7 +49,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .ok_or_else(missing)?;
                 SearchScope::Chapter(id)
             };
-            let results = runner.run(&options, scope, 1, 20).await?;
+            let results = runner.fragment(&options, scope).await?;
             req.render(
                 "search.list",
                 json!({"entities": result_views(results, false, false), "show_path": false}),
@@ -67,7 +69,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
             let mut rows = if req.query.get("term").is_none() {
                 runner.popular(&options).await?
             } else {
-                runner.run(&options, SearchScope::All, 1, 20).await?
+                runner.fragment(&options, SearchScope::All).await?
             };
             let mut entities = Vec::with_capacity(rows.results.len());
             let permission = req.query.get("permission").filter(|s| *s != "view");
@@ -95,14 +97,14 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
             )
         }
         ["search", "entity-selector-templates"] => {
-            let results = runner.run(&options, SearchScope::Templates, 1, 20).await?;
+            let results = runner.fragment(&options, SearchScope::Templates).await?;
             req.render(
                 "search.selector",
                 json!({"entities": result_views(results, false, false), "suggestions": false}),
             )
         }
         ["search", "suggest"] => {
-            let results = runner.run(&options, SearchScope::All, 1, 5).await?;
+            let results = runner.suggest(&options).await?;
             req.render(
                 "search.selector",
                 json!({"entities": result_views(results, true, false), "suggestions": true}),
@@ -132,43 +134,15 @@ fn result_views(page: SearchPage, hide_excerpt: bool, highlight: bool) -> Vec<Va
 }
 
 async fn siblings(req: &WebRequest<'_>, runner: &SearchRunner<'_>) -> Result<Response> {
-    let repo = &req.app.repo;
-    let actor = req.actor()?;
     let kind = EntityType::try_from(req.query.text("entity_type").to_owned()).map_err(|_| missing())?;
     let id = number(req.query.text("entity_id"))?;
-    let row = repo
-        .visible_entity(actor, EntityKey::new(id, kind))
-        .await?
-        .ok_or_else(missing)?;
-    if kind == EntityType::Page {
-        repo.visible_page(actor, id)
-            .await?
-            .filter(|page| !page.draft)
-            .ok_or_else(missing)?;
-    }
-    let scope = match kind {
-        EntityType::Page | EntityType::Chapter => {
-            let book = row.book_id.ok_or_else(missing)?;
-            repo.visible_book(actor, book).await?.ok_or_else(missing)?;
-            if let Some(chapter) = row.chapter_id.filter(|&cid| kind == EntityType::Page && cid != 0) {
-                SearchScope::Chapter(chapter)
-            } else {
-                SearchScope::BookSiblings(book)
-            }
-        }
-        _ => SearchScope::SiblingType(kind),
-    };
-    let results = runner.run(&SearchOptions::default(), scope, 1, 1000).await?;
-    let mut entities = result_views(results, true, false);
-    if kind == EntityType::Book
-        && let Some(shelf) = req.query.get("shelf").and_then(|id| id.parse().ok())
-        && repo.visible_shelf(actor, shelf).await?.is_some()
-    {
-        let rows = repo.shelf_books_meta(actor, shelf).await?;
-        if rows.iter().any(|book| book.entity.key.id == id) {
-            entities = rows.iter().map(crate::web::wiki::meta_view).collect();
-        }
-    }
+    let shelf = req
+        .query
+        .get("shelf")
+        .and_then(|id| id.parse().ok())
+        .or(req.session.context_bookshelf_id);
+    let results = runner.siblings(EntityKey::new(id, kind), shelf).await?;
+    let entities = result_views(results, true, false);
     req.render(
         "entities.list-basic",
         json!({"entities": entities, "style": "compact"}),

@@ -5,7 +5,7 @@ use oxshelf_core::{
     entities::{ContainerInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
-    references::PageIncludeParser,
+    references::{PageIncludeParser, ReferenceStore},
     revisions::{PageInput, RevisionMeta, SavedDraft},
     search::SearchRunner,
     trash::TrashCan,
@@ -354,6 +354,29 @@ fn sidebar(location: &str, current: &Value, book: &Value, tree: &[Value]) -> Val
     })
 }
 
+fn add_reference_details(data: &mut Value, kind: EntityType, count: i64) {
+    let key = format!("{}-show:right", bucket(kind));
+    let entity = model(kind);
+    let mut details = json!({"reference_count":count,"watch_options":null});
+    details[entity] = data[entity].clone();
+    if matches!(kind, PageKind | Chapter) {
+        details["book"] = data["book"].clone();
+    }
+    let block = json!({
+        "view":format!("{}.parts.show-sidebar-section-details", bucket(kind)),
+        "data":details,
+    });
+    if data["view_blocks"].is_null() {
+        data["view_blocks"] = json!({});
+    }
+    let right = &mut data["view_blocks"][key];
+    if let Some(blocks) = right.as_array_mut() {
+        blocks.push(block);
+    } else {
+        *right = json!([block]);
+    }
+}
+
 pub(super) fn list_sort(ty: &str) -> Value {
     const ENTITY_COLUMNS: &[&str] = &["name", "created_at", "updated_at"];
     let columns = sort_columns(ty);
@@ -689,6 +712,15 @@ async fn show_container(
         _ => {}
     }
     project_access(req, row).await?;
+    if action.is_empty() && req.method == Method::GET {
+        if kind == Shelf {
+            req.session.context_bookshelf_id = Some(row.key.id);
+        } else if kind == Book
+            && let Some(shelf) = req.query.get("shelf").and_then(|id| id.parse().ok())
+        {
+            req.session.context_bookshelf_id = Some(shelf);
+        }
+    }
     let actor = req.actor()?;
     let mut list_options = list_sort(prefix);
     let mut data = match kind {
@@ -758,6 +790,10 @@ async fn show_container(
     data["watch_options"] = data[model(kind)]["watch_options"].clone();
     data["view"] = json!("list");
     data["list_options"] = list_options;
+    if action.is_empty() {
+        let count = ReferenceStore::new(repo).incoming_count(actor, row.key).await?;
+        add_reference_details(&mut data, kind, count);
+    }
     if action.is_empty() && req.method == Method::GET {
         SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
     }
@@ -1020,12 +1056,15 @@ async fn published(
             if req.method == Method::GET {
                 SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
             }
-            req.render(
-                "pages.show",
-                json!({"page":data, "page_title":row.name,
+            let mut view = json!({"page":data, "book":book_view, "page_title":row.name,
                 "comment_tree":comment_tree,
-                "watch_options":data["watch_options"],"view_blocks":sidebar("pages-show",&data,&book_view,&tree(req,book).await?)}),
-            )
+                "watch_options":data["watch_options"],
+                "view_blocks":sidebar("pages-show",&data,&book_view,&tree(req,book).await?)});
+            let count = ReferenceStore::new(repo)
+                .incoming_count(req.actor()?, row.key)
+                .await?;
+            add_reference_details(&mut view, PageKind, count);
+            req.render("pages.show", view)
         }
         ["edit"] if get(req) => render_edit(req, &page).await,
         [] if req.method == Method::PUT => {
@@ -1244,8 +1283,12 @@ async fn permissions(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Re
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
         [] | ["home"] if get(req) => home(req).await,
-        ["books"] if get(req) => index(req, Book, false).await,
-        ["shelves"] if get(req) => index(req, Shelf, false).await,
+        [kind @ ("books" | "shelves")] if get(req) => {
+            if req.method == Method::GET {
+                req.session.context_bookshelf_id = None;
+            }
+            index(req, if *kind == "books" { Book } else { Shelf }, false).await
+        }
         ["create-shelf"] if get(req) => create_container(req, Shelf, None).await,
         ["create-book"] if get(req) => create_container(req, Book, None).await,
         ["shelves"] if req.method == Method::POST => create_container(req, Shelf, None).await,

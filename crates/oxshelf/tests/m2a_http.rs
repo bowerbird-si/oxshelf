@@ -392,3 +392,262 @@ async fn regeneration_checks_maintenance_permission_and_csrf() -> Result {
     })
     .await
 }
+
+#[tokio::test]
+async fn sibling_navigation_uses_session_shelf_and_has_no_thousand_row_cap() -> Result {
+    live(|f| async move {
+        let repo = f.repo.clone();
+        let admin = repo.user_context(1).await?;
+        SettingsRepo::new(&repo).set("app-public", &json!(true)).await?;
+        let alpha = repo
+            .create_book(&admin, &container("Alpha member"))
+            .await?
+            .entity
+            .key;
+        let zulu = repo
+            .create_book(&admin, &container("Zulu member"))
+            .await?
+            .entity
+            .key;
+        let outside = repo
+            .create_book(&admin, &container("Outside book"))
+            .await?
+            .entity
+            .key;
+        let hidden = repo
+            .create_book(&admin, &container("Hidden member"))
+            .await?
+            .entity
+            .key;
+        let shelf = repo
+            .create_shelf_with_books(
+                &admin,
+                &container("Reading list"),
+                &[zulu.id, hidden.id, alpha.id],
+            )
+            .await?
+            .entity
+            .key;
+        PermissionsUpdater::new(&repo)
+            .update_entity_permissions(
+                &admin,
+                hidden,
+                &[EntityPermissionRule {
+                    role_id: 4,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+
+        let dir = tempfile::tempdir()?;
+        let sessions = FileSessions::new(dir.path(), Duration::from_secs(3600));
+        let router = app(repo.clone(), sessions)?;
+        let visit = request(&router, Method::GET, "/shelves/reading-list", None, false).await?;
+        assert_eq!(visit.status(), StatusCode::OK);
+        let cookie = visit.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .and_then(|pair| pair.strip_prefix("oxshelf_session="))
+            .ok_or("missing session cookie")?;
+        let path = format!("/search/entity/siblings?entity_type=book&entity_id={}", alpha.id);
+        let context = html(&router, &path, Some(cookie)).await?;
+        assert!(
+            context.find("Zulu member").ok_or("missing shelf member")?
+                < context.find("Alpha member").ok_or("missing shelf member")?
+        );
+        assert!(!context.contains("Outside book") && !context.contains("Hidden member"));
+        let explicit = html(&router, &format!("{path}&shelf={}", shelf.id), None).await?;
+        assert!(explicit.contains("Zulu member") && !explicit.contains("Outside book"));
+        let outside_path = format!(
+            "/search/entity/siblings?entity_type=book&entity_id={}",
+            outside.id
+        );
+        assert!(
+            html(&router, &outside_path, Some(cookie))
+                .await?
+                .contains("Outside book")
+        );
+
+        // Import a large number of direct page siblings through the same schema.
+        // Draft and hidden checks still apply to this metadata-only endpoint.
+        let root = repo
+            .create_page(&admin, alpha.id, None, &page("Root", "<p>Unique body marker</p>"))
+            .await?
+            .entity
+            .key;
+        let draft = repo
+            .create_draft_page_with_input(&admin, alpha.id, None, &page("Unpublished sibling", ""))
+            .await?
+            .entity
+            .key;
+        let entities = f.table("entities");
+        let bodies = f.table("entity_page_data");
+        let mut rows = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "INSERT INTO {entities} (id,type,name,slug,book_id,priority) "
+        ));
+        let imported = 20_000..21_002u64;
+        rows.push_values(imported.clone(), |mut row, id| {
+            row.push_bind(id)
+                .push_bind("page")
+                .push_bind(format!("Imported sibling {id}"))
+                .push_bind(format!("imported-{id}"))
+                .push_bind(alpha.id)
+                .push_bind(id);
+        });
+        rows.build().execute(&f.pool).await?;
+        let mut rows = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "INSERT INTO {bodies} (page_id,draft,template,revision_count,editor,html,text,markdown) "
+        ));
+        rows.push_values(imported, |mut row, id| {
+            row.push_bind(id).push_unseparated(",0,0,0,'wysiwyg','','',''");
+        });
+        rows.build().execute(&f.pool).await?;
+        let joint = f.table("joint_permissions");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {joint} (role_id,entity_type,entity_id,status,owner_id)
+             SELECT j.role_id,j.entity_type,e.id,j.status,j.owner_id FROM {joint} j
+             CROSS JOIN {entities} e WHERE j.entity_id=? AND j.entity_type='page'
+             AND e.type='page' AND e.id BETWEEN 20000 AND 21001"
+        )))
+        .bind(root.id)
+        .execute(&f.pool)
+        .await?;
+        let full = html(
+            &router,
+            &format!("/search/entity/siblings?entity_type=page&entity_id={}", root.id),
+            None,
+        )
+        .await?;
+        assert!(full.contains("Imported sibling 21001"));
+        assert!(!full.contains("Unpublished sibling") && !full.contains("Unique body marker"));
+        let draft = request(
+            &router,
+            Method::GET,
+            &format!("/search/entity/siblings?entity_type=page&entity_id={}", draft.id),
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(draft.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn entity_details_display_only_visible_backlinks_and_ajax_uses_ordinary_excerpt() -> Result {
+    live(|f| async move {
+        let cfg = config()?;
+        let repo = f
+            .repo
+            .clone()
+            .with_domain_hook(ReferenceUpdater::from_config(&cfg))
+            .with_domain_hook(SearchIndex);
+        let admin = repo.user_context(1).await?;
+        SettingsRepo::new(&repo).set("app-public", &json!(true)).await?;
+        let shelf = repo
+            .create_shelf(&admin, &container("Count shelf"))
+            .await?
+            .entity
+            .key;
+        let book = repo
+            .create_book(&admin, &container("Count book"))
+            .await?
+            .entity
+            .key;
+        let chapter = repo
+            .create_chapter(&admin, book.id, &container("Count chapter"))
+            .await?
+            .entity
+            .key;
+        let target = repo
+            .create_page(&admin, book.id, Some(chapter.id), &page("Count page", ""))
+            .await?
+            .entity
+            .key;
+        let bodies = format!("<p>Intro {} separatedsearch</p>", "é".repeat(220));
+        repo.create_page(&admin, book.id, Some(chapter.id), &page("Excerpt", &bodies))
+            .await?;
+        let links = [
+            (shelf, "/shelves/count-shelf"),
+            (book, "/books/count-book"),
+            (chapter, "/books/count-book/chapter/count-chapter"),
+            (target, "/books/count-book/page/count-page"),
+        ];
+        let anchors = links
+            .iter()
+            .map(|(_, url)| format!("<a href='/wiki{url}'>Link</a>"))
+            .collect::<String>();
+        let hidden = repo
+            .create_page(&admin, book.id, None, &page("Hidden source", &anchors))
+            .await?
+            .entity
+            .key;
+        PermissionsUpdater::new(&repo)
+            .update_entity_permissions(
+                &admin,
+                hidden,
+                &[EntityPermissionRule {
+                    role_id: 4,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        let dir = tempfile::tempdir()?;
+        let sessions = FileSessions::new(dir.path(), Duration::from_secs(3600));
+        session(&f, &sessions, ADMIN, 1).await?;
+        let router = app(f.repo.clone(), sessions)?;
+        for (_, url) in links {
+            let href = format!("href=\"/wiki{url}/references\"");
+            assert!(!html(&router, url, None).await?.contains(&href), "{url}");
+            assert!(html(&router, url, Some(ADMIN)).await?.contains(&href), "{url}");
+        }
+        let source = repo
+            .create_page(&admin, book.id, None, &page("Public source", &anchors))
+            .await?
+            .entity
+            .key;
+        for (key, url) in links {
+            let href = format!("href=\"/wiki{url}/references\"");
+            let shown = html(&router, url, None).await?;
+            assert!(shown.contains(&href), "{url}");
+            let rows = oxshelf_core::references::ReferenceStore::new(&repo)
+                .incoming(&repo.public_user().await?, key)
+                .await?;
+            assert_eq!(
+                rows.into_iter().map(|(row, _)| row.key).collect::<Vec<_>>(),
+                [source]
+            );
+        }
+
+        for path in [
+            format!("/search/book/{}?term=separatedsearch", book.id),
+            format!("/search/chapter/{}?term=separatedsearch", chapter.id),
+            "/search/entity-selector?term=separatedsearch&types=page".to_owned(),
+        ] {
+            let result = html(&router, &path, None).await?;
+            let preview = format!("Intro {}...", "é".repeat(91));
+            assert!(result.contains(&preview), "{path}: {result}");
+            assert!(!result.contains("<strong>separatedsearch</strong>"));
+        }
+        // A metadata-only query must work even when its connection cannot
+        // access the usual body columns. Rename only this fixture's columns.
+        let pages = f.table("entity_page_data");
+        let containers = f.table("entity_container_data");
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {pages} RENAME COLUMN text TO unavailable_text, RENAME COLUMN html TO unavailable_html"
+        ))).execute(&f.pool).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {containers} RENAME COLUMN description TO unavailable_description, RENAME COLUMN description_html TO unavailable_html"
+        ))).execute(&f.pool).await?;
+        let siblings = html(&router, &format!("/search/entity/siblings?entity_type=page&entity_id={}", target.id), None).await?;
+        assert!(siblings.contains("Count page") && siblings.contains("Excerpt"));
+        let suggestion = html(&router, "/search/suggest?term=separatedsearch", None).await?;
+        assert!(suggestion.contains("Excerpt") && !suggestion.contains("Intro"));
+        Ok(())
+    })
+    .await
+}

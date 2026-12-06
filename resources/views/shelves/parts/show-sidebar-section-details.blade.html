@@ -1,8 +1,8 @@
 <div id="details" class="mb-xl">
     <h5>{{ php::echo(trans('common.details')) }}</h5>
     <div class="blended-links">
-        @include('entities.meta', { entity: shelf, watch_options: None })
-        @if(php::boolval(shelf.has_permissions))
+        @include('entities.meta', { entity: shelf, watch_options: None, reference_count: reference_count })
+        @if(php::boolval(shelf.has_permissions ?? false))
             <div class="active-restriction">
                 @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), shelf)))
                     <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/permissions')) }}" class="entity-meta-item">

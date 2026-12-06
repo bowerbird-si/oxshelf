@@ -1,8 +1,9 @@
 use crate::{config::OxShelfConfig, models::EntityType};
 use dom_query::Document;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 use url::Url;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -18,6 +19,19 @@ pub(super) enum Target {
 }
 
 impl Target {
+    pub(super) fn identity(self) -> Self {
+        match self {
+            Self::Shelf(s) => Self::Shelf(s.to_lowercase()),
+            Self::Book(s) => Self::Book(s.to_lowercase()),
+            Self::Child { book, kind, slug } => Self::Child {
+                book: book.to_lowercase(),
+                kind,
+                slug: slug.to_lowercase(),
+            },
+            id => id,
+        }
+    }
+
     fn path(&self) -> String {
         match self {
             Self::Permalink(id) => format!("/link/{id}"),
@@ -126,8 +140,7 @@ impl CrossLinkParser {
         let parts: Vec<_> = path[..path_end].splitn(5, '/').collect();
         let (target, consumed) = match parts.as_slice() {
             ["link", id] | ["link", id, ""] => (Target::Permalink(id.parse().ok()?), 5 + id.len()),
-            ["shelves", slug] | ["shelves", slug, ""] => (Target::Shelf(segment(slug)?), 8 + slug.len()),
-            ["books", slug] | ["books", slug, ""] => (Target::Book(segment(slug)?), 6 + slug.len()),
+            ["shelves", slug, ..] => (Target::Shelf(segment(slug)?), 8 + slug.len()),
             ["books", book, kind @ ("page" | "chapter"), slug, ..] => (
                 Target::Child {
                     book: segment(book)?,
@@ -140,12 +153,13 @@ impl CrossLinkParser {
                 },
                 8 + book.len() + kind.len() + slug.len(),
             ),
+            ["books", slug, ..] => (Target::Book(segment(slug)?), 6 + slug.len()),
             _ => return None,
         };
         let prefix_end = start + self.mount.len();
         let suffix = path.get(consumed..)?;
         Some(Parsed {
-            target,
+            target: target.identity(),
             prefix: &href[..prefix_end],
             suffix,
         })
@@ -177,25 +191,162 @@ impl CrossLinkParser {
     }
 
     pub(super) fn rewrite_markdown(&self, markdown: &str, paths: &HashMap<Target, Target>) -> Option<String> {
-        static LINKS: LazyLock<Regex> = LazyLock::new(|| {
-            match Regex::new(
-                r#"(?m)(?<left>\]\([ \t]*<?|^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*<?|<|\bhref=["'])(?<url>(?:https?://|/)[^\s<>"'\)]+)"#,
-            ) {
-                Ok(re) => re,
-                Err(err) => unreachable!("invalid static link pattern: {err}"),
+        let parser = Parser::new_ext(markdown, Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES);
+        let mut edits = Vec::new();
+        for (_, definition) in parser.reference_definitions().iter() {
+            if let Some(raw) = markdown.get(definition.span.clone())
+                && let Some(marker) = reference_marker(raw)
+                && let Some(range) = markdown_destination(raw, marker)
+            {
+                self.markdown_edit(raw, definition.span.start, range, paths, &mut edits);
             }
-        });
-        let mut changed = false;
-        let output = LINKS.replace_all(markdown, |caps: &regex::Captures<'_>| {
-            if let Some(url) = self.rewrite(&caps["url"], paths) {
-                changed = true;
-                format!("{}{url}", &caps["left"])
-            } else {
-                caps[0].to_owned()
+        }
+        let mut inline_link: Option<(Range<usize>, usize)> = None;
+        for (event, span) in parser.into_offset_iter() {
+            match event {
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Inline,
+                    ..
+                }) => {
+                    let start = span.start;
+                    inline_link = Some((span, start));
+                }
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink,
+                    ..
+                }) => {
+                    if let Some(raw) = markdown.get(span.clone())
+                        && let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+                    {
+                        self.markdown_edit(raw, span.start, 1..1 + inner.len(), paths, &mut edits);
+                    }
+                }
+                Event::End(TagEnd::Link) => {
+                    if let Some((link, label_end)) = inline_link.take()
+                        && let Some(raw) = markdown.get(link.clone())
+                        && let Some(tail) = markdown.get(label_end..link.end)
+                        && let Some(marker) = tail.find("](")
+                        && let Some(range) = markdown_destination(raw, label_end - link.start + marker + 2)
+                    {
+                        self.markdown_edit(raw, link.start, range, paths, &mut edits);
+                    }
+                }
+                event => {
+                    if let Some((link, label_end)) = &mut inline_link {
+                        *label_end = (*label_end).max(span.end.min(link.end));
+                    }
+                    if matches!(event, Event::Html(_) | Event::InlineHtml(_))
+                        && let Some(raw) = markdown.get(span.clone())
+                    {
+                        for range in html_href_ranges(raw) {
+                            self.markdown_edit(raw, span.start, range, paths, &mut edits);
+                        }
+                    }
+                }
             }
-        });
-        changed.then(|| output.into_owned())
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        edits.sort_unstable_by_key(|(range, _)| range.start);
+        let mut result = String::new();
+        let mut last = 0;
+        for (range, url) in edits {
+            if range.start >= last {
+                result.push_str(&markdown[last..range.start]);
+                result.push_str(&url);
+                last = range.end;
+            }
+        }
+        result.push_str(&markdown[last..]);
+        Some(result)
     }
+
+    fn markdown_edit(
+        &self,
+        raw: &str,
+        base: usize,
+        range: Range<usize>,
+        paths: &HashMap<Target, Target>,
+        edits: &mut Vec<(Range<usize>, String)>,
+    ) {
+        if let Some(url) = raw.get(range.clone()).and_then(|href| self.rewrite(href, paths)) {
+            edits.push((base + range.start..base + range.end, url));
+        }
+    }
+}
+
+fn reference_marker(raw: &str) -> Option<usize> {
+    static LABEL: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?s)^\s*\[(?:\\.|[^\]\\])*\]:").ok());
+    LABEL.as_ref()?.find(raw).map(|m| m.end())
+}
+
+// pulldown-cmark has already recognized the enclosing link/definition. Locate
+// just its destination in the original bytes so formatting and code stay intact.
+fn markdown_destination(raw: &str, mut start: usize) -> Option<Range<usize>> {
+    let bytes = raw.as_bytes();
+    while bytes
+        .get(start)
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+    {
+        start += 1;
+    }
+    if bytes.get(start) == Some(&b'<') {
+        start += 1;
+        let end = raw.get(start..)?.find('>')? + start;
+        return Some(start..end);
+    }
+    let mut end = start;
+    let mut parens = 0;
+    while let Some(&byte) = bytes.get(end) {
+        match byte {
+            _ if byte.is_ascii_whitespace() => break,
+            b'(' => parens += 1,
+            b')' if parens == 0 => break,
+            b')' => parens -= 1,
+            b'\\' if bytes.get(end + 1).is_some_and(u8::is_ascii_punctuation) => end += 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    (end > start).then_some(start..end)
+}
+
+fn html_href_ranges(html: &str) -> Vec<Range<usize>> {
+    static ELEMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?is)<!--.*?(?:-->|$)|<(?:script|style|textarea|title)(?:\s[^>]*)?>.*?(?:</(?:script|style|textarea|title)\s*>|$)|<(?<name>[a-z][a-z0-9:-]*)(?<attrs>(?:[^<>"']|"[^"]*"|'[^']*')*)>"#
+    ).ok()
+    });
+    static ATTR: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?is)\s+(?<name>[^\s=<>/"']+)(?:\s*=\s*(?:"(?<double>[^"]*)"|'(?<single>[^']*)'|(?<bare>[^\s<>"'=`]+)))?"#
+    ).ok()
+    });
+    let mut ranges = Vec::new();
+    if let (Some(elements), Some(attributes)) = (ELEMENT.as_ref(), ATTR.as_ref()) {
+        for tag in elements.captures_iter(html) {
+            if !tag
+                .name("name")
+                .is_some_and(|name| name.as_str().eq_ignore_ascii_case("a"))
+            {
+                continue;
+            }
+            if let Some(attrs) = tag.name("attrs")
+                && let Some(href) = attributes.captures_iter(attrs.as_str()).find(|attr| {
+                    attr.name("name")
+                        .is_some_and(|name| name.as_str().eq_ignore_ascii_case("href"))
+                })
+                && let Some(value) = ["double", "single", "bare"]
+                    .iter()
+                    .find_map(|name| href.name(name))
+            {
+                ranges.push(attrs.start() + value.start()..attrs.start() + value.end());
+            }
+        }
+    }
+    ranges
 }
 
 fn hrefs(html: &str) -> Vec<String> {
@@ -240,5 +391,63 @@ mod tests {
             Some("[a](/wiki/link/5#x)\n\n[b]: /wiki/link/5")
         );
         Ok(())
+    }
+    #[test]
+    fn book_and_shelf_subpaths_and_decoded_mixed_case_identity() {
+        let parser = CrossLinkParser::default();
+        let paths = HashMap::from([
+            (Target::Book("my-book".into()), Target::Book("renamed".into())),
+            (
+                Target::Shelf("my-shelf".into()),
+                Target::Shelf("new-shelf".into()),
+            ),
+            (
+                Target::Child {
+                    book: "my-book".into(),
+                    kind: EntityType::Page,
+                    slug: "my-page".into(),
+                },
+                Target::Child {
+                    book: "renamed".into(),
+                    kind: EntityType::Page,
+                    slug: "new-page".into(),
+                },
+            ),
+        ]);
+        for (old, new) in [
+            (
+                "/books/My-Book/references?order=1#counts",
+                "/books/renamed/references?order=1#counts",
+            ),
+            ("/shelves/My-Shelf/references", "/shelves/new-shelf/references"),
+            (
+                "/books/%4Dy-Book/page/My-Page/revisions#old",
+                "/books/renamed/page/new-page/revisions#old",
+            ),
+        ] {
+            assert!(parser.target(old).is_some());
+            assert_eq!(parser.rewrite(old, &paths).as_deref(), Some(new));
+        }
+    }
+
+    #[test]
+    fn markdown_rewrites_destinations_but_preserves_code_and_nonlinks_byte_for_byte() {
+        let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test")]).unwrap();
+        let parser = CrossLinkParser::from_config(&config);
+        let paths = HashMap::from([(Target::Book("old".into()), Target::Book("new".into()))]);
+        let url = "https://wiki.test/books/old";
+        let ordinary = format!(
+            "[Docs]({url}) [**Title**](<{url}> \"hint\") <{url}>\n\n[ref]: {url} \"title\"\n\n<a class='x' HREF='{url}'>Docs</a>\n\n"
+        );
+        let code = format!(
+            "```md\n[Docs]({url})\n```\n\n~~~\n<a href='{url}'>Docs</a>\n[ref2]: {url}\n~~~\n\n    [Docs]({url})\n\n``[Docs]({url}) `single tick `` and \\[Docs]({url})\n\n<div href='{url}'>Not an anchor</div>\n"
+        );
+        let updated = parser
+            .rewrite_markdown(&format!("{ordinary}{code}"), &paths)
+            .unwrap();
+        assert_eq!(
+            updated,
+            format!("{}{code}", ordinary.replace("/books/old", "/books/new"))
+        );
     }
 }

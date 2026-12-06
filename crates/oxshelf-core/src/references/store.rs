@@ -35,43 +35,9 @@ impl<'a> ReferenceStore<'a> {
         viewer: &UserContext,
         target: EntityKey,
     ) -> DomainResult<Vec<(Entity, Option<String>)>> {
-        let row = self
-            .0
-            .visible_entity(viewer, target)
-            .await?
-            .ok_or(DomainError::NotFound)?;
-        if let Some(book_id) = row.book_id
-            && self.0.visible_book(viewer, book_id).await?.is_none()
-        {
-            return Err(DomainError::NotFound);
-        }
-        if target.kind == EntityType::Page
-            && self
-                .0
-                .resolve_link(viewer, target.id)
-                .await?
-                .is_none_or(|link| link.page.draft)
-        {
-            return Err(DomainError::NotFound);
-        }
-        let repo = self.0;
-        let e = repo.prefix.table("entities");
-        let p = repo.prefix.table("entity_page_data");
-        let r = repo.prefix.table("references");
-        let mut q = QueryBuilder::new(format!(
-            "SELECT e.*,b.slug AS book_slug FROM {e} e
-             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
-             LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-             WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)
-             AND EXISTS (SELECT 1 FROM {r} r WHERE r.from_id=e.id AND r.from_type=e.type AND r.to_id="
-        ));
-        q.push_bind(target.id)
-            .push(" AND r.to_type=")
-            .push_bind(target.kind.as_str())
-            .push(")");
-        let permissions = PermissionApplicator::new(repo, viewer);
-        permissions.restrict_navigation_sql(&mut q);
-        permissions.restrict_drafts_sql(&mut q);
+        self.require_target(viewer, target).await?;
+        let mut q = QueryBuilder::new("SELECT e.*,b.slug AS book_slug");
+        self.incoming_query(&mut q, viewer, target);
         q.push(" ORDER BY e.name,e.id,e.type");
         #[derive(sqlx::FromRow)]
         struct Source {
@@ -79,27 +45,90 @@ impl<'a> ReferenceStore<'a> {
             entity: Entity,
             book_slug: Option<String>,
         }
-        let sources: Vec<Source> = q.build_query_as().fetch_all(&repo.pool).await?;
+        let sources: Vec<Source> = q.build_query_as().fetch_all(&self.0.pool).await?;
         Ok(sources
             .into_iter()
             .map(|source| (source.entity, source.book_slug))
             .collect())
     }
 
-    /// Rebuilds the entire reference graph atomically. Requires settings management permission.
+    /// Counts published, visible sources of backlinks to a visible target.
+    ///
+    /// ```no_run
+    /// # async fn count(store: &oxshelf_core::references::ReferenceStore<'_>, viewer: &oxshelf_core::auth::UserContext, target: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let count = store.incoming_count(viewer, target).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn incoming_count(&self, viewer: &UserContext, target: EntityKey) -> DomainResult<i64> {
+        self.require_target(viewer, target).await?;
+        let mut q = QueryBuilder::new("SELECT COUNT(*)");
+        self.incoming_query(&mut q, viewer, target);
+        Ok(q.build_query_scalar().fetch_one(&self.0.pool).await?)
+    }
+
+    async fn require_target(&self, viewer: &UserContext, target: EntityKey) -> DomainResult<()> {
+        let mut q = QueryBuilder::new("SELECT 1");
+        self.visible_from(&mut q, viewer);
+        q.push(" AND e.id=")
+            .push_bind(target.id)
+            .push(" AND e.type=")
+            .push_bind(target.kind.as_str());
+        q.build_query_scalar::<i32>()
+            .fetch_optional(&self.0.pool)
+            .await?
+            .map(|_| ())
+            .ok_or(DomainError::NotFound)
+    }
+
+    fn visible_from(&self, q: &mut QueryBuilder<MySql>, viewer: &UserContext) {
+        let e = self.0.prefix.table("entities");
+        let p = self.0.prefix.table("entity_page_data");
+        q.push(format!(
+            " FROM {e} e
+             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+             LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
+             WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+        ));
+        let permissions = PermissionApplicator::new(self.0, viewer);
+        permissions.restrict_navigation_sql(q);
+        permissions.restrict_drafts_sql(q);
+    }
+
+    fn incoming_query(&self, q: &mut QueryBuilder<MySql>, viewer: &UserContext, target: EntityKey) {
+        self.visible_from(q, viewer);
+        let r = self.0.prefix.table("references");
+        q.push(format!(
+            " AND EXISTS (SELECT 1 FROM {r} r WHERE r.from_id=e.id AND r.from_type=e.type AND r.to_id="
+        ))
+        .push_bind(target.id)
+        .push(" AND r.to_type=")
+        .push_bind(target.kind.as_str())
+        .push(")");
+    }
+
+    /// Rebuilds the reference graph in short transactions. Requires settings management permission.
     pub async fn regenerate(&self, viewer: &UserContext, parser: &CrossLinkParser) -> DomainResult<()> {
         if viewer.is_guest() || !viewer.has(Permission::SettingsManage) {
             return Err(DomainError::Forbidden);
         }
-        let prefix = &self.0.prefix;
-        let mut tx = self.0.begin_domain_transaction().await?;
-        let r = prefix.table("references");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {r}")))
-            .execute(tx.conn())
-            .await?;
-        for key in published_keys(tx.conn(), prefix).await? {
-            refresh(tx.conn(), prefix, key, parser).await?;
+        let mut cursor = None;
+        loop {
+            let mut tx = self.0.begin_domain_transaction().await?;
+            let batch = entity_batch(tx.conn(), &self.0.prefix, cursor, 100).await?;
+            for &key in &batch {
+                refresh(tx.conn(), &self.0.prefix, key, parser).await?;
+            }
+            tx.commit().await?;
+            cursor = batch.last().copied();
+            if batch.len() < 100 {
+                break;
+            }
         }
+        let table = self.0.prefix.table("references");
+        prune_orphans(self.0, &table, "from_id", "from_type").await?;
+        prune_orphans(self.0, &table, "to_id", "to_type").await?;
+        let mut tx = self.0.begin_domain_transaction().await?;
         self.0
             .record_activity_on(
                 tx.conn(),
@@ -113,17 +142,65 @@ impl<'a> ReferenceStore<'a> {
     }
 }
 
-pub(crate) async fn published_keys(
+// The secondary cursor handles imported schemas that reuse IDs across types.
+pub(crate) async fn entity_batch(
     db: &mut MySqlConnection,
     prefix: &TablePrefix,
+    after: Option<EntityKey>,
+    limit: u32,
 ) -> DomainResult<Vec<EntityKey>> {
-    let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
-    Ok(sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT e.id,e.type FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-         WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0) ORDER BY e.id,e.type"
+    let entities = prefix.table("entities");
+    let mut q = QueryBuilder::new(format!("SELECT id,type FROM {entities}"));
+    if let Some(after) = after {
+        q.push(" WHERE id>")
+            .push_bind(after.id)
+            .push(" OR (id=")
+            .push_bind(after.id)
+            .push(" AND type>")
+            .push_bind(after.kind.as_str())
+            .push(")");
+    }
+    q.push(" ORDER BY id,type LIMIT ").push_bind(limit);
+    Ok(q.build_query_as().fetch_all(db).await?)
+}
+
+// Walk immutable auxiliary row IDs. Recheck existence under the writer lock
+// before deleting; a concurrent refresh can only insert new row IDs.
+pub(crate) async fn prune_orphans(
+    repo: &Repository,
+    table: &str,
+    id: &'static str,
+    kind: &'static str,
+) -> DomainResult<()> {
+    let entities = repo.prefix.table("entities");
+    let missing =
+        format!("NOT EXISTS (SELECT 1 FROM {entities} e WHERE e.id={table}.{id} AND e.type={table}.{kind})");
+    let high: u64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT CAST(COALESCE(MAX(id),0) AS UNSIGNED) FROM {table}"
     )))
-    .fetch_all(db)
-    .await?)
+    .fetch_one(&repo.pool)
+    .await?;
+    let mut cursor = 0u64;
+    loop {
+        let ids: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE id>? AND id<=? AND {missing} ORDER BY id LIMIT 250"
+        )))
+        .bind(cursor)
+        .bind(high)
+        .fetch_all(&repo.pool)
+        .await?;
+        let Some(&next) = ids.last() else { break };
+        let mut tx = repo.begin_domain_transaction().await?;
+        let mut q = QueryBuilder::new(format!("DELETE FROM {table} WHERE {missing} AND id IN ("));
+        let mut list = q.separated(",");
+        for id in ids {
+            list.push_bind(id);
+        }
+        q.push(")").build().execute(tx.conn()).await?;
+        tx.commit().await?;
+        cursor = next;
+    }
+    Ok(())
 }
 
 #[derive(sqlx::FromRow)]
@@ -169,7 +246,7 @@ async fn resolve(
     let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
     let mut q = QueryBuilder::new(format!(
         "SELECT e.id,e.type FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-         WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0) AND "
+         WHERE (e.type<>'page' OR p.draft=0) AND "
     ));
     match target {
         Target::Permalink(id) => {
@@ -182,12 +259,19 @@ async fn resolve(
             q.push("e.type='book' AND e.slug=").push_bind(slug);
         }
         Target::Child { book, kind, slug } => {
-            q.push("e.type=").push_bind(kind.as_str()).push(" AND e.slug=").push_bind(slug)
-                .push(format!(" AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL AND b.slug="))
-                .push_bind(book).push(")");
+            q.push("e.type=")
+                .push_bind(kind.as_str())
+                .push(" AND e.slug=")
+                .push_bind(slug)
+                .push(format!(
+                    " AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND b.slug="
+                ))
+                .push_bind(book)
+                .push(")");
         }
     }
-    q.push(" ORDER BY e.id LIMIT 1");
+    // Keep links to trashed targets, preferring a live slug if it was reused.
+    q.push(" ORDER BY e.deleted_at IS NOT NULL,e.id LIMIT 1");
     Ok(q.build_query_as().fetch_optional(db).await?)
 }
 
@@ -315,7 +399,7 @@ impl ReferenceUpdater {
                 path(&old.entity, old.book_slug.as_deref()),
                 path(&new.entity, new.book_slug.as_deref()),
             ) {
-                paths.insert(a, b);
+                paths.insert(a.identity(), b);
             }
             if from.kind == EntityType::Page {
                 paths.insert(Target::Permalink(from.id), Target::Permalink(to.id));
@@ -350,7 +434,7 @@ impl ReferenceUpdater {
         ) else {
             return Ok(());
         };
-        let mut paths = HashMap::from([(old, new)]);
+        let mut paths = HashMap::from([(old.identity(), new)]);
         let e = prefix.table("entities");
         let r = prefix.table("references");
         let mut q = QueryBuilder::new(format!(
@@ -362,7 +446,7 @@ impl ReferenceUpdater {
             .push(")");
         if key.kind == EntityType::Book {
             let children: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT * FROM {e} WHERE book_id=? AND type IN ('page','chapter') AND deleted_at IS NULL"
+                "SELECT * FROM {e} WHERE book_id=? AND type IN ('page','chapter')"
             )))
             .bind(key.id)
             .fetch_all(&mut *db)
@@ -372,7 +456,7 @@ impl ReferenceUpdater {
                     path(&child, Some(&previous.slug)),
                     path(&child, Some(&current.entity.slug)),
                 ) {
-                    paths.insert(old, new);
+                    paths.insert(old.identity(), new);
                 }
             }
             q.push(format!(" OR EXISTS (SELECT 1 FROM {e} child WHERE child.id=to_id AND child.type=to_type AND child.type IN ('page','chapter') AND child.book_id="))
