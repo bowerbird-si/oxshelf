@@ -2,6 +2,7 @@ use crate::fixture::{Fixture, Result};
 use oxshelf_core::{
     auth::UserContext,
     entities::ContainerInput,
+    models::EntityKey,
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
     repository::Repository,
     revisions::PageInput,
@@ -10,29 +11,63 @@ use oxshelf_core::{
 };
 use serde::Serialize;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum Scope {
     Book,
     Chapter,
     Page,
 }
 use Scope::{Book as B, Chapter as C, Page as P};
-type Rule = (Scope, usize, bool);
+#[derive(Clone, Copy)]
+pub(super) enum ScenarioRole {
+    RoleA,
+    RoleB,
+}
+
+impl ScenarioRole {
+    fn id(self, roles: &[u32]) -> Result<u32> {
+        roles
+            .get(self as usize)
+            .copied()
+            .ok_or_else(|| "mutation references an absent scenario role".into())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Owner {
-    Admin,
     Reader,
     Editor,
 }
 use Owner::{Editor, Reader};
 
 #[derive(Clone, Copy)]
+pub(super) enum Mutation {
+    DisableInherited(Scope),
+    SetFallback(Scope, bool),
+    SetRole(Scope, ScenarioRole, bool),
+    ChangeOwner(Scope, Owner),
+    // BookStack's setEntityPermissions replaces the fallback and role together
+    // and rebuilds once (test_01 and test_02).
+    SetRestricted(Scope, ScenarioRole, bool),
+}
+
+impl Mutation {
+    fn scope(self) -> Scope {
+        match self {
+            Self::DisableInherited(scope)
+            | Self::SetFallback(scope, _)
+            | Self::SetRole(scope, _, _)
+            | Self::ChangeOwner(scope, _)
+            | Self::SetRestricted(scope, _, _) => scope,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Scenario {
     pub first: &'static [Permission],
     pub second: Option<&'static [Permission]>,
-    pub owner: Owner,
-    pub rules: &'static [Rule],
+    pub steps: &'static [Mutation],
     pub visible: bool,
 }
 
@@ -62,6 +97,39 @@ async fn editor_id(repo: &Repository, admin: &UserContext) -> Result<u32> {
 pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
     let repo = &f.repo;
     let admin = repo.user_context(1).await?;
+    // Publish before creating scenario roles so role creation must index existing entities.
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Scenario book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let chapter = repo
+        .create_chapter(
+            &admin,
+            book.entity.key.id,
+            &ContainerInput {
+                name: "Scenario chapter",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page = repo
+        .create_draft_page(&admin, book.entity.key.id, Some(chapter.entity.key.id))
+        .await?;
+    let page = repo
+        .publish_draft(
+            &admin,
+            page.entity.key.id,
+            &PageInput {
+                name: Some("Scenario page"),
+                ..Default::default()
+            },
+        )
+        .await?;
     let role_a = repo
         .create_role(
             &admin,
@@ -99,64 +167,31 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
         )
         .await?;
     let user = repo.user_context(user.id).await?;
-    let book = repo
-        .create_book(
-            &admin,
-            &ContainerInput {
-                name: "Scenario book",
-                ..Default::default()
-            },
-        )
-        .await?;
-    let chapter = repo
-        .create_chapter(
-            &admin,
-            book.entity.key.id,
-            &ContainerInput {
-                name: "Scenario chapter",
-                ..Default::default()
-            },
-        )
-        .await?;
-    let page = repo
-        .create_draft_page(&admin, book.entity.key.id, Some(chapter.entity.key.id))
-        .await?;
-    let page = repo
-        .publish_draft(
-            &admin,
-            page.entity.key.id,
-            &PageInput {
-                name: Some("Scenario page"),
-                ..Default::default()
-            },
-        )
-        .await?;
-    let updater = PermissionsUpdater::new(repo);
-    for (scope, key) in [
-        (B, book.entity.key),
-        (C, chapter.entity.key),
-        (P, page.entity.key),
-    ] {
-        let rules: Vec<_> = case
-            .rules
-            .iter()
-            .filter(|(which, _, _)| *which == scope)
-            .map(|&(_, role, view)| EntityPermissionRule {
-                role_id: if role == 0 { 0 } else { role_ids[role - 1] },
-                view,
-                ..Default::default()
-            })
-            .collect();
-        let owner = match (scope, case.owner) {
-            (P, Reader) => Some(user.id()),
-            (P, Editor) => Some(editor_id(repo, &admin).await?),
-            _ => None,
-        };
-        if !rules.is_empty() || owner.is_some() {
-            updater
-                .update_entity_permissions(&admin, key, &rules, owner)
-                .await?;
+    let joint = f.table("joint_permissions");
+    let keys = [book.entity.key, chapter.entity.key, page.entity.key];
+    // Check before any entity rebuild can repair missing rows from role creation.
+    for &role in &role_ids {
+        for key in keys {
+            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {joint} WHERE role_id=? AND entity_id=? AND entity_type=?)"
+            )))
+            .bind(role)
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .fetch_one(&f.pool)
+            .await?;
+            if !exists {
+                return Err(format!("role {role} was not materialized for {key:?}").into());
+            }
         }
+    }
+    for &step in case.steps {
+        let key = match step.scope() {
+            B => book.entity.key,
+            C => chapter.entity.key,
+            P => page.entity.key,
+        };
+        mutate(f, &admin, &user, &role_ids, key, step).await?;
     }
     let entity = repo
         .entity(page.entity.key)
@@ -174,7 +209,6 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
         )
         .into());
     }
-    let joint = f.table("joint_permissions");
     let roles = f.table("roles");
     let rows: Vec<(Option<String>, u8, Option<u32>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT r.display_name, j.status, j.owner_id FROM {joint} j
@@ -199,4 +233,53 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
         expected_visible: case.visible,
         joint_statuses,
     })
+}
+
+async fn mutate(
+    f: &Fixture,
+    admin: &UserContext,
+    user: &UserContext,
+    role_ids: &[u32],
+    key: EntityKey,
+    step: Mutation,
+) -> Result<()> {
+    let table = f.table("entity_permissions");
+    let mut rules: Vec<EntityPermissionRule> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT role_id, `view`, `create`, `update`, `delete` FROM {table}
+         WHERE entity_id=? AND entity_type=?"
+    )))
+    .bind(key.id)
+    .bind(key.kind.as_str())
+    .fetch_all(&f.pool)
+    .await?;
+    let mut set_rule = |role_id, view| {
+        rules.retain(|rule| rule.role_id != role_id);
+        rules.push(EntityPermissionRule {
+            role_id,
+            view,
+            ..Default::default()
+        });
+    };
+    let mut owner = None;
+    match step {
+        Mutation::DisableInherited(_) => set_rule(0, false),
+        Mutation::SetFallback(_, view) => set_rule(0, view),
+        Mutation::SetRole(_, role, view) => set_rule(role.id(role_ids)?, view),
+        Mutation::ChangeOwner(_, Reader) => owner = Some(user.id()),
+        Mutation::ChangeOwner(_, Editor) => owner = Some(editor_id(&f.repo, admin).await?),
+        Mutation::SetRestricted(_, role, view) => {
+            rules.clear();
+            rules.push(EntityPermissionRule::default());
+            rules.push(EntityPermissionRule {
+                role_id: role.id(role_ids)?,
+                view,
+                ..Default::default()
+            });
+        }
+    }
+    // The updater replaces the rule set and rebuilds the entity in the same transaction.
+    PermissionsUpdater::new(&f.repo)
+        .update_entity_permissions(admin, key, &rules, owner)
+        .await?;
+    Ok(())
 }

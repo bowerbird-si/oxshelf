@@ -9,14 +9,16 @@ mod probe;
 use common::{Result, fixture, live};
 use oxshelf_core::permissions::Permission::{PageViewAll as All, PageViewOwn as Own};
 use probe::{
+    Mutation::*,
     Owner::*,
     Scenario,
+    ScenarioRole::{RoleA, RoleB},
     Scope::{Book as B, Chapter as C, Page as P},
     run,
 };
 
 macro_rules! tests {
-    ($($group:ident { $($name:ident => ($first:expr, $second:expr, $owner:expr, $rules:expr, $visible:expr);)+ })+) => {
+    ($($group:ident { $($name:ident => ($first:expr, $second:expr, $steps:expr, $visible:expr);)+ })+) => {
         $(mod $group {
             use super::*;
 
@@ -27,8 +29,7 @@ macro_rules! tests {
                         let scenario = Scenario {
                             first: $first,
                             second: $second,
-                            owner: $owner,
-                            rules: $rules,
+                            steps: $steps,
                             visible: $visible,
                         };
                         let has_second = scenario.second.is_some();

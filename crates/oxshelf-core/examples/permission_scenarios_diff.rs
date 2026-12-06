@@ -15,20 +15,21 @@ use oxshelf_core::{
     schema::TablePrefix,
 };
 use probe::{
+    Mutation::*,
     Owner::*,
     Scenario,
+    ScenarioRole::{RoleA, RoleB},
     Scope::{Book as B, Chapter as C, Page as P},
     run,
 };
 
 macro_rules! table {
-    ($($group:ident { $($name:ident => ($first:expr, $second:expr, $owner:expr, $rules:expr, $visible:expr);)+ })+) => {
+    ($($group:ident { $($name:ident => ($first:expr, $second:expr, $steps:expr, $visible:expr);)+ })+) => {
         const SCENARIOS: &[(&str, Scenario)] = &[
             $($((concat!(stringify!($group), "::", stringify!($name)), Scenario {
                 first: $first,
                 second: $second,
-                owner: $owner,
-                rules: $rules,
+                steps: $steps,
                 visible: $visible,
             }),)+)+
         ];
