@@ -123,12 +123,36 @@ impl Repository {
         book: u64,
         chapter: Option<u64>,
     ) -> DomainResult<Page> {
+        self.create_draft_page_with_input(actor, book, chapter, &PageInput::default())
+            .await
+    }
+
+    /// Creates an unpublished, actor-owned page and saves its initial edits atomically.
+    ///
+    /// ```no_run
+    /// # async fn save(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::revisions::PageInput;
+    /// let input = PageInput { name: Some("Draft notes"), ..Default::default() };
+    /// repo.create_draft_page_with_input(actor, 1, None, &input).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_draft_page_with_input(
+        &self,
+        actor: &UserContext,
+        book: u64,
+        chapter: Option<u64>,
+        input: &PageInput<'_>,
+    ) -> DomainResult<Page> {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        let mut draft = self.page_on(&mut tx, id).await?;
+        self.apply_page_input(actor, &mut draft, input)?;
+        self.write_page(&mut tx, actor, &draft).await?;
         JointPermissionBuilder(self)
             .rebuild(&mut tx, Some(key(id)), None)
             .await?;

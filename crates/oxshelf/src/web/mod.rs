@@ -16,6 +16,7 @@ use oxshelf_core::{
     auth::UserContext,
     config::OxShelfConfig,
     entities::ContentOptions,
+    permissions::Permission,
     repository::Repository,
     settings::{SettingsRepo, coerce, default_value},
 };
@@ -423,7 +424,15 @@ impl WebRequest<'_> {
         let mut remaining = 32 * 1024;
         for &key in keep {
             let value = match key {
-                "roles" => json!(admin::submitted_roles(&self.form)),
+                "roles" => {
+                    if !self
+                        .actor()
+                        .is_ok_and(|actor| actor.has(Permission::UserRolesManage))
+                    {
+                        continue;
+                    }
+                    json!(admin::submitted_roles(&self.form))
+                }
                 "permissions" => json!(
                     admin::submitted_grants(&self.form)
                         .iter()

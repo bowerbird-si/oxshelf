@@ -346,14 +346,14 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             };
             match result {
                 Ok((user, token)) => {
-                    if let Some(token) = token {
-                        send_invite(req, &user.email, &token).await;
-                        return Ok(req.redirect(&format!("/settings/users/{}", user.id)));
-                    }
                     if let Some(language) = req.form.get("language").filter(|lang| valid_language(lang)) {
                         SettingsRepo::new(repo)
                             .set_user(user.id, "language", language)
                             .await?;
+                    }
+                    if let Some(token) = token {
+                        send_invite(req, &user.email, &token).await;
+                        return Ok(req.redirect(&format!("/settings/users/{}", user.id)));
                     }
                     if req.session.user_id == Some(user.id)
                         && let Some(password) = password

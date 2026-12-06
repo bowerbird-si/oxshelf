@@ -122,5 +122,11 @@
                 <span>{{ php::echo(trans('entities.pages_save')) }}</span>
             </button>
         </div>
+        @if(is_new_page ?? false)
+            <button type="submit" name="save_draft" value="1" class="icon-list-item text-pos">
+                <span>@icon('save')</span>
+                <span>{{ php::echo(trans('entities.pages_edit_save_draft')) }}</span>
+            </button>
+        @endif
     </div>
 </div>

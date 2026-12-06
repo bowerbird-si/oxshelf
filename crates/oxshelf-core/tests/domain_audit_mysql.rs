@@ -7,7 +7,7 @@ use oxshelf_core::{
     DomainError,
     auth::{AccountToken, UserContext},
     config::OxShelfConfig,
-    entities::{ContainerInput, ContentOptions},
+    entities::{ContainerInput, ContentOptions, FieldUpdate},
     models::EntityType,
     permissions::{
         EntityPermissionRule, JointPermissionBuilder, Permission, PermissionApplicator, PermissionsUpdater,
@@ -288,7 +288,7 @@ async fn hidden_and_missing_templates_return_the_same_error_without_persisting()
         let mut errors = Vec::new();
         for id in [template.entity.key.id, 99999] {
             let input = ContainerInput {
-                default_template_id: Some(id),
+                default_template_id: FieldUpdate::Set(Some(id)),
                 ..container("Denied")
             };
             let Err(err @ DomainError::Invalid(_)) = repo.update_container(&editor, book.key, &input).await

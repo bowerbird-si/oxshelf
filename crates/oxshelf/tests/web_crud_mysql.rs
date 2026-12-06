@@ -418,12 +418,13 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         chapter.status(302);
         let chapter_path = chapter.location()?;
         browser.get(chapter_path).await?.status(200);
-        let admin = f.repo.user_context(1).await?;
-        let book_entity = f.repo.visible_by_slug(&admin, EntityType::Book, "handbook", None).await?.ok_or("missing book")?;
-        let chapter_entity = f.repo.visible_by_slug(&admin, EntityType::Chapter, "basics", Some(book_entity.key.id)).await?.ok_or("missing chapter")?;
-        let draft = f.repo.create_draft_page(&admin, book_entity.key.id, Some(chapter_entity.key.id)).await?;
-        let id = draft.entity.key.id;
-        let draft_path = &format!("{book_path}/draft/{id}");
+        let create_path = format!("{chapter_path}/create-page");
+        let create = browser.get(&create_path).await?;
+        create.status(200);
+        let draft = browser.form(&create_path,&create,None,&[("name","Start"),("save_draft","1"),("html","<p>initial draft</p>")]).await?;
+        draft.status(302);
+        let draft_path = draft.location()?;
+        let id: u64 = draft_path.strip_prefix(&format!("{book_path}/draft/")).ok_or("missing draft redirect")?.parse()?;
         let edit = browser.get(draft_path).await?;
         edit.status(200);
         let save = browser.request(Method::PUT,&format!("/kb/ajax/page/{id}/save-draft"),Some(("application/json",serde_json::json!({"name":"Start","html":"<p>autosave content</p>"}).to_string())),Some(edit.token()?)).await?;
@@ -871,6 +872,12 @@ async fn registration_confirmation_reset_and_invite_rotate_sessions() -> Result 
                 .is_some()
         );
 
+        let mut second = Browser::new(&f, "/kb").await?;
+        second
+            .login_as("/kb", "registered@example.test", "registration-password")
+            .await?;
+        second.get("/kb/my-account/auth").await?.status(200);
+
         let email = member.get("/kb/password/email").await?;
         let unknown = member
             .form(
@@ -922,6 +929,10 @@ async fn registration_confirmation_reset_and_invite_rotate_sessions() -> Result 
         assert_ne!(member.id()?, old);
         assert!(!member.storage.path().join(old).exists());
 
+        let revoked = second.get("/kb/my-account/auth").await?;
+        revoked.status(302);
+        assert_eq!(revoked.location()?, "/kb/login");
+
         let create = admin.get("/kb/settings/users/create").await?;
         admin
             .form(
@@ -932,11 +943,21 @@ async fn registration_confirmation_reset_and_invite_rotate_sessions() -> Result 
                     ("name", "Invited User"),
                     ("email", "invited@example.test"),
                     ("send_invite", "true"),
+                    ("language", "de"),
                     ("roles[]", &role.id.to_string()),
                 ],
             )
             .await?
             .status(302);
+        let user = f
+            .repo
+            .user_by_slug("invited-user")
+            .await?
+            .ok_or("missing invited user")?;
+        assert_eq!(
+            SettingsRepo::new(&f.repo).get_user(user.id, "language").await?,
+            "de"
+        );
         let invite = sent_link(&admin.mailbox, "Your OxShelf invitation").await?;
         let mut invited = Browser::new(&f, "/kb").await?;
         let form = invited.get(&invite).await?;
@@ -1221,9 +1242,37 @@ async fn account_management_preserves_roles_and_revokes_reset_tokens() -> Result
         let manager_role = role(&f, &admin, "User Manager", &[Permission::UsersManage]).await?;
         let manager = account(&f, &admin, "Manager", "manager@example.test", &[manager_role.id]).await?;
         let reader = account(&f, &admin, "Reader", "reader@example.test", &[3, 4]).await?;
+        let mut second = Browser::new(&f, "").await?;
+        second.login_as("", &reader.email, PASSWORD).await?;
+        second.get("/my-account/auth").await?.status(200);
         browser.login_as("", &manager.email, PASSWORD).await?;
         let path = format!("/settings/users/{}", reader.id);
         let edit = browser.get(&path).await?;
+        let invalid = browser
+            .form(
+                &path,
+                &edit,
+                Some("PUT"),
+                &[
+                    ("name", ""),
+                    ("email", &reader.email),
+                    ("roles[]", &manager_role.id.to_string()),
+                ],
+            )
+            .await?;
+        invalid.status(302);
+        assert_eq!(invalid.location()?, path);
+        let edit = browser.get(&path).await?;
+        edit.status(200);
+        for id in [3, 4] {
+            let field = format!("roles[{id}]");
+            assert!(checkbox(&edit.text, &field)?);
+            assert_eq!(
+                input_value(&edit.text, &format!("name=\"{field}\""), "disabled")?,
+                "disabled"
+            );
+        }
+        assert!(!checkbox(&edit.text, &format!("roles[{}]", manager_role.id))?);
         let (_, reset) = f
             .repo
             .create_password_reset(&reader.email)
@@ -1244,6 +1293,9 @@ async fn account_management_preserves_roles_and_revokes_reset_tokens() -> Result
             )
             .await?
             .status(302);
+        let revoked = second.get("/my-account/auth").await?;
+        revoked.status(302);
+        assert_eq!(revoked.location()?, "/login");
         let target = f.repo.user_context(reader.id).await?;
         assert_eq!(target.user().name, "Renamed Reader");
         assert_eq!(target.role_ids(), [3, 4]);
@@ -1293,6 +1345,7 @@ async fn failed_invitation_can_be_resent_from_user_settings() -> Result {
                     ("name", "Pending Reader"),
                     ("email", "pending@example.test"),
                     ("send_invite", "true"),
+                    ("language", "fr"),
                 ],
             )
             .await?;
@@ -1304,6 +1357,10 @@ async fn failed_invitation_can_be_resent_from_user_settings() -> Result {
             .user_by_slug("pending-reader")
             .await?
             .ok_or("missing pending user")?;
+        assert_eq!(
+            SettingsRepo::new(&f.repo).get_user(user.id, "language").await?,
+            "fr"
+        );
         let table = f.table("user_invites");
         let stored_digest = || async {
             sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
@@ -1532,6 +1589,24 @@ async fn shelf_editor_preserves_order_metadata_and_rolls_back_invalid_membership
             (Some(42), Some(17), Some(123))
         );
 
+        let edit = browser.get("/kb/books/renamed-alpha/edit").await?;
+        browser
+            .form(
+                "/kb/books/renamed-alpha",
+                &edit,
+                Some("PUT"),
+                &[("name", "Renamed Alpha"), ("default_template_id", "")],
+            )
+            .await?
+            .status(302);
+        let template: Option<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT default_template_id FROM {data} WHERE entity_id=? AND entity_type='book'"
+        )))
+        .bind(alpha.entity.key.id)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(template, None);
+
         let books = f
             .repo
             .visible_entities_page(&admin, EntityType::Book, (ListingSort::Name, false), 1, 1)
@@ -1575,7 +1650,6 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
         )
         .await?;
         let user = account(&f, &admin, "Create Only", "author@example.test", &[role.id]).await?;
-        let author = f.repo.user_context(user.id).await?;
         let book = f
             .repo
             .create_book(
@@ -1644,27 +1718,94 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
                 .text
                 .contains("published body")
         );
-        let draft = f
-            .repo
-            .create_draft_page(&author, book.entity.key.id, Some(chapter.entity.key.id))
-            .await?;
-        let path = format!("/books/guide/draft/{}", draft.entity.key.id);
-        let edit = browser.get(&path).await?;
-        edit.status(200);
-        let autosave = format!("/ajax/page/{}/save-draft", draft.entity.key.id);
-        browser
-            .request(
-                Method::PUT,
-                &autosave,
-                Some(("application/json", "{\"name\":\"Autosaved\"}".into())),
-                Some(edit.token()?),
-            )
-            .await?
-            .status(200);
-        let result = browser
-            .form(&path, &edit, None, &[("name", "Published Draft")])
-            .await?;
-        assert_eq!(result.location()?, "/books/guide/page/published-draft");
+        // Save from the book editor and from the chapter editor, including Markdown.
+        for (create, expected_chapter, field, content) in [
+            (path, None, "html", "<p>initial HTML</p>"),
+            (
+                "/books/guide/chapter/intro/create-page",
+                Some(chapter.entity.key.id),
+                "markdown",
+                "**initial Markdown**",
+            ),
+        ] {
+            let count_before = count().await?;
+            let form = browser.get(create).await?;
+            form.status(200);
+            assert!(
+                form.text
+                    .contains("type=\"submit\" name=\"save_draft\" value=\"1\"")
+            );
+            assert!(form.text.contains("Save Draft"));
+            assert_eq!(count().await?, count_before);
+            browser
+                .request(
+                    Method::POST,
+                    create,
+                    Some((
+                        "application/x-www-form-urlencoded",
+                        "name=Draft&save_draft=1".into(),
+                    )),
+                    None,
+                )
+                .await?
+                .status(419);
+            assert_eq!(count().await?, count_before);
+            browser
+                .form(create, &form, None, &[("name", ""), ("save_draft", "1")])
+                .await?
+                .status(422);
+            assert_eq!(count().await?, count_before);
+            let draft = browser
+                .form(
+                    create,
+                    &form,
+                    None,
+                    &[("name", "Draft"), ("save_draft", "1"), (field, content)],
+                )
+                .await?;
+            draft.status(302);
+            let path = draft.location()?;
+            let id: u64 = path
+                .strip_prefix("/books/guide/draft/")
+                .ok_or("missing draft redirect")?
+                .parse()?;
+            assert_eq!(count().await?, count_before + 1);
+            let stored = f.repo.page(id).await?.ok_or("missing saved draft")?;
+            assert!(stored.draft);
+            assert_eq!(stored.entity.name, "Draft");
+            assert_eq!(stored.entity.chapter_id.filter(|id| *id != 0), expected_chapter);
+            if field == "markdown" {
+                assert_eq!(stored.markdown, content);
+                assert!(stored.html.contains("<strong>initial Markdown</strong>"));
+            } else {
+                assert!(stored.html.contains(content));
+            }
+            let edit = browser.get(path).await?;
+            edit.status(200);
+            edit.has_form(path, None);
+            assert!(edit.text.contains("option:page-editor:drafts-enabled=\"true\""));
+            assert!(!edit.text.contains("name=\"save_draft\""));
+            let autosave = format!("/ajax/page/{id}/save-draft");
+            browser
+                .request(
+                    Method::PUT,
+                    &autosave,
+                    Some((
+                        "application/json",
+                        r#"{"name":"Autosaved","html":"<p>autosaved body</p>"}"#.into(),
+                    )),
+                    Some(edit.token()?),
+                )
+                .await?
+                .status(200);
+            let edit = browser.get(path).await?;
+            assert!(edit.text.contains("Autosaved"));
+            let result = browser.form(path, &edit, None, &[]).await?;
+            result.status(302);
+            let shown = browser.get(result.location()?).await?;
+            shown.status(200);
+            assert!(shown.text.contains("autosaved body"));
+        }
         Ok(())
     })
     .await

@@ -1,7 +1,7 @@
 use super::*;
 use EntityType::{Book, Chapter, Page as PageKind, Shelf};
 use oxshelf_core::{
-    entities::{ContainerInput, EntityMeta, ListingSort, SlugHistory},
+    entities::{ContainerInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
     revisions::{PageInput, RevisionMeta, SavedDraft},
@@ -119,7 +119,13 @@ fn container_input(fields: &Fields) -> ContainerInput<'_> {
         description_html: fields
             .get("description_html")
             .unwrap_or_else(|| fields.text("description")),
-        default_template_id: fields.text("default_template_id").parse().ok(),
+        default_template_id: match fields.get("default_template_id").map(str::trim) {
+            Some("") => FieldUpdate::Set(None),
+            Some(value) => value
+                .parse::<u64>()
+                .map_or(FieldUpdate::Keep, |id| FieldUpdate::Set((id != 0).then_some(id))),
+            None => FieldUpdate::Keep,
+        },
         ..Default::default()
     }
 }
@@ -710,6 +716,12 @@ async fn create_page(
     if req.method == Method::POST {
         let input = input(&req.form);
         let chapter_id = chapter.map(|e| e.key.id);
+        if !guest && checked(req.form.text("save_draft")) {
+            let page = repo
+                .create_draft_page_with_input(actor, book.key.id, chapter_id, &input)
+                .await?;
+            return Ok(req.redirect(&url(&page.entity, &book.slug, true)));
+        }
         let page = if guest {
             repo.create_guest_page(actor, book.key.id, chapter_id, &input)
                 .await?

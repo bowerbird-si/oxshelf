@@ -297,6 +297,21 @@ fn plain_text(html: &str) -> String {
         .collect()
 }
 
+/// A field that can be left unchanged or explicitly replaced.
+///
+/// ```
+/// use oxshelf_core::entities::FieldUpdate;
+/// let clear_template: FieldUpdate<Option<u64>> = FieldUpdate::Set(None);
+/// ```
+#[derive(Clone, Copy, Default)]
+pub enum FieldUpdate<T> {
+    /// Preserve the stored value.
+    #[default]
+    Keep,
+    /// Replace the stored value.
+    Set(T),
+}
+
 /// Full input for a shelf, book or chapter.
 #[derive(Default)]
 pub struct ContainerInput<'a> {
@@ -304,8 +319,8 @@ pub struct ContainerInput<'a> {
     pub name: &'a str,
     /// Rich description.
     pub description_html: &'a str,
-    /// Default page template. Omit to preserve on update, or supply zero to clear.
-    pub default_template_id: Option<u64>,
+    /// Default page template. Keep the existing value or set a template ID or no template.
+    pub default_template_id: FieldUpdate<Option<u64>>,
     /// Optional cover image.
     pub image_id: Option<u32>,
     /// Optional sorting rule.
@@ -959,7 +974,11 @@ impl Repository {
     ) -> DomainResult<()> {
         let data = self.prefix.table("entity_container_data");
         let (text, html) = self.content.prepare(input.description_html)?;
-        if let Some(template) = input.default_template_id.filter(|id| *id != 0) {
+        let (template, replace_template) = match input.default_template_id {
+            FieldUpdate::Keep => (None, false),
+            FieldUpdate::Set(id) => (id, true),
+        };
+        if let Some(template) = template {
             let entities = self.prefix.table("entities");
             let pages = self.prefix.table("entity_page_data");
             let mut query = QueryBuilder::<MySql>::new(format!(
@@ -986,7 +1005,7 @@ impl Repository {
             }
         }
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=IF(?,VALUES(default_template_id),default_template_id),image_id=COALESCE(VALUES(image_id),image_id),sort_rule_id=COALESCE(VALUES(sort_rule_id),sort_rule_id)")))
-            .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(input.default_template_id.filter(|id| *id != 0)).bind(input.image_id).bind(input.sort_rule_id).bind(input.default_template_id.is_some())
+            .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(template).bind(input.image_id).bind(input.sort_rule_id).bind(replace_template)
             .execute(db).await?;
         Ok(())
     }

@@ -13,6 +13,30 @@
         </form>
     </div>
 
+    @if(is_new_page ?? false)
+        @push('body-end')
+            <script nonce="{{ php::echo(csp_nonce) }}">
+                (() => {
+                    const form = document.querySelector('#main-content > form');
+                    let saveDraft = false;
+
+                    // The WYSIWYG editor serializes HTML and resubmits without the original button.
+                    form.addEventListener('submit', event => {
+                        if (event.submitter) {
+                            saveDraft = event.submitter.name === 'save_draft';
+                        }
+                    });
+                    form.addEventListener('formdata', event => {
+                        if (saveDraft) {
+                            event.formData.set('save_draft', '1');
+                            saveDraft = false;
+                        }
+                    });
+                })();
+            </script>
+        @endpush
+    @endif
+
     @include('pages.parts.image-manager', { uploaded_to: page.id })
     @include('pages.parts.code-editor')
     @include('entities.selector-popup')

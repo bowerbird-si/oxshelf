@@ -6,7 +6,7 @@ use common::{Result, live};
 use oxshelf_core::{
     DomainError,
     auth::AccountToken,
-    entities::{BookContent, ContainerInput, ContentOptions, SlugHistory},
+    entities::{BookContent, ContainerInput, ContentOptions, FieldUpdate, SlugHistory},
     models::{EntityKey, EntityType},
     permissions::{
         EntityPermissionRule, JointPermissionBuilder, Permission, PermissionApplicator, PermissionsUpdater,
@@ -118,7 +118,7 @@ async fn templates_drafts_revisions_restore_and_prune() -> Result {
             &admin,
             book.entity.key,
             &ContainerInput {
-                default_template_id: Some(template_id),
+                default_template_id: FieldUpdate::Set(Some(template_id)),
                 ..container("Book")
             },
         )
