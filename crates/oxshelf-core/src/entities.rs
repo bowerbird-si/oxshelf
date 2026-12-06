@@ -1090,26 +1090,20 @@ impl Repository {
         if (source.book_id, source.chapter_id.filter(|id| *id != 0)) == (Some(book), chapter) {
             return Ok(source);
         }
-        let priority = self.next_priority(&mut tx, book, chapter).await?;
-        self.move_row(&mut tx, actor, &source, book, chapter, Some(priority))
-            .await?;
         let moved_children = if key.kind == EntityType::Chapter && source.book_id != Some(book) {
-            let table = self.prefix.table("entities");
-            let children: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT * FROM {table} WHERE type=? AND chapter_id=? ORDER BY id FOR UPDATE"
-            )))
-            .bind("page")
-            .bind(key.id)
-            .fetch_all(&mut *tx)
-            .await?;
-            for page in &children {
-                self.move_row(&mut tx, actor, page, book, Some(key.id), page.priority)
-                    .await?;
-            }
-            children
+            self.authorized_chapter_move_pages(&mut tx, actor, key.id, &parent)
+                .await?
+                .ok_or(DomainError::Forbidden)?
         } else {
             Vec::new()
         };
+        let priority = self.next_priority(&mut tx, book, chapter).await?;
+        self.move_row(&mut tx, actor, &source, book, chapter, Some(priority))
+            .await?;
+        for page in &moved_children {
+            self.move_row(&mut tx, actor, page, book, Some(key.id), page.priority)
+                .await?;
+        }
         JointPermissionBuilder(self)
             .rebuild(&mut tx, Some(key), None)
             .await?;
@@ -1136,6 +1130,40 @@ impl Repository {
         let out = self.lock_entity(&mut tx, key).await?;
         tx.commit().await?;
         Ok(out)
+    }
+
+    pub(crate) async fn authorized_chapter_move_pages(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        chapter: u64,
+        destination_book: &Entity,
+    ) -> DomainResult<Option<Vec<Entity>>> {
+        let table = self.prefix.table("entities");
+        // Even drafts and trashed rows have their book changed by a chapter move.
+        let pages: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE chapter_id=? AND type='page' ORDER BY id FOR UPDATE"
+        )))
+        .bind(chapter)
+        .fetch_all(&mut *db)
+        .await?;
+        let access = PermissionApplicator::new(self, actor);
+        if !pages.is_empty()
+            && !access
+                .check_on(db, destination_book, Permission::PageCreate)
+                .await?
+        {
+            return Ok(None);
+        }
+        for page in &pages {
+            // View also enforces ownership of drafts, even for an administrator.
+            for action in [Permission::View, Permission::Update, Permission::Delete] {
+                if !access.check_on(db, page, action).await? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(pages))
     }
 
     pub(crate) async fn move_row(

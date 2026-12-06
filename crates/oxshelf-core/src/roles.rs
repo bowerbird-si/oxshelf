@@ -44,6 +44,49 @@ impl Repository {
         .await?)
     }
 
+    /// Lists roles in the chosen administration order, with their assigned user counts.
+    ///
+    /// ```no_run
+    /// # async fn list(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let roles = repo.list_roles_sorted(actor, "users_count", true).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_roles_sorted(
+        &self,
+        actor: &UserContext,
+        field: &str,
+        descending: bool,
+    ) -> DomainResult<Vec<(Role, u64)>> {
+        actor.require(Permission::UserRolesManage)?;
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            role: Role,
+            users_count: u64,
+        }
+        let roles = self.prefix.table("roles");
+        let membership = self.prefix.table("role_user");
+        let grants = self.prefix.table("permission_role");
+        let sort = match field {
+            "users_count" => "users_count",
+            "permissions_count" => "permissions_count",
+            "created_at" => "r.created_at",
+            "updated_at" => "r.updated_at",
+            _ => "r.display_name",
+        };
+        let direction = if descending { "DESC" } else { "ASC" };
+        let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT r.*,
+                (SELECT CAST(COUNT(*) AS UNSIGNED) FROM {membership} m WHERE m.role_id=r.id) AS users_count,
+                (SELECT COUNT(*) FROM {grants} p WHERE p.role_id=r.id) AS permissions_count
+             FROM {roles} r ORDER BY {sort} {direction}, r.id"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| (row.role, row.users_count)).collect())
+    }
+
     /// Creates a custom role, grants the selected permissions, and indexes its view permissions.
     pub async fn create_role(&self, actor: &UserContext, input: &RoleInput<'_>) -> DomainResult<Role> {
         actor.require(Permission::UserRolesManage)?;

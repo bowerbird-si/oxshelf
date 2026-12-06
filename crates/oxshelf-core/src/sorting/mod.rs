@@ -14,7 +14,7 @@ use crate::{
     repository::Repository,
 };
 use sqlx::{AssertSqlSafe, MySqlConnection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// One requested position in a manual book sort.
 ///
@@ -47,6 +47,7 @@ impl<'a> BookSorter<'a> {
     /// Applies allowed map items, then optionally sets and runs the book's auto-sort rule.
     ///
     /// `auto_sort` is absent to keep the current assignment and zero to clear it.
+    /// Rejects duplicate entity keys before applying the map.
     /// Returns IDs of books whose order or rule assignment changed.
     pub async fn update(
         &self,
@@ -55,6 +56,10 @@ impl<'a> BookSorter<'a> {
         items: &[SortItem],
         auto_sort: Option<u32>,
     ) -> DomainResult<Vec<u64>> {
+        let mut keys = HashSet::new();
+        if items.iter().any(|item| !keys.insert(item.key)) {
+            return Err(DomainError::Invalid("duplicate entity in sort tree"));
+        }
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
         let key = EntityKey::new(book, EntityType::Book);
@@ -78,14 +83,6 @@ impl<'a> BookSorter<'a> {
                 .rebuild(tx.conn(), Some(EntityKey::new(id, EntityType::Book)), None)
                 .await?;
         }
-        for (before, moved) in &changes {
-            if *moved {
-                repo.emit_entity_event(tx.conn(), EntityEvent::Moved(before))
-                    .await?;
-            }
-            repo.emit_entity_event(tx.conn(), EntityEvent::Updated(before))
-                .await?;
-        }
         if let Some(rule_id) = auto_sort {
             let rule = rules::rule_on(repo, tx.conn(), rule_id).await?;
             let containers = repo.prefix.table("entity_container_data");
@@ -97,11 +94,29 @@ impl<'a> BookSorter<'a> {
             .execute(tx.conn())
             .await?;
             if let Some(rule) = rule {
-                self.auto_sort(tx.conn(), book, &rule.operations()).await?;
+                changes.extend(
+                    self.auto_sort_changes(tx.conn(), book, &rule.operations())
+                        .await?
+                        .into_iter()
+                        .map(|before| (before, false)),
+                );
             }
             repo.emit_entity_event(tx.conn(), EntityEvent::Updated(&header))
                 .await?;
             books.insert(book);
+        }
+        // A chapter move can also touch pages explicitly present in the map.
+        // Dispatch once per key, with the original snapshot and final DB placement.
+        let mut seen = HashSet::new();
+        for (before, moved) in &changes {
+            if seen.insert(before.key) {
+                if *moved {
+                    repo.emit_entity_event(tx.conn(), EntityEvent::Moved(before))
+                        .await?;
+                }
+                repo.emit_entity_event(tx.conn(), EntityEvent::Updated(before))
+                    .await?;
+            }
         }
         for &id in &books {
             repo.record_activity(
@@ -184,21 +199,23 @@ impl<'a> BookSorter<'a> {
             {
                 return Ok(None);
             }
+            let children = if row.key.kind == EntityType::Chapter {
+                let Some(children) = repo
+                    .authorized_chapter_move_pages(db, actor, row.key.id, &new_book)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                children
+            } else {
+                Vec::new()
+            };
             repo.move_row(db, actor, &row, item.book, chapter, Some(item.position))
                 .await?;
-            if row.key.kind == EntityType::Chapter {
-                let table = repo.prefix.table("entities");
-                let children: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT * FROM {table} WHERE chapter_id=? AND type='page' ORDER BY id FOR UPDATE"
-                )))
-                .bind(row.key.id)
-                .fetch_all(&mut *db)
-                .await?;
-                for child in children {
-                    repo.move_row(db, actor, &child, item.book, Some(row.key.id), child.priority)
-                        .await?;
-                    changes.push((child, true));
-                }
+            for child in children {
+                repo.move_row(db, actor, &child, item.book, Some(row.key.id), child.priority)
+                    .await?;
+                changes.push((child, true));
             }
         } else {
             self.priority(db, &row, item.position).await?;
@@ -249,8 +266,21 @@ impl<'a> BookSorter<'a> {
         book: u64,
         sequence: &[SortRuleOperation],
     ) -> DomainResult<()> {
+        for row in self.auto_sort_changes(db, book, sequence).await? {
+            self.0.emit_entity_event(db, EntityEvent::Updated(&row)).await?;
+        }
+        Ok(())
+    }
+
+    async fn auto_sort_changes(
+        &self,
+        db: &mut MySqlConnection,
+        book: u64,
+        sequence: &[SortRuleOperation],
+    ) -> DomainResult<Vec<Entity>> {
+        let mut changed = Vec::new();
         if sequence.is_empty() {
-            return Ok(());
+            return Ok(changed);
         }
         let entities = self.0.prefix.table("entities");
         let pages = self.0.prefix.table("entity_page_data");
@@ -264,16 +294,16 @@ impl<'a> BookSorter<'a> {
         }
         for mut group in groups.into_values() {
             operations::sort(&mut group, sequence);
-            for (i, row) in group.iter().enumerate() {
+            for (i, row) in group.into_iter().enumerate() {
                 let priority =
                     u32::try_from(i + 1).map_err(|_| DomainError::Invalid("sort group too large"))?;
                 if row.priority != Some(priority) {
-                    self.priority(db, row, priority).await?;
-                    self.0.emit_entity_event(db, EntityEvent::Updated(row)).await?;
+                    self.priority(db, &row, priority).await?;
+                    changed.push(row);
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 

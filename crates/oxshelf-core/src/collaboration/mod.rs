@@ -8,7 +8,7 @@ mod tags;
 pub use comment_tree::{CommentBranch, CommentTree};
 pub use comments::{Comment, CommentChange, CommentRepo, MentionParser};
 pub use personal::{Favourites, WatchLevel, Watches};
-pub use preferences::{Preference, save_preference};
+pub use preferences::{Preference, save_preference, sort_columns};
 pub(crate) use tags::write_tags;
 pub use tags::{Tag, TagGroup, TagRepo};
 

@@ -7,6 +7,31 @@ use crate::{
 };
 use serde_json::json;
 
+/// The supported BookStack sort columns, in default-first order.
+///
+/// ```
+/// use oxshelf_core::collaboration::sort_columns;
+/// assert_eq!(sort_columns("tags"), ["name", "usages"]);
+/// ```
+pub fn sort_columns(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "books" | "bookshelves" => &["name", "created_at", "updated_at"],
+        "shelf_books" => &["default", "name", "created_at", "updated_at"],
+        "tags" => &["name", "usages"],
+        "users" => &["name", "email", "created_at", "updated_at", "last_activity_at"],
+        "roles" => &[
+            "display_name",
+            "users_count",
+            "permissions_count",
+            "created_at",
+            "updated_at",
+        ],
+        "webhooks" => &["name", "endpoint", "created_at", "updated_at", "active"],
+        "page_revisions" => &["id"],
+        _ => &[],
+    }
+}
+
 /// A preference change supported by BookStack's user preference endpoints.
 ///
 /// ```
@@ -27,9 +52,9 @@ pub enum Preference<'a> {
     Sort {
         /// List screen name.
         kind: &'a str,
-        /// Sort column name, bounded to 50 bytes.
+        /// Supported sort column for this list.
         sort: &'a str,
-        /// Direction, defaulting to ascending.
+        /// Direction, either `asc` or `desc`.
         order: &'a str,
     },
     /// Home details panel expansion.
@@ -61,21 +86,12 @@ impl Preference<'_> {
                 format!("{kind}_view_type"),
                 if value == "grid" { "grid" } else { "list" }.into(),
             )]),
-            Self::Sort {
-                kind:
-                    kind @ ("books" | "bookshelves" | "shelf_books" | "users" | "roles" | "webhooks" | "tags"
-                    | "page_revisions"),
-                sort,
-                order,
-            } => {
-                let sort = if matches!(sort, "" | "0") { "name" } else { sort };
-                let limit = sort.floor_char_boundary(50);
+            Self::Sort { kind, sort, order }
+                if sort_columns(kind).contains(&sort) && matches!(order, "asc" | "desc") =>
+            {
                 Ok(vec![
-                    (format!("{kind}_sort"), sort[..limit].into()),
-                    (
-                        format!("{kind}_sort_order"),
-                        if order == "desc" { "desc" } else { "asc" }.into(),
-                    ),
+                    (format!("{kind}_sort"), sort.into()),
+                    (format!("{kind}_sort_order"), order.into()),
                 ])
             }
             Self::Expansion {
@@ -191,15 +207,28 @@ mod tests {
                 .1,
             "list"
         );
+        for (sort, order) in [("", "asc"), ("usages", "asc"), ("name", "bad")] {
+            assert!(
+                Preference::Sort {
+                    kind: "books",
+                    sort,
+                    order
+                }
+                .settings()
+                .is_err()
+            );
+        }
         assert_eq!(
             Preference::Sort {
-                kind: "books",
-                sort: "",
-                order: "bad"
+                kind: "tags",
+                sort: "usages",
+                order: "desc"
             }
-            .settings()?[0]
-                .1,
-            "name"
+            .settings()?,
+            [
+                ("tags_sort".into(), "usages".into()),
+                ("tags_sort_order".into(), "desc".into())
+            ],
         );
         Ok(())
     }

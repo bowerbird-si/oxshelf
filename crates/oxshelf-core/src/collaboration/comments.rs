@@ -71,7 +71,7 @@ fn sanitize(html: &str) -> DomainResult<String> {
     let purifier = PURIFIER.get_or_init(|| {
         Purifier::new(Some(PurifierConfig::from_settings(Some(&json!({
             "settings": {
-                "default": {"HTML.Allowed": "a[href|title|data-mention-user-id],b,blockquote,br,code,del,em,i,img[src|alt|width|height|title],li,ol,p,pre,s,strike,strong,sub,sup,u,ul"},
+                "default": {"HTML.Allowed": "a[href|title|target|data-mention-user-id],br,code,em,li,ol,p,span,strong,ul"},
                 "custom_attributes": [["a", "data-mention-user-id", "Integer"]]
             }
         })))?))

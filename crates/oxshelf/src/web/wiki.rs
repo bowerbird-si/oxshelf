@@ -1,6 +1,7 @@
 use super::*;
 use EntityType::{Book, Chapter, Page as PageKind, Shelf};
 use oxshelf_core::{
+    collaboration::sort_columns,
     entities::{ContainerInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
@@ -317,19 +318,94 @@ async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
         .collect())
 }
 
+fn tag_sidebar(prefix: &str, model: &str, entity: &Value) -> Value {
+    json!({
+        "view":format!("{prefix}.parts.show-sidebar-section-tags"),
+        "data":{(model):entity},
+    })
+}
+
 fn sidebar(location: &str, current: &Value, book: &Value, tree: &[Value]) -> Value {
+    let (prefix, model) = match location {
+        "pages-show" => ("pages", "page"),
+        "chapters-show" => ("chapters", "chapter"),
+        _ => ("books", "book"),
+    };
     json!({
         format!("{location}:left"): [{"view":"entities.book-tree", "data":{"current":current, "book":book, "book_tree":tree}}],
-        format!("{location}:right"): [{"view": match location {
-            "pages-show" => "pages.parts.show-sidebar-section-actions",
-            "chapters-show" => "chapters.parts.show-sidebar-section-actions",
-            _ => "books.parts.show-sidebar-section-actions",
-        }, "data": {"watch_options": current["watch_options"]}}]
+        format!("{location}:right"): [
+            {"view":format!("{prefix}.parts.show-sidebar-section-actions"), "data":{"watch_options":current["watch_options"]}},
+            tag_sidebar(prefix, model, current),
+        ]
     })
 }
 
 pub(super) fn list_sort(ty: &str) -> Value {
-    json!({"search":"","sort_control":{"type":ty,"sort":"name","order":"asc","options":{"name":"Name","updated_at":"Updated"},"use_query":true}})
+    const ENTITY_COLUMNS: &[&str] = &["name", "created_at", "updated_at"];
+    let columns = sort_columns(ty);
+    let columns = if columns.is_empty() {
+        ENTITY_COLUMNS
+    } else {
+        columns
+    };
+    let options: Map<String, Value> = columns
+        .iter()
+        .map(|&field| {
+            let label = match field {
+                "created_at" => "Created",
+                "updated_at" => "Updated",
+                "users_count" => "Assigned users",
+                "permissions_count" => "Permissions",
+                "last_activity_at" => "Last activity",
+                "name" | "display_name" => "Name",
+                "default" => "Default",
+                "email" => "Email",
+                "id" => "Number",
+                "usages" => "Usages",
+                "endpoint" => "Endpoint",
+                _ => "Status",
+            };
+            (field.into(), json!(label))
+        })
+        .collect();
+    json!({"search":"","sort_control":{"type":ty,"sort":columns[0],"order":"asc","options":options,"use_query":true}})
+}
+
+pub(super) fn preferred_sort(
+    req: &WebRequest<'_>,
+    kind: &str,
+    fallback: &'static str,
+    desc_default: bool,
+) -> (&'static str, bool) {
+    let pick = |query, pref: &str, options: &[&'static str]| {
+        let valid = |value: &str| options.iter().copied().find(|&option| option == value);
+        req.query.get(query).and_then(valid).or_else(|| {
+            req.ctx
+                .preferences
+                .get(pref)
+                .and_then(Value::as_str)
+                .and_then(valid)
+        })
+    };
+    let field = pick("sort", &format!("{kind}_sort"), sort_columns(kind)).unwrap_or(fallback);
+    let descending = pick("order", &format!("{kind}_sort_order"), &["asc", "desc"])
+        .map_or(desc_default, |order| order == "desc");
+    (field, descending)
+}
+
+pub(super) fn preferred_list_options(kind: &str, field: &str, descending: bool) -> Value {
+    let mut view = list_sort(kind);
+    view["sort_control"]["sort"] = json!(field);
+    view["sort_control"]["order"] = json!(if descending { "desc" } else { "asc" });
+    view
+}
+
+fn sort_kind(kind: EntityType) -> &'static str {
+    if kind == Shelf {
+        "bookshelves"
+    } else {
+        bucket(kind)
+    }
 }
 
 const PAGE_SIZE: u32 = 25;
@@ -342,29 +418,35 @@ fn page_number(req: &WebRequest<'_>) -> u64 {
         .clamp(1, 1_000_000)
 }
 
-fn sort(req: &WebRequest<'_>, kind: EntityType) -> (ListingSort, bool, &'static str, &'static str) {
-    let (column, field) = match req.query.text("sort") {
-        "updated_at" => (ListingSort::Updated, "updated_at"),
-        "created_at" => (ListingSort::Created, "created_at"),
-        "name" => (ListingSort::Name, "name"),
-        _ if kind == PageKind => (ListingSort::Updated, "updated_at"),
-        _ => (ListingSort::Name, "name"),
+fn sort(req: &WebRequest<'_>, kind: EntityType) -> (ListingSort, bool, &'static str) {
+    let (field, descending) = if matches!(kind, Shelf | Book) {
+        preferred_sort(req, sort_kind(kind), "name", false)
+    } else {
+        let field = match req.query.text("sort") {
+            "updated_at" => "updated_at",
+            "created_at" => "created_at",
+            "name" => "name",
+            _ if kind == PageKind => "updated_at",
+            _ => "name",
+        };
+        let descending = match req.query.text("order") {
+            "asc" => false,
+            "desc" => true,
+            _ => kind == PageKind,
+        };
+        (field, descending)
     };
-    let descending = match req.query.text("order") {
-        "asc" => false,
-        "desc" => true,
-        _ => kind == PageKind,
+    let column = match field {
+        "updated_at" => ListingSort::Updated,
+        "created_at" => ListingSort::Created,
+        _ => ListingSort::Name,
     };
-    (column, descending, field, if descending { "desc" } else { "asc" })
+    (column, descending, field)
 }
 
 fn listing_options(req: &WebRequest<'_>, kind: EntityType) -> Value {
-    let (_, _, field, order) = sort(req, kind);
-    let mut view = list_sort(bucket(kind));
-    view["sort_control"]["sort"] = json!(field);
-    view["sort_control"]["order"] = json!(order);
-    view["sort_control"]["options"]["created_at"] = json!("Created");
-    view
+    let (_, descending, field) = sort(req, kind);
+    preferred_list_options(sort_kind(kind), field, descending)
 }
 
 fn pagination(req: &WebRequest<'_>, more: bool) -> Value {
@@ -396,7 +478,7 @@ fn pagination(req: &WebRequest<'_>, more: bool) -> Value {
 }
 
 async fn listed(req: &WebRequest<'_>, kind: EntityType) -> Result<(Vec<Value>, Value)> {
-    let (column, descending, _, _) = sort(req, kind);
+    let (column, descending, _) = sort(req, kind);
     let rows = req
         .app
         .repo
@@ -594,15 +676,23 @@ async fn show_container(
     }
     project_access(req, row).await?;
     let actor = req.actor()?;
+    let mut list_options = list_sort(prefix);
     let mut data = match kind {
         Shelf => {
             let shelf = repo.visible_shelf(actor, row.key.id).await?.ok_or_else(missing)?;
-            let books = repo
-                .shelf_books_meta(actor, row.key.id)
-                .await?
-                .iter()
-                .map(meta_view)
-                .collect::<Vec<_>>();
+            let (field, descending) = preferred_sort(req, "shelf_books", "default", false);
+            list_options = preferred_list_options("shelf_books", field, descending);
+            let mut books = repo.shelf_books_meta(actor, row.key.id).await?;
+            match field {
+                "created_at" => books.sort_by_key(|row| row.entity.created_at),
+                "updated_at" => books.sort_by_key(|row| row.entity.updated_at),
+                "name" => books.sort_by_cached_key(|row| row.entity.name.to_lowercase()),
+                _ => {}
+            }
+            if descending {
+                books.reverse();
+            }
+            let books: Vec<_> = books.iter().map(meta_view).collect();
             let mut view = container_view(row, "", &shelf.data)?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             view["visible_books"] = json!(books);
@@ -611,7 +701,8 @@ async fn show_container(
             } else {
                 Vec::new()
             };
-            json!({"shelf":view,"books":available,"sorted_visible_shelf_books":books})
+            json!({"shelf":view,"books":available,"sorted_visible_shelf_books":books,
+                "view_blocks":{"shelves-show:right":[tag_sidebar("shelves", "shelf", &view)]}})
         }
         Book => {
             let book = repo.visible_book(actor, row.key.id).await?.ok_or_else(missing)?;
@@ -652,7 +743,7 @@ async fn show_container(
     data["page_title"] = json!(row.name);
     data["watch_options"] = data[model(kind)]["watch_options"].clone();
     data["view"] = json!("list");
-    data["list_options"] = list_sort(prefix);
+    data["list_options"] = list_options;
     req.render(
         &format!("{prefix}.{}", action.first().copied().unwrap_or("show")),
         data,
@@ -978,10 +1069,12 @@ async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) 
         page["chapter"] = entity_view(&chapter, &book.slug, false);
     }
     page["revision_count"] = json!(version);
+    let (_, descending) = preferred_sort(req, "page_revisions", "id", true);
     let rows = repo
-        .list_revisions_meta(
+        .list_revisions_by_id(
             req.actor()?,
             row.key.id,
+            descending,
             PAGE_SIZE + 1,
             (page_number(req) - 1) * u64::from(PAGE_SIZE),
         )
@@ -993,7 +1086,8 @@ async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) 
     }
     req.render(
         "pages.revisions",
-        json!({"page":page,"revisions":values,"revisions_pagination":pager}),
+        json!({"page":page,"revisions":values,"revisions_pagination":pager,
+            "list_options":preferred_list_options("page_revisions","id",descending)}),
     )
 }
 

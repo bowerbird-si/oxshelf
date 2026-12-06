@@ -121,7 +121,16 @@ impl DomainHook for ObserveChanges {
             sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO `{table}settings` (setting_key,value) VALUES (?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)"
             )))
-            .bind(format!("{kind}:{}", key.id)).bind(value.to_string()).execute(db).await?;
+            .bind(format!("{kind}:{}", key.id)).bind(value.to_string()).execute(&mut *db).await?;
+            if kind == "updated" {
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO `{table}settings` (setting_key,value) VALUES (?,'1')
+                     ON DUPLICATE KEY UPDATE value=CAST(value AS UNSIGNED)+1"
+                )))
+                .bind(format!("updated-count:{}", key.id))
+                .execute(db)
+                .await?;
+            }
             Ok(())
         })
     }
@@ -269,6 +278,7 @@ async fn manual_sort_verifies_moves_and_rebuilds_both_books() -> Result {
                 &[
                     update(p, b.id, Some(c.id), 2),
                     update(c, b.id, None, 1),
+                    update(descendant, b.id, Some(c.id), 7),
                     update(denied, b.id, Some(c.id), 3),
                     update(bad_parent, b.id, Some(wrong.id), 5),
                     update(good, a.id, None, 12),
@@ -284,6 +294,15 @@ async fn manual_sort_verifies_moves_and_rebuilds_both_books() -> Result {
             assert!(repo.visible_entity(&guest, key).await?.is_none());
             assert!(repo.setting(&format!("updated:{}", key.id)).await?.is_some());
         }
+        let child = repo.entity(descendant).await?.ok_or("lost moved descendant")?;
+        assert_eq!(child.priority, Some(7));
+        assert_eq!(
+            repo.setting(&format!("updated-count:{}", descendant.id))
+                .await?
+                .ok_or("missing update event")?
+                .value,
+            "1"
+        );
         let after = repo.entity(p).await?.ok_or("lost mapped page")?;
         assert_eq!((after.chapter_id, after.priority), (Some(c.id), Some(2)));
         for key in [denied, bad_parent] {
@@ -295,6 +314,131 @@ async fn manual_sort_verifies_moves_and_rebuilds_both_books() -> Result {
         assert_eq!(
             repo.entity(good).await?.ok_or("missing reordered page")?.priority,
             Some(12)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cross_book_sort_skips_a_chapter_if_any_child_cannot_move() -> Result {
+    live(|f| async move {
+        let repo = f.repo.clone().with_domain_hook(ObserveChanges);
+        let admin = repo.user_context(1).await?;
+        let editor = user(&repo, &admin, "Chapter Editor", 2).await?;
+        let source = repo.create_book(&admin, &container("Source")).await?.entity.key;
+        let target = repo.create_book(&admin, &container("Target")).await?.entity.key;
+        let mut blocked = Vec::new();
+        for case in ["restricted", "foreign draft", "trashed"] {
+            let chapter = repo
+                .create_chapter(&admin, source.id, &container(case))
+                .await?
+                .entity
+                .key;
+            let good = page(&repo, &admin, source.id, Some(chapter.id), "Allowed sibling").await?;
+            let denied = if case == "foreign draft" {
+                repo.create_draft_page(&admin, source.id, Some(chapter.id))
+                    .await?
+                    .entity
+                    .key
+            } else {
+                let key = page(&repo, &admin, source.id, Some(chapter.id), "Denied child").await?;
+                rule(&repo, &admin, key, 2, true, true, false).await?;
+                if case == "trashed" {
+                    oxshelf_core::trash::TrashCan::new(&repo)
+                        .soft_destroy(&admin, key)
+                        .await?;
+                }
+                key
+            };
+            blocked.push((chapter, [chapter, good, denied]));
+        }
+        let good = page(&repo, &admin, source.id, None, "Independent move").await?;
+        let item = |key| SortItem {
+            key,
+            book: target.id,
+            chapter: None,
+            position: 17,
+        };
+        let items: Vec<_> = blocked
+            .iter()
+            .map(|(chapter, _)| item(*chapter))
+            .chain(std::iter::once(item(good)))
+            .collect();
+        let table = f.table("entities");
+        let read = |key: EntityKey| {
+            let table = table.clone();
+            let pool = f.pool.clone();
+            async move {
+                sqlx::query_as::<_, oxshelf_core::models::Entity>(AssertSqlSafe(format!(
+                    "SELECT * FROM {table} WHERE id=? AND type=?"
+                )))
+                .bind(key.id)
+                .bind(key.kind.as_str())
+                .fetch_one(&pool)
+                .await
+            }
+        };
+        let mut before = Vec::new();
+        for (_, keys) in blocked {
+            for key in keys {
+                before.push(read(key).await?);
+            }
+        }
+        assert_eq!(
+            BookSorter::new(&repo)
+                .update(&editor, source.id, &items, None)
+                .await?,
+            [source.id, target.id]
+        );
+        for row in before {
+            assert_eq!(read(row.key).await?, row);
+        }
+        assert_eq!(read(good).await?.book_id, Some(target.id));
+        assert_eq!(count(&f, "slug_history").await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn revision_restore_reruns_the_assigned_book_rule() -> Result {
+    live(|f| async move {
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let book = repo
+            .create_book(&admin, &container("Ordered revisions"))
+            .await?
+            .entity
+            .key;
+        let changing = page(repo, &admin, book.id, None, "Alpha").await?;
+        let stable = page(repo, &admin, book.id, None, "Middle").await?;
+        let rule = SortRules::new(repo)
+            .save(&admin, None, "By name", "name_asc")
+            .await?;
+        BookSorter::new(repo)
+            .update(&admin, book.id, &[], Some(rule))
+            .await?;
+        let old = repo.list_revisions_meta(&admin, changing.id, 1, 0).await?[0].id;
+        repo.update_page(
+            &admin,
+            changing.id,
+            &PageInput {
+                name: Some("Zulu"),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(
+            repo.entity(changing).await?.ok_or("missing page")?.priority,
+            Some(2)
+        );
+        let restored = repo.restore_revision(&admin, changing.id, old).await?;
+        assert_eq!(restored.entity.name, "Alpha");
+        assert_eq!(restored.entity.priority, Some(1));
+        assert_eq!(
+            repo.entity(stable).await?.ok_or("missing sibling")?.priority,
+            Some(2)
         );
         Ok(())
     })
@@ -381,7 +525,7 @@ async fn comments_serialize_local_ids_and_filter_mentions_in_same_transaction() 
         ));
         let mention = |id| format!(r#"<a data-mention-user-id="{id}" href="/user/placeholder">@Person</a>"#);
         let body = format!(
-            "<script>bad()</script>{}{}{}{}{}",
+            r#"<script>bad()</script><p><strong>bold</strong> <em>emphasis</em> <code>code</code><img src="https://tracker.example/pixel.png"></p>{}{}{}{}{}"#,
             mention(notify.id()),
             mention(notify.id()),
             mention(opted_out.id()),
@@ -394,6 +538,15 @@ async fn comments_serialize_local_ids_and_filter_mentions_in_same_transaction() 
         assert_eq!((root.local_id, root.parent_id), (1, None));
         assert_eq!(root.content_ref, "bkmrk-p:1:0-2");
         assert!(!root.safe_html.contains("<script"));
+        let comments_table = f.table("comments");
+        let saved: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT html FROM {comments_table} WHERE id=?"
+        ))).bind(root.id).fetch_one(&f.pool).await?;
+        assert!(!saved.contains("tracker.example"));
+        assert!(!saved.contains("<img"));
+        for html in ["<p>", "<strong>bold</strong>", "<em>emphasis</em>", "<code>code</code>", "<a "] {
+            assert!(saved.contains(html), "missing allowed HTML: {html}");
+        }
         let (one, two, three) = tokio::join!(
             comments.create(&admin, page.id, "One", Some(1), "invalid"),
             comments.create(&admin, page.id, "Two", Some(1), ""),
@@ -526,6 +679,49 @@ async fn favourites_watches_and_preferences_are_personal() -> Result {
         );
         save_preference(repo, &viewer, Preference::ToggleDark).await?;
         assert_eq!(settings.get_user(viewer.id(), "dark-mode-enabled").await?, true);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn favourites_rank_by_only_the_current_members_views() -> Result {
+    live(|f| async move {
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let member = user(repo, &admin, "Favourite Reader", 3).await?;
+        let fav = Favourites::new(repo);
+        let mut keys = Vec::new();
+        for name in ["First saved", "Second saved", "Third saved", "Most recent"] {
+            let key = repo.create_book(&admin, &container(name)).await?.entity.key;
+            fav.set(&member, key, true).await?;
+            keys.push(key);
+        }
+        let views = f.table("views");
+        for (actor, key, hits) in [
+            (member.id(), keys[0], 5),
+            (member.id(), keys[0], 4),
+            (member.id(), keys[1], 2),
+            (member.id(), keys[2], 2),
+            (admin.id(), keys[3], 999),
+        ] {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {views} (user_id,viewable_id,viewable_type,views) VALUES (?,?,'book',?)"
+            )))
+            .bind(actor)
+            .bind(key.id)
+            .bind(hits)
+            .execute(&f.pool)
+            .await?;
+        }
+        let rows: Vec<_> = fav
+            .list(&member, 0)
+            .await?
+            .into_iter()
+            .map(|r| r.entity.key)
+            .collect();
+        assert_eq!(rows, [keys[0], keys[2], keys[1], keys[3]]);
+        assert_eq!(fav.list(&member, 1).await?[0].entity.key, keys[2]);
         Ok(())
     })
     .await

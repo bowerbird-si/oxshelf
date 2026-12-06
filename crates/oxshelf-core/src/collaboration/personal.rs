@@ -3,11 +3,25 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     entities::EntityMeta,
-    models::{Entity, EntityKey},
+    models::{Entity, EntityKey, EntityType},
     permissions::{Permission, PermissionApplicator},
     repository::Repository,
 };
 use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+
+async fn visible_navigable_on(
+    repo: &Repository,
+    db: &mut sqlx::MySqlConnection,
+    actor: &UserContext,
+    key: EntityKey,
+) -> DomainResult<Entity> {
+    let row = visible_on(repo, db, actor, key).await?;
+    if matches!(key.kind, EntityType::Page | EntityType::Chapter) {
+        let book = row.book_id.filter(|id| *id != 0).ok_or(DomainError::NotFound)?;
+        visible_on(repo, db, actor, EntityKey::new(book, EntityType::Book)).await?;
+    }
+    Ok(row)
+}
 
 /// A user's saved entities.
 pub struct Favourites<'a>(&'a Repository);
@@ -18,20 +32,30 @@ impl<'a> Favourites<'a> {
         Self(repo)
     }
 
-    /// Lists 20 visible favourites by most recently added, plus a lookahead row.
+    /// Lists 20 visible favourites by the member's view count, plus a lookahead row.
     pub async fn list(&self, actor: &UserContext, offset: u64) -> DomainResult<Vec<EntityMeta>> {
         require_member(actor)?;
         let repo = self.0;
         let fav = repo.prefix.table("favourites");
         let entities = repo.prefix.table("entities");
+        let pages = repo.prefix.table("entity_page_data");
+        let views = repo.prefix.table("views");
         let mut q = QueryBuilder::<MySql>::new(format!(
             "SELECT e.*,b.slug AS book_slug,FALSE AS draft,'' AS excerpt FROM (SELECT favouritable_id AS entity_id,favouritable_type AS entity_type,MAX(id) AS added FROM {fav} WHERE user_id="
         ));
         q.push_bind(actor.id()).push(format!(
-            " GROUP BY favouritable_id,favouritable_type) r JOIN {entities} e ON e.id=r.entity_id AND e.type=r.entity_type LEFT JOIN {entities} b ON e.book_id=b.id AND b.type='book' WHERE TRUE"
+            " GROUP BY favouritable_id,favouritable_type) r
+              JOIN {entities} e ON e.id=r.entity_id AND e.type=r.entity_type
+              LEFT JOIN {entities} b ON e.book_id=b.id AND b.type='book' AND b.deleted_at IS NULL
+              LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
+              LEFT JOIN (SELECT viewable_id,viewable_type,MAX(views) AS hits FROM {views} WHERE user_id="
         ));
-        PermissionApplicator::new(repo, actor).restrict_entity_relation_sql(&mut q);
-        q.push(" ORDER BY r.added DESC LIMIT 21 OFFSET ")
+        q.push_bind(actor.id()).push(
+            " GROUP BY viewable_id,viewable_type) v ON v.viewable_id=e.id AND v.viewable_type=e.type
+              WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)",
+        );
+        PermissionApplicator::new(repo, actor).restrict_navigation_sql(&mut q);
+        q.push(" ORDER BY v.hits DESC,r.added DESC LIMIT 21 OFFSET ")
             .push_bind(offset);
         Ok(q.build_query_as().fetch_all(&repo.pool).await?)
     }
@@ -41,7 +65,7 @@ impl<'a> Favourites<'a> {
         require_member(actor)?;
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
-        let row = visible_on(repo, tx.conn(), actor, key).await?;
+        let row = visible_navigable_on(repo, tx.conn(), actor, key).await?;
         let table = repo.prefix.table("favourites");
         let sql = if add {
             format!(
@@ -135,7 +159,7 @@ impl<'a> Watches<'a> {
         actor.require(Permission::ReceiveNotifications)?;
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
-        let row = visible_on(repo, tx.conn(), actor, key).await?;
+        let row = visible_navigable_on(repo, tx.conn(), actor, key).await?;
         let table = repo.prefix.table("watches");
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE user_id=? AND watchable_id=? AND watchable_type=?"

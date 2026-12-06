@@ -70,10 +70,43 @@ fn validate(name: &str, email: &str) -> DomainResult<()> {
 impl Repository {
     /// Lists accounts without returning secret fields.
     pub async fn list_users(&self, actor: &UserContext) -> DomainResult<Vec<User>> {
+        self.list_users_sorted(actor, "name", false).await
+    }
+
+    /// Lists accounts using an allowlisted administration sort column.
+    ///
+    /// ```no_run
+    /// # async fn list(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let accounts = repo.list_users_sorted(actor, "email", false).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_users_sorted(
+        &self,
+        actor: &UserContext,
+        field: &str,
+        descending: bool,
+    ) -> DomainResult<Vec<User>> {
         actor.require(Permission::UsersManage)?;
         let users = self.prefix.table("users");
+        let activities = self.prefix.table("activities");
+        let sort = match field {
+            "email" => "email",
+            "created_at" => "created_at",
+            "updated_at" => "updated_at",
+            "last_activity_at" => "last_activity_at",
+            _ => "name",
+        };
+        let direction = if descending { "DESC" } else { "ASC" };
+        let projection = if sort == "last_activity_at" {
+            format!(
+                ", (SELECT MAX(a.created_at) FROM {activities} a WHERE a.user_id=u.id) AS last_activity_at"
+            )
+        } else {
+            String::new()
+        };
         Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {USER_COLUMNS} FROM {users} ORDER BY name,id"
+            "SELECT {USER_COLUMNS}{projection} FROM {users} u ORDER BY {sort} {direction},id"
         )))
         .fetch_all(&self.pool)
         .await?)

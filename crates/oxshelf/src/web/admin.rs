@@ -1,4 +1,4 @@
-use super::wiki::{checked, list_sort, number};
+use super::wiki::{checked, number, preferred_list_options, preferred_sort};
 use super::*;
 use oxshelf_core::{
     models::{Role, User},
@@ -93,12 +93,15 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
         [] if get(req) => {
             let mut list = Vec::new();
-            for role in repo.list_roles(actor).await? {
-                list.push(role_view(&role, &repo.role_grants(actor, role.id).await?));
+            let (field, descending) = preferred_sort(req, "roles", "display_name", false);
+            for (role, users_count) in repo.list_roles_sorted(actor, field, descending).await? {
+                let mut value = role_view(&role, &repo.role_grants(actor, role.id).await?);
+                value["users_count"] = json!(users_count);
+                list.push(value);
             }
             req.render(
                 "settings.roles.index",
-                json!({"roles":list,"list_options":list_sort("roles")}),
+                json!({"roles":list,"list_options":preferred_list_options("roles", field, descending)}),
             )
         }
         ["new"] if get(req) => {
@@ -227,7 +230,8 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         [] if get(req) => {
             let mut list = Vec::new();
             let search = req.query.text("search").to_lowercase();
-            for user in repo.list_users(actor).await? {
+            let (field, descending) = preferred_sort(req, "users", "name", false);
+            for user in repo.list_users_sorted(actor, field, descending).await? {
                 if !search.is_empty()
                     && !user.name.to_lowercase().contains(&search)
                     && !user.email.to_lowercase().contains(&search)
@@ -242,9 +246,11 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .collect();
                 list.push(user_view(&user, &roles));
             }
+            let mut list_options = preferred_list_options("users", field, descending);
+            list_options["search"] = json!(search);
             req.render(
                 "settings.users.index",
-                json!({"users":list,"list_options":{"search":search,"sort_control":list_sort("users")["sort_control"]}}),
+                json!({"users":list,"list_options":list_options}),
             )
         }
         ["create"] if get(req) => req.render("users.create", json!({"roles":options,"auth_method":standard})),

@@ -778,6 +778,38 @@ impl Repository {
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Lists a page of revision headers in revision ID order.
+    ///
+    /// ```no_run
+    /// # async fn list(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let oldest_first = repo.list_revisions_by_id(actor, 1, false, 25, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_revisions_by_id(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        descending: bool,
+        limit: u32,
+        offset: u64,
+    ) -> DomainResult<Vec<RevisionMeta>> {
+        actor.require(Permission::RevisionViewAll)?;
+        let mut query = self.visible_revisions(actor, page,
+            "r.id,r.name,r.created_by,r.created_at,r.summary,r.revision_number,(LENGTH(r.markdown)>0) AS is_markdown");
+        query
+            .push(if descending {
+                " ORDER BY r.id DESC"
+            } else {
+                " ORDER BY r.id ASC"
+            })
+            .push(" LIMIT ")
+            .push_bind(limit.min(101))
+            .push(" OFFSET ")
+            .push_bind(offset);
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
     /// Reads one published revision for a visible page.
     pub async fn get_revision(
         &self,
@@ -826,7 +858,11 @@ impl Repository {
             ..Default::default()
         };
         let previous = current.entity.clone();
-        let out = self.update_version(&mut tx, actor, current, &input, true).await?;
+        let mut out = self.update_version(&mut tx, actor, current, &input, true).await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, out.entity.book_id)
+            .await?;
+        out.entity = self.lock_entity(&mut tx, out.entity.key).await?;
         self.record_revision_activity(&mut tx, actor, "revision_restore", &old)
             .await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))

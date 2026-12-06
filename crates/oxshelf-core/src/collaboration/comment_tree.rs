@@ -1,5 +1,5 @@
 use super::Comment;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// One comment and its replies. A missing parent makes the comment a root.
 pub struct CommentBranch<'a> {
@@ -7,6 +7,17 @@ pub struct CommentBranch<'a> {
     pub comment: &'a Comment,
     /// Replies in ascending local ID order.
     pub children: Vec<CommentBranch<'a>>,
+}
+
+impl Drop for CommentBranch<'_> {
+    fn drop(&mut self) {
+        // Drain descendants before dropping their nodes so even a long chain
+        // does not recurse through Vec's generated drop code.
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(mut branch) = pending.pop() {
+            pending.append(&mut branch.children);
+        }
+    }
 }
 
 /// A page's ordered discussion threads.
@@ -24,53 +35,62 @@ impl<'a> CommentTree<'a> {
     /// Groups comments from one page into threads by local ID.
     pub fn new(rows: &'a [Comment]) -> Self {
         let present: HashSet<_> = rows.iter().map(|row| row.local_id).collect();
-        let mut map = BTreeMap::<Option<u32>, Vec<&Comment>>::new();
-        for row in rows {
-            // New replies always refer back. Treat malformed imported cycles like orphans.
-            let parent = row.parent_id.filter(|p| *p < row.local_id && present.contains(p));
-            map.entry(parent).or_default().push(row);
+        let mut ordered: Vec<_> = rows.iter().collect();
+        ordered.sort_unstable_by_key(|row| (row.local_id, row.id));
+        let mut waiting = HashMap::<_, Vec<_>>::new();
+        let mut roots = Vec::new();
+        // Replies point back to lower local IDs. Build children before parents.
+        for comment in ordered.into_iter().rev() {
+            let mut children = waiting.remove(&comment.local_id).unwrap_or_default();
+            children.reverse();
+            let branch = CommentBranch { comment, children };
+            if let Some(parent) = comment
+                .parent_id
+                .filter(|p| *p < comment.local_id && present.contains(p))
+            {
+                waiting.entry(parent).or_default().push(branch);
+            } else {
+                roots.push(branch);
+            }
         }
-        for group in map.values_mut() {
-            group.sort_by_key(|row| (row.local_id, row.id));
-        }
-        let roots = map
-            .remove(&None)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| build(row, &mut map, 0))
-            .collect();
+        roots.reverse();
         Self { roots }
     }
 }
 
-fn build<'a>(
-    comment: &'a Comment,
-    map: &mut BTreeMap<Option<u32>, Vec<&'a Comment>>,
-    depth: u8,
-) -> CommentBranch<'a> {
-    let children = if depth < 15 {
-        map.remove(&Some(comment.local_id))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| build(row, map, depth + 1))
-            .collect()
-    } else {
-        // Keep deep replies inside the same thread while bounding renderer recursion.
-        let mut pending = vec![comment.local_id];
-        let mut tail = Vec::new();
-        while let Some(parent) = pending.pop() {
-            if let Some(children) = map.remove(&Some(parent)) {
-                pending.extend(children.iter().map(|row| row.local_id));
-                tail.extend(children);
-            }
-        }
-        tail.sort_by_key(|row| (row.local_id, row.id));
-        tail.into_iter()
-            .map(|row| CommentBranch {
-                comment: row,
-                children: Vec::new(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_chains_preserve_every_relationship() {
+        let rows: Vec<_> = (1_u32..=25)
+            .rev()
+            .map(|id| Comment {
+                id,
+                commentable_id: 1,
+                local_id: id,
+                parent_id: (id > 1).then_some(id - 1),
+                safe_html: String::new(),
+                content_ref: String::new(),
+                archived: false,
+                author_id: None,
+                author_name: None,
+                author_slug: None,
+                created_at: None,
+                updated_at: None,
             })
-            .collect()
-    };
-    CommentBranch { comment, children }
+            .collect();
+
+        let tree = CommentTree::new(&rows);
+        let mut siblings = tree.roots.as_slice();
+        for id in 1..=25 {
+            assert_eq!(siblings.len(), 1);
+            let branch = &siblings[0];
+            assert_eq!(branch.comment.local_id, id);
+            assert_eq!(branch.comment.parent_id, (id > 1).then_some(id - 1));
+            siblings = &branch.children;
+        }
+        assert!(siblings.is_empty());
+    }
 }

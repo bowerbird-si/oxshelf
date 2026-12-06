@@ -12,6 +12,7 @@ use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
+    collaboration::{CommentRepo, Favourites, Tag, WatchLevel, Watches},
     config::OxShelfConfig,
     entities::ContainerInput,
     permissions::{EntityPermissionRule, PermissionsUpdater},
@@ -285,6 +286,28 @@ async fn mounted_templates_tags_and_user_pickers_hide_private_data() -> Result {
                 .await?
                 .contains("Reference")
         );
+        let tags = [Tag {
+            name: "R&D + café*".into(),
+            value: "A/B = C".into(),
+        }];
+        repo.update_page(
+            &admin,
+            regular.id,
+            &PageInput {
+                tags: Some(tags.to_vec()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let tagged = browser
+            .get(VIEWER, "/books/collaboration/page/regular-page", StatusCode::OK)
+            .await?;
+        for link in [
+            "/wiki/search?term=%5BR%26D+%2B+caf%C3%A9%2A%5D",
+            "/wiki/search?term=%5BR%26D+%2B+caf%C3%A9%2A%3DA%2FB+%3D+C%5D",
+        ] {
+            assert!(tagged.contains(&format!("href=\"{link}\"")), "missing {link}");
+        }
         for kind in ["mention", "select"] {
             let path = format!("/search/users/{kind}?search=Placeholder");
             let html = browser.get(ADMIN, &path, StatusCode::OK).await?;
@@ -370,6 +393,18 @@ async fn mounted_comments_return_the_expected_fragments_and_no_script() -> Resul
             .await?;
         assert!(edited.contains("class=\"comment-box\""));
         assert!(!edited.contains("class=\"comment-branch\""));
+        let comments = CommentRepo::new(&f.repo);
+        for id in 3..=25 {
+            comments
+                .create(
+                    &admin,
+                    page.key.id,
+                    &format!("<p>Reply depth {id}</p>"),
+                    Some(id - 1),
+                    "",
+                )
+                .await?;
+        }
         let archived = browser
             .json(
                 ADMIN,
@@ -381,10 +416,12 @@ async fn mounted_comments_return_the_expected_fragments_and_no_script() -> Resul
             .await?;
         assert!(archived.contains("data-is-archived=\"true\""));
         assert!(archived.contains("Child comment"));
+        assert_deep_replies(&archived)?;
         let full = browser
             .get(ADMIN, "/books/discussions/page/discussions", StatusCode::OK)
             .await?;
         assert!(full.contains("Edited root"));
+        assert_deep_replies(&full)?;
         let restored = browser
             .json(
                 ADMIN,
@@ -405,6 +442,29 @@ async fn mounted_comments_return_the_expected_fragments_and_no_script() -> Resul
         Ok(())
     })
     .await
+}
+
+fn assert_deep_replies(html: &str) -> Result {
+    let mut tail = html;
+    for id in 1..25 {
+        let start = format!("option:page-comment:comment-local-id=\"{id}\"");
+        tail = tail.split_once(&start).ok_or("missing comment")?.1;
+        let children = tail
+            .split_once("class=\"comment-branch-children flex\"")
+            .ok_or("missing children container")?
+            .1;
+        let before_next = children
+            .split_once("class=\"comment-branch\"")
+            .ok_or("missing reply branch")?
+            .0;
+        assert!(
+            !before_next.contains("</div>"),
+            "reply after {id} is not nested inside its parent"
+        );
+    }
+    assert!(tail.contains("option:page-comment:comment-local-id=\"25\""));
+    assert!(tail.contains("Reply depth 25"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -462,4 +522,209 @@ async fn mounted_sort_rules_personal_actions_and_preference_validation() -> Resu
         assert_eq!(prefs.get_user(browser.viewer,"code-language-favourites").await?,"rust");
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn duplicate_page_and_chapter_sort_entries_reject_the_whole_map() -> Result {
+    live(|f| async move {
+        let browser = Browser::new(&f).await?;
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let source = repo.create_book(&admin, &container("Source")).await?.entity;
+        let target = repo.create_book(&admin, &container("Target")).await?.entity;
+        let chapter = repo.create_chapter(&admin, source.key.id, &container("Chapter")).await?.entity;
+        let page = repo.create_page(&admin, source.key.id, None, &PageInput {
+            name: Some("Page"), ..Default::default()
+        }).await?.entity;
+        let item = |row: &oxshelf_core::models::Entity, book, sort| {
+            json!({"type":row.key.kind.as_str(),"id":row.key.id,"book":book,"sort":sort})
+        };
+        for (duplicated, other) in [(&page, &chapter), (&chapter, &page)] {
+            let map = json!({"sort-tree":[
+                item(other,target.key.id,3),
+                item(duplicated,target.key.id,4),
+                item(duplicated,source.key.id,5),
+            ]});
+            browser.json(ADMIN, Method::PUT, "/books/source/sort", map, StatusCode::UNPROCESSABLE_ENTITY).await?;
+            for row in [&page, &chapter] {
+                assert_eq!(repo.entity(row.key).await?.as_ref(), Some(row));
+            }
+        }
+        let history = f.table("slug_history");
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {history}")))
+            .fetch_one(&f.pool).await?;
+        assert_eq!(count, 0);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn personal_actions_require_a_visible_book_and_do_not_mutate_on_not_found() -> Result {
+    live(|f| async move {
+        let browser = Browser::new(&f).await?;
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let grants = f.table("permission_role");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {grants} (permission_id,role_id) VALUES (78,3)"
+        )))
+        .execute(&f.pool)
+        .await?;
+        let viewer = repo.user_context(browser.viewer).await?;
+        let book = repo
+            .create_book(&admin, &container("Unlisted Parent"))
+            .await?
+            .entity;
+        let mut pages = Vec::new();
+        for name in ["Saved Child", "Unsaved Child"] {
+            pages.push(
+                repo.create_page(
+                    &admin,
+                    book.key.id,
+                    None,
+                    &PageInput {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .entity
+                .key,
+            );
+        }
+        let favourites = Favourites::new(repo);
+        favourites.set(&viewer, pages[0], true).await?;
+        let permissions = PermissionsUpdater::new(repo);
+        permissions
+            .update_entity_permissions(
+                &admin,
+                book.key,
+                &[EntityPermissionRule {
+                    role_id: 3,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        for &key in &pages {
+            permissions
+                .update_entity_permissions(
+                    &admin,
+                    key,
+                    &[EntityPermissionRule {
+                        role_id: 3,
+                        view: true,
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .await?;
+            assert!(repo.visible_entity(&viewer, key).await?.is_some());
+        }
+        assert!(repo.visible_book(&viewer, book.key.id).await?.is_none());
+        let index = browser.get(VIEWER, "/favourites", StatusCode::OK).await?;
+        assert!(!index.contains("Saved Child"));
+        assert!(!index.contains("unlisted-parent"));
+        for (method, path, key) in [
+            (Method::POST, "/favourites/add", pages[1]),
+            (Method::POST, "/favourites/remove", pages[0]),
+            (Method::PUT, "/watching/update", pages[1]),
+        ] {
+            browser
+                .json(
+                    VIEWER,
+                    method,
+                    path,
+                    json!({"type":"page","id":key.id,"level":"updates"}),
+                    StatusCode::NOT_FOUND,
+                )
+                .await?;
+        }
+        assert!(favourites.contains(&viewer, pages[0]).await?);
+        assert!(!favourites.contains(&viewer, pages[1]).await?);
+        assert_eq!(
+            Watches::new(repo).level(&viewer, pages[1]).await?,
+            WatchLevel::Default
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tag_and_book_lists_apply_validated_personal_sort_defaults() -> Result {
+    live(|f| async move {
+        let browser = Browser::new(&f).await?;
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        for (book, tags) in [
+            ("Alpha Book", vec![("Alpha Label", "a"), ("Zulu Label", "z")]),
+            ("Zulu Book", vec![("Zulu Label", "z")]),
+        ] {
+            let tags: Vec<_> = tags
+                .into_iter()
+                .map(|(name, value)| Tag {
+                    name: name.into(),
+                    value: value.into(),
+                })
+                .collect();
+            repo.create_book(
+                &admin,
+                &ContainerInput {
+                    tags: Some(tags),
+                    ..container(book)
+                },
+            )
+            .await?;
+        }
+        for (kind, path, field, invalid, first, last) in [
+            (
+                "tags",
+                "/tags",
+                "usages",
+                "created_at",
+                "Alpha Label",
+                "Zulu Label",
+            ),
+            ("books", "/books", "name", "usages", "Alpha Book", "Zulu Book"),
+        ] {
+            let assert_order = |html: &str, a: &str, b: &str| -> Result {
+                assert!(
+                    html.find(a).ok_or("first item missing")? < html.find(b).ok_or("second item missing")?
+                );
+                Ok(())
+            };
+            let pref = format!("/preferences/change-sort/{kind}");
+            assert_order(&browser.get(VIEWER, path, StatusCode::OK).await?, first, last)?;
+            for input in [
+                json!({"sort":invalid,"order":"asc"}),
+                json!({"sort":field,"order":"sideways"}),
+            ] {
+                browser
+                    .json(
+                        VIEWER,
+                        Method::PATCH,
+                        &pref,
+                        input,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                    .await?;
+            }
+            browser
+                .json(
+                    VIEWER,
+                    Method::PATCH,
+                    &pref,
+                    json!({"sort":field,"order":"desc"}),
+                    StatusCode::FOUND,
+                )
+                .await?;
+            assert_order(&browser.get(VIEWER, path, StatusCode::OK).await?, last, first)?;
+            assert_order(&browser.get(ADMIN, path, StatusCode::OK).await?, first, last)?;
+            let query = format!("{path}?sort={field}&order=asc");
+            assert_order(&browser.get(VIEWER, &query, StatusCode::OK).await?, first, last)?;
+        }
+        Ok(())
+    })
+    .await
 }

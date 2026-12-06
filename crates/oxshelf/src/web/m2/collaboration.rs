@@ -1,6 +1,6 @@
 use super::super::{
     Failure, Response, Result, WebRequest, intended, method_not_allowed, missing, redirect,
-    wiki::{canonical, meta_view, number, part},
+    wiki::{canonical, meta_view, number, part, preferred_sort},
 };
 use axum::{
     Json,
@@ -117,13 +117,14 @@ async fn tags(req: &WebRequest<'_>) -> Result<Response> {
     let page = page_number(req);
     let search = req.query.text("search");
     let name = req.query.text("name");
+    let (field, descending) = preferred_sort(req, "tags", "name", false);
     let rows = TagRepo::new(&req.app.repo)
         .list(
             req.actor()?,
             search,
             name,
-            req.query.text("sort") == "usages",
-            req.query.text("order") == "desc",
+            field == "usages",
+            descending,
             (page - 1) * 50,
         )
         .await?;
@@ -210,8 +211,20 @@ fn comment_view(comment: &Comment) -> Value {
 }
 
 fn branch_view(branch: &CommentBranch<'_>) -> Value {
-    let children: Vec<_> = branch.children.iter().map(branch_view).collect();
-    json!({"comment":comment_view(branch.comment),"children":children})
+    // Emit open/close events for the template. The HTML remains nested without
+    // recursive template includes or deeply nested JSON values.
+    let mut pending = vec![Some(branch)];
+    let mut nodes = Vec::new();
+    while let Some(next) = pending.pop() {
+        if let Some(node) = next {
+            nodes.push(json!({"comment":comment_view(node.comment)}));
+            pending.push(None);
+            pending.extend(node.children.iter().rev().map(Some));
+        } else {
+            nodes.push(Value::Null);
+        }
+    }
+    json!(nodes)
 }
 
 pub(in crate::web) async fn page_comments(req: &mut WebRequest<'_>, page: u64) -> Result<Value> {
@@ -226,8 +239,10 @@ pub(in crate::web) async fn page_comments(req: &mut WebRequest<'_>, page: u64) -
     let (archived, active): (Vec<_>, Vec<_>) = CommentTree::new(&rows)
         .roots
         .iter()
-        .map(branch_view)
-        .partition(|branch| branch["comment"]["archived"] == true);
+        .map(|branch| (branch.comment.archived, branch_view(branch)))
+        .partition(|(archived, _)| *archived);
+    let archived: Vec<_> = archived.into_iter().map(|(_, branch)| branch).collect();
+    let active: Vec<_> = active.into_iter().map(|(_, branch)| branch).collect();
     Ok(json!({
         "enabled":true, "active_thread_count":active.len(), "archived":archived, "active":active, "can_update_any":can_update,
     }))
@@ -287,7 +302,7 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
             project_comment_permissions(req, std::slice::from_ref(&comment))?;
             req.render(
                 "comments.comment-branch",
-                json!({"branch":{"comment":comment_view(&comment),"children":[]},"read_only":false}),
+                json!({"branch":[{"comment":comment_view(&comment)},null],"read_only":false}),
             )
         }
         (&Method::PUT, []) => {
@@ -359,14 +374,16 @@ async fn personal_entity(req: &WebRequest<'_>, action: &str) -> Result<Response>
         .map_err(|_| Failure::Invalid("invalid entity type"))?;
     let key = EntityKey::new(number(req.form.text("id"))?, kind);
     let repo = &req.app.repo;
-    let entity = if action == "watch" {
+    let entity = repo.visible_entity(actor, key).await?.ok_or_else(missing)?;
+    let target = canonical(req, &entity).await?;
+    if action == "watch" {
         Watches::new(repo)
             .set(actor, key, req.form.text("level").parse()?)
-            .await?
+            .await?;
     } else {
-        Favourites::new(repo).set(actor, key, action == "add").await?
-    };
-    Ok(req.redirect(&canonical(req, &entity).await?))
+        Favourites::new(repo).set(actor, key, action == "add").await?;
+    }
+    Ok(req.redirect(&target))
 }
 
 async fn preference(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
@@ -454,7 +471,27 @@ pub(in crate::web) async fn entity_details(
 ) -> Result<()> {
     let actor = req.actor()?;
     let repo = &req.app.repo;
-    view["tags"] = json!(TagRepo::new(repo).for_entity(actor, row.key).await?);
+    let search_url = |term: &str| {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("term", term)
+            .finish()
+            .replace('*', "%2A");
+        format!("/search?{query}")
+    };
+    let tags: Vec<_> = TagRepo::new(repo)
+        .for_entity(actor, row.key)
+        .await?
+        .into_iter()
+        .map(|tag| {
+            json!({
+                "name_url": search_url(&format!("[{}]", tag.name)),
+                "value_url": search_url(&format!("[{}={}]", tag.name, tag.value)),
+                "name": tag.name, "value": tag.value,
+            })
+        })
+        .collect();
+    // The entity tag template adds the app mount to these relative URLs.
+    view["tags"] = json!(tags);
     if !show_personal {
         return Ok(());
     }

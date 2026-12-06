@@ -1,9 +1,9 @@
 <div class="tag-item primary-background-light" data-name="{{ php::echo(tag.name) }}" data-value="{{ php::echo(tag.value) }}">
     @if(php::boolval(linked ?? true))
-        <div class="tag-name {{ if php::boolval(tag.highlight_name) { 'highlight' } else { '' } }}"><a href="{{ php::echo(url(context('app_url'), tag.name_url)) }}">@icon('tag'){{ php::echo(tag.name) }}</a></div>
-        @if(php::boolval(tag.value)) <div class="tag-value {{ if php::boolval(tag.highlight_value) { 'highlight' } else { '' } }}"><a href="{{ php::echo(url(context('app_url'), tag.value_url)) }}">{{php::echo(tag.value)}}</a></div> @endif
+        <div class="tag-name {{ if php::boolval(tag.highlight_name ?? false) { 'highlight' } else { '' } }}"><a href="{{ php::echo(url(context('app_url'), tag.name_url)) }}">@icon('tag'){{ php::echo(tag.name) }}</a></div>
+        @if(php::boolval(tag.value)) <div class="tag-value {{ if php::boolval(tag.highlight_value ?? false) { 'highlight' } else { '' } }}"><a href="{{ php::echo(url(context('app_url'), tag.value_url)) }}">{{php::echo(tag.value)}}</a></div> @endif
     @else
-        <div class="tag-name {{ if php::boolval(tag.highlight_name) { 'highlight' } else { '' } }}"><span>@icon('tag'){{ php::echo(tag.name) }}</span></div>
-        @if(php::boolval(tag.value)) <div class="tag-value {{ if php::boolval(tag.highlight_value) { 'highlight' } else { '' } }}"><span>{{php::echo(tag.value)}}</span></div> @endif
+        <div class="tag-name {{ if php::boolval(tag.highlight_name ?? false) { 'highlight' } else { '' } }}"><span>@icon('tag'){{ php::echo(tag.name) }}</span></div>
+        @if(php::boolval(tag.value)) <div class="tag-value {{ if php::boolval(tag.highlight_value ?? false) { 'highlight' } else { '' } }}"><span>{{php::echo(tag.value)}}</span></div> @endif
     @endif
 </div>

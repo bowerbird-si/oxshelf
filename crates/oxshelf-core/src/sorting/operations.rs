@@ -82,25 +82,31 @@ impl SortRuleOperation {
 }
 
 fn compare_names(left: &str, right: &str) -> Ordering {
-    // PHP's string comparison treats two numeric strings as numbers. The separate
-    // name_numeric operations also compare prefixes of otherwise nonnumeric names.
-    let a = left.trim();
-    let b = right.trim();
-    if let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) {
-        return a.cmp(&b);
-    }
-    let numeric_chars = |s: &str| {
-        s.bytes()
+    // PHP compares two numeric strings numerically, and other pairs lexically.
+    // That mixed comparison is cyclic ("2" < "10" < "10a" < "2").
+    // Group fully numeric strings separately to
+    // preserve each group's ordering. Only NameNumeric reads numeric prefixes.
+    fn key(name: &str) -> Result<(f64, i64), &str> {
+        let trimmed = name.trim();
+        if trimmed
+            .bytes()
             .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e'))
-    };
-    if numeric_chars(a)
-        && numeric_chars(b)
-        && let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>())
-        && let Some(order) = a.partial_cmp(&b)
-    {
-        return order;
+            && let Ok(value) = trimmed.parse::<f64>()
+        {
+            let canonical = if value == 0. { 0. } else { value };
+            // Keep distinct PHP-sized integers ordered even when f64 rounds
+            // them to the same value. Floats get a consistent tie-breaker too.
+            let integer = trimmed.parse::<i64>().unwrap_or(canonical as i64);
+            return Ok((canonical, integer));
+        }
+        Err(name)
     }
-    left.cmp(right)
+    match (key(left), key(right)) {
+        (Ok((a, ai)), Ok((b, bi))) => a.total_cmp(&b).then_with(|| ai.cmp(&bi)),
+        (Err(a), Err(b)) => a.cmp(b),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+    }
 }
 
 fn numeric(name: &str) -> f64 {
@@ -147,6 +153,58 @@ mod tests {
             updated_at: Some(ts(updated)?),
             deleted_at: None,
         })
+    }
+
+    #[test]
+    fn mixed_names_form_a_total_preorder() -> DomainResult<()> {
+        let names = [
+            "2",
+            "10",
+            "10a",
+            "02",
+            "-1",
+            "1.5",
+            "a",
+            "",
+            "1e9999",
+            "1e-9999",
+            "-0",
+            "0",
+            " 2",
+            "1e2",
+            "NaN",
+            "10.0.1",
+            "999999999999999999999999",
+            "+10",
+            "11.5 chapter",
+        ];
+        for a in names {
+            for b in names {
+                assert_eq!(compare_names(a, b), compare_names(b, a).reverse());
+                for c in names {
+                    if compare_names(a, b).is_le() && compare_names(b, c).is_le() {
+                        assert!(compare_names(a, c).is_le(), "{a:?}, {b:?}, {c:?}");
+                    }
+                }
+            }
+        }
+        let mut rows = names
+            .into_iter()
+            .cycle()
+            .take(512)
+            .map(|name| entity(EntityType::Page, name, 1, 1))
+            .collect::<DomainResult<Vec<_>>>()?;
+        for op in SortRuleOperation::ALL.into_iter().take(4) {
+            sort(&mut rows, &[op]);
+            assert!(rows.windows(2).all(|pair| op.compare(&pair[0], &pair[1]).is_le()));
+        }
+        assert_eq!(compare_names("10", "10a"), Ordering::Less);
+        assert_eq!(
+            compare_names("9007199254740992", "9007199254740993"),
+            Ordering::Less
+        );
+        assert_eq!(numeric("10"), numeric("10a"));
+        Ok(())
     }
 
     #[test]
