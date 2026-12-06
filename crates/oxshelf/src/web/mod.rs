@@ -4,7 +4,7 @@ mod input;
 mod m2;
 mod wiki;
 
-use self::input::{Fields, ParsedBody, QueryParams, UploadedFile};
+use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
 use crate::Services;
 use axum::{
     Json, Router,
@@ -69,6 +69,7 @@ pub struct WebApp {
     next_gc: std::sync::Mutex<Instant>,
     auth_limits: std::sync::Mutex<auth::Limits>,
     reset_jobs: Arc<tokio::sync::Semaphore>,
+    upload_limiter: UploadLimiter,
 }
 
 impl WebApp {
@@ -99,6 +100,16 @@ impl WebApp {
             || config
                 .get("SESSION_SECURE_COOKIE")
                 .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "(true)" | "1"));
+        let upload_limiter = UploadLimiter::new(
+            config.upload_spool_limit_bytes(),
+            config.file_upload_limit_bytes(),
+        )
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "FILE_UPLOAD_SIZE_LIMIT exceeds OXSHELF_UPLOAD_SPOOL_LIMIT_MIB",
+            )
+        })?;
         Ok(Self {
             repo: repo
                 .with_auth_options(&config)
@@ -113,6 +124,7 @@ impl WebApp {
             next_gc: std::sync::Mutex::new(Instant::now()),
             auth_limits: Default::default(),
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
+            upload_limiter,
         })
     }
 
@@ -269,6 +281,8 @@ struct WebRequest<'a> {
     json_body: Option<Value>,
     #[expect(dead_code)]
     files: Vec<UploadedFile>,
+    #[expect(dead_code)]
+    upload_permit: Option<UploadPermit>,
     query: QueryParams,
     method: Method,
 }
@@ -520,7 +534,7 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool) {
     }
 }
 
-fn static_file(app: &WebApp, file: &str, query: &QueryParams) -> Response {
+fn static_file(app: &WebApp, file: &str, raw_query: &[u8]) -> Response {
     let result = resolve_public_asset(&app.public, file).and_then(|mut asset| {
         let mut bytes = Vec::new();
         asset.file.read_to_end(&mut bytes)?;
@@ -529,7 +543,7 @@ fn static_file(app: &WebApp, file: &str, query: &QueryParams) -> Response {
     let Ok((mime, bytes)) = result else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let cache = if query.get("version").is_some_and(|value| !value.is_empty()) {
+    let cache = if input::query_has_version(raw_query) {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
@@ -541,13 +555,13 @@ fn static_file(app: &WebApp, file: &str, query: &QueryParams) -> Response {
         .into_response()
 }
 
-fn meta(app: &WebApp, path: &str, query: &QueryParams) -> Option<Response> {
+fn meta(app: &WebApp, path: &str, raw_query: &[u8]) -> Option<Response> {
     Some(match path {
         "/status" => Json(json!({"status": "ok"})).into_response(),
         "/robots.txt" => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "User-agent: *\nDisallow: /\n").into_response(),
         "/manifest.json" => Json(json!({"name":"OxShelf", "short_name":"OxShelf", "start_url":app.location("/"), "scope":app.location("/"), "display":"standalone", "icons":[{"src":app.location("/icon-180.png"),"sizes":"180x180","type":"image/png"}]})).into_response(),
-        "/favicon.ico" => static_file(app, "icon.ico", query),
-        _ if path.starts_with("/dist/") || path.starts_with("/libs/tinymce/") || matches!(path, "/book_default_cover.png" | "/icon.ico" | "/logo.png" | "/user_avatar.png" | "/loading.gif" | "/loading_error.png" | "/icon.png" | "/icon-32.png" | "/icon-64.png" | "/icon-128.png" | "/icon-180.png") => static_file(app, path.trim_start_matches('/'), query),
+        "/favicon.ico" => static_file(app, "icon.ico", raw_query),
+        _ if path.starts_with("/dist/") || path.starts_with("/libs/tinymce/") || matches!(path, "/book_default_cover.png" | "/icon.ico" | "/logo.png" | "/user_avatar.png" | "/loading.gif" | "/loading_error.png" | "/icon.png" | "/icon-32.png" | "/icon-64.png" | "/icon-128.png" | "/icon-180.png") => static_file(app, path.trim_start_matches('/'), raw_query),
         _ => return None,
     })
 }
@@ -576,7 +590,6 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
     }
     let (parts, body) = request.into_parts();
     let head = parts.method == Method::HEAD;
-    let query = QueryParams::parse(parts.uri.query().unwrap_or_default().as_bytes());
     let nonce = STANDARD_NO_PAD.encode(rand::rng().random::<[u8; 24]>());
     let Some(relative_path) = relative(app.mount(), parts.uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -586,12 +599,26 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
         headers(&mut response, &nonce, true);
         return response;
     };
+    let raw_query = parts.uri.query().unwrap_or_default().as_bytes();
     let mut response = if (parts.method == Method::GET || head)
-        && let Some(mut response) = meta(&app, &path, &query)
+        && let Some(mut response) = meta(&app, &path, raw_query)
     {
         headers(&mut response, &nonce, false);
         response
     } else {
+        let query = match QueryParams::parse(raw_query) {
+            Ok(query) => query,
+            Err(Failure::Status(status)) => {
+                let mut response = status.into_response();
+                headers(&mut response, &nonce, true);
+                return response;
+            }
+            Err(_) => {
+                let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                headers(&mut response, &nonce, true);
+                return response;
+            }
+        };
         let mut response = dynamic(&app, &path, parts, body, nonce.clone(), query).await;
         headers(&mut response, &nonce, true);
         response
@@ -620,8 +647,16 @@ async fn dynamic(
         is_form,
         json_body,
         files,
+        upload_permit,
     } = if changing {
-        match input::parse_body(&parts.headers, body, app.config.file_upload_limit_bytes()).await {
+        match input::parse_body(
+            &parts.headers,
+            body,
+            app.config.file_upload_limit_bytes(),
+            &app.upload_limiter,
+        )
+        .await
+        {
             Ok(parsed) => parsed,
             Err(Failure::Status(status)) => return status.into_response(),
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -734,6 +769,7 @@ async fn dynamic(
         form,
         json_body,
         files,
+        upload_permit,
         query,
         method,
     };

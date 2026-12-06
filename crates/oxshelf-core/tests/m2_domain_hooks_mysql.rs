@@ -97,14 +97,86 @@ async fn hooks_read_uncommitted_entity_and_errors_roll_back_both_writes() -> Res
         trash.restore_from_deletion(&admin, deletion).await?;
         assert_eq!(observed("restore").await?.as_deref(), Some("New name"));
 
-        let mut tx = f.pool.begin().await?;
+        let mut tx = repo.begin_domain_transaction().await?;
         repo.notify_tags_saved(&mut tx, key).await?;
         tx.rollback().await?;
         assert_eq!(observed("tags").await?, None);
-        let mut tx = f.pool.begin().await?;
+        let mut tx = repo.begin_domain_transaction().await?;
         repo.notify_tags_saved(&mut tx, key).await?;
         tx.commit().await?;
         assert_eq!(observed("tags").await?.as_deref(), Some("New name"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ownership_changes_in_permissions_and_user_delete_notify_hooks() -> Result {
+    use oxshelf_core::{permissions::PermissionsUpdater, users::UserInput};
+    use std::sync::{Arc, Mutex};
+
+    type OwnerChange = (u64, Option<u32>, Option<u32>);
+
+    #[derive(Clone, Default)]
+    struct OwnerHook(Arc<Mutex<Vec<OwnerChange>>>);
+
+    impl DomainHook for OwnerHook {
+        fn on_entity_event<'a>(
+            &'a self,
+            db: &'a mut MySqlConnection,
+            prefix: &'a TablePrefix,
+            event: EntityEvent<'a>,
+        ) -> HookFuture<'a> {
+            Box::pin(async move {
+                let EntityEvent::Updated(before) = event else {
+                    return Ok(());
+                };
+                let prefix = prefix.as_str();
+                let after_owner: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT owned_by FROM `{prefix}entities` WHERE id=? AND type=?"
+                )))
+                .bind(before.key.id)
+                .bind(before.key.kind.as_str())
+                .fetch_one(db)
+                .await?;
+                if let Ok(mut log) = self.0.lock() {
+                    log.push((before.key.id, before.owned_by, after_owner));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    live(|f| async move {
+        let hook = OwnerHook::default();
+        let repo = f.repo.clone().with_domain_hook(hook.clone());
+        let admin = repo.user_context(1).await?;
+        let editor = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Jane Van Placeholder",
+                    email: "jane-owner@example.test",
+                    password: Some("strong-fixture-pass"),
+                    role_ids: &[1],
+                },
+            )
+            .await?;
+        let book = repo.create_book(&admin, &input("Owned Book")).await?.entity.key;
+        PermissionsUpdater::new(&repo)
+            .update_entity_permissions(&admin, book, &[], Some(editor.id))
+            .await?;
+        repo.delete_user(&admin, editor.id, Some(1)).await?;
+
+        let events = hook.0.lock().map_err(|_| "lock poisoned")?.clone();
+        assert!(
+            events.contains(&(book.id, Some(1), Some(editor.id))),
+            "missing permission owner transfer hook event: {events:?}"
+        );
+        assert!(
+            events.contains(&(book.id, Some(editor.id), Some(1))),
+            "missing user deletion owner transfer hook event: {events:?}"
+        );
         Ok(())
     })
     .await

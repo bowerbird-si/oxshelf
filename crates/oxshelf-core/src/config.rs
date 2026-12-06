@@ -37,6 +37,7 @@ pub struct OxShelfConfig {
     db_host: String,
     db_port: u16,
     file_upload_limit_bytes: u64,
+    upload_spool_limit_bytes: u64,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -97,6 +98,16 @@ impl OxShelfConfig {
             .filter(|mib| *mib > 0)
             .and_then(|mib| mib.checked_mul(1024 * 1024))
             .ok_or(ConfigError::Invalid("FILE_UPLOAD_SIZE_LIMIT"))?;
+        let upload_spool_limit_bytes = get("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB")
+            .unwrap_or("256")
+            .parse::<u64>()
+            .ok()
+            .filter(|mib| *mib > 0)
+            .and_then(|mib| mib.checked_mul(1024 * 1024))
+            .ok_or(ConfigError::Invalid("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB"))?;
+        if file_upload_limit_bytes > upload_spool_limit_bytes {
+            return Err(ConfigError::Invalid("FILE_UPLOAD_SIZE_LIMIT"));
+        }
         Ok(Self {
             values,
             app_url,
@@ -105,6 +116,7 @@ impl OxShelfConfig {
             db_host,
             db_port,
             file_upload_limit_bytes,
+            upload_spool_limit_bytes,
         })
     }
 
@@ -148,6 +160,17 @@ impl OxShelfConfig {
     /// ```
     pub fn file_upload_limit_bytes(&self) -> u64 {
         self.file_upload_limit_bytes
+    }
+
+    /// Returns the total concurrent temporary upload spool budget in bytes (`OXSHELF_UPLOAD_SPOOL_LIMIT_MIB`, default 256 MiB).
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "128")])?;
+    /// assert_eq!(config.upload_spool_limit_bytes(), 128 * 1024 * 1024);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn upload_spool_limit_bytes(&self) -> u64 {
+        self.upload_spool_limit_bytes
     }
 
     /// Builds an absolute application URL from unescaped path segments.
@@ -280,6 +303,15 @@ mod tests {
         assert!(OxShelfConfig::from_pairs([("DB_PORT", "0")]).is_err());
         assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "0")]).is_err());
         assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "18446744073709551615")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "257")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "0")]).is_err());
+        assert!(
+            OxShelfConfig::from_pairs([
+                ("FILE_UPLOAD_SIZE_LIMIT", "64"),
+                ("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "32")
+            ])
+            .is_err()
+        );
         assert!(OxShelfConfig::from_pairs([("APP_URL", "file:///tmp")]).is_err());
         assert!(OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test/{x}")]).is_err());
         assert!(OxShelfConfig::from_pairs([("DB_TABLE_PREFIX", "bad-prefix")]).is_err());

@@ -4,7 +4,8 @@ use crate::{
     DomainError, DomainResult,
     auth::{AccountToken, UserContext},
     entities::SlugGenerator,
-    models::User,
+    hooks::EntityEvent,
+    models::{Entity, User},
     permissions::{JointPermissionBuilder, Permission},
     repository::Repository,
 };
@@ -262,6 +263,18 @@ impl Repository {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        let resets = self.prefix.table("password_resets");
+        let settings = self.prefix.table("settings");
+        let users = self.prefix.table("users");
+        let entities = self.prefix.table("entities");
+        let affected_entities: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE deleted_at IS NULL AND (owned_by=? OR created_by=? OR updated_by=?) ORDER BY id, type FOR UPDATE"
+        )))
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
         for (table, cols) in [
             ("attachments", &["created_by", "updated_by"][..]),
             ("comments", &["created_by", "updated_by"]),
@@ -281,10 +294,6 @@ impl Repository {
                 .await?;
             }
         }
-        let resets = self.prefix.table("password_resets");
-        let settings = self.prefix.table("settings");
-        let users = self.prefix.table("users");
-        let entities = self.prefix.table("entities");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
             .bind(user.email)
             .execute(&mut *tx)
@@ -308,6 +317,10 @@ impl Repository {
             .await?;
         if result.rows_affected() > 0 {
             JointPermissionBuilder(self).rebuild(&mut tx, None, None).await?;
+        }
+        for previous in &affected_entities {
+            self.emit_entity_event(&mut tx, EntityEvent::Updated(previous))
+                .await?;
         }
         tx.commit().await?;
         Ok(())

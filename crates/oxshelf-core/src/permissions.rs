@@ -3,6 +3,7 @@
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
+    hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
     repository::Repository,
 };
@@ -798,17 +799,23 @@ impl<'a> PermissionsUpdater<'a> {
             .require(&mut tx, &entity, Permission::RestrictionsManage)
             .await?;
         self.replace(&mut tx, key, rules).await?;
+        let mut owner_changed = false;
         if let Some(owner) = owner {
             let entities = repo.prefix.table("entities");
             let users = repo.prefix.table("users");
-            sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=?, updated_at=NOW() WHERE id=? AND type=? AND EXISTS (SELECT 1 FROM {users} WHERE id=?)")))
+            let res = sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=?, updated_at=NOW() WHERE id=? AND type=? AND EXISTS (SELECT 1 FROM {users} WHERE id=?)")))
                 .bind(owner).bind(key.id).bind(key.kind.as_str()).bind(owner).execute(&mut *tx).await?;
+            owner_changed = res.rows_affected() > 0 && entity.owned_by != Some(owner);
         }
         JointPermissionBuilder(repo)
             .rebuild(&mut tx, Some(key), None)
             .await?;
         repo.record_activity(&mut tx, actor.id(), "permissions_update", key, "")
             .await?;
+        if owner_changed {
+            repo.emit_entity_event(&mut tx, EntityEvent::Updated(&entity))
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

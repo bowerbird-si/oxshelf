@@ -140,6 +140,27 @@ async fn mounted_multipart_and_typed_json_keep_csrf_and_method_rules() -> Result
             StatusCode::FOUND,
         );
         assert_eq!(settings.get_user(1, "books_view_type").await?, "grid");
+
+        // Oversized JSON node count returns 413 before CSRF/handler logic, and oversized query returns 414.
+        let wide_json = format!("[{}]", vec!["0"; 16_385].join(","));
+        assert_eq!(
+            send_form(
+                &router,
+                Method::PATCH,
+                "application/json",
+                Body::from(wide_json),
+                Some(TOKEN)
+            )
+            .await?
+            .status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        );
+        let long_query = format!("/wiki/login?{}", "a=1&".repeat(300));
+        let query_response = router
+            .clone()
+            .oneshot(Request::builder().uri(long_query).body(Body::empty())?)
+            .await?;
+        assert_eq!(query_response.status(), StatusCode::URI_TOO_LONG);
         Ok(())
     })
     .await

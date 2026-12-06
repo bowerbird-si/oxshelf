@@ -3,10 +3,14 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, StatusCode, header},
 };
-use serde_json::{Map, Value};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
+use std::{fmt, sync::Arc, time::Duration};
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
 };
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -14,6 +18,65 @@ const MAX_FIELDS: usize = 1024;
 const MAX_KEY: usize = 256;
 const MAX_VALUE: usize = 1024 * 1024;
 const MAX_FILES: usize = 32;
+const MAX_CONCURRENT_UPLOADS: usize = 8;
+const MAX_JSON_NODES: usize = 16_384;
+const MAX_QUERY_BYTES: usize = 16 * 1024;
+const MAX_QUERY_PAIRS: usize = 256;
+const MAX_QUERY_KEY: usize = 256;
+const MAX_QUERY_VALUE: usize = 4 * 1024;
+const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const JSON_BUDGET_SENTINEL: &str = "oxshelf_json_node_budget_exceeded";
+
+/// Shared admission controller bounding concurrent multipart spool bytes, open file
+/// descriptors, and body read duration across requests.
+#[derive(Clone)]
+pub(super) struct UploadLimiter {
+    spool_mib: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+    permits_per_upload: u32,
+    body_timeout: Duration,
+}
+
+pub(super) struct UploadPermit {
+    _spool: OwnedSemaphorePermit,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl UploadLimiter {
+    pub(super) fn new(spool_limit_bytes: u64, upload_limit_bytes: u64) -> Option<Self> {
+        if upload_limit_bytes == 0 || upload_limit_bytes > spool_limit_bytes {
+            return None;
+        }
+        let spool_mib = usize::try_from(spool_limit_bytes.div_ceil(1024 * 1024)).ok()?;
+        let permits_per_upload = u32::try_from(upload_limit_bytes.div_ceil(1024 * 1024)).ok()?;
+        if spool_mib == 0 || permits_per_upload == 0 || (permits_per_upload as usize) > spool_mib {
+            return None;
+        }
+        Some(Self {
+            spool_mib: Arc::new(Semaphore::new(spool_mib)),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            permits_per_upload,
+            body_timeout: DEFAULT_BODY_TIMEOUT,
+        })
+    }
+
+    fn acquire(&self) -> Result<UploadPermit> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Failure::Status(StatusCode::SERVICE_UNAVAILABLE))?;
+        let spool = self
+            .spool_mib
+            .clone()
+            .try_acquire_many_owned(self.permits_per_upload)
+            .map_err(|_| Failure::Status(StatusCode::SERVICE_UNAVAILABLE))?;
+        Ok(UploadPermit {
+            _spool: spool,
+            _slot: slot,
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Fields(pub(super) Vec<(String, String)>);
@@ -46,8 +109,18 @@ impl Fields {
 pub(super) struct QueryParams(Vec<(String, String)>);
 
 impl QueryParams {
-    pub(super) fn parse(value: &[u8]) -> Self {
-        Self(url::form_urlencoded::parse(value).into_owned().collect())
+    pub(super) fn parse(value: &[u8]) -> Result<Self> {
+        if value.len() > MAX_QUERY_BYTES {
+            return Err(Failure::Status(StatusCode::URI_TOO_LONG));
+        }
+        let mut pairs = Vec::new();
+        for (key, val) in url::form_urlencoded::parse(value) {
+            if pairs.len() >= MAX_QUERY_PAIRS || key.len() > MAX_QUERY_KEY || val.len() > MAX_QUERY_VALUE {
+                return Err(Failure::Status(StatusCode::URI_TOO_LONG));
+            }
+            pairs.push((key.into_owned(), val.into_owned()));
+        }
+        Ok(Self(pairs))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -70,6 +143,26 @@ impl QueryParams {
     }
 }
 
+/// Checks whether a static asset query carries a non-empty `version` parameter
+/// without allocating a full decoded query map.
+pub(super) fn query_has_version(value: &[u8]) -> bool {
+    if value.len() > MAX_QUERY_BYTES {
+        return false;
+    }
+    let mut non_empty = false;
+    let mut seen = 0usize;
+    for (key, val) in url::form_urlencoded::parse(value) {
+        seen += 1;
+        if seen > MAX_QUERY_PAIRS || key.len() > MAX_QUERY_KEY || val.len() > MAX_QUERY_VALUE {
+            return false;
+        }
+        if key == "version" {
+            non_empty = !val.is_empty();
+        }
+    }
+    non_empty
+}
+
 /// A request-owned anonymous temporary file, positioned at byte zero.
 /// The name and media type are client claims, not safe paths or validated MIME.
 #[allow(
@@ -90,7 +183,9 @@ pub(super) struct ParsedBody {
     // Only browser form encodings may supply an inline CSRF token or method override.
     pub is_form: bool,
     pub json_body: Option<Value>,
+    // Declared before `upload_permit` so Rust drops open temp files before releasing the permit.
     pub files: Vec<UploadedFile>,
+    pub upload_permit: Option<UploadPermit>,
 }
 
 fn too_large() -> Failure {
@@ -99,6 +194,10 @@ fn too_large() -> Failure {
 
 fn bad_request() -> Failure {
     Failure::Status(StatusCode::BAD_REQUEST)
+}
+
+fn request_timeout() -> Failure {
+    Failure::Status(StatusCode::REQUEST_TIMEOUT)
 }
 
 fn multipart_error(error: multer::Error) -> Failure {
@@ -111,17 +210,33 @@ fn multipart_error(error: multer::Error) -> Failure {
     }
 }
 
-pub(super) async fn parse_body(headers: &HeaderMap, body: Body, upload_limit: u64) -> Result<ParsedBody> {
+pub(super) async fn parse_body(
+    headers: &HeaderMap,
+    body: Body,
+    upload_limit: u64,
+    limiter: &UploadLimiter,
+) -> Result<ParsedBody> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let mime = content_type.split(';').next().unwrap_or_default().trim();
     if mime.eq_ignore_ascii_case("multipart/form-data") {
-        return multipart(content_type, headers, body, upload_limit).await;
+        let permit = limiter.acquire()?;
+        let mut parsed = timeout(
+            limiter.body_timeout,
+            multipart(content_type, headers, body, upload_limit),
+        )
+        .await
+        .map_err(|_| request_timeout())??;
+        parsed.upload_permit = Some(permit);
+        return Ok(parsed);
     }
 
-    let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| too_large())?;
+    let bytes = timeout(limiter.body_timeout, to_bytes(body, MAX_BODY))
+        .await
+        .map_err(|_| request_timeout())?
+        .map_err(|_| too_large())?;
     match mime {
         "application/x-www-form-urlencoded" => Ok(ParsedBody {
             form: Fields::bounded(url::form_urlencoded::parse(&bytes).into_owned())?,
@@ -129,7 +244,7 @@ pub(super) async fn parse_body(headers: &HeaderMap, body: Body, upload_limit: u6
             ..Default::default()
         }),
         "application/json" if !bytes.is_empty() => {
-            let json_body: Value = serde_json::from_slice(&bytes).map_err(|_| bad_request())?;
+            let json_body = parse_bounded_json(&bytes)?;
             let form = match &json_body {
                 Value::Object(object) => scalar_fields(object)?,
                 Value::Array(_) => Fields::default(),
@@ -142,6 +257,137 @@ pub(super) async fn parse_body(headers: &HeaderMap, body: Body, upload_limit: u6
             })
         }
         _ => Ok(ParsedBody::default()),
+    }
+}
+
+fn parse_bounded_json(bytes: &[u8]) -> Result<Value> {
+    let mut remaining = MAX_JSON_NODES;
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = BoundedValueSeed {
+        remaining: &mut remaining,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|err| {
+        if err.to_string().contains(JSON_BUDGET_SENTINEL) {
+            too_large()
+        } else {
+            bad_request()
+        }
+    })?;
+    deserializer.end().map_err(|_| bad_request())?;
+    Ok(value)
+}
+
+struct BoundedValueSeed<'a> {
+    remaining: &'a mut usize,
+}
+
+impl BoundedValueSeed<'_> {
+    fn charge<E: de::Error>(&mut self) -> std::result::Result<(), E> {
+        if *self.remaining == 0 {
+            return Err(E::custom(JSON_BUDGET_SENTINEL));
+        }
+        *self.remaining -= 1;
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Value, D::Error> {
+        deserializer.deserialize_any(BoundedValueVisitor {
+            remaining: self.remaining,
+        })
+    }
+}
+
+struct BoundedValueVisitor<'a> {
+    remaining: &'a mut usize,
+}
+
+impl BoundedValueVisitor<'_> {
+    fn charge<E: de::Error>(&mut self) -> std::result::Result<(), E> {
+        if *self.remaining == 0 {
+            return Err(E::custom(JSON_BUDGET_SENTINEL));
+        }
+        *self.remaining -= 1;
+        Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(mut self, v: bool) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(mut self, v: i64) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::Number(Number::from(v)))
+    }
+
+    fn visit_u64<E: de::Error>(mut self, v: u64) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::Number(Number::from(v)))
+    }
+
+    fn visit_f64<E: de::Error>(mut self, v: f64) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("invalid JSON number"))
+    }
+
+    fn visit_str<E: de::Error>(mut self, v: &str) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(mut self, v: String) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E: de::Error>(mut self) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E: de::Error>(mut self) -> std::result::Result<Value, E> {
+        self.charge()?;
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<Value, A::Error> {
+        self.charge()?;
+        let mut out = Vec::new();
+        while let Some(value) = seq.next_element_seed(BoundedValueSeed {
+            remaining: self.remaining,
+        })? {
+            out.push(value);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Value, A::Error> {
+        self.charge()?;
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let mut seed = BoundedValueSeed {
+                remaining: self.remaining,
+            };
+            seed.charge()?;
+            let value = map.next_value_seed(seed)?;
+            out.insert(key, value);
+        }
+        Ok(Value::Object(out))
     }
 }
 
@@ -190,9 +436,8 @@ async fn multipart(
     let mut file_budget = upload_limit;
     let mut text_budget = MAX_BODY;
     while let Some(mut part) = multipart.next_field().await.map_err(multipart_error)? {
-        let Some(name) = part.name().map(str::to_owned) else {
-            // Drain skipped parts through the same stream/part-count bounds.
-            continue;
+        let Some(name) = part.name().filter(|n| !n.is_empty()).map(str::to_owned) else {
+            return Err(bad_request());
         };
         if name.len() > MAX_KEY {
             return Err(too_large());
@@ -249,6 +494,7 @@ async fn multipart(
         is_form: true,
         files,
         json_body: None,
+        upload_permit: None,
     })
 }
 
@@ -261,16 +507,53 @@ mod tests {
     use std::convert::Infallible;
     use tokio::io::AsyncReadExt;
 
+    fn test_limiter(spool_bytes: u64, upload_bytes: u64) -> UploadLimiter {
+        UploadLimiter::new(spool_bytes, upload_bytes).unwrap_or_else(|| UploadLimiter {
+            spool_mib: Arc::new(Semaphore::new(64)),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+            permits_per_upload: 1,
+            body_timeout: DEFAULT_BODY_TIMEOUT,
+        })
+    }
+
     #[test]
-    fn query_keeps_repeated_and_bracketed_values() {
+    fn query_keeps_repeated_and_bracketed_values() -> std::result::Result<(), &'static str> {
         let params = QueryParams::parse(
             b"types[]=page&types%5B%5D=book&exact[]=hello+world&tags[]=one&tags[]=two&filters[created_by]=me&sort=a&sort=b",
-        );
+        )
+        .map_err(|_| "valid query rejected")?;
         assert_eq!(params.get_all("types[]").collect::<Vec<_>>(), ["page", "book"]);
         assert_eq!(params.get_all("tags[]").collect::<Vec<_>>(), ["one", "two"]);
         assert_eq!(params.get("exact[]"), Some("hello world"));
         assert_eq!(params.get("filters[created_by]"), Some("me"));
         assert_eq!(params.get("sort"), Some("b"));
+        assert!(query_has_version(b"version=&version=pinned"));
+        assert!(!query_has_version(b"version=pinned&version="));
+        Ok(())
+    }
+
+    #[test]
+    fn query_enforces_raw_pair_key_and_value_bounds() {
+        let oversized_raw = "a=1&".repeat(MAX_QUERY_BYTES / 4 + 2);
+        assert!(matches!(
+            QueryParams::parse(oversized_raw.as_bytes()),
+            Err(Failure::Status(StatusCode::URI_TOO_LONG))
+        ));
+        let too_many_pairs = "a=1&".repeat(MAX_QUERY_PAIRS + 1);
+        assert!(matches!(
+            QueryParams::parse(too_many_pairs.as_bytes()),
+            Err(Failure::Status(StatusCode::URI_TOO_LONG))
+        ));
+        let long_key = format!("{}=1", "k".repeat(MAX_QUERY_KEY + 1));
+        assert!(matches!(
+            QueryParams::parse(long_key.as_bytes()),
+            Err(Failure::Status(StatusCode::URI_TOO_LONG))
+        ));
+        let long_val = format!("k={}", "v".repeat(MAX_QUERY_VALUE + 1));
+        assert!(matches!(
+            QueryParams::parse(long_val.as_bytes()),
+            Err(Failure::Status(StatusCode::URI_TOO_LONG))
+        ));
     }
 
     #[tokio::test]
@@ -283,7 +566,8 @@ mod tests {
         );
         let source =
             json!({"order":[3,1,2],"nested":{"list":[true,null]},"name":"Heading","flag":true,"id":23});
-        let parsed = parse_body(&headers, Body::from(source.to_string()), 0)
+        let limiter = test_limiter(64 * 1024 * 1024, 1024 * 1024);
+        let parsed = parse_body(&headers, Body::from(source.to_string()), 0, &limiter)
             .await
             .map_err(|_| "JSON was rejected")?;
         assert_eq!(parsed.json_body.as_ref(), Some(&source));
@@ -296,8 +580,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_json_enforces_decoded_node_budget() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let limiter = test_limiter(64 * 1024 * 1024, 1024 * 1024);
+        let wide = format!("[{}]", vec!["0"; MAX_JSON_NODES + 1].join(","));
+        assert!(wide.len() < MAX_BODY);
+        assert!(matches!(
+            parse_body(&headers, Body::from(wide), 1024 * 1024, &limiter).await,
+            Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn urlencoded_and_json_limits_are_independent_of_the_upload_limit()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let limiter = test_limiter(256 * 1024 * 1024, 50 * 1024 * 1024);
         let cases = [
             ("application/x-www-form-urlencoded", "x".repeat(MAX_BODY + 1)),
             ("application/x-www-form-urlencoded", "k=v&".repeat(MAX_FIELDS + 1)),
@@ -315,7 +615,7 @@ mod tests {
             headers.insert(header::CONTENT_TYPE, mime.parse()?);
             assert!(
                 matches!(
-                    parse_body(&headers, Body::from(source), 50 * 1024 * 1024).await,
+                    parse_body(&headers, Body::from(source), 50 * 1024 * 1024, &limiter).await,
                     Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
                 ),
                 "{mime}"
@@ -332,6 +632,7 @@ mod tests {
             header::CONTENT_TYPE,
             "multipart/form-data; boundary=boundary".parse()?,
         );
+        let limiter = test_limiter(64 * 1024 * 1024, 1024 * 1024);
         let bytes = b"--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\xff\r\n--boundary\r\nContent-Disposition: form-data; name=\"_token\"\r\n\r\nabc\r\n--boundary\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPATCH\r\n--boundary--\r\n";
         let chunked = || {
             Body::from_stream(stream::iter(
@@ -341,10 +642,10 @@ mod tests {
             ))
         };
         assert!(matches!(
-            parse_body(&headers, chunked(), 1).await,
+            parse_body(&headers, chunked(), 1, &limiter).await,
             Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
         ));
-        let mut parsed = parse_body(&headers, chunked(), 2)
+        let mut parsed = parse_body(&headers, chunked(), 2, &limiter)
             .await
             .map_err(|_| "valid multipart rejected")?;
         assert!(parsed.is_form);
@@ -359,6 +660,47 @@ mod tests {
         let mut contents = Vec::new();
         upload.file.read_to_end(&mut contents).await?;
         assert_eq!(contents, [0x00, 0xff]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multipart_rejects_unnamed_parts_and_enforces_spool_permits_and_timeout()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=boundary".parse()?,
+        );
+        // Single-upload spool budget: second concurrent upload must fail with 503 until first drops.
+        let limiter = UploadLimiter::new(2 * 1024 * 1024, 2 * 1024 * 1024).ok_or("limiter")?;
+        let unnamed = b"--boundary\r\nContent-Disposition: form-data\r\n\r\nignored\r\n--boundary--\r\n";
+        assert!(matches!(
+            parse_body(&headers, Body::from(&unnamed[..]), 2 * 1024 * 1024, &limiter).await,
+            Err(Failure::Status(StatusCode::BAD_REQUEST))
+        ));
+
+        let valid = b"--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\nhi\r\n--boundary--\r\n";
+        let first = parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter)
+            .await
+            .map_err(|_| "first upload rejected")?;
+        assert!(matches!(
+            parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter).await,
+            Err(Failure::Status(StatusCode::SERVICE_UNAVAILABLE))
+        ));
+        drop(first);
+        let second = parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter)
+            .await
+            .map_err(|_| "second upload after drop rejected")?;
+        drop(second);
+
+        let mut fast_timeout = limiter;
+        fast_timeout.body_timeout = Duration::from_millis(20);
+        let stalled = Body::from_stream(stream::pending::<std::result::Result<Bytes, Infallible>>());
+        assert!(matches!(
+            parse_body(&headers, stalled, 2 * 1024 * 1024, &fast_timeout).await,
+            Err(Failure::Status(StatusCode::REQUEST_TIMEOUT))
+        ));
+        assert!(UploadLimiter::new(1024 * 1024, 2 * 1024 * 1024).is_none());
         Ok(())
     }
 }
