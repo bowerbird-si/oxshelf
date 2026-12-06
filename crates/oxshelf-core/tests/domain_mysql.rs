@@ -283,7 +283,7 @@ async fn account_roles_tokens_and_settings() -> Result {
             .ok_or("auth failed")?;
         assert_eq!(member.role_ids(), [3]);
         assert!(member.has(Permission::PageViewAll));
-        let reset = repo
+        let (_, reset) = repo
             .create_password_reset("member@example.test")
             .await?
             .ok_or("missing reset")?;
@@ -297,7 +297,7 @@ async fn account_roles_tokens_and_settings() -> Result {
         .execute(&f.pool)
         .await?;
         assert!(!repo.verify_password_reset("member@example.test", &reset).await?);
-        let reset = repo
+        let (_, reset) = repo
             .create_password_reset("member@example.test")
             .await?
             .ok_or("missing replacement reset")?;
@@ -361,9 +361,11 @@ async fn account_roles_tokens_and_settings() -> Result {
         repo.update_user(
             &admin,
             invited.id,
-            &UserInput {
+            &oxshelf_core::users::UpdateUserInput {
                 name: "Changed member",
-                ..input
+                email: input.email,
+                password: None,
+                roles: None,
             },
         )
         .await?;

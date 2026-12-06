@@ -83,10 +83,10 @@ impl<'a> TrashCan<'a> {
         repo.lock_domain(&mut tx).await?;
         let root = repo.lock_entity(&mut tx, key).await?;
         let access = PermissionApplicator::new(repo, actor);
-        access.require(&mut tx, &root, Permission::View).await?;
         if key.kind == EntityType::Page {
             repo.require_draft_owner(&mut tx, actor, &root).await?;
         }
+        access.require(&mut tx, &root, Permission::View).await?;
         access.require(&mut tx, &root, Permission::Delete).await?;
         let tree = self.tree(&mut tx, key).await?;
         self.guard_homepage(&mut tx, &tree).await?;

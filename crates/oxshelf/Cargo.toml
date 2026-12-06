@@ -25,6 +25,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 subtle = "2"
 url.workspace = true
+unicode-normalization = "0.1"
 laravel-rust.workspace = true
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }

@@ -660,6 +660,17 @@ impl<'a> PermissionApplicator<'a> {
         self.joint_sql(query, "e.id", Some("e.type"));
     }
 
+    pub(crate) fn restrict_book_sql(&self, query: &mut QueryBuilder<MySql>) {
+        self.joint_sql(query, "b.id", Some("b.type"));
+    }
+
+    pub(crate) fn restrict_navigation_sql(&self, query: &mut QueryBuilder<MySql>) {
+        self.restrict_entity_sql(query);
+        query.push(" AND (e.type NOT IN ('chapter','page') OR (b.id IS NOT NULL");
+        self.restrict_book_sql(query);
+        query.push("))");
+    }
+
     fn joint_sql(&self, query: &mut QueryBuilder<MySql>, id: &'static str, kind: Option<&'static str>) {
         if self.user.role_ids().is_empty() {
             query.push(" AND FALSE");
@@ -698,12 +709,16 @@ impl<'a> PermissionApplicator<'a> {
             .push(" AND (e.type<>")
             .push_bind("page")
             .push(" OR p.draft=")
-            .push_bind(false)
-            .push(" OR (p.draft=")
-            .push_bind(true)
-            .push(" AND e.owned_by=")
-            .push_bind(self.user.id())
-            .push("))");
+            .push_bind(false);
+        if !self.user.is_guest() {
+            query
+                .push(" OR (p.draft=")
+                .push_bind(true)
+                .push(" AND e.owned_by=")
+                .push_bind(self.user.id())
+                .push(")");
+        }
+        query.push(")");
     }
 
     /// Appends an `AND` predicate for a polymorphic relation projected as `r.entity_id` and `r.entity_type`.
@@ -740,7 +755,7 @@ impl<'a> PermissionApplicator<'a> {
             .push_bind("page")
             .push(" OR rp.draft=")
             .push_bind(false);
-        if drafts {
+        if drafts && !self.user.is_guest() {
             query
                 .push(" OR (rp.draft=")
                 .push_bind(true)

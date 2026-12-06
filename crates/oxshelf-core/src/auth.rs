@@ -9,6 +9,7 @@ use crate::{
     settings::{SettingsRepo, truthy},
     users::UserInput,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use rand::distr::{Alphanumeric, SampleString};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, MySqlConnection};
@@ -109,12 +110,35 @@ pub struct UserContext {
     roles: Vec<u32>,
     grants: HashSet<String>,
     admin: bool,
+    credential: Option<[u8; 32]>,
 }
 
 /// Authenticated or public account context. Passwords and tokens are never returned.
 pub type AuthUser = UserContext;
 
 impl UserContext {
+    /// Returns a credential binding keyed to a session's random CSRF secret.
+    /// A context loaded only for authorization has no authenticated credential.
+    ///
+    /// ```
+    /// # fn binding(user: &oxshelf_core::auth::UserContext, key: &[u8]) -> Option<String> {
+    /// user.session_fingerprint(key)
+    /// # }
+    /// ```
+    pub fn session_fingerprint(&self, key: &[u8]) -> Option<String> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
+        mac.update(b"oxshelf session credential");
+        mac.update(&self.id().to_be_bytes());
+        mac.update(&self.credential?);
+        Some(
+            mac.finalize()
+                .into_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )
+    }
+
     /// Returns public account metadata.
     pub fn user(&self) -> &User {
         &self.user
@@ -261,6 +285,7 @@ impl Repository {
             roles,
             grants,
             admin,
+            credential: None,
         })
     }
 
@@ -290,30 +315,52 @@ impl Repository {
             Some((id, hash)) => (Some(id), Some(hash)),
             None => (None, None),
         };
+        let credential = hash
+            .as_ref()
+            .map(|hash| <[u8; 32]>::from(Sha256::digest(hash.as_bytes())));
         let password = password.to_owned();
         let cost = self.auth.cost;
         let valid = tokio::task::spawn_blocking(move || verify_with_cost(&password, hash.as_deref(), cost))
             .await
             .map_err(|_| DomainError::Password)?;
-        match id.filter(|_| valid) {
-            Some(id) => match self.user_context(id).await {
-                Ok(ctx) if !ctx.is_guest() => {
-                    if !ctx.user().email_confirmed && self.confirmation_required().await? {
-                        return Ok(None);
-                    }
-                    let values = self.prefix.table("mfa_values");
-                    let roles = self.prefix.table("roles");
-                    let membership = self.prefix.table("role_user");
-                    let mfa: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-                        "SELECT EXISTS(SELECT 1 FROM {values} WHERE user_id=?) OR EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=? AND r.mfa_enforced=?)"
-                    ))).bind(id).bind(id).bind(true).fetch_one(&self.pool).await?;
-                    Ok((!mfa).then_some(ctx))
-                }
-                Ok(_) | Err(DomainError::NotFound) => Ok(None),
-                Err(err) => Err(err),
-            },
-            None => Ok(None),
-        }
+        let Some(id) = id.filter(|_| valid) else {
+            return Ok(None);
+        };
+        Ok(self
+            .session_user(id)
+            .await?
+            .filter(|user| user.credential == credential))
+    }
+
+    /// Loads a session candidate with its current credential and checks password-only eligibility.
+    /// The caller must still verify the session fingerprint before trusting this identity.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let candidate = repo.session_user(1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn session_user(&self, id: u32) -> DomainResult<Option<UserContext>> {
+        let mut ctx = match self.user_context(id).await {
+            Ok(ctx) if !ctx.is_guest() => ctx,
+            Ok(_) | Err(DomainError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let users = self.prefix.table("users");
+        let values = self.prefix.table("mfa_values");
+        let roles = self.prefix.table("roles");
+        let membership = self.prefix.table("role_user");
+        let hash: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT password FROM {users} u WHERE u.id=? AND (u.system_name IS NULL OR u.system_name<>?) AND (NOT ? OR u.email_confirmed=1) AND NOT EXISTS(SELECT 1 FROM {values} WHERE user_id=u.id) AND NOT EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=u.id AND r.mfa_enforced=1)"
+        )))
+        .bind(id).bind("public").bind(self.confirmation_required().await?)
+        .fetch_optional(&self.pool).await?;
+        let Some(hash) = hash.filter(|hash| has_usable_password(hash)) else {
+            return Ok(None);
+        };
+        ctx.credential = Some(Sha256::digest(hash.as_bytes()).into());
+        Ok(Some(ctx))
     }
 
     /// Registers a standard account with the configured default role when sign-ups are enabled.
@@ -380,7 +427,7 @@ impl Repository {
         })
     }
 
-    async fn issue_account_token(
+    pub(crate) async fn issue_account_token(
         &self,
         db: &mut MySqlConnection,
         user: u32,
@@ -414,29 +461,71 @@ impl Repository {
     /// Creates a fresh invitation for a non-public account without a usable password.
     /// Only a system administrator may invite another administrator.
     pub async fn create_invite(&self, actor: &UserContext, user: u32) -> DomainResult<String> {
+        Ok(self.invite_account(actor, user, false).await?.1)
+    }
+
+    /// Reissues an invitation for an eligible pending account and returns its stored address.
+    ///
+    /// ```no_run
+    /// # async fn resend(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, id: u32) -> oxshelf_core::DomainResult<()> {
+    /// let (email, token) = repo.resend_invite(actor, id).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn resend_invite(&self, actor: &UserContext, user: u32) -> DomainResult<(String, String)> {
+        self.invite_account(actor, user, true).await
+    }
+
+    async fn invite_account(
+        &self,
+        actor: &UserContext,
+        user: u32,
+        pending_only: bool,
+    ) -> DomainResult<(String, String)> {
         actor.require(Permission::UsersManage)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        self.lock_account(&mut tx, user).await?;
+        let account = self.lock_account(&mut tx, user).await?;
         self.guard_admin(&mut tx, user, None, actor).await?;
-        let users = self.prefix.table("users");
-        let password: String = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT password FROM {users} WHERE id=? FOR UPDATE"
-        )))
-        .bind(user)
-        .fetch_one(&mut *tx)
-        .await?;
-        // BookStack sends invites during user creation, not to established accounts.
-        if has_usable_password(&password) {
-            return Err(DomainError::Invalid(
-                "cannot invite an account with a usable password",
-            ));
+        if !self.pending_invite_on(&mut tx, &account, pending_only).await? {
+            return Err(DomainError::Invalid("account is not eligible for an invitation"));
         }
         let token = self
             .issue_account_token(&mut tx, user, AccountToken::Invite)
             .await?;
         tx.commit().await?;
-        Ok(token)
+        Ok((account.email, token))
+    }
+
+    /// Checks whether to show the invitation action for an account.
+    ///
+    /// ```no_run
+    /// # async fn show(repo: &oxshelf_core::repository::Repository, user: &oxshelf_core::models::User) -> oxshelf_core::DomainResult<()> {
+    /// let show = repo.invitation_pending(user).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn invitation_pending(&self, account: &User) -> DomainResult<bool> {
+        self.pending_invite_on(&mut *self.pool.acquire().await?, account, true)
+            .await
+    }
+
+    async fn pending_invite_on(
+        &self,
+        db: &mut MySqlConnection,
+        account: &User,
+        pending_only: bool,
+    ) -> DomainResult<bool> {
+        if account.system_name.is_some() || (pending_only && account.email_confirmed) {
+            return Ok(false);
+        }
+        let users = self.prefix.table("users");
+        let password: Option<String> =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+                .bind(account.id)
+                .fetch_optional(db)
+                .await?;
+        Ok(password.is_some_and(|password| !has_usable_password(&password)))
     }
 
     /// Verifies an invitation or confirmation token without consuming it.
@@ -532,9 +621,9 @@ impl Repository {
         Ok(true)
     }
 
-    /// Issues a one-hour password reset token for a known non-public account.
+    /// Issues a one-hour password reset, returning the stored email and raw token.
     /// Web callers must return the same response even when no token is issued.
-    pub async fn create_password_reset(&self, email: &str) -> DomainResult<Option<String>> {
+    pub async fn create_password_reset(&self, email: &str) -> DomainResult<Option<(String, String)>> {
         let users = self.prefix.table("users");
         let table = self.prefix.table("password_resets");
         let mut tx = self.pool.begin().await?;
@@ -556,12 +645,12 @@ impl Repository {
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (email,token,created_at) VALUES (?,?,NOW())"
         )))
-        .bind(email)
+        .bind(&email)
         .bind(digest(&token))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Some(token))
+        Ok(Some((email, token)))
     }
 
     /// Verifies a reset token without consuming it.

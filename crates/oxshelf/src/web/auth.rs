@@ -2,6 +2,83 @@ use super::*;
 use oxshelf_core::auth::AccountToken;
 use oxshelf_mail::MailConfig;
 
+use std::collections::{HashMap, VecDeque};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+type Bucket = (Option<IpAddr>, &'static str, String);
+
+#[derive(Default)]
+pub(super) struct Limits {
+    attempts: HashMap<Bucket, VecDeque<Instant>>,
+    next_prune: Option<Instant>,
+}
+
+impl Limits {
+    fn allow(&mut self, client: Option<IpAddr>, scope: &'static str, email: &str, now: Instant) -> bool {
+        const WINDOW: Duration = Duration::from_secs(60);
+        const MAX_BUCKETS: usize = 4096;
+        if self.next_prune.is_none_or(|next| now >= next) {
+            self.attempts.retain(|_, times| {
+                times
+                    .back()
+                    .is_some_and(|last| now.duration_since(*last) < WINDOW)
+            });
+            self.next_prune = Some(now + Duration::from_secs(5));
+        }
+        let account: String = email
+            .trim()
+            .nfkd()
+            .filter(|c| !is_combining_mark(*c))
+            .flat_map(char::to_lowercase)
+            .take(191)
+            .collect();
+        // Keep a client-wide cap even when every attempt uses a new account name.
+        let keys = [
+            ((client, scope, String::new()), 30),
+            ((client, scope, format!("account:{account}")), 8),
+        ];
+        let mut allowed = true;
+        for (key, max) in keys {
+            if self.attempts.len() >= MAX_BUCKETS && !self.attempts.contains_key(&key) {
+                allowed = false;
+                break;
+            }
+            let times = self.attempts.entry(key).or_default();
+            while times
+                .front()
+                .is_some_and(|time| now.duration_since(*time) >= WINDOW)
+            {
+                times.pop_front();
+            }
+            if times.len() >= max {
+                allowed = false;
+                break;
+            }
+            times.push_back(now);
+        }
+        allowed
+    }
+}
+
+fn limited() -> Failure {
+    Failure::Status(StatusCode::TOO_MANY_REQUESTS)
+}
+
+async fn deliver_reset(app: &WebApp, email: &str) -> Result<()> {
+    if email.is_empty() || email.chars().count() > 191 {
+        return Ok(());
+    }
+    if let Some((stored_email, token)) = app.repo.create_password_reset(email).await? {
+        let mut url = app
+            .config
+            .url(&["password", "reset", &token])
+            .map_err(|_| Failure::Internal)?;
+        url.query_pairs_mut().append_pair("email", &stored_email);
+        send(app, &stored_email, "Reset your OxShelf password", url).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn notify(app: &WebApp, email: &str, subject: &str, segments: &[&str]) -> Result<()> {
     let url = app.config.url(segments).map_err(|_| Failure::Internal)?;
     send(app, email, subject, url).await
@@ -24,6 +101,30 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
     let post = req.method == Method::POST;
     let repo = &req.app.repo;
     let standard = req.app.config.get("AUTH_METHOD").unwrap_or("standard") == "standard";
+    let throttle = match path {
+        ["login"] if post => Some("login"),
+        ["register"] if post => Some("register"),
+        ["password", "email"] if post => Some("password-email"),
+        ["password", "reset", ..] if post || get => Some("password-reset"),
+        ["register", "invite", ..] if post || get => Some("invite"),
+        ["register", "confirm", "accept" | "resend"] if post => Some("confirm"),
+        _ => None,
+    };
+    if let Some(scope) = throttle {
+        let email = req
+            .form
+            .get("email")
+            .or(req.session.pending_email.as_deref())
+            .unwrap_or_default();
+        if !req.app.auth_limits.lock().map_err(|_| Failure::Internal)?.allow(
+            req.client_ip,
+            scope,
+            email,
+            Instant::now(),
+        ) {
+            return Err(limited());
+        }
+    }
     match path {
         ["login"] if get => {
             if req.session.user_id.is_some() {
@@ -44,7 +145,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     .take()
                     .and_then(|url| intended(req.app.mount(), &url));
                 req.session = Session::default();
-                req.sign_in(Some(user.id()));
+                req.sign_in(Some(&user));
                 Ok(target.map_or_else(|| req.redirect("/"), |target| redirect(&target)))
             } else {
                 Ok(req.validation(
@@ -83,13 +184,13 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             let password = req.form.text("password");
             match repo.register(req.form.text("name"), &email, password).await {
                 Ok(registration) => {
-                    let id = if registration.confirmation_token.is_none() {
-                        repo.authenticate(&email, password).await?.map(|user| user.id())
+                    let user = if registration.confirmation_token.is_none() {
+                        repo.authenticate(&email, password).await?
                     } else {
                         None
                     };
                     req.session = Session::default();
-                    req.sign_in(id);
+                    req.sign_in(user.as_ref());
                     if let Some(token) = registration.confirmation_token {
                         req.session.pending_email = Some(email.clone());
                         notify(
@@ -147,14 +248,20 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
         ["password", "email"] if get && standard => req.render("auth.passwords.email", json!({})),
         ["password", "email"] if post && standard => {
-            let email = req.form.text("email").trim();
-            if let Ok(Some(token)) = repo.create_password_reset(email).await
-                && let Ok(mut url) = req.app.config.url(&["password", "reset", &token])
-            {
-                url.query_pairs_mut().append_pair("email", email);
-                // The response must not disclose whether the account or delivery exists.
-                let _ = send(req.app, email, "Reset your OxShelf password", url).await;
-            }
+            let email: String = req.form.text("email").trim().chars().take(192).collect();
+            let permit = req
+                .app
+                .reset_jobs
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| limited())?;
+            let app = req.app.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if deliver_reset(&app, &email).await.is_err() {
+                    eprintln!("OxShelf password reset delivery failed");
+                }
+            });
             req.flash(
                 "success",
                 "If the address is registered, a password reset link will be sent.",
@@ -163,7 +270,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
         ["password", "reset", token] if get && standard => req.render(
             "auth.passwords.reset",
-            json!({"token": token, "email":req.query.text("email")}),
+            json!({"token": token, "model": {"email":req.query.text("email")}}),
         ),
         ["password", "reset"] if post && standard => {
             let token = req.form.text("token");
@@ -179,9 +286,9 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             }
             match repo.consume_password_reset(email, token, password).await {
                 Ok(true) => {
-                    let id = repo.authenticate(email, password).await?.map(|user| user.id());
+                    let user = repo.authenticate(email, password).await?;
                     req.session = Session::default();
-                    req.sign_in(id);
+                    req.sign_in(user.as_ref());
                     Ok(req.redirect("/"))
                 }
                 Ok(false) => Ok(req.validation(

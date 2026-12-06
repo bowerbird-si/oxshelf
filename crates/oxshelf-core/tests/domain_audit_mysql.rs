@@ -415,11 +415,11 @@ async fn setting_a_pending_users_password_invalidates_the_invite() -> Result {
         repo.update_user(
             &admin,
             pending.id(),
-            &UserInput {
+            &oxshelf_core::users::UpdateUserInput {
                 name: &pending.user().name,
                 email: &pending.user().email,
                 password: Some("example password"),
-                role_ids: &[],
+                roles: None,
             },
         )
         .await?;
@@ -449,7 +449,7 @@ async fn resetting_a_pending_users_password_invalidates_the_invite() -> Result {
         let pending = actor(&f, &admin, &[]).await?;
         let email = &pending.user().email;
         let invite = repo.create_invite(&admin, pending.id()).await?;
-        let reset = repo.create_password_reset(email).await?.ok_or("missing reset")?;
+        let (_, reset) = repo.create_password_reset(email).await?.ok_or("missing reset")?;
         assert!(
             repo.consume_password_reset(email, &reset, "example password")
                 .await?

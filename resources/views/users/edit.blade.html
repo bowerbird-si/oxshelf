@@ -40,6 +40,13 @@
                     <button class="button" type="submit">{{ php::echo(trans('common.save')) }}</button>
                 </div>
             </form>
+
+            @if (resend_invite ?? false)
+                <form action="{{ php::echo(url(context('app_url'), format('/settings/users/{}/resend-invite', php::strval(user.id)))) }}" method="POST" class="mt-m">
+                    {!! csrf_field() !!}
+                    <button class="button outline" type="submit">Resend invitation</button>
+                </form>
+            @endif
         </section>
 
         <section class="card content-wrap auto-height">

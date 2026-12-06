@@ -74,6 +74,8 @@ pub struct RenderRequestContext {
     /// Canonical APP_URL including any mount path, or a root-relative mount path.
     /// Internal links use only the mount path and stay on the current origin.
     pub app_url: String,
+    /// Absolute application base for the JavaScript HTTP client, for example `"https://wiki.example/kb"`.
+    pub base_url: String,
     /// Current root-relative URL for canonical and return links, for example `"/kb/books"`.
     pub current_url: String,
     /// Policy-generated script nonce, for example `"abc123"`.
@@ -114,6 +116,7 @@ impl Default for RenderRequestContext {
     fn default() -> Self {
         Self {
             app_url: Default::default(),
+            base_url: Default::default(),
             current_url: Default::default(),
             csp_nonce: Default::default(),
             csrf_token: Default::default(),
@@ -297,6 +300,14 @@ impl ViewEngine {
         );
         for (key, value) in [
             ("app_url", app_url),
+            (
+                "base_url",
+                if req.base_url.is_empty() {
+                    app_url
+                } else {
+                    req.base_url.trim_end_matches('/')
+                },
+            ),
             ("current_url", req.current_url.as_str()),
             ("asset_version", req.asset_version.as_str()),
             ("route_name", req.route_name.as_str()),

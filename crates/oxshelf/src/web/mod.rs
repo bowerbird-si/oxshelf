@@ -6,7 +6,7 @@ use crate::Services;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
@@ -28,8 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     io::Read,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 
@@ -57,6 +62,10 @@ pub struct WebApp {
     public: PathBuf,
     secure: bool,
     locks: [tokio::sync::Mutex<()>; 64],
+    session_io: Arc<tokio::sync::RwLock<()>>,
+    next_gc: std::sync::Mutex<Instant>,
+    auth_limits: std::sync::Mutex<auth::Limits>,
+    reset_jobs: Arc<tokio::sync::Semaphore>,
 }
 
 impl WebApp {
@@ -97,6 +106,10 @@ impl WebApp {
             public: root.join("public"),
             secure,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            session_io: Default::default(),
+            next_gc: std::sync::Mutex::new(Instant::now()),
+            auth_limits: Default::default(),
+            reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
         })
     }
 
@@ -124,6 +137,8 @@ pub fn web_router(state: WebApp) -> Router {
 struct Session {
     csrf: String,
     user_id: Option<u32>,
+    #[serde(default)]
+    fingerprint: Option<String>,
     intended: Option<String>,
     pending_email: Option<String>,
     #[serde(default)]
@@ -245,6 +260,17 @@ impl Fields {
         Self(url::form_urlencoded::parse(value).into_owned().collect())
     }
 
+    fn bounded(pairs: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
+        let mut fields = Vec::new();
+        for (key, value) in pairs {
+            if fields.len() >= 1024 || key.len() > 256 || value.len() > 1024 * 1024 {
+                return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
+            }
+            fields.push((key, value));
+        }
+        Ok(Self(fields))
+    }
+
     fn get(&self, key: &str) -> Option<&str> {
         self.0
             .iter()
@@ -254,12 +280,6 @@ impl Fields {
 
     fn text(&self, key: &str) -> &str {
         self.get(key).unwrap_or_default()
-    }
-
-    fn all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.0
-            .iter()
-            .filter_map(move |(k, v)| (k == key).then_some(v.as_str()))
     }
 }
 
@@ -273,17 +293,35 @@ async fn fields(headers: &HeaderMap, body: Body) -> Result<(Fields, bool)> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     match content_type.split(';').next().unwrap_or_default().trim() {
-        "application/x-www-form-urlencoded" => Ok((Fields::parse(&bytes), true)),
+        "application/x-www-form-urlencoded" => Ok((
+            Fields::bounded(url::form_urlencoded::parse(&bytes).into_owned())?,
+            true,
+        )),
         "multipart/form-data" => {
             let boundary = multer::parse_boundary(content_type).map_err(|_| bad())?;
             let body = Body::from(bytes);
-            let mut multipart = multer::Multipart::new(body.into_data_stream(), boundary);
+            let constraints = multer::Constraints::new().size_limit(
+                multer::SizeLimit::new()
+                    .whole_stream(MAX_BODY as u64)
+                    .per_field(1024 * 1024),
+            );
+            let mut multipart =
+                multer::Multipart::with_constraints(body.into_data_stream(), boundary, constraints);
             let mut fields = Vec::new();
+            let mut count = 0;
             while let Some(field) = multipart.next_field().await.map_err(|_| bad())? {
+                count += 1;
+                if count > 1024 || field.name().is_some_and(|key| key.len() > 256) {
+                    return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
+                }
                 if field.file_name().is_none()
                     && let Some(name) = field.name().map(str::to_owned)
                 {
-                    fields.push((name, field.text().await.map_err(|_| bad())?));
+                    let value = field.text().await.map_err(|_| bad())?;
+                    if value.len() > 1024 * 1024 {
+                        return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
+                    }
+                    fields.push((name, value));
                 }
             }
             Ok((Fields(fields), true))
@@ -292,6 +330,9 @@ async fn fields(headers: &HeaderMap, body: Body) -> Result<(Fields, bool)> {
             let mut pairs = Vec::new();
             if !bytes.is_empty() {
                 let object: Map<String, Value> = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+                if object.len() > 1024 || object.keys().any(|key| key.len() > 256) {
+                    return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
+                }
                 for (key, value) in object {
                     match value {
                         Value::String(value) => pairs.push((key, value)),
@@ -300,14 +341,16 @@ async fn fields(headers: &HeaderMap, body: Body) -> Result<(Fields, bool)> {
                     }
                 }
             }
-            Ok((Fields(pairs), false))
+            Ok((Fields::bounded(pairs)?, false))
         }
         _ => Ok((Fields::default(), false)),
     }
 }
 
 struct WebRequest<'a> {
-    app: &'a WebApp,
+    app: &'a Arc<WebApp>,
+    rendered: AtomicBool,
+    client_ip: Option<IpAddr>,
     session: Session,
     rotate: bool,
     actor: Option<UserContext>,
@@ -330,7 +373,12 @@ impl WebRequest<'_> {
         self.app
             .views
             .render(view, data, &self.ctx)
-            .map(|s| Html(s).into_response())
+            .map(|s| {
+                if self.method != Method::HEAD && s.contains(&self.ctx.csrf_token) {
+                    self.rendered.store(true, Ordering::Relaxed);
+                }
+                Html(s).into_response()
+            })
             .map_err(|error| {
                 eprintln!("OxShelf view {view}: {error}");
                 Failure::Internal
@@ -371,10 +419,29 @@ impl WebRequest<'_> {
     }
 
     fn validation(&mut self, destination: &str, field: &str, message: &str, keep: &[&str]) -> Response {
-        self.session.old = keep
-            .iter()
-            .filter_map(|&key| self.form.get(key).map(|value| (key.into(), json!(value))))
-            .collect();
+        let mut old = Map::new();
+        let mut remaining = 32 * 1024;
+        for &key in keep {
+            let value = match key {
+                "roles" => json!(admin::submitted_roles(&self.form)),
+                "permissions" => json!(
+                    admin::submitted_grants(&self.form)
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                ),
+                _ => match self.form.get(key).filter(|value| value.len() <= 2048) {
+                    Some(value) => json!(value),
+                    None => continue,
+                },
+            };
+            let size = value.to_string().len() + key.len() + 5;
+            if size < remaining {
+                remaining -= size;
+                old.insert(key.into(), value);
+            }
+        }
+        self.session.old = old;
         self.session
             .errors
             .insert("default".into(), json!({field: [message]}));
@@ -386,10 +453,12 @@ impl WebRequest<'_> {
         self.session.flash.insert(kind.into(), json!(message));
     }
 
-    fn sign_in(&mut self, id: Option<u32>) {
+    fn sign_in(&mut self, actor: Option<&UserContext>) {
         self.rotate = true;
-        self.session.user_id = id;
         self.session.csrf = token();
+        self.session.user_id = actor.map(UserContext::id);
+        self.session.fingerprint =
+            actor.and_then(|actor| actor.session_fingerprint(self.session.csrf.as_bytes()));
         self.ctx.csrf_token.clone_from(&self.session.csrf);
     }
 
@@ -421,10 +490,17 @@ impl WebRequest<'_> {
             .map(|(key, value)| (key.clone(), json!(value)))
             .collect();
         if let Some(id) = self.session.user_id {
-            match self.app.repo.user_context(id).await {
-                Ok(actor) if !actor.is_guest() => self.actor = Some(actor),
-                Ok(_) | Err(DomainError::NotFound) => self.sign_in(None),
-                Err(error) => return Err(error.into()),
+            let actor = self.app.repo.session_user(id).await?;
+            let valid = actor
+                .as_ref()
+                .and_then(|a| a.session_fingerprint(self.session.csrf.as_bytes()))
+                .zip(self.session.fingerprint.as_deref())
+                .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())));
+            if valid {
+                self.actor = actor;
+            } else {
+                self.session = Session::default();
+                self.sign_in(None);
             }
         }
         if self.actor.is_none() && self.ctx.settings.get("app-public").and_then(Value::as_bool) == Some(true)
@@ -557,6 +633,27 @@ fn meta(app: &WebApp, path: &str, query: &Fields) -> Option<Response> {
 }
 
 async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
+    let gc_due = app.next_gc.lock().is_ok_and(|mut next| {
+        let now = Instant::now();
+        if now < *next {
+            return false;
+        }
+        *next = now + Duration::from_secs(600);
+        true
+    });
+    if gc_due {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let guard = app.session_io.clone().write_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                if app.services.sessions.gc().is_err() {
+                    eprintln!("OxShelf session cleanup failed");
+                }
+            })
+            .await;
+        });
+    }
     let (parts, body) = request.into_parts();
     let head = parts.method == Method::HEAD;
     let query = Fields::parse(parts.uri.query().unwrap_or_default().as_bytes());
@@ -586,7 +683,7 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
 }
 
 async fn dynamic(
-    app: &WebApp,
+    app: &Arc<WebApp>,
     path: &str,
     parts: axum::http::request::Parts,
     body: Body,
@@ -671,6 +768,10 @@ async fn dynamic(
         csp_nonce: nonce,
         csrf_token: session.csrf.clone(),
         app_url: app.mount().into(),
+        base_url: app.config.url(&[]).map_or_else(
+            |_| String::new(),
+            |url| url.as_str().trim_end_matches('/').to_owned(),
+        ),
         current_url: parts
             .uri
             .path_and_query()
@@ -696,6 +797,11 @@ async fn dynamic(
     };
     let mut req = WebRequest {
         app,
+        rendered: AtomicBool::new(false),
+        client_ip: parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|address| address.0.ip()),
         session,
         rotate: false,
         actor: None,
@@ -709,6 +815,17 @@ async fn dynamic(
         Err(error) => Err(error),
     };
     let mut response = result.unwrap_or_else(|error| req.error(error, ajax));
+    if fresh
+        && (response.status() == StatusCode::NOT_FOUND
+            || (!req.rendered.load(Ordering::Relaxed)
+                && req.session.intended.is_none()
+                && req.session.flash.is_empty()
+                && req.session.user_id.is_none()
+                && !req.rotate))
+    {
+        return response;
+    }
+    let _io_guard = app.session_io.read().await;
     let replace = fresh || req.rotate;
     let id = if replace {
         token()

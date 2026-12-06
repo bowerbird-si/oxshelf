@@ -21,6 +21,7 @@ deunicode = "1"
 laravel-rust-purifier = "0.1"
 rand = "0.10"
 html5ever = "0.40"
+hmac = "0.13"
 sha2 = "0.11"
 subtle = "2"
 serde_json.workspace = true

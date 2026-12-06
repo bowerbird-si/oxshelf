@@ -30,7 +30,7 @@
                         <div>{{ php::echo(trans('entities.pages_edit_save_draft')) }}</div>
                     </button>
                 </li>
-                @if(php::boolval(is_draft))
+                @if(php::boolval(is_draft) && !(is_new_page ?? false))
                     <li>
                         <a href="{{ php::echo(entity_url(context('app_url'), model, '/delete')) }}" role="menuitem" class="text-neg icon-item">
                             @icon('delete')

@@ -40,7 +40,7 @@
     <label for="role" class="setting-list-label">{{ php::echo(trans('settings.users_role')) }}</label>
     <p class="small">{{ php::echo(trans('settings.users_role_desc')) }}</p>
     <div class="mt-m">
-        @include('form.role-checkboxes', { name: 'roles', roles })
+        @include('form.role-checkboxes', { name: 'roles', roles, disabled: !user_can(context('permissions'), permission('UserRolesManage')) })
     </div>
 </div>
 

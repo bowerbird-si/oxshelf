@@ -14,9 +14,6 @@
 
             <div class="flex-container-row my-m items-center justify-space-between wrap gap-x-m gap-y-s">
                 @include('common.pagination', { pagination: revisions_pagination ?? {} })
-                <div>
-                    @include('common.sort', list_options.sort_control)
-                </div>
             </div>
 
             @if(revisions.len() > 0)
@@ -29,7 +26,7 @@
                         <div class="flex-2 px-m py-xs text-right">{{ php::echo(trans('common.actions')) }}</div>
                     </div>
                     @foreach((index, revision) in revisions)
-                        @include('pages.parts.revisions-index-row', { revision, current: [page.revision_count].contains_strict(revision.revision_number), oldest: [oldest_revision_id].contains_strict(revision.id) })
+                        @include('pages.parts.revisions-index-row', { revision, current: [page.revision_count].contains_strict(revision.revision_number) })
                     @endforeach
                 </div>
             @else

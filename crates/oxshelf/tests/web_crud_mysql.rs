@@ -11,10 +11,29 @@ use axum::{
 use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::FileSessions;
-use oxshelf_core::{config::OxShelfConfig, trash::TrashCan};
-use oxshelf_mail::{ArrayTransport, EmailMessage, MailTransport, SendFuture};
+use oxshelf_core::{
+    auth::{AccountToken, UserContext},
+    config::OxShelfConfig,
+    entities::{ContainerInput, ListingSort},
+    models::{EntityType, Role, User},
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
+    revisions::PageInput,
+    roles::RoleInput,
+    settings::SettingsRepo,
+    trash::TrashCan,
+    users::{UpdateUserInput, UserInput},
+};
+use oxshelf_mail::{ArrayTransport, EmailMessage, MailError, MailTransport, SendFuture};
 use sqlx::AssertSqlSafe;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const EMAIL: &str = "admin@example.invalid";
@@ -24,14 +43,32 @@ struct Browser {
     router: Router,
     cookie: Option<String>,
     storage: tempfile::TempDir,
-    mailbox: Arc<ArrayTransport>,
+    mailbox: Arc<TestMail>,
 }
 
-struct TestMail(Arc<ArrayTransport>);
+#[derive(Default)]
+struct TestMail {
+    sent: ArrayTransport,
+    fail: AtomicBool,
+    pause: AtomicBool,
+    started: Notify,
+    release: Notify,
+}
 
-impl MailTransport for TestMail {
+struct TestMailAdapter(Arc<TestMail>);
+
+impl MailTransport for TestMailAdapter {
     fn send(&self, message: EmailMessage) -> SendFuture<'_> {
-        self.0.send(message)
+        Box::pin(async move {
+            if self.0.pause.load(Ordering::Relaxed) {
+                self.0.started.notify_one();
+                self.0.release.notified().await;
+            }
+            if self.0.fail.load(Ordering::Relaxed) {
+                return Err(MailError::Delivery);
+            }
+            self.0.sent.send(message).await
+        })
     }
 }
 
@@ -102,16 +139,17 @@ impl Browser {
         let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
         let storage = tempfile::tempdir()?;
         services.sessions = Box::new(FileSessions::new(storage.path(), Duration::from_secs(3600)));
-        let mailbox = Arc::new(ArrayTransport::default());
-        services.mail = Box::new(TestMail(mailbox.clone()));
+        let mailbox = Arc::new(TestMail::default());
+        services.mail = Box::new(TestMailAdapter(mailbox.clone()));
         let table = fixture.table("users");
         let hash = bcrypt_fixture()?;
         assert!(hash.starts_with("$2y$"));
         sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET email=?,password=?,email_confirmed=1 WHERE id=1"
+            "UPDATE {table} SET email=?,password=?,email_confirmed=1 WHERE id=1 AND email<>?"
         )))
         .bind(EMAIL)
         .bind(hash)
+        .bind(EMAIL)
         .execute(&fixture.pool)
         .await?;
         Ok(Self {
@@ -193,13 +231,18 @@ impl Browser {
     }
 
     async fn login(&mut self, mount: &str) -> Result<()> {
+        self.login_as(mount, EMAIL, PASSWORD).await
+    }
+
+    async fn login_as(&mut self, mount: &str, email: &str, password: &str) -> Result<()> {
         let login = format!("{mount}/login");
         let page = self.get(&login).await?;
         page.status(200);
         let response = self
-            .form(&login, &page, None, &[("email", EMAIL), ("password", PASSWORD)])
+            .form(&login, &page, None, &[("email", email), ("password", password)])
             .await?;
         response.status(302);
+        assert_ne!(response.location()?, login);
         Ok(())
     }
 }
@@ -332,6 +375,12 @@ async fn static_assets_and_mount_confinement() -> Result {
                 browser.get("/status").await?.status(404);
                 browser.get("/dist/app.js").await?.status(404);
             }
+            assert_eq!(std::fs::read_dir(browser.storage.path())?.count(), 0);
+            let login = browser.get(&format!("{mount}/login")).await?;
+            let base = input_value(&login.text, "<meta name=\"base-url\"", "content")?;
+            let parsed = url::Url::parse(base)?;
+            assert_eq!(parsed.scheme(), "https");
+            assert_eq!(base, format!("https://wiki.example.test{mount}"));
             browser.login(mount).await?;
             let books = browser.get(&format!("{mount}/books")).await?;
             books.status(200);
@@ -369,10 +418,12 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         chapter.status(302);
         let chapter_path = chapter.location()?;
         browser.get(chapter_path).await?.status(200);
-        let draft = browser.get(&format!("{chapter_path}/create-page")).await?;
-        draft.status(302);
-        let draft_path = draft.location()?;
-        let id = draft_path.rsplit('/').next().ok_or("missing draft ID")?;
+        let admin = f.repo.user_context(1).await?;
+        let book_entity = f.repo.visible_by_slug(&admin, EntityType::Book, "handbook", None).await?.ok_or("missing book")?;
+        let chapter_entity = f.repo.visible_by_slug(&admin, EntityType::Chapter, "basics", Some(book_entity.key.id)).await?.ok_or("missing chapter")?;
+        let draft = f.repo.create_draft_page(&admin, book_entity.key.id, Some(chapter_entity.key.id)).await?;
+        let id = draft.entity.key.id;
+        let draft_path = &format!("{book_path}/draft/{id}");
         let edit = browser.get(draft_path).await?;
         edit.status(200);
         let save = browser.request(Method::PUT,&format!("/kb/ajax/page/{id}/save-draft"),Some(("application/json",serde_json::json!({"name":"Start","html":"<p>autosave content</p>"}).to_string())),Some(edit.token()?)).await?;
@@ -401,7 +452,7 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         history.status(200);
         assert!(history.text.contains("Build the next version"));
         let admin = f.repo.user_context(1).await?;
-        let revisions = f.repo.list_revisions(&admin,id.parse()?).await?;
+        let revisions = f.repo.list_revisions(&admin,id).await?;
         assert_eq!(revisions.len(),2);
         let first = format!("{revision_path}/{}",revisions[1].id);
         let revision = browser.get(&first).await?;
@@ -446,7 +497,7 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         let form = browser.get(&format!("{deletion_path}/destroy")).await?;
         form.status(200);
         browser.form(&deletion_path,&form,Some("DELETE"),&[]).await?.status(302);
-        assert!(f.repo.page(id.parse()?).await?.is_none());
+        assert!(f.repo.page(id).await?.is_none());
         Ok(())
     }).await
 }
@@ -471,14 +522,14 @@ async fn permissions_hide_canonical_historical_and_permalink_routes() -> Result 
             )
             .await?
             .status(302);
-        let draft = browser.get("/books/old-guide/create-page").await?;
-        let path = draft.location()?;
-        let id = path.rsplit('/').next().ok_or("missing ID")?;
+        let path = "/books/old-guide/create-page";
         let form = browser.get(path).await?;
+        form.status(200);
         browser
             .form(path, &form, None, &[("name", "Wiki Page")])
             .await?
             .status(302);
+        let id = entity_id(&f, "page", "wiki-page").await?;
         let edit = browser.get("/books/old-guide/edit").await?;
         browser
             .form("/books/old-guide", &edit, Some("PUT"), &[("name", "New Guide")])
@@ -653,14 +704,97 @@ async fn roles_users_settings_and_account_forms() -> Result {
     .await
 }
 
-fn sent_link(mailbox: &ArrayTransport, subject: &str) -> Result<String> {
-    let messages = mailbox.take()?;
-    assert_eq!(messages.len(), 1);
-    let message = messages.first().ok_or("missing mail")?;
+async fn next_mail(mailbox: &TestMail) -> Result<EmailMessage> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut messages = mailbox.sent.take()?;
+            if !messages.is_empty() {
+                assert_eq!(messages.len(), 1);
+                return messages.pop().ok_or_else(|| "missing mail".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+async fn sent_link(mailbox: &TestMail, subject: &str) -> Result<String> {
+    let message = next_mail(mailbox).await?;
     assert_eq!(message.subject, subject);
     let link = url::Url::parse(&message.text_body)?;
     assert_eq!(link.origin().ascii_serialization(), "https://wiki.example.test");
     Ok(link[url::Position::BeforePath..].to_owned())
+}
+
+fn input_value<'a>(html: &'a str, marker: &str, attribute: &str) -> Result<&'a str> {
+    let tag = html
+        .split_once(marker)
+        .ok_or("marker missing")?
+        .1
+        .split_once('>')
+        .ok_or("tag not closed")?
+        .0;
+    let quote = format!("{attribute}=\"");
+    Ok(tag
+        .split_once(&quote)
+        .ok_or("attribute missing")?
+        .1
+        .split_once('"')
+        .ok_or("attribute not closed")?
+        .0)
+}
+
+fn checkbox(html: &str, name: &str) -> Result<bool> {
+    let marker = format!("<input type=\"checkbox\" name=\"{name}\"");
+    Ok(html
+        .split_once(&marker)
+        .ok_or("checkbox missing")?
+        .1
+        .split_once('>')
+        .ok_or("tag not closed")?
+        .0
+        .contains("checked=\"checked\""))
+}
+
+async fn entity_id(f: &Fixture, kind: &str, slug: &str) -> Result<u64> {
+    let table = f.table("entities");
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM {table} WHERE type=? AND slug=?"
+    )))
+    .bind(kind)
+    .bind(slug)
+    .fetch_one(&f.pool)
+    .await?)
+}
+
+async fn role(f: &Fixture, admin: &UserContext, name: &str, permissions: &[Permission]) -> Result<Role> {
+    Ok(f.repo
+        .create_role(
+            admin,
+            &RoleInput {
+                name,
+                permissions,
+                ..Default::default()
+            },
+        )
+        .await?)
+}
+
+async fn account(f: &Fixture, admin: &UserContext, name: &str, email: &str, roles: &[u32]) -> Result<User> {
+    let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+    Ok(f.repo
+        .clone()
+        .with_auth_options(&config)
+        .create_user(
+            admin,
+            &UserInput {
+                name,
+                email,
+                password: Some(PASSWORD),
+                role_ids: roles,
+            },
+        )
+        .await?)
 }
 
 #[tokio::test]
@@ -713,14 +847,14 @@ async fn registration_confirmation_reset_and_invite_rotate_sessions() -> Result 
         assert_ne!(member.id()?, old);
         assert!(!member.storage.path().join(old).exists());
         member.get(signup.location()?).await?.status(200);
-        let obsolete = sent_link(&member.mailbox, "Confirm your OxShelf account")?;
+        let obsolete = sent_link(&member.mailbox, "Confirm your OxShelf account").await?;
         let form = member.get("/kb/register/confirm/awaiting").await?;
         form.status(200);
         member
             .form("/kb/register/confirm/resend", &form, None, &[])
             .await?
             .status(302);
-        let confirmation = sent_link(&member.mailbox, "Confirm your OxShelf account")?;
+        let confirmation = sent_link(&member.mailbox, "Confirm your OxShelf account").await?;
         assert_ne!(obsolete, confirmation);
         let token = confirmation.rsplit('/').next().ok_or("missing token")?;
         let confirm = member.get(&confirmation).await?;
@@ -762,7 +896,7 @@ async fn registration_confirmation_reset_and_invite_rotate_sessions() -> Result 
             assert!(page.text.contains("If the address is registered"));
             assert!(!page.text.contains("registered@example.test"));
         }
-        let reset = sent_link(&member.mailbox, "Reset your OxShelf password")?;
+        let reset = sent_link(&member.mailbox, "Reset your OxShelf password").await?;
         let token = url::Url::parse(&format!("https://wiki.example.test{reset}"))?;
         let token = token
             .path_segments()
@@ -803,7 +937,7 @@ async fn registration_confirmation_reset_and_invite_rotate_sessions() -> Result 
             )
             .await?
             .status(302);
-        let invite = sent_link(&admin.mailbox, "Your OxShelf invitation")?;
+        let invite = sent_link(&admin.mailbox, "Your OxShelf invitation").await?;
         let mut invited = Browser::new(&f, "/kb").await?;
         let form = invited.get(&invite).await?;
         form.status(200);
@@ -843,13 +977,12 @@ async fn homepage_preferences_and_read_only_requests() -> Result {
         let sign_in = browser.id()?.to_owned();
         browser.get("/books/logout?_method=POST").await?.status(405);
         assert_eq!(sign_in, browser.id()?);
-        let created = browser.get(&format!("{book}/create-page")).await?;
-        let draft = created.location()?;
-        let id = draft.rsplit('/').next().ok_or("no page ID")?;
-        let form = browser.get(draft).await?;
+        let create = format!("{book}/create-page");
+        let form = browser.get(&create).await?;
+        form.status(200);
         browser
             .form(
-                draft,
+                &create,
                 &form,
                 None,
                 &[
@@ -860,6 +993,7 @@ async fn homepage_preferences_and_read_only_requests() -> Result {
             )
             .await?
             .status(302);
+        let id = entity_id(&f, "page", "landing-page").await?.to_string();
         let settings_path = "/books/settings/customization";
         for (ty, needle) in [
             ("books", "Mount Guide"),
@@ -873,7 +1007,7 @@ async fn homepage_preferences_and_read_only_requests() -> Result {
                     settings_path,
                     &form,
                     None,
-                    &[("setting-app-homepage-type", ty), ("setting-app-homepage", id)],
+                    &[("setting-app-homepage-type", ty), ("setting-app-homepage", &id)],
                 )
                 .await?
                 .status(302);
@@ -925,6 +1059,847 @@ async fn homepage_preferences_and_read_only_requests() -> Result {
                 assert_eq!(response.location()?, "/books/books");
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn reset_uses_stored_mailbox_and_does_not_wait_for_mail() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "/kb").await?;
+        let admin = f.repo.user_context(1).await?;
+        account(&f, &admin, "Cafe Reader", "cafe@example.test", &[3]).await?;
+        browser.mailbox.pause.store(true, Ordering::Relaxed);
+        let form = browser.get("/kb/password/email").await?;
+        let known = tokio::time::timeout(
+            Duration::from_secs(3),
+            browser.form(
+                "/kb/password/email",
+                &form,
+                None,
+                &[("email", "CAFÉ@example.test")],
+            ),
+        )
+        .await??;
+        tokio::time::timeout(Duration::from_secs(3), browser.mailbox.started.notified()).await?;
+        let unknown = browser
+            .form(
+                "/kb/password/email",
+                &form,
+                None,
+                &[("email", "not-registered@example.test")],
+            )
+            .await?;
+        assert_eq!(known.status, unknown.status);
+        assert_eq!(known.location()?, unknown.location()?);
+        assert_eq!(known.text, unknown.text);
+        browser.mailbox.release.notify_one();
+        let message = next_mail(&browser.mailbox).await?;
+        assert_eq!(message.to.len(), 1);
+        assert_eq!(message.to[0].address, "cafe@example.test");
+        let link = url::Url::parse(&message.text_body)?;
+        assert_eq!(
+            link.query_pairs().collect::<Vec<_>>(),
+            [("email".into(), "cafe@example.test".into())]
+        );
+        let reset = browser.get(&link[url::Position::BeforePath..]).await?;
+        reset.status(200);
+        assert_eq!(
+            input_value(&reset.text, "name=\"email\"", "value")?,
+            "cafe@example.test"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sessions_follow_password_mfa_and_confirmation_state() -> Result {
+    live(|f| async move {
+        let mut first = Browser::new(&f, "").await?;
+        let mut second = Browser::new(&f, "").await?;
+        first.login("").await?;
+        second.login("").await?;
+        first.get("/books").await?.status(200);
+        second.get("/books").await?.status(200);
+        let form = first.get("/my-account/auth").await?;
+        first
+            .form(
+                "/my-account/auth/password",
+                &form,
+                Some("PUT"),
+                &[
+                    ("password-current", PASSWORD),
+                    ("password", "changed-password"),
+                    ("password-confirm", "changed-password"),
+                ],
+            )
+            .await?
+            .status(302);
+        first.get("/books").await?.status(200);
+        assert_eq!(second.get("/books").await?.location()?, "/login");
+        second.login_as("", EMAIL, "changed-password").await?;
+        let admin = f.repo.user_context(1).await?;
+        let roles = f.table("roles");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {roles} SET mfa_enforced=1 WHERE id=?"
+        )))
+        .bind(admin.role_ids()[0])
+        .execute(&f.pool)
+        .await?;
+        assert_eq!(second.get("/books").await?.location()?, "/login");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {roles} SET mfa_enforced=0 WHERE id=?"
+        )))
+        .bind(admin.role_ids()[0])
+        .execute(&f.pool)
+        .await?;
+        second.login_as("", EMAIL, "changed-password").await?;
+        let users = f.table("users");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET email_confirmed=0 WHERE id=1"
+        )))
+        .execute(&f.pool)
+        .await?;
+        SettingsRepo::new(&f.repo)
+            .set("registration-confirmation", &serde_json::json!(true))
+            .await?;
+        assert_eq!(second.get("/books").await?.location()?, "/login");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn auth_throttles_and_rejects_excessive_forms_before_csrf() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "").await?;
+        let encoded = "a=1&".repeat(1025);
+        let response = browser
+            .request(
+                Method::POST,
+                "/login",
+                Some(("application/x-www-form-urlencoded", encoded)),
+                None,
+            )
+            .await?;
+        response.status(413);
+        assert_eq!(std::fs::read_dir(browser.storage.path())?.count(), 0);
+        let login = browser.get("/login").await?;
+        for _ in 0..8 {
+            browser
+                .form(
+                    "/login",
+                    &login,
+                    None,
+                    &[("email", EMAIL), ("password", "not-the-password")],
+                )
+                .await?
+                .status(302);
+        }
+        let variant = EMAIL.to_uppercase();
+        browser
+            .form(
+                "/login",
+                &login,
+                None,
+                &[("email", &variant), ("password", PASSWORD)],
+            )
+            .await?
+            .status(429);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn account_management_preserves_roles_and_revokes_reset_tokens() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "").await?;
+        let admin = f.repo.user_context(1).await?;
+        let manager_role = role(&f, &admin, "User Manager", &[Permission::UsersManage]).await?;
+        let manager = account(&f, &admin, "Manager", "manager@example.test", &[manager_role.id]).await?;
+        let reader = account(&f, &admin, "Reader", "reader@example.test", &[3, 4]).await?;
+        browser.login_as("", &manager.email, PASSWORD).await?;
+        let path = format!("/settings/users/{}", reader.id);
+        let edit = browser.get(&path).await?;
+        let (_, reset) = f
+            .repo
+            .create_password_reset(&reader.email)
+            .await?
+            .ok_or("missing reset")?;
+        browser
+            .form(
+                &path,
+                &edit,
+                Some("PUT"),
+                &[
+                    ("name", "Renamed Reader"),
+                    ("email", &reader.email),
+                    ("roles[0]", "0"),
+                    ("password", "new-reader-password"),
+                    ("password-confirm", "new-reader-password"),
+                ],
+            )
+            .await?
+            .status(302);
+        let target = f.repo.user_context(reader.id).await?;
+        assert_eq!(target.user().name, "Renamed Reader");
+        assert_eq!(target.role_ids(), [3, 4]);
+        let manager = f.repo.user_context(manager.id).await?;
+        assert!(matches!(
+            f.repo
+                .update_user(
+                    &manager,
+                    reader.id,
+                    &UpdateUserInput {
+                        name: "Renamed Reader",
+                        email: &reader.email,
+                        password: None,
+                        roles: Some(Vec::new()),
+                    }
+                )
+                .await,
+            Err(oxshelf_core::DomainError::Forbidden)
+        ));
+        assert_eq!(f.repo.user_context(reader.id).await?.role_ids(), [3, 4]);
+        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        assert!(
+            !f.repo
+                .clone()
+                .with_auth_options(&config)
+                .consume_password_reset(&reader.email, &reset, "different-password")
+                .await?
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_invitation_can_be_resent_from_user_settings() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "").await?;
+        browser.login("").await?;
+        browser.mailbox.fail.store(true, Ordering::Relaxed);
+        let create = browser.get("/settings/users/create").await?;
+        let reply = browser
+            .form(
+                "/settings/users/create",
+                &create,
+                None,
+                &[
+                    ("name", "Pending Reader"),
+                    ("email", "pending@example.test"),
+                    ("send_invite", "true"),
+                ],
+            )
+            .await?;
+        reply.status(302);
+        let edit = browser.get(reply.location()?).await?;
+        assert!(edit.text.contains("Could not deliver the invitation"));
+        let user = f
+            .repo
+            .user_by_slug("pending-reader")
+            .await?
+            .ok_or("missing pending user")?;
+        let table = f.table("user_invites");
+        let stored_digest = || async {
+            sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                "SELECT token FROM {table} WHERE user_id=?"
+            )))
+            .bind(user.id)
+            .fetch_one(&f.pool)
+            .await
+        };
+        let original = stored_digest().await?;
+        let path = format!("/settings/users/{}/resend-invite", user.id);
+        browser.mailbox.fail.store(false, Ordering::Relaxed);
+        browser.form(&path, &edit, None, &[]).await?.status(302);
+        assert_ne!(original, stored_digest().await?);
+        let link = sent_link(&browser.mailbox, "Your OxShelf invitation").await?;
+        let token = link.rsplit('/').next().ok_or("missing invite token")?;
+        assert_eq!(
+            f.repo.verify_account_token(AccountToken::Invite, token).await?,
+            Some(user.id)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn admin_retries_keep_checkbox_selections_and_registration_none() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "").await?;
+        browser.login("").await?;
+        let admin = f.repo.user_context(1).await?;
+        let old_role = role(&f, &admin, "Existing Grant", &[Permission::BookViewAll]).await?;
+        let new_role = role(&f, &admin, "Submitted Grant", &[Permission::PageViewAll]).await?;
+        let user = account(&f, &admin, "Reader", "retry@example.test", &[old_role.id]).await?;
+        let path = format!("/settings/users/{}", user.id);
+        let edit = browser.get(&path).await?;
+        let old = format!("roles[{}]", old_role.id);
+        let new = format!("roles[{}]", new_role.id);
+        assert!(checkbox(&edit.text, &old)?);
+        browser
+            .form(
+                &path,
+                &edit,
+                Some("PUT"),
+                &[
+                    ("name", ""),
+                    ("email", &user.email),
+                    (&new, &new_role.id.to_string()),
+                ],
+            )
+            .await?
+            .status(302);
+        let retry = browser.get(&path).await?;
+        assert!(!checkbox(&retry.text, &old)?);
+        assert!(checkbox(&retry.text, &new)?);
+        browser
+            .form(
+                &path,
+                &retry,
+                Some("PUT"),
+                &[("name", ""), ("email", &user.email), ("roles[0]", "0")],
+            )
+            .await?
+            .status(302);
+        assert!(!checkbox(&browser.get(&path).await?.text, &old)?);
+
+        let path = format!("/settings/roles/{}", old_role.id);
+        let edit = browser.get(&path).await?;
+        assert!(checkbox(&edit.text, "permissions[book-view-all]")?);
+        browser
+            .form(
+                &path,
+                &edit,
+                Some("PUT"),
+                &[("display_name", ""), ("permissions[page-view-all]", "true")],
+            )
+            .await?
+            .status(302);
+        let retry = browser.get(&path).await?;
+        assert!(checkbox(&retry.text, "permissions[page-view-all]")?);
+        assert!(!checkbox(&retry.text, "permissions[book-view-all]")?);
+        browser
+            .form(&path, &retry, Some("PUT"), &[("display_name", "")])
+            .await?
+            .status(302);
+        assert!(!checkbox(
+            &browser.get(&path).await?.text,
+            "permissions[book-view-all]"
+        )?);
+
+        let settings = SettingsRepo::new(&f.repo);
+        settings
+            .set("registration-default-role", &serde_json::json!(old_role.id))
+            .await?;
+        let path = "/settings/registration";
+        let form = browser.get(path).await?;
+        browser
+            .form(
+                path,
+                &form,
+                None,
+                &[
+                    ("setting-registration-enabled", "true"),
+                    ("setting-registration-role", "0"),
+                ],
+            )
+            .await?
+            .status(302);
+        assert_eq!(settings.get_integer("registration-role", -1, 0, 1000).await?, 0);
+        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&config);
+        let registration = repo.register("No Role", "none@example.test", PASSWORD).await?;
+        assert!(
+            repo.user_context(registration.user.id)
+                .await?
+                .role_ids()
+                .is_empty()
+        );
+        settings.remove("registration-role").await?;
+        let registration = repo
+            .register("Default Role", "default@example.test", PASSWORD)
+            .await?;
+        assert_eq!(
+            repo.user_context(registration.user.id).await?.role_ids(),
+            [old_role.id]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn shelf_editor_preserves_order_metadata_and_rolls_back_invalid_membership() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "/kb").await?;
+        browser.login("/kb").await?;
+        let admin = f.repo.user_context(1).await?;
+        let make = |name| ContainerInput {
+            name,
+            ..Default::default()
+        };
+        let alpha = f.repo.create_book(&admin, &make("Alpha")).await?;
+        let beta = f.repo.create_book(&admin, &make("Beta")).await?;
+        let other = f.repo.create_book(&admin, &make("Unattached")).await?;
+        let ordered = [beta.entity.key.id, alpha.entity.key.id];
+        let shelf = f
+            .repo
+            .create_shelf_with_books(&admin, &make("Old Shelf"), &ordered)
+            .await?;
+        let data = f.table("entity_container_data");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {data} SET image_id=42,sort_rule_id=17,default_template_id=123 WHERE entity_id IN (?,?)"
+        )))
+        .bind(shelf.entity.key.id)
+        .bind(alpha.entity.key.id)
+        .execute(&f.pool)
+        .await?;
+        let edit = browser.get("/kb/shelves/old-shelf/edit").await?;
+        edit.status(200);
+        let membership = input_value(&edit.text, "name=\"books\"", "value")?;
+        assert_eq!(membership, format!("{},{}", ordered[0], ordered[1]));
+        assert!(edit.text.contains(&other.entity.name));
+        browser
+            .form(
+                "/kb/shelves/old-shelf",
+                &edit,
+                Some("PUT"),
+                &[("name", "New Shelf"), ("books", membership)],
+            )
+            .await?
+            .status(302);
+        let attached = f
+            .repo
+            .shelf_books(&admin, shelf.entity.key.id)
+            .await?
+            .iter()
+            .map(|book| book.entity.key.id)
+            .collect::<Vec<_>>();
+        assert_eq!(attached, ordered);
+        let edit = browser.get("/kb/shelves/new-shelf/edit").await?;
+        browser
+            .form(
+                "/kb/shelves/new-shelf",
+                &edit,
+                Some("PUT"),
+                &[("name", "Rolled Back"), ("books", "999999")],
+            )
+            .await?
+            .status(404);
+        let shelf = f.repo.shelf(shelf.entity.key.id).await?.ok_or("missing shelf")?;
+        assert_eq!(shelf.entity.name, "New Shelf");
+        assert_eq!(
+            (
+                shelf.data.image_id,
+                shelf.data.sort_rule_id,
+                shelf.data.default_template_id
+            ),
+            (Some(42), Some(17), Some(123))
+        );
+        assert_eq!(
+            f.repo
+                .shelf_books(&admin, shelf.entity.key.id)
+                .await?
+                .iter()
+                .map(|book| book.entity.key.id)
+                .collect::<Vec<_>>(),
+            ordered
+        );
+        let edit = browser.get("/kb/books/alpha/edit").await?;
+        browser
+            .form(
+                "/kb/books/alpha",
+                &edit,
+                Some("PUT"),
+                &[("name", "Renamed Alpha")],
+            )
+            .await?
+            .status(302);
+        let saved = f.repo.book(alpha.entity.key.id).await?.ok_or("missing book")?;
+        assert_eq!(
+            (
+                saved.data.image_id,
+                saved.data.sort_rule_id,
+                saved.data.default_template_id
+            ),
+            (Some(42), Some(17), Some(123))
+        );
+
+        let books = f
+            .repo
+            .visible_entities_page(&admin, EntityType::Book, (ListingSort::Name, false), 1, 1)
+            .await?;
+        assert_eq!(
+            books
+                .first()
+                .ok_or("missing second alphabetical book")?
+                .entity
+                .name,
+            "Renamed Alpha"
+        );
+        let books = f
+            .repo
+            .visible_entities_page(&admin, EntityType::Book, (ListingSort::Name, true), 1, 0)
+            .await?;
+        assert_eq!(
+            books.first().ok_or("missing first descending book")?.entity.name,
+            "Unattached"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() -> Result {
+    live(|f| async move {
+        let mut browser = Browser::new(&f, "").await?;
+        let admin = f.repo.user_context(1).await?;
+        let role = role(
+            &f,
+            &admin,
+            "Authors Without Update",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+                Permission::PageCreateAll,
+            ],
+        )
+        .await?;
+        let user = account(&f, &admin, "Create Only", "author@example.test", &[role.id]).await?;
+        let author = f.repo.user_context(user.id).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Guide",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let chapter = f
+            .repo
+            .create_chapter(
+                &admin,
+                book.entity.key.id,
+                &ContainerInput {
+                    name: "Intro",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        browser.login_as("", &user.email, PASSWORD).await?;
+        let table = f.table("entities");
+        let count = || async {
+            sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&f.pool)
+                .await
+        };
+        let before = count().await?;
+        for path in [
+            "/books/guide/create-page",
+            "/books/guide/chapter/intro/create-page",
+        ] {
+            let form = browser.get(path).await?;
+            form.status(200);
+            form.has_form(path, None);
+            assert!(form.text.contains("page-editor"));
+            assert!(!form.text.contains("name=\"_method\" value=\"PUT\""));
+            assert_eq!(count().await?, before);
+        }
+        let path = "/books/guide/create-page";
+        let form = browser.get(path).await?;
+        browser
+            .request(
+                Method::POST,
+                path,
+                Some(("application/x-www-form-urlencoded", "name=Direct".into())),
+                None,
+            )
+            .await?
+            .status(419);
+        let published = browser
+            .form(
+                path,
+                &form,
+                None,
+                &[("name", "Direct"), ("html", "<p>published body</p>")],
+            )
+            .await?;
+        assert_eq!(published.location()?, "/books/guide/page/direct");
+        assert_eq!(count().await?, before + 1);
+        assert!(
+            browser
+                .get(published.location()?)
+                .await?
+                .text
+                .contains("published body")
+        );
+        let draft = f
+            .repo
+            .create_draft_page(&author, book.entity.key.id, Some(chapter.entity.key.id))
+            .await?;
+        let path = format!("/books/guide/draft/{}", draft.entity.key.id);
+        let edit = browser.get(&path).await?;
+        edit.status(200);
+        let autosave = format!("/ajax/page/{}/save-draft", draft.entity.key.id);
+        browser
+            .request(
+                Method::PUT,
+                &autosave,
+                Some(("application/json", "{\"name\":\"Autosaved\"}".into())),
+                Some(edit.token()?),
+            )
+            .await?
+            .status(200);
+        let result = browser
+            .form(&path, &edit, None, &[("name", "Published Draft")])
+            .await?;
+        assert_eq!(result.location()?, "/books/guide/page/published-draft");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hidden_parent_and_public_drafts_are_invisible_in_links_ajax_and_profiles() -> Result {
+    live(|f| async move {
+        let mut guest = Browser::new(&f, "").await?;
+        let admin = f.repo.user_context(1).await?;
+        let public = f.repo.public_user().await?;
+        let public_role = *public.role_ids().first().ok_or("missing public role")?;
+        SettingsRepo::new(&f.repo)
+            .set("app-public", &serde_json::json!(true))
+            .await?;
+        let not_found = guest.get("/nonexistent-route").await?;
+        not_found.status(404);
+        assert!(!not_found.headers.contains_key(header::SET_COOKIE));
+        assert_eq!(std::fs::read_dir(guest.storage.path())?.count(), 0);
+        let make = |name| ContainerInput {
+            name,
+            ..Default::default()
+        };
+        let hidden = f.repo.create_book(&admin, &make("Secret Parent")).await?;
+        let visible = f.repo.create_book(&admin, &make("Visible Guide")).await?;
+        let page = f
+            .repo
+            .create_page(
+                &admin,
+                hidden.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("Secret Descendant"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let visible_page = f
+            .repo
+            .create_page(
+                &admin,
+                visible.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("Visible Article"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let draft = f
+            .repo
+            .create_draft_page(&admin, visible.entity.key.id, None)
+            .await?;
+        let permissions = PermissionsUpdater::new(&f.repo);
+        permissions
+            .update_entity_permissions(
+                &admin,
+                hidden.entity.key,
+                &[EntityPermissionRule {
+                    role_id: public_role,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        let allow = EntityPermissionRule {
+            role_id: public_role,
+            view: true,
+            update: true,
+            delete: true,
+            ..Default::default()
+        };
+        permissions
+            .update_entity_permissions(&admin, visible.entity.key, &[allow], None)
+            .await?;
+        permissions
+            .update_entity_permissions(&admin, page.entity.key, &[allow], None)
+            .await?;
+        permissions
+            .update_entity_permissions(&admin, visible_page.entity.key, &[allow], None)
+            .await?;
+        permissions
+            .update_entity_permissions(&admin, draft.entity.key, &[allow], Some(public.id()))
+            .await?;
+        assert!(f.repo.visible_page(&public, page.entity.key.id).await?.is_some());
+        assert!(f.repo.visible_page(&public, draft.entity.key.id).await?.is_none());
+        let index = guest.get("/books/visible-guide").await?;
+        index.status(200);
+        let csrf = guest.get("/login").await?;
+        for id in [page.entity.key.id, draft.entity.key.id] {
+            let response = guest.get(&format!("/link/{id}")).await?;
+            response.status(404);
+            assert!(!response.headers.contains_key(header::LOCATION));
+            for (method, tail) in [
+                (Method::GET, ""),
+                (Method::PUT, "/save-draft"),
+                (Method::DELETE, ""),
+            ] {
+                let hidden = guest
+                    .request(
+                        method.clone(),
+                        &format!("/ajax/page/{id}{tail}"),
+                        None,
+                        Some(csrf.token()?),
+                    )
+                    .await?;
+                let missing = guest
+                    .request(
+                        method,
+                        &format!("/ajax/page/999999{tail}"),
+                        None,
+                        Some(csrf.token()?),
+                    )
+                    .await?;
+                hidden.status(404);
+                missing.status(404);
+                assert_eq!(hidden.text, missing.text);
+            }
+        }
+        let profile = guest.get(&format!("/user/{}", admin.user().slug)).await?;
+        profile.status(200);
+        assert!(profile.text.contains("Visible Article"));
+        assert!(profile.text.contains("created page"));
+        assert!(!profile.text.contains("Secret Descendant"));
+        assert!(!profile.text.contains("Secret Parent"));
+        assert!(!profile.text.contains(EMAIL));
+        let (count, _) = f
+            .repo
+            .visible_profile_content(&public, admin.id(), EntityType::Page)
+            .await?;
+        assert_eq!(count, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn revision_metadata_paginates_and_delete_requires_delete_grant() -> Result {
+    live(|f| async move {
+        let mut updating = Browser::new(&f, "").await?;
+        let mut deleting = Browser::new(&f, "").await?;
+        let admin = f.repo.user_context(1).await?;
+        let updater_role = role(
+            &f,
+            &admin,
+            "Revision Updater",
+            &[
+                Permission::BookViewAll,
+                Permission::PageViewAll,
+                Permission::RevisionViewAll,
+                Permission::PageUpdateAll,
+            ],
+        )
+        .await?;
+        let deleter_role = role(
+            &f,
+            &admin,
+            "Revision Deleter",
+            &[
+                Permission::BookViewAll,
+                Permission::PageViewAll,
+                Permission::RevisionViewAll,
+                Permission::PageDeleteAll,
+            ],
+        )
+        .await?;
+        let updater = account(&f, &admin, "Updater", "updater@example.test", &[updater_role.id]).await?;
+        let deleter = account(&f, &admin, "Deleter", "deleter@example.test", &[deleter_role.id]).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "History",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page = f
+            .repo
+            .create_page(
+                &admin,
+                book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("Revisions"),
+                    html: Some("<p>First body</p>"),
+                    summary: Some("First changelog"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let id = page.entity.key.id;
+        for version in 2..=26 {
+            let text = format!("Change number {version}");
+            f.repo
+                .update_page(
+                    &admin,
+                    id,
+                    &PageInput {
+                        summary: Some(&text),
+                        html: Some(&text),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        let second = f.repo.list_revisions_meta(&admin, id, 25, 25).await?;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].revision_number, 1);
+        let path = "/books/history/page/revisions/revisions";
+        updating.login_as("", &updater.email, PASSWORD).await?;
+        deleting.login_as("", &deleter.email, PASSWORD).await?;
+        let first = deleting.get(path).await?;
+        first.status(200);
+        assert!(first.text.contains("page=2"));
+        assert!(!first.text.contains("First changelog"));
+        let next = format!("{path}?page=2");
+        let up = updating.get(&next).await?;
+        let down = deleting.get(&next).await?;
+        assert!(down.text.contains("First changelog"));
+        assert!(!down.text.contains("First body"));
+        assert!(!down.text.contains("/changes"));
+        let action = format!("{path}/{}/delete", second[0].id);
+        assert!(!up.text.contains(&action));
+        down.has_form(&action, Some("DELETE"));
+        updating
+            .request(Method::DELETE, &action, None, Some(up.token()?))
+            .await?
+            .status(403);
+        deleting
+            .form(&action, &down, Some("DELETE"), &[])
+            .await?
+            .status(302);
+        assert!(f.repo.get_revision(&admin, id, second[0].id).await?.is_none());
         Ok(())
     })
     .await

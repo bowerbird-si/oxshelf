@@ -5,7 +5,7 @@ use oxshelf_core::{
     permissions::Permission,
     roles::RoleInput,
     trash::{Deletion, TrashCan},
-    users::UserInput,
+    users::{UpdateUserInput, UserInput},
 };
 
 pub(super) fn user_view(user: &User, roles: &[Value]) -> Value {
@@ -14,6 +14,12 @@ pub(super) fn user_view(user: &User, roles: &[Value]) -> Value {
         "edit_url":format!("/settings/users/{}",user.id),"profile_url":format!("/user/{slug}"),
         "avatar_url":"/user_avatar.png","system_name":user.system_name,"external_auth_id":user.external_auth_id,
         "email_confirmed":user.email_confirmed,"created_at_relative":"","image_id":0,"locale":"","social_accounts":{},"roles":roles,"is_guest":user.system_name.as_deref()==Some("public")})
+}
+
+pub(super) fn profile_view(user: &User) -> Value {
+    json!({"id":user.id, "name":user.name, "slug":user.slug,
+           "profile_url":format!("/user/{}", super::wiki::part(&user.slug)),
+           "avatar_url":"/user_avatar.png", "created_at_relative":""})
 }
 
 pub(super) fn role_view(role: &Role, grants: &[String]) -> Value {
@@ -32,6 +38,52 @@ fn require<'a>(req: &'a WebRequest<'_>, permission: Permission) -> Result<&'a Us
         Ok(member)
     } else {
         Err(forbidden())
+    }
+}
+
+pub(super) fn submitted_grants(form: &Fields) -> Vec<Permission> {
+    let mut grants: Vec<Permission> = form
+        .0
+        .iter()
+        .filter_map(|(key, value)| {
+            checked(value)
+                .then(|| key.strip_prefix("permissions[")?.strip_suffix(']')?.parse().ok())
+                .flatten()
+        })
+        .collect();
+    grants.sort_unstable_by_key(|permission| permission.as_str());
+    grants.dedup();
+    grants
+}
+
+pub(super) fn submitted_roles(form: &Fields) -> Vec<u32> {
+    form.0
+        .iter()
+        .filter_map(|(key, value)| {
+            (key == "roles" || (key.starts_with("roles[") && key.ends_with(']')))
+                .then(|| value.parse().ok())
+                .flatten()
+                .filter(|id| *id != 0)
+        })
+        .collect()
+}
+
+async fn send_invite(req: &mut WebRequest<'_>, email: &str, token: &str) {
+    if auth::notify(
+        req.app,
+        email,
+        "Your OxShelf invitation",
+        &["register", "invite", token],
+    )
+    .await
+    .is_err()
+    {
+        req.flash(
+            "warning",
+            "Could not deliver the invitation. You can resend it from the account settings.",
+        );
+    } else {
+        req.flash("success", "Invitation sent.");
     }
 }
 
@@ -121,16 +173,7 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
                 return Err(method_not_allowed());
             }
-            let grants: Vec<Permission> = req
-                .form
-                .0
-                .iter()
-                .filter_map(|(key, value)| {
-                    checked(value)
-                        .then(|| key.strip_prefix("permissions[")?.strip_suffix(']')?.parse().ok())
-                        .flatten()
-                })
-                .collect();
+            let grants = submitted_grants(&req.form);
             let name = req.form.text("display_name").trim();
             let destination = id.map_or_else(
                 || "/settings/roles/new".to_owned(),
@@ -141,7 +184,7 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     &destination,
                     "display_name",
                     "Enter a role name of up to 191 characters.",
-                    &["display_name", "description"],
+                    &["display_name", "description", "permissions"],
                 ));
             }
             let input = RoleInput {
@@ -165,7 +208,7 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     &destination,
                     "display_name",
                     message,
-                    &["display_name", "description"],
+                    &["display_name", "description", "permissions"],
                 )),
                 Err(error) => Err(error.into()),
             }
@@ -221,6 +264,12 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             req.flash("success", "User deleted.");
             Ok(req.redirect("/settings/users"))
         }
+        [id, "resend-invite"] if standard == "standard" && req.method == Method::POST => {
+            let id = number(id)?;
+            let (email, token) = repo.resend_invite(actor, id).await?;
+            send_invite(req, &email, &token).await;
+            Ok(req.redirect(&format!("/settings/users/{id}")))
+        }
         ["create"] | [_] => {
             let id = if path[0] == "create" {
                 None
@@ -238,7 +287,10 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .collect();
                 let mut user = user_view(target.user(), &assigned);
                 user["role_ids"] = json!(target.role_ids());
-                return req.render("users.edit",json!({"user":user,"model":user,"roles":options,
+                let resend_invite = standard == "standard"
+                    && (!target.is_admin() || actor.is_admin())
+                    && repo.invitation_pending(target.user()).await?;
+                return req.render("users.edit",json!({"user":user,"model":user,"roles":options,"resend_invite":resend_invite,
                     "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":{},"tokens":[]}));
             }
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
@@ -253,7 +305,7 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 || "/settings/users/create".to_owned(),
                 |id| format!("/settings/users/{id}"),
             );
-            let keep = &["name", "email", "send_invite"];
+            let keep = &["name", "email", "send_invite", "roles"];
             if let Some(password) = password
                 && Some(password)
                     != req
@@ -266,49 +318,48 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             if id.is_none() && standard == "standard" && !invite && password.is_none() {
                 return Ok(req.validation(&destination, "password", "A password is required.", keep));
             }
-            let role_ids: Vec<u32> = req
-                .form
-                .all("roles[]")
-                .chain(req.form.all("roles"))
-                .chain(req.form.0.iter().filter_map(|(key, value)| {
-                    key.strip_prefix("roles[")?
-                        .strip_suffix(']')
-                        .filter(|item| !item.is_empty())
-                        .map(|_| value.as_str())
-                }))
-                .filter_map(|s| s.parse().ok())
-                .filter(|id| *id != 0)
-                .collect();
-            let input = UserInput {
-                name: req.form.text("name"),
-                email: req.form.text("email"),
-                password,
-                role_ids: &role_ids,
-            };
+            let role_ids = submitted_roles(&req.form);
+            let name = req.form.text("name");
+            let email = req.form.text("email");
             let result = if let Some(id) = id {
-                repo.update_user(actor, id, &input).await
+                let input = UpdateUserInput {
+                    name,
+                    email,
+                    password,
+                    roles: actor.has(Permission::UserRolesManage).then_some(role_ids),
+                };
+                repo.update_user(actor, id, &input).await.map(|user| (user, None))
             } else {
-                repo.create_user(actor, &input).await
+                let input = UserInput {
+                    name,
+                    email,
+                    password,
+                    role_ids: &role_ids,
+                };
+                if invite {
+                    repo.create_invited_user(actor, &input)
+                        .await
+                        .map(|(user, token)| (user, Some(token)))
+                } else {
+                    repo.create_user(actor, &input).await.map(|user| (user, None))
+                }
             };
             match result {
-                Ok(user) => {
-                    if invite {
-                        let token = repo.create_invite(actor, user.id).await?;
-                        auth::notify(
-                            req.app,
-                            &user.email,
-                            "Your OxShelf invitation",
-                            &["register", "invite", &token],
-                        )
-                        .await?;
+                Ok((user, token)) => {
+                    if let Some(token) = token {
+                        send_invite(req, &user.email, &token).await;
+                        return Ok(req.redirect(&format!("/settings/users/{}", user.id)));
                     }
                     if let Some(language) = req.form.get("language").filter(|lang| valid_language(lang)) {
                         SettingsRepo::new(repo)
                             .set_user(user.id, "language", language)
                             .await?;
                     }
-                    if req.session.user_id == Some(user.id) && password.is_some() {
-                        req.sign_in(Some(user.id));
+                    if req.session.user_id == Some(user.id)
+                        && let Some(password) = password
+                    {
+                        let user = repo.authenticate(&user.email, password).await?;
+                        req.sign_in(user.as_ref());
                     }
                     req.flash("success", "User saved.");
                     Ok(req.redirect("/settings/users"))
@@ -396,7 +447,8 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 .unwrap_or_default();
             match repo.change_password(member, current, password).await {
                 Ok(()) => {
-                    req.sign_in(Some(id));
+                    let user = repo.authenticate(&member.user().email, password).await?;
+                    req.sign_in(user.as_ref());
                     req.flash("success", "Password updated.");
                     Ok(req.redirect("/my-account/auth"))
                 }
@@ -524,6 +576,13 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     if get(req) {
         let guest = repo.public_user().await?;
         let roles: Vec<_> = if *category == "registration" {
+            let selected = SettingsRepo::new(repo)
+                .effective_registration_role_id()
+                .await?
+                .unwrap_or_default();
+            req.ctx
+                .settings
+                .insert("registration-role".into(), json!(selected));
             repo.roles_for_forms(req.actor()?)
                 .await?
                 .iter()
@@ -573,12 +632,13 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             }
             "registration-role" => {
                 let id = number::<u32>(value)?;
-                let role = repo
-                    .role(id)
-                    .await?
-                    .filter(|role| !matches!(role.system_name.as_str(), "admin" | "public"))
-                    .ok_or_else(forbidden)?;
-                json!(role.id)
+                if id != 0 {
+                    repo.role(id)
+                        .await?
+                        .filter(|role| !matches!(role.system_name.as_str(), "admin" | "public"))
+                        .ok_or_else(forbidden)?;
+                }
+                json!(id)
             }
             "app-logo" | "app-icon" if !matches!(value, "" | "none") => {
                 return Err(Failure::Invalid("Image uploads are not supported here."));
@@ -672,11 +732,39 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         ["preferences", tail @ ..] => preferences(req, tail).await,
         ["user", slug] if get(req) => {
             let user = req.app.repo.user_by_slug(slug).await?.ok_or_else(missing)?;
+            use oxshelf_core::models::EntityType;
+            let repo = &req.app.repo;
+            let actor = req.actor()?;
+            let profile = profile_view(&user);
+            let mut counts = Map::new();
+            let mut recent = Map::new();
+            for (bucket, kind) in [
+                ("books", EntityType::Book),
+                ("chapters", EntityType::Chapter),
+                ("pages", EntityType::Page),
+                ("shelves", EntityType::Shelf),
+            ] {
+                let (count, entities) = repo.visible_profile_content(actor, user.id, kind).await?;
+                counts.insert(bucket.into(), json!(count));
+                recent.insert(
+                    bucket.into(),
+                    json!(entities.iter().map(super::wiki::meta_view).collect::<Vec<_>>()),
+                );
+            }
+            let activity = repo
+                .visible_profile_activity(actor, user.id)
+                .await?
+                .iter()
+                .map(|row| {
+                    json!({"user":profile, "loggable":super::wiki::meta_view(&row.target),
+                    "event":row.event,"created_at_absolute":row.happened_at.map(|t|t.to_string()),
+                    "created_at_relative":row.happened_at.map(|t|t.date().to_string())})
+                })
+                .collect::<Vec<_>>();
             req.render(
                 "users.profile",
-                json!({"user":user_view(&user,&[]),"activity":[],
-                "asset_counts":{"books":0,"chapters":0,"pages":0,"shelves":0},
-                "recently_created":{"books":[],"chapters":[],"pages":[],"shelves":[]}}),
+                json!({"user":profile, "activity":activity,
+                "asset_counts":counts,"recently_created":recent}),
             )
         }
         _ => Err(missing()),

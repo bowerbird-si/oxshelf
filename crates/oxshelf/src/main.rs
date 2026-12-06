@@ -28,6 +28,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = oxshelf::WebApp::new(config, database, services, root)?;
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("OxShelf listening on {}", listener.local_addr()?);
-    axum::serve(listener, oxshelf::web_router(app)).await?;
+    axum::serve(
+        listener,
+        oxshelf::web_router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

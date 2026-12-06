@@ -9,7 +9,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width">
     <meta name="token" content="{{ php::echo(csrf_token()) }}">
-    <meta name="base-url" content="{{ php::echo(url(context('app_url'), '/')) }}">
+    <meta name="base-url" content="{{ php::echo(context('base_url')) }}">
     <meta name="theme-color" content="{{php::echo(if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { setting(context('settings'), 'app-color-dark') } else { setting(context('settings'), 'app-color') })}}"/>
 
     <!-- Social Cards Meta -->

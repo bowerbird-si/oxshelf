@@ -140,13 +140,36 @@ impl<'a> SettingsRepo<'a> {
         .await
     }
 
+    /// Reads the effective signup role. An explicit zero suppresses the legacy default.
+    ///
+    /// ```no_run
+    /// # async fn read(repo: &oxshelf_core::repository::Repository) -> sqlx::Result<()> {
+    /// let role = oxshelf_core::settings::SettingsRepo::new(repo).effective_registration_role_id().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn effective_registration_role_id(&self) -> sqlx::Result<Option<u32>> {
+        Ok(self
+            .registration_roles_on(&mut *self.0.pool.acquire().await?, false)
+            .await?
+            .effective)
+    }
+
     // Lock both keys so registration and role deletion see the same precedence and references.
     pub(crate) async fn registration_roles(
         &self,
         db: &mut MySqlConnection,
     ) -> sqlx::Result<RegistrationRoles> {
-        let primary = self.read_on(db, REGISTRATION_ROLE, true).await?;
-        let default = self.read_on(db, REGISTRATION_DEFAULT_ROLE, true).await?;
+        self.registration_roles_on(db, true).await
+    }
+
+    async fn registration_roles_on(
+        &self,
+        db: &mut MySqlConnection,
+        lock: bool,
+    ) -> sqlx::Result<RegistrationRoles> {
+        let primary = self.read_on(db, REGISTRATION_ROLE, lock).await?;
+        let default = self.read_on(db, REGISTRATION_DEFAULT_ROLE, lock).await?;
         let role_id = |row: Setting| {
             integer(&coerce(&row.value, &row.value_type, Value::Null))
                 .and_then(|n| u32::try_from(n).ok())

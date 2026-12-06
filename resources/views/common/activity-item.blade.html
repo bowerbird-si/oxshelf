@@ -14,7 +14,7 @@
         {{ php::echo(trans('common.deleted_user')) }}
     @endif
 
-    {{ php::echo(activity.text) }}
+    {{ php::echo(activity.text ?? trans(format('activities.{}', php::strval(activity.event)))) }}
 
     @if(php::boolval(activity.loggable) && php::is_null(activity.loggable.deleted_at))
         <a href="{{ php::echo(entity_url(context('app_url'), activity.loggable)) }}">{{ php::echo(activity.loggable.name) }}</a>

@@ -2,7 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
-    auth::UserContext,
+    auth::{AccountToken, UserContext},
     entities::SlugGenerator,
     models::User,
     permissions::{JointPermissionBuilder, Permission},
@@ -31,9 +31,27 @@ pub struct UserInput<'a> {
     pub role_ids: &'a [u32],
 }
 
-fn validate(input: &UserInput<'_>) -> DomainResult<()> {
-    let name = input.name.trim();
-    let email = input.email.trim();
+/// Changes an account without implicitly replacing its roles.
+///
+/// ```
+/// use oxshelf_core::users::UpdateUserInput;
+/// let edit = UpdateUserInput { name: "Example", email: "example@example.test", password: None, roles: None };
+/// assert!(edit.roles.is_none());
+/// ```
+pub struct UpdateUserInput<'a> {
+    /// Display name.
+    pub name: &'a str,
+    /// Unique email address.
+    pub email: &'a str,
+    /// Replacement password, if supplied.
+    pub password: Option<&'a str>,
+    /// Complete replacement, or none to preserve all memberships.
+    pub roles: Option<Vec<u32>>,
+}
+
+fn validate(name: &str, email: &str) -> DomainResult<()> {
+    let name = name.trim();
+    let email = email.trim();
     if name.is_empty() || name.chars().count() > 191 {
         return Err(DomainError::Invalid("invalid account name"));
     }
@@ -62,7 +80,36 @@ impl Repository {
 
     /// Creates an account with the supplied memberships.
     pub async fn create_user(&self, actor: &UserContext, input: &UserInput<'_>) -> DomainResult<User> {
+        Ok(self.create_user_inner(actor, input, false).await?.0)
+    }
+
+    /// Creates a pending account and its initial invitation in the same transaction.
+    ///
+    /// ```no_run
+    /// # async fn invite(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, input: &oxshelf_core::users::UserInput<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let (user, token) = repo.create_invited_user(actor, input).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_invited_user(
+        &self,
+        actor: &UserContext,
+        input: &UserInput<'_>,
+    ) -> DomainResult<(User, String)> {
+        let (user, token) = self.create_user_inner(actor, input, true).await?;
+        Ok((user, token.ok_or(DomainError::NotFound)?))
+    }
+
+    async fn create_user_inner(
+        &self,
+        actor: &UserContext,
+        input: &UserInput<'_>,
+        invite: bool,
+    ) -> DomainResult<(User, Option<String>)> {
         actor.require(Permission::UsersManage)?;
+        if invite && input.password.is_some() {
+            return Err(DomainError::Invalid("invited accounts cannot have a password"));
+        }
         self.authorize_roles(actor, input.role_ids).await?;
         let hash = match input.password {
             Some(password) => self.hash_in_background(password).await?,
@@ -73,8 +120,17 @@ impl Repository {
         let id = self
             .insert_user(&mut tx, input, &hash, input.password.is_some())
             .await?;
+        let token = if invite {
+            Some(
+                self.issue_account_token(&mut tx, id, AccountToken::Invite)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let user = self.lock_account(&mut tx, id).await?;
         tx.commit().await?;
-        self.user(id).await?.ok_or(DomainError::NotFound)
+        Ok((user, token))
     }
 
     pub(crate) async fn insert_user(
@@ -84,7 +140,7 @@ impl Repository {
         hash: &str,
         confirmed: bool,
     ) -> DomainResult<u32> {
-        validate(input)?;
+        validate(input.name, input.email)?;
         let users = self.prefix.table("users");
         let slug = SlugGenerator(self).user_slug(db, input.name, None).await?;
         let result = sqlx::query(AssertSqlSafe(format!("INSERT INTO {users} (name,email,slug,password,email_confirmed,external_auth_id,created_at,updated_at) VALUES (?,?,?,?,?,?,NOW(),NOW())")))
@@ -100,11 +156,15 @@ impl Repository {
         &self,
         actor: &UserContext,
         id: u32,
-        input: &UserInput<'_>,
+        input: &UpdateUserInput<'_>,
     ) -> DomainResult<User> {
         actor.require(Permission::UsersManage)?;
-        self.authorize_roles(actor, input.role_ids).await?;
-        validate(input)?;
+        let roles = input.roles.as_deref();
+        if let Some(roles) = roles {
+            actor.require(Permission::UserRolesManage)?;
+            self.authorize_roles(actor, roles).await?;
+        }
+        validate(input.name, input.email)?;
         let hash = match input.password {
             Some(password) => Some(self.hash_in_background(password).await?),
             None => None,
@@ -112,7 +172,7 @@ impl Repository {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let user = self.lock_account(&mut tx, id).await?;
-        self.guard_admin(&mut tx, id, Some(input.role_ids), actor).await?;
+        self.guard_admin(&mut tx, id, roles, actor).await?;
         let users = self.prefix.table("users");
         let slug = if user.name != input.name.trim() {
             SlugGenerator(self)
@@ -121,15 +181,17 @@ impl Repository {
         } else {
             user.slug
         };
-        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),updated_at=NOW() WHERE id=?")))
-            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(id).execute(&mut *tx).await?;
+        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),remember_token=IF(?,NULL,remember_token),updated_at=NOW() WHERE id=?")))
+            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(input.password.is_some()).bind(id).execute(&mut *tx).await?;
         let email_changed = user.email != input.email.trim();
-        if email_changed {
+        if email_changed || input.password.is_some() {
             let resets = self.prefix.table("password_resets");
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
-                .bind(user.email)
+                .bind(&user.email)
                 .execute(&mut *tx)
                 .await?;
+        }
+        if email_changed {
             let confirmations = self.prefix.table("email_confirmations");
             sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {confirmations} WHERE user_id=?"
@@ -141,7 +203,9 @@ impl Repository {
         if email_changed || input.password.is_some() {
             self.clear_invites(&mut tx, id).await?;
         }
-        self.sync_user_roles(&mut tx, id, input.role_ids).await?;
+        if let Some(roles) = roles {
+            self.sync_user_roles(&mut tx, id, roles).await?;
+        }
         tx.commit().await?;
         self.user(id).await?.ok_or(DomainError::NotFound)
     }
@@ -376,12 +440,7 @@ impl Repository {
             .filter(|_| actor.has(Permission::UsersManage))
             .unwrap_or(&user.email)
             .trim();
-        validate(&UserInput {
-            name,
-            email,
-            password: None,
-            role_ids: &[],
-        })?;
+        validate(name, email)?;
         let slug = if name.trim() != user.name {
             SlugGenerator(self)
                 .user_slug(&mut tx, name, Some(user.id))

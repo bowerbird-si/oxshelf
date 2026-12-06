@@ -304,7 +304,7 @@ pub struct ContainerInput<'a> {
     pub name: &'a str,
     /// Rich description.
     pub description_html: &'a str,
-    /// Default page template, if any.
+    /// Default page template. Omit to preserve on update, or supply zero to clear.
     pub default_template_id: Option<u64>,
     /// Optional cover image.
     pub image_id: Option<u32>,
@@ -332,6 +332,70 @@ pub enum BookContent {
 pub struct BookContents {
     /// Root items ordered by priority.
     pub items: Vec<BookContent>,
+}
+
+/// A visible listing entry with a bounded plain-text excerpt, but no rich body.
+///
+/// ```
+/// # fn label(row: &oxshelf_core::entities::EntityMeta) -> &str {
+/// &row.entity.name
+/// # }
+/// ```
+#[derive(FromRow)]
+pub struct EntityMeta {
+    /// Identity, hierarchy and timestamps.
+    #[sqlx(flatten)]
+    pub entity: Entity,
+    /// Parent book slug for child links.
+    pub book_slug: Option<String>,
+    /// Unpublished state for navigation.
+    pub draft: bool,
+    /// SQL-truncated plain text for list views.
+    pub excerpt: String,
+}
+
+/// Allowlisted sort columns for visible entity listings.
+///
+/// ```
+/// use oxshelf_core::entities::ListingSort;
+/// let sort = ListingSort::Updated;
+/// ```
+#[derive(Clone, Copy)]
+pub enum ListingSort {
+    /// Display name.
+    Name,
+    /// Creation time.
+    Created,
+    /// Last update time.
+    Updated,
+}
+
+impl ListingSort {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Name => "e.name",
+            Self::Created => "e.created_at",
+            Self::Updated => "e.updated_at",
+        }
+    }
+}
+
+/// A recent activity attached to an entity that the viewer can open.
+///
+/// ```
+/// # fn event(row: &oxshelf_core::entities::VisibleActivity) -> &str {
+/// &row.event
+/// # }
+/// ```
+#[derive(FromRow)]
+pub struct VisibleActivity {
+    /// Entity metadata, without its body.
+    #[sqlx(flatten)]
+    pub target: EntityMeta,
+    /// Translation key for the event.
+    pub event: String,
+    /// Time of the event.
+    pub happened_at: Option<time::OffsetDateTime>,
 }
 
 /// A page with the current slug of its containing book.
@@ -486,6 +550,144 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    fn metadata_from(&self, select: &str, activity: bool) -> QueryBuilder<MySql> {
+        let entities = self.prefix.table("entities");
+        let pages = self.prefix.table("entity_page_data");
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT {select} FROM {entities} e LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL"
+        ));
+        if activity {
+            let log = self.prefix.table("activities");
+            query.push(format!(
+                " JOIN {log} a ON a.loggable_id=e.id AND a.loggable_type=e.type"
+            ));
+        }
+        query.push(" WHERE e.deleted_at IS NULL");
+        query
+    }
+
+    /// Lists one SQL-sorted page of published entities without their full bodies.
+    ///
+    /// ```no_run
+    /// # async fn read(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::{entities::ListingSort, models::EntityType};
+    /// let page = repo.visible_entities_page(actor, EntityType::Book, (ListingSort::Name, false), 25, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_entities_page(
+        &self,
+        actor: &UserContext,
+        kind: EntityType,
+        sort: (ListingSort, bool),
+        limit: u32,
+        offset: u64,
+    ) -> DomainResult<Vec<EntityMeta>> {
+        let containers = self.prefix.table("entity_container_data");
+        let select = format!(
+            "e.*,b.slug AS book_slug,FALSE AS draft,COALESCE(LEFT(p.text,140),(SELECT LEFT(c.description,140) FROM {containers} c WHERE c.entity_id=e.id AND c.entity_type=e.type),'') AS excerpt"
+        );
+        let mut query = self.metadata_from(&select, false);
+        query
+            .push(" AND e.type=")
+            .push_bind(kind.as_str())
+            .push(" AND (e.type<>'page' OR p.draft=0)");
+        PermissionApplicator::new(self, actor).restrict_navigation_sql(&mut query);
+        query
+            .push(" ORDER BY ")
+            .push(sort.0.column())
+            .push(if sort.1 { " DESC" } else { " ASC" })
+            .push(",e.id ASC LIMIT ")
+            .push_bind(limit.min(101))
+            .push(" OFFSET ")
+            .push_bind(offset);
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Lists visible navigation nodes in tree order without fetching page or chapter bodies.
+    ///
+    /// ```no_run
+    /// # async fn read(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let nodes = repo.visible_book_tree_meta(actor, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_book_tree_meta(
+        &self,
+        actor: &UserContext,
+        book: u64,
+    ) -> DomainResult<Vec<EntityMeta>> {
+        let mut query = self.metadata_from(
+            "e.*,b.slug AS book_slug,COALESCE(p.draft,0) AS draft,'' AS excerpt",
+            false,
+        );
+        query
+            .push(" AND e.type IN ('chapter','page') AND e.book_id=")
+            .push_bind(book);
+        let access = PermissionApplicator::new(self, actor);
+        access.restrict_navigation_sql(&mut query);
+        access.restrict_drafts_sql(&mut query);
+        query.push(" ORDER BY draft DESC,e.priority,e.id");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Counts and lists recent published content created by a profile user, scoped to the viewer.
+    ///
+    /// ```no_run
+    /// # async fn read(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::models::EntityType;
+    /// let (count, recent) = repo.visible_profile_content(actor, 1, EntityType::Page).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_profile_content(
+        &self,
+        actor: &UserContext,
+        creator: u32,
+        kind: EntityType,
+    ) -> DomainResult<(i64, Vec<EntityMeta>)> {
+        let scope = |query: &mut QueryBuilder<MySql>| {
+            query
+                .push(" AND e.created_by=")
+                .push_bind(creator)
+                .push(" AND e.type=")
+                .push_bind(kind.as_str())
+                .push(" AND (e.type<>'page' OR p.draft=0)");
+            PermissionApplicator::new(self, actor).restrict_navigation_sql(query);
+        };
+        let mut count = self.metadata_from("COUNT(*)", false);
+        scope(&mut count);
+        let count = count.build_query_scalar().fetch_one(&self.pool).await?;
+        let mut rows = self.metadata_from("e.*,b.slug AS book_slug,FALSE AS draft,'' AS excerpt", false);
+        scope(&mut rows);
+        rows.push(" ORDER BY e.created_at DESC,e.id DESC LIMIT 10");
+        Ok((count, rows.build_query_as().fetch_all(&self.pool).await?))
+    }
+
+    /// Lists recent visible entity activity, excluding non-entity events and draft pages.
+    ///
+    /// ```no_run
+    /// # async fn read(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let activity = repo.visible_profile_activity(actor, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_profile_activity(
+        &self,
+        actor: &UserContext,
+        user: u32,
+    ) -> DomainResult<Vec<VisibleActivity>> {
+        let mut query = self.metadata_from(
+            "e.*,b.slug AS book_slug,FALSE AS draft,'' AS excerpt,a.type AS event,a.created_at AS happened_at", true);
+        query
+            .push(" AND a.user_id=")
+            .push_bind(user)
+            .push(" AND (e.type<>'page' OR p.draft=0)");
+        PermissionApplicator::new(self, actor).restrict_navigation_sql(&mut query);
+        query.push(" ORDER BY a.created_at DESC,a.id DESC LIMIT 20");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
     /// Loads a visible shelf with its description and metadata.
     pub async fn visible_shelf(&self, actor: &UserContext, id: u64) -> DomainResult<Option<Shelf>> {
         self.visible_container(actor, EntityKey::new(id, EntityType::Shelf))
@@ -524,15 +726,23 @@ impl Repository {
 
     /// Loads a non-deleted, visible page and its content.
     pub async fn visible_page(&self, actor: &UserContext, id: u64) -> DomainResult<Option<Page>> {
-        Ok(self.page_link_query(actor, id).await?.map(|link| link.page))
+        Ok(self
+            .page_link_query(actor, id, false)
+            .await?
+            .map(|link| link.page))
     }
 
     /// Resolves `/link/{id}` without exposing deleted pages or other users' drafts.
     pub async fn resolve_link(&self, actor: &UserContext, id: u64) -> DomainResult<Option<PageLink>> {
-        self.page_link_query(actor, id).await
+        self.page_link_query(actor, id, true).await
     }
 
-    async fn page_link_query(&self, actor: &UserContext, id: u64) -> DomainResult<Option<PageLink>> {
+    async fn page_link_query(
+        &self,
+        actor: &UserContext,
+        id: u64,
+        require_book: bool,
+    ) -> DomainResult<Option<PageLink>> {
         #[derive(sqlx::FromRow)]
         struct LinkRow {
             #[sqlx(flatten)]
@@ -552,6 +762,9 @@ impl Repository {
             .push(" AND e.deleted_at IS NULL");
         let access = PermissionApplicator::new(self, actor);
         access.restrict_entity_sql(&mut q);
+        if require_book {
+            access.restrict_book_sql(&mut q);
+        }
         access.restrict_drafts_sql(&mut q);
         Ok(q.build_query_as::<LinkRow>()
             .fetch_optional(&self.pool)
@@ -565,7 +778,28 @@ impl Repository {
     /// Creates a shelf owned by the actor.
     pub async fn create_shelf(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Shelf> {
         let id = self
-            .create_container(actor, EntityType::Shelf, None, input)
+            .create_container(actor, EntityType::Shelf, None, input, None)
+            .await?;
+        self.shelf(id).await?.ok_or(DomainError::NotFound)
+    }
+
+    /// Creates a shelf and sets its ordered books atomically.
+    ///
+    /// ```no_run
+    /// # async fn create(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let input = oxshelf_core::entities::ContainerInput { name: "Shelf", ..Default::default() };
+    /// let shelf = repo.create_shelf_with_books(actor, &input, &[1, 2]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_shelf_with_books(
+        &self,
+        actor: &UserContext,
+        input: &ContainerInput<'_>,
+        books: &[u64],
+    ) -> DomainResult<Shelf> {
+        let id = self
+            .create_container(actor, EntityType::Shelf, None, input, Some(books))
             .await?;
         self.shelf(id).await?.ok_or(DomainError::NotFound)
     }
@@ -573,7 +807,7 @@ impl Repository {
     /// Creates a book owned by the actor.
     pub async fn create_book(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Book> {
         let id = self
-            .create_container(actor, EntityType::Book, None, input)
+            .create_container(actor, EntityType::Book, None, input, None)
             .await?;
         self.book(id).await?.ok_or(DomainError::NotFound)
     }
@@ -586,7 +820,7 @@ impl Repository {
         input: &ContainerInput<'_>,
     ) -> DomainResult<Chapter> {
         let id = self
-            .create_container(actor, EntityType::Chapter, Some(book), input)
+            .create_container(actor, EntityType::Chapter, Some(book), input, None)
             .await?;
         self.chapter(id).await?.ok_or(DomainError::NotFound)
     }
@@ -597,6 +831,7 @@ impl Repository {
         kind: EntityType,
         book: Option<u64>,
         input: &ContainerInput<'_>,
+        books: Option<&[u64]>,
     ) -> DomainResult<u64> {
         validate_name(input.name)?;
         let mut tx = self.pool.begin().await?;
@@ -637,6 +872,9 @@ impl Repository {
             .await?;
         self.record_activity(&mut tx, actor.id(), event(kind, true), key, "")
             .await?;
+        if let Some(books) = books {
+            self.edit_memberships_on(&mut tx, actor, id, books, false).await?;
+        }
         tx.commit().await?;
         Ok(id)
     }
@@ -647,6 +885,36 @@ impl Repository {
         actor: &UserContext,
         key: EntityKey,
         input: &ContainerInput<'_>,
+    ) -> DomainResult<Entity> {
+        self.update_container_inner(actor, key, input, None).await
+    }
+
+    /// Updates shelf metadata and, when supplied, its ordered membership in one transaction.
+    ///
+    /// ```no_run
+    /// # async fn rename(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let input = oxshelf_core::entities::ContainerInput { name: "Renamed", ..Default::default() };
+    /// repo.update_shelf(actor, 10, &input, Some(&[1, 2])).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_shelf(
+        &self,
+        actor: &UserContext,
+        id: u64,
+        input: &ContainerInput<'_>,
+        books: Option<&[u64]>,
+    ) -> DomainResult<Entity> {
+        self.update_container_inner(actor, EntityKey::new(id, EntityType::Shelf), input, books)
+            .await
+    }
+
+    async fn update_container_inner(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+        input: &ContainerInput<'_>,
+        books: Option<&[u64]>,
     ) -> DomainResult<Entity> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
@@ -673,6 +941,10 @@ impl Repository {
         .await?;
         self.record_activity(&mut tx, actor.id(), event(key.kind, false), key, "")
             .await?;
+        if let Some(books) = books {
+            self.edit_memberships_on(&mut tx, actor, key.id, books, false)
+                .await?;
+        }
         let row = self.lock_entity(&mut tx, key).await?;
         tx.commit().await?;
         Ok(row)
@@ -687,7 +959,7 @@ impl Repository {
     ) -> DomainResult<()> {
         let data = self.prefix.table("entity_container_data");
         let (text, html) = self.content.prepare(input.description_html)?;
-        if let Some(template) = input.default_template_id {
+        if let Some(template) = input.default_template_id.filter(|id| *id != 0) {
             let entities = self.prefix.table("entities");
             let pages = self.prefix.table("entity_page_data");
             let mut query = QueryBuilder::<MySql>::new(format!(
@@ -713,8 +985,8 @@ impl Repository {
                 ));
             }
         }
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=VALUES(default_template_id),image_id=VALUES(image_id),sort_rule_id=VALUES(sort_rule_id)")))
-            .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(input.default_template_id).bind(input.image_id).bind(input.sort_rule_id)
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=IF(?,VALUES(default_template_id),default_template_id),image_id=COALESCE(VALUES(image_id),image_id),sort_rule_id=COALESCE(VALUES(sort_rule_id),sort_rule_id)")))
+            .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(input.default_template_id.filter(|id| *id != 0)).bind(input.image_id).bind(input.sort_rule_id).bind(input.default_template_id.is_some())
             .execute(db).await?;
         Ok(())
     }
@@ -926,6 +1198,21 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.require(&mut tx, &row, Permission::View).await?;
         access.require(&mut tx, &row, Permission::Update).await?;
+        self.edit_memberships_on(&mut tx, actor, shelf, books, append)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn edit_memberships_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        shelf: u64,
+        books: &[u64],
+        append: bool,
+    ) -> DomainResult<()> {
+        let access = PermissionApplicator::new(self, actor);
         let membership = self.prefix.table("bookshelves_books");
         let entities = self.prefix.table("entities");
         let mut q = QueryBuilder::<MySql>::new(format!(
@@ -936,7 +1223,13 @@ impl Repository {
             .push_bind(shelf)
             .push(" AND e.deleted_at IS NULL");
         access.restrict_entity_sql(&mut q);
-        let visible: Vec<u64> = q.build_query_scalar().fetch_all(&mut *tx).await?;
+        q.push(" ORDER BY m.`order`,m.book_id");
+        let visible: Vec<u64> = q.build_query_scalar().fetch_all(&mut *db).await?;
+        let mut seen = HashSet::new();
+        let books: Vec<_> = books.iter().copied().filter(|id| seen.insert(*id)).collect();
+        if !append && visible == books {
+            return Ok(());
+        }
         if !append {
             for id in visible {
                 sqlx::query(AssertSqlSafe(format!(
@@ -944,7 +1237,7 @@ impl Repository {
                 )))
                 .bind(shelf)
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut *db)
                 .await?;
             }
         }
@@ -952,21 +1245,45 @@ impl Repository {
             "SELECT MAX(`order`) FROM {membership} WHERE bookshelf_id=?"
         )))
         .bind(shelf)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *db)
         .await?;
         let mut order = max.map_or(0, |n| n.saturating_add(1));
-        let mut seen = HashSet::new();
-        for &id in books.iter().filter(|id| seen.insert(**id)) {
-            let book = self
-                .lock_entity(&mut tx, EntityKey::new(id, EntityType::Book))
-                .await?;
-            access.require(&mut tx, &book, Permission::View).await?;
+        for id in books {
+            let book = self.lock_entity(db, EntityKey::new(id, EntityType::Book)).await?;
+            access.require(db, &book, Permission::View).await?;
             sqlx::query(AssertSqlSafe(format!("INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?) ON DUPLICATE KEY UPDATE book_id=VALUES(book_id)")))
-                .bind(shelf).bind(id).bind(order).execute(&mut *tx).await?;
+                .bind(shelf).bind(id).bind(order).execute(&mut *db).await?;
             order = order.saturating_add(1);
         }
-        tx.commit().await?;
         Ok(())
+    }
+
+    /// Lists ordered shelf members as metadata and bounded plain-text excerpts.
+    ///
+    /// ```no_run
+    /// # async fn read(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let books = repo.shelf_books_meta(actor, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn shelf_books_meta(&self, actor: &UserContext, shelf: u64) -> DomainResult<Vec<EntityMeta>> {
+        if self
+            .visible_entity(actor, EntityKey::new(shelf, EntityType::Shelf))
+            .await?
+            .is_none()
+        {
+            return Err(DomainError::NotFound);
+        }
+        let membership = self.prefix.table("bookshelves_books");
+        let entities = self.prefix.table("entities");
+        let containers = self.prefix.table("entity_container_data");
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT e.*,NULL AS book_slug,FALSE AS draft,LEFT(c.description,140) AS excerpt FROM {membership} m JOIN {entities} e ON e.id=m.book_id AND e.type='book' JOIN {containers} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.deleted_at IS NULL AND m.bookshelf_id="
+        ));
+        query.push_bind(shelf);
+        PermissionApplicator::new(self, actor).restrict_entity_sql(&mut query);
+        query.push(" ORDER BY m.`order`,m.book_id");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
     /// Lists the visible books in shelf order.

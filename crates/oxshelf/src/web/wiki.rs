@@ -1,10 +1,10 @@
 use super::*;
 use EntityType::{Book, Chapter, Page as PageKind, Shelf};
 use oxshelf_core::{
-    entities::{BookContent, ContainerInput, SlugHistory},
+    entities::{ContainerInput, EntityMeta, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
-    revisions::{PageInput, Revision, SavedDraft},
+    revisions::{PageInput, RevisionMeta, SavedDraft},
     trash::TrashCan,
 };
 
@@ -67,6 +67,9 @@ fn entity_view(entity: &Entity, book_slug: &str, draft: bool) -> Value {
         "id": entity.key.id, "type": entity.key.kind.as_str(), "name": entity.name,
         "slug": entity.slug, "url": url(entity, book_slug, draft), "book_id": entity.book_id,
         "chapter_id": entity.chapter_id, "draft": draft, "tags": [], "attachments": [], "is_favourite":false,
+        "created_at": {"timestamp":entity.created_at.map(|time|time.unix_timestamp())},
+        "updated_at": {"timestamp":entity.updated_at.map(|time|time.unix_timestamp())},
+        "deleted_at": entity.deleted_at.map(|time|time.to_string()),
         "created_at_absolute": entity.created_at.map(|time|time.to_string()),
         "updated_at_absolute": entity.updated_at.map(|time|time.to_string()),
         "created_at_relative":"", "updated_at_relative":"", "created_by":null, "updated_by":null, "owned_by":null
@@ -116,11 +119,7 @@ fn container_input(fields: &Fields) -> ContainerInput<'_> {
         description_html: fields
             .get("description_html")
             .unwrap_or_else(|| fields.text("description")),
-        default_template_id: fields
-            .text("default_template_id")
-            .parse()
-            .ok()
-            .filter(|id| *id != 0),
+        default_template_id: fields.text("default_template_id").parse().ok(),
         ..Default::default()
     }
 }
@@ -262,30 +261,49 @@ async fn page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
     Ok(view)
 }
 
+pub(super) fn meta_view(row: &EntityMeta) -> Value {
+    let mut view = entity_view(
+        &row.entity,
+        row.book_slug.as_deref().unwrap_or_default(),
+        row.draft,
+    );
+    view["excerpt"] = json!(row.excerpt);
+    view
+}
+
 async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
-    let contents = req
+    let nodes = req
         .app
         .repo
-        .book_contents(req.actor()?, book.key.id, !req.actor()?.is_guest())
+        .visible_book_tree_meta(req.actor()?, book.key.id)
         .await?;
-    contents
-        .items
+    let chapter_ids: std::collections::HashSet<_> = nodes
+        .iter()
+        .filter(|row| row.entity.key.kind == Chapter)
+        .map(|row| row.entity.key.id)
+        .collect();
+    let mut nested = std::collections::HashMap::<u64, Vec<Value>>::new();
+    let mut root = Vec::new();
+    for row in &nodes {
+        if row.entity.key.kind == PageKind
+            && let Some(chapter) = row.entity.chapter_id.filter(|id| chapter_ids.contains(id))
+        {
+            nested.entry(chapter).or_default().push(meta_view(row));
+        } else {
+            root.push(row);
+        }
+    }
+    Ok(root
         .into_iter()
-        .map(|item| match item {
-            BookContent::Page(page) => page_view(&page, &book.slug),
-            BookContent::Chapter(chapter) => {
-                let mut view = entity_view(&chapter.chapter.entity, &book.slug, false);
-                let children = chapter
-                    .pages
-                    .iter()
-                    .map(|p| page_view(p, &book.slug))
-                    .collect::<Result<Vec<_>>>()?;
-                view["visible_pages"] = json!(children);
+        .map(|row| {
+            let mut view = meta_view(row);
+            if row.entity.key.kind == Chapter {
+                view["visible_pages"] = json!(nested.remove(&row.entity.key.id).unwrap_or_default());
                 view["book"] = entity_view(book, "", false);
-                Ok(view)
             }
+            view
         })
-        .collect()
+        .collect())
 }
 
 fn sidebar(location: &str, current: &Value, book: &Value, tree: &[Value]) -> Value {
@@ -303,37 +321,99 @@ pub(super) fn list_sort(ty: &str) -> Value {
     json!({"search":"","sort_control":{"type":ty,"sort":"name","order":"asc","options":{"name":"Name","updated_at":"Updated"},"use_query":true}})
 }
 
-async fn listed(req: &WebRequest<'_>, kind: EntityType) -> Result<Vec<Value>> {
-    let mut rows = req.app.repo.list_visible_entities(req.actor()?, kind).await?;
-    if kind == PageKind {
-        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
-    } else {
-        rows.sort_by_cached_key(|row| row.name.to_lowercase());
+const PAGE_SIZE: u32 = 25;
+
+fn page_number(req: &WebRequest<'_>) -> u64 {
+    req.query
+        .text("page")
+        .parse::<u64>()
+        .unwrap_or(1)
+        .clamp(1, 1_000_000)
+}
+
+fn sort(req: &WebRequest<'_>, kind: EntityType) -> (ListingSort, bool, &'static str, &'static str) {
+    let (column, field) = match req.query.text("sort") {
+        "updated_at" => (ListingSort::Updated, "updated_at"),
+        "created_at" => (ListingSort::Created, "created_at"),
+        "name" => (ListingSort::Name, "name"),
+        _ if kind == PageKind => (ListingSort::Updated, "updated_at"),
+        _ => (ListingSort::Name, "name"),
+    };
+    let descending = match req.query.text("order") {
+        "asc" => false,
+        "desc" => true,
+        _ => kind == PageKind,
+    };
+    (column, descending, field, if descending { "desc" } else { "asc" })
+}
+
+fn listing_options(req: &WebRequest<'_>, kind: EntityType) -> Value {
+    let (_, _, field, order) = sort(req, kind);
+    let mut view = list_sort(bucket(kind));
+    view["sort_control"]["sort"] = json!(field);
+    view["sort_control"]["order"] = json!(order);
+    view["sort_control"]["options"]["created_at"] = json!("Created");
+    view
+}
+
+fn pagination(req: &WebRequest<'_>, more: bool) -> Value {
+    let current = page_number(req);
+    if current == 1 && !more {
+        return json!({});
     }
-    let mut values = Vec::new();
-    for row in rows.into_iter().take(100) {
-        let value = match kind {
-            Book => match req.app.repo.visible_book(req.actor()?, row.key.id).await? {
-                Some(book) => container_view(&row, "", &book.data)?,
-                None => continue,
-            },
-            Shelf => match req.app.repo.visible_shelf(req.actor()?, row.key.id).await? {
-                Some(shelf) => container_view(&row, "", &shelf.data)?,
-                None => continue,
-            },
-            PageKind => match req.app.repo.visible_page(req.actor()?, row.key.id).await? {
-                Some(page) if !page.draft => match page_data(req, &page).await {
-                    Ok(value) => value,
-                    Err(Failure::Status(StatusCode::NOT_FOUND)) => continue,
-                    Err(error) => return Err(error),
-                },
-                _ => continue,
-            },
-            Chapter => continue,
-        };
-        values.push(value);
-    }
-    Ok(values)
+    let path = req
+        .ctx
+        .current_url
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .strip_prefix(req.app.mount())
+        .unwrap_or("/");
+    let link = |page: u64| {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for key in ["sort", "order", "view"] {
+            if let Some(value) = req.query.get(key) {
+                query.append_pair(key, value);
+            }
+        }
+        query.append_pair("page", &page.to_string());
+        format!("{path}?{}", query.finish())
+    };
+    json!({"links":[{"label":current,"active":true}],
+           "previous":(current > 1).then(|| link(current - 1)),
+           "next":more.then(|| link(current + 1))})
+}
+
+async fn listed(req: &WebRequest<'_>, kind: EntityType) -> Result<(Vec<Value>, Value)> {
+    let (column, descending, _, _) = sort(req, kind);
+    let rows = req
+        .app
+        .repo
+        .visible_entities_page(
+            req.actor()?,
+            kind,
+            (column, descending),
+            PAGE_SIZE + 1,
+            (page_number(req) - 1) * u64::from(PAGE_SIZE),
+        )
+        .await?;
+    let pager = pagination(req, rows.len() > PAGE_SIZE as usize);
+    Ok((
+        rows.iter().take(PAGE_SIZE as usize).map(meta_view).collect(),
+        pager,
+    ))
+}
+
+async fn available_books(req: &WebRequest<'_>, attached: &[Value]) -> Result<Vec<Value>> {
+    let attached: std::collections::HashSet<_> =
+        attached.iter().filter_map(|row| row["id"].as_u64()).collect();
+    let mut books = req.app.repo.list_visible_entities(req.actor()?, Book).await?;
+    books.sort_by_cached_key(|book| book.name.to_lowercase());
+    Ok(books
+        .iter()
+        .filter(|book| !attached.contains(&book.key.id))
+        .map(|book| entity_view(book, "", false))
+        .collect())
 }
 
 async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
@@ -348,8 +428,8 @@ async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
             req.render("home.specific-page",json!({"custom_homepage":page_data(req,&page).await?,"home_view":"page"}))
         }
         _ => req.render("home.default", json!({"view_blocks":{"home-default:center":[
-            {"view":"home.parts.default-card-recently-viewed-or-recent-books","data":{"recents":listed(req, Book).await?}},
-            {"view":"home.parts.default-card-recently-updated-pages","data":{"recently_updated_pages":listed(req, PageKind).await?}}
+            {"view":"home.parts.default-card-recently-viewed-or-recent-books","data":{"recents":listed(req, Book).await?.0}},
+            {"view":"home.parts.default-card-recently-updated-pages","data":{"recently_updated_pages":listed(req, PageKind).await?.0}}
         ]}})),
     }
 }
@@ -367,14 +447,14 @@ async fn index(req: &WebRequest<'_>, kind: EntityType, home: bool) -> Result<Res
                 .and_then(Value::as_str)
         })
         .unwrap_or("list");
-    let values = listed(req, kind).await?;
+    let (values, pager) = listed(req, kind).await?;
     req.render(
         &if home {
             format!("home.{ty}")
         } else {
             format!("{ty}.index")
         },
-        json!({ty:values,"view":list_view,"list_options":list_sort(ty),"home_view":preference_type}),
+        json!({ty:values,format!("{ty}_pagination"):pager,"view":list_view,"list_options":listing_options(req,kind),"home_view":preference_type}),
     )
 }
 
@@ -402,7 +482,7 @@ async fn create_container(
         return req.render(
             &format!("{}.create", bucket(kind)),
             match kind {
-                Shelf => json!({"books":listed(req, Book).await?}),
+                Shelf => json!({"books":available_books(req, &[]).await?}),
                 Book => json!({"bookshelf":parent.map(|s| entity_view(s, "", false))}),
                 Chapter => json!({"book":parent.map(|s| entity_view(s, "", false))}),
                 PageKind => return Err(missing()),
@@ -416,11 +496,7 @@ async fn create_container(
     let row = match kind {
         Shelf => {
             let books = book_ids(&req.form)?;
-            let shelf = repo.create_shelf(actor, &data).await?;
-            if !books.is_empty() {
-                repo.sync_shelf_books(actor, shelf.entity.key.id, &books).await?;
-            }
-            shelf.entity
+            repo.create_shelf_with_books(actor, &data, &books).await?.entity
         }
         Book => {
             let book = repo.create_book(actor, &data).await?;
@@ -468,12 +544,13 @@ async fn show_container(
             } else {
                 None
             };
-            let updated = repo
-                .update_container(req.actor()?, row.key, &container_input(&req.form))
-                .await?;
-            if let Some(books) = books {
-                repo.sync_shelf_books(req.actor()?, row.key.id, &books).await?;
-            }
+            let input = container_input(&req.form);
+            let updated = if kind == Shelf {
+                repo.update_shelf(req.actor()?, row.key.id, &input, books.as_deref())
+                    .await?
+            } else {
+                repo.update_container(req.actor()?, row.key, &input).await?
+            };
             req.flash("success", "Saved successfully.");
             return Ok(req.redirect(&url(&updated, slug, false)));
         }
@@ -510,14 +587,19 @@ async fn show_container(
         Shelf => {
             let shelf = repo.visible_shelf(actor, row.key.id).await?.ok_or_else(missing)?;
             let books = repo
-                .shelf_books(actor, row.key.id)
+                .shelf_books_meta(actor, row.key.id)
                 .await?
-                .into_iter()
-                .map(|book| container_view(&book.entity, "", &book.data))
-                .collect::<Result<Vec<_>>>()?;
+                .iter()
+                .map(meta_view)
+                .collect::<Vec<_>>();
             let mut view = container_view(row, "", &shelf.data)?;
-            view["books"] = json!(books);
-            json!({"shelf":view,"books":books,"sorted_visible_shelf_books":books})
+            view["visible_books"] = json!(books);
+            let available = if action == ["edit"] {
+                available_books(req, &books).await?
+            } else {
+                Vec::new()
+            };
+            json!({"shelf":view,"books":available,"sorted_visible_shelf_books":books})
         }
         Book => {
             let book = repo.visible_book(actor, row.key.id).await?.ok_or_else(missing)?;
@@ -624,34 +706,69 @@ async fn create_page(
     let actor = req.actor()?;
     let parent = chapter.unwrap_or(book);
     let repo = &req.app.repo;
-    if guest && req.method == Method::POST {
-        let page = repo
-            .create_guest_page(actor, book.key.id, chapter.map(|e| e.key.id), &input(&req.form))
-            .await?;
-        return Ok(req.redirect(&format!("{}/edit", url(&page.entity, &book.slug, false))));
+    require(req, parent, Permission::PageCreate).await?;
+    if req.method == Method::POST {
+        let input = input(&req.form);
+        let chapter_id = chapter.map(|e| e.key.id);
+        let page = if guest {
+            repo.create_guest_page(actor, book.key.id, chapter_id, &input)
+                .await?
+        } else {
+            repo.create_page(actor, book.key.id, chapter_id, &input).await?
+        };
+        let path = url(&page.entity, &book.slug, false);
+        return Ok(req.redirect(&if guest { format!("{path}/edit") } else { path }));
     }
     if guest || !get(req) {
         return Err(method_not_allowed());
     }
-    require(req, parent, Permission::PageCreate).await?;
+    let mut parent_view = entity_view(parent, &book.slug, false);
+    let book_view = entity_view(book, "", false);
+    if chapter.is_some() {
+        parent_view["book"] = book_view.clone();
+    }
     if actor.is_guest() {
-        let mut parent = entity_view(parent, &book.slug, false);
-        if chapter.is_some() {
-            parent["book"] = entity_view(book, "", false);
-        }
-        return req.render("pages.guest-create", json!({"parent":parent}));
+        return req.render("pages.guest-create", json!({"parent":parent_view}));
     }
-    if req.method == Method::HEAD {
-        return Ok(StatusCode::OK.into_response());
-    }
-    let page = repo
-        .create_draft_page(actor, book.key.id, chapter.map(|e| e.key.id))
+    let (html, markdown) = repo
+        .page_template(actor, book.key.id, chapter.map(|row| row.key.id))
         .await?;
-    Ok(req.redirect(&url(&page.entity, &book.slug, true)))
+    let configured = req
+        .ctx
+        .settings
+        .get("app-editor")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let editor = editor(req, configured);
+    let path = format!("{}/create-page", url(parent, &book.slug, false));
+    let name = "New Page";
+    req.render(
+        "pages.edit",
+        json!({
+            "page":{"id":0,"type":"page","name":name,"html":html,"markdown":markdown,
+                    "parent":parent_view,"book":book_view,"url":path,"tags":[],"attachments":[],
+                "draft":true,"template":false},
+            "editor":editor,"is_draft":true,"is_new_page":true,"is_draft_revision":false,
+            "drafts_enabled":false,"image_types":[],"page_title":name,"changelog":""
+        }),
+    )
+}
+
+fn editor(req: &WebRequest<'_>, stored: &str) -> &'static str {
+    let requested = req
+        .query
+        .get("editor")
+        .filter(|_| req.actor().is_ok_and(|actor| actor.has(Permission::EditorChange)));
+    match requested.unwrap_or(stored) {
+        "markdown" | "markdown-clean" | "markdown-stable" => "markdown",
+        _ => "wysiwyg2024",
+    }
 }
 
 async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> {
-    require(req, &page.entity, Permission::Update).await?;
+    if !page.draft {
+        require(req, &page.entity, Permission::Update).await?;
+    }
     project_access(req, &page.entity).await?;
     let mut data = page_data(req, page).await?;
     let mut is_draft_revision = false;
@@ -664,14 +781,7 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
         data["markdown"] = json!(revision.markdown);
         is_draft_revision = true;
     }
-    let requested = req
-        .query
-        .get("editor")
-        .filter(|_| req.actor().is_ok_and(|actor| actor.has(Permission::EditorChange)));
-    let editor = match requested.unwrap_or(page.editor.as_str()) {
-        "markdown" | "markdown-clean" | "markdown-stable" => "markdown",
-        _ => "wysiwyg2024",
-    };
+    let editor = editor(req, &page.editor);
     req.render(
         "pages.edit",
         json!({"page":data,"editor":editor,"is_draft":page.draft,
@@ -689,7 +799,17 @@ async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]
         .filter(|page| page.draft && page.entity.book_id == Some(book.key.id))
         .ok_or_else(missing)?;
     match action {
-        [] if get(req) => render_edit(req, &page).await,
+        [] if get(req) => {
+            let parent = if let Some(chapter_id) = page.entity.chapter_id.filter(|id| *id != 0) {
+                repo.visible_entity(actor, EntityKey::new(chapter_id, Chapter))
+                    .await?
+                    .ok_or_else(missing)?
+            } else {
+                book.clone()
+            };
+            require(req, &parent, Permission::PageCreate).await?;
+            render_edit(req, &page).await
+        }
         [] if req.method == Method::POST => {
             let page = repo.publish_draft(actor, id, &input(&req.form)).await?;
             req.flash("success", "Page published.");
@@ -723,6 +843,7 @@ async fn parent_location(req: &WebRequest<'_>, page: &Page) -> Result<String> {
 async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response> {
     let repo = &req.app.repo;
     let actor = req.actor()?;
+    let link = repo.resolve_link(actor, id).await?.ok_or_else(missing)?;
     if save {
         if req.method != Method::PUT {
             return Err(method_not_allowed());
@@ -741,8 +862,7 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
     if !get(req) {
         return Err(method_not_allowed());
     }
-    let page = repo.visible_page(actor, id).await?.ok_or_else(missing)?;
-    Ok(Json(page_data(req, &page).await?).into_response())
+    Ok(Json(page_data(req, &link.page).await?).into_response())
 }
 
 async fn published(
@@ -752,6 +872,9 @@ async fn published(
     action: &[&str],
 ) -> Result<Response> {
     let repo = &req.app.repo;
+    if action == ["revisions"] && get(req) {
+        return revisions_index(req, row, book).await;
+    }
     let page = repo
         .visible_page(req.actor()?, row.key.id)
         .await?
@@ -800,19 +923,57 @@ async fn published(
     }
 }
 
-async fn rev_view(req: &WebRequest<'_>, row: &Revision, page: &Value, path: &str) -> Result<Value> {
+async fn rev_view(req: &WebRequest<'_>, row: &RevisionMeta, page: &Value, path: &str) -> Result<Value> {
     let author = match row.created_by {
         Some(id) => req.app.repo.user(id).await?,
         None => None,
     };
     Ok(json!({
         "id":row.id,"name":row.name,"type":"revision","page":page,"url":format!("{path}/revisions/{}",row.id),
-        "revision_number":row.revision_number,"is_markdown":!row.markdown.is_empty(),"summary":row.summary,
-        "html":ContentOptions::default().prepare(&row.html)?.1,"created_at_absolute":row.created_at.map(|time|time.to_string()),
+        "revision_number":row.revision_number,"is_markdown":row.is_markdown,"summary":row.summary,
+        "created_at_absolute":row.created_at.map(|time|time.to_string()),
         "created_at_relative":row.created_at.map(|time|time.date().to_string()),
         "updated_at_absolute":null,"updated_at_relative":null,"updated_by":null,"owned_by":null,
-        "created_by":author.map(|user|admin::user_view(&user,&[]))
+        "created_by":author.map(|user|admin::profile_view(&user))
     }))
+}
+
+async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) -> Result<Response> {
+    let repo = &req.app.repo;
+    let version = repo
+        .visible_revision_number(req.actor()?, row.key.id)
+        .await?
+        .ok_or_else(missing)?;
+    project_access(req, row).await?;
+    let path = url(row, &book.slug, false);
+    let mut page = entity_view(row, &book.slug, false);
+    page["book"] = entity_view(book, "", false);
+    page["chapter"] = Value::Null;
+    if let Some(id) = row.chapter_id.filter(|id| *id != 0)
+        && let Some(chapter) = repo
+            .visible_entity(req.actor()?, EntityKey::new(id, Chapter))
+            .await?
+    {
+        page["chapter"] = entity_view(&chapter, &book.slug, false);
+    }
+    page["revision_count"] = json!(version);
+    let rows = repo
+        .list_revisions_meta(
+            req.actor()?,
+            row.key.id,
+            PAGE_SIZE + 1,
+            (page_number(req) - 1) * u64::from(PAGE_SIZE),
+        )
+        .await?;
+    let pager = pagination(req, rows.len() > PAGE_SIZE as usize);
+    let mut values = Vec::new();
+    for row in rows.iter().take(PAGE_SIZE as usize) {
+        values.push(rev_view(req, row, &page, &path).await?);
+    }
+    req.render(
+        "pages.revisions",
+        json!({"page":page,"revisions":values,"revisions_pagination":pager}),
+    )
 }
 
 async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: &[&str]) -> Result<Response> {
@@ -827,31 +988,29 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
             repo.delete_revision(req.actor()?, id, number(revision)?).await?;
             Ok(req.redirect(&format!("{location}/revisions")))
         }
-        [] | [_] if get(req) => {
+        [revision] if get(req) => {
             project_access(req, &page.entity).await?;
-            let page_view = page_data(req, page).await?;
-            if let [revision] = tail {
-                let row = repo
-                    .get_revision(req.actor()?, id, number(revision)?)
-                    .await?
-                    .ok_or_else(missing)?;
-                let revision = rev_view(req, &row, &page_view, location).await?;
-                // This template uses the page-display partial for the historical body.
-                let mut display = page_view;
-                display["html"] = revision["html"].clone();
-                display["name"] = revision["name"].clone();
-                return req.render(
-                    "pages.revision",
-                    json!({"page":display,"revision":revision,"diff":false}),
-                );
-            }
-            let rows = repo.list_revisions(req.actor()?, id).await?;
-            let oldest = rows.last().map(|row| row.id);
-            let mut values = Vec::with_capacity(rows.len());
-            for row in &rows {
-                values.push(rev_view(req, row, &page_view, location).await?);
-            }
-            req.render("pages.revisions",json!({"page":page_view,"revisions":values,"oldest_revision_id":oldest,"list_options":list_sort("revisions")}))
+            let mut display = page_data(req, page).await?;
+            let row = repo
+                .get_revision(req.actor()?, id, number(revision)?)
+                .await?
+                .ok_or_else(missing)?;
+            let meta = RevisionMeta {
+                id: row.id,
+                name: row.name,
+                created_by: row.created_by,
+                created_at: row.created_at,
+                summary: row.summary,
+                revision_number: row.revision_number,
+                is_markdown: !row.markdown.is_empty(),
+            };
+            let revision = rev_view(req, &meta, &display, location).await?;
+            display["html"] = json!(ContentOptions::default().prepare(&row.html)?.1);
+            display["name"] = json!(meta.name);
+            req.render(
+                "pages.revision",
+                json!({"page":display,"revision":revision,"diff":false}),
+            )
         }
         _ => Err(method_not_allowed()),
     }
@@ -950,47 +1109,69 @@ async fn permissions(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Re
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
         [] | ["home"] if get(req) => home(req).await,
-        ["books"] if get(req) => index(req,Book,false).await,
-        ["shelves"] if get(req) => index(req,Shelf,false).await,
-        ["create-shelf"] if get(req) => create_container(req,Shelf,None).await,
-        ["create-book"] if get(req) => create_container(req,Book,None).await,
-        ["shelves"] if req.method == Method::POST => create_container(req,Shelf,None).await,
-        ["books"] if req.method == Method::POST => create_container(req,Book,None).await,
+        ["books"] if get(req) => index(req, Book, false).await,
+        ["shelves"] if get(req) => index(req, Shelf, false).await,
+        ["create-shelf"] if get(req) => create_container(req, Shelf, None).await,
+        ["create-book"] if get(req) => create_container(req, Book, None).await,
+        ["shelves"] if req.method == Method::POST => create_container(req, Shelf, None).await,
+        ["books"] if req.method == Method::POST => create_container(req, Book, None).await,
         ["link", id] if get(req) => {
-            let link = req.app.repo.resolve_link(req.actor()?,number(id)?).await?.ok_or_else(missing)?;
-            Ok(req.redirect(&url(&link.page.entity,&link.book_slug,link.page.draft)))
+            let link = req
+                .app
+                .repo
+                .resolve_link(req.actor()?, number(id)?)
+                .await?
+                .ok_or_else(missing)?;
+            Ok(req.redirect(&url(&link.page.entity, &link.book_slug, link.page.draft)))
         }
-        ["pages","recently-updated"] if get(req) => req.render("common.detailed-listing-paginated",json!({
-            "title":"Recently Updated Pages","entities":listed(req,PageKind).await?,"list_options":list_sort("pages")
-        })),
+        ["pages", "recently-updated"] if get(req) => {
+            let (entities, pager) = listed(req, PageKind).await?;
+            req.render(
+                "common.detailed-listing-paginated",
+                json!({
+                    "title":"Recently Updated Pages","entities":entities,"entities_pagination":pager
+                }),
+            )
+        }
         ["search", "entity-selector"] if get(req) => selector(req).await,
         ["search", "users", "select"] if get(req) => admin::select_users(req).await,
-        ["ajax","page",id] => ajax_page(req,number(id)?,false).await,
-        ["ajax","page",id,"save-draft"] => ajax_page(req,number(id)?,true).await,
-        ["page-revisions","user-drafts",id] if req.method == Method::DELETE => {
+        ["ajax", "page", id] => ajax_page(req, number(id)?, false).await,
+        ["ajax", "page", id, "save-draft"] => ajax_page(req, number(id)?, true).await,
+        ["page-revisions", "user-drafts", id] if req.method == Method::DELETE => {
             let id = number(id)?;
-            req.app.repo.destroy_user_draft(req.member()?,id).await?;
+            req.app.repo.destroy_user_draft(req.member()?, id).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        ["permissions","form-row",kind,id] if get(req) => {
+        ["permissions", "form-row", kind, id] if get(req) => {
             let actor = req.member()?;
-            if ![Permission::RestrictionsManageAll,Permission::RestrictionsManageOwn,Permission::UserRolesManage].into_iter().any(|p|actor.has(p)) {
+            if ![
+                Permission::RestrictionsManageAll,
+                Permission::RestrictionsManageOwn,
+                Permission::UserRolesManage,
+            ]
+            .into_iter()
+            .any(|p| actor.has(p))
+            {
                 return Err(forbidden());
             }
-            let kind = EntityType::try_from((*kind).to_owned()).map_err(|_|missing())?;
+            let kind = EntityType::try_from((*kind).to_owned()).map_err(|_| missing())?;
             let role = req.app.repo.role(number(id)?).await?.ok_or_else(missing)?;
             req.render("form.entity-permissions-row",json!({"role":admin::role_view(&role,&[]),"entity_type":kind.as_str(),"permission":rule_view(EntityPermissionRule::default()),"inheriting":false}))
         }
-        ["shelves",slug,tail @ ..] => {
-            let Some(row) = entity_by_slug(req,Shelf,slug,None).await? else {
-                return if tail.is_empty() && get(req) { historical(req,Shelf,slug,None).await } else { Err(missing()) };
+        ["shelves", slug, tail @ ..] => {
+            let Some(row) = entity_by_slug(req, Shelf, slug, None).await? else {
+                return if tail.is_empty() && get(req) {
+                    historical(req, Shelf, slug, None).await
+                } else {
+                    Err(missing())
+                };
             };
             match tail {
-                ["create-book"] => create_container(req,Book,Some(&row)).await,
-                _ => show_container(req,&row,None,tail).await,
+                ["create-book"] => create_container(req, Book, Some(&row)).await,
+                _ => show_container(req, &row, None, tail).await,
             }
         }
-        ["books",slug,tail @ ..] => book_routes(req,slug,tail).await,
+        ["books", slug, tail @ ..] => book_routes(req, slug, tail).await,
         _ => Err(missing()),
     }
 }
