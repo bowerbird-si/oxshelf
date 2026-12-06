@@ -2606,7 +2606,6 @@ dependencies = [
  "oxshelf-core",
  "oxshelf-lang",
  "oxshelf-mail",
- "sqlx",
  "tokio",
  "tower",
 ]

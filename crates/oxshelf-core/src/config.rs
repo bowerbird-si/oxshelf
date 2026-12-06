@@ -1,7 +1,7 @@
 //! BookStack environment mapping without changing the process environment.
 
-use sqlx::mysql::MySqlConnectOptions;
-use std::{collections::BTreeMap, path::Path};
+use sqlx::{Connection, MySqlConnection, mysql::MySqlConnectOptions};
+use std::{collections::BTreeMap, fmt, path::Path};
 use url::Url;
 
 use crate::schema::{InvalidPrefix, TablePrefix};
@@ -21,7 +21,7 @@ pub enum ConfigError {
     Prefix(#[from] InvalidPrefix),
 }
 
-/// Parsed OxShelf configuration. Intentionally not printable because it holds credentials.
+/// Parsed OxShelf configuration. Debug output redacts environment settings.
 ///
 /// ```
 /// use oxshelf_core::config::OxShelfConfig;
@@ -36,6 +36,16 @@ pub struct OxShelfConfig {
     prefix: TablePrefix,
     db_host: String,
     db_port: u16,
+}
+
+impl fmt::Debug for OxShelfConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OxShelfConfig")
+            .field("mount_path", &self.mount_path)
+            .field("prefix", &self.prefix)
+            .field("environment", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl OxShelfConfig {
@@ -138,10 +148,22 @@ impl OxShelfConfig {
         Ok(url)
     }
 
-    /// Creates SQLx connection options from the BookStack DB settings.
+    /// Opens a database connection without exposing its credential-bearing options.
     ///
     /// A configured `DB_SOCKET` takes precedence over TCP for the connection.
-    pub fn database_options(&self) -> MySqlConnectOptions {
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = oxshelf_core::config::OxShelfConfig::load(".env")?;
+    /// let connection = config.connect().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect(&self) -> Result<MySqlConnection, sqlx::Error> {
+        MySqlConnection::connect_with(&self.database_options()).await
+    }
+
+    pub(crate) fn database_options(&self) -> MySqlConnectOptions {
         let options = MySqlConnectOptions::new()
             .host(&self.db_host)
             .port(self.db_port)
@@ -186,6 +208,24 @@ fn database_host(value: &str) -> Result<(&str, Option<&str>), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_environment() -> Result<(), ConfigError> {
+        let secrets = [
+            ("DB_PASSWORD", "db-secret-fixture"),
+            ("MAIL_PASSWORD", "mail-secret-fixture"),
+            ("APP_KEY", "app-key-fixture"),
+            ("OTHER_TOKEN", "unknown-secret-fixture"),
+        ];
+        let config = OxShelfConfig::from_pairs(secrets)?;
+        let debug = format!("{config:?}");
+        for (name, value) in secrets {
+            assert!(!debug.contains(name));
+            assert!(!debug.contains(value));
+        }
+        assert!(debug.contains("[REDACTED]"));
+        Ok(())
+    }
 
     #[test]
     fn dotenv_and_url() -> Result<(), Box<dyn std::error::Error>> {

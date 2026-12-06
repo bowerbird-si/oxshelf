@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let address = config.get("OXSHELF_LISTEN").unwrap_or("127.0.0.1:8080");
     let listener = tokio::net::TcpListener::bind(address).await?;
+    println!("OxShelf listening on {}", listener.local_addr()?);
     axum::serve(listener, app.into_router()).await?;
     Ok(())
 }

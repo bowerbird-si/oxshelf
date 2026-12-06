@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use lettre::message::Mailbox;
+use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -28,11 +28,43 @@ pub enum MailError {
 /// A boxed send future for object-safe transport adapters.
 pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MailError>> + Send + 'a>>;
 
+/// An email address with an optional display name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmailAddress {
+    /// The mailbox address, without its display name.
+    pub address: String,
+    /// Optional human-readable name.
+    pub name: Option<String>,
+}
+
+/// A message independent of the delivery library.
+///
+/// Start with [MailConfig::message] for a plain text message with the configured sender.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmailMessage {
+    /// Sender shown in the From header.
+    pub from: EmailAddress,
+    /// Primary recipients.
+    pub to: Vec<EmailAddress>,
+    /// Carbon-copy recipients.
+    pub cc: Vec<EmailAddress>,
+    /// Blind-copy recipients, omitted from the delivered headers.
+    pub bcc: Vec<EmailAddress>,
+    /// Alternative reply addresses.
+    pub reply_to: Vec<EmailAddress>,
+    /// Subject line.
+    pub subject: String,
+    /// Plain text body.
+    pub text_body: String,
+    /// HTML alternative to the plain text body.
+    pub html_body: Option<String>,
+}
+
 /// Application mail boundary. Delivery errors are returned to the caller.
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), oxshelf_mail::MailError> {
-/// use oxshelf_mail::{MailConfig, MailTransport};
+/// use oxshelf_mail::MailConfig;
 /// let config = MailConfig::from_env(|key| (key == "MAIL_DRIVER").then_some("array"))?;
 /// let message = config.message("reader@example.test", "Hi", "Example".into())?;
 /// config.transport()?.send(message).await?;
@@ -41,18 +73,18 @@ pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MailError>> + S
 /// ```
 pub trait MailTransport: Send + Sync {
     /// Sends one assembled message.
-    fn send(&self, message: Message) -> SendFuture<'_>;
+    fn send(&self, message: EmailMessage) -> SendFuture<'_>;
 }
 
 /// A thread-safe in-memory record of outgoing messages.
 #[derive(Default)]
 pub struct ArrayTransport {
-    sent: Mutex<Vec<Message>>,
+    sent: Mutex<Vec<EmailMessage>>,
 }
 
 impl ArrayTransport {
     /// Drains the captured messages in send order.
-    pub fn take(&self) -> Result<Vec<Message>, MailError> {
+    pub fn take(&self) -> Result<Vec<EmailMessage>, MailError> {
         self.sent
             .lock()
             .map(|mut messages| std::mem::take(&mut *messages))
@@ -61,7 +93,7 @@ impl ArrayTransport {
 }
 
 impl MailTransport for ArrayTransport {
-    fn send(&self, message: Message) -> SendFuture<'_> {
+    fn send(&self, message: EmailMessage) -> SendFuture<'_> {
         Box::pin(async move {
             self.sent.lock().map_err(|_| MailError::Delivery)?.push(message);
             Ok(())
@@ -74,7 +106,7 @@ impl MailTransport for ArrayTransport {
 pub struct LogTransport;
 
 impl MailTransport for LogTransport {
-    fn send(&self, _message: Message) -> SendFuture<'_> {
+    fn send(&self, _message: EmailMessage) -> SendFuture<'_> {
         Box::pin(async {
             log::info!("OxShelf mail handled by the log transport");
             Ok(())
@@ -86,15 +118,55 @@ impl MailTransport for LogTransport {
 pub struct SmtpTransport(AsyncSmtpTransport<Tokio1Executor>);
 
 impl MailTransport for SmtpTransport {
-    fn send(&self, message: Message) -> SendFuture<'_> {
+    fn send(&self, message: EmailMessage) -> SendFuture<'_> {
         Box::pin(async move {
             self.0
-                .send(message)
+                .send(smtp_message(message)?)
                 .await
                 .map(|_| ())
                 .map_err(|_| MailError::Delivery)
         })
     }
+}
+
+fn header_line(value: &str) -> Result<(), MailError> {
+    if value.contains(['\r', '\n']) {
+        return Err(MailError::Message);
+    }
+    Ok(())
+}
+
+fn smtp_mailbox(address: EmailAddress) -> Result<Mailbox, MailError> {
+    if let Some(name) = &address.name {
+        header_line(name)?;
+    }
+    header_line(&address.address)?;
+    let mailbox = address.address.parse().map_err(|_| MailError::Message)?;
+    Ok(Mailbox::new(address.name, mailbox))
+}
+
+fn smtp_message(message: EmailMessage) -> Result<Message, MailError> {
+    header_line(&message.subject)?;
+    let mut builder = Message::builder()
+        .from(smtp_mailbox(message.from)?)
+        .subject(message.subject);
+    for recipient in message.to {
+        builder = builder.to(smtp_mailbox(recipient)?);
+    }
+    for recipient in message.cc {
+        builder = builder.cc(smtp_mailbox(recipient)?);
+    }
+    for recipient in message.bcc {
+        builder = builder.bcc(smtp_mailbox(recipient)?);
+    }
+    for reply in message.reply_to {
+        builder = builder.reply_to(smtp_mailbox(reply)?);
+    }
+    match message.html_body {
+        Some(html) => builder.multipart(MultiPart::alternative_plain_html(message.text_body, html)),
+        None => builder.singlepart(SinglePart::plain(message.text_body)),
+    }
+    .map_err(|_| MailError::Message)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,7 +180,6 @@ enum Driver {
 enum Encryption {
     Wrapper,
     StartTls,
-    Opportunistic,
     None,
 }
 
@@ -120,15 +191,16 @@ pub struct MailConfig {
     port: u16,
     encryption: Encryption,
     credentials: Option<(String, String)>,
-    from: Mailbox,
+    from: EmailAddress,
 }
 
 impl MailConfig {
     /// Parses values from a configuration lookup. BookStack's `MAIL_DRIVER`
     /// and `MAIL_FROM` are accepted alongside Laravel's newer names.
     ///
-    /// Port 465 and explicit `smtps` use implicit TLS. `tls` and `ssl` on
-    /// other ports require STARTTLS. With credentials, TLS is always required.
+    /// The default is implicit TLS on port 465 and required STARTTLS elsewhere.
+    /// Explicit `smtps` always uses implicit TLS and `starttls` always requires
+    /// STARTTLS. Plaintext SMTP is allowed only for a loopback relay without credentials.
     pub fn from_env<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Self, MailError> {
         let value = |key| get(key).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
         let driver = match value("MAIL_MAILER")
@@ -153,12 +225,13 @@ impl MailConfig {
             _ if driver != Driver::Smtp => None,
             _ => return Err(MailError::Config("MAIL_USERNAME/MAIL_PASSWORD")),
         };
+        let loopback = host.eq_ignore_ascii_case("localhost") || matches!(host.as_str(), "127.0.0.1" | "::1");
         let encryption = match (value("MAIL_ENCRYPTION"), port) {
             (Some("smtps" | "ssl" | "tls") | None, 465) | (Some("smtps"), _) => Encryption::Wrapper,
-            (Some("tls" | "ssl" | "starttls"), _) => Encryption::StartTls,
-            (None, _) if credentials.is_some() => Encryption::StartTls,
-            (None, _) => Encryption::Opportunistic,
-            (Some("none"), port) if credentials.is_none() && port != 465 => Encryption::None,
+            (Some("tls" | "ssl" | "starttls") | None, _) => Encryption::StartTls,
+            (Some("none"), _) if driver != Driver::Smtp || (loopback && credentials.is_none()) => {
+                Encryption::None
+            }
             _ => return Err(MailError::Config("MAIL_ENCRYPTION")),
         };
         if driver == Driver::Smtp
@@ -168,13 +241,17 @@ impl MailConfig {
         }
         let address = value("MAIL_FROM_ADDRESS")
             .or_else(|| value("MAIL_FROM"))
-            .unwrap_or("bookstack@example.com")
+            .unwrap_or("bookstack@example.com");
+        header_line(address).map_err(|_| MailError::Config("MAIL_FROM_ADDRESS/MAIL_FROM"))?;
+        let address: lettre::Address = address
             .parse()
             .map_err(|_| MailError::Config("MAIL_FROM_ADDRESS/MAIL_FROM"))?;
-        let from = Mailbox::new(
-            Some(value("MAIL_FROM_NAME").unwrap_or("BookStack").to_owned()),
-            address,
-        );
+        let name = value("MAIL_FROM_NAME").unwrap_or("BookStack");
+        header_line(name).map_err(|_| MailError::Config("MAIL_FROM_NAME"))?;
+        let from = EmailAddress {
+            address: address.to_string(),
+            name: Some(name.to_owned()),
+        };
         Ok(Self {
             driver,
             host,
@@ -186,14 +263,23 @@ impl MailConfig {
     }
 
     /// Builds a plain text message using the configured From address.
-    pub fn message(&self, to: &str, subject: &str, body: String) -> Result<Message, MailError> {
-        let to = to.parse().map_err(|_| MailError::Message)?;
-        Message::builder()
-            .from(self.from.clone())
-            .to(to)
-            .subject(subject)
-            .body(body)
-            .map_err(|_| MailError::Message)
+    pub fn message(&self, to: &str, subject: &str, body: String) -> Result<EmailMessage, MailError> {
+        header_line(to)?;
+        header_line(subject)?;
+        let to: Mailbox = to.parse().map_err(|_| MailError::Message)?;
+        Ok(EmailMessage {
+            from: self.from.clone(),
+            to: vec![EmailAddress {
+                address: to.email.to_string(),
+                name: to.name,
+            }],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: subject.to_owned(),
+            text_body: body,
+            html_body: None,
+        })
     }
 
     /// Builds the selected transport. This does not open a connection.
@@ -207,7 +293,6 @@ impl MailConfig {
                 let tls = match self.encryption {
                     Encryption::Wrapper => Tls::Wrapper(params()?),
                     Encryption::StartTls => Tls::Required(params()?),
-                    Encryption::Opportunistic => Tls::Opportunistic(params()?),
                     Encryption::None => Tls::None,
                 };
                 let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
@@ -240,7 +325,11 @@ mod tests {
             .await?;
         let messages = array.take()?;
         assert_eq!(messages.len(), 1);
-        assert!(String::from_utf8_lossy(&messages[0].formatted()).contains("From: Wiki <wiki@example.test>"));
+        assert_eq!(messages[0].from.name.as_deref(), Some("Wiki"));
+        assert_eq!(messages[0].from.address, "wiki@example.test");
+        assert_eq!(messages[0].to[0].address, "reader@example.test");
+        assert_eq!(messages[0].subject, "Example");
+        assert_eq!(messages[0].text_body, "Test message");
         assert!(array.take()?.is_empty());
         Ok(())
     }
@@ -254,6 +343,74 @@ mod tests {
         })?;
         assert!(config.encryption == Encryption::StartTls);
         assert!(MailConfig::from_env(|key| (key == "MAIL_PORT").then_some("-1")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unauthenticated_remote_smtp_requires_tls() -> Result<(), MailError> {
+        let smtp = |host, encryption| {
+            MailConfig::from_env(|key| match key {
+                "MAIL_HOST" => Some(host),
+                "MAIL_ENCRYPTION" => encryption,
+                _ => None,
+            })
+        };
+        assert!(matches!(
+            smtp("smtp.example.test", Some("none")),
+            Err(MailError::Config("MAIL_ENCRYPTION"))
+        ));
+        for loopback in ["localhost", "127.0.0.1", "::1"] {
+            assert!(smtp(loopback, Some("none"))?.encryption == Encryption::None);
+        }
+        for (setting, expected) in [
+            (None, Encryption::StartTls),
+            (Some("tls"), Encryption::StartTls),
+            (Some("starttls"), Encryption::StartTls),
+            (Some("smtps"), Encryption::Wrapper),
+        ] {
+            assert!(smtp("smtp.example.test", setting)?.encryption == expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smtp_assembles_multipart_and_keeps_bcc_out_of_headers() -> Result<(), MailError> {
+        let config = MailConfig::from_env(|_| None)?;
+        let mut email = config.message("Reader <reader@example.test>", "Example", "test message".into())?;
+        let address = |address: &str| EmailAddress {
+            address: address.into(),
+            name: None,
+        };
+        email.cc.push(address("copy@example.test"));
+        email.bcc.push(address("hidden@example.test"));
+        email.reply_to.push(address("reply@example.test"));
+        email.html_body = Some("<p>test message</p>".into());
+        let message = smtp_message(email)?;
+        let formatted = String::from_utf8(message.formatted()).map_err(|_| MailError::Message)?;
+        for header in [
+            "To: Reader <reader@example.test>",
+            "Cc: copy@example.test",
+            "Reply-To: reply@example.test",
+            "Content-Type: multipart/alternative",
+        ] {
+            assert!(formatted.contains(header));
+        }
+        assert!(!formatted.contains("hidden@example.test"));
+        let hidden = "hidden@example.test".parse().map_err(|_| MailError::Message)?;
+        assert!(message.envelope().to().contains(&hidden));
+        Ok(())
+    }
+
+    #[test]
+    fn smtp_rejects_header_newlines_even_in_direct_messages() -> Result<(), MailError> {
+        let config = MailConfig::from_env(|_| None)?;
+        let mut email = config.message("reader@example.test", "Example", "test message".into())?;
+        email.subject = "Example\r\nX-Injected: yes".into();
+        assert!(matches!(smtp_message(email), Err(MailError::Message)));
+
+        let mut email = config.message("reader@example.test", "Example", "test message".into())?;
+        email.from.name = Some("Wiki\nX-Injected: yes".into());
+        assert!(matches!(smtp_message(email), Err(MailError::Message)));
         Ok(())
     }
 }

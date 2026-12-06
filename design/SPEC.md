@@ -30,7 +30,7 @@ The locale defaults to English. Catalogs are loaded once using the JSON formats 
 
 The file cache uses SHA-1 key shards, the Laravel expiry header, and atomic replacement. Session filenames use Laravel's 40-character ID format. Writes refresh session lifetime. Values stay opaque, including PHP serialization where the caller supplies it. No shared legacy session or cookie compatibility is implied. Concurrent cache misses may both compute. Use an app-owned filesystem directory and coordinate session GC with writers when needed.
 
-SMTP supports direct TLS, STARTTLS and unauthenticated relays without mandatory TLS. SMTP credentials require TLS. The application does not send at boot. Logging omits message content and recipient identifiers.
+SMTP requires TLS even when the relay does not require credentials. By default, port 465 uses implicit TLS and other ports require STARTTLS. Use `MAIL_ENCRYPTION=smtps` for implicit TLS on any port or `starttls` to explicitly require STARTTLS. The `tls` and `ssl` aliases follow the port-specific defaults. `MAIL_ENCRYPTION=none` is allowed only for unauthenticated relays on `localhost`, `127.0.0.1`, or `::1`. M0 has no remote plaintext override. The application does not send at boot. Logging omits message content and recipient identifiers.
 
 ## Deferred work
 

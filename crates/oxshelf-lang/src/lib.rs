@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use oxblade::translate::{JsonTranslator, Translator as BladeTranslator};
+use oxblade::engine::RenderBudget;
+use oxblade::translate::{JsonTranslator, TranslationLine, Translator as BladeTranslator};
 use std::path::Path;
 
 /// The number passed to a plural choice.
@@ -103,7 +104,7 @@ impl BladeTranslator for Catalogs {
         replace: &[(&str, &str)],
         locale: Option<&str>,
         max_bytes: usize,
-    ) -> oxblade::error::Result<oxblade::translate::TranslationLine> {
+    ) -> oxblade::error::Result<TranslationLine> {
         let (dictionary, locale) = self
             .find(key, locale)
             .unwrap_or((&self.default, locale.unwrap_or(self.default.locale())));
@@ -123,11 +124,41 @@ impl BladeTranslator for Catalogs {
             .unwrap_or((&self.default, locale.unwrap_or(self.default.locale())));
         dictionary.choice_for_template(key, number, replace, Some(locale), max_bytes)
     }
+
+    fn get_metered(
+        &self,
+        key: &str,
+        replace: &[(&str, &str)],
+        locale: Option<&str>,
+        max_bytes: usize,
+        work: Option<&RenderBudget>,
+    ) -> oxblade::error::Result<TranslationLine> {
+        let (dictionary, locale) = self
+            .find(key, locale)
+            .unwrap_or((&self.default, locale.unwrap_or(self.default.locale())));
+        dictionary.get_metered(key, replace, Some(locale), max_bytes, work)
+    }
+
+    fn choice_metered(
+        &self,
+        key: &str,
+        number: Number,
+        replace: &[(&str, &str)],
+        locale: Option<&str>,
+        max_bytes: usize,
+        work: Option<&RenderBudget>,
+    ) -> oxblade::error::Result<String> {
+        let (dictionary, locale) = self
+            .find(key, locale)
+            .unwrap_or((&self.default, locale.unwrap_or(self.default.locale())));
+        dictionary.choice_metered(key, number, replace, Some(locale), max_bytes, work)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxblade::{engine::Limits, error::ErrorKind};
     use std::fs;
 
     #[test]
@@ -171,6 +202,40 @@ mod tests {
             assert_eq!(lang.plural("units", Number::from(n), &[], None), line);
         }
         assert_eq!(lang.plural("books", Number::from(2), &[], None), "Books");
+        Ok(())
+    }
+
+    #[test]
+    fn metered_get_charges_replacement_work_before_returning_short_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempfile::tempdir()?;
+        let theme = tempfile::tempdir()?;
+        fs::write(theme.path().join("en.json"), r#"{"short":":discard:discardX"}"#)?;
+        let lang = Catalogs::load(base.path(), Some(theme.path()), "en")?;
+        let replacements = [("discard", "")];
+        assert_eq!(lang.translate("short", &replacements, None), "X");
+
+        let budget = RenderBudget::new(Limits::default()).with_work_limit(1);
+        assert!(matches!(
+            lang.get_metered("short", &replacements, None, 1, Some(&budget)),
+            Err(error) if error.kind == ErrorKind::Limit
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn metered_choice_charges_unselected_plural_branches() -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempfile::tempdir()?;
+        fs::write(base.path().join("en.json"), r#"{"books":"X|Many books"}"#)?;
+        let lang = Catalogs::load(base.path(), None, "de_informal")?;
+        let one = Number::from(1);
+        assert_eq!(lang.plural("books", one, &[], None), "X");
+
+        let budget = RenderBudget::new(Limits::default()).with_work_limit(1);
+        assert!(matches!(
+            lang.choice_metered("books", one, &[], None, 1, Some(&budget)),
+            Err(error) if error.kind == ErrorKind::Limit
+        ));
         Ok(())
     }
 }

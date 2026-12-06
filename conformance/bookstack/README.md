@@ -9,7 +9,7 @@ conformance/bookstack/check.sh mysql
 conformance/bookstack/check.sh mariadb
 ```
 
-The script uses MySQL 8.0 or MariaDB 10.6. It starts BookStack and the OxShelf binary side by side, with separate databases and separate application accounts. It compares columns, the shape and order of table keys, foreign keys and collations. It also checks for success from both status endpoints. BookStack's JSON status probes and OxShelf's liveness response are not asserted equal. Fixture ports are loopback-only. Set `OXSHELF_FIXTURE_PORT` when 18083 is occupied. The script tears down its containers and volumes on exit.
+The script uses MySQL 8.0 or MariaDB 10.6. It starts BookStack and the OxShelf binary side by side, with separate databases and separate application accounts. It compares columns, the shape and order of table keys, foreign keys and collations. It also checks for success from both status endpoints. BookStack's JSON status probes and OxShelf's liveness response are not asserted equal. Fixture ports are loopback-only. Python 3 selects an unused OxShelf port unless you set `OXSHELF_FIXTURE_PORT`. The script tears down its containers and volumes on exit.
 
 ## Regenerating the baseline
 

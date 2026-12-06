@@ -7,7 +7,7 @@ use oxshelf_cache::{CacheStore, FileCache, FileSessions, MemoryCache, SessionSto
 use oxshelf_core::{
     config::{ConfigError, OxShelfConfig},
     repository::Repository,
-    schema::{self, Baseline, MigrationError},
+    schema::{Baseline, MigrationError},
 };
 use oxshelf_lang::Catalogs;
 use oxshelf_mail::{MailConfig, MailTransport};
@@ -83,11 +83,7 @@ impl Services {
 
 /// Opens the database, installs or recognizes the baseline, and returns a repository.
 pub async fn boot_database(config: &OxShelfConfig) -> Result<(Repository, Baseline), MigrationError> {
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .connect_with(config.database_options())
-        .await?;
-    let baseline = schema::migrate(&pool, config.table_prefix()).await?;
-    Ok((Repository::new(pool, config.table_prefix().clone()), baseline))
+    Repository::boot(config).await
 }
 
 /// Builds a Laravel application with a liveness endpoint at `<mount>/status`.

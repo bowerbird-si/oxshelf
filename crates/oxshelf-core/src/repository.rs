@@ -1,11 +1,12 @@
 //! Prefix-aware read queries. Authorization is the caller's responsibility.
 
+use crate::config::OxShelfConfig;
 use crate::models::{
     Activity, ApiToken, Book, Chapter, Entity, EntityKey, EntityType, JointPermission, MfaValue, Page, Role,
     SearchTerm, Setting, Shelf, User,
 };
-use crate::schema::TablePrefix;
-use sqlx::mysql::MySqlRow;
+use crate::schema::{self, Baseline, MigrationError, TablePrefix};
+use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
 use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 
 /// Repository for typed, bound queries against a single BookStack namespace.
@@ -25,6 +26,25 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// Opens a private pool and installs or recognizes the baseline.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxshelf_core::{config::OxShelfConfig, repository::Repository};
+    /// let config = OxShelfConfig::load(".env")?;
+    /// let (repo, baseline) = Repository::boot(&config).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn boot(config: &OxShelfConfig) -> Result<(Self, Baseline), MigrationError> {
+        // SQLx pools expose their original connect options, so keep the pool private.
+        let pool = MySqlPoolOptions::new()
+            .connect_with(config.database_options())
+            .await?;
+        let baseline = schema::migrate(&pool, config.table_prefix()).await?;
+        Ok((Self::new(pool, config.table_prefix().clone()), baseline))
+    }
+
     /// Wraps a pool and validated prefix.
     pub fn new(pool: MySqlPool, prefix: TablePrefix) -> Self {
         Self { pool, prefix }

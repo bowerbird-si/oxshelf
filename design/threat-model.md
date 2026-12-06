@@ -29,21 +29,23 @@ This document describes the security boundaries, threats, and mitigations for `o
 
 - **Risk:** Untrusted cache keys, session IDs, locale codes (`../../etc/passwd`), or theme names could escape `storage/framework/cache`, `storage/framework/sessions`, or `lang/` directories, allowing arbitrary file read, overwrite, or deletion.
 - **Mitigation:**
-  - `oxshelf-cache` hashes cache keys (SHA-1/SHA-256 hex) before mapping to disk paths, validates session IDs strictly to safe ASCII alphanumeric/hex characters, and writes atomically via temp file + rename within the target directory.
+  - `oxshelf-cache` hashes cache keys before mapping to disk paths, validates session IDs strictly to safe ASCII alphanumeric/hex characters, refuses symlinks at final cache/session paths (`symlink_metadata`), and writes atomically via temp file + rename within the target directory.
   - `oxshelf-lang` validates locale identifiers and group names against strict safe-character allowlists (`[A-Za-z0-9_-]`), never allowing path separators or `..` segments when resolving base or theme-override catalogs.
+  - **Directory trust assumption:** Storage, cache, session, and theme directories (and their ancestor paths) must be owned and writable exclusively by the OxShelf application principal. Pre-existing symlinks placed in ancestor directories by another local user are outside the application boundary.
 
 ### T3. Secret leakage in configuration, logs, and errors
 
-- **Risk:** `OxShelfConfig` or `oxshelf-mail` structs implementing derived `Debug` could print `DB_PASSWORD`, `MAIL_PASSWORD`, or `APP_KEY` into panic output, logs, or tracing spans.
+- **Risk:** `OxShelfConfig` or `oxshelf-mail` structs implementing derived `Debug` (or returning `sqlx::mysql::MySqlConnectOptions`) could print `DB_PASSWORD`, `MAIL_PASSWORD`, or `APP_KEY` into panic output, logs, or tracing spans.
 - **Mitigation:**
-  - Redact sensitive fields in custom `Debug` implementations across config and mail transport types.
+  - Redact sensitive fields in custom `Debug` implementations across `OxShelfConfig` and `oxshelf-mail`, and keep raw `MySqlConnectOptions` crate-private behind pool/connection constructors.
   - Typed error enums carry structured failure reasons without echoing passwords, raw tokens, or connection credentials.
 
 ### T4. Email header injection and unencrypted transport (`oxshelf-mail`)
 
-- **Risk:** Newlines (`\r`/`\n`) in sender names, subjects, or addresses could inject arbitrary SMTP headers. Misconfigured TLS could silently downgrade credentials to cleartext.
+- **Risk:** Newlines (`\r`/`\n`) in sender names, subjects, or addresses could inject arbitrary SMTP headers. Misconfigured TLS could silently downgrade credentials or message contents to cleartext over non-loopback networks.
 - **Mitigation:**
-  - Delegate MIME header formatting and address parsing to `lettre` (which rejects control characters / header injection) and validate explicit `MAIL_ENCRYPTION` (`tls`/`smtps`, `starttls`, or explicit opt-in `none` only for local dev/testing).
+  - Construct messages through an internal `EmailMessage` value type backed by `lettre`'s typed address/header APIs (rejecting CRLF header injection).
+  - Require TLS (`tls`/`smtps` or `starttls`) for all non-loopback SMTP hosts by default (both authenticated and unauthenticated); plaintext `none` is permitted only for loopback hosts (`localhost`, `127.0.0.1`, `::1`) unless an explicit insecure-plaintext opt-in is configured.
   - Use `rustls` exclusively (no native OpenSSL dependency).
 
 ### T5. Authorization bypass and stored XSS (M1–M6 forward invariants)

@@ -81,7 +81,9 @@ impl FileCache {
 
 impl CacheStore for FileCache {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let Some(mut bytes) = optional(fs::read(self.path(key)))? else {
+        let path = self.path(key);
+        reject_symlink(&path)?;
+        let Some(mut bytes) = optional(fs::read(path))? else {
             return Ok(None);
         };
         let expiry = bytes
@@ -177,7 +179,10 @@ impl CacheStore for MemoryCache {
         if ttl.is_zero() {
             return self.forget(key);
         }
-        self.write(key, value, SystemTime::now().checked_add(ttl))
+        let expiry = SystemTime::now()
+            .checked_add(ttl)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache TTL out of range"))?;
+        self.write(key, value, Some(expiry))
     }
 
     fn forever(&self, key: &str, value: &[u8]) -> io::Result<()> {
@@ -248,7 +253,9 @@ impl FileSessions {
 
 impl SessionStore for FileSessions {
     fn read(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        let Some(mut file) = optional(fs::File::open(self.path(id)?))? else {
+        let path = self.path(id)?;
+        reject_symlink(&path)?;
+        let Some(mut file) = optional(fs::File::open(path))? else {
             return Ok(None);
         };
         if self.expired(&file.metadata()?)? {
@@ -305,7 +312,20 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+// Ancestors are trusted and writable only by the app. Its own writes publish
+// regular files by rename, so checking the final component is sufficient here.
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    if optional(fs::symlink_metadata(path))?.is_some_and(|meta| meta.is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symbolic link",
+        ));
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    reject_symlink(path)?;
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent directory"))?;
@@ -363,6 +383,52 @@ mod tests {
         store.forever("k", b"v")?;
         store.put("k", b"", Duration::ZERO)?;
         assert_eq!(store.get("k")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_rejects_overflowing_ttl() -> io::Result<()> {
+        let store = MemoryCache::default();
+        store.forever("k", b"existing")?;
+        assert_eq!(
+            store.put("k", b"new", Duration::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(store.get("k")?.as_deref(), Some(b"existing".as_slice()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_and_sessions_reject_final_symlinks() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let cache = FileCache::new(dir.path().join("cache"));
+        let cache_path = cache.path("key");
+        fs::create_dir_all(cache_path.parent().unwrap())?;
+        let sessions_path = dir.path().join("sessions");
+        fs::create_dir(&sessions_path)?;
+        let sessions = FileSessions::new(&sessions_path, Duration::from_secs(60));
+        let id = "a".repeat(40);
+        let session_path = sessions_path.join(&id);
+
+        let target = dir.path().join("target");
+        let original = b"9999999999private fixture";
+        fs::write(&target, original)?;
+        symlink(&target, &cache_path)?;
+        symlink(&target, &session_path)?;
+        for error in [
+            cache.get("key").unwrap_err(),
+            cache.forever("key", b"cache").unwrap_err(),
+            sessions.read(&id).unwrap_err(),
+            sessions.write(&id, b"session").unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(fs::symlink_metadata(cache_path)?.is_symlink());
+        assert!(fs::symlink_metadata(session_path)?.is_symlink());
+        assert_eq!(fs::read(target)?, original);
         Ok(())
     }
 }
