@@ -143,8 +143,110 @@ impl QueryParams {
     }
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+struct FormUrlEncodedBytes<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Iterator for FormUrlEncodedBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.pos)?;
+        if byte == b'+' {
+            self.pos += 1;
+            return Some(b' ');
+        }
+        if byte == b'%'
+            && let Some(&hi_b) = self.bytes.get(self.pos + 1)
+            && let Some(&lo_b) = self.bytes.get(self.pos + 2)
+            && let Some(hi) = hex_val(hi_b)
+            && let Some(lo) = hex_val(lo_b)
+        {
+            self.pos += 3;
+            return Some((hi << 4) | lo);
+        }
+        self.pos += 1;
+        Some(byte)
+    }
+}
+
+/// Decodes one `application/x-www-form-urlencoded` component on the stack with
+/// zero heap allocation, returning `(decoded_utf8_len, decoded_equals_version)`
+/// when the lossy UTF-8 byte length stays within `max_utf8_len`.
+fn decode_form_component(raw: &[u8], max_utf8_len: usize) -> Option<(usize, bool)> {
+    const VERSION: &[u8] = b"version";
+    let mut iter = FormUrlEncodedBytes { bytes: raw, pos: 0 };
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    let mut utf8_len = 0usize;
+    let mut raw_idx = 0usize;
+    let mut matches_version = true;
+
+    loop {
+        while len < buf.len() {
+            let Some(byte) = iter.next() else {
+                break;
+            };
+            if raw_idx < VERSION.len() {
+                if byte != VERSION[raw_idx] {
+                    matches_version = false;
+                }
+            } else {
+                matches_version = false;
+            }
+            raw_idx += 1;
+            buf[len] = byte;
+            len += 1;
+        }
+        let eof = len < buf.len();
+        let mut pos = 0usize;
+        while pos < len {
+            match std::str::from_utf8(&buf[pos..len]) {
+                Ok(valid) => {
+                    utf8_len += valid.len();
+                    pos = len;
+                }
+                Err(err) => {
+                    utf8_len += err.valid_up_to();
+                    pos += err.valid_up_to();
+                    if let Some(invalid_len) = err.error_len() {
+                        utf8_len += '\u{FFFD}'.len_utf8();
+                        pos += invalid_len;
+                    } else if eof {
+                        utf8_len += '\u{FFFD}'.len_utf8();
+                        pos = len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if utf8_len > max_utf8_len {
+                return None;
+            }
+        }
+        let carry = len - pos;
+        buf.copy_within(pos..len, 0);
+        len = carry;
+        if eof {
+            break;
+        }
+    }
+    Some((utf8_len, matches_version && raw_idx == VERSION.len()))
+}
+
 /// Checks whether a static asset query carries a non-empty `version` parameter
-/// by scanning raw query bytes with zero heap allocation.
+/// using zero heap allocation and matching `QueryParams::parse` decoding and
+/// decoded-length bounds.
 pub(super) fn query_has_version(value: &[u8]) -> bool {
     if value.len() > MAX_QUERY_BYTES {
         return false;
@@ -159,15 +261,18 @@ pub(super) fn query_has_version(value: &[u8]) -> bool {
         if seen > MAX_QUERY_PAIRS {
             return false;
         }
-        let (key, val) = match pair.iter().position(|&b| b == b'=') {
+        let (raw_key, raw_val) = match pair.iter().position(|&b| b == b'=') {
             Some(eq) => (&pair[..eq], &pair[eq + 1..]),
             None => (pair, &[][..]),
         };
-        if key.len() > MAX_QUERY_KEY || val.len() > MAX_QUERY_VALUE {
+        let Some((_, is_version)) = decode_form_component(raw_key, MAX_QUERY_KEY) else {
             return false;
-        }
-        if key == b"version" {
-            non_empty = !val.is_empty();
+        };
+        let Some((val_len, _)) = decode_form_component(raw_val, MAX_QUERY_VALUE) else {
+            return false;
+        };
+        if is_version {
+            non_empty = val_len > 0;
         }
     }
     non_empty
@@ -712,5 +817,53 @@ mod tests {
         ));
         assert!(UploadLimiter::new(1024 * 1024, 2 * 1024 * 1024).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn query_has_version_matches_form_urlencoded_semantics_and_decoded_bounds() {
+        let encoded_200_key = "%41".repeat(200);
+        let encoded_2000_val = "%41".repeat(2000);
+        let invalid_utf8_1500 = "%ff".repeat(1500);
+        let boundary_multibyte = format!("{}%c3%a9x", "a".repeat(255));
+        let trailing_incomplete_256 = format!("{}%c3", "a".repeat(255));
+        let max_valid_key = "k".repeat(MAX_QUERY_KEY);
+        let over_key = "k".repeat(MAX_QUERY_KEY + 1);
+        let too_many_pairs = "a=1&".repeat(MAX_QUERY_PAIRS + 1);
+        let cases: Vec<(Vec<u8>, bool)> = vec![
+            (b"".to_vec(), false),
+            (b"version=1".to_vec(), true),
+            (b"version=".to_vec(), false),
+            (b"version=1&%76ersion=".to_vec(), false),
+            (b"version=1&%76ersion".to_vec(), false),
+            (b"%76ersion=1".to_vec(), true),
+            (b"%56ersion=1".to_vec(), false),
+            (b"version=+".to_vec(), true),
+            (b"version+1=x".to_vec(), false),
+            (b"%%76ersion=1".to_vec(), false),
+            (b"%76ersion=%2".to_vec(), true),
+            (format!("version=1&{encoded_200_key}=ok").into_bytes(), true),
+            (format!("version=1&pad={encoded_2000_val}").into_bytes(), true),
+            (format!("version=1&pad={invalid_utf8_1500}").into_bytes(), false),
+            (format!("version=1&b={boundary_multibyte}").into_bytes(), true),
+            (format!("version=1&b={trailing_incomplete_256}").into_bytes(), true),
+            (format!("version=1&{max_valid_key}=1").into_bytes(), true),
+            (format!("version=1&{over_key}=1").into_bytes(), false),
+            (format!("version=1&{too_many_pairs}").into_bytes(), false),
+        ];
+        for (raw, expected) in cases {
+            let reference = QueryParams::parse(&raw).is_ok_and(|q| !q.text("version").is_empty());
+            assert_eq!(
+                reference,
+                expected,
+                "reference mismatch for {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            assert_eq!(
+                query_has_version(&raw),
+                reference,
+                "scanner diverged from QueryParams::parse for {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
     }
 }
