@@ -1,0 +1,180 @@
+use super::{require_member, visible_on};
+use crate::{
+    DomainError, DomainResult,
+    auth::UserContext,
+    entities::EntityMeta,
+    models::{Entity, EntityKey},
+    permissions::{Permission, PermissionApplicator},
+    repository::Repository,
+};
+use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+
+/// A user's saved entities.
+pub struct Favourites<'a>(&'a Repository);
+
+impl<'a> Favourites<'a> {
+    /// Binds the favourite store to the repository.
+    pub const fn new(repo: &'a Repository) -> Self {
+        Self(repo)
+    }
+
+    /// Lists 20 visible favourites by most recently added, plus a lookahead row.
+    pub async fn list(&self, actor: &UserContext, offset: u64) -> DomainResult<Vec<EntityMeta>> {
+        require_member(actor)?;
+        let repo = self.0;
+        let fav = repo.prefix.table("favourites");
+        let entities = repo.prefix.table("entities");
+        let mut q = QueryBuilder::<MySql>::new(format!(
+            "SELECT e.*,b.slug AS book_slug,FALSE AS draft,'' AS excerpt FROM (SELECT favouritable_id AS entity_id,favouritable_type AS entity_type,MAX(id) AS added FROM {fav} WHERE user_id="
+        ));
+        q.push_bind(actor.id()).push(format!(
+            " GROUP BY favouritable_id,favouritable_type) r JOIN {entities} e ON e.id=r.entity_id AND e.type=r.entity_type LEFT JOIN {entities} b ON e.book_id=b.id AND b.type='book' WHERE TRUE"
+        ));
+        PermissionApplicator::new(repo, actor).restrict_entity_relation_sql(&mut q);
+        q.push(" ORDER BY r.added DESC LIMIT 21 OFFSET ")
+            .push_bind(offset);
+        Ok(q.build_query_as().fetch_all(&repo.pool).await?)
+    }
+
+    /// Adds or removes a visible entity, without creating duplicate favourites.
+    pub async fn set(&self, actor: &UserContext, key: EntityKey, add: bool) -> DomainResult<Entity> {
+        require_member(actor)?;
+        let repo = self.0;
+        let mut tx = repo.begin_domain_transaction().await?;
+        let row = visible_on(repo, tx.conn(), actor, key).await?;
+        let table = repo.prefix.table("favourites");
+        let sql = if add {
+            format!(
+                "INSERT INTO {table} (user_id,favouritable_id,favouritable_type,created_at,updated_at) SELECT owner,target,kind,NOW(),NOW() FROM (SELECT ? AS owner,? AS target,? AS kind) v WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE user_id=v.owner AND favouritable_id=v.target AND favouritable_type=v.kind)"
+            )
+        } else {
+            format!("DELETE FROM {table} WHERE user_id=? AND favouritable_id=? AND favouritable_type=?")
+        };
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(actor.id())
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .execute(tx.conn())
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Checks whether an already-visible entity is a favourite for the current member.
+    pub async fn contains(&self, actor: &UserContext, key: EntityKey) -> DomainResult<bool> {
+        if actor.is_guest() {
+            return Ok(false);
+        }
+        let table = self.0.prefix.table("favourites");
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE user_id=? AND favouritable_id=? AND favouritable_type=?)"
+        )))
+        .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).fetch_one(&self.0.pool).await?)
+    }
+}
+
+/// A BookStack subscription level.
+///
+/// ```
+/// use oxshelf_core::collaboration::WatchLevel;
+/// assert_eq!("updates".parse::<WatchLevel>().ok(), Some(WatchLevel::Updates));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WatchLevel {
+    /// Inherit from any watched parent, represented by no direct watch row.
+    Default,
+    /// Suppress all notifications.
+    Ignore,
+    /// Watch for new content.
+    New,
+    /// Watch for new content and updates.
+    Updates,
+    /// Watch for new content, updates, and comments.
+    Comments,
+}
+
+impl std::str::FromStr for WatchLevel {
+    type Err = DomainError;
+    fn from_str(name: &str) -> DomainResult<Self> {
+        match name {
+            "default" => Ok(Self::Default),
+            "ignore" => Ok(Self::Ignore),
+            "new" => Ok(Self::New),
+            "updates" => Ok(Self::Updates),
+            "comments" => Ok(Self::Comments),
+            _ => Err(DomainError::Invalid("invalid watch level")),
+        }
+    }
+}
+
+impl WatchLevel {
+    /// Returns the form value for this level.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Ignore => "ignore",
+            Self::New => "new",
+            Self::Updates => "updates",
+            Self::Comments => "comments",
+        }
+    }
+}
+
+/// A user's explicit notification subscriptions.
+pub struct Watches<'a>(&'a Repository);
+
+impl<'a> Watches<'a> {
+    /// Binds the watch store to the repository.
+    pub const fn new(repo: &'a Repository) -> Self {
+        Self(repo)
+    }
+
+    /// Changes a member's watch preference for an entity they can view.
+    pub async fn set(&self, actor: &UserContext, key: EntityKey, level: WatchLevel) -> DomainResult<Entity> {
+        require_member(actor)?;
+        actor.require(Permission::ReceiveNotifications)?;
+        let repo = self.0;
+        let mut tx = repo.begin_domain_transaction().await?;
+        let row = visible_on(repo, tx.conn(), actor, key).await?;
+        let table = repo.prefix.table("watches");
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE user_id=? AND watchable_id=? AND watchable_type=?"
+        )))
+        .bind(actor.id())
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .execute(tx.conn())
+        .await?;
+        let value: Option<u8> = match level {
+            WatchLevel::Default => None,
+            WatchLevel::Ignore => Some(0),
+            WatchLevel::New => Some(1),
+            WatchLevel::Updates => Some(2),
+            WatchLevel::Comments => Some(3),
+        };
+        if let Some(value) = value {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (user_id,watchable_id,watchable_type,level,created_at,updated_at) VALUES (?,?,?,?,NOW(),NOW())"
+            )))
+            .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).bind(value).execute(tx.conn()).await?;
+        }
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Returns a member's direct watch level for an already-visible entity.
+    pub async fn level(&self, actor: &UserContext, key: EntityKey) -> DomainResult<WatchLevel> {
+        let table = self.0.prefix.table("watches");
+        let value: Option<u8> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT level FROM {table} WHERE user_id=? AND watchable_id=? AND watchable_type=? ORDER BY id DESC LIMIT 1"
+        )))
+        .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).fetch_optional(&self.0.pool).await?;
+        Ok(match value {
+            Some(0) => WatchLevel::Ignore,
+            Some(1) => WatchLevel::New,
+            Some(2) => WatchLevel::Updates,
+            Some(3) => WatchLevel::Comments,
+            _ => WatchLevel::Default,
+        })
+    }
+}

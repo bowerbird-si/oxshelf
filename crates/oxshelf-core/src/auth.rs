@@ -260,14 +260,28 @@ impl Repository {
 
     /// Loads a user and their current role grants.
     pub async fn user_context(&self, id: u32) -> DomainResult<UserContext> {
-        let user = self.user(id).await?.ok_or(DomainError::NotFound)?;
+        self.user_context_on(&mut *self.pool.acquire().await?, id).await
+    }
+
+    pub(crate) async fn user_context_on(
+        &self,
+        db: &mut sqlx::MySqlConnection,
+        id: u32,
+    ) -> DomainResult<UserContext> {
+        let users = self.prefix.table("users");
+        let columns = crate::users::USER_COLUMNS;
+        let user = sqlx::query_as(AssertSqlSafe(format!("SELECT {columns} FROM {users} WHERE id=?")))
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or(DomainError::NotFound)?;
         let pivot = self.prefix.table("role_user");
         let roles = self.prefix.table("roles");
         let perms = self.prefix.table("role_permissions");
         let role_perms = self.prefix.table("permission_role");
         let rows: Vec<(u32, String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT r.id,r.system_name,p.name FROM {pivot} u JOIN {roles} r ON r.id=u.role_id LEFT JOIN {role_perms} rp ON rp.role_id=r.id LEFT JOIN {perms} p ON p.id=rp.permission_id WHERE u.user_id=? ORDER BY r.id"
-        ))).bind(id).fetch_all(&self.pool).await?;
+        ))).bind(id).fetch_all(db).await?;
         let mut roles = Vec::new();
         let mut grants = HashSet::new();
         let mut admin = false;

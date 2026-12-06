@@ -1,0 +1,443 @@
+use super::{require_member, visible_on};
+use crate::{
+    DomainError, DomainResult,
+    auth::UserContext,
+    models::{Entity, EntityKey, EntityType},
+    permissions::{Permission, PermissionApplicator},
+    repository::Repository,
+    settings::{SettingsRepo, truthy},
+};
+use laravel_rust_purifier::{Purifier, PurifierConfig, PurifierError};
+use serde_json::json;
+use sqlx::{AssertSqlSafe, MySqlConnection};
+use std::{cell::RefCell, collections::HashSet, sync::OnceLock};
+use time::OffsetDateTime;
+
+/// An HTML mention extractor. Only anchor attributes in the purified comment are used.
+///
+/// ```
+/// use oxshelf_core::collaboration::MentionParser;
+/// let ids = MentionParser::user_ids(r#"<a data-mention-user-id="2">@Sam</a>"#)?;
+/// assert_eq!(ids, [2]);
+/// # Ok::<(), oxshelf_core::DomainError>(())
+/// ```
+pub struct MentionParser;
+
+impl MentionParser {
+    /// Returns positive, unique account IDs in document order.
+    pub fn user_ids(html: &str) -> DomainResult<Vec<u32>> {
+        Ok(Self::from_clean(&sanitize(html)?))
+    }
+
+    fn from_clean(html: &str) -> Vec<u32> {
+        use html5ever::tokenizer::{
+            BufferQueue, StartTag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer,
+        };
+        #[derive(Default)]
+        struct Sink(RefCell<Vec<u32>>);
+        impl TokenSink for Sink {
+            type Handle = ();
+
+            fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+                if let TagToken(tag) = token
+                    && tag.kind == StartTag
+                    && &*tag.name == "a"
+                    && let Some(attr) = tag
+                        .attrs
+                        .iter()
+                        .find(|a| &*a.name.local == "data-mention-user-id")
+                    && let Ok(id) = attr.value.trim().parse::<u32>()
+                    && id > 0
+                {
+                    self.0.borrow_mut().push(id);
+                }
+                TokenSinkResult::Continue
+            }
+        }
+        let tokenizer = Tokenizer::new(Sink::default(), Default::default());
+        let buffer = BufferQueue::default();
+        buffer.push_back(html.into());
+        let _ = tokenizer.feed(&buffer);
+        tokenizer.end();
+        let mut ids = tokenizer.sink.0.into_inner();
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+        ids
+    }
+}
+
+fn sanitize(html: &str) -> DomainResult<String> {
+    static PURIFIER: OnceLock<Result<Purifier, PurifierError>> = OnceLock::new();
+    let purifier = PURIFIER.get_or_init(|| {
+        Purifier::new(Some(PurifierConfig::from_settings(Some(&json!({
+            "settings": {
+                "default": {"HTML.Allowed": "a[href|title|data-mention-user-id],b,blockquote,br,code,del,em,i,img[src|alt|width|height|title],li,ol,p,pre,s,strike,strong,sub,sup,u,ul"},
+                "custom_attributes": [["a", "data-mention-user-id", "Integer"]]
+            }
+        })))?))
+    }).as_ref().map_err(Clone::clone)?;
+    Ok(purifier.clean(html, None)?)
+}
+
+fn content_ref(value: &str) -> &str {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if value.chars().count() <= 191
+        && !value.chars().any(char::is_control)
+        && let Some(value_body) = value.strip_prefix("bkmrk-")
+        && let Some((head, range)) = value_body.rsplit_once(':')
+        && let Some((_, occurrence)) = head.rsplit_once(':')
+        && !occurrence.is_empty()
+        && digits(occurrence)
+        && (range.is_empty() || range.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b)))
+    {
+        return value;
+    }
+    ""
+}
+
+/// A comment and its public author information. Stored HTML is purified on read.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Comment {
+    /// Global ID, used for mutations.
+    pub id: u32,
+    /// ID of the page this comment belongs to.
+    pub commentable_id: u64,
+    /// Comment ID within the page.
+    pub local_id: u32,
+    /// Parent's local ID, if any.
+    pub parent_id: Option<u32>,
+    /// Sanitized body.
+    pub safe_html: String,
+    /// Inline selection reference, or empty.
+    pub content_ref: String,
+    /// Whether a top-level thread is archived.
+    pub archived: bool,
+    /// Author's account ID if known.
+    pub author_id: Option<u32>,
+    /// Public author name if the account still exists.
+    pub author_name: Option<String>,
+    /// Profile slug when the author's account still exists.
+    pub author_slug: Option<String>,
+    /// Creation time.
+    pub created_at: Option<OffsetDateTime>,
+    /// Last modification time.
+    pub updated_at: Option<OffsetDateTime>,
+}
+
+/// Mutations on a single existing comment.
+pub enum CommentChange<'a> {
+    /// Replace the HTML body.
+    Edit(&'a str),
+    /// Change the archive state of a root thread.
+    Archive(bool),
+    /// Remove the comment without deleting its replies.
+    Delete,
+}
+
+/// Permission-checked storage for published-page discussions.
+pub struct CommentRepo<'a>(&'a Repository);
+
+impl<'a> CommentRepo<'a> {
+    /// Binds comment storage to the repository.
+    pub const fn new(repo: &'a Repository) -> Self {
+        Self(repo)
+    }
+
+    /// Creates a comment, allocating the next local ID under the shared domain lock.
+    pub async fn create(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        html: &str,
+        parent: Option<i64>,
+        reference: &str,
+    ) -> DomainResult<Comment> {
+        require_member(actor)?;
+        let repo = self.0;
+        let mut tx = repo.begin_domain_transaction().await?;
+        let row = visible_on(repo, tx.conn(), actor, EntityKey::new(page, EntityType::Page)).await?;
+        actor.require(Permission::CommentCreateAll)?;
+        if repo.page_on(tx.conn(), page).await?.draft {
+            return Err(DomainError::Invalid("Cannot add a comment to a draft page"));
+        }
+        self.require_enabled(tx.conn()).await?;
+        let html = comment_body(html)?;
+        let table = repo.prefix.table("comments");
+        // Both the allocator and the parent lookup see committed rows after the domain lock.
+        let (max, parent_exists): (u64, i64) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT CAST(COALESCE(MAX(local_id),0) AS UNSIGNED) AS max_id,COUNT(CASE WHEN local_id=? THEN 1 END) FROM {table} WHERE commentable_type='page' AND commentable_id=?"
+        )))
+        .bind(parent).bind(page).fetch_one(tx.conn()).await?;
+        let local = u32::try_from(max)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(DomainError::Invalid("comment limit reached"))?;
+        let id = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (commentable_type,commentable_id,html,parent_id,local_id,created_by,updated_by,content_ref,archived,created_at,updated_at) VALUES ('page',?,?,?,?,?,?,?,0,NOW(),NOW())"
+        )))
+        .bind(page).bind(&html).bind(parent.filter(|_| parent_exists != 0)).bind(local)
+        .bind(actor.id()).bind(actor.id()).bind(content_ref(reference)).execute(tx.conn()).await?.last_insert_id();
+        self.mentions(tx.conn(), actor, &row, id, &html).await?;
+        repo.record_activity_on(tx.conn(), actor.id(), "comment_create", (id, "comment"), "")
+            .await?;
+        repo.record_activity(tx.conn(), actor.id(), "commented_on", row.key, "")
+            .await?;
+        let comment = self.read_on(tx.conn(), id).await?;
+        tx.commit().await?;
+        Ok(comment)
+    }
+
+    /// Changes a visible comment and returns the post-mutation comment or thread.
+    ///
+    /// Editing returns just the changed comment. Archive returns the page's full comment set so
+    /// the caller can render the root thread, and delete returns an empty list.
+    pub async fn change(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        change: CommentChange<'_>,
+    ) -> DomainResult<Vec<Comment>> {
+        require_member(actor)?;
+        let repo = self.0;
+        let mut tx = repo.begin_domain_transaction().await?;
+        let table = repo.prefix.table("comments");
+        let (page, local, parent, author): (u64, u32, Option<u32>, Option<u32>) =
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT commentable_id,local_id,parent_id,created_by FROM {table} WHERE id=? AND commentable_type='page'"
+            )))
+            .bind(id).fetch_optional(tx.conn()).await?.ok_or(DomainError::NotFound)?;
+        let row = visible_on(repo, tx.conn(), actor, EntityKey::new(page, EntityType::Page)).await?;
+        if repo.page_on(tx.conn(), page).await?.draft {
+            return Err(DomainError::NotFound);
+        }
+        self.require_enabled(tx.conn()).await?;
+        let update = owns_or_all(
+            actor,
+            author,
+            Permission::CommentUpdateOwn,
+            Permission::CommentUpdateAll,
+        );
+        let delete = owns_or_all(
+            actor,
+            author,
+            Permission::CommentDeleteOwn,
+            Permission::CommentDeleteAll,
+        );
+        let result = match change {
+            CommentChange::Edit(body) if update => {
+                let html = comment_body(body)?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET html=?,updated_by=?,updated_at=NOW() WHERE id=?"
+                )))
+                .bind(&html)
+                .bind(actor.id())
+                .bind(id)
+                .execute(tx.conn())
+                .await?;
+                self.mentions(tx.conn(), actor, &row, u64::from(id), &html)
+                    .await?;
+                vec![self.read_on(tx.conn(), u64::from(id)).await?]
+            }
+            CommentChange::Archive(archived) if update || delete => {
+                if parent.is_some() {
+                    return Err(DomainError::Invalid(
+                        "Only top-level comments can be archived or unarchived",
+                    ));
+                }
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET archived=?,updated_at=NOW() WHERE id=?"
+                )))
+                .bind(archived)
+                .bind(id)
+                .execute(tx.conn())
+                .await?;
+                self.list_on(tx.conn(), page).await?
+            }
+            CommentChange::Delete if delete => {
+                // Leave replies visible as roots and avoid linking them to a future reused local ID.
+                sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET parent_id=NULL WHERE commentable_type='page' AND commentable_id=? AND parent_id=?")))
+                    .bind(page).bind(local).execute(tx.conn()).await?;
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+                    .bind(id)
+                    .execute(tx.conn())
+                    .await?;
+                let history = repo.prefix.table("mention_history");
+                sqlx::query(AssertSqlSafe(format!(
+                    "DELETE FROM {history} WHERE mentionable_type='comment' AND mentionable_id=?"
+                )))
+                .bind(id)
+                .execute(tx.conn())
+                .await?;
+                Vec::new()
+            }
+            _ => return Err(DomainError::Forbidden),
+        };
+        let event = if matches!(change, CommentChange::Delete) {
+            "comment_delete"
+        } else {
+            "comment_update"
+        };
+        repo.record_activity_on(tx.conn(), actor.id(), event, (u64::from(id), "comment"), "")
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Loads the comments for a visible, published page when discussions are enabled.
+    pub async fn list(&self, actor: &UserContext, page: u64) -> DomainResult<Option<Vec<Comment>>> {
+        let mut tx = self.0.pool.begin().await?;
+        let row = self.0.page_on(&mut tx, page).await?;
+        if row.draft
+            || !PermissionApplicator::new(self.0, actor)
+                .check_on(&mut tx, &row.entity, Permission::View)
+                .await?
+        {
+            return Err(DomainError::NotFound);
+        }
+        let enabled = self.enabled(&mut tx).await?;
+        let comments = if enabled {
+            Some(self.list_on(&mut tx, page).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(comments)
+    }
+
+    async fn enabled(&self, db: &mut MySqlConnection) -> DomainResult<bool> {
+        Ok(!truthy(
+            &SettingsRepo::new(self.0)
+                .get_on(db, "app-disable-comments")
+                .await?,
+        ))
+    }
+
+    async fn require_enabled(&self, db: &mut MySqlConnection) -> DomainResult<()> {
+        if self.enabled(db).await? {
+            Ok(())
+        } else {
+            Err(DomainError::Forbidden)
+        }
+    }
+
+    fn select(&self, filter: &'static str) -> String {
+        let comments = self.0.prefix.table("comments");
+        let users = self.0.prefix.table("users");
+        format!(
+            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id WHERE c.commentable_type='page' AND {filter}"
+        )
+    }
+
+    async fn read_on(&self, db: &mut MySqlConnection, id: u64) -> DomainResult<Comment> {
+        let mut row: Comment = sqlx::query_as(AssertSqlSafe(self.select("c.id=?")))
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+        row.safe_html = sanitize(&row.safe_html)?;
+        Ok(row)
+    }
+
+    async fn list_on(&self, db: &mut MySqlConnection, page: u64) -> DomainResult<Vec<Comment>> {
+        let mut rows: Vec<Comment> = sqlx::query_as(AssertSqlSafe(
+            self.select("c.commentable_id=? ORDER BY c.local_id,c.id"),
+        ))
+        .bind(page)
+        .fetch_all(db)
+        .await?;
+        for row in &mut rows {
+            row.safe_html = sanitize(&row.safe_html)?;
+        }
+        Ok(rows)
+    }
+
+    async fn mentions(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        page: &Entity,
+        id: u64,
+        html: &str,
+    ) -> DomainResult<()> {
+        let history = self.0.prefix.table("mention_history");
+        let candidates = MentionParser::from_clean(html);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let previous: HashSet<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT to_user_id FROM {history} WHERE mentionable_type='comment' AND mentionable_id=?"
+        )))
+        .bind(id)
+        .fetch_all(&mut *db)
+        .await?
+        .into_iter()
+        .collect();
+        let settings = SettingsRepo::new(self.0);
+        for recipient in candidates {
+            if recipient == actor.id() || previous.contains(&recipient) {
+                continue;
+            }
+            let user = match self.0.user_context_on(db, recipient).await {
+                Ok(user) => user,
+                Err(DomainError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            if user.is_guest()
+                || !user.has(Permission::ReceiveNotifications)
+                || !truthy(
+                    &settings
+                        .get_user_on(db, recipient, "notifications#comment-mentions")
+                        .await?,
+                )
+                || !PermissionApplicator::new(self.0, &user)
+                    .check_on(db, page, Permission::View)
+                    .await?
+            {
+                continue;
+            }
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {history} (mentionable_type,mentionable_id,from_user_id,to_user_id,created_at,updated_at) VALUES ('comment',?,?,?,NOW(),NOW())"
+            )))
+            .bind(id).bind(actor.id()).bind(recipient).execute(&mut *db).await?;
+        }
+        Ok(())
+    }
+}
+
+fn owns_or_all(actor: &UserContext, owner: Option<u32>, own: Permission, all: Permission) -> bool {
+    actor.has(all) || (owner == Some(actor.id()) && actor.has(own))
+}
+
+fn comment_body(input: &str) -> DomainResult<String> {
+    if input.trim().is_empty() {
+        return Err(DomainError::Invalid("Comment HTML is required"));
+    }
+    sanitize(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_are_unique_anchors_in_safe_html() -> DomainResult<()> {
+        let html = r#"<script><a data-mention-user-id="100"></a></script><span data-mention-user-id="3">X</span>
+            <a data-mention-user-id="0">0</a><a data-mention-user-id="-1">-1</a>
+            <a data-mention-user-id="5" href="javascript:alert(1)" onclick="alert(1)">Five</a>
+            <a data-mention-user-id="5">Five</a><a data-mention-user-id="7">Seven</a>"#;
+        let safe = sanitize(html)?;
+        assert!(!safe.contains("alert"));
+        assert!(!safe.contains("<script"));
+        assert_eq!(MentionParser::user_ids(html)?, [5, 7]);
+        Ok(())
+    }
+
+    #[test]
+    fn references_use_bookmark_occurrence_and_optional_range() {
+        for good in ["bkmrk-x:0:", "bkmrk-a:10:2-5", "bkmrk-a:1:-"] {
+            assert_eq!(content_ref(good), good);
+        }
+        for bad in ["missing:0:", "bkmrk-x:x:", "bkmrk-x:1:2", "bkmrk-a\n:1:"] {
+            assert_eq!(content_ref(bad), "");
+        }
+    }
+}

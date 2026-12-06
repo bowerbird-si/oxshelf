@@ -8,12 +8,14 @@ pub mod repository;
 pub mod schema;
 
 pub mod auth;
+pub mod collaboration;
 pub mod entities;
 pub mod hooks;
 pub mod permissions;
 pub mod revisions;
 pub mod roles;
 pub mod settings;
+pub mod sorting;
 pub mod trash;
 pub mod users;
 

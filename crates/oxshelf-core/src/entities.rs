@@ -326,6 +326,8 @@ pub struct ContainerInput<'a> {
     pub image_id: Option<u32>,
     /// Optional sorting rule.
     pub sort_rule_id: Option<u32>,
+    /// Replacement tags when supplied, including an explicit empty list.
+    pub tags: Option<Vec<crate::collaboration::Tag>>,
 }
 
 /// A visible chapter and its visible pages.
@@ -883,6 +885,11 @@ impl Repository {
             .bind(actor.id()).bind(actor.id()).bind(actor.id()).execute(&mut *tx).await?.last_insert_id();
         let key = EntityKey::new(id, kind);
         self.store_container(&mut tx, actor, key, input).await?;
+        if kind == EntityType::Book && input.sort_rule_id.is_none() {
+            crate::sorting::SortRules::new(self)
+                .assign_default_on(&mut tx, id)
+                .await?;
+        }
         JointPermissionBuilder(self)
             .rebuild(&mut tx, Some(key), None)
             .await?;
@@ -892,6 +899,10 @@ impl Repository {
             self.edit_memberships_on(&mut tx, actor, id, books, false).await?;
         }
         self.emit_entity_event(&mut tx, EntityEvent::Created(key)).await?;
+        self.save_entity_tags(&mut tx, key, input.tags.as_deref()).await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, book)
+            .await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -966,6 +977,11 @@ impl Repository {
         let row = self.lock_entity(&mut tx, key).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
+        self.save_entity_tags(&mut tx, key, input.tags.as_deref()).await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, row.book_id)
+            .await?;
+        let row = self.lock_entity(&mut tx, key).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -1109,17 +1125,20 @@ impl Repository {
             "",
         )
         .await?;
-        let out = self.lock_entity(&mut tx, key).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Moved(&source))
             .await?;
         for page in &moved_children {
             self.emit_entity_event(&mut tx, EntityEvent::Moved(page)).await?;
         }
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, Some(book))
+            .await?;
+        let out = self.lock_entity(&mut tx, key).await?;
         tx.commit().await?;
         Ok(out)
     }
 
-    async fn move_row(
+    pub(crate) async fn move_row(
         &self,
         db: &mut MySqlConnection,
         actor: &UserContext,

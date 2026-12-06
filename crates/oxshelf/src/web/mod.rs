@@ -276,8 +276,7 @@ struct WebRequest<'a> {
     actor: Option<UserContext>,
     ctx: RenderRequestContext,
     form: Fields,
-    // Consumed by the M2 route modules once their handlers are wired.
-    #[expect(dead_code)]
+    // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
     #[expect(dead_code)]
     files: Vec<UploadedFile>,

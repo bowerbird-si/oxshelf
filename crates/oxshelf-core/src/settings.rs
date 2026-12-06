@@ -192,6 +192,15 @@ impl<'a> SettingsRepo<'a> {
 
     /// Writes a value in BookStack's string or JSON array encoding.
     pub async fn set(&self, key: &str, value: &Value) -> sqlx::Result<()> {
+        self.set_on(&mut *self.0.pool.acquire().await?, key, value).await
+    }
+
+    pub(crate) async fn set_on(
+        &self,
+        db: &mut MySqlConnection,
+        key: &str,
+        value: &Value,
+    ) -> sqlx::Result<()> {
         let table = self.0.prefix.table("settings");
         let (encoded, kind) = match value {
             Value::String(s) => (s.clone(), "string"),
@@ -211,7 +220,7 @@ impl<'a> SettingsRepo<'a> {
             value => (value.to_string(), "string"),
         };
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (setting_key,value,type,created_at,updated_at) VALUES (?,?,?,NOW(),NOW()) ON DUPLICATE KEY UPDATE value=VALUES(value),type=VALUES(type),updated_at=NOW()")))
-            .bind(key).bind(encoded).bind(kind).execute(&self.0.pool).await?;
+            .bind(key).bind(encoded).bind(kind).execute(db).await?;
         Ok(())
     }
 
@@ -254,6 +263,26 @@ impl<'a> SettingsRepo<'a> {
             .cloned()
             .unwrap_or_else(|| default_value(key));
         self.get_with_default(&format!("user:{id}:{key}"), fallback).await
+    }
+
+    pub(crate) async fn get_user_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+        key: &str,
+    ) -> sqlx::Result<Value> {
+        let fallback = self
+            .0
+            .setting_defaults
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default_value(key));
+        Ok(
+            match self.read_on(db, &format!("user:{id}:{key}"), false).await? {
+                Some(row) => coerce(&row.value, &row.value_type, fallback),
+                None => fallback,
+            },
+        )
     }
 
     /// Writes a persisted user setting.

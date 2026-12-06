@@ -62,7 +62,7 @@ fn url(entity: &Entity, book_slug: &str, draft: bool) -> String {
     }
 }
 
-fn entity_view(entity: &Entity, book_slug: &str, draft: bool) -> Value {
+pub(super) fn entity_view(entity: &Entity, book_slug: &str, draft: bool) -> Value {
     json!({
         "id": entity.key.id, "type": entity.key.kind.as_str(), "name": entity.name,
         "slug": entity.slug, "url": url(entity, book_slug, draft), "book_id": entity.book_id,
@@ -99,8 +99,9 @@ fn page_view(page: &Page, book_slug: &str) -> Result<Value> {
     Ok(view)
 }
 
-fn input(fields: &Fields) -> PageInput<'_> {
-    PageInput {
+fn input<'a>(req: &'a WebRequest<'_>) -> Result<PageInput<'a>> {
+    let fields = &req.form;
+    Ok(PageInput {
         name: fields.get("name"),
         html: fields.get("html"),
         markdown: fields.get("markdown"),
@@ -110,11 +111,13 @@ fn input(fields: &Fields) -> PageInput<'_> {
             .or(fields.get("revision_summary")),
         editor: fields.get("editor"),
         template: fields.get("template").map(checked),
-    }
+        tags: super::m2::collaboration::tags_input(req)?,
+    })
 }
 
-fn container_input(fields: &Fields) -> ContainerInput<'_> {
-    ContainerInput {
+fn container_input<'a>(req: &'a WebRequest<'_>) -> Result<ContainerInput<'a>> {
+    let fields = &req.form;
+    Ok(ContainerInput {
         name: fields.text("name"),
         description_html: fields
             .get("description_html")
@@ -126,8 +129,9 @@ fn container_input(fields: &Fields) -> ContainerInput<'_> {
                 .map_or(FieldUpdate::Keep, |id| FieldUpdate::Set((id != 0).then_some(id))),
             None => FieldUpdate::Keep,
         },
+        tags: super::m2::collaboration::tags_input(req)?,
         ..Default::default()
-    }
+    })
 }
 
 fn get(req: &WebRequest<'_>) -> bool {
@@ -188,7 +192,7 @@ async fn entity_by_slug(
         .await?)
 }
 
-async fn canonical(req: &WebRequest<'_>, entity: &Entity) -> Result<String> {
+pub(super) async fn canonical(req: &WebRequest<'_>, entity: &Entity) -> Result<String> {
     let draft = if entity.key.kind == PageKind {
         req.app
             .repo
@@ -246,6 +250,7 @@ async fn page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
     let book = parent_view(req, &page.entity).await?;
     let slug = book["slug"].as_str().unwrap_or_default();
     let mut view = page_view(page, slug)?;
+    super::m2::collaboration::entity_details(req, &page.entity, &mut view, !page.draft).await?;
     let chapter = match page.entity.chapter_id.filter(|&id| id != 0) {
         Some(id) => req.app.repo.visible_chapter(req.actor()?, id).await?,
         None => None,
@@ -319,7 +324,7 @@ fn sidebar(location: &str, current: &Value, book: &Value, tree: &[Value]) -> Val
             "pages-show" => "pages.parts.show-sidebar-section-actions",
             "chapters-show" => "chapters.parts.show-sidebar-section-actions",
             _ => "books.parts.show-sidebar-section-actions",
-        }, "data": {"watch_options": {"can_watch":false,"is_watching":false}}}]
+        }, "data": {"watch_options": current["watch_options"]}}]
     })
 }
 
@@ -498,7 +503,7 @@ async fn create_container(
     if req.method != Method::POST {
         return Err(method_not_allowed());
     }
-    let data = container_input(&req.form);
+    let data = container_input(req)?;
     let row = match kind {
         Shelf => {
             let books = book_ids(&req.form)?;
@@ -550,7 +555,7 @@ async fn show_container(
             } else {
                 None
             };
-            let input = container_input(&req.form);
+            let input = container_input(req)?;
             let updated = if kind == Shelf {
                 repo.update_shelf(req.actor()?, row.key.id, &input, books.as_deref())
                     .await?
@@ -599,6 +604,7 @@ async fn show_container(
                 .map(meta_view)
                 .collect::<Vec<_>>();
             let mut view = container_view(row, "", &shelf.data)?;
+            super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             view["visible_books"] = json!(books);
             let available = if action == ["edit"] {
                 available_books(req, &books).await?
@@ -609,7 +615,8 @@ async fn show_container(
         }
         Book => {
             let book = repo.visible_book(actor, row.key.id).await?.ok_or_else(missing)?;
-            let view = container_view(row, "", &book.data)?;
+            let mut view = container_view(row, "", &book.data)?;
+            super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             let children = if action.is_empty() {
                 tree(req, row).await?
             } else {
@@ -625,6 +632,7 @@ async fn show_container(
             let parent = parent.ok_or_else(missing)?;
             let book = parent_view(req, row).await?;
             let mut view = container_view(row, slug, &chapter.data)?;
+            super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             view["book"] = book.clone();
             let children = if action.is_empty() {
                 tree(req, parent).await?
@@ -642,6 +650,7 @@ async fn show_container(
         PageKind => return Err(missing()),
     };
     data["page_title"] = json!(row.name);
+    data["watch_options"] = data[model(kind)]["watch_options"].clone();
     data["view"] = json!("list");
     data["list_options"] = list_sort(prefix);
     req.render(
@@ -714,7 +723,7 @@ async fn create_page(
     let repo = &req.app.repo;
     require(req, parent, Permission::PageCreate).await?;
     if req.method == Method::POST {
-        let input = input(&req.form);
+        let input = input(req)?;
         let chapter_id = chapter.map(|e| e.key.id);
         if !guest && checked(req.form.text("save_draft")) {
             let page = repo
@@ -823,7 +832,7 @@ async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]
             render_edit(req, &page).await
         }
         [] if req.method == Method::POST => {
-            let page = repo.publish_draft(actor, id, &input(&req.form)).await?;
+            let page = repo.publish_draft(actor, id, &input(req)?).await?;
             req.flash("success", "Page published.");
             Ok(req.redirect(&url(&page.entity, &book.slug, false)))
         }
@@ -860,7 +869,7 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
         if req.method != Method::PUT {
             return Err(method_not_allowed());
         }
-        let draft = repo.save_draft(actor, id, &input(&req.form)).await?;
+        let draft = repo.save_draft(actor, id, &input(req)?).await?;
         let updated = match draft {
             SavedDraft::Page(page) => page.entity.updated_at,
             SavedDraft::Update(revision) => revision.updated_at,
@@ -899,17 +908,17 @@ async fn published(
             project_access(req, book).await?;
             let book_view = entity_view(book, "", false);
             let data = page_data(req, &page).await?;
+            let comment_tree = super::m2::collaboration::page_comments(req, row.key.id).await?;
             req.render(
                 "pages.show",
-                json!({"page":data, "page_title":row.name,"comment_tree":{"enabled":false},
-                "view_blocks":sidebar("pages-show",&data,&book_view,&tree(req,book).await?)}),
+                json!({"page":data, "page_title":row.name,
+                "comment_tree":comment_tree,
+                "watch_options":data["watch_options"],"view_blocks":sidebar("pages-show",&data,&book_view,&tree(req,book).await?)}),
             )
         }
         ["edit"] if get(req) => render_edit(req, &page).await,
         [] if req.method == Method::PUT => {
-            let page = repo
-                .update_page(req.actor()?, row.key.id, &input(&req.form))
-                .await?;
+            let page = repo.update_page(req.actor()?, row.key.id, &input(req)?).await?;
             req.flash("success", "Page updated.");
             Ok(req.redirect(&url(&page.entity, &book.slug, false)))
         }

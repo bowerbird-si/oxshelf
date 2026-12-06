@@ -462,74 +462,6 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     }
 }
 
-async fn preferences(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
-    if req.method != Method::PATCH {
-        return Err(method_not_allowed());
-    }
-    let actor = req.actor()?;
-    let id = actor.id();
-    let public = actor.is_guest();
-    let settings = SettingsRepo::new(&req.app.repo);
-    let mut changes = Vec::<(String, String)>::new();
-    match path {
-        ["change-view", ty @ ("books" | "bookshelves" | "bookshelf")] => {
-            let view = if req.form.text("view") == "grid" {
-                "grid"
-            } else {
-                "list"
-            };
-            changes.push((format!("{ty}_view_type"), view.into()));
-        }
-        [
-            "change-sort",
-            ty @ ("books" | "bookshelves" | "shelf_books" | "users" | "roles" | "page_revisions" | "webhooks"
-            | "tags"),
-        ] => {
-            let sort: String = req.form.get("sort").unwrap_or("name").chars().take(50).collect();
-            let order = if req.form.text("order") == "desc" {
-                "desc"
-            } else {
-                "asc"
-            };
-            changes.extend([
-                (format!("{ty}_sort"), sort),
-                (format!("{ty}_sort_order"), order.into()),
-            ]);
-        }
-        ["change-expansion", "home-details"] => changes.push((
-            "section_expansion#home-details".into(),
-            checked(req.form.text("expand")).to_string(),
-        )),
-        ["toggle-dark-mode"] => {
-            let old = req
-                .ctx
-                .preferences
-                .get("dark-mode-enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or_default();
-            changes.push(("dark-mode-enabled".into(), (!old).to_string()));
-        }
-        _ => return Err(missing()),
-    }
-    for (key, value) in changes {
-        if public {
-            req.session
-                .preferences
-                .insert(key, coerce(&value, "string", Value::Null));
-        } else {
-            settings.set_user(id, &key, &value).await?;
-        }
-    }
-    if path.first() == Some(&"change-expansion") {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    Ok(req
-        .form
-        .get("_return")
-        .and_then(|url| intended(req.app.mount(), url))
-        .map_or_else(|| req.redirect("/"), |url| redirect(&url)))
-}
-
 async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     require(req, Permission::SettingsManage)?;
     if path.is_empty() && get(req) {
@@ -729,7 +661,6 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         ["settings", "recycle-bin", tail @ ..] => recycle(req, tail).await,
         ["settings", tail @ ..] => settings(req, tail).await,
         ["my-account", tail @ ..] => account(req, tail).await,
-        ["preferences", tail @ ..] => preferences(req, tail).await,
         ["user", slug] if get(req) => {
             let user = req.app.repo.user_by_slug(slug).await?.ok_or_else(missing)?;
             use oxshelf_core::models::EntityType;

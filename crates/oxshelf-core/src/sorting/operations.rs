@@ -1,0 +1,189 @@
+use crate::{
+    DomainError, DomainResult,
+    models::{Entity, EntityType},
+};
+use std::cmp::Ordering;
+
+macro_rules! operations {
+    ($($(#[$doc:meta])* $variant:ident => $name:literal),+ $(,)?) => {
+        /// The ten sorting operations defined by BookStack.
+        ///
+        /// ```
+        /// use oxshelf_core::sorting::SortRuleOperation;
+        /// assert_eq!(SortRuleOperation::ChaptersFirst.as_str(), "chapters_first");
+        /// ```
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum SortRuleOperation {
+            $($(#[$doc])* $variant),+
+        }
+
+        impl SortRuleOperation {
+            /// All possible operations, in their configuration menu order.
+            pub const ALL: [Self; 10] = [$(Self::$variant),+];
+
+            /// Returns the stored BookStack operation name.
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+        }
+
+        impl std::str::FromStr for SortRuleOperation {
+            type Err = DomainError;
+            fn from_str(value: &str) -> DomainResult<Self> {
+                match value {
+                    $($name => Ok(Self::$variant),)+
+                    _ => Err(DomainError::Invalid("unknown sort operation")),
+                }
+            }
+        }
+    };
+}
+
+operations! {
+    /// Sort transliterated names ascending.
+    NameAsc => "name_asc",
+    /// Sort transliterated names descending.
+    NameDesc => "name_desc",
+    /// Sort leading numbers ascending.
+    NameNumericAsc => "name_numeric_asc",
+    /// Sort leading numbers descending.
+    NameNumericDesc => "name_numeric_desc",
+    /// Sort oldest creations first.
+    CreatedDateAsc => "created_date_asc",
+    /// Sort newest creations first.
+    CreatedDateDesc => "created_date_desc",
+    /// Sort oldest modifications first.
+    UpdatedDateAsc => "updated_date_asc",
+    /// Sort newest modifications first.
+    UpdatedDateDesc => "updated_date_desc",
+    /// Keep chapters before direct pages.
+    ChaptersFirst => "chapters_first",
+    /// Keep chapters after direct pages.
+    ChaptersLast => "chapters_last",
+}
+
+impl SortRuleOperation {
+    fn compare(self, a: &Entity, b: &Entity) -> Ordering {
+        let name = |e: &Entity| deunicode::deunicode(&e.name).to_ascii_lowercase();
+        let chapter = |e: &Entity| e.key.kind == EntityType::Chapter;
+        match self {
+            Self::NameAsc => compare_names(&name(a), &name(b)),
+            Self::NameDesc => compare_names(&name(b), &name(a)),
+            Self::NameNumericAsc => numeric(&a.name).total_cmp(&numeric(&b.name)),
+            Self::NameNumericDesc => numeric(&b.name).total_cmp(&numeric(&a.name)),
+            Self::CreatedDateAsc => a.created_at.cmp(&b.created_at),
+            Self::CreatedDateDesc => b.created_at.cmp(&a.created_at),
+            Self::UpdatedDateAsc => a.updated_at.cmp(&b.updated_at),
+            Self::UpdatedDateDesc => b.updated_at.cmp(&a.updated_at),
+            Self::ChaptersFirst => chapter(b).cmp(&chapter(a)),
+            Self::ChaptersLast => chapter(a).cmp(&chapter(b)),
+        }
+    }
+}
+
+fn compare_names(left: &str, right: &str) -> Ordering {
+    // PHP's string comparison treats two numeric strings as numbers. The separate
+    // name_numeric operations also compare prefixes of otherwise nonnumeric names.
+    let a = left.trim();
+    let b = right.trim();
+    if let (Ok(a), Ok(b)) = (a.parse::<i64>(), b.parse::<i64>()) {
+        return a.cmp(&b);
+    }
+    let numeric_chars = |s: &str| {
+        s.bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e'))
+    };
+    if numeric_chars(a)
+        && numeric_chars(b)
+        && let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>())
+        && let Some(order) = a.partial_cmp(&b)
+    {
+        return order;
+    }
+    left.cmp(right)
+}
+
+fn numeric(name: &str) -> f64 {
+    let n = name.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return 0.;
+    }
+    let rest = &name[n..];
+    let end = if let Some(decimals) = rest.strip_prefix('.') {
+        n + 1 + decimals.bytes().take_while(u8::is_ascii_digit).count()
+    } else {
+        n
+    };
+    name[..end].parse().unwrap_or_default()
+}
+
+pub(super) fn sort(items: &mut [Entity], sequence: &[SortRuleOperation]) {
+    // Each pass is stable. Later operations take precedence, as in BookStack.
+    for &op in sequence {
+        items.sort_by(|a, b| op.compare(a, b));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::EntityKey;
+
+    fn entity(kind: EntityType, name: &str, created: i64, updated: i64) -> DomainResult<Entity> {
+        let ts = |seconds| {
+            time::OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| DomainError::Invalid("test date"))
+        };
+        Ok(Entity {
+            key: EntityKey::new(1, kind),
+            name: name.into(),
+            slug: String::new(),
+            book_id: None,
+            chapter_id: None,
+            priority: None,
+            created_by: None,
+            updated_by: None,
+            owned_by: None,
+            created_at: Some(ts(created)?),
+            updated_at: Some(ts(updated)?),
+            deleted_at: None,
+        })
+    }
+
+    #[test]
+    fn exact_operations_and_comparison_directions() -> DomainResult<()> {
+        let chapter = entity(EntityType::Chapter, "2.5 Section", 1, 4)?;
+        let page = entity(EntityType::Page, "11 Section", 2, 3)?;
+        let cases = [
+            Ordering::Greater,
+            Ordering::Less,
+            Ordering::Less,
+            Ordering::Greater,
+            Ordering::Less,
+            Ordering::Greater,
+            Ordering::Greater,
+            Ordering::Less,
+            Ordering::Less,
+            Ordering::Greater,
+        ];
+        for (op, expected) in SortRuleOperation::ALL.into_iter().zip(cases) {
+            assert_eq!(op.as_str().parse::<SortRuleOperation>()?, op);
+            assert_eq!(op.compare(&chapter, &page), expected, "{}", op.as_str());
+        }
+        let accented = entity(EntityType::Page, "Éclair", 1, 1)?;
+        let same = entity(EntityType::Page, "eclair", 1, 1)?;
+        assert_eq!(
+            SortRuleOperation::NameAsc.compare(&accented, &same),
+            Ordering::Equal
+        );
+        assert_eq!(compare_names("10", "2"), Ordering::Greater);
+        assert_eq!(compare_names("10 page", "2 page"), Ordering::Less);
+        assert_eq!(compare_names("1e2", "30"), Ordering::Greater);
+        let mut rows = vec![chapter, page];
+        sort(
+            &mut rows,
+            &[SortRuleOperation::NameAsc, SortRuleOperation::ChaptersFirst],
+        );
+        assert_eq!(rows[0].key.kind, EntityType::Chapter);
+        Ok(())
+    }
+}

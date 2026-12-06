@@ -5,7 +5,7 @@
 //! Unclaimed routes continue to the M1 admin/wiki dispatchers.
 
 mod attachments;
-mod collaboration;
+pub(super) mod collaboration;
 mod editors;
 mod media;
 mod references;

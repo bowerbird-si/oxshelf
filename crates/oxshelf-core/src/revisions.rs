@@ -32,6 +32,8 @@ pub struct PageInput<'a> {
     pub editor: Option<&'a str>,
     /// Template flag, changeable by template managers.
     pub template: Option<bool>,
+    /// Replacement tags when supplied, including an explicit empty list.
+    pub tags: Option<Vec<crate::collaboration::Tag>>,
 }
 
 /// A historical version or a user's own unpublished edit.
@@ -160,6 +162,8 @@ impl Repository {
         let draft = self.page_on(&mut tx, id).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
             .await?;
+        self.save_entity_tags(&mut tx, key(id), input.tags.as_deref())
+            .await?;
         tx.commit().await?;
         Ok(draft)
     }
@@ -209,6 +213,12 @@ impl Repository {
         let page = self.publish_on(&mut tx, actor, initial, input).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
             .await?;
+        self.save_entity_tags(&mut tx, key(id), input.tags.as_deref())
+            .await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, page.entity.book_id)
+            .await?;
+        let page = self.page_on(&mut tx, id).await?;
         tx.commit().await?;
         Ok(page)
     }
@@ -370,6 +380,8 @@ impl Repository {
             let draft = self.page_on(&mut tx, page_id).await?;
             self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
                 .await?;
+            self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
+                .await?;
             SavedDraft::Page(draft)
         } else {
             let table = self.prefix.table("page_revisions");
@@ -430,6 +442,12 @@ impl Repository {
         let page = self.publish_on(&mut tx, actor, page, input).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
             .await?;
+        self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
+            .await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, page.entity.book_id)
+            .await?;
+        let page = self.page_on(&mut tx, page_id).await?;
         tx.commit().await?;
         Ok(page)
     }
@@ -482,6 +500,12 @@ impl Repository {
         let page = self.update_version(&mut tx, actor, page, input, false).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
+        self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
+            .await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, page.entity.book_id)
+            .await?;
+        let page = self.page_on(&mut tx, page_id).await?;
         tx.commit().await?;
         Ok(page)
     }

@@ -127,6 +127,17 @@ impl DomainTransaction<'_> {
             .await
     }
 
+    /// Replaces tags on an already-authorized entity and runs the tag hooks.
+    pub async fn replace_tags(
+        &mut self,
+        key: EntityKey,
+        tags: &[crate::collaboration::Tag],
+    ) -> DomainResult<()> {
+        self.repo.lock_entity(&mut self.tx, key).await?;
+        crate::collaboration::write_tags(self.repo, &mut self.tx, key, tags).await?;
+        self.notify_tags_saved(key).await
+    }
+
     /// Commits the transaction.
     pub async fn commit(self) -> DomainResult<()> {
         self.tx.commit().await?;
