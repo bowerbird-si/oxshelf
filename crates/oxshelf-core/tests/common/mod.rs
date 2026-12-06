@@ -17,6 +17,9 @@ pub struct Fixture {
 impl Fixture {
     pub async fn open() -> Result<Option<Self>> {
         let Some(url) = std::env::var_os("TEST_MYSQL_URL") else {
+            if std::env::var_os("OXSHELF_REQUIRE_MYSQL_TESTS").as_deref() == Some("1".as_ref()) {
+                return Err("TEST_MYSQL_URL is required when OXSHELF_REQUIRE_MYSQL_TESTS=1".into());
+            }
             return Ok(None);
         };
         let url = url.into_string().map_err(|_| "TEST_MYSQL_URL is not UTF-8")?;

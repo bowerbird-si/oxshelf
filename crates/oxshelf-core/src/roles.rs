@@ -6,6 +6,7 @@ use crate::{
     models::Role,
     permissions::{JointPermissionBuilder, Permission},
     repository::Repository,
+    settings::{REGISTRATION_ROLE, SettingsRepo, integer},
 };
 use sqlx::{AssertSqlSafe, MySqlConnection};
 use std::collections::BTreeSet;
@@ -61,7 +62,7 @@ impl Repository {
         self.role(id).await?.ok_or(DomainError::NotFound)
     }
 
-    /// Updates a role. The system admin's seeded grants are not editable.
+    /// Updates a role, preserving the system admin’s vital administrative grants.
     pub async fn update_role(
         &self,
         actor: &UserContext,
@@ -94,9 +95,17 @@ impl Repository {
         };
         sqlx::query(AssertSqlSafe(format!("UPDATE {roles} SET display_name=?,description=?,external_auth_id=?,mfa_enforced=?,updated_at=NOW() WHERE id=?")))
             .bind(input.name.trim()).bind(input.description).bind(external_auth_id).bind(mfa).bind(id).execute(&mut *tx).await?;
-        if role.system_name != "admin" {
-            self.sync_permissions(&mut tx, id, input.permissions).await?;
+        let mut selected = input.permissions.to_vec();
+        if role.system_name == "admin" {
+            selected.extend([
+                Permission::UsersManage,
+                Permission::UserRolesManage,
+                Permission::RestrictionsManageAll,
+                Permission::RestrictionsManageOwn,
+                Permission::SettingsManage,
+            ]);
         }
+        self.sync_permissions(&mut tx, id, &selected).await?;
         JointPermissionBuilder(self)
             .rebuild(&mut tx, None, Some(id))
             .await?;
@@ -119,6 +128,9 @@ impl Repository {
         .ok_or(DomainError::NotFound)?;
         if !system.is_empty() {
             return Err(DomainError::Invalid("cannot delete a system role"));
+        }
+        if integer(&SettingsRepo(self).get_locked(&mut tx, REGISTRATION_ROLE).await?) == Some(i64::from(id)) {
+            return Err(DomainError::Invalid("cannot delete the registration role"));
         }
         for table in ["entity_permissions", "joint_permissions"] {
             let table = self.prefix.table(table);

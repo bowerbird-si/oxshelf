@@ -57,9 +57,21 @@ impl Repository {
         key: EntityKey,
         detail: &str,
     ) -> sqlx::Result<()> {
+        self.record_activity_on(db, actor, event, (key.id, key.kind.as_str()), detail)
+            .await
+    }
+
+    pub(crate) async fn record_activity_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: u32,
+        event: &'static str,
+        target: (u64, &str),
+        detail: &str,
+    ) -> sqlx::Result<()> {
         let table = self.prefix.table("activities");
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())")))
-            .bind(event).bind(detail).bind(actor).bind("").bind(key.id).bind(key.kind.as_str()).execute(db).await?;
+            .bind(event).bind(detail).bind(actor).bind("").bind(target.0).bind(target.1).execute(db).await?;
         Ok(())
     }
 }

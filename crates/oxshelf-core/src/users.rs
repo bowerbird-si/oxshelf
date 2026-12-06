@@ -2,7 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
-    auth::{UserContext, hash_in_background},
+    auth::UserContext,
     entities::SlugGenerator,
     models::User,
     permissions::{JointPermissionBuilder, Permission},
@@ -65,7 +65,7 @@ impl Repository {
         actor.require(Permission::UsersManage)?;
         self.authorize_roles(actor, input.role_ids).await?;
         let hash = match input.password {
-            Some(password) => hash_in_background(password).await?,
+            Some(password) => self.hash_in_background(password).await?,
             None => "!".into(),
         };
         let mut tx = self.pool.begin().await?;
@@ -106,13 +106,13 @@ impl Repository {
         self.authorize_roles(actor, input.role_ids).await?;
         validate(input)?;
         let hash = match input.password {
-            Some(password) => Some(hash_in_background(password).await?),
+            Some(password) => Some(self.hash_in_background(password).await?),
             None => None,
         };
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let user = self.lock_account(&mut tx, id).await?;
-        self.guard_admin(&mut tx, id, input.role_ids, actor).await?;
+        self.guard_admin(&mut tx, id, Some(input.role_ids), actor).await?;
         let users = self.prefix.table("users");
         let slug = if user.name != input.name.trim() {
             SlugGenerator(self)
@@ -153,7 +153,7 @@ impl Repository {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let user = self.lock_account(&mut tx, id).await?;
-        self.guard_admin(&mut tx, id, &[], actor).await?;
+        self.guard_admin(&mut tx, id, Some(&[]), actor).await?;
         if let Some(owner) = new_owner {
             if id == owner {
                 return Err(DomainError::Invalid(
@@ -298,11 +298,11 @@ impl Repository {
         Ok(())
     }
 
-    async fn guard_admin(
+    pub(crate) async fn guard_admin(
         &self,
         db: &mut MySqlConnection,
         id: u32,
-        new_roles: &[u32],
+        new_roles: Option<&[u32]>,
         actor: &UserContext,
     ) -> DomainResult<()> {
         let roles = self.prefix.table("roles");
@@ -322,7 +322,7 @@ impl Repository {
         if ids.contains(&id) && !actor.is_admin() {
             return Err(DomainError::Forbidden);
         }
-        if ids.as_slice() == [id] && !new_roles.contains(&admin) {
+        if ids.as_slice() == [id] && new_roles.is_some_and(|roles| !roles.contains(&admin)) {
             return Err(DomainError::Invalid("cannot remove the last admin"));
         }
         Ok(())

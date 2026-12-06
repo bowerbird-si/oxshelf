@@ -4,6 +4,8 @@ use crate::{models::Setting, repository::Repository};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, MySqlConnection};
 
+pub(crate) const REGISTRATION_ROLE: &str = "registration-role";
+
 /// Converts a stored setting to its BookStack value, using the supplied fallback for empty strings.
 ///
 /// ```
@@ -104,9 +106,18 @@ impl<'a> SettingsRepo<'a> {
     }
 
     pub(crate) async fn get_on(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<Value> {
+        self.read_on(db, key, false).await
+    }
+
+    pub(crate) async fn get_locked(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<Value> {
+        self.read_on(db, key, true).await
+    }
+
+    async fn read_on(&self, db: &mut MySqlConnection, key: &str, lock: bool) -> sqlx::Result<Value> {
         let table = self.0.prefix.table("settings");
+        let locking = if lock { " FOR UPDATE" } else { "" };
         let row: Option<Setting> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {table} WHERE setting_key=?"
+            "SELECT * FROM {table} WHERE setting_key=?{locking}"
         )))
         .bind(key)
         .fetch_optional(db)

@@ -1,5 +1,7 @@
 //! Draft page workflow, autosaves, and published page revisions.
 
+use std::borrow::Cow;
+
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -14,7 +16,7 @@ use time::OffsetDateTime;
 
 /// Inputs to a page edit. Omitted fields keep their current values.
 ///
-/// HTML for Markdown pages is supplied by the editor/renderer and is purified just like WYSIWYG HTML.
+/// Non-empty Markdown takes precedence over HTML. Rendered HTML is always purified.
 #[derive(Default)]
 pub struct PageInput<'a> {
     /// New title, if supplied.
@@ -77,6 +79,17 @@ fn key(id: u64) -> EntityKey {
     EntityKey::new(id, EntityType::Page)
 }
 
+fn canonical_html<'a>(html: &'a str, markdown: &str) -> Cow<'a, str> {
+    if markdown.is_empty() {
+        return Cow::Borrowed(html);
+    }
+    let mut options = comrak::Options::default();
+    options.extension.table = true;
+    options.extension.strikethrough = true;
+    options.extension.tasklist = true;
+    Cow::Owned(comrak::markdown_to_html(markdown, &options))
+}
+
 impl Repository {
     /// Creates an unpublished, actor-owned page and copies the first visible default template.
     pub async fn create_draft_page(
@@ -90,10 +103,55 @@ impl Repository {
         }
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let parent = self.lock_parent(&mut tx, book, chapter).await?;
+        let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        JointPermissionBuilder(self)
+            .rebuild(&mut tx, Some(key(id)), None)
+            .await?;
+        let draft = self.page_on(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(draft)
+    }
+
+    /// Creates and publishes a guest page atomically, without committing a
+    /// shared draft. The caller must first resolve a valid public web context.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, book: u64) -> oxshelf_core::DomainResult<()> {
+    /// let guest = repo.public_user().await?;
+    /// repo.create_guest_page(&guest, book, None, &Default::default()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_guest_page(
+        &self,
+        actor: &UserContext,
+        book: u64,
+        chapter: Option<u64>,
+        input: &PageInput<'_>,
+    ) -> DomainResult<Page> {
+        if !actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        let initial = self.page_on(&mut tx, id).await?;
+        let page = self.publish_on(&mut tx, actor, initial, input).await?;
+        tx.commit().await?;
+        Ok(page)
+    }
+
+    async fn insert_initial_page(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        book: u64,
+        chapter: Option<u64>,
+    ) -> DomainResult<u64> {
+        let parent = self.lock_parent(db, book, chapter).await?;
         let access = PermissionApplicator::new(self, actor);
-        access.require(&mut tx, &parent, Permission::View).await?;
-        access.require(&mut tx, &parent, Permission::PageCreate).await?;
+        access.require(db, &parent, Permission::View).await?;
+        access.require(db, &parent, Permission::PageCreate).await?;
         let container = self.prefix.table("entity_container_data");
         let entities = self.prefix.table("entities");
         let pages = self.prefix.table("entity_page_data");
@@ -111,7 +169,7 @@ impl Repository {
             )))
             .bind(parent.id)
             .bind(parent.kind.as_str())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *db)
             .await?
             .flatten();
             let Some(id) = id else {
@@ -131,29 +189,24 @@ impl Repository {
             access.restrict_entity_sql(&mut query);
             template = query
                 .build_query_as::<(String, String)>()
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *db)
                 .await?;
             if template.is_some() {
                 break;
             }
         }
 
-        let editor = SettingsRepo(self).get_on(&mut tx, "app-editor").await?;
+        let editor = SettingsRepo(self).get_on(db, "app-editor").await?;
         let id = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {entities} (type,name,slug,book_id,chapter_id,created_by,updated_by,owned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
         ))).bind("page").bind("New Page").bind("").bind(book).bind(chapter).bind(actor.id()).bind(actor.id()).bind(actor.id())
-            .execute(&mut *tx).await?.last_insert_id();
+            .execute(&mut *db).await?.last_insert_id();
         let (html, markdown) = template.unwrap_or_default();
-        let (text, html) = self.content.prepare(&html)?;
+        let (text, html) = self.content.prepare(&canonical_html(&html, &markdown))?;
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown) VALUES (?,?,?,?,?,?,?,?)")))
             .bind(id).bind(true).bind(false).bind(0u32).bind(editor.as_str().unwrap_or("wysiwyg")).bind(html).bind(text).bind(markdown)
-            .execute(&mut *tx).await?;
-        JointPermissionBuilder(self)
-            .rebuild(&mut tx, Some(key(id)), None)
-            .await?;
-        let draft = self.page_on(&mut tx, id).await?;
-        tx.commit().await?;
-        Ok(draft)
+            .execute(&mut *db).await?;
+        Ok(id)
     }
 
     /// Saves an own draft in place or upserts an actor-specific autosave on a published page.
@@ -219,7 +272,7 @@ impl Repository {
         }
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let mut page = self
+        let page = self
             .editable_page(&mut tx, actor, page_id, Permission::View)
             .await?;
         if !page.draft {
@@ -231,28 +284,41 @@ impl Repository {
         PermissionApplicator::new(self, actor)
             .require(&mut tx, &parent, Permission::PageCreate)
             .await?;
+        let page = self.publish_on(&mut tx, actor, page, input).await?;
+        tx.commit().await?;
+        Ok(page)
+    }
+
+    async fn publish_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        mut page: Page,
+        input: &PageInput<'_>,
+    ) -> DomainResult<Page> {
+        let page_id = page.entity.key.id;
+        let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
+        let chapter = page.entity.chapter_id.filter(|id| *id != 0);
         let name = input.name.unwrap_or(&page.entity.name).to_owned();
-        self.rename(&mut tx, &mut page.entity, &name).await?;
+        self.rename(db, &mut page.entity, &name).await?;
         self.apply_page_input(actor, &mut page, input)?;
-        page.entity.priority = Some(self.next_priority(&mut tx, book, chapter).await?);
+        page.entity.priority = Some(self.next_priority(db, book, chapter).await?);
         page.draft = false;
         page.revision_count = 1;
-        self.write_page(&mut tx, actor, &page).await?;
+        self.write_page(db, actor, &page).await?;
         JointPermissionBuilder(self)
-            .rebuild(&mut tx, Some(key(page_id)), None)
+            .rebuild(db, Some(key(page_id)), None)
             .await?;
         let summary = input
             .summary
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Initial publish");
-        self.insert_revision(&mut tx, actor.id(), &page, "version", Some(summary))
+        self.insert_revision(db, actor.id(), &page, "version", Some(summary))
             .await?;
-        self.record_activity(&mut tx, actor.id(), "page_create", key(page_id), "")
+        self.record_activity(db, actor.id(), "page_create", key(page_id), "")
             .await?;
-        let page = self.page_on(&mut tx, page_id).await?;
-        tx.commit().await?;
-        Ok(page)
+        self.page_on(db, page_id).await
     }
 
     /// Updates a published page, creating a version snapshot when content or changelog changes.
@@ -284,17 +350,17 @@ impl Repository {
             return Err(DomainError::Invalid("page is not published"));
         }
         let id = page.entity.key.id;
-        let old = (&page.entity.name, &page.html, &page.markdown);
+        let old = (page.entity.name.clone(), page.html.clone(), page.markdown.clone());
         let summary = input.summary.map(str::trim).unwrap_or_default();
-        let changed = restore
-            || !summary.is_empty()
-            || input.name.is_some_and(|s| s.trim() != old.0)
-            || input.html.is_some_and(|s| s != old.1)
-            || input.markdown.is_some_and(|s| s != old.2);
         if let Some(name) = input.name {
             self.rename(db, &mut page.entity, name).await?;
         }
         self.apply_page_input(actor, &mut page, input)?;
+        let changed = restore
+            || !summary.is_empty()
+            || old.0 != page.entity.name
+            || old.1 != page.html
+            || old.2 != page.markdown;
         page.revision_count = page
             .revision_count
             .checked_add(1)
@@ -304,7 +370,6 @@ impl Repository {
         if changed {
             self.insert_revision(db, actor.id(), &page, "version", Some(summary))
                 .await?;
-            self.prune_revisions(db, id).await?;
         }
         let event = if restore { "page_restore" } else { "page_update" };
         self.record_activity(db, actor.id(), event, key(id), "").await?;
@@ -321,22 +386,15 @@ impl Repository {
             validate_name(name)?;
             page.entity.name = name.trim().into();
         }
-        if let Some(html) = input.html {
-            (page.text, page.html) = self.content.prepare(html)?;
-            if input.markdown.is_none() {
-                page.markdown.clear();
+        if input.html.is_some() || input.markdown.is_some() {
+            let markdown = input.markdown.unwrap_or_default();
+            if !markdown.is_empty() || input.html.is_some() {
+                let html = canonical_html(input.html.unwrap_or_default(), markdown);
+                (page.text, page.html) = self.content.prepare(&html)?;
+            } else if !page.markdown.is_empty() {
+                (page.text, page.html) = self.content.prepare("")?;
             }
-        }
-        if let Some(md) = input.markdown {
-            if input.html.is_none() {
-                let mut options = comrak::Options::default();
-                options.extension.table = true;
-                options.extension.strikethrough = true;
-                options.extension.tasklist = true;
-                let rendered = comrak::markdown_to_html(md, &options);
-                (page.text, page.html) = self.content.prepare(&rendered)?;
-            }
-            page.markdown = md.into();
+            page.markdown = markdown.into();
         }
         if let Some(editor) = input.editor.filter(|_| actor.has(Permission::EditorChange)) {
             if !matches!(
@@ -367,6 +425,19 @@ impl Repository {
         actor: &UserContext,
         entity: &Entity,
     ) -> DomainResult<()> {
+        if self.draft_visible_to(db, actor, entity).await? {
+            Ok(())
+        } else {
+            Err(DomainError::NotFound)
+        }
+    }
+
+    pub(crate) async fn draft_visible_to(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        entity: &Entity,
+    ) -> DomainResult<bool> {
         let pages = self.prefix.table("entity_page_data");
         let draft: bool = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT draft FROM {pages} WHERE page_id=?"
@@ -374,10 +445,7 @@ impl Repository {
         .bind(entity.key.id)
         .fetch_one(db)
         .await?;
-        if draft && (entity.owned_by != Some(actor.id()) || entity.created_by != Some(actor.id())) {
-            return Err(DomainError::NotFound);
-        }
-        Ok(())
+        Ok(!draft || entity.owned_by == Some(actor.id()))
     }
 
     async fn editable_page(
@@ -389,8 +457,8 @@ impl Repository {
     ) -> DomainResult<Page> {
         let row = self.lock_entity(db, key(id)).await?;
         let access = PermissionApplicator::new(self, actor);
-        access.require(db, &row, Permission::View).await?;
         self.require_draft_owner(db, actor, &row).await?;
+        access.require(db, &row, Permission::View).await?;
         if action != Permission::View {
             access.require(db, &row, action).await?;
         }
@@ -435,7 +503,10 @@ impl Repository {
         let summary = summary.map(|s| s.chars().take(191).collect::<String>());
         let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (page_id,name,html,text,created_by,created_at,updated_at,slug,book_slug,type,markdown,summary,revision_number) VALUES (?,?,?,?,?,NOW(),NOW(),?,?,?,?,?,?)")))
             .bind(page.entity.key.id).bind(&page.entity.name).bind(&page.html).bind(&page.text).bind(actor).bind(&page.entity.slug).bind(book)
-            .bind(kind).bind(&page.markdown).bind(summary).bind(number).execute(db).await?.last_insert_id();
+            .bind(kind).bind(&page.markdown).bind(summary).bind(number).execute(&mut *db).await?.last_insert_id();
+        if kind == "version" {
+            self.prune_revisions(db, page.entity.key.id).await?;
+        }
         u32::try_from(id).map_err(|_| DomainError::Invalid("revision ID exceeds storage range"))
     }
 
@@ -463,24 +534,20 @@ impl Repository {
             return Ok(());
         };
         let table = self.prefix.table("page_revisions");
-        let keep_from: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {table} WHERE page_id=? AND type=? ORDER BY id DESC LIMIT ? OFFSET ?"
+        let excess: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE page_id=? ORDER BY created_at DESC,id DESC LIMIT 10 OFFSET ?"
         )))
         .bind(page)
-        .bind("version")
-        .bind(1u32)
-        .bind(limit.max(1) - 1)
-        .fetch_optional(&mut *db)
+        .bind(limit)
+        .fetch_all(&mut *db)
         .await?;
-        if let Some(keep_from) = keep_from {
-            sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE page_id=? AND type=? AND id<?"
-            )))
-            .bind(page)
-            .bind("version")
-            .bind(keep_from)
-            .execute(db)
-            .await?;
+        if !excess.is_empty() {
+            let mut query = QueryBuilder::<MySql>::new(format!("DELETE FROM {table} WHERE id IN ("));
+            let mut ids = query.separated(",");
+            for id in excess {
+                ids.push_bind(id);
+            }
+            query.push(")").build().execute(db).await?;
         }
         Ok(())
     }
@@ -489,7 +556,7 @@ impl Repository {
     pub async fn list_revisions(&self, actor: &UserContext, page: u64) -> DomainResult<Vec<Revision>> {
         actor.require(Permission::RevisionViewAll)?;
         let mut query = self.visible_revisions(actor, page);
-        query.push(" ORDER BY r.revision_number DESC,r.id DESC");
+        query.push(" ORDER BY r.created_at DESC,r.id DESC");
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -540,6 +607,8 @@ impl Repository {
             ..Default::default()
         };
         let out = self.update_version(&mut tx, actor, current, &input, true).await?;
+        self.record_revision_activity(&mut tx, actor, "revision_restore", &old)
+            .await?;
         tx.commit().await?;
         Ok(out)
     }
@@ -553,7 +622,7 @@ impl Repository {
             .await?;
         let table = self.prefix.table("page_revisions");
         let latest: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {table} WHERE page_id=? AND type=? ORDER BY revision_number DESC,id DESC LIMIT 1"
+            "SELECT id FROM {table} WHERE page_id=? AND type=? ORDER BY created_at DESC,id DESC LIMIT 1"
         )))
         .bind(page)
         .bind("version")
@@ -562,7 +631,8 @@ impl Repository {
         if latest == Some(revision) {
             return Err(DomainError::Invalid("cannot delete the current revision"));
         }
-        let result = sqlx::query(AssertSqlSafe(format!(
+        let old = self.revision_on(&mut tx, page, revision, "version").await?;
+        sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE id=? AND page_id=? AND type=?"
         )))
         .bind(revision)
@@ -570,10 +640,31 @@ impl Repository {
         .bind("version")
         .execute(&mut *tx)
         .await?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::NotFound);
-        }
+        self.record_revision_activity(&mut tx, actor, "revision_delete", &old)
+            .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_revision_activity(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        event: &'static str,
+        revision: &Revision,
+    ) -> DomainResult<()> {
+        let detail = format!(
+            "Revision #{} (ID: {}) for page ID {}",
+            revision.revision_number, revision.id, revision.page_id
+        );
+        self.record_activity_on(
+            db,
+            actor.id(),
+            event,
+            (u64::from(revision.id), "revision"),
+            &detail,
+        )
+        .await?;
         Ok(())
     }
 

@@ -310,7 +310,7 @@ impl<'a> TrashCan<'a> {
             _ => 2,
         });
         for row in &tree {
-            self.delete_rows(db, row.key).await?;
+            self.delete_rows(db, row).await?;
         }
         self.remove_deletions(db, key).await?;
         Ok(tree.len())
@@ -340,10 +340,19 @@ impl<'a> TrashCan<'a> {
         Ok(())
     }
 
-    async fn delete_rows(&self, db: &mut MySqlConnection, key: EntityKey) -> DomainResult<()> {
+    async fn delete_rows(&self, db: &mut MySqlConnection, entity: &Entity) -> DomainResult<()> {
         let prefix = &self.0.prefix;
+        let key = entity.key;
+        let activities = prefix.table("activities");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {activities} SET detail=?,loggable_id=NULL,loggable_type=NULL WHERE loggable_id=? AND loggable_type=?"
+        )))
+        .bind(&entity.name)
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .execute(&mut *db)
+        .await?;
         for (table, id, kind) in [
-            ("activities", "loggable_id", "loggable_type"),
             ("views", "viewable_id", "viewable_type"),
             ("entity_permissions", "entity_id", "entity_type"),
             ("tags", "entity_id", "entity_type"),

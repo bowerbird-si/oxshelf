@@ -631,7 +631,7 @@ impl Repository {
             .bind(kind.as_str()).bind(input.name.trim()).bind(slug).bind(book).bind(priority)
             .bind(actor.id()).bind(actor.id()).bind(actor.id()).execute(&mut *tx).await?.last_insert_id();
         let key = EntityKey::new(id, kind);
-        self.store_container(&mut tx, key, input).await?;
+        self.store_container(&mut tx, actor, key, input).await?;
         JointPermissionBuilder(self)
             .rebuild(&mut tx, Some(key), None)
             .await?;
@@ -659,7 +659,7 @@ impl Repository {
         access.require(&mut tx, &row, Permission::View).await?;
         access.require(&mut tx, &row, Permission::Update).await?;
         self.rename(&mut tx, &mut row, input.name).await?;
-        self.store_container(&mut tx, key, input).await?;
+        self.store_container(&mut tx, actor, key, input).await?;
         let table = self.prefix.table("entities");
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET name=?,slug=?,updated_by=?,updated_at=NOW() WHERE id=? AND type=?"
@@ -681,6 +681,7 @@ impl Repository {
     async fn store_container(
         &self,
         db: &mut MySqlConnection,
+        actor: &UserContext,
         key: EntityKey,
         input: &ContainerInput<'_>,
     ) -> DomainResult<()> {
@@ -689,9 +690,24 @@ impl Repository {
         if let Some(template) = input.default_template_id {
             let entities = self.prefix.table("entities");
             let pages = self.prefix.table("entity_page_data");
-            let valid: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {entities} e JOIN {pages} p ON p.page_id=e.id WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND p.draft=? AND p.template=?)")))
-                .bind(template).bind("page").bind(false).bind(true).fetch_one(&mut *db).await?;
-            if !valid {
+            let mut query = QueryBuilder::<MySql>::new(format!(
+                "SELECT e.id FROM {entities} e JOIN {pages} p ON p.page_id=e.id WHERE e.id="
+            ));
+            query
+                .push_bind(template)
+                .push(" AND e.type=")
+                .push_bind("page")
+                .push(" AND e.deleted_at IS NULL AND p.draft=")
+                .push_bind(false)
+                .push(" AND p.template=")
+                .push_bind(true);
+            PermissionApplicator::new(self, actor).restrict_entity_sql(&mut query);
+            if query
+                .build_query_scalar::<u64>()
+                .fetch_optional(&mut *db)
+                .await?
+                .is_none()
+            {
                 return Err(DomainError::Invalid(
                     "default template must be a published template",
                 ));
@@ -742,6 +758,7 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.require(&mut tx, &source, Permission::View).await?;
         access.require(&mut tx, &source, Permission::Update).await?;
+        access.require(&mut tx, &source, Permission::Delete).await?;
         if key.kind == EntityType::Page {
             self.require_draft_owner(&mut tx, actor, &source).await?;
         }

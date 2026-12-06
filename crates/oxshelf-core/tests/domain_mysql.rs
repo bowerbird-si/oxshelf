@@ -251,13 +251,8 @@ async fn account_roles_tokens_and_settings() -> Result {
         settings.set("app-public", &json!(true)).await?;
         settings.set("registration-enabled", &json!(true)).await?;
         settings.set("registration-confirmation", &json!(true)).await?;
-        settings.set("registration-default-role", &json!(3)).await?;
-        assert_eq!(
-            settings
-                .get_integer("registration-default-role", 0, 0, 50)
-                .await?,
-            3
-        );
+        settings.set("registration-role", &json!(3)).await?;
+        assert_eq!(settings.get_integer("registration-role", 0, 0, 50).await?, 3);
         assert_eq!(settings.get("app-public").await?, true);
         settings.set_user(1, "dark-mode-enabled", "false").await?;
         assert_eq!(settings.get_user(1, "dark-mode-enabled").await?, false);
@@ -471,4 +466,106 @@ async fn recycle_bin_homepage_guard_cascade_and_cleanup() -> Result {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn same_id_cross_type_permanent_delete_keeps_other_entity_and_audit() -> Result {
+    for removed in [EntityType::Page, EntityType::Book] {
+        live(move |f| async move {
+            let repo = &f.repo;
+            let admin = repo.user_context(1).await?;
+            let parent = repo.create_book(&admin, &container("Parent")).await?.entity;
+            let entities = f.table("entities");
+            let container_data = f.table("entity_container_data");
+            let page_data = f.table("entity_page_data");
+            let permissions = f.table("entity_permissions");
+            let activities = f.table("activities");
+            let tags = f.table("tags");
+            let history = f.table("slug_history");
+            let references = f.table("references");
+            let survivor = if removed == EntityType::Page { EntityType::Book } else { EntityType::Page };
+            let mut audit_ids = Vec::new();
+
+            for (kind, book_id) in [(EntityType::Book, None), (EntityType::Page, Some(parent.key.id))] {
+                let name = kind.as_str();
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {entities} (id,type,name,slug,book_id,owned_by) VALUES (77,?,?,?,?,1)"
+                ))).bind(name).bind(name).bind(name).bind(book_id).execute(&f.pool).await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {permissions} (entity_id,entity_type,role_id,view) VALUES (77,?,4,1)"
+                ))).bind(name).execute(&f.pool).await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {tags} (entity_id,entity_type,name,value,`order`) VALUES (77,?,?,?,0)"
+                ))).bind(name).bind("fixture").bind(name).execute(&f.pool).await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {history} (sluggable_type,sluggable_id,slug) VALUES (?,77,?)"
+                ))).bind(name).bind(name).execute(&f.pool).await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {references} (from_id,from_type,to_id,to_type) VALUES (77,?,900,'chapter'),(900,'chapter',77,?)"
+                ))).bind(name).bind(name).execute(&f.pool).await?;
+                audit_ids.push(u32::try_from(sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {activities} (type,detail,user_id,ip,loggable_id,loggable_type,created_at)
+                     VALUES ('fixture_activity','original',1,'127.0.0.1',77,?,'2020-05-01 10:11:12')"
+                ))).bind(name).execute(&f.pool).await?.last_insert_id())?);
+            }
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {container_data} (entity_id,entity_type,description,description_html)
+                 VALUES (77,'book','book detail','<p>book detail</p>')"
+            ))).execute(&f.pool).await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {page_data} (page_id,draft,template,revision_count,editor,html,text,markdown)
+                 VALUES (77,0,0,0,'wysiwyg','<p>page body</p>','page body','')"
+            ))).execute(&f.pool).await?;
+            JointPermissionBuilder::new(repo).rebuild_for_all().await?;
+            let survivor_key = EntityKey::new(77, survivor);
+            let before_joint = repo.joint_permission(4, survivor_key).await?.ok_or("missing joint permission")?;
+            let trash = TrashCan::new(repo);
+            let delete = trash.soft_destroy(&admin, EntityKey::new(77, removed)).await?;
+            assert_eq!(trash.destroy_from_deletion(&admin, delete).await?, 1);
+            let survivor_name = survivor.as_str();
+            assert!(repo.entity(survivor_key).await?.is_some());
+            match survivor {
+                EntityType::Book => assert_eq!(repo.book(77).await?.ok_or("missing book")?.data.description, "book detail"),
+                EntityType::Page => assert_eq!(repo.page(77).await?.ok_or("missing page")?.text, "page body"),
+                _ => return Err("unexpected fixture entity type".into()),
+            }
+            assert!(repo.entity(EntityKey::new(77, removed)).await?.is_none());
+            let joint = repo.joint_permission(4, survivor_key).await?.ok_or("lost joint permission")?;
+            assert_eq!(joint.status, before_joint.status);
+            assert_eq!(joint.owner_id, before_joint.owner_id);
+            assert!(repo.joint_permission(4, EntityKey::new(77, removed)).await?.is_none());
+
+            for (table, id, kind, expected) in [
+                (permissions, "entity_id", "entity_type", 1),
+                (tags, "entity_id", "entity_type", 1),
+                (history, "sluggable_id", "sluggable_type", 1),
+                (references.clone(), "from_id", "from_type", 1),
+                (references, "to_id", "to_type", 1),
+            ] {
+                let counts: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT {kind},COUNT(*) FROM {table} WHERE {id}=77 GROUP BY {kind}"
+                ))).fetch_all(&f.pool).await?;
+                assert_eq!(counts, [(survivor_name.into(), expected)]);
+            }
+
+            for (index, kind) in [EntityType::Book, EntityType::Page].into_iter().enumerate() {
+                let activity = repo.activity(audit_ids[index]).await?.ok_or("lost audit activity")?;
+                assert_eq!(activity.user_id, 1);
+                assert_eq!(activity.event, "fixture_activity");
+                assert_eq!(activity.ip, "127.0.0.1");
+                assert_eq!(activity.created_at, time::OffsetDateTime::from_unix_timestamp(1_588_327_872).ok());
+                if kind == removed {
+                    assert_eq!(activity.detail, kind.as_str());
+                    assert_eq!(activity.loggable_id, None);
+                    assert_eq!(activity.loggable_type, None);
+                } else {
+                    assert_eq!(activity.detail, "original");
+                    assert_eq!(activity.loggable_id, Some(77));
+                    assert_eq!(activity.loggable_type.as_deref(), Some(survivor_name));
+                }
+            }
+            Ok(())
+        }).await?;
+    }
+    Ok(())
 }

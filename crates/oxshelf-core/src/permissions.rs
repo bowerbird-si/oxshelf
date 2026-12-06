@@ -262,6 +262,9 @@ impl MassEntityPermissionEvaluator {
         if admin {
             return Ok(Some(PermissionStatus::ExplicitAllow));
         }
+        if roles.is_empty() {
+            return Ok(Some(PermissionStatus::ImplicitDeny));
+        }
         let mut seen = HashSet::new();
         let mut status = None;
         for key in chain(entity) {
@@ -441,6 +444,22 @@ impl<'a> JointPermissionBuilder<'a> {
             let batch = query.build_query_as::<Entity>().fetch_all(&mut *db).await?;
             let Some(last) = batch.last() else { break };
             cursor = Some((last.key.id, last.key.kind));
+            if key.is_some() {
+                let mut del = QueryBuilder::<MySql>::new(format!("DELETE FROM {joint} WHERE "));
+                if let Some(role) = role {
+                    del.push("role_id=").push_bind(role).push(" AND ");
+                }
+                del.push("(entity_id, entity_type) IN (");
+                let mut keys = del.separated(",");
+                for entity in &batch {
+                    keys.push("(")
+                        .push_bind_unseparated(entity.key.id)
+                        .push_unseparated(",")
+                        .push_bind_unseparated(entity.key.kind.as_str())
+                        .push_unseparated(")");
+                }
+                del.push(")").build().execute(&mut *db).await?;
+            }
             let keys = batch.iter().flat_map(chain).collect::<HashSet<_>>();
             let rules = self.load_rules(db, &keys.into_iter().collect::<Vec<_>>()).await?;
             let eval = MassEntityPermissionEvaluator::new(&rules);
@@ -548,6 +567,15 @@ impl<'a> PermissionApplicator<'a> {
         entity: &Entity,
         permission: Permission,
     ) -> DomainResult<bool> {
+        if self.user.role_ids().is_empty() {
+            return Ok(false);
+        }
+        if permission == Permission::View
+            && entity.key.kind == EntityType::Page
+            && !self.repo.draft_visible_to(db, self.user, entity).await?
+        {
+            return Ok(false);
+        }
         let name = permission.as_str();
         let (prefix, action) = name.split_once('-').unwrap_or((entity.key.kind.as_str(), name));
         let base = format!("{prefix}-{action}");
@@ -675,7 +703,7 @@ impl<'a> PermissionApplicator<'a> {
     }
 
     /// Appends an `AND` predicate for a page relation projected as `r.page_id`.
-    /// Drafts are visible only to their creator, as in BookStack's page-relation query.
+    /// Drafts are visible only to their current owner.
     pub fn restrict_page_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
         self.restrict_relation(query, "r.page_id", None, true);
     }
@@ -706,7 +734,7 @@ impl<'a> PermissionApplicator<'a> {
             query
                 .push(" OR (rp.draft=")
                 .push_bind(true)
-                .push(" AND re.created_by=")
+                .push(" AND re.owned_by=")
                 .push_bind(self.user.id())
                 .push(")");
         }
@@ -797,6 +825,7 @@ impl<'a> PermissionsUpdater<'a> {
             .lock_entity(&mut tx, EntityKey::new(shelf_id, EntityType::Shelf))
             .await?;
         let access = PermissionApplicator::new(repo, actor);
+        access.require(&mut tx, &shelf, Permission::View).await?;
         access
             .require(&mut tx, &shelf, Permission::RestrictionsManage)
             .await?;

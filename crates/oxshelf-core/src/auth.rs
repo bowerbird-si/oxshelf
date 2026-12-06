@@ -2,53 +2,100 @@
 
 use crate::{
     DomainError, DomainResult,
+    config::OxShelfConfig,
     models::User,
     permissions::Permission,
     repository::Repository,
-    settings::{SettingsRepo, integer, truthy},
+    settings::{REGISTRATION_ROLE, SettingsRepo, integer, truthy},
     users::UserInput,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, MySqlConnection};
 use std::collections::HashSet;
+use subtle::ConstantTimeEq;
 
-const DUMMY_HASH: &str = "$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+const DUMMY_HASH_BODY: &str = "N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+const BCRYPT_COSTS: std::ops::RangeInclusive<u32> = 4..=31;
 
-/// Returns a PHP-compatible `$2y$` bcrypt hash. This is CPU-bound.
+#[derive(Clone)]
+pub(crate) struct AuthPolicy {
+    method: String,
+    cost: u32,
+}
+
+impl Default for AuthPolicy {
+    fn default() -> Self {
+        Self {
+            method: "standard".into(),
+            cost: bcrypt::DEFAULT_COST,
+        }
+    }
+}
+
+impl AuthPolicy {
+    fn from_config(config: &OxShelfConfig) -> Self {
+        Self {
+            method: config.get("AUTH_METHOD").unwrap_or("standard").into(),
+            cost: config
+                .get("BCRYPT_ROUNDS")
+                .and_then(|value| value.parse().ok())
+                .filter(|cost| BCRYPT_COSTS.contains(cost))
+                .unwrap_or(bcrypt::DEFAULT_COST),
+        }
+    }
+}
+
+fn dummy_hash(cost: u32) -> String {
+    format!("$2y${cost:02}${DUMMY_HASH_BODY}")
+}
+
+fn valid_bcrypt(hash: &str) -> bool {
+    hash.parse::<bcrypt::HashParts>()
+        .is_ok_and(|parts| BCRYPT_COSTS.contains(&parts.get_cost()))
+}
+
+/// Returns a PHP-compatible `$2y$` bcrypt hash at cost 12. This is CPU-bound.
+///
+/// New passwords need at least eight characters and at most 71 UTF-8 bytes,
+/// with no NUL. The non-truncating bcrypt API reserves the last byte for NUL.
 ///
 /// ```
 /// use oxshelf_core::auth::{hash_password, verify_password};
 /// let hash = hash_password("example password")?;
-/// assert!(hash.starts_with("$2y$"));
+/// assert!(hash.starts_with("$2y$12$"));
 /// assert!(verify_password("example password", &hash));
 /// # Ok::<(), oxshelf_core::DomainError>(())
 /// ```
 pub fn hash_password(password: &str) -> DomainResult<String> {
-    if password.is_empty() || password.len() > 72 || password.as_bytes().contains(&0) {
-        return Err(DomainError::Invalid("password must be 1–72 bytes with no NUL"));
+    hash_with_cost(password, bcrypt::DEFAULT_COST)
+}
+
+fn hash_with_cost(password: &str, cost: u32) -> DomainResult<String> {
+    if password.chars().count() < 8 || password.len() > 71 || password.as_bytes().contains(&0) {
+        return Err(DomainError::Invalid(
+            "password must be at least 8 characters and at most 71 bytes, with no NUL",
+        ));
     }
-    bcrypt::non_truncating_hash_with_result(password, 10)
+    bcrypt::non_truncating_hash_with_result(password, cost)
         .map(|parts| parts.format_for_version(bcrypt::Version::TwoY))
         .map_err(|_| DomainError::Password)
 }
 
-/// Checks a bcrypt verifier, rejecting empty and unusable passwords and hashes.
+/// Checks a bcrypt verifier. Legacy passwords can be shorter than eight characters
+/// and can use all 72 bytes, as in PHP bcrypt.
 pub fn verify_password(password: &str, hash: &str) -> bool {
-    // All rejected input takes the bcrypt path as well, including malformed DB verifiers.
-    let acceptable = !password.is_empty() && password.len() <= 72 && !password.as_bytes().contains(&0);
-    let valid_format = hash.parse::<bcrypt::HashParts>().is_ok();
-    let candidate = if valid_format { hash } else { DUMMY_HASH };
-    let password = if acceptable { password } else { "" };
-    let result = bcrypt::verify(password, candidate).unwrap_or(false);
-    result && acceptable && valid_format
+    verify_with_cost(password, Some(hash), bcrypt::DEFAULT_COST)
 }
 
-pub(crate) async fn hash_in_background(password: &str) -> DomainResult<String> {
-    let password = password.to_owned();
-    tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|_| DomainError::Password)?
+fn verify_with_cost(password: &str, hash: Option<&str>, cost: u32) -> bool {
+    let acceptable = !password.is_empty() && password.len() <= 72 && !password.as_bytes().contains(&0);
+    if let Some(hash) = hash.filter(|hash| acceptable && valid_bcrypt(hash)) {
+        bcrypt::verify(password, hash).unwrap_or(false)
+    } else {
+        let _ = bcrypt::verify("", &dummy_hash(cost));
+        false
+    }
 }
 
 /// User identity and an authorization snapshot loaded once for a request.
@@ -149,7 +196,40 @@ fn digest(raw: &str) -> String {
         .collect()
 }
 
+fn restricted_registration(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|domains| !domains.is_empty())
+}
+
 impl Repository {
+    /// Applies `AUTH_METHOD` and `BCRYPT_ROUNDS` to domain authentication.
+    /// Without overrides, local registration is enabled by the standard auth
+    /// method (subject to registration settings) and bcrypt uses cost 12.
+    ///
+    /// ```no_run
+    /// # fn configure(repo: oxshelf_core::repository::Repository, config: &oxshelf_core::config::OxShelfConfig) {
+    /// let repo = repo.with_auth_options(config);
+    /// # let _ = repo;
+    /// # }
+    /// ```
+    pub fn with_auth_options(mut self, config: &OxShelfConfig) -> Self {
+        self.auth = AuthPolicy::from_config(config);
+        self
+    }
+
+    pub(crate) async fn hash_in_background(&self, password: &str) -> DomainResult<String> {
+        let password = password.to_owned();
+        let cost = self.auth.cost;
+        tokio::task::spawn_blocking(move || hash_with_cost(&password, cost))
+            .await
+            .map_err(|_| DomainError::Password)?
+    }
+
+    async fn confirmation_required(&self) -> DomainResult<bool> {
+        let settings = SettingsRepo(self);
+        Ok(truthy(&settings.get("registration-confirmation").await?)
+            || restricted_registration(&settings.get("registration-restrict").await?))
+    }
+
     /// Loads a user and their current role grants.
     pub async fn user_context(&self, id: u32) -> DomainResult<UserContext> {
         let user = self.user(id).await?.ok_or(DomainError::NotFound)?;
@@ -193,23 +273,30 @@ impl Repository {
         self.user_context(id).await
     }
 
-    /// Verifies login credentials. Missing, disabled, unconfirmed and public accounts take the bcrypt path and return the same failure.
-    /// Accounts requiring MFA cannot use the password-only flow.
+    /// Verifies login credentials. Missing, disabled and public accounts take
+    /// the bcrypt path and return the same failure. Unconfirmed accounts fail
+    /// when registration settings require confirmation. Accounts requiring MFA
+    /// cannot use the password-only flow.
     pub async fn authenticate(&self, email: &str, password: &str) -> DomainResult<Option<AuthUser>> {
         let users = self.prefix.table("users");
-        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!("SELECT id,password FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) AND email_confirmed=?")))
-            .bind(email.trim()).bind("public").bind(true).fetch_optional(&self.pool).await?;
+        let require_confirmed = self.confirmation_required().await?;
+        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!("SELECT id,password FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) AND (NOT ? OR email_confirmed=?)")))
+            .bind(email.trim()).bind("public").bind(require_confirmed).bind(true).fetch_optional(&self.pool).await?;
         let (id, hash) = match row {
-            Some((id, hash)) => (Some(id), hash),
-            None => (None, DUMMY_HASH.to_owned()),
+            Some((id, hash)) => (Some(id), Some(hash)),
+            None => (None, None),
         };
         let password = password.to_owned();
-        let valid = tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+        let cost = self.auth.cost;
+        let valid = tokio::task::spawn_blocking(move || verify_with_cost(&password, hash.as_deref(), cost))
             .await
             .map_err(|_| DomainError::Password)?;
         match id.filter(|_| valid) {
             Some(id) => match self.user_context(id).await {
-                Ok(ctx) if !ctx.is_guest() && ctx.user().email_confirmed => {
+                Ok(ctx) if !ctx.is_guest() => {
+                    if !ctx.user().email_confirmed && self.confirmation_required().await? {
+                        return Ok(None);
+                    }
                     let values = self.prefix.table("mfa_values");
                     let roles = self.prefix.table("roles");
                     let membership = self.prefix.table("role_user");
@@ -228,10 +315,10 @@ impl Repository {
     /// Registers a standard account with the configured default role when sign-ups are enabled.
     pub async fn register(&self, name: &str, email: &str, password: &str) -> DomainResult<Registration> {
         let settings = SettingsRepo(self);
-        if !truthy(&settings.get("registration-enabled").await?) {
+        if self.auth.method != "standard" || !truthy(&settings.get("registration-enabled").await?) {
             return Err(DomainError::Forbidden);
         }
-        let hash = hash_in_background(password).await?;
+        let hash = self.hash_in_background(password).await?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         if !truthy(&settings.get_on(&mut tx, "registration-enabled").await?) {
@@ -244,12 +331,9 @@ impl Repository {
                 return Err(DomainError::Forbidden);
             }
         }
-        let confirm =
-            truthy(&restriction) || truthy(&settings.get_on(&mut tx, "registration-confirmation").await?);
-        let role = integer(&settings.get_on(&mut tx, "registration-role").await?)
-            .or(integer(
-                &settings.get_on(&mut tx, "registration-default-role").await?,
-            ))
+        let confirm = restricted_registration(&restriction)
+            || truthy(&settings.get_on(&mut tx, "registration-confirmation").await?);
+        let role = integer(&settings.get_on(&mut tx, REGISTRATION_ROLE).await?)
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0);
         let mut roles = Vec::new();
@@ -316,11 +400,27 @@ impl Repository {
         Ok(raw)
     }
 
-    /// Creates a fresh invitation for a non-public account.
+    /// Creates a fresh invitation for a non-public account without a usable password.
+    /// Only a system administrator may invite another administrator.
     pub async fn create_invite(&self, actor: &UserContext, user: u32) -> DomainResult<String> {
         actor.require(Permission::UsersManage)?;
         let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
         self.lock_account(&mut tx, user).await?;
+        self.guard_admin(&mut tx, user, None, actor).await?;
+        let users = self.prefix.table("users");
+        let password: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT password FROM {users} WHERE id=? FOR UPDATE"
+        )))
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        // BookStack sends invites during user creation, not to established accounts.
+        if valid_bcrypt(&password) {
+            return Err(DomainError::Invalid(
+                "cannot invite an account with a usable password",
+            ));
+        }
         let token = self
             .issue_account_token(&mut tx, user, AccountToken::Invite)
             .await?;
@@ -347,9 +447,21 @@ impl Repository {
         let table = self.prefix.table(kind.table());
         let users = self.prefix.table("users");
         let locking = if lock { " FOR UPDATE" } else { "" };
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT u.id FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token=? OR t.token=?) AND (BINARY t.token=BINARY ? OR BINARY t.token=BINARY ?) AND (u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=DATE_SUB(NOW(), INTERVAL ? HOUR) LIMIT 1{locking}"
-        ))).bind(digest(raw)).bind(raw).bind(digest(raw)).bind(raw).bind("public").bind(kind.hours()).fetch_optional(db).await?)
+        // A digest or an indexed legacy prefix narrows the lookup. SQL collation
+        // does not decide equality. In particular, legacy tokens are case-sensitive.
+        let digest = digest(raw);
+        let prefix = format!("{}%", &raw[..12]);
+        let candidates: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token=? OR t.token LIKE ?) AND (u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=DATE_SUB(NOW(), INTERVAL ? HOUR) ORDER BY t.id{locking}"
+        ))).bind(&digest).bind(prefix).bind("public").bind(kind.hours()).fetch_all(db).await?;
+        let mut matched = None;
+        for (user, stored) in candidates {
+            let bytes = stored.as_bytes();
+            if bool::from(bytes.ct_eq(digest.as_bytes()) | bytes.ct_eq(raw.as_bytes())) {
+                matched.get_or_insert(user);
+            }
+        }
+        Ok(matched)
     }
 
     /// Consumes an email confirmation token and enables login.
@@ -360,7 +472,7 @@ impl Repository {
 
     /// Consumes an invite, activates the account and sets its password.
     pub async fn consume_invite(&self, token: &str, password: &str) -> DomainResult<bool> {
-        let hash = hash_in_background(password).await?;
+        let hash = self.hash_in_background(password).await?;
         self.consume_account_token(AccountToken::Invite, token, Some(&hash))
             .await
     }
@@ -372,6 +484,7 @@ impl Repository {
         hash: Option<&str>,
     ) -> DomainResult<bool> {
         let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
         let Some(user) = self.find_account_token(&mut tx, kind, token, true).await? else {
             return Ok(false);
         };
@@ -441,11 +554,11 @@ impl Repository {
         // New rows use a high-entropy token digest. Legacy Laravel brokers use bcrypt.
         if stored.starts_with("$2") {
             let token = token.to_owned();
-            return tokio::task::spawn_blocking(move || verify_password(&token, &stored))
+            let cost = self.auth.cost;
+            return tokio::task::spawn_blocking(move || verify_with_cost(&token, Some(&stored), cost))
                 .await
                 .map_err(|_| DomainError::Password);
         }
-        use subtle::ConstantTimeEq;
         Ok(bool::from(stored.as_bytes().ct_eq(digest(token).as_bytes())))
     }
 
@@ -458,7 +571,7 @@ impl Repository {
     ) -> DomainResult<bool> {
         let users = self.prefix.table("users");
         let table = self.prefix.table("password_resets");
-        let hash = hash_in_background(password).await?;
+        let hash = self.hash_in_background(password).await?;
         let mut tx = self.pool.begin().await?;
         let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
@@ -492,6 +605,42 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_password_bounds_and_legacy_verification() -> DomainResult<()> {
+        for invalid in [
+            "1234567".into(),
+            "x".repeat(72),
+            "x".repeat(73),
+            "abcd\0efgh".into(),
+        ] {
+            assert!(matches!(
+                hash_with_cost(&invalid, 4),
+                Err(DomainError::Invalid(_))
+            ));
+        }
+        for valid in ["12345678".into(), "é".repeat(8), "x".repeat(71)] {
+            let hash = hash_with_cost(&valid, 4)?;
+            assert!(hash.starts_with("$2y$04$"));
+            assert!(verify_password(&valid, &hash));
+        }
+        for legacy in ["1234567".into(), "x".repeat(72)] {
+            let hash = bcrypt::hash(&legacy, 4).map_err(|_| DomainError::Password)?;
+            assert!(verify_password(&legacy, &hash));
+            assert!(!verify_with_cost(&(legacy + "XX"), Some(&hash), 4));
+        }
+        for cost in [4, bcrypt::DEFAULT_COST] {
+            assert_eq!(
+                dummy_hash(cost)
+                    .parse::<bcrypt::HashParts>()
+                    .ok()
+                    .map(|hash| hash.get_cost()),
+                Some(cost)
+            );
+            assert!(!verify_with_cost("example password", None, cost));
+        }
+        Ok(())
+    }
+
     #[test]
     fn bcrypt_php_format() {
         // PHP password_hash("password", PASSWORD_BCRYPT, ["cost" => 10]).

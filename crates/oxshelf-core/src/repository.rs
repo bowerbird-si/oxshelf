@@ -26,6 +26,7 @@ use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 pub struct Repository {
     pub(crate) pool: MySqlPool,
     pub(crate) prefix: TablePrefix,
+    pub(crate) auth: crate::auth::AuthPolicy,
     pub(crate) content: crate::entities::ContentOptions,
     pub(crate) setting_defaults: std::sync::Arc<std::collections::BTreeMap<&'static str, serde_json::Value>>,
 }
@@ -50,7 +51,8 @@ impl Repository {
         Ok((
             Self::new(pool, config.table_prefix().clone())
                 .with_content_options(crate::entities::ContentOptions::from_config(config))
-                .with_setting_defaults(config),
+                .with_setting_defaults(config)
+                .with_auth_options(config),
             baseline,
         ))
     }
@@ -60,6 +62,7 @@ impl Repository {
         Self {
             pool,
             prefix,
+            auth: Default::default(),
             content: Default::default(),
             setting_defaults: Default::default(),
         }
