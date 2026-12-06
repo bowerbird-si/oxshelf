@@ -541,11 +541,17 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
-        let drawio_origin = config.drawio().map_or(String::new(), |url| {
-            format!(" {}", url.origin().ascii_serialization())
-        });
+        let mut frame_sources = String::from("'self' about:");
+        if let Some(url) = config.drawio() {
+            frame_sources.push(' ');
+            frame_sources.push_str(&url.origin().ascii_serialization());
+        }
+        for source in config.iframe_sources() {
+            frame_sources.push(' ');
+            frame_sources.push_str(source);
+        }
         let policy = format!(
-            "script-src 'nonce-{nonce}' 'strict-dynamic' 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; frame-src 'self' about:{drawio_origin}"
+            "script-src 'nonce-{nonce}' 'strict-dynamic' 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; frame-src {frame_sources}"
         );
         if let Ok(value) = HeaderValue::from_str(&policy) {
             h.insert(header::CONTENT_SECURITY_POLICY, value);

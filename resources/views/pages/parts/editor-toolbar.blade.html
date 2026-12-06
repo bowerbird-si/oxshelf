@@ -1,3 +1,4 @@
+@let(can_switch_editor = php::boolval(user_can(context('permissions'), permission('EditorChange'))))
 <div class="toolbar page-edit-toolbar py-xs">
 
     <div>
@@ -10,7 +11,7 @@
     <div class="text-center">
         <div component="dropdown"
              option:dropdown:fixed-position-menu="true"
-             class="dropdown-container  draft-display text {{ if php::boolval(drafts_enabled) { '' } else { 'hidden' } }}">
+             class="dropdown-container  draft-display text {{ if php::boolval(drafts_enabled) || ((is_new_page ?? false) && can_switch_editor) { '' } else { 'hidden' } }}">
             <div class="flex-container-row items-center justify-center">
                 <button type="button"
                         refs="dropdown@toggle"
@@ -24,7 +25,7 @@
                 @icon('check-circle', { class: 'text-pos draft-notification svg-icon', refs: 'page-editor@draftDisplayIcon' })
             </div>
             <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
-                <li>
+                <li {{ if php::boolval(drafts_enabled) { '' } else { 'hidden' } }}>
                     <button refs="page-editor@saveDraft" type="button" role="menuitem" class="text-pos icon-item">
                         @icon('save')
                         <div>{{ php::echo(trans('entities.pages_edit_save_draft')) }}</div>
@@ -50,13 +51,13 @@
                         <div>{{ php::echo(trans('entities.pages_edit_delete_draft')) }}</div>
                     </button>
                 </li>
-                @if(php::boolval(user_can(context('permissions'), permission('EditorChange'))))
+                @if(can_switch_editor)
                     <li role="presentation">
                         <hr>
                     </li>
                     <li>
                         @if(![editor].contains_strict(page_editor_type('Markdown')))
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-clean" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-clean" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
                                 @icon('swap-horizontal')
                                 <div>
                                     {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
@@ -64,7 +65,7 @@
                                     <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_clean')) }}</small>
                                 </div>
                             </a>
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-stable" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-stable" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
                                 @icon('swap-horizontal')
                                 <div>
                                     {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
@@ -74,13 +75,13 @@
                             </a>
                         @endif
                         @if(![editor].contains_strict(page_editor_type('WysiwygTinymce')))
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
                                 @icon('swap-horizontal')
                                 <div>{{ php::echo(trans('entities.pages_edit_switch_to_wysiwyg')) }}</div>
                             </a>
                         @endif
                         @if(![editor].contains_strict(page_editor_type('WysiwygLexical')))
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg2024" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg2024" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
                                 @icon('swap-horizontal')
                                 <div>
                                     {{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg')) }}

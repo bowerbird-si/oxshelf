@@ -4,6 +4,7 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     hooks::EntityEvent,
+    media::{ImageService, MediaStorage},
     models::{Book, Chapter, Entity, EntityKey, EntityType, Page, Shelf},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
     references::ReferenceUpdater,
@@ -1107,36 +1108,55 @@ impl Repository {
             FieldUpdate::Keep => (None, false),
             FieldUpdate::Set(id) => (id, true),
         };
-        if let Some(template) = template {
-            let entities = self.prefix.table("entities");
-            let pages = self.prefix.table("entity_page_data");
-            let mut query = QueryBuilder::<MySql>::new(format!(
-                "SELECT e.id FROM {entities} e JOIN {pages} p ON p.page_id=e.id WHERE e.id="
+        if let Some(template) = template
+            && self.visible_template_id(db, actor, template).await?.is_none()
+        {
+            return Err(DomainError::Invalid(
+                "default template must be a published template",
             ));
-            query
-                .push_bind(template)
-                .push(" AND e.type=")
-                .push_bind("page")
-                .push(" AND e.deleted_at IS NULL AND p.draft=")
-                .push_bind(false)
-                .push(" AND p.template=")
-                .push_bind(true);
-            PermissionApplicator::new(self, actor).restrict_entity_sql(&mut query);
-            if query
-                .build_query_scalar::<u64>()
-                .fetch_optional(&mut *db)
-                .await?
-                .is_none()
-            {
-                return Err(DomainError::Invalid(
-                    "default template must be a published template",
-                ));
-            }
         }
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=IF(?,VALUES(default_template_id),default_template_id),image_id=COALESCE(VALUES(image_id),image_id),sort_rule_id=COALESCE(VALUES(sort_rule_id),sort_rule_id)")))
             .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(template).bind(input.image_id).bind(input.sort_rule_id).bind(replace_template)
             .execute(db).await?;
         Ok(())
+    }
+
+    async fn visible_template_id(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        id: u64,
+    ) -> DomainResult<Option<u64>> {
+        let entities = self.prefix.table("entities");
+        let pages = self.prefix.table("entity_page_data");
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT e.id FROM {entities} e JOIN {pages} p ON p.page_id=e.id
+             WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND p.template=1 AND e.id="
+        ));
+        query.push_bind(id);
+        PermissionApplicator::new(self, actor).restrict_entity_sql(&mut query);
+        Ok(query.build_query_scalar().fetch_optional(db).await?)
+    }
+
+    async fn copied_template_id(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        source: EntityKey,
+    ) -> DomainResult<Option<u64>> {
+        let data = self.prefix.table("entity_container_data");
+        let id = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT default_template_id FROM {data} WHERE entity_id=? AND entity_type=?"
+        )))
+        .bind(source.id)
+        .bind(source.kind.as_str())
+        .fetch_optional(&mut *db)
+        .await?
+        .flatten();
+        match id {
+            Some(id) => self.visible_template_id(db, actor, id).await,
+            None => Ok(None),
+        }
     }
 
     pub(crate) async fn rename(
@@ -1250,31 +1270,46 @@ impl Repository {
         chapter: u64,
         destination_book: &Entity,
     ) -> DomainResult<Option<Vec<Entity>>> {
-        let table = self.prefix.table("entities");
-        // Even drafts and trashed rows have their book changed by a chapter move.
-        let pages: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {table} WHERE chapter_id=? AND type='page' ORDER BY id FOR UPDATE"
-        )))
-        .bind(chapter)
-        .fetch_all(&mut *db)
-        .await?;
+        let pages = self.lock_chapter_pages(db, chapter).await?;
         let access = PermissionApplicator::new(self, actor);
-        if !pages.is_empty()
+        if (!pages.is_empty()
             && !access
                 .check_on(db, destination_book, Permission::PageCreate)
-                .await?
+                .await?)
+            || !self.can_reparent_all(db, actor, &pages).await?
         {
             return Ok(None);
         }
-        for page in &pages {
+        Ok(Some(pages))
+    }
+
+    async fn lock_chapter_pages(&self, db: &mut MySqlConnection, chapter: u64) -> DomainResult<Vec<Entity>> {
+        let table = self.prefix.table("entities");
+        // Even drafts and trashed rows have their book changed by a chapter move.
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE chapter_id=? AND type='page' ORDER BY id FOR UPDATE"
+        )))
+        .bind(chapter)
+        .fetch_all(db)
+        .await?)
+    }
+
+    async fn can_reparent_all(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        rows: &[Entity],
+    ) -> DomainResult<bool> {
+        let access = PermissionApplicator::new(self, actor);
+        for row in rows {
             // View also enforces ownership of drafts, even for an administrator.
             for action in [Permission::View, Permission::Update, Permission::Delete] {
-                if !access.check_on(db, page, action).await? {
-                    return Ok(None);
+                if !access.check_on(db, row, action).await? {
+                    return Ok(false);
                 }
             }
         }
-        Ok(Some(pages))
+        Ok(true)
     }
 
     /// Copies a published page, chapter, or book, along with visible published descendants.
@@ -1474,7 +1509,7 @@ impl Repository {
             let pages = self.prefix.table("entity_page_data");
             sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown)
-                 SELECT ?,false,template AND ?,0,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=0"
+                 SELECT ?,false,template AND ?,1,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=0"
             )))
             .bind(id)
             .bind(actor.has(Permission::TemplatesManage))
@@ -1483,13 +1518,19 @@ impl Repository {
             .await?
         } else {
             let data = self.prefix.table("entity_container_data");
+            let template = self.copied_template_id(db, actor, source).await?;
             sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {data} (entity_id,entity_type,description,description_html,image_id,sort_rule_id)
-                 SELECT ?,entity_type,description,description_html,image_id,sort_rule_id FROM {data} WHERE entity_id=? AND entity_type=?"
-            ))).bind(id).bind(source.id).bind(source.kind.as_str()).execute(&mut *db).await?
+                "INSERT INTO {data} (entity_id,entity_type,description,description_html,image_id,sort_rule_id,default_template_id)
+                 SELECT ?,entity_type,description,description_html,image_id,sort_rule_id,? FROM {data} WHERE entity_id=? AND entity_type=?"
+            ))).bind(id).bind(template).bind(source.id).bind(source.kind.as_str()).execute(&mut *db).await?
         };
         if inserted.rows_affected() != 1 {
             return Err(DomainError::NotFound);
+        }
+        if source.kind == EntityType::Page {
+            let page = self.page_on(db, id).await?;
+            self.insert_revision(db, actor.id(), &page, "version", Some("Initial publish"))
+                .await?;
         }
         let tags = self.prefix.table("tags");
         sqlx::query(AssertSqlSafe(format!(
@@ -1817,7 +1858,8 @@ impl Repository {
             .lock_entity(db, EntityKey::new(chapter, EntityType::Chapter))
             .await?;
         self.require_conversion(db, actor, &chapter).await?;
-        let book = self.convert_chapter_on(db, actor, &chapter, None).await?;
+        let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
+        let book = self.convert_chapter_on(db, actor, &chapter, &pages, None).await?;
         tx.commit().await?;
         Ok(book)
     }
@@ -1827,11 +1869,16 @@ impl Repository {
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
-    /// let shelf = repo.convert_book_to_shelf(actor, 7).await?;
+    /// let shelf = repo.convert_book_to_shelf(actor, 7, None).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn convert_book_to_shelf(&self, actor: &UserContext, book: u64) -> DomainResult<Entity> {
+    pub async fn convert_book_to_shelf(
+        &self,
+        actor: &UserContext,
+        book: u64,
+        storage: Option<&MediaStorage>,
+    ) -> DomainResult<Entity> {
         let mut tx = self.begin_domain_transaction().await?;
         let db = tx.conn();
         let book = self
@@ -1839,10 +1886,6 @@ impl Repository {
             .await?;
         self.require_conversion(db, actor, &book).await?;
         actor.require(Permission::BookshelfCreateAll)?;
-        let shelf = self
-            .insert_conversion_container(db, actor, &book, EntityType::Shelf)
-            .await?;
-        self.copy_conversion_permissions(db, book.key, shelf.key).await?;
         let entities = self.prefix.table("entities");
         let membership = self.prefix.table("bookshelves_books");
         let chapters: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
@@ -1851,10 +1894,23 @@ impl Repository {
         .bind(book.key.id)
         .fetch_all(&mut *db)
         .await?;
-        let mut order = 0u32;
+        if !self.can_reparent_all(db, actor, &chapters).await? {
+            return Err(DomainError::Forbidden);
+        }
+        let mut plans = Vec::with_capacity(chapters.len());
         for chapter in chapters {
+            let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
+            plans.push((chapter, pages));
+        }
+
+        let shelf = self
+            .insert_conversion_container(db, actor, &book, EntityType::Shelf)
+            .await?;
+        self.copy_conversion_permissions(db, book.key, shelf.key).await?;
+        let mut order = 0u32;
+        for (chapter, pages) in plans {
             let child = self
-                .convert_chapter_on(db, actor, &chapter, Some(shelf.key))
+                .convert_chapter_on(db, actor, &chapter, &pages, Some(shelf.key))
                 .await?;
             sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
@@ -1874,7 +1930,11 @@ impl Repository {
         .fetch_one(&mut *db)
         .await?;
         if direct_pages {
-            let name = format!("{} Pages", book.name.chars().take(249).collect::<String>());
+            const SUFFIX: &str = " Pages";
+            let name = format!(
+                "{}{SUFFIX}",
+                book.name.chars().take(191 - SUFFIX.len()).collect::<String>()
+            );
             sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {entities} SET name=?,updated_at=NOW() WHERE id=? AND type='book'"
             )))
@@ -1892,16 +1952,8 @@ impl Repository {
             .await?;
             self.emit_entity_event(db, EntityEvent::Updated(&book)).await?;
         } else {
-            // The cover has the same object key. Transfer its permission owner
-            // when the original book no longer exists instead of making a second
-            // image row for the same path (restricted storage rejects ambiguity).
-            let containers = self.prefix.table("entity_container_data");
-            let images = self.prefix.table("images");
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {images} i JOIN {containers} c ON i.id=c.image_id
-                 SET i.type='cover_bookshelf',i.uploaded_to=? WHERE c.entity_id=? AND c.entity_type='bookshelf'
-                 AND i.type='cover_book' AND i.uploaded_to=?"
-            ))).bind(shelf.key.id).bind(shelf.key.id).bind(book.key.id).execute(&mut *db).await?;
+            self.transfer_conversion_cover(db, book.key.id, shelf.key.id)
+                .await?;
             self.remove_converted_source(db, &book).await?;
         }
         JointPermissionBuilder(self)
@@ -1911,8 +1963,66 @@ impl Repository {
             .await?;
         self.emit_entity_event(db, EntityEvent::Created(shelf.key))
             .await?;
+        if direct_pages && let Some(storage) = storage {
+            ImageService::new(self, storage)
+                .copy_conversion_cover(db, actor, book.key.id, shelf.key.id)
+                .await?;
+        }
         tx.commit().await?;
         Ok(shelf)
+    }
+
+    async fn transfer_conversion_cover(
+        &self,
+        db: &mut MySqlConnection,
+        book: u64,
+        shelf: u64,
+    ) -> DomainResult<()> {
+        let containers = self.prefix.table("entity_container_data");
+        let images = self.prefix.table("images");
+        // Existing copies may share the image row. Transfer only if nothing
+        // besides the source book references it.
+        let cover: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT i.id FROM {images} i JOIN {containers} c ON i.id=c.image_id
+             WHERE c.entity_id=? AND c.entity_type='book' AND i.type='cover_book' AND i.uploaded_to=?
+             AND NOT EXISTS (SELECT 1 FROM {containers} other WHERE other.image_id=i.id
+               AND (other.entity_type<>'book' OR other.entity_id<>?)) FOR UPDATE"
+        )))
+        .bind(book)
+        .bind(book)
+        .bind(book)
+        .fetch_optional(&mut *db)
+        .await?;
+        if let Some(cover) = cover {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {images} SET type='cover_bookshelf',uploaded_to=? WHERE id=?"
+            )))
+            .bind(shelf)
+            .bind(cover)
+            .execute(&mut *db)
+            .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {containers} SET image_id=? WHERE entity_type='bookshelf' AND entity_id=?"
+            )))
+            .bind(cover)
+            .bind(shelf)
+            .execute(db)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn lock_conversion_pages(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        chapter: &Entity,
+    ) -> DomainResult<Vec<Entity>> {
+        let pages = self.lock_chapter_pages(db, chapter.key.id).await?;
+        if !self.can_reparent_all(db, actor, &pages).await? {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(pages)
     }
 
     async fn require_conversion(
@@ -1939,6 +2049,7 @@ impl Repository {
         db: &mut MySqlConnection,
         actor: &UserContext,
         chapter: &Entity,
+        pages: &[Entity],
         shelf: Option<EntityKey>,
     ) -> DomainResult<Entity> {
         let book = self
@@ -1953,11 +2064,12 @@ impl Repository {
             self.copy_conversion_permissions(db, shelf, book.key).await?;
         }
 
-        let entities = self.prefix.table("entities");
-        let pages: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {entities} WHERE type='page' AND book_id=? AND chapter_id=? ORDER BY priority,id FOR UPDATE"
-        ))).bind(chapter.book_id).bind(chapter.key.id).fetch_all(&mut *db).await?;
-        for page in &pages {
+        if !pages.is_empty() {
+            PermissionApplicator::new(self, actor)
+                .require(db, &book, Permission::PageCreate)
+                .await?;
+        }
+        for page in pages {
             self.move_row(db, actor, page, book.key.id, None, page.priority)
                 .await?;
         }
@@ -1973,7 +2085,7 @@ impl Repository {
         self.record_activity(db, actor.id(), "book_create_from_chapter", book.key, "")
             .await?;
         // Rewrite while the old book is still present, so the hook can resolve the old path.
-        for page in &pages {
+        for page in pages {
             self.emit_entity_event(db, EntityEvent::Moved(page)).await?;
         }
         self.remove_converted_source(db, chapter).await?;
@@ -1999,11 +2111,22 @@ impl Repository {
             .bind(actor.id()).bind(actor.id()).bind(actor.id()).bind(source.deleted_at)
             .execute(&mut *db).await?.last_insert_id();
         let containers = self.prefix.table("entity_container_data");
+        let template = if kind == EntityType::Book {
+            self.copied_template_id(db, actor, source.key).await?
+        } else {
+            None
+        };
         let copied = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {containers} (entity_id,entity_type,description,description_html,image_id)
-             SELECT ?,?,description,description_html,IF(?='bookshelf',image_id,NULL) FROM {containers} WHERE entity_id=? AND entity_type=?"
-        ))).bind(id).bind(kind.as_str()).bind(kind.as_str()).bind(source.key.id).bind(source.key.kind.as_str())
-            .execute(&mut *db).await?;
+            "INSERT INTO {containers} (entity_id,entity_type,description,description_html,default_template_id)
+             SELECT ?,?,description,description_html,? FROM {containers} WHERE entity_id=? AND entity_type=?"
+        )))
+        .bind(id)
+        .bind(kind.as_str())
+        .bind(template)
+        .bind(source.key.id)
+        .bind(source.key.kind.as_str())
+        .execute(&mut *db)
+        .await?;
         if copied.rows_affected() != 1 {
             return Err(DomainError::NotFound);
         }

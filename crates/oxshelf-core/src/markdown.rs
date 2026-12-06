@@ -11,6 +11,8 @@ use serde_json::json;
 
 use crate::{DomainError, DomainResult, entities::ContentOptions};
 
+const MAX_CONVERSION_BYTES: usize = 2 * 1024 * 1024;
+
 struct Strike;
 
 impl md::NodeRenderer for Strike {
@@ -58,9 +60,13 @@ pub fn markdown_to_html(markdown: &str) -> DomainResult<String> {
 }
 
 pub(crate) fn render_markdown(markdown: &str) -> DomainResult<String> {
+    if markdown.len() > MAX_CONVERSION_BYTES {
+        return Err(DomainError::Invalid("Markdown exceeds the conversion byte limit"));
+    }
     static CONVERTER: OnceLock<md::MarkdownConverter> = OnceLock::new();
     let converter = CONVERTER.get_or_init(|| {
         let mut env = md::Environment::new(md::MarkdownConfig {
+            max_input_bytes: Some(MAX_CONVERSION_BYTES),
             html_input: md::HtmlInput::Allow,
             allow_unsafe_links: false,
             extensions: vec![
@@ -195,6 +201,9 @@ pub(crate) fn escape(value: &str) -> String {
 /// # Ok::<(), oxshelf_core::DomainError>(())
 /// ```
 pub fn html_to_markdown(html: &str) -> DomainResult<String> {
+    if html.len() > MAX_CONVERSION_BYTES {
+        return Err(DomainError::Invalid("HTML exceeds the conversion byte limit"));
+    }
     static PRE: OnceLock<Result<regex::Regex, regex::Error>> = OnceLock::new();
     let pre = PRE
         .get_or_init(|| regex::Regex::new(r"<pre .*?>"))
@@ -237,4 +246,26 @@ pub fn html_to_markdown(html: &str) -> DomainResult<String> {
     htm::HtmlConverter::with_environment(env)
         .convert(&html)
         .map_err(|_| DomainError::Invalid("HTML could not be converted to Markdown"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_conversion_inputs_are_rejected() {
+        let input = "é".repeat(MAX_CONVERSION_BYTES / 2 + 1);
+        assert!(matches!(
+            render_markdown(&input),
+            Err(DomainError::Invalid("Markdown exceeds the conversion byte limit"))
+        ));
+        let html = format!(
+            "<pre class='test'>
+{input}</pre>"
+        );
+        assert!(matches!(
+            html_to_markdown(&html),
+            Err(DomainError::Invalid("HTML exceeds the conversion byte limit"))
+        ));
+    }
 }

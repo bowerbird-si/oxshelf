@@ -660,7 +660,7 @@ impl Repository {
         Ok(())
     }
 
-    async fn insert_revision(
+    pub(crate) async fn insert_revision(
         &self,
         db: &mut MySqlConnection,
         actor: u32,
@@ -1049,9 +1049,37 @@ impl Repository {
 /// assert!(revision_diff("", "<p>new</p>").contains("&lt;p&gt;new&lt;/p&gt;"));
 /// ```
 pub fn revision_diff(before: &str, after: &str) -> String {
-    fn tokens(source: &str) -> impl Iterator<Item = &str> {
+    const MAX_SIDE_BYTES: usize = 512 * 1024;
+    const MAX_TOKENS: usize = 16_384;
+    const MAX_CELLS: usize = 250_000;
+    // HTML escaping expands each source byte to at most six bytes.
+    const PREVIEW_BYTES: usize = 8 * 1024;
+
+    fn tokens(source: &str) -> Option<Vec<&str>> {
+        let mut tokens = Vec::new();
         // Keep separating whitespace so unchanged content stays readable.
-        source.split_inclusive(char::is_whitespace)
+        for token in source.split_inclusive(char::is_whitespace) {
+            if tokens.len() == MAX_TOKENS {
+                return None;
+            }
+            tokens.push(token);
+        }
+        Some(tokens)
+    }
+
+    fn preview(out: &mut String, tag: &str, source: &str) {
+        let end = source.floor_char_boundary(PREVIEW_BYTES.min(source.len()));
+        emit(out, tag, &source[..end]);
+        if end < source.len() {
+            out.push_str(" [revision preview truncated]\n");
+        }
+    }
+
+    fn fallback(mut out: String, before: &str, after: &str) -> String {
+        preview(&mut out, "del", before);
+        preview(&mut out, "ins", after);
+        out.push_str("</pre>");
+        out
     }
 
     fn emit(out: &mut String, tag: &str, text: &str) {
@@ -1072,7 +1100,12 @@ pub fn revision_diff(before: &str, after: &str) -> String {
     }
 
     let mut out = String::from("<pre class=\"revision-source-diff\">");
-    let (a, b): (Vec<_>, Vec<_>) = (tokens(before).collect(), tokens(after).collect());
+    if before.len() > MAX_SIDE_BYTES || after.len() > MAX_SIDE_BYTES {
+        return fallback(out, before, after);
+    }
+    let (Some(a), Some(b)) = (tokens(before), tokens(after)) else {
+        return fallback(out, before, after);
+    };
     let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
     let suffix = a[prefix..]
         .iter()
@@ -1080,15 +1113,17 @@ pub fn revision_diff(before: &str, after: &str) -> String {
         .zip(b[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    emit(&mut out, "", &a[..prefix].concat());
     let old = &a[prefix..a.len() - suffix];
     let new = &b[prefix..b.len() - suffix];
     let stride = new.len() + 1;
     let cells = (old.len() + 1).saturating_mul(stride);
-    // Bound the quadratic portion. Large replacements remain readable.
-    if old.is_empty() || new.is_empty() || cells > 250_000 {
-        emit(&mut out, "del", &old.concat());
-        emit(&mut out, "ins", &new.concat());
+    if cells > MAX_CELLS {
+        return fallback(out, before, after);
+    }
+    emit(&mut out, "", &a[..prefix].concat());
+    if old.is_empty() || new.is_empty() {
+        preview(&mut out, "del", &old.concat());
+        preview(&mut out, "ins", &new.concat());
     } else {
         let mut lcs = vec![0u32; cells];
         for i in (0..old.len()).rev() {
@@ -1129,4 +1164,27 @@ pub fn revision_diff(before: &str, after: &str) -> String {
     emit(&mut out, "", &a[a.len() - suffix..].concat());
     out.push_str("</pre>");
     out
+}
+
+#[cfg(test)]
+mod diff_budget_tests {
+    use super::revision_diff;
+
+    #[test]
+    fn oversized_revisions_use_bounded_escaped_utf8_previews() {
+        let replacements = [
+            format!("<script>é{}", "é".repeat(300_000)),
+            "<script> à ".repeat(20_000),
+            "<script> à ".repeat(1_000),
+        ];
+        for before in replacements {
+            let after = before.replace("script", "iframe");
+            let diff = revision_diff(&before, &after);
+            assert!(diff.contains("&lt;script&gt;") && diff.contains("&lt;iframe&gt;"));
+            assert!(!diff.contains("<script>") && !diff.contains("<iframe>"));
+            assert_eq!(diff.matches("[revision preview truncated]").count(), 2);
+            assert!(diff.len() < 100_000);
+            assert!(diff.ends_with("</pre>"));
+        }
+    }
 }

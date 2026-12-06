@@ -11,11 +11,17 @@ use axum::{
     extract::Request,
     http::{HeaderMap, Method, StatusCode, header},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Fixture, Result, live};
+use laravel_rust_image::Image;
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_core::{
-    config::OxShelfConfig, entities::ContainerInput, permissions::Permission, revisions::PageInput,
-    roles::RoleInput, users::UserInput,
+    config::OxShelfConfig,
+    entities::ContainerInput,
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
+    revisions::PageInput,
+    roles::RoleInput,
+    users::UserInput,
 };
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
@@ -66,9 +72,29 @@ impl Reply {
     }
 }
 
+fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for item in std::fs::read_dir(source)? {
+        let item = item?;
+        let path = target.join(item.file_name());
+        if item.file_type()?.is_dir() {
+            copy_tree(&item.path(), &path)?;
+        } else {
+            std::fs::copy(item.path(), path)?;
+        }
+    }
+    Ok(())
+}
+
 impl Browser {
     async fn new(fixture: &Fixture, editor: Option<u32>, options: &[(&str, &str)]) -> Result<Self> {
         let state = tempfile::tempdir()?;
+        for dir in ["resources", "lang", "public"] {
+            copy_tree(&Path::new(SOURCE).join(dir), &state.path().join(dir))?;
+        }
+        for file in ["LICENSE", "NOTICE"] {
+            std::fs::copy(Path::new(SOURCE).join(file), state.path().join(file))?;
+        }
         let config = OxShelfConfig::from_pairs(
             [
                 ("APP_URL", "https://example.test/wiki"),
@@ -96,12 +122,7 @@ impl Browser {
                 )?;
             }
         }
-        let router = web_router(WebApp::new(
-            config,
-            fixture.repo.clone(),
-            services,
-            Path::new(SOURCE),
-        )?);
+        let router = web_router(WebApp::new(config, fixture.repo.clone(), services, state.path())?);
         Ok(Self {
             _state: state,
             router,
@@ -115,11 +136,25 @@ impl Browser {
         path: &str,
         body: Option<Value>,
     ) -> Result<Reply> {
+        self.send_with_referer(session, method, path, body, None).await
+    }
+
+    async fn send_with_referer(
+        &self,
+        session: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        referer: Option<&str>,
+    ) -> Result<Reply> {
         let mut req = Request::builder().method(method).uri(format!("/wiki{path}"));
         if let Some(session) = session {
             req = req
                 .header(header::COOKIE, format!("oxshelf_session={session}"))
                 .header("X-CSRF-TOKEN", TOKEN);
+        }
+        if let Some(referer) = referer {
+            req = req.header(header::REFERER, referer);
         }
         let body = if let Some(body) = body {
             req = req.header(header::CONTENT_TYPE, "application/json");
@@ -280,4 +315,319 @@ async fn copy_convert_and_diff_use_canonical_mounted_routes() -> Result {
         assert!(f.repo.visible_entity(&admin, other_chapter.entity.key).await?.is_none());
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result {
+    live(|f| async move {
+        let admin = f.repo.user_context(1).await?;
+        let other = f.repo.create_user(&admin, &UserInput {
+            name: "Previous editor", email: "previous-editor@example.test",
+            password: Some("fixture-password"), role_ids: &[1],
+        }).await?;
+        let book = f.repo.create_book(&admin, &container("Handbook")).await?.entity;
+        let page = f.repo.create_page(&admin, book.key.id, None, &PageInput {
+            name: Some("Start"), html: Some("<h2>Published text</h2>"), editor: Some("wysiwyg"),
+            ..Default::default()
+        }).await?.entity;
+        let raw = "<h2>Published text</h2><input value=\"legacy source\" type=\"text\">";
+        sqlx::query(AssertSqlSafe(format!("UPDATE {} SET html=? WHERE page_id=?", f.table("entity_page_data"))))
+            .bind(raw).bind(page.key.id).execute(&f.pool).await?;
+        sqlx::query(AssertSqlSafe(format!("UPDATE {} SET updated_by=? WHERE id=?", f.table("entities"))))
+            .bind(other.id).bind(page.key.id).execute(&f.pool).await?;
+        let browser = Browser::new(&f, None, &[
+            ("DRAWIO", "https://diagrams.example.test:8443/embed"),
+            ("ALLOWED_IFRAME_SOURCES", "https://*.embed.example.test https://video.example.test:444 https://bad.test;object-src 'unsafe-inline' https://bad.test/\nscript-src"),
+        ]).await?;
+        let path = "/books/handbook/page/start";
+        let stable = format!("{path}/edit?editor=markdown-stable");
+        let view = browser.get(&stable).await?;
+        view.status(StatusCode::OK);
+        assert!(view.text()?.contains("&lt;input") && view.text()?.contains("legacy source"));
+        let policy = view.1.get(header::CONTENT_SECURITY_POLICY).ok_or("missing CSP")?.to_str()?;
+        assert_eq!(policy.split("; ").find(|rule| rule.starts_with("frame-src ")),
+            Some("frame-src 'self' about: https://diagrams.example.test:8443 https://*.embed.example.test https://video.example.test:444"));
+        assert_eq!(policy.matches("; object-src").count(), 1);
+        assert!(!policy.contains("bad.test") && !policy.contains("unsafe-inline"));
+
+        let html_editor = browser.get(&format!("{path}/edit?editor=wysiwyg")).await?;
+        html_editor.status(StatusCode::OK);
+        assert!(!html_editor.text()?.contains("legacy source"));
+        assert!(!browser.get(path).await?.text()?.contains("legacy source"));
+
+        let ajax = format!("/ajax/page/{}", page.key.id);
+        let referer = format!("https://example.test/wiki{stable}");
+        let published = browser.send_with_referer(Some(ADMIN), Method::GET, &ajax, None, Some(&referer)).await?.value()?;
+        assert_eq!(published["html"], raw);
+        assert_eq!(published["markdown"], "");
+
+        browser.send(Some(ADMIN), Method::PUT, &format!("{ajax}/save-draft"), Some(json!({
+            "name": "Draft title", "markdown": "## Draft source",
+        }))).await?.status(StatusCode::OK);
+        let overlay = browser.get(&stable).await?;
+        assert!(overlay.text()?.contains("Draft title") && overlay.text()?.contains("## Draft source"));
+        assert!(!overlay.text()?.contains("legacy source"));
+        assert_eq!(browser.get(&format!("{ajax}?editor=markdown-stable")).await?.value()?["html"], raw);
+        assert_eq!(f.repo.page(page.key.id).await?.ok_or("missing page")?.html, raw);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_editor_switches() -> Result {
+    live(|f| async move {
+        let admin = f.repo.user_context(1).await?;
+        let book = f.repo.create_book(&admin, &container("Handbook")).await?.entity;
+        f.repo
+            .create_chapter(&admin, book.key.id, &container("Section"))
+            .await?;
+        let browser = Browser::new(
+            &f,
+            None,
+            &[("DRAWIO", "true"), ("STORAGE_TYPE", "local_secure_restricted")],
+        )
+        .await?;
+        let direct = "/books/handbook/create-page";
+        let in_chapter = "/books/handbook/chapter/section/create-page";
+        for path in [direct, in_chapter] {
+            let new_page = browser.get(path).await?;
+            new_page.status(StatusCode::OK);
+            assert!(!new_page.text()?.contains("drawio-url="));
+            assert!(!new_page.text()?.contains("data-tab=\"files\""));
+            assert!(
+                new_page
+                    .text()?
+                    .contains(&format!("/wiki{path}?editor=markdown-clean"))
+            );
+            assert!(!new_page.text()?.contains("refs=\"page-editor@changeEditor\""));
+            let md_page = browser.get(&format!("{path}?editor=markdown-clean")).await?;
+            md_page.status(StatusCode::OK);
+            assert!(md_page.text()?.contains("component=\"markdown-editor\""));
+            assert!(!md_page.text()?.contains("drawio-url=") && !md_page.text()?.contains("insertDrawing"));
+        }
+        let pages = f.table("entity_page_data");
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {pages}")))
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(count, 0);
+        let saved = browser.post(in_chapter, json!({
+            "name": "Draft with drawing", "editor": "markdown", "markdown": "# Draft body", "save_draft": "1",
+        })).await?;
+        saved.status(StatusCode::FOUND);
+        let location = saved
+            .1
+            .get(header::LOCATION)
+            .ok_or("missing draft location")?
+            .to_str()?;
+        let id: u64 = location
+            .strip_prefix("/wiki/books/handbook/draft/")
+            .ok_or("not a draft route")?
+            .parse()?;
+        assert!(id > 0);
+        let draft = browser
+            .get(location.strip_prefix("/wiki").ok_or("missing mount")?)
+            .await?;
+        draft.status(StatusCode::OK);
+        let html = draft.text()?;
+        assert!(html.contains("drawio-url=") && html.contains("data-action=\"insertDrawing\""));
+        assert!(html.contains("refs=\"page-editor@changeEditor\"") && html.contains("data-tab=\"files\""));
+        let png = Image::create(32, 24)?.to_png()?.into_bytes();
+        let image = browser
+            .post(
+                "/images/drawio",
+                json!({
+                    "image": format!("data:image/png;base64,{}", STANDARD.encode(png)), "uploaded_to": id,
+                }),
+            )
+            .await?
+            .value()?;
+        assert_eq!(image["uploaded_to"], id);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn conversion_clones_a_restricted_cover_and_retains_a_max_length_book_name() -> Result {
+    live(|f| async move {
+        let admin = f.repo.user_context(1).await?;
+        let role = f
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Shelf reader",
+                    permissions: &[Permission::BookshelfViewAll],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let reader = f
+            .repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Shelf reader",
+                    email: "shelf-reader@example.test",
+                    password: Some("fixture-password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        let name = "é".repeat(191);
+        let book = f.repo.create_book(&admin, &container(&name)).await?.entity;
+        f.repo
+            .create_page(
+                &admin,
+                book.key.id,
+                None,
+                &PageInput {
+                    name: Some("Direct"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        PermissionsUpdater::new(&f.repo)
+            .update_entity_permissions(
+                &admin,
+                book.key,
+                &[EntityPermissionRule {
+                    role_id: role.id,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+
+        let browser = Browser::new(
+            &f,
+            Some(reader.id),
+            &[("STORAGE_TYPE", "local_secure_restricted")],
+        )
+        .await?;
+        let path = "/uploads/images/cover_book/cover.png";
+        let disk_path = browser
+            ._state
+            .path()
+            .join("storage")
+            .join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(disk_path.parent().ok_or("no parent")?)?;
+        std::fs::write(&disk_path, Image::create(220, 180)?.to_png()?.into_bytes())?;
+        let images = f.table("images");
+        let cover = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
+             VALUES ('cover.png',?,?,'cover_book',?,1,1,NOW(),NOW())"
+        )))
+        .bind(path)
+        .bind(format!("https://example.test/wiki{path}"))
+        .bind(book.key.id)
+        .execute(&f.pool)
+        .await?
+        .last_insert_id();
+        let containers = f.table("entity_container_data");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {containers} SET image_id=? WHERE entity_id=? AND entity_type='book'"
+        )))
+        .bind(cover)
+        .bind(book.key.id)
+        .execute(&f.pool)
+        .await?;
+
+        let book_path = format!("/books/{}", book.slug);
+        let reply = browser
+            .post(&format!("{book_path}/convert-to-shelf"), json!({}))
+            .await?;
+        reply.status(StatusCode::FOUND);
+        let location = reply
+            .1
+            .get(header::LOCATION)
+            .ok_or("missing converted shelf")?
+            .to_str()?;
+        let shelf = location.strip_prefix("/wiki").ok_or("missing mount")?;
+        // Conversion copies book overrides. Grant the reader shelf access only.
+        let shelf_entity = f
+            .repo
+            .visible_by_slug(
+                &admin,
+                oxshelf_core::models::EntityType::Shelf,
+                shelf.trim_start_matches("/shelves/"),
+                None,
+            )
+            .await?
+            .ok_or("missing shelf")?;
+        PermissionsUpdater::new(&f.repo)
+            .update_entity_permissions(
+                &admin,
+                shelf_entity.key,
+                &[EntityPermissionRule {
+                    role_id: role.id,
+                    view: true,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        browser
+            .send(Some(EDITOR), Method::GET, shelf, None)
+            .await?
+            .status(StatusCode::OK);
+        browser
+            .send(Some(EDITOR), Method::GET, &book_path, None)
+            .await?
+            .status(StatusCode::NOT_FOUND);
+        browser
+            .send(Some(EDITOR), Method::GET, path, None)
+            .await?
+            .status(StatusCode::NOT_FOUND);
+        let (new_id, new_path, owner, kind): (u32, String, u64, String) =
+            sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT i.id,i.path,i.uploaded_to,i.type FROM {images} i JOIN {containers} c ON i.id=c.image_id
+             WHERE c.entity_id=? AND c.entity_type='bookshelf'"
+        )))
+            .bind(shelf_entity.key.id)
+            .fetch_one(&f.pool)
+            .await?;
+        assert_ne!(u64::from(new_id), cover);
+        assert_ne!(new_path, path);
+        assert_eq!((owner, kind.as_str()), (shelf_entity.key.id, "cover_bookshelf"));
+        browser
+            .send(Some(EDITOR), Method::GET, &new_path, None)
+            .await?
+            .status(StatusCode::OK);
+        let (folder, filename) = new_path.rsplit_once('/').ok_or("missing file name")?;
+        browser
+            .send(
+                Some(EDITOR),
+                Method::GET,
+                &format!("{folder}/thumbs-150-150/{filename}"),
+                None,
+            )
+            .await?
+            .status(StatusCode::OK);
+        let retained = f.repo.book(book.key.id).await?.ok_or("missing retained book")?;
+        assert_eq!(retained.entity.name, format!("{} Pages", "é".repeat(185)));
+        assert_eq!(retained.data.image_id.map(u64::from), Some(cover));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn copy_form_rejects_names_longer_than_191_characters_at_the_field() -> Result {
+    live(|f| async move {
+        let admin = f.repo.user_context(1).await?;
+        f.repo.create_book(&admin, &container("Handbook")).await?;
+        let browser = Browser::new(&f, None, &[]).await?;
+        let path = "/books/handbook/copy";
+        assert!(browser.get(path).await?.text()?.contains("maxlength=\"191\""));
+        browser
+            .post(path, json!({"name": "é".repeat(192)}))
+            .await?
+            .redirects(path)?;
+        let error = browser.get(path).await?;
+        error.status(StatusCode::OK);
+        assert!(error.text()?.contains("Enter a name of at most 191 characters."));
+        Ok(())
+    })
+    .await
 }

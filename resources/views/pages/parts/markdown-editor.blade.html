@@ -11,7 +11,7 @@
                 <span>{{ php::echo(trans('entities.pages_md_editor')) }}</span>
             </div>
             <div component="dropdown" class="buttons flex-container-row items-stretch">
-                @if(php::boolval(config(context('config'), 'services.drawio')))
+                @if(php::boolval(model.id ?? 0) && php::boolval(config(context('config'), 'services.drawio')))
                     <button class="text-button" type="button" data-action="insertDrawing" title="{{ php::echo(trans('entities.pages_md_insert_drawing')) }}">@icon('drawing')</button>
                 @endif
                 <button class="text-button" type="button" data-action="insertImage" title="{{ php::echo(trans('entities.pages_md_insert_image')) }}">@icon('image')</button>

@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use serde::Serialize;
-use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
 
 use crate::{
     DomainError, DomainResult,
@@ -127,6 +127,14 @@ impl<'a> ImageService<'a> {
     }
 
     async fn path_owner(&self, path: &str) -> DomainResult<PathOwner> {
+        self.path_owner_on(&self.repo.pool, path).await
+    }
+
+    async fn path_owner_on<'db>(
+        &self,
+        db: impl sqlx::Executor<'db, Database = MySql>,
+        path: &str,
+    ) -> DomainResult<PathOwner> {
         let bare = path.strip_prefix('/').unwrap_or(path);
         let rooted = format!("/{bare}");
         let table = self.repo.prefix.table("images");
@@ -139,7 +147,7 @@ impl<'a> ImageService<'a> {
         .bind(bare)
         .bind(&rooted)
         .bind(bare)
-        .fetch_all(&self.repo.pool)
+        .fetch_all(db)
         .await?;
         Ok(match rows.len() {
             0 => PathOwner::None,
@@ -332,8 +340,9 @@ impl<'a> ImageService<'a> {
                 "image URL is too long for the BookStack schema",
             ));
         }
+        let mut db = self.repo.pool.acquire().await?;
         let mut created = Vec::new();
-        if let Err(error) = self.create_files(&path, processed, &mut created).await {
+        if let Err(error) = self.create_files(&mut db, &path, processed, &mut created).await {
             self.clean_created(&created).await;
             return Err(error);
         }
@@ -342,7 +351,8 @@ impl<'a> ImageService<'a> {
             "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
         )))
         .bind(name).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
-        .execute(&self.repo.pool).await;
+        .execute(&mut *db).await;
+        drop(db);
         let id = match insert {
             Ok(done) => done.last_insert_id() as u32,
             Err(error) => {
@@ -351,6 +361,65 @@ impl<'a> ImageService<'a> {
             }
         };
         self.details(actor, id).await
+    }
+
+    pub(crate) async fn copy_conversion_cover(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        book: u64,
+        shelf: u64,
+    ) -> DomainResult<()> {
+        let containers = self.repo.prefix.table("entity_container_data");
+        let images = self.repo.prefix.table("images");
+        let source: Option<ImageRecord> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {images} r JOIN {containers} c ON c.image_id=r.id
+             WHERE c.entity_id=? AND c.entity_type='book' AND r.type='cover_book' AND r.uploaded_to=? FOR UPDATE"
+        )))
+        .bind(book)
+        .bind(book)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(source) = source else { return Ok(()) };
+        if !matches!(
+            self.path_owner_on(&mut *db, &source.path).await?,
+            PathOwner::Unique(owner) if owner.id == source.id
+        ) {
+            return Ok(());
+        }
+        let data = match self.read_image_data(&source).await {
+            Err(DomainError::NotFound) => return Ok(()),
+            result => result?,
+        };
+        let extension = extension(&source.path);
+        let kind = "cover_bookshelf";
+        let processed = raster::process(data, &extension, self.image_limit(kind)).await?;
+        let folder = upload_folder("/uploads/images/cover_bookshelf", false);
+        let path = format!("{folder}/{}.{extension}", nonce(24));
+        let url = self.disks.url(Disk::Image, &path)?;
+        if url.chars().count() > 191 {
+            return Err(DomainError::Invalid(
+                "image URL is too long for the BookStack schema",
+            ));
+        }
+        let mut created = Vec::new();
+        let result = async {
+            self.create_files(db, &path, processed, &mut created).await?;
+            let id = sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
+                 VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+            )))
+            .bind(source.name).bind(&path).bind(url).bind(kind).bind(shelf)
+            .bind(actor.id()).bind(actor.id()).execute(&mut *db).await?.last_insert_id();
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {containers} SET image_id=? WHERE entity_type='bookshelf' AND entity_id=?"
+            ))).bind(id).bind(shelf).execute(db).await?;
+            Ok(())
+        }.await;
+        if result.is_err() {
+            self.clean_created(&created).await;
+        }
+        result
     }
 
     /// Looks up visible metadata and resolves the rendered image links.
@@ -487,6 +556,10 @@ impl<'a> ImageService<'a> {
         if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
             return Err(DomainError::NotFound);
         }
+        self.read_image_data(row).await
+    }
+
+    async fn read_image_data(&self, row: &ImageRecord) -> DomainResult<Vec<u8>> {
         let mut object = self.disks.open(Disk::Image, &row.path).await?;
         let len = object.metadata().len;
         if len > self.stored_image_limit(&row.kind) {
@@ -527,6 +600,7 @@ impl<'a> ImageService<'a> {
 
     async fn create_files(
         &self,
+        db: &mut MySqlConnection,
         path: &str,
         data: raster::Processed,
         created: &mut Vec<String>,
@@ -540,7 +614,7 @@ impl<'a> ImageService<'a> {
         ] {
             let Some(bytes) = bytes else { continue };
             let len = bytes.len() as u64;
-            if !matches!(self.path_owner(path).await?, PathOwner::None)
+            if !matches!(self.path_owner_on(&mut *db, path).await?, PathOwner::None)
                 || !self
                     .disks
                     .write(Disk::Image, path, Cursor::new(bytes), len, data.kind.mime(), true)

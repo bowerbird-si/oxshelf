@@ -73,6 +73,7 @@ pub struct OxShelfConfig {
     image_storage: StorageMode,
     attachment_storage: StorageMode,
     drawio: Option<Url>,
+    iframe_sources: Vec<String>,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -154,6 +155,7 @@ impl OxShelfConfig {
         let drawio = drawio_url(get("DRAWIO"), get("DISABLE_EXTERNAL_SERVICES"))?;
         Ok(Self {
             drawio,
+            iframe_sources: iframe_sources(get("ALLOWED_IFRAME_SOURCES")),
             values,
             app_url,
             mount_path,
@@ -165,6 +167,19 @@ impl OxShelfConfig {
             image_storage,
             attachment_storage,
         })
+    }
+
+    /// Returns validated sources from the space-separated `ALLOWED_IFRAME_SOURCES` setting.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([
+    ///     ("ALLOWED_IFRAME_SOURCES", "https://*.example.test"),
+    /// ])?;
+    /// assert_eq!(config.iframe_sources(), ["https://*.example.test"]);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn iframe_sources(&self) -> &[String] {
+        &self.iframe_sources
     }
 
     /// Returns the enabled draw.io embed URL, or `None` if drawings are disabled.
@@ -288,6 +303,33 @@ impl OxShelfConfig {
             None => options,
         }
     }
+}
+
+fn iframe_sources(value: Option<&str>) -> Vec<String> {
+    const DEFAULT: &str =
+        "https://*.draw.io https://*.youtube.com https://*.youtube-nocookie.com https://*.vimeo.com";
+    static HOST_SOURCE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        // Accept HTTP(S) host-sources with optional wildcard, port and path.
+        // An allow-list of characters prevents both directive and header injection.
+        regex::Regex::new(
+            r"\A(?:(?i:https?)://)?(?:\*\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::(?:[0-9]{1,5}|\*))?(?:/[a-zA-Z0-9/._~%!$&()*+,=:@-]*)?\z",
+        )
+        .ok()
+    });
+    let value = value.unwrap_or(DEFAULT).trim_matches(' ');
+    if value == "*" {
+        return vec!["*".into()];
+    }
+    value
+        .split(' ')
+        .filter(|token| {
+            matches!(*token, "http:" | "https:")
+                || HOST_SOURCE
+                    .as_ref()
+                    .is_some_and(|pattern| pattern.is_match(token))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn drawio_url(value: Option<&str>, disable_external: Option<&str>) -> Result<Option<Url>, ConfigError> {
@@ -419,5 +461,29 @@ mod tests {
         assert!(OxShelfConfig::from_pairs([("APP_URL", "file:///tmp")]).is_err());
         assert!(OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test/{x}")]).is_err());
         assert!(OxShelfConfig::from_pairs([("DB_TABLE_PREFIX", "bad-prefix")]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod iframe_tests {
+    use super::iframe_sources;
+
+    #[test]
+    fn iframe_sources_only_accept_safe_source_expressions() {
+        let sources = iframe_sources(Some(concat!(
+            "https://*.example.test:*/embed localhost:8080 videos.example.test ",
+            "https://evil.test; 'unsafe-inline' https://evil.test/\nscript-src ",
+            "https://evil.test/\tvalue data: javascript: file:///tmp https://u@evil.test ",
+            "https://evil.test/\r https://evil.test/\" *",
+        )));
+        assert_eq!(
+            sources,
+            [
+                "https://*.example.test:*/embed",
+                "localhost:8080",
+                "videos.example.test"
+            ]
+        );
+        assert_eq!(iframe_sources(Some(" * ")), ["*"]);
     }
 }

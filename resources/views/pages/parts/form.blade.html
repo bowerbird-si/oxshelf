@@ -1,7 +1,7 @@
 @let(editor = supported_editor(editor ?? model.editor ?? ''))
 <div component="page-editor" class="page-editor page-editor-{{ php::echo(editor) }} flex-fill flex"
      option:page-editor:drafts-enabled="{{ if php::boolval(drafts_enabled) { 'true' } else { 'false' } }}"
-     @if(php::boolval(config(context('config'), 'services.drawio')))
+     @if(php::boolval(model.id ?? 0) && php::boolval(config(context('config'), 'services.drawio')))
         drawio-url="{{ php::echo(if php::is_string(config(context('config'), 'services.drawio')) { config(context('config'), 'services.drawio') } else { 'https://embed.diagrams.net/?embed=1&proto=json&spin=1&configure=1' }) }}"
      @endif
      @if([model.name].contains_strict(trans('entities.pages_initial_name')))

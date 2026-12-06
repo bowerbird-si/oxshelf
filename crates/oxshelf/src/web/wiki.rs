@@ -90,8 +90,7 @@ fn container_view(entity: &Entity, book_slug: &str, data: &ContainerData) -> Res
     Ok(view)
 }
 
-fn page_view(page: &Page, book_slug: &str) -> Result<Value> {
-    let (_, html) = ContentOptions::default().prepare(&page.html)?;
+fn page_view(page: &Page, book_slug: &str, html: String) -> Value {
     let mut view = entity_view(&page.entity, book_slug, page.draft);
     view["html"] = json!(html);
     view["markdown"] = json!(page.markdown);
@@ -100,7 +99,7 @@ fn page_view(page: &Page, book_slug: &str) -> Result<Value> {
     view["revision_count"] = json!(page.revision_count);
     view["template"] = json!(page.template);
     view["editor"] = json!(page.editor);
-    Ok(view)
+    view
 }
 
 fn input<'a>(req: &'a WebRequest<'_>) -> Result<PageInput<'a>> {
@@ -251,9 +250,14 @@ async fn parent_view(req: &WebRequest<'_>, row: &Entity) -> Result<Value> {
 }
 
 async fn page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
+    let (_, html) = ContentOptions::default().prepare(&page.html)?;
+    page_view_data(req, page, html).await
+}
+
+async fn page_view_data(req: &WebRequest<'_>, page: &Page, html: String) -> Result<Value> {
     let book = parent_view(req, &page.entity).await?;
     let slug = book["slug"].as_str().unwrap_or_default();
-    let mut view = page_view(page, slug)?;
+    let mut view = page_view(page, slug, html);
     super::m2::collaboration::entity_details(req, &page.entity, &mut view, !page.draft).await?;
     let chapter = match page.entity.chapter_id.filter(|&id| id != 0) {
         Some(id) => req.app.repo.visible_chapter(req.actor()?, id).await?,
@@ -697,7 +701,9 @@ async fn show_container(
         ["permissions"] => return permissions(req, row, path).await,
         ["copy"] if matches!(kind, Book | Chapter) => return copy_form(req, row, &path).await,
         ["convert-to-shelf"] if kind == Book && req.method == Method::POST => {
-            let shelf = repo.convert_book_to_shelf(req.actor()?, row.key.id).await?;
+            let shelf = repo
+                .convert_book_to_shelf(req.actor()?, row.key.id, Some(&req.app.media_storage))
+                .await?;
             return Ok(req.redirect(&url(&shelf, "", false)));
         }
         ["convert-to-book"] if kind == Chapter && req.method == Method::POST => {
@@ -864,11 +870,11 @@ async fn copy_form(req: &mut WebRequest<'_>, row: &Entity, path: &str) -> Result
         name => name,
     };
     let form_url = format!("{path}/copy");
-    if name.chars().count() > 255 || name.chars().any(char::is_control) {
+    if name.chars().count() > 191 || name.chars().any(char::is_control) {
         return Ok(req.validation(
             &form_url,
             "name",
-            "Enter a name of at most 255 characters.",
+            "Enter a name of at most 191 characters.",
             &["name"],
         ));
     }
@@ -1028,7 +1034,7 @@ async fn create_page(
     let (html, markdown) = repo
         .page_template(actor, book.key.id, chapter.map(|row| row.key.id))
         .await?;
-    let (editor, requested) = editor(req, "");
+    let (editor, requested) = editor(req, "", None);
     let (html, markdown) = editor.content(html, markdown, requested)?;
     let editor = editor.as_str();
     let path = format!("{}/create-page", url(parent, &book.slug, false));
@@ -1045,10 +1051,11 @@ async fn create_page(
     )
 }
 
-fn editor<'a>(req: &'a WebRequest<'_>, stored: &str) -> (Editor, Option<&'a str>) {
+fn editor<'a>(req: &'a WebRequest<'_>, stored: &str, fallback: Option<&'a str>) -> (Editor, Option<&'a str>) {
     let requested = req
         .query
         .get("editor")
+        .or(fallback)
         .filter(|_| req.actor().is_ok_and(|actor| actor.has(Permission::EditorChange)));
     let setting = req
         .ctx
@@ -1057,6 +1064,35 @@ fn editor<'a>(req: &'a WebRequest<'_>, stored: &str) -> (Editor, Option<&'a str>
         .and_then(Value::as_str)
         .unwrap_or_default();
     (Editor::resolve(stored, setting, requested), requested)
+}
+
+fn editor_content(
+    actor: &UserContext,
+    editor: Editor,
+    requested: Option<&str>,
+    last_editor: Option<u32>,
+    html: String,
+    markdown: String,
+) -> Result<(String, String)> {
+    let (html, markdown) = editor.content(html, markdown, requested)?;
+    let html = if editor != Editor::Markdown && last_editor.is_some_and(|id| id != actor.id()) {
+        ContentOptions::default().prepare(&html)?.1
+    } else {
+        html
+    };
+    Ok((html, markdown))
+}
+
+fn referring_editor<'a>(req: &'a WebRequest<'_>) -> Option<&'a str> {
+    // The pinned client fetches the published version without a query string
+    // when discarding a draft. Use its same-origin edit URL for the projection.
+    let referer = req.headers.get(header::REFERER)?.to_str().ok()?;
+    let base = req.app.config.url(&[]).ok()?;
+    let (path, query) = referer.strip_prefix(base.as_str())?.split_once('?')?;
+    if !path.ends_with("/edit") {
+        return None;
+    }
+    query.split('&').find_map(|field| field.strip_prefix("editor="))
 }
 
 async fn active_editor_warning(req: &WebRequest<'_>, page: &Page) -> Result<Option<String>> {
@@ -1080,7 +1116,11 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
         require(req, &page.entity, Permission::Update).await?;
     }
     project_access(req, &page.entity).await?;
-    let mut data = page_data(req, page).await?;
+    let actor = req.actor()?;
+    let mut name = page.entity.name.clone();
+    let mut html = page.html.clone();
+    let mut markdown = page.markdown.clone();
+    let mut last_editor = page.entity.updated_by;
     let mut is_draft_revision = false;
     let mut warnings = Vec::new();
     if !page.draft
@@ -1089,29 +1129,29 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
         warnings.push(message);
     }
     if !page.draft
-        && let Some(actor) = req.actor.as_ref().filter(|actor| !actor.is_guest())
+        && !actor.is_guest()
         && let Some(revision) = req.app.repo.user_draft(actor, page.entity.key.id).await?
     {
-        data["name"] = json!(revision.name);
-        data["html"] = json!(ContentOptions::default().prepare(&revision.html)?.1);
-        data["markdown"] = json!(revision.markdown);
+        name = revision.name;
+        html = revision.html;
+        markdown = revision.markdown;
+        last_editor = revision.created_by;
         is_draft_revision = true;
         warnings.push("You are currently editing a saved draft.".into());
         if page.entity.updated_at > revision.updated_at {
             warnings.push("This page has been updated since the draft was saved. It is recommended that you discard this draft.".into());
         }
     }
+    let (editor, requested) = editor(req, &page.editor, None);
+    let (html, markdown) = editor_content(actor, editor, requested, last_editor, html, markdown)?;
+    let mut data = page_view_data(req, page, html).await?;
+    data["name"] = json!(name);
+    data["markdown"] = json!(markdown);
     if !warnings.is_empty() {
         req.ctx
             .session
             .insert("warning".into(), json!(warnings.join("\n")));
     }
-    let (editor, requested) = editor(req, &page.editor);
-    let html = data["html"].as_str().unwrap_or_default().to_owned();
-    let markdown = data["markdown"].as_str().unwrap_or_default().to_owned();
-    let (html, markdown) = editor.content(html, markdown, requested)?;
-    data["html"] = json!(html);
-    data["markdown"] = json!(markdown);
     let editor = editor.as_str();
     req.render(
         "pages.edit",
@@ -1179,7 +1219,9 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
         if req.method != Method::PUT {
             return Err(method_not_allowed());
         }
-        require(req, &link.page.entity, Permission::Update).await?;
+        if !link.page.draft {
+            require(req, &link.page.entity, Permission::Update).await?;
+        }
         if actor.is_guest() {
             return Ok((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1199,10 +1241,12 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
                 },
             )
             .await?;
-        let mut warnings: Vec<_> = active_editor_warning(req, &link.page)
-            .await?
-            .into_iter()
-            .collect();
+        let mut warnings = Vec::new();
+        if !link.page.draft
+            && let Some(message) = active_editor_warning(req, &link.page).await?
+        {
+            warnings.push(message);
+        }
         let updated = match draft {
             SavedDraft::Page(page) => page.entity.updated_at,
             SavedDraft::Update(revision) => {
@@ -1223,7 +1267,16 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
     }
     let page = link.page;
     let entity = page.entity;
-    let html = ContentOptions::default().prepare(&page.html)?.1;
+    // Fetch the published source without overlaying the draft this request discards.
+    let (editor, requested) = editor(req, &page.editor, referring_editor(req));
+    let (html, markdown) = editor_content(
+        actor,
+        editor,
+        requested,
+        entity.updated_by,
+        page.html,
+        page.markdown,
+    )?;
     let timestamp = |value: Option<time::OffsetDateTime>| {
         value.and_then(|time| time.format(&time::format_description::well_known::Rfc3339).ok())
     };
@@ -1232,7 +1285,7 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
         "book_id":entity.book_id, "chapter_id":entity.chapter_id, "priority":entity.priority,
         "created_at":timestamp(entity.created_at), "updated_at":timestamp(entity.updated_at),
         "created_by":entity.created_by, "updated_by":entity.updated_by, "owned_by":entity.owned_by,
-        "page_id":entity.key.id, "html":html, "markdown":page.markdown,
+        "page_id":entity.key.id, "html":html, "markdown":markdown,
         "draft":page.draft, "template":page.template, "revision_count":page.revision_count, "editor":page.editor
     })).into_response())
 }

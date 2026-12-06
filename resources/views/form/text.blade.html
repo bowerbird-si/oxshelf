@@ -1,5 +1,6 @@
 <input type="text" id="{{ php::echo(name) }}" name="{{ php::echo(name) }}"
        @if(errors.has(name)) class="text-neg" @endif
+       @if(isset(maxlength)) maxlength="{{ php::echo(maxlength) }}" @endif
        @if(isset(placeholder)) placeholder="{{php::echo(placeholder)}}" @endif
        @if(php::boolval(autofocus ?? false)) autofocus @endif
        @if(php::boolval(disabled ?? false)) disabled="disabled" @endif

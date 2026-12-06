@@ -9,14 +9,16 @@ use oxshelf_core::{
     collaboration::{Tag, TagRepo},
     config::OxShelfConfig,
     editors::Editor,
-    entities::ContainerInput,
+    entities::{ContainerInput, CopyInput},
     markdown::{html_to_markdown, markdown_to_html},
     media::{ImageService, MediaStorage, PageImageKind},
-    permissions::{EntityPermissionRule, PermissionsUpdater},
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
     references::{PageIncludeParser, ReferenceStore, ReferenceUpdater},
     revisions::{PageInput, revision_diff},
+    roles::RoleInput,
     search::{SearchIndex, SearchOptions, SearchRunner, SearchScope},
     sorting::{BookSorter, SortItem},
+    users::UserInput,
 };
 use sqlx::AssertSqlSafe;
 
@@ -246,7 +248,7 @@ async fn conversion_rolls_back_reparenting_on_an_innodb_constraint_error() -> Re
         .execute(&f.pool)
         .await?;
         assert!(matches!(
-            repo.convert_book_to_shelf(&admin, source.key.id).await,
+            repo.convert_book_to_shelf(&admin, source.key.id, None).await,
             Err(DomainError::Database(_))
         ));
         let actual = repo
@@ -275,7 +277,7 @@ async fn conversion_rolls_back_reparenting_on_an_innodb_constraint_error() -> Re
         )))
         .execute(&f.pool)
         .await?;
-        let shelf = repo.convert_book_to_shelf(&admin, source.key.id).await?;
+        let shelf = repo.convert_book_to_shelf(&admin, source.key.id, None).await?;
         assert!(repo.visible_entity(&admin, source.key).await?.is_none());
         let books = repo.shelf_books_meta(&admin, shelf.key.id).await?;
         assert_eq!(books.len(), 1);
@@ -288,6 +290,263 @@ async fn conversion_rolls_back_reparenting_on_an_innodb_constraint_error() -> Re
                 .book_id,
             Some(books[0].entity.key.id)
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn conversion_refuses_denied_chapters_and_pages_without_mutating_the_hierarchy() -> Result {
+    live(|f| async move {
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let role = repo.create_role(&admin, &RoleInput {
+            name: "Hierarchy editor",
+            permissions: &[
+                Permission::BookViewAll, Permission::BookCreateAll, Permission::BookUpdateAll,
+                Permission::BookDeleteAll, Permission::BookshelfCreateAll, Permission::ChapterViewAll,
+                Permission::ChapterUpdateAll, Permission::ChapterDeleteAll, Permission::PageViewAll,
+                Permission::PageCreateAll, Permission::PageUpdateAll, Permission::PageDeleteAll,
+            ],
+            ..Default::default()
+        }).await?;
+        let user = repo.create_user(&admin, &UserInput {
+            name: "Hierarchy editor", email: "hierarchy@example.test",
+            password: Some("fixture-password"), role_ids: &[role.id],
+        }).await?;
+        let actor = repo.user_context(user.id).await?;
+        let source = repo.create_book(&admin, &container("Source")).await?.entity;
+        let allowed = repo.create_chapter(&admin, source.key.id, &container("Allowed sibling")).await?.entity;
+        let chapter = repo.create_chapter(&admin, source.key.id, &container("Protected chapter")).await?.entity;
+        let page = repo.create_page(&admin, source.key.id, Some(chapter.key.id), &PageInput {
+            name: Some("Protected page"), ..Default::default()
+        }).await?.entity;
+        let entities = f.table("entities");
+        let activities = f.table("activities");
+        let snapshot = format!("SELECT COUNT(*) FROM {entities}");
+        let before: i64 = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str())).fetch_one(&f.pool).await?;
+        let permissions = PermissionsUpdater::new(repo);
+        let deny_delete = [EntityPermissionRule {role_id: role.id, view: true, update: true, create: true, delete: false}];
+        permissions.update_entity_permissions(&admin, page.key, &deny_delete, None).await?;
+        assert!(matches!(repo.convert_chapter_to_book(&actor, chapter.key.id).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, None).await, Err(DomainError::Forbidden)));
+
+        // Trashed descendants are still reparented and must pass the same checks.
+        sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET deleted_at=NOW() WHERE id=?")))
+            .bind(page.key.id).execute(&f.pool).await?;
+        assert!(matches!(repo.convert_chapter_to_book(&actor, chapter.key.id).await, Err(DomainError::Forbidden)));
+        sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET deleted_at=NULL WHERE id=?")))
+            .bind(page.key.id).execute(&f.pool).await?;
+        permissions.update_entity_permissions(&admin, page.key, &[], None).await?;
+        permissions.update_entity_permissions(&admin, chapter.key, &deny_delete, None).await?;
+        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, None).await, Err(DomainError::Forbidden)));
+
+        let deny_create = [EntityPermissionRule {
+            role_id: role.id, view: true, update: true, delete: true, create: false,
+        }];
+        permissions.update_entity_permissions(&admin, chapter.key, &deny_create, None).await?;
+        assert!(matches!(repo.convert_chapter_to_book(&actor, chapter.key.id).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, None).await, Err(DomainError::Forbidden)));
+
+        let after: i64 = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str())).fetch_one(&f.pool).await?;
+        assert_eq!(before, after);
+        // Permission edits can add activities, but failed conversions do not.
+        let conversions: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {activities} WHERE type IN ('bookshelf_create_from_book','book_create_from_chapter')"
+        ))).fetch_one(&f.pool).await?;
+        assert_eq!(conversions, 0);
+        for key in [allowed.key, chapter.key, page.key] {
+            assert_eq!(repo.visible_entity(&admin, key).await?.ok_or("lost descendant")?.book_id, Some(source.key.id));
+        }
+        let stored = repo.page(page.key.id).await?.ok_or("lost page")?;
+        assert_eq!(stored.entity.chapter_id, Some(chapter.key.id));
+
+        // Even admins cannot move a draft belonging to another user.
+        permissions.update_entity_permissions(&admin, chapter.key, &[], None).await?;
+        repo.create_draft_page(&actor, source.key.id, Some(chapter.key.id)).await?;
+        assert!(matches!(repo.convert_chapter_to_book(&admin, chapter.key.id).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&admin, source.key.id, None).await, Err(DomainError::Forbidden)));
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn a_plain_page_copy_starts_at_version_one() -> Result {
+    live(|f| async move {
+        let admin = f.repo.user_context(1).await?;
+        let book = f.repo.create_book(&admin, &container("Manual")).await?.entity;
+        let page = f
+            .repo
+            .create_page(
+                &admin,
+                book.key.id,
+                None,
+                &PageInput {
+                    name: Some("Original"),
+                    html: Some("<p>No links to remap.</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let copy = f
+            .repo
+            .copy_entity(
+                &admin,
+                page.entity.key,
+                &CopyInput {
+                    name: "Copied page",
+                    book_id: Some(book.key.id),
+                    chapter_id: None,
+                },
+                &ReferenceUpdater::default(),
+            )
+            .await?;
+        let copied = f
+            .repo
+            .visible_page(&admin, copy.key.id)
+            .await?
+            .ok_or("missing copied page")?;
+        assert_eq!(copied.revision_count, 1);
+        let revisions = f.repo.list_revisions(&admin, copy.key.id).await?;
+        assert_eq!(revisions.len(), 1);
+        let revision = &revisions[0];
+        assert_eq!(revision.kind, "version");
+        assert_eq!(revision.revision_number, 1);
+        assert_eq!(revision.name, "Copied page");
+        assert_eq!(revision.html, page.html);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn copies_and_conversions_keep_only_visible_live_published_templates() -> Result {
+    live(|f| async move {
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let role = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Template consumer",
+                    permissions: &[
+                        Permission::BookCreateAll,
+                        Permission::BookViewAll,
+                        Permission::ChapterViewAll,
+                        Permission::ChapterCreateAll,
+                        Permission::ChapterUpdateAll,
+                        Permission::ChapterDeleteAll,
+                        Permission::PageViewAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Template consumer",
+                    email: "template@example.test",
+                    password: Some("fixture-password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        let actor = repo.user_context(user.id).await?;
+        let templates = repo.create_book(&admin, &container("Templates")).await?.entity;
+        let src = repo.create_book(&admin, &container("Source")).await?.entity;
+        let containers = f.table("entity_container_data");
+        let entities = f.table("entities");
+        for (case, expected) in [
+            ("visible", true),
+            ("hidden", false),
+            ("deleted", false),
+            ("ordinary", false),
+            ("draft", false),
+        ] {
+            let input = PageInput {
+                name: Some(case),
+                template: Some(case != "ordinary"),
+                ..Default::default()
+            };
+            let page = if case == "draft" {
+                repo.create_draft_page_with_input(&admin, templates.key.id, None, &input)
+                    .await?
+            } else {
+                repo.create_page(&admin, templates.key.id, None, &input).await?
+            };
+            let id = page.entity.key.id;
+            if case == "hidden" {
+                PermissionsUpdater::new(repo)
+                    .update_entity_permissions(
+                        &admin,
+                        page.entity.key,
+                        &[EntityPermissionRule {
+                            role_id: role.id,
+                            ..Default::default()
+                        }],
+                        None,
+                    )
+                    .await?;
+            }
+            if case == "deleted" {
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {entities} SET deleted_at=NOW() WHERE id=?"
+                )))
+                .bind(id)
+                .execute(&f.pool)
+                .await?;
+            }
+            let chapter = repo
+                .create_chapter(&admin, src.key.id, &container(case))
+                .await?
+                .entity;
+            // Imported or stale template IDs can bypass validation on regular writes.
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {containers} SET default_template_id=? WHERE entity_id IN (?,?)"
+            )))
+            .bind(id)
+            .bind(src.key.id)
+            .bind(chapter.key.id)
+            .execute(&f.pool)
+            .await?;
+            let copy_book = repo
+                .copy_entity(
+                    &actor,
+                    src.key,
+                    &CopyInput {
+                        name: &format!("{case} book copy"),
+                        book_id: None,
+                        chapter_id: None,
+                    },
+                    &ReferenceUpdater::default(),
+                )
+                .await?;
+            let copy_chapter = repo
+                .copy_entity(
+                    &actor,
+                    chapter.key,
+                    &CopyInput {
+                        name: &format!("{case} chapter copy"),
+                        book_id: Some(src.key.id),
+                        chapter_id: None,
+                    },
+                    &ReferenceUpdater::default(),
+                )
+                .await?;
+            let converted = repo.convert_chapter_to_book(&actor, chapter.key.id).await?;
+            for key in [copy_book.key, copy_chapter.key, converted.key] {
+                let template: Option<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT default_template_id FROM {containers} WHERE entity_id=? AND entity_type=?"
+                )))
+                .bind(key.id)
+                .bind(key.kind.as_str())
+                .fetch_one(&f.pool)
+                .await?;
+                assert_eq!(template, expected.then_some(id), "{case} for {:?}", key.kind);
+            }
+        }
         Ok(())
     })
     .await
