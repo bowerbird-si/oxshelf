@@ -1,0 +1,35 @@
+@let(type = entity.type)
+<a href="{{ php::echo(entity_url(context('app_url'), entity)) }}"
+   class="{{ type }} {{ if entity.locked ?? false { 'disabled' } else { '' } }} entity-list-item"
+   data-entity-type="{{ type }}" data-entity-id="{{ entity.id }}">
+    <span role="presentation" class="icon text-{{ type }}">@icon(type)</span>
+    <div class="content">
+        <h4 class="entity-list-item-name break-text">
+            @if(isset(entity.matched_name))
+                {!! trusted_html(entity.matched_name) !!}
+            @else
+                {{ entity.name }}
+            @endif
+        </h4>
+        <div class="entity-item-snippet">
+            @if(entity.locked ?? false)
+                <div class="text-warn my-xxs bold">@icon('lock'){{ trans('entities.entity_select_lack_permission') }}</div>
+            @endif
+            @if(show_path ?? false)
+                @if(isset(entity.book))
+                    <span class="text-book">{{ limit(entity.book.name, 42) }}</span>
+                    @if(isset(entity.chapter))
+                        <span class="text-muted entity-list-item-path-sep">@icon('chevron-right')</span>
+                        <span class="text-chapter">{{ limit(entity.chapter.name, 42) }}</span>
+                    @endif
+                @endif
+            @endif
+            <p class="text-muted break-text">{!! trusted_html(entity.matched_excerpt) !!}</p>
+        </div>
+        @if(entity.tags.len() > 0)
+            <div class="entity-item-tags mt-xs">
+                @include('entities.tag-list', { entity, linked: false })
+            </div>
+        @endif
+    </div>
+</a>

@@ -10,8 +10,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let command = match arguments.as_slice() {
         [] => "serve",
-        [command] if matches!(command.as_str(), "migrate" | "serve") => command,
-        _ => return Err(io::Error::other("usage: oxshelf [serve|migrate]").into()),
+        [command] if matches!(command.as_str(), "migrate" | "serve" | "reindex-search") => command,
+        _ => return Err(io::Error::other("usage: oxshelf [serve|migrate|reindex-search]").into()),
     };
     let config = OxShelfConfig::load(".env")?;
     if command == "migrate" {
@@ -21,6 +21,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (database, _) = oxshelf::boot_database(&config).await?;
+    if command == "reindex-search" {
+        oxshelf_core::search::SearchIndex::backfill(&database).await?;
+        println!("Search index rebuilt.");
+        return Ok(());
+    }
     let root = Path::new(".");
     let services = oxshelf::Services::load(&config, root)?;
     let address = config.get("OXSHELF_LISTEN").unwrap_or("127.0.0.1:8080");

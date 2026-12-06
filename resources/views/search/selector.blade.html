@@ -1,0 +1,14 @@
+<div class="entity-list">
+    @if(entities.len() > 0)
+        @foreach((index, entity) in entities)
+            @if(index > 0)
+                <hr>
+            @endif
+            @include('search.item', { entity, show_path: true })
+        @endforeach
+    @elseif(suggestions)
+        <div class="text-muted px-m py-m">{{ trans('common.no_items') }}</div>
+    @else
+        <p class="text-muted text-large p-xl">{{ trans('common.no_items') }}</p>
+    @endif
+</div>

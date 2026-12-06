@@ -5,7 +5,9 @@ use oxshelf_core::{
     entities::{ContainerInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
+    references::PageIncludeParser,
     revisions::{PageInput, RevisionMeta, SavedDraft},
+    search::SearchRunner,
     trash::TrashCan,
 };
 
@@ -180,7 +182,7 @@ async fn project_access(req: &mut WebRequest<'_>, row: &Entity) -> Result<()> {
     Ok(())
 }
 
-async fn entity_by_slug(
+pub(super) async fn entity_by_slug(
     req: &WebRequest<'_>,
     kind: EntityType,
     slug: &str,
@@ -271,6 +273,18 @@ async fn page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
     };
     view["book"] = book;
     Ok(view)
+}
+
+async fn rendered_page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
+    let mut data = page_data(req, page).await?;
+    if page.html.contains("{{@") {
+        data["html"] = json!(
+            PageIncludeParser::new(&req.app.repo, req.actor()?)
+                .render(page)
+                .await?
+        );
+    }
+    Ok(data)
 }
 
 pub(super) fn meta_view(row: &EntityMeta) -> Value {
@@ -518,7 +532,7 @@ async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
                 .and_then(|value|value.as_u64().or_else(||value.as_str()?.split(':').next()?.parse().ok()))
                 .ok_or_else(missing)?;
             let page = req.app.repo.visible_page(req.actor()?,id).await?.filter(|page|!page.draft).ok_or_else(missing)?;
-            req.render("home.specific-page",json!({"custom_homepage":page_data(req,&page).await?,"home_view":"page"}))
+            req.render("home.specific-page",json!({"custom_homepage":rendered_page_data(req,&page).await?,"home_view":"page"}))
         }
         _ => req.render("home.default", json!({"view_blocks":{"home-default:center":[
             {"view":"home.parts.default-card-recently-viewed-or-recent-books","data":{"recents":listed(req, Book).await?.0}},
@@ -744,6 +758,9 @@ async fn show_container(
     data["watch_options"] = data[model(kind)]["watch_options"].clone();
     data["view"] = json!("list");
     data["list_options"] = list_options;
+    if action.is_empty() && req.method == Method::GET {
+        SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
+    }
     req.render(
         &format!("{prefix}.{}", action.first().copied().unwrap_or("show")),
         data,
@@ -998,8 +1015,11 @@ async fn published(
             project_access(req, row).await?;
             project_access(req, book).await?;
             let book_view = entity_view(book, "", false);
-            let data = page_data(req, &page).await?;
+            let data = rendered_page_data(req, &page).await?;
             let comment_tree = super::m2::collaboration::page_comments(req, row.key.id).await?;
+            if req.method == Method::GET {
+                SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
+            }
             req.render(
                 "pages.show",
                 json!({"page":data, "page_title":row.name,

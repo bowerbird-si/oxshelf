@@ -1,0 +1,57 @@
+@extends('layouts.simple')
+@section('body')
+<div class="container mt-xl" id="search-system">
+    <div class="grid right-focus reverse-collapse gap-xl">
+        <div>
+            <h5>{{ trans('entities.search_advanced') }}</h5>
+            <form method="get" action="{{ url(context('app_url'), '/search') }}">
+                <h6>{{ trans('entities.search_terms') }}</h6>
+                <input type="text" name="search" value="{{ search }}">
+                <h6>{{ trans('entities.search_content_type') }}</h6>
+                @foreach(type in types)
+                    <label>
+                        <input type="checkbox" name="types[]" value="{{ type.kind }}" @if(type.checked) checked @endif>
+                        {{ type.kind }}
+                    </label>
+                @endforeach
+                <h6>{{ trans('entities.search_exact_matches') }}</h6>
+                @include('search.term-list', { name: 'exact[]', values: exacts })
+                <h6>{{ trans('entities.search_tags') }}</h6>
+                @include('search.term-list', { name: 'tags[]', values: tags })
+                <h6>{{ trans('entities.search_options') }}</h6>
+                @foreach(filter in toggles)
+                    <label>
+                        <input type="checkbox" name="filters[{{ filter.name }}]" value="true" @if(filter.checked) checked @endif>
+                        {{ filter.label }}
+                    </label>
+                @endforeach
+                @foreach(filter in filters)
+                    <label>{{ filter.label }}
+                        <input type="{{ filter.input_type }}" name="filters[{{ filter.name }}]" value="{{ filter.value }}">
+                    </label>
+                @endforeach
+                <label>Sort by
+                    <select name="filters[sort_by]">
+                        <option value="">Relevance</option>
+                        <option value="last_commented" @if(sort_by_comment) selected @endif>Last commented</option>
+                    </select>
+                </label>
+                <input type="hidden" name="extras" value="{{ extras }}">
+                <button type="submit" class="button">{{ trans('entities.search_update') }}</button>
+            </form>
+        </div>
+        <div class="card content-wrap">
+            <h1 class="list-heading">{{ trans('entities.search_results') }}</h1>
+            <form action="{{ url(context('app_url'), '/search') }}" method="get" class="search-box flexible hide-over-l">
+                <input value="{{ term }}" type="text" name="term" placeholder="{{ trans('common.search') }}">
+                <button type="submit" aria-label="{{ trans('common.search') }}">@icon('search')</button>
+            </form>
+            <h6 class="text-muted">{{ total }} results</h6>
+            <div class="book-contents">
+                @include('search.list', { entities, show_path: true })
+            </div>
+            @include('common.pagination', { pagination })
+        </div>
+    </div>
+</div>
+@stop

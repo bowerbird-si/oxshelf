@@ -20,7 +20,9 @@ use oxshelf_core::{
     config::OxShelfConfig,
     entities::ContentOptions,
     permissions::Permission,
+    references::ReferenceUpdater,
     repository::Repository,
+    search::SearchIndex,
     settings::{SettingsRepo, coerce, default_value},
 };
 use oxshelf_views::{RenderRequestContext, ViewEngine, ViewError, resolve_public_asset};
@@ -117,7 +119,9 @@ impl WebApp {
             media_storage,
             repo: repo
                 .with_auth_options(&config)
-                .with_content_options(ContentOptions::from_config(&config)),
+                .with_content_options(ContentOptions::from_config(&config))
+                .with_domain_hook(SearchIndex)
+                .with_domain_hook(ReferenceUpdater::from_config(&config)),
             config,
             services,
             views: ViewEngine::new(root, theme.as_deref())?,

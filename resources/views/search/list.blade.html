@@ -1,0 +1,9 @@
+@if(entities.len() > 0)
+    <div class="entity-list">
+        @foreach(entity in entities)
+            @include('search.item', { entity, show_path: show_path ?? false })
+        @endforeach
+    </div>
+@else
+    <p class="text-muted empty-text pb-l mb-none">{{ trans('common.no_items') }}</p>
+@endif

@@ -202,9 +202,9 @@ fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_r
                 "a[href|title|rel],abbr[title],b,blockquote[cite],br,caption,code[class],col[span],colgroup[span],",
                 "dd,del,details[open],div[class|id|style],dl,dt,em,figcaption,figure[class],",
                 "h1[id],h2[id],h3[id],h4[id],h5[id],h6[id],hr,i,img[src|alt|width|height|title],ins,kbd,",
-                "li[value],mark,ol[start|reversed],p[id|style],pre[class|id],q[cite],s,samp,small,",
-                "span[class|style],strong,sub,summary,sup,table[class|style],tbody,td[colspan|rowspan|style],",
-                "tfoot,th[colspan|rowspan|scope|style],thead,tr,u,ul,var"
+                "li[value],mark,ol[start|reversed|id],p[id|style],pre[class|id],q[cite],s,samp,small,",
+                "span[class|style|id],strong,sub,summary,sup,table[class|style|id],tbody,td[colspan|rowspan|style],",
+                "tfoot,th[colspan|rowspan|scope|style],thead,tr,u,ul[id],var"
             ))),
             ("Attr.EnableID".into(), json!(true)),
             ("CSS.AllowedProperties".into(), json!(["color","background-color","font-weight","font-style","text-decoration","text-align","padding-left"])),
@@ -284,10 +284,8 @@ fn plain_text(html: &str) -> String {
     let _ = tokenizer.feed(&input);
     tokenizer.end();
     let mut previous_newline = false;
-    tokenizer
-        .sink
-        .text
-        .into_inner()
+    let text = tokenizer.sink.text.into_inner();
+    crate::references::blank_include_tags(&text)
         .trim()
         .chars()
         .filter(|&c| {

@@ -103,6 +103,10 @@ pub struct DomainTransaction<'a> {
 }
 
 impl DomainTransaction<'_> {
+    pub(crate) fn prefix(&self) -> &TablePrefix {
+        &self.repo.prefix
+    }
+
     /// Returns the underlying transaction connection for reads and writes.
     pub fn conn(&mut self) -> &mut MySqlConnection {
         &mut self.tx

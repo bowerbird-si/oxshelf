@@ -1,0 +1,17 @@
+//! Permission-aware page transclusion and the entity cross-link graph.
+//!
+//! ```
+//! use oxshelf_core::references::PageIncludeParser;
+//! assert_eq!(PageIncludeParser::blank("See {{@42#details}}"), "See ");
+//! ```
+
+mod includes;
+mod links;
+mod store;
+
+pub use includes::PageIncludeParser;
+pub use links::CrossLinkParser;
+pub use store::{ReferenceStore, ReferenceUpdater};
+
+pub(crate) use includes::blank_include_tags;
+pub(crate) use store::published_keys;
