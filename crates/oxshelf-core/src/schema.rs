@@ -1,0 +1,221 @@
+//! Fresh-install SQL and read-only recognition of the pinned BookStack baseline.
+
+use sqlx::{AssertSqlSafe, Connection, MySqlConnection, MySqlPool};
+use std::collections::BTreeSet;
+
+/// BookStack tag used to produce the baseline.
+pub const BOOKSTACK_TAG: &str = "v26.09.3";
+/// Exact upstream Git commit used to produce the baseline.
+pub const BOOKSTACK_COMMIT: &str = "bf680915b6dbaf93eee5234ec72dc33bc5abafbf";
+
+const DDL: &str = include_str!("../migrations/01-schema.sql");
+const SEED: &str = include_str!("../migrations/02-seed.sql");
+const LEDGER: &str = include_str!("../migrations/bookstack-ledger.txt");
+const MARKER: &str = "__PREFIX__";
+const MAX_PREFIXED_IDENTIFIER: usize = "permission_role_permission_id_foreign".len();
+
+/// Invalid `DB_TABLE_PREFIX`. The untrusted setting is not included in the error.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("DB_TABLE_PREFIX must contain only ASCII letters, digits or underscores and fit MySQL identifiers")]
+pub struct InvalidPrefix;
+
+/// A validated literal prefix for BookStack table names.
+///
+/// ```
+/// use oxshelf_core::schema::TablePrefix;
+/// assert_eq!(TablePrefix::new("wiki_")?.as_str(), "wiki_");
+/// assert!(TablePrefix::new("wiki`").is_err());
+/// # Ok::<(), oxshelf_core::schema::InvalidPrefix>(())
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TablePrefix(String);
+
+impl TablePrefix {
+    /// Validates a prefix before it can enter any identifier.
+    pub fn new(prefix: &str) -> Result<Self, InvalidPrefix> {
+        if prefix.len() + MAX_PREFIXED_IDENTIFIER > 64
+            || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(InvalidPrefix);
+        }
+        Ok(Self(prefix.to_owned()))
+    }
+
+    /// Returns the literal prefix.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn table(&self, name: &str) -> String {
+        format!("`{}{name}`", self.0)
+    }
+}
+
+/// Database engine whose DDL semantics the baseline follows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Engine {
+    /// MySQL, which drops legacy literal text defaults in BookStack's non-strict mode.
+    MySql,
+    /// MariaDB, which retains the literal text defaults.
+    MariaDb,
+}
+
+/// Renders the 41 `CREATE TABLE IF NOT EXISTS` statements for an engine.
+///
+/// Use [`migrate`] for guarded creation and transactional seeding.
+pub fn schema_sql(prefix: &TablePrefix, engine: Engine) -> String {
+    let sql = DDL.replace(MARKER, prefix.as_str());
+    match engine {
+        Engine::MySql => sql
+            .replace("longtext NOT NULL DEFAULT '',", "longtext NOT NULL,")
+            .replace("text NOT NULL DEFAULT '',", "text NOT NULL,"),
+        Engine::MariaDb => sql,
+    }
+}
+
+/// Outcome of baseline migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Baseline {
+    /// Created and seeded a fresh schema.
+    Installed,
+    /// All baseline tables and ledger entries already existed. Nothing was written.
+    Existing,
+}
+
+/// Baseline install or preflight failed.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrationError {
+    /// The namespace contains some BookStack tables, but not a complete baseline.
+    #[error("incomplete or incompatible BookStack baseline; restore a snapshot or use an empty database")]
+    Incompatible,
+    /// A concurrent installer did not release its lock in time.
+    #[error("timed out acquiring the OxShelf baseline lock")]
+    Locked,
+    /// The database returned an error.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// Installs a fresh baseline or recognizes an already migrated BookStack database.
+///
+/// Holds a MySQL advisory lock on a dedicated connection. DDL auto-commits on
+/// both database engines. If the install is interrupted before seed commit,
+/// restore the database or use an empty namespace. Existing databases are
+/// recognized by table presence and migration ledger, not altered or upgraded.
+pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
+    let mut conn = pool.acquire().await?;
+    // The server releases the advisory lock when the connection closes, even
+    // if this future is cancelled with a transaction in progress.
+    conn.close_on_drop();
+    let locked: Option<i64> =
+        sqlx::query_scalar("SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), ':oxshelf:', ?), 256), 15)")
+            .bind(prefix.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    if locked != Some(1) {
+        return Err(MigrationError::Locked);
+    }
+    migrate_locked(&mut conn, prefix).await
+}
+
+async fn migrate_locked(
+    conn: &mut MySqlConnection,
+    prefix: &TablePrefix,
+) -> Result<Baseline, MigrationError> {
+    let tables: BTreeSet<_> = sqlx::query_scalar::<_, String>(
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
+    )
+    .fetch_all(&mut *conn).await?
+    .into_iter().collect();
+    let existing = table_names()
+        .filter(|name| tables.contains(&format!("{}{name}", prefix.as_str())))
+        .count();
+    let expected = table_names().count();
+    let ledger_name = prefix.table("migrations");
+    if existing > 0 {
+        if existing != expected {
+            return Err(MigrationError::Incompatible);
+        }
+        let ledger: BTreeSet<_> =
+            sqlx::query_scalar::<_, String>(AssertSqlSafe(format!("SELECT migration FROM {ledger_name}")))
+                .fetch_all(&mut *conn)
+                .await?
+                .into_iter()
+                .collect();
+        if ledger.len() != LEDGER.lines().count()
+            || !LEDGER.lines().all(|migration| ledger.contains(migration))
+        {
+            return Err(MigrationError::Incompatible);
+        }
+        return Ok(Baseline::Existing);
+    }
+
+    let version: String = sqlx::query_scalar("SELECT VERSION()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let engine = if version.contains("MariaDB") {
+        Engine::MariaDb
+    } else {
+        Engine::MySql
+    };
+    let ddl = schema_sql(prefix, engine);
+    for sql in statements(&ddl) {
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await?;
+    }
+    let seed = SEED.replace(MARKER, prefix.as_str());
+    let mut tx = conn.begin().await?;
+    for sql in statements(&seed) {
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+    }
+    for migration in LEDGER.lines() {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {ledger_name} (migration, batch) VALUES (?, 1)"
+        )))
+        .bind(migration)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Baseline::Installed)
+}
+
+fn statements(template: &str) -> impl Iterator<Item = &str> {
+    template
+        .split(";\n\n")
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+}
+
+fn table_names() -> impl Iterator<Item = &'static str> {
+    DDL.lines().filter_map(|line| {
+        line.strip_prefix("CREATE TABLE IF NOT EXISTS `__PREFIX__")?
+            .split_once('`')
+            .map(|(name, _)| name)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_table_count_and_key_collations() -> Result<(), InvalidPrefix> {
+        assert_eq!(table_names().count(), 41);
+        assert!(LEDGER.lines().count() > 100);
+        let prefix = TablePrefix::new("kb_")?;
+        let ddl = schema_sql(&prefix, Engine::MariaDb);
+        assert_eq!(statements(&ddl).count(), 41);
+        assert!(ddl.contains("CREATE TABLE IF NOT EXISTS `kb_entities`"));
+        assert!(ddl.contains("PRIMARY KEY (`id`,`type`)"));
+        assert!(ddl.contains("PRIMARY KEY (`entity_id`,`entity_type`)"));
+        assert!(ddl.contains("PRIMARY KEY (`role_id`,`entity_type`,`entity_id`)"));
+        assert!(ddl.contains("COLLATE utf8mb4_bin"));
+        assert!(!ddl.contains(MARKER));
+        let mysql = schema_sql(&prefix, Engine::MySql);
+        assert!(ddl.contains("`markdown` longtext NOT NULL DEFAULT '',"));
+        assert!(!mysql.contains("`markdown` longtext NOT NULL DEFAULT '',"));
+        assert!(!mysql.contains("`last_error` text NOT NULL DEFAULT '',"));
+        assert!(TablePrefix::new(&"a".repeat(64)).is_err());
+        Ok(())
+    }
+}

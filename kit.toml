@@ -23,11 +23,11 @@ listed = false                  # true once the package's listing on oss.bowerbi
 scorecard_badge = false         # true once an OpenSSF Scorecard report is published
 
 [ci]
-services = []                   # postgres, redis, mysql: started by `kit ci` in CI
-run_examples = []               # examples to run, not just build
+services = ["mysql"]                   # postgres, redis, mysql: started by `kit ci` in CI
+run_examples = ["quickstart"]               # examples to run, not just build
 
 [ci.env]
-# TEST_DATABASE_URL = "{postgres_url}"
+TEST_MYSQL_URL = "{mysql_url}"
 
 [ci.skip]
 # step = "Why this step doesn't apply, in a sentence."

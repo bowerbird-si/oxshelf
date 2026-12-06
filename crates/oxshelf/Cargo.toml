@@ -3,9 +3,9 @@ name = "oxshelf"
 description = "Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack. Community package, not affiliated with Laravel."
 documentation = "https://docs.rs/oxshelf"
 readme = "README.md"
-keywords = ["oxshelf"]
+keywords = ["oxshelf", "laravel"]
 categories = ["web-programming"]
-include = ["src/**", "examples/**", "README.md", "LICENSE", "Cargo.toml"]
+include = ["src/**", "examples/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,17 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+axum.workspace = true
+laravel-rust.workspace = true
+oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }
+oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }
+oxshelf-cache = { path = "../oxshelf-cache", version = "0.1.0" }
+oxshelf-mail = { path = "../oxshelf-mail", version = "0.1.0" }
+sqlx.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true

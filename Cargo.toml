@@ -12,6 +12,18 @@ homepage = "https://oss.bowerbird.si/oxshelf/"
 authors = ["Bowerbird SI"]
 
 [workspace.dependencies]
+axum = "0.8"
+dotenvy = "0.15"
+laravel-rust = { version = "0.2", default-features = false }
+oxblade = { version = "0.3.3", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring-webpki", "derive", "time"] }
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+url = "2"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"

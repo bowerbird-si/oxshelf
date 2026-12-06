@@ -1,0 +1,25 @@
+[package]
+name = "oxshelf-cache"
+description = "File cache and sessions for OxShelf. Community package, not affiliated with Laravel."
+documentation = "https://docs.rs/oxshelf-cache"
+readme = "README.md"
+keywords = ["oxshelf", "laravel"]
+categories = ["web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+tempfile.workspace = true
+sha1 = "0.11"
+hex = "0.4"
+
+[dev-dependencies]
+
+
+[lints]
+workspace = true

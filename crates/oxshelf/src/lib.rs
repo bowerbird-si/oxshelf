@@ -1,12 +1,20 @@
-//! Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack.
-//!
-//! ```
-//! assert_eq!(oxshelf::version(), env!("CARGO_PKG_VERSION"));
-//! ```
+//! OxShelf's application foundation on Laravel for Rust.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// The version of this crate.
+use laravel::{Application, config::Env, foundation::StartupError};
+use oxshelf_cache::{CacheStore, FileCache, FileSessions, MemoryCache, SessionStore};
+use oxshelf_core::{
+    config::{ConfigError, OxShelfConfig},
+    repository::Repository,
+    schema::{self, Baseline, MigrationError},
+};
+use oxshelf_lang::Catalogs;
+use oxshelf_mail::{MailConfig, MailTransport};
+use std::path::Path;
+use std::time::Duration;
+
+/// Package version compiled into this binary.
 ///
 /// ```
 /// assert!(!oxshelf::version().is_empty());
@@ -15,10 +23,120 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Interim application dependencies. This skeleton does not yet expose wiki routes.
+pub struct Services {
+    /// Loaded translations for the application and its active theme.
+    pub translations: Catalogs,
+    /// Configured application cache.
+    pub cache: Box<dyn CacheStore>,
+    /// Configured file sessions.
+    pub sessions: Box<dyn SessionStore>,
+    /// Configured mail transport.
+    pub mail: Box<dyn MailTransport>,
+}
+
+impl Services {
+    /// Loads the adapters relative to an application directory.
+    ///
+    /// M0 supports `file` and `array` cache, and `file` sessions.
+    pub fn load(config: &OxShelfConfig, root: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let locale = config.get("APP_LANG").unwrap_or("en");
+        let theme = config.get("APP_THEME").filter(|theme| !theme.is_empty());
+        if theme.is_some_and(|theme| {
+            !theme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        }) {
+            return Err(ConfigError::Invalid("APP_THEME").into());
+        }
+        let theme_path = theme.map(|theme| root.join("themes").join(theme).join("lang"));
+        let translations = Catalogs::load(root.join("lang"), theme_path.as_deref(), locale)?;
+        let cache: Box<dyn CacheStore> = match config.get("CACHE_DRIVER").unwrap_or("file") {
+            "file" => Box::new(FileCache::new(root.join("storage/framework/cache/data"))),
+            "array" => Box::new(MemoryCache::default()),
+            _ => return Err(ConfigError::Invalid("CACHE_DRIVER").into()),
+        };
+        if !matches!(config.get("SESSION_DRIVER"), Some("file") | None) {
+            return Err(ConfigError::Invalid("SESSION_DRIVER").into());
+        }
+        let seconds = config
+            .get("SESSION_LIFETIME")
+            .unwrap_or("120")
+            .parse::<u64>()
+            .ok()
+            .and_then(|minutes| minutes.checked_mul(60))
+            .filter(|seconds| *seconds > 0)
+            .ok_or(ConfigError::Invalid("SESSION_LIFETIME"))?;
+        let sessions = Box::new(FileSessions::new(
+            root.join("storage/framework/sessions"),
+            Duration::from_secs(seconds),
+        ));
+        let mail = MailConfig::from_env(|key| config.get(key)).and_then(|cfg| cfg.transport())?;
+        Ok(Self {
+            translations,
+            cache,
+            sessions,
+            mail,
+        })
+    }
+}
+
+/// Opens the database, installs or recognizes the baseline, and returns a repository.
+pub async fn boot_database(config: &OxShelfConfig) -> Result<(Repository, Baseline), MigrationError> {
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect_with(config.database_options())
+        .await?;
+    let baseline = schema::migrate(&pool, config.table_prefix()).await?;
+    Ok((Repository::new(pool, config.table_prefix().clone()), baseline))
+}
+
+/// Builds a Laravel application with a liveness endpoint at `<mount>/status`.
+///
+/// The framework does not reinterpret BookStack's `.env`. OxShelf owns the
+/// configuration mapping and the status route does not query the database.
+///
+/// ```
+/// use oxshelf_core::config::OxShelfConfig;
+/// let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.example.test/kb")])?;
+/// let app = oxshelf::application(&config)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn application(config: &OxShelfConfig) -> Result<Application, StartupError> {
+    let mount = config.mount_path().to_owned();
+    Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "production")]))
+        .with_routing(move |routing, _| {
+            routing.health(&format!("{mount}/status"));
+        })
+        .try_create()
+}
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn version_is_set() {
-        assert_eq!(super::version(), env!("CARGO_PKG_VERSION"));
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn status_only_at_the_configured_mount() -> Result<(), Box<dyn std::error::Error>> {
+        let config = OxShelfConfig::from_pairs([("APP_URL", "http://localhost/kb")])?;
+        let app = application(&config)?;
+        app.boot()
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let router = app.into_router();
+        let mounted = router
+            .clone()
+            .oneshot(Request::builder().uri("/kb/status").body(Body::empty())?)
+            .await?;
+        assert_eq!(mounted.status(), StatusCode::OK);
+        let root = router
+            .oneshot(Request::builder().uri("/status").body(Body::empty())?)
+            .await?;
+        assert_eq!(root.status(), StatusCode::NOT_FOUND);
+        Ok(())
     }
 }

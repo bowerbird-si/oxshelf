@@ -10,21 +10,27 @@ Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack
 
 ## Quick start
 
-```toml
-[dependencies]
-oxshelf = { git = "https://github.com/bowerbird-si/oxshelf" }
+Run the example without a database.
+
+```sh
+cargo run -p oxshelf --example quickstart
 ```
 
 ```rust
-//! Quick start: the README shows this program, and CI builds and runs it.
+//! Configures OxShelf and shows the health URL without opening a DB connection.
 
-fn main() {
-    println!("oxshelf {}", oxshelf::version());
+use oxshelf_core::config::OxShelfConfig;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.example.test/kb")])?;
+    println!("OxShelf {} at {}", oxshelf::version(), config.url(&["status"])?);
+    Ok(())
 }
 ```
 
-The same program is [`crates/oxshelf/examples/quickstart.rs`](crates/oxshelf/examples/quickstart.rs);
-CI builds and runs it.
+CI builds and runs the [example](crates/oxshelf/examples/quickstart.rs).
+The M0 binary installs or recognizes the database baseline and serves a status route.
+Wiki editing, login, and API routes are not implemented yet.
 
 ## Installation and configuration
 
@@ -35,11 +41,15 @@ See the [guide](docs/index.md).
 <!-- kit:compatibility -->
 | Crate | Framework | MSRV |
 | --- | --- | --- |
-| `oxshelf` | none | 1.99 |
+| `oxshelf` | `laravel-rust` 0.2 | 1.99 |
+| `oxshelf-cache` | none | 1.99 |
+| `oxshelf-core` | none | 1.99 |
+| `oxshelf-lang` | none | 1.99 |
+| `oxshelf-mail` | none | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-1 tests (counted by `kit readme`)
+14 tests (counted by `kit readme`)
 <!-- /kit:counts -->
 
 ## Contributing
@@ -51,8 +61,10 @@ sure, open an issue first.
 
 ## Credits
 
-Built for Rust.
+The database baseline and differential oracle come from [BookStack v26.09.3](https://github.com/BookStackApp/BookStack/tree/bf680915b6dbaf93eee5234ec72dc33bc5abafbf). See [NOTICE](NOTICE) for its MIT notice.
 
 ## Status and licence
+
+Community package, not affiliated with Laravel.
 
 Maintenance status: active. MIT licensed, see [LICENSE](LICENSE).

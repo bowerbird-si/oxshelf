@@ -1,0 +1,223 @@
+//! BookStack environment mapping without changing the process environment.
+
+use sqlx::mysql::MySqlConnectOptions;
+use std::{collections::BTreeMap, path::Path};
+use url::Url;
+
+use crate::schema::{InvalidPrefix, TablePrefix};
+
+/// Errors in supported BookStack settings. Values are omitted from diagnostics.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The environment file was unreadable or malformed.
+    #[error("could not read or parse the environment file")]
+    Dotenv,
+    /// The named setting has an invalid value.
+    #[error("invalid {0}")]
+    Invalid(&'static str),
+    /// The database table prefix was invalid.
+    #[error(transparent)]
+    Prefix(#[from] InvalidPrefix),
+}
+
+/// Parsed OxShelf configuration. Intentionally not printable because it holds credentials.
+///
+/// ```
+/// use oxshelf_core::config::OxShelfConfig;
+/// let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.example.test/kb")])?;
+/// assert_eq!(config.mount_path(), "/kb");
+/// # Ok::<(), oxshelf_core::config::ConfigError>(())
+/// ```
+pub struct OxShelfConfig {
+    values: BTreeMap<String, String>,
+    app_url: Url,
+    mount_path: String,
+    prefix: TablePrefix,
+    db_host: String,
+    db_port: u16,
+}
+
+impl OxShelfConfig {
+    /// Parses settings in order. A later entry overrides an earlier one.
+    pub fn from_pairs<K, V>(pairs: impl IntoIterator<Item = (K, V)>) -> Result<Self, ConfigError>
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let values: BTreeMap<_, _> = pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let get = |key| values.get(key).map(String::as_str);
+        let mut app_url = Url::parse(get("APP_URL").unwrap_or("http://localhost"))
+            .map_err(|_| ConfigError::Invalid("APP_URL"))?;
+        if !matches!(app_url.scheme(), "http" | "https")
+            || app_url.host_str().is_none()
+            || !app_url.username().is_empty()
+            || app_url.password().is_some()
+            || app_url.query().is_some()
+            || app_url.fragment().is_some()
+        {
+            return Err(ConfigError::Invalid("APP_URL"));
+        }
+        let mount_path = app_url.path().trim_end_matches('/').to_owned();
+        if !mount_path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+        {
+            return Err(ConfigError::Invalid("APP_URL mount path"));
+        }
+        app_url.set_path(&format!("{mount_path}/"));
+        let prefix = TablePrefix::new(get("DB_TABLE_PREFIX").unwrap_or_default())?;
+        let (db_host, host_port) = database_host(get("DB_HOST").unwrap_or("127.0.0.1"))?;
+        let db_host = db_host.to_owned();
+        let db_port = host_port
+            .or_else(|| get("DB_PORT"))
+            .unwrap_or("3306")
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or(ConfigError::Invalid("DB_PORT"))?;
+        if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
+            return Err(ConfigError::Invalid("DB_CONNECTION"));
+        }
+        Ok(Self {
+            values,
+            app_url,
+            mount_path,
+            prefix,
+            db_host,
+            db_port,
+        })
+    }
+
+    /// Reads a BookStack dotenv file with process environment overrides.
+    ///
+    /// An absent file permits environment-only configuration. Malformed files are rejected.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let file = match dotenvy::from_path_iter(path) {
+            Ok(iter) => iter
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ConfigError::Dotenv)?,
+            Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(ConfigError::Dotenv),
+        };
+        Self::from_pairs(file.into_iter().chain(
+            std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        ))
+    }
+
+    /// Reads an optional setting for another adapter.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
+    /// Returns the validated table prefix.
+    pub fn table_prefix(&self) -> &TablePrefix {
+        &self.prefix
+    }
+
+    /// Returns the router mount path, or an empty string at the site root.
+    pub fn mount_path(&self) -> &str {
+        &self.mount_path
+    }
+
+    /// Builds an absolute application URL from unescaped path segments.
+    ///
+    /// Segments are encoded individually. Dot and dot-dot are rejected so a
+    /// generated path cannot escape the configured mount.
+    pub fn url(&self, segments: &[&str]) -> Result<Url, ConfigError> {
+        if segments.iter().any(|segment| matches!(*segment, "." | "..")) {
+            return Err(ConfigError::Invalid("URL segment"));
+        }
+        let mut url = self.app_url.clone();
+        if !segments.is_empty() {
+            url.path_segments_mut()
+                .map_err(|()| ConfigError::Invalid("APP_URL"))?
+                .pop_if_empty()
+                .extend(segments.iter().copied());
+        }
+        Ok(url)
+    }
+
+    /// Creates SQLx connection options from the BookStack DB settings.
+    ///
+    /// A configured `DB_SOCKET` takes precedence over TCP for the connection.
+    pub fn database_options(&self) -> MySqlConnectOptions {
+        let options = MySqlConnectOptions::new()
+            .host(&self.db_host)
+            .port(self.db_port)
+            .database(self.get("DB_DATABASE").unwrap_or("bookstack"))
+            .username(self.get("DB_USERNAME").unwrap_or("bookstack"))
+            .password(self.get("DB_PASSWORD").unwrap_or_default())
+            .charset("utf8mb4")
+            .collation("utf8mb4_unicode_ci");
+        match self.get("DB_SOCKET").filter(|value| !value.is_empty()) {
+            Some(socket) => options.socket(socket),
+            None => options,
+        }
+    }
+}
+
+fn database_host(value: &str) -> Result<(&str, Option<&str>), ConfigError> {
+    let bad_host = ConfigError::Invalid("DB_HOST");
+    if let Some(bracketed) = value.strip_prefix('[') {
+        let (host, suffix) = bracketed.split_once(']').ok_or(bad_host)?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(ConfigError::Invalid("DB_HOST"));
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or(ConfigError::Invalid("DB_HOST"))?)
+        };
+        return Ok((host, port));
+    }
+    if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok((value, None));
+    }
+    let (host, port) = value
+        .split_once(':')
+        .map_or((value, None), |(host, port)| (host, Some(port)));
+    if host.is_empty() {
+        return Err(bad_host);
+    }
+    Ok((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotenv_and_url() -> Result<(), Box<dyn std::error::Error>> {
+        let source = b"APP_URL='https://wiki.example.test/team/kb/'\nDB_PASSWORD=\"quoted # value\"\nDB_TABLE_PREFIX=bs_\n";
+        let pairs = dotenvy::from_read_iter(&source[..]).collect::<Result<Vec<_>, _>>()?;
+        let config = OxShelfConfig::from_pairs(pairs)?;
+        assert_eq!(config.get("DB_PASSWORD"), Some("quoted # value"));
+        assert_eq!(config.table_prefix().as_str(), "bs_");
+        assert_eq!(config.mount_path(), "/team/kb");
+        assert_eq!(
+            config.url(&["books", "a b/c"])?.as_str(),
+            "https://wiki.example.test/team/kb/books/a%20b%2Fc"
+        );
+        assert_eq!(config.url(&[])?.path(), "/team/kb/");
+        assert!(config.url(&[".."]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bookstack_hosts_allow_an_inline_port() -> Result<(), ConfigError> {
+        let config = OxShelfConfig::from_pairs([("DB_HOST", "database:3308"), ("DB_PORT", "3309")])?;
+        assert_eq!((config.db_host.as_str(), config.db_port), ("database", 3308));
+        let config = OxShelfConfig::from_pairs([("DB_HOST", "[::1]:3310")])?;
+        assert_eq!((config.db_host.as_str(), config.db_port), ("::1", 3310));
+        assert!(OxShelfConfig::from_pairs([("DB_HOST", "[bad]:3310")]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_options() {
+        assert!(OxShelfConfig::from_pairs([("DB_PORT", "0")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("APP_URL", "file:///tmp")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test/{x}")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("DB_TABLE_PREFIX", "bad-prefix")]).is_err());
+    }
+}

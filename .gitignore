@@ -2,3 +2,5 @@
 /conformance/php/vendor
 /fuzz/target
 /fuzz/corpus/*/.*
+/.env
+/storage/

@@ -1,0 +1,29 @@
+[package]
+name = "oxshelf-core"
+description = "BookStack configuration and database foundation for OxShelf. Community package, not affiliated with Laravel."
+documentation = "https://docs.rs/oxshelf-core"
+readme = "README.md"
+keywords = ["oxshelf", "laravel"]
+categories = ["web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+dotenvy.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

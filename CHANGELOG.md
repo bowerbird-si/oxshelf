@@ -9,3 +9,6 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 ### Added
 
 - The package scaffold.
+- BookStack v26.09.3 schema baseline, environment mapping, and typed read repositories.
+- Internal JSON translation, file cache and session, and mail transports.
+- The migration command, status endpoint, and differential fixture.

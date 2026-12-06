@@ -1,0 +1,178 @@
+//! Prefix-aware read queries. Authorization is the caller's responsibility.
+
+use crate::models::{
+    Activity, ApiToken, Book, Chapter, Entity, EntityKey, EntityType, JointPermission, MfaValue, Page, Role,
+    SearchTerm, Setting, Shelf, User,
+};
+use crate::schema::TablePrefix;
+use sqlx::mysql::MySqlRow;
+use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
+
+/// Repository for typed, bound queries against a single BookStack namespace.
+///
+/// ```no_run
+/// # async fn example(pool: sqlx::MySqlPool) -> Result<(), sqlx::Error> {
+/// use oxshelf_core::{repository::Repository, schema::TablePrefix};
+/// let repo = Repository::new(pool, TablePrefix::default());
+/// let book = repo.book(42).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct Repository {
+    pool: MySqlPool,
+    prefix: TablePrefix,
+}
+
+impl Repository {
+    /// Wraps a pool and validated prefix.
+    pub fn new(pool: MySqlPool, prefix: TablePrefix) -> Self {
+        Self { pool, prefix }
+    }
+
+    /// Looks up a non-deleted entity by both key components.
+    pub async fn entity(&self, key: EntityKey) -> sqlx::Result<Option<Entity>> {
+        let table = self.prefix.table("entities");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id = ? AND type = ? AND deleted_at IS NULL",
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Loads a non-deleted shelf.
+    pub async fn shelf(&self, id: u64) -> sqlx::Result<Option<Shelf>> {
+        self.container(EntityKey::new(id, EntityType::Shelf)).await
+    }
+
+    /// Loads a non-deleted book.
+    pub async fn book(&self, id: u64) -> sqlx::Result<Option<Book>> {
+        self.container(EntityKey::new(id, EntityType::Book)).await
+    }
+
+    /// Loads a non-deleted chapter.
+    pub async fn chapter(&self, id: u64) -> sqlx::Result<Option<Chapter>> {
+        self.container(EntityKey::new(id, EntityType::Chapter)).await
+    }
+
+    /// Loads a non-deleted page, including drafts. This does not check permissions.
+    pub async fn page(&self, id: u64) -> sqlx::Result<Option<Page>> {
+        let entities = self.prefix.table("entities");
+        let page = self.prefix.table("entity_page_data");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT e.*, p.* FROM {entities} e JOIN {page} p ON p.page_id = e.id
+             WHERE e.id = ? AND e.type = 'page' AND e.deleted_at IS NULL",
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Looks up public account metadata by ID.
+    pub async fn user(&self, id: u32) -> sqlx::Result<Option<User>> {
+        let table = self.prefix.table("users");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id, name, email, slug, external_auth_id, system_name, email_confirmed
+             FROM {table} WHERE id = ?",
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Looks up a role by ID.
+    pub async fn role(&self, id: u32) -> sqlx::Result<Option<Role>> {
+        let table = self.prefix.table("roles");
+        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id = ?")))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Looks up the stored grant without interpreting its status.
+    pub async fn joint_permission(
+        &self,
+        role_id: i32,
+        key: EntityKey,
+    ) -> sqlx::Result<Option<JointPermission>> {
+        let table = self.prefix.table("joint_permissions");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE role_id = ? AND entity_type = ? AND entity_id = ?",
+        )))
+        .bind(role_id)
+        .bind(key.kind.as_str())
+        .bind(key.id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Returns a setting by its primary key.
+    pub async fn setting(&self, key: &str) -> sqlx::Result<Option<Setting>> {
+        let table = self.prefix.table("settings");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE setting_key = ?"
+        )))
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Loads one activity row by ID.
+    pub async fn activity(&self, id: u32) -> sqlx::Result<Option<Activity>> {
+        let table = self.prefix.table("activities");
+        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id = ?")))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Lists the indexed terms for an entity in insertion order.
+    pub async fn search_terms(&self, key: EntityKey) -> sqlx::Result<Vec<SearchTerm>> {
+        let table = self.prefix.table("search_terms");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE entity_type = ? AND entity_id = ? ORDER BY id",
+        )))
+        .bind(key.kind.as_str())
+        .bind(key.id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Looks up a token record by public identifier, without validating it.
+    pub async fn api_token(&self, token_id: &str) -> sqlx::Result<Option<ApiToken>> {
+        let table = self.prefix.table("api_tokens");
+        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE token_id = ?")))
+            .bind(token_id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Returns opaque MFA rows for a user in insertion order.
+    pub async fn mfa_values(&self, user_id: i32) -> sqlx::Result<Vec<MfaValue>> {
+        let table = self.prefix.table("mfa_values");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE user_id = ? ORDER BY id"
+        )))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    async fn container<T>(&self, key: EntityKey) -> sqlx::Result<Option<T>>
+    where
+        T: for<'r> FromRow<'r, MySqlRow> + Send + Unpin,
+    {
+        let entities = self.prefix.table("entities");
+        let extra = self.prefix.table("entity_container_data");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT e.*, c.* FROM {entities} e JOIN {extra} c ON c.entity_id = e.id AND c.entity_type = e.type
+             WHERE e.id = ? AND e.type = ? AND e.deleted_at IS NULL",
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .fetch_optional(&self.pool)
+        .await
+    }
+}
