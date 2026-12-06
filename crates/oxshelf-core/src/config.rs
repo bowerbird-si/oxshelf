@@ -8,6 +8,7 @@ use crate::schema::{InvalidPrefix, TablePrefix};
 
 /// Errors in supported BookStack settings. Values are omitted from diagnostics.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// The environment file was unreadable or malformed.
     #[error("could not read or parse the environment file")]

@@ -17,6 +17,7 @@ const MAX_PREFIXED_IDENTIFIER: usize = "permission_role_permission_id_foreign".l
 /// Invalid `DB_TABLE_PREFIX`. The untrusted setting is not included in the error.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("DB_TABLE_PREFIX must contain only ASCII letters, digits or underscores and fit MySQL identifiers")]
+#[non_exhaustive]
 pub struct InvalidPrefix;
 
 /// A validated literal prefix for BookStack table names.
@@ -84,6 +85,7 @@ pub enum Baseline {
 
 /// Baseline install or preflight failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum MigrationError {
     /// The namespace contains some BookStack tables, but not a complete baseline.
     #[error("incomplete or incompatible BookStack baseline; restore a snapshot or use an empty database")]

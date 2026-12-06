@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 /// Configuration, message assembly, or delivery failure.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum MailError {
     /// An unsupported or malformed setting. The value is not printed.
     #[error("invalid {0}")]

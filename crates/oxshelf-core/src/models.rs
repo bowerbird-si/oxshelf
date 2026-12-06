@@ -36,6 +36,7 @@ impl EntityType {
 /// An unknown BookStack entity discriminator.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("unknown BookStack entity type")]
+#[non_exhaustive]
 pub struct UnknownEntityType;
 
 impl TryFrom<String> for EntityType {
