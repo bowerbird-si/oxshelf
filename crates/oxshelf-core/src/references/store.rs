@@ -624,20 +624,29 @@ impl ReferenceUpdater {
                         .await?;
                     continue;
                 }
-                let has_target_permalink = key.kind == EntityType::Page
-                    && self
-                        .parser
-                        .links(&source.html)
-                        .iter()
-                        .filter_map(|href| self.parser.target(href))
-                        .any(|target| target == Target::Permalink(key.id));
+                let source_permalinks: HashSet<EntityKey> = self
+                    .parser
+                    .links(&source.html)
+                    .iter()
+                    .filter_map(|href| match self.parser.target(href) {
+                        Some(Target::Permalink(id)) => Some(EntityKey::new(id, EntityType::Page)),
+                        _ => None,
+                    })
+                    .collect();
+                let has_target_permalink = source_permalinks.contains(&key);
                 let mut filtered = HashMap::new();
                 for (old_id, new_target) in &paths {
-                    if let Some(rival_keys) = rivals.get(old_id)
-                        && (has_target_permalink
-                            || has_edge_to_any(db, prefix, source_key, rival_keys).await?)
-                    {
-                        continue;
+                    if let Some(rival_keys) = rivals.get(old_id) {
+                        let non_permalink_rivals: Vec<EntityKey> = rival_keys
+                            .iter()
+                            .copied()
+                            .filter(|rival| !source_permalinks.contains(rival))
+                            .collect();
+                        if has_target_permalink
+                            || has_edge_to_any(db, prefix, source_key, &non_permalink_rivals).await?
+                        {
+                            continue;
+                        }
                     }
                     filtered.insert(old_id.clone(), new_target.clone());
                 }

@@ -353,6 +353,13 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
             .await?
             .ok_or("lost restored target")?;
         assert_eq!(restored.entity.slug, replacement.entity.slug);
+        let repl_permalink = format!("/link/{}", replacement.entity.key.id);
+        let reverse_body = format!("<a href='{repl_permalink}'>Replacement by permalink</a>{link}");
+        let reverse_source = repo
+            .create_page(&admin, book.id, None, &page("Reverse source", &reverse_body))
+            .await?
+            .entity
+            .key;
         store.regenerate(&admin, &CrossLinkParser::default()).await?;
         let mut target_in: Vec<_> = store
             .incoming(&admin, target.entity.key)
@@ -361,7 +368,7 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
             .map(|(row, _)| row.key)
             .collect();
         target_in.sort_by_key(|k| k.id);
-        let mut expected_target = vec![source, mixed_source];
+        let mut expected_target = vec![source, mixed_source, reverse_source];
         expected_target.sort_by_key(|k| k.id);
         assert_eq!(target_in, expected_target);
         let mut repl_after: Vec<_> = store
@@ -371,7 +378,9 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
             .map(|(row, _)| row.key)
             .collect();
         repl_after.sort_by_key(|k| k.id);
-        assert_eq!(repl_after, expected_repl);
+        let mut expected_repl_after = vec![new_source, mixed_source, reverse_source];
+        expected_repl_after.sort_by_key(|k| k.id);
+        assert_eq!(repl_after, expected_repl_after);
         repo.update_page(&admin, target.entity.key.id, &page("Renamed page", ""))
             .await?;
         assert!(
@@ -390,6 +399,16 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
         assert!(
             !mixed_html.contains("renamed-page"),
             "mixed source must not retarget replacement link: {mixed_html}"
+        );
+        let reverse_html = repo
+            .page(reverse_source.id)
+            .await?
+            .ok_or("lost reverse source")?
+            .html;
+        assert!(reverse_html.contains(&repl_permalink), "{reverse_html}");
+        assert!(
+            reverse_html.contains("/books/my-book/page/renamed-page#part"),
+            "reverse source slug link to original must be rewritten despite rival permalink: {reverse_html}"
         );
         repo.update_container(&admin, book, &container("Renamed book"))
             .await?;
