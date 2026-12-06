@@ -113,7 +113,33 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Mitigation:**
   - `BookSorter` validates `View` + `Update` on every moved item (plus source `Delete` and destination `Create` when `book_id` changes), rejects unknown/unauthorized IDs atomically inside the transaction, and triggers `JointPermissionBuilder::rebuild_for_entity` for affected books/chapters/pages.
 
-## 4. Residual risks and non-goals (M2 scope)
+### T13. REST API token theft, auth precedence bypass, cookie-CSRF, and listing SQL injection (M3)
 
-- M2 covers core wiki entities, permissions, auth, views, all 3 editors + draw.io, published `laravel-rust-markdown` & `laravel-rust-html-to-markdown`, search indexing, `PageIncludeParser`/`CrossLinkParser`, media storage modes (`local`, `local_secure`, `local_secure_restricted`, `s3` backend interface), attachments, comments/`@mentions`, tags, templates, sort rules, and BookStack's vanilla TS AJAX routes. M3–M6 will extend this threat model for REST API bearer tokens, webhooks (SSRF), PDF/ZIP exports (SSRF/decompression bounds), visual themes, enterprise SSO/MFA, and OAuth 2.1 MCP authorization.
-- Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, and filesystem permissions on the host.
+- **Risk:** Accepting state-changing requests over session cookies on `/api/*` would allow cross-site CSRF against API endpoints; ignoring cookie precedence or allowing expired/unconfirmed tokens could bypass access controls; user-supplied `sort` or `filter[col:op]` parameters in `ListingResponseBuilder` could inject SQL or expose restricted rows; non-admin `UsersManage` accounts creating API tokens for administrators could escalate privileges; unthrottled API endpoints invite brute-force or resource exhaustion.
+- **Mitigation:**
+  - `/api/*` enforces BookStack's exact `StartSessionIfCookieExists` + `ApiAuthenticate` precedence: when the session cookie is present, session auth takes precedence, requires `Permission::AccessApi` + app access, and strictly rejects every non-`GET` method with `403`.
+  - Token authentication (`ApiTokenGuard`) parses `Authorization: Token <token_id>:<secret>`, verifies bcrypt hashes against `api_tokens.secret`, checks `expires_at > now`, enforces `Permission::AccessApi`, and rejects users awaiting email confirmation. Raw token secrets are flashed once on web creation and never stored in plaintext, logged, or returned in listings.
+  - Non-admin `UsersManage` actors are forbidden from creating, editing, viewing, or deleting API tokens belonging to administrators or the `public` system user; all token lookups bind `(id, user_id)`.
+  - `ListingResponseBuilder` validates every `sort` column, `filter` column, and operator against explicit static allowlists per endpoint, binds all filter values as SQL parameters, clamps `count` to `1..=API_MAX_ITEM_COUNT`, and composes strictly over `PermissionApplicator`-restricted queries.
+  - Per-user sliding-window rate limiting (`API_REQUESTS_PER_MIN`, default 180) returns `429` with standard rate-limit headers; all `/api/*` errors return BookStack's bounded `{error: {code, message, validation?}}` JSON envelope without stack traces or internal secrets.
+
+### T14. Webhook SSRF, DNS rebinding, redirect leaks, and outbound queue exhaustion (M3)
+
+- **Risk:** An administrator-configured webhook URL (or a malicious `301`/`302`/`307`/`308` redirect target, or a DNS record rebinding between validation and TCP connect) could reach loopback services, link-local cloud metadata endpoints (`169.254.169.254`, `fe80::/10`), private RFC 1918 / ULA networks, or IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`). Slow or unbounded webhook responses could tie up worker tasks.
+- **Mitigation:**
+  - `SsrUrlValidator` requires `http`/`https`, rejects percent-encoded slashes in hostnames and credential-stripping tricks, matches BookStack's `ALLOWED_SSR_HOSTS`, resolves DNS once, rejects loopback, private, link-local, unspecified, multicast, CGNAT (`100.64.0.0/10`), benchmark, documentation, and IPv4-mapped/compatible IPv6 non-global addresses unless explicitly allowed by operator policy (`OXSHELF_ALLOW_INTERNAL_SSR=true` or an explicit non-wildcard host/IP allowlist entry), and pins the validated socket addresses on the HTTP client (`resolve_to_addrs`) to eliminate TOCTOU DNS rebinding.
+  - Redirects are handled manually up to a strict hop cap (`<= 5`), preserving POST method/body on strict redirects and re-running `SsrUrlValidator` + DNS pinning on every hop before connecting.
+  - Webhook delivery runs asynchronously through the DB-backed `jobs`/`failed_jobs` queue with bounded concurrency, bounded per-request timeout (`1..=600s`, connect timeout `10s`), and bounded response-body reads; failed deliveries record truncated error summaries in `webhooks.last_error` without leaking internal credentials.
+
+### T15. Notification permission leakage, mail command injection, and audit-log IP exposure (M3)
+
+- **Risk:** Watch or `@mention` notifications could leak page titles, comment bodies, or restricted parent book/chapter names to users who lost access or lack `ReceiveNotifications`; executing `MAIL_SENDMAIL_COMMAND` through a shell could allow command injection; storing raw client IPs when `IP_ADDRESS_PRECISION < 4` would violate operator privacy configuration.
+- **Mitigation:**
+  - Every notification handler re-evaluates recipient eligibility (`recipient.id != initiator.id`, `Permission::ReceiveNotifications`, `PermissionApplicator::check_ownable_user_access(..., View)` on the target page and separately on each parent book/chapter before emitting path lines, and `ignore = 0` watch overrides) before enqueueing or sending mail.
+  - `oxshelf-mail` `SendmailTransport` splits `MAIL_SENDMAIL_COMMAND` into executable + literal arguments (rejecting empty/NUL/shell metacharacters) and spawns the process directly via `tokio::process::Command` (never `sh -c`), piping RFC 5322 bytes over stdin without logging addresses or message content.
+  - `IpFormatter` applies `IP_ADDRESS_PRECISION` (`0..=4`) to both IPv4 and IPv6 addresses before inserting into `activities.ip`; `GET /settings/audit` and `GET /api/audit-log` both require `settings-manage` and `users-manage`.
+
+## 4. Residual risks and non-goals (M3 scope)
+
+- M3 covers the core wiki, collaboration, media, search, all 60 non-export/non-import `/api/*` REST endpoints, `/api/docs` & `/api/docs.json`, API token management, audit log, webhooks with DNS-pinned `SsrUrlValidator`, and inherited watches, comment `@mentions`, and queued SMTP/Sendmail notifications. M4–M6 will extend this threat model for PDF/ZIP/HTML/Markdown/Plain exports (SSRF/decompression bounds), ZIP imports, visual theme overrides, enterprise SSO/MFA, and OAuth 2.1 MCP authorization.
+- Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, `ALLOWED_SSR_HOSTS` scoping in internal networks, and filesystem permissions on the host.

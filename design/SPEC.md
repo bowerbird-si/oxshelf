@@ -1,6 +1,6 @@
-# OxShelf specification (M0–M2)
+# OxShelf specification (M0–M3)
 
-OxShelf is a self-hosted knowledge base on Laravel for Rust, porting [BookStack v26.09.3](https://github.com/BookStackApp/BookStack/tree/bf680915b6dbaf93eee5234ec72dc33bc5abafbf). M0 boots a new MySQL or MariaDB schema or recognizes a migrated BookStack database. M1 implements the unified wiki entity domain, BookStack's `joint_permissions` authorization model, drafts and revisions, `$2y$` authentication, roles, users, settings, recycle bin, `oxblade`-migrated core views with `oxblade-icons`, BookStack's stock vanilla TypeScript/JS and Sass assets, and the full core CRUD web flow. M2 adds all three BookStack v1 editors (Lexical WYSIWYG, legacy TinyMCE static bundle, CodeMirror 6 Markdown) plus draw.io, `laravel-rust-markdown` and `laravel-rust-html-to-markdown` conversion, `PageIncludeParser`, `CrossLinkParser` & `references`, `search_terms` full-text indexing and search query syntax, all 4 image storage modes (including `local_secure_restricted`), attachments with `WebSafeMimeSniffer` and HTTP `Range` streaming, comments with `@mentions`, tags, templates, sort rules, and BookStack's vanilla TypeScript AJAX routes.
+OxShelf is a self-hosted knowledge base on Laravel for Rust, porting [BookStack v26.09.3](https://github.com/BookStackApp/BookStack/tree/bf680915b6dbaf93eee5234ec72dc33bc5abafbf). M0 boots a new MySQL or MariaDB schema or recognizes a migrated BookStack database. M1 implements the unified wiki entity domain, BookStack's `joint_permissions` authorization model, drafts and revisions, `$2y$` authentication, roles, users, settings, recycle bin, `oxblade`-migrated core views with `oxblade-icons`, BookStack's stock vanilla TypeScript/JS and Sass assets, and the full core CRUD web flow. M2 adds all three BookStack v1 editors (Lexical WYSIWYG, legacy TinyMCE static bundle, CodeMirror 6 Markdown) plus draw.io, `laravel-rust-markdown` and `laravel-rust-html-to-markdown` conversion, `PageIncludeParser`, `CrossLinkParser` & `references`, `search_terms` full-text indexing and search query syntax, all 4 image storage modes (including `local_secure_restricted`), attachments with `WebSafeMimeSniffer` and HTTP `Range` streaming, comments with `@mentions`, tags, templates, sort rules, and BookStack's vanilla TypeScript AJAX routes. M3 adds all 60 non-export/non-import `/api/*` REST API endpoints with exact session-over-token (GET-only) authentication precedence, `ListingResponseBuilder`, `/api/docs` & `/api/docs.json`, API token management, audit log with `IP_ADDRESS_PRECISION` masking, webhooks with DNS-pinned `SsrUrlValidator`, and inherited watches, comment `@mentions`, and queued SMTP/Sendmail notifications.
 
 ## Application boundaries
 
@@ -164,6 +164,60 @@ Before M2a/M2b/M2c branch in parallel, a shared foundation lands in `oxshelf` an
   - `laravel-rust-html-to-markdown = "0.1"` configured with BookStack's exact options and 5 custom converters (`CheckboxConverter`, `CustomDivConverter`, `CustomImageConverter`, `CustomParagraphConverter`, `SpacedTagFallbackConverter`) + `<pre>` attribute preprocessing.
 - **Compatibility & cross-feature verification**: Verify M1 AJAX endpoints (`/ajax/page/{id}`, `/ajax/page/{id}/save-draft`, `DELETE /ajax/page/{id}`, `/permissions/form-row/{entityType}/{roleId}`), entity copy/convert flows, revision `changes` diff view, and cross-feature M2a+M2b+M2c integration (tag writes updating `search_terms`, manual book sorting updating `references`, media inside rendered/converted pages) on live MariaDB/MySQL.
 
+## M3: Core REST API, webhooks, audit log, and queued notifications
+
+### API authentication, rate limiting, listing, and errors (`M3-base`)
+
+- **Authentication precedence (`StartSessionIfCookieExists` + `ApiAuthenticate` + `ApiTokenGuard`):**
+  - If the incoming `/api/*` request carries the session cookie, cookie/session authentication takes precedence over any `Authorization` header. The session user must have `Permission::AccessApi` and app access (`403` otherwise), and only `GET` requests are permitted over cookie authentication (`403` `api_cookie_auth_only_get` for all non-`GET` methods).
+  - Without a session cookie, `ApiTokenGuard` parses `Authorization: Token <token_id>:<secret>` (`401` when missing, malformed, unknown `token_id`, or bcrypt `secret` mismatch; `403` when `expires_at <= now` or the user lacks `Permission::AccessApi`; `401` when awaiting email confirmation).
+- **Rate limiting & error envelope:**
+  - `API_REQUESTS_PER_MIN` (default `180`) enforces per-authenticated-user sliding-window throttling on `/api/*`, returning `429 Too Many Requests` with `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `Retry-After`.
+  - Every `/api/*` error returns BookStack's JSON envelope `{"error": {"code": <status>, "message": <text>}}` (including `"validation": {...}` on `422` validation failures).
+- **`ListingResponseBuilder` (`oxshelf-core::listing`):**
+  - Parses `count` (default `API_DEFAULT_ITEM_COUNT=100`, clamped to `1..=API_MAX_ITEM_COUNT` with default max `500`), `offset` (min `0`), `sort` (`+field`/`-field`/`field`, validated against endpoint fields, defaulting to the first field ascending), and `filter[field:op]=value` supporting BookStack's exact 7 operators (`eq`, `ne`, `gt`, `lt`, `gte`, `lte`, `like`; unknown fields ignored, unknown operators defaulting to `eq`). Returns `{"data": [...], "total": <filtered_count>}`.
+- **Mail Sendmail transport (`oxshelf-mail`):**
+  - Adds `MAIL_DRIVER=sendmail` / `MAIL_MAILER=sendmail` honoring `MAIL_SENDMAIL_COMMAND` (default `/usr/sbin/sendmail -bs`), executing the configured binary directly via argv without shell interpolation.
+
+### Core REST API endpoints (`M3a` & `M3b`)
+
+- **Content & collaboration endpoints (`M3a` — 37 routes):**
+  - `/api/shelves` (`GET`, `POST`), `/api/shelves/{id}` (`GET`, `PUT`, `DELETE`) — cover upload, `books[]` membership sync, `tags[]`, BookStack JSON shape.
+  - `/api/books` (`GET`, `POST`), `/api/books/{id}` (`GET`, `PUT`, `DELETE`) — cover upload, `default_template_id`, `tags[]`, nested `contents` tree on read.
+  - `/api/chapters` (`GET`, `POST`), `/api/chapters/{id}` (`GET`, `PUT`, `DELETE`) — `book_id`, `priority`, `default_template_id`, `tags[]`, nested `pages` on read.
+  - `/api/pages` (`GET`, `POST`), `/api/pages/{id}` (`GET`, `PUT`, `DELETE`) — `book_id`/`chapter_id`, `html`/`markdown`, `priority`, `tags[]`, `raw_html`, BookStack JSON shape.
+  - `/api/attachments` (`GET`, `POST`), `/api/attachments/{id}` (`GET`, `PUT`, `DELETE`) — file upload or external link, base64 `content` on file read.
+  - `/api/image-gallery` (`GET`, `POST`), `/api/image-gallery/url/data` (`GET`), `/api/image-gallery/{id}` (`GET`, `PUT`, `DELETE`), `/api/image-gallery/{id}/data` (`GET`) — multipart image uploads (`type=gallery`), `thumbs`, and base64 `content`.
+  - `/api/comments` (`GET`, `POST`), `/api/comments/{id}` (`GET`, `PUT`, `DELETE`) — `page_id`, `html`, `reply_to`, `content_ref`, `archived`.
+- **Admin, search, docs, and API token management (`M3b` — 23 API routes + web UI):**
+  - `/api/search`, `/api/search/book/{id}`, `/api/search/chapter/{id}` — permission-filtered results with `preview_html`.
+  - `/api/tags/names`, `/api/tags/values-for-name` — permission-filtered tag listings.
+  - `/api/content-permissions/{contentType}/{contentId}` (`GET`, `PUT`) — `owner_id`, `role_permissions`, `fallback_permissions`.
+  - `/api/recycle-bin` (`GET`), `/api/recycle-bin/{deletionId}` (`PUT` restore, `DELETE` destroy).
+  - `/api/roles` (`GET`, `POST`), `/api/roles/{id}` (`GET`, `PUT`, `DELETE`) — `permissions[]`, `users[]`, system-role guards.
+  - `/api/users` (`GET`, `POST`), `/api/users/{id}` (`GET`, `PUT`, `DELETE`) — `roles[]`, `send_invite`, `external_auth_id`, non-admin privilege guards.
+  - `/api/system` (`GET`) — `version`, `instance_id`, `app_name`, `app_logo`, `base_url`.
+  - `/api/audit-log` (`GET`) — `ListingResponseBuilder` over `activities` (requiring `settings-manage` and `users-manage`).
+  - `/api/docs.json` (`GET`), plus web `GET /api/docs` and `GET /api/docs/download` (`?format=html|json`, backed by migrated `resources/views/api-docs/` templates).
+  - Web API token CRUD: `GET/POST /api-tokens/{userId}/create`, `GET/PUT /api-tokens/{userId}/{tokenId}`, `GET/DELETE /api-tokens/{userId}/{tokenId}/delete` (flashing the raw secret once on creation; preventing non-admins from managing administrator or system-user tokens).
+
+### Audit log, webhooks, watches, and queued notifications (`M3c`)
+
+- **Audit log & views (`activities`, `views`):**
+  - `ActivityType` models all BookStack activity event keys; `IpFormatter` masks IPv4 and IPv6 addresses according to `IP_ADDRESS_PRECISION` (`0..=4`, default `4`).
+  - Mutations across web and REST API record `activities` with masked IP, `user_id`, `type`, `detail`, and `loggable_type`/`loggable_id` (clearing entity links to plain name details on entity deletion), and view reads update `views`.
+  - Web `GET /settings/audit` (requiring `settings-manage` and `users-manage`) filters by `event`, `user`, `date_from`, `date_to`, and `ip`.
+- **Webhooks & DNS-pinned `SsrUrlValidator`:**
+  - Web CRUD (`settings-manage`): `GET /settings/webhooks`, `GET/POST /settings/webhooks/create`, `GET/PUT /settings/webhooks/{id}`, `GET/DELETE /settings/webhooks/{id}/delete` over `webhooks` and `webhook_tracked_events` (including `all` wildcard).
+  - `WebhookFormatter` produces BookStack's exact JSON payload (`event`, `text`, `triggered_at`, `triggered_by`, `triggered_by_profile_url`, `webhook_id`, `webhook_name`, optional `url`, and `related_item` with `owned_by`/`created_by`/`updated_by` and `current_revision` for page create/update).
+  - `SsrUrlValidator` enforces BookStack's `ALLOWED_SSR_HOSTS` pattern rules plus DNS resolution, internal/private/loopback/link-local/CGNAT/multicast/IPv4-mapped-IPv6 IP blocking (unless explicitly opted in via `OXSHELF_ALLOW_INTERNAL_SSR=true` or an explicit non-wildcard host/IP pattern), `resolve_to_addrs` socket pinning, and per-hop redirect revalidation.
+  - Queued `DispatchWebhookJob` persists jobs in `jobs` / `failed_jobs`, executes POST deliveries with bounded timeouts and strict redirect preservation, and records `last_called_at`, `last_errored_at`, and `last_error`.
+- **Watches, comment `@mentions`, and queued email notifications:**
+  - `EntityWatchers` resolves effective watch level in `book -> chapter -> page` order where `0` (`ignore`) overrides parent watches, `2` watches updates, and `3` watches comments & updates.
+  - `NotificationManager` dispatches all 4 BookStack handlers (`PageCreation`, `PageUpdate`, `CommentCreation`, `CommentMention`), enforcing `recipient.id != initiator.id`, `Permission::ReceiveNotifications`, recipient `View` access on the entity and every parent included in the path line, user notification preferences (`notifications_own_page_changes`, `notifications_own_page_comments`, `notifications_comment_mentions`), and `mention_history` deduplication.
+  - Queued notification jobs deliver through `oxshelf-mail` (`smtp`, `sendmail`, `array`, `log`) via `jobs` / `failed_jobs`.
+  - Web `GET /my-account/notifications` and `PUT /my-account/notifications` manage per-user notification preferences and display active watches.
+
 ## Deferred work
 
-M3–M6 add the REST API, webhooks, PDF/ZIP exports, visual themes, enterprise SSO/MFA, and MCP server. M7–M8 add the upgrade CLI, sequential BookStack rehearsal, full security audit, and release packaging.
+M4–M6 add PDF/ZIP/HTML/Markdown/Plain exports (`/api/{pages,chapters,books}/{id}/export/*`), ZIP imports (`/api/imports*`), visual themes, enterprise SSO/MFA, and the OAuth 2.1 MCP server. M7–M8 add the upgrade CLI, sequential BookStack rehearsal, full security audit, and release packaging.
