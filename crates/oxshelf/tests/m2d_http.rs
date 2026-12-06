@@ -337,7 +337,7 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
             .bind(other.id).bind(page.key.id).execute(&f.pool).await?;
         let browser = Browser::new(&f, None, &[
             ("DRAWIO", "https://diagrams.example.test:8443/embed"),
-            ("ALLOWED_IFRAME_SOURCES", "https://*.embed.example.test https://video.example.test:444 https://bad.test;object-src 'unsafe-inline' https://bad.test/\nscript-src"),
+            ("ALLOWED_IFRAME_SOURCES", "https://*.embed.example.test https://video.example.test:444 https://bad.test/a,default-src https://bad.test;object-src 'unsafe-inline' https://bad.test/\nscript-src"),
         ]).await?;
         let path = "/books/handbook/page/start";
         let stable = format!("{path}/edit?editor=markdown-stable");
@@ -367,6 +367,14 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
         let overlay = browser.get(&stable).await?;
         assert!(overlay.text()?.contains("Draft title") && overlay.text()?.contains("## Draft source"));
         assert!(!overlay.text()?.contains("legacy source"));
+        // Without a Referer or query string, AJAX discard still recovers the session's active editor.
+        let no_referer = browser.send(Some(ADMIN), Method::GET, &ajax, None).await?.value()?;
+        assert_eq!(no_referer["html"], raw);
+        assert_eq!(no_referer["markdown"], "");
+        // Returning to an HTML-based editor clears the markdown-stable override so discard purifies again.
+        browser.get(&format!("{path}/edit")).await?.status(StatusCode::OK);
+        let purified = browser.send(Some(ADMIN), Method::GET, &ajax, None).await?.value()?;
+        assert!(!purified["html"].as_str().unwrap_or_default().contains("legacy source"));
         assert_eq!(browser.get(&format!("{ajax}?editor=markdown-stable")).await?.value()?["html"], raw);
         assert_eq!(f.repo.page(page.key.id).await?.ok_or("missing page")?.html, raw);
         Ok(())
@@ -397,7 +405,7 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             assert!(
                 new_page
                     .text()?
-                    .contains(&format!("/wiki{path}?editor=markdown-clean"))
+                    .contains("name=\"switch_editor\" value=\"markdown-clean\"")
             );
             assert!(!new_page.text()?.contains("refs=\"page-editor@changeEditor\""));
             let md_page = browser.get(&format!("{path}?editor=markdown-clean")).await?;
@@ -410,6 +418,41 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             .fetch_one(&f.pool)
             .await?;
         assert_eq!(count, 0);
+        // Switching editors after typing persists the draft and converts the typed content.
+        let switched = browser
+            .post(
+                direct,
+                json!({
+                    "name": "Typed before switch",
+                    "editor": "wysiwyg2024",
+                    "html": "<h2>Keep these edits</h2>",
+                    "switch_editor": "markdown-clean",
+                }),
+            )
+            .await?;
+        switched.status(StatusCode::FOUND);
+        let switch_loc = switched
+            .1
+            .get(header::LOCATION)
+            .ok_or("missing switch location")?
+            .to_str()?;
+        assert!(
+            switch_loc.starts_with("/wiki/books/handbook/draft/")
+                && switch_loc.ends_with("?editor=markdown-clean"),
+            "{switch_loc}"
+        );
+        let switched_draft = browser
+            .get(switch_loc.strip_prefix("/wiki").ok_or("missing mount")?)
+            .await?;
+        switched_draft.status(StatusCode::OK);
+        let switched_html = switched_draft.text()?;
+        assert!(
+            switched_html.contains("Typed before switch") && switched_html.contains("## Keep these edits")
+        );
+        assert!(
+            switched_html.contains("drawio-url=")
+                && switched_html.contains("refs=\"page-editor@changeEditor\"")
+        );
         let saved = browser.post(in_chapter, json!({
             "name": "Draft with drawing", "editor": "markdown", "markdown": "# Draft body", "save_draft": "1",
         })).await?;
@@ -607,6 +650,104 @@ async fn conversion_clones_a_restricted_cover_and_retains_a_max_length_book_name
         let retained = f.repo.book(book.key.id).await?.ok_or("missing retained book")?;
         assert_eq!(retained.entity.name, format!("{} Pages", "é".repeat(185)));
         assert_eq!(retained.data.image_id.map(u64::from), Some(cover));
+
+        // Copying a covered book and converting that copy also creates an independent shelf cover,
+        // both when the copy retains direct pages and when it has none (shared-cover fallback).
+        let copy_path = format!("/books/{}/copy", retained.entity.slug);
+        for (copy_name, strip_pages) in [
+            ("Copied Covered Book", false),
+            ("Copied Empty Covered Book", true),
+        ] {
+            let copy_resp = browser
+                .post(&copy_path, json!({"name": copy_name}))
+                .await?;
+            copy_resp.status(StatusCode::FOUND);
+            let copied_slug = copy_resp
+                .1
+                .get(header::LOCATION)
+                .ok_or("missing copy location")?
+                .to_str()?
+                .strip_prefix("/wiki/books/")
+                .ok_or("not a book copy")?;
+            if strip_pages {
+                let copied_book = f
+                    .repo
+                    .visible_by_slug(
+                        &admin,
+                        oxshelf_core::models::EntityType::Book,
+                        copied_slug,
+                        None,
+                    )
+                    .await?
+                    .ok_or("missing copied book")?;
+                let entities = f.table("entities");
+                sqlx::query(AssertSqlSafe(format!(
+                    "DELETE FROM {entities} WHERE type='page' AND book_id=?"
+                )))
+                .bind(copied_book.key.id)
+                .execute(&f.pool)
+                .await?;
+            }
+            let copied_convert = browser
+                .post(&format!("/books/{copied_slug}/convert-to-shelf"), json!({}))
+                .await?;
+            copied_convert.status(StatusCode::FOUND);
+            let copied_shelf_slug = copied_convert
+                .1
+                .get(header::LOCATION)
+                .ok_or("missing copied shelf location")?
+                .to_str()?
+                .strip_prefix("/wiki/shelves/")
+                .ok_or("not a shelf")?;
+            let copied_shelf = f
+                .repo
+                .visible_by_slug(
+                    &admin,
+                    oxshelf_core::models::EntityType::Shelf,
+                    copied_shelf_slug,
+                    None,
+                )
+                .await?
+                .ok_or("missing copied shelf")?;
+            PermissionsUpdater::new(&f.repo)
+                .update_entity_permissions(
+                    &admin,
+                    copied_shelf.key,
+                    &[EntityPermissionRule {
+                        role_id: role.id,
+                        view: true,
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .await?;
+            let (copy_cover_id, copy_cover_path, copy_cover_owner, copy_cover_kind): (u32, String, u64, String) =
+                sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT i.id,i.path,i.uploaded_to,i.type FROM {images} i JOIN {containers} c ON i.id=c.image_id
+                 WHERE c.entity_id=? AND c.entity_type='bookshelf'"
+            )))
+                .bind(copied_shelf.key.id)
+                .fetch_one(&f.pool)
+                .await?;
+            assert_ne!(u64::from(copy_cover_id), cover);
+            assert_ne!(copy_cover_path, path);
+            assert_eq!(
+                (copy_cover_owner, copy_cover_kind.as_str()),
+                (copied_shelf.key.id, "cover_bookshelf")
+            );
+            browser
+                .send(Some(EDITOR), Method::GET, &copy_cover_path, None)
+                .await?
+                .status(StatusCode::OK);
+        }
+        // The original cover row remains owned by the original retained book.
+        let (orig_owner, orig_kind): (u64, String) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT uploaded_to,type FROM {images} WHERE id=?"
+        )))
+        .bind(cover)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!((orig_owner, orig_kind.as_str()), (book.key.id, "cover_book"));
         Ok(())
     })
     .await

@@ -369,31 +369,54 @@ impl<'a> ImageService<'a> {
         actor: &UserContext,
         book: u64,
         shelf: u64,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<Vec<String>> {
         let containers = self.repo.prefix.table("entity_container_data");
         let images = self.repo.prefix.table("images");
         let source: Option<ImageRecord> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {SELECT} FROM {images} r JOIN {containers} c ON c.image_id=r.id
-             WHERE c.entity_id=? AND c.entity_type='book' AND r.type='cover_book' AND r.uploaded_to=? FOR UPDATE"
+             WHERE c.entity_id=? AND c.entity_type='book' AND r.type='cover_book' FOR UPDATE"
         )))
-        .bind(book)
         .bind(book)
         .fetch_optional(&mut *db)
         .await?;
-        let Some(source) = source else { return Ok(()) };
+        let Some(source) = source else {
+            return Ok(Vec::new());
+        };
+        match source.uploaded_to {
+            Some(owner_book) if owner_book == book => {}
+            Some(owner_book) => {
+                let entities = self.repo.prefix.table("entities");
+                let owner: Option<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT * FROM {entities} WHERE id=? AND type='book' AND deleted_at IS NULL"
+                )))
+                .bind(owner_book)
+                .fetch_optional(&mut *db)
+                .await?;
+                let Some(owner) = owner else {
+                    return Ok(Vec::new());
+                };
+                if !PermissionApplicator::new(self.repo, actor)
+                    .check_on(&mut *db, &owner, Permission::View)
+                    .await?
+                {
+                    return Ok(Vec::new());
+                }
+            }
+            None => return Ok(Vec::new()),
+        }
         if !matches!(
             self.path_owner_on(&mut *db, &source.path).await?,
             PathOwner::Unique(owner) if owner.id == source.id
         ) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let data = match self.read_image_data(&source).await {
-            Err(DomainError::NotFound) => return Ok(()),
+            Err(DomainError::NotFound) => return Ok(Vec::new()),
             result => result?,
         };
         let extension = extension(&source.path);
         let kind = "cover_bookshelf";
-        let processed = raster::process(data, &extension, self.image_limit(kind)).await?;
+        let processed = raster::process(data, &extension, self.stored_image_limit(kind)).await?;
         let folder = upload_folder("/uploads/images/cover_bookshelf", false);
         let path = format!("{folder}/{}.{extension}", nonce(24));
         let url = self.disks.url(Disk::Image, &path)?;
@@ -416,10 +439,11 @@ impl<'a> ImageService<'a> {
             ))).bind(id).bind(shelf).execute(db).await?;
             Ok(())
         }.await;
-        if result.is_err() {
+        if let Err(err) = result {
             self.clean_created(&created).await;
+            return Err(err);
         }
-        result
+        Ok(created)
     }
 
     /// Looks up visible metadata and resolves the rendered image links.
@@ -627,7 +651,7 @@ impl<'a> ImageService<'a> {
         Ok(())
     }
 
-    async fn clean_created(&self, created: &[String]) {
+    pub(crate) async fn clean_created(&self, created: &[String]) {
         for path in created {
             let _ = self.disks.delete(Disk::Image, path).await;
         }

@@ -19,17 +19,23 @@
                 (() => {
                     const form = document.querySelector('#main-content > form');
                     let saveDraft = false;
+                    let switchEditor = null;
 
                     // The WYSIWYG editor serializes HTML and resubmits without the original button.
                     form.addEventListener('submit', event => {
                         if (event.submitter) {
                             saveDraft = event.submitter.name === 'save_draft';
+                            switchEditor = event.submitter.name === 'switch_editor' ? event.submitter.value : null;
                         }
                     });
                     form.addEventListener('formdata', event => {
                         if (saveDraft) {
                             event.formData.set('save_draft', '1');
                             saveDraft = false;
+                        }
+                        if (switchEditor) {
+                            event.formData.set('switch_editor', switchEditor);
+                            switchEditor = null;
                         }
                     });
                 })();

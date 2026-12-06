@@ -1868,8 +1868,8 @@ impl Repository {
     /// book and its slug as a shelf member if it has direct pages.
     ///
     /// ```no_run
-    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
-    /// let shelf = repo.convert_book_to_shelf(actor, 7, None).await?;
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, storage: &oxshelf_core::media::MediaStorage) -> oxshelf_core::DomainResult<()> {
+    /// let shelf = repo.convert_book_to_shelf(actor, 7, storage).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1877,99 +1877,113 @@ impl Repository {
         &self,
         actor: &UserContext,
         book: u64,
-        storage: Option<&MediaStorage>,
+        storage: &MediaStorage,
     ) -> DomainResult<Entity> {
-        let mut tx = self.begin_domain_transaction().await?;
-        let db = tx.conn();
-        let book = self
-            .lock_entity(db, EntityKey::new(book, EntityType::Book))
-            .await?;
-        self.require_conversion(db, actor, &book).await?;
-        actor.require(Permission::BookshelfCreateAll)?;
-        let entities = self.prefix.table("entities");
-        let membership = self.prefix.table("bookshelves_books");
-        let chapters: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {entities} WHERE type='chapter' AND book_id=? ORDER BY priority,id FOR UPDATE"
-        )))
-        .bind(book.key.id)
-        .fetch_all(&mut *db)
-        .await?;
-        if !self.can_reparent_all(db, actor, &chapters).await? {
-            return Err(DomainError::Forbidden);
-        }
-        let mut plans = Vec::with_capacity(chapters.len());
-        for chapter in chapters {
-            let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
-            plans.push((chapter, pages));
-        }
-
-        let shelf = self
-            .insert_conversion_container(db, actor, &book, EntityType::Shelf)
-            .await?;
-        self.copy_conversion_permissions(db, book.key, shelf.key).await?;
-        let mut order = 0u32;
-        for (chapter, pages) in plans {
-            let child = self
-                .convert_chapter_on(db, actor, &chapter, &pages, Some(shelf.key))
+        let mut created_cover_files = Vec::new();
+        let result = async {
+            let mut tx = self.begin_domain_transaction().await?;
+            let db = tx.conn();
+            let book = self
+                .lock_entity(db, EntityKey::new(book, EntityType::Book))
                 .await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+            self.require_conversion(db, actor, &book).await?;
+            actor.require(Permission::BookshelfCreateAll)?;
+            let entities = self.prefix.table("entities");
+            let membership = self.prefix.table("bookshelves_books");
+            let chapters: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT * FROM {entities} WHERE type='chapter' AND book_id=? ORDER BY priority,id FOR UPDATE"
             )))
-            .bind(shelf.key.id)
-            .bind(child.key.id)
-            .bind(order)
-            .execute(&mut *db)
+            .bind(book.key.id)
+            .fetch_all(&mut *db)
             .await?;
-            order = order.saturating_add(1);
-        }
+            if !self.can_reparent_all(db, actor, &chapters).await? {
+                return Err(DomainError::Forbidden);
+            }
+            let mut plans = Vec::with_capacity(chapters.len());
+            for chapter in chapters {
+                let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
+                plans.push((chapter, pages));
+            }
 
-        let direct_pages: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM {entities} WHERE type='page' AND book_id=?)"
-        )))
-        .bind(book.key.id)
-        .fetch_one(&mut *db)
-        .await?;
-        if direct_pages {
-            const SUFFIX: &str = " Pages";
-            let name = format!(
-                "{}{SUFFIX}",
-                book.name.chars().take(191 - SUFFIX.len()).collect::<String>()
-            );
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {entities} SET name=?,updated_at=NOW() WHERE id=? AND type='book'"
-            )))
-            .bind(name)
-            .bind(book.key.id)
-            .execute(&mut *db)
-            .await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
-            )))
-            .bind(shelf.key.id)
-            .bind(book.key.id)
-            .bind(order.saturating_add(1))
-            .execute(&mut *db)
-            .await?;
-            self.emit_entity_event(db, EntityEvent::Updated(&book)).await?;
-        } else {
-            self.transfer_conversion_cover(db, book.key.id, shelf.key.id)
+            let shelf = self
+                .insert_conversion_container(db, actor, &book, EntityType::Shelf)
                 .await?;
-            self.remove_converted_source(db, &book).await?;
+            self.copy_conversion_permissions(db, book.key, shelf.key).await?;
+            let mut order = 0u32;
+            for (chapter, pages) in plans {
+                let child = self
+                    .convert_chapter_on(db, actor, &chapter, &pages, Some(shelf.key))
+                    .await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+                )))
+                .bind(shelf.key.id)
+                .bind(child.key.id)
+                .bind(order)
+                .execute(&mut *db)
+                .await?;
+                order = order.saturating_add(1);
+            }
+
+            let direct_pages: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {entities} WHERE type='page' AND book_id=?)"
+            )))
+            .bind(book.key.id)
+            .fetch_one(&mut *db)
+            .await?;
+            if direct_pages {
+                const SUFFIX: &str = " Pages";
+                let name = format!(
+                    "{}{SUFFIX}",
+                    book.name.chars().take(191 - SUFFIX.len()).collect::<String>()
+                );
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {entities} SET name=?,updated_at=NOW() WHERE id=? AND type='book'"
+                )))
+                .bind(name)
+                .bind(book.key.id)
+                .execute(&mut *db)
+                .await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+                )))
+                .bind(shelf.key.id)
+                .bind(book.key.id)
+                .bind(order.saturating_add(1))
+                .execute(&mut *db)
+                .await?;
+                self.emit_entity_event(db, EntityEvent::Updated(&book)).await?;
+                created_cover_files = ImageService::new(self, storage)
+                    .copy_conversion_cover(db, actor, book.key.id, shelf.key.id)
+                    .await?;
+            } else {
+                let transferred = self
+                    .transfer_conversion_cover(db, book.key.id, shelf.key.id)
+                    .await?;
+                if !transferred {
+                    created_cover_files = ImageService::new(self, storage)
+                        .copy_conversion_cover(db, actor, book.key.id, shelf.key.id)
+                        .await?;
+                }
+                self.remove_converted_source(db, &book).await?;
+            }
+            JointPermissionBuilder(self)
+                .rebuild(db, Some(shelf.key), None)
+                .await?;
+            self.record_activity(db, actor.id(), "bookshelf_create_from_book", shelf.key, "")
+                .await?;
+            self.emit_entity_event(db, EntityEvent::Created(shelf.key))
+                .await?;
+            tx.commit().await?;
+            Ok(shelf)
         }
-        JointPermissionBuilder(self)
-            .rebuild(db, Some(shelf.key), None)
-            .await?;
-        self.record_activity(db, actor.id(), "bookshelf_create_from_book", shelf.key, "")
-            .await?;
-        self.emit_entity_event(db, EntityEvent::Created(shelf.key))
-            .await?;
-        if direct_pages && let Some(storage) = storage {
+        .await;
+        if result.is_err() && !created_cover_files.is_empty() {
             ImageService::new(self, storage)
-                .copy_conversion_cover(db, actor, book.key.id, shelf.key.id)
-                .await?;
+                .clean_created(&created_cover_files)
+                .await;
         }
-        tx.commit().await?;
-        Ok(shelf)
+        result
     }
 
     async fn transfer_conversion_cover(
@@ -1977,7 +1991,7 @@ impl Repository {
         db: &mut MySqlConnection,
         book: u64,
         shelf: u64,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<bool> {
         let containers = self.prefix.table("entity_container_data");
         let images = self.prefix.table("images");
         // Existing copies may share the image row. Transfer only if nothing
@@ -2008,8 +2022,9 @@ impl Repository {
             .bind(shelf)
             .execute(db)
             .await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn lock_conversion_pages(

@@ -56,39 +56,76 @@
                         <hr>
                     </li>
                     <li>
-                        @if(![editor].contains_strict(page_editor_type('Markdown')))
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-clean" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
-                                @icon('swap-horizontal')
-                                <div>
-                                    {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
-                                    <br>
-                                    <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_clean')) }}</small>
-                                </div>
-                            </a>
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-stable" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
-                                @icon('swap-horizontal')
-                                <div>
-                                    {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
-                                    <br>
-                                    <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_stable')) }}</small>
-                                </div>
-                            </a>
-                        @endif
-                        @if(![editor].contains_strict(page_editor_type('WysiwygTinymce')))
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
-                                @icon('swap-horizontal')
-                                <div>{{ php::echo(trans('entities.pages_edit_switch_to_wysiwyg')) }}</div>
-                            </a>
-                        @endif
-                        @if(![editor].contains_strict(page_editor_type('WysiwygLexical')))
-                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg2024" @if(!(is_new_page ?? false)) refs="page-editor@changeEditor" @endif role="menuitem" class="icon-item">
-                                @icon('swap-horizontal')
-                                <div>
-                                    {{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg')) }}
-                                    <br>
-                                    <small>{{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg_desc')) }}</small>
-                                </div>
-                            </a>
+                        @if(is_new_page ?? false)
+                            @if(![editor].contains_strict(page_editor_type('Markdown')))
+                                <button type="submit" name="switch_editor" value="markdown-clean" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>
+                                        {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
+                                        <br>
+                                        <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_clean')) }}</small>
+                                    </div>
+                                </button>
+                                <button type="submit" name="switch_editor" value="markdown-stable" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>
+                                        {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
+                                        <br>
+                                        <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_stable')) }}</small>
+                                    </div>
+                                </button>
+                            @endif
+                            @if(![editor].contains_strict(page_editor_type('WysiwygTinymce')))
+                                <button type="submit" name="switch_editor" value="wysiwyg" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>{{ php::echo(trans('entities.pages_edit_switch_to_wysiwyg')) }}</div>
+                                </button>
+                            @endif
+                            @if(![editor].contains_strict(page_editor_type('WysiwygLexical')))
+                                <button type="submit" name="switch_editor" value="wysiwyg2024" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>
+                                        {{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg')) }}
+                                        <br>
+                                        <small>{{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg_desc')) }}</small>
+                                    </div>
+                                </button>
+                            @endif
+                        @else
+                            @if(![editor].contains_strict(page_editor_type('Markdown')))
+                                <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-clean" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>
+                                        {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
+                                        <br>
+                                        <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_clean')) }}</small>
+                                    </div>
+                                </a>
+                                <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=markdown-stable" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>
+                                        {{ php::echo(trans('entities.pages_edit_switch_to_markdown')) }}
+                                        <br>
+                                        <small>{{ php::echo(trans('entities.pages_edit_switch_to_markdown_stable')) }}</small>
+                                    </div>
+                                </a>
+                            @endif
+                            @if(![editor].contains_strict(page_editor_type('WysiwygTinymce')))
+                                <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>{{ php::echo(trans('entities.pages_edit_switch_to_wysiwyg')) }}</div>
+                                </a>
+                            @endif
+                            @if(![editor].contains_strict(page_editor_type('WysiwygLexical')))
+                                <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg2024" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                                    @icon('swap-horizontal')
+                                    <div>
+                                        {{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg')) }}
+                                        <br>
+                                        <small>{{ php::echo(trans('entities.pages_edit_switch_to_new_wysiwyg_desc')) }}</small>
+                                    </div>
+                                </a>
+                            @endif
                         @endif
                     </li>
                 @endif

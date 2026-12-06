@@ -702,7 +702,7 @@ async fn show_container(
         ["copy"] if matches!(kind, Book | Chapter) => return copy_form(req, row, &path).await,
         ["convert-to-shelf"] if kind == Book && req.method == Method::POST => {
             let shelf = repo
-                .convert_book_to_shelf(req.actor()?, row.key.id, Some(&req.app.media_storage))
+                .convert_book_to_shelf(req.actor()?, row.key.id, &req.app.media_storage)
                 .await?;
             return Ok(req.redirect(&url(&shelf, "", false)));
         }
@@ -1005,11 +1005,28 @@ async fn create_page(
     if req.method == Method::POST {
         let input = input(req)?;
         let chapter_id = chapter.map(|e| e.key.id);
-        if !guest && checked(req.form.text("save_draft")) {
-            let page = repo
-                .create_draft_page_with_input(actor, book.key.id, chapter_id, &input)
-                .await?;
-            return Ok(req.redirect(&url(&page.entity, &book.slug, true)));
+        if !guest {
+            let switch = req
+                .form
+                .get("switch_editor")
+                .filter(|value| {
+                    matches!(
+                        *value,
+                        "markdown" | "markdown-clean" | "markdown-stable" | "wysiwyg" | "wysiwyg2024"
+                    )
+                })
+                .filter(|_| actor.has(Permission::EditorChange));
+            if checked(req.form.text("save_draft")) || switch.is_some() {
+                let page = repo
+                    .create_draft_page_with_input(actor, book.key.id, chapter_id, &input)
+                    .await?;
+                let mut target = url(&page.entity, &book.slug, true);
+                if let Some(editor) = switch {
+                    target.push_str("?editor=");
+                    target.push_str(editor);
+                }
+                return Ok(req.redirect(&target));
+            }
         }
         let page = if guest {
             repo.create_guest_page(actor, book.key.id, chapter_id, &input)
@@ -1083,16 +1100,17 @@ fn editor_content(
     Ok((html, markdown))
 }
 
-fn referring_editor<'a>(req: &'a WebRequest<'_>) -> Option<&'a str> {
+fn referring_editor<'a>(req: &'a WebRequest<'_>) -> Option<Option<&'a str>> {
     // The pinned client fetches the published version without a query string
-    // when discarding a draft. Use its same-origin edit URL for the projection.
+    // when discarding a draft. Use its same-origin edit URL when present.
     let referer = req.headers.get(header::REFERER)?.to_str().ok()?;
     let base = req.app.config.url(&[]).ok()?;
-    let (path, query) = referer.strip_prefix(base.as_str())?.split_once('?')?;
-    if !path.ends_with("/edit") {
+    let relative = referer.strip_prefix(base.as_str())?;
+    let (path, query) = relative.split_once('?').unwrap_or((relative, ""));
+    if !path.ends_with("/edit") && !path.contains("/draft/") {
         return None;
     }
-    query.split('&').find_map(|field| field.strip_prefix("editor="))
+    Some(query.split('&').find_map(|field| field.strip_prefix("editor=")))
 }
 
 async fn active_editor_warning(req: &WebRequest<'_>, page: &Page) -> Result<Option<String>> {
@@ -1143,7 +1161,9 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
         }
     }
     let (editor, requested) = editor(req, &page.editor, None);
+    let requested_owned = requested.map(str::to_owned);
     let (html, markdown) = editor_content(actor, editor, requested, last_editor, html, markdown)?;
+    req.session.page_editor = requested_owned.map(|value| (page.entity.key.id, value));
     let mut data = page_view_data(req, page, html).await?;
     data["name"] = json!(name);
     data["markdown"] = json!(markdown);
@@ -1268,15 +1288,17 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
     let page = link.page;
     let entity = page.entity;
     // Fetch the published source without overlaying the draft this request discards.
-    let (editor, requested) = editor(req, &page.editor, referring_editor(req));
-    let (html, markdown) = editor_content(
-        actor,
-        editor,
-        requested,
-        entity.updated_by,
-        page.html,
-        page.markdown,
-    )?;
+    // Match BookStack's getPageAjax contract: return stored markdown as-is, and only
+    // purify HTML when the active editor is HTML-based and another user last edited it.
+    let session_override = req
+        .session
+        .page_editor
+        .as_ref()
+        .filter(|(page_id, _)| *page_id == id)
+        .map(|(_, value)| value.as_str());
+    let fallback = referring_editor(req).unwrap_or(session_override);
+    let (editor, _) = editor(req, &page.editor, fallback);
+    let (html, markdown) = editor_content(actor, editor, None, entity.updated_by, page.html, page.markdown)?;
     let timestamp = |value: Option<time::OffsetDateTime>| {
         value.and_then(|time| time.format(&time::format_description::well_known::Rfc3339).ok())
     };

@@ -312,7 +312,7 @@ fn iframe_sources(value: Option<&str>) -> Vec<String> {
         // Accept HTTP(S) host-sources with optional wildcard, port and path.
         // An allow-list of characters prevents both directive and header injection.
         regex::Regex::new(
-            r"\A(?:(?i:https?)://)?(?:\*\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::(?:[0-9]{1,5}|\*))?(?:/[a-zA-Z0-9/._~%!$&()*+,=:@-]*)?\z",
+            r"\A(?:(?i:https?)://)?(?:\*\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::(?:[0-9]{1,5}|\*))?(?:/[a-zA-Z0-9/._~%!$&()*+=:@-]*)?\z",
         )
         .ok()
     });
@@ -473,7 +473,8 @@ mod iframe_tests {
         let sources = iframe_sources(Some(concat!(
             "https://*.example.test:*/embed localhost:8080 videos.example.test ",
             "https://evil.test; 'unsafe-inline' https://evil.test/\nscript-src ",
-            "https://evil.test/\tvalue data: javascript: file:///tmp https://u@evil.test ",
+            "https://evil.test/a,default-src https://evil.test/\tvalue ",
+            "data: javascript: file:///tmp https://u@evil.test ",
             "https://evil.test/\r https://evil.test/\" *",
         )));
         assert_eq!(

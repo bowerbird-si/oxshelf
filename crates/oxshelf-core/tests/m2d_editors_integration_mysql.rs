@@ -241,14 +241,20 @@ async fn conversion_rolls_back_reparenting_on_an_innodb_constraint_error() -> Re
             )
             .await?
             .entity;
+        let root = tempfile::tempdir()?;
+        let disks = MediaStorage::new(
+            &OxShelfConfig::from_pairs([("STORAGE_TYPE", "local")])?,
+            root.path(),
+        )?;
         let membership = f.table("bookshelves_books");
-        sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE {membership} ADD CONSTRAINT m2d_reject_conversion CHECK (`order` <> 0)"
+        let check = f.table("chk_conv");
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE {membership} ADD CONSTRAINT {check} CHECK (`order` <> 0)"
         )))
         .execute(&f.pool)
         .await?;
         assert!(matches!(
-            repo.convert_book_to_shelf(&admin, source.key.id, None).await,
+            repo.convert_book_to_shelf(&admin, source.key.id, &disks).await,
             Err(DomainError::Database(_))
         ));
         let actual = repo
@@ -272,12 +278,12 @@ async fn conversion_rolls_back_reparenting_on_an_innodb_constraint_error() -> Re
                 .key,
             chapter.key
         );
-        sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE {membership} DROP CONSTRAINT m2d_reject_conversion"
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE {membership} DROP CONSTRAINT {check}"
         )))
         .execute(&f.pool)
         .await?;
-        let shelf = repo.convert_book_to_shelf(&admin, source.key.id, None).await?;
+        let shelf = repo.convert_book_to_shelf(&admin, source.key.id, &disks).await?;
         assert!(repo.visible_entity(&admin, source.key).await?.is_none());
         let books = repo.shelf_books_meta(&admin, shelf.key.id).await?;
         assert_eq!(books.len(), 1);
@@ -325,11 +331,13 @@ async fn conversion_refuses_denied_chapters_and_pages_without_mutating_the_hiera
         let activities = f.table("activities");
         let snapshot = format!("SELECT COUNT(*) FROM {entities}");
         let before: i64 = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str())).fetch_one(&f.pool).await?;
+        let root = tempfile::tempdir()?;
+        let disks = MediaStorage::new(&OxShelfConfig::from_pairs([("STORAGE_TYPE", "local")])?, root.path())?;
         let permissions = PermissionsUpdater::new(repo);
         let deny_delete = [EntityPermissionRule {role_id: role.id, view: true, update: true, create: true, delete: false}];
         permissions.update_entity_permissions(&admin, page.key, &deny_delete, None).await?;
         assert!(matches!(repo.convert_chapter_to_book(&actor, chapter.key.id).await, Err(DomainError::Forbidden)));
-        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, None).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, &disks).await, Err(DomainError::Forbidden)));
 
         // Trashed descendants are still reparented and must pass the same checks.
         sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET deleted_at=NOW() WHERE id=?")))
@@ -339,14 +347,14 @@ async fn conversion_refuses_denied_chapters_and_pages_without_mutating_the_hiera
             .bind(page.key.id).execute(&f.pool).await?;
         permissions.update_entity_permissions(&admin, page.key, &[], None).await?;
         permissions.update_entity_permissions(&admin, chapter.key, &deny_delete, None).await?;
-        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, None).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, &disks).await, Err(DomainError::Forbidden)));
 
         let deny_create = [EntityPermissionRule {
             role_id: role.id, view: true, update: true, delete: true, create: false,
         }];
         permissions.update_entity_permissions(&admin, chapter.key, &deny_create, None).await?;
         assert!(matches!(repo.convert_chapter_to_book(&actor, chapter.key.id).await, Err(DomainError::Forbidden)));
-        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, None).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&actor, source.key.id, &disks).await, Err(DomainError::Forbidden)));
 
         let after: i64 = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str())).fetch_one(&f.pool).await?;
         assert_eq!(before, after);
@@ -365,7 +373,7 @@ async fn conversion_refuses_denied_chapters_and_pages_without_mutating_the_hiera
         permissions.update_entity_permissions(&admin, chapter.key, &[], None).await?;
         repo.create_draft_page(&actor, source.key.id, Some(chapter.key.id)).await?;
         assert!(matches!(repo.convert_chapter_to_book(&admin, chapter.key.id).await, Err(DomainError::Forbidden)));
-        assert!(matches!(repo.convert_book_to_shelf(&admin, source.key.id, None).await, Err(DomainError::Forbidden)));
+        assert!(matches!(repo.convert_book_to_shelf(&admin, source.key.id, &disks).await, Err(DomainError::Forbidden)));
         Ok(())
     }).await
 }

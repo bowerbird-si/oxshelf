@@ -167,6 +167,8 @@ struct Session {
     #[serde(default)]
     context_bookshelf_id: Option<u64>,
     #[serde(default)]
+    page_editor: Option<(u64, String)>,
+    #[serde(default)]
     preferences: Map<String, Value>,
     flash: Map<String, Value>,
     old: Map<String, Value>,
@@ -401,6 +403,7 @@ impl WebRequest<'_> {
         self.session.csrf = token();
         self.session.user_id = actor.map(UserContext::id);
         self.session.context_bookshelf_id = None;
+        self.session.page_editor = None;
         self.session.fingerprint =
             actor.and_then(|actor| actor.session_fingerprint(self.session.csrf.as_bytes()));
         self.ctx.csrf_token.clone_from(&self.session.csrf);
