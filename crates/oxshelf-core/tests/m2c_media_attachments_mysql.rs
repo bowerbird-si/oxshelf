@@ -350,12 +350,16 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
         assert_eq!(result, "content");
         let trigger = f.table("refuse_attachment_delete");
         let table = f.table("attachments");
-        sqlx::query(AssertSqlSafe(format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE TRIGGER {trigger} BEFORE DELETE ON {table} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'"
-        ))).execute(&f.pool).await?;
+        )))
+        .execute(&f.pool)
+        .await?;
         assert!(attachments.delete(&admin, row.id).await.is_err());
         assert!(attachments.download(&admin, row.id).await.is_ok());
-        sqlx::query(AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).execute(&f.pool).await?;
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
+            .execute(&f.pool)
+            .await?;
         attachments.delete(&admin, row.id).await?;
         assert!(!root.path().join("storage").join(&path).exists());
 
@@ -394,9 +398,11 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
         assert_ne!(second.path, image.path);
         let trigger = f.table("refuse_image_insert");
         let table = f.table("images");
-        sqlx::query(AssertSqlSafe(format!(
+        sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'"
-        ))).execute(&f.pool).await?;
+        )))
+        .execute(&f.pool)
+        .await?;
         let files = |folder: &std::path::Path| -> Result<_> {
             let mut out = Vec::new();
             for entry in std::fs::read_dir(folder)? {
