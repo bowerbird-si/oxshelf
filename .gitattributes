@@ -1,3 +1,5 @@
 # The BookStack distribution bundles are byte-for-byte copies, including
 # their embedded third-party whitespace. Never normalize their contents.
 public/dist/* -text whitespace=-trailing-space
+
+public/libs/tinymce/** -text whitespace=-trailing-space

@@ -1,11 +1,14 @@
 mod admin;
 mod auth;
+mod input;
+mod m2;
 mod wiki;
 
+use self::input::{Fields, ParsedBody, QueryParams, UploadedFile};
 use crate::Services;
 use axum::{
     Json, Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -40,7 +43,6 @@ use std::{
 use subtle::ConstantTimeEq;
 
 const COOKIE: &str = "oxshelf_session";
-const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Application state for the mounted wiki, including the session and mail adapters.
 ///
@@ -253,101 +255,6 @@ fn method_not_allowed() -> Failure {
     Failure::Status(StatusCode::METHOD_NOT_ALLOWED)
 }
 
-#[derive(Default)]
-struct Fields(Vec<(String, String)>);
-
-impl Fields {
-    fn parse(value: &[u8]) -> Self {
-        Self(url::form_urlencoded::parse(value).into_owned().collect())
-    }
-
-    fn bounded(pairs: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
-        let mut fields = Vec::new();
-        for (key, value) in pairs {
-            if fields.len() >= 1024 || key.len() > 256 || value.len() > 1024 * 1024 {
-                return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
-            }
-            fields.push((key, value));
-        }
-        Ok(Self(fields))
-    }
-
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .rev()
-            .find_map(|(k, v)| (k == key).then_some(v.as_str()))
-    }
-
-    fn text(&self, key: &str) -> &str {
-        self.get(key).unwrap_or_default()
-    }
-}
-
-async fn fields(headers: &HeaderMap, body: Body) -> Result<(Fields, bool)> {
-    let bad = || Failure::Status(StatusCode::BAD_REQUEST);
-    let bytes = to_bytes(body, MAX_BODY)
-        .await
-        .map_err(|_| Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))?;
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    match content_type.split(';').next().unwrap_or_default().trim() {
-        "application/x-www-form-urlencoded" => Ok((
-            Fields::bounded(url::form_urlencoded::parse(&bytes).into_owned())?,
-            true,
-        )),
-        "multipart/form-data" => {
-            let boundary = multer::parse_boundary(content_type).map_err(|_| bad())?;
-            let body = Body::from(bytes);
-            let constraints = multer::Constraints::new().size_limit(
-                multer::SizeLimit::new()
-                    .whole_stream(MAX_BODY as u64)
-                    .per_field(1024 * 1024),
-            );
-            let mut multipart =
-                multer::Multipart::with_constraints(body.into_data_stream(), boundary, constraints);
-            let mut fields = Vec::new();
-            let mut count = 0;
-            while let Some(field) = multipart.next_field().await.map_err(|_| bad())? {
-                count += 1;
-                if count > 1024 || field.name().is_some_and(|key| key.len() > 256) {
-                    return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
-                }
-                if field.file_name().is_none()
-                    && let Some(name) = field.name().map(str::to_owned)
-                {
-                    let value = field.text().await.map_err(|_| bad())?;
-                    if value.len() > 1024 * 1024 {
-                        return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
-                    }
-                    fields.push((name, value));
-                }
-            }
-            Ok((Fields(fields), true))
-        }
-        "application/json" => {
-            let mut pairs = Vec::new();
-            if !bytes.is_empty() {
-                let object: Map<String, Value> = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-                if object.len() > 1024 || object.keys().any(|key| key.len() > 256) {
-                    return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
-                }
-                for (key, value) in object {
-                    match value {
-                        Value::String(value) => pairs.push((key, value)),
-                        Value::Bool(_) | Value::Number(_) => pairs.push((key, value.to_string())),
-                        _ => {}
-                    }
-                }
-            }
-            Ok((Fields::bounded(pairs)?, false))
-        }
-        _ => Ok((Fields::default(), false)),
-    }
-}
-
 struct WebRequest<'a> {
     app: &'a Arc<WebApp>,
     rendered: AtomicBool,
@@ -357,7 +264,12 @@ struct WebRequest<'a> {
     actor: Option<UserContext>,
     ctx: RenderRequestContext,
     form: Fields,
-    query: Fields,
+    // Consumed by the M2 route modules once their handlers are wired.
+    #[expect(dead_code)]
+    json_body: Option<Value>,
+    #[expect(dead_code)]
+    files: Vec<UploadedFile>,
+    query: QueryParams,
     method: Method,
 }
 
@@ -494,9 +406,8 @@ impl WebRequest<'_> {
         );
         self.ctx.query = self
             .query
-            .0
             .iter()
-            .map(|(key, value)| (key.clone(), json!(value)))
+            .map(|(key, value)| (key.to_owned(), json!(value)))
             .collect();
         if let Some(id) = self.session.user_id {
             let actor = self.app.repo.session_user(id).await?;
@@ -609,7 +520,7 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool) {
     }
 }
 
-fn static_file(app: &WebApp, file: &str, query: &Fields) -> Response {
+fn static_file(app: &WebApp, file: &str, query: &QueryParams) -> Response {
     let result = resolve_public_asset(&app.public, file).and_then(|mut asset| {
         let mut bytes = Vec::new();
         asset.file.read_to_end(&mut bytes)?;
@@ -630,13 +541,13 @@ fn static_file(app: &WebApp, file: &str, query: &Fields) -> Response {
         .into_response()
 }
 
-fn meta(app: &WebApp, path: &str, query: &Fields) -> Option<Response> {
+fn meta(app: &WebApp, path: &str, query: &QueryParams) -> Option<Response> {
     Some(match path {
         "/status" => Json(json!({"status": "ok"})).into_response(),
         "/robots.txt" => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "User-agent: *\nDisallow: /\n").into_response(),
         "/manifest.json" => Json(json!({"name":"OxShelf", "short_name":"OxShelf", "start_url":app.location("/"), "scope":app.location("/"), "display":"standalone", "icons":[{"src":app.location("/icon-180.png"),"sizes":"180x180","type":"image/png"}]})).into_response(),
         "/favicon.ico" => static_file(app, "icon.ico", query),
-        _ if path.starts_with("/dist/") || matches!(path, "/book_default_cover.png" | "/icon.ico" | "/logo.png" | "/user_avatar.png" | "/loading.gif" | "/loading_error.png" | "/icon.png" | "/icon-32.png" | "/icon-64.png" | "/icon-128.png" | "/icon-180.png") => static_file(app, path.trim_start_matches('/'), query),
+        _ if path.starts_with("/dist/") || path.starts_with("/libs/tinymce/") || matches!(path, "/book_default_cover.png" | "/icon.ico" | "/logo.png" | "/user_avatar.png" | "/loading.gif" | "/loading_error.png" | "/icon.png" | "/icon-32.png" | "/icon-64.png" | "/icon-128.png" | "/icon-180.png") => static_file(app, path.trim_start_matches('/'), query),
         _ => return None,
     })
 }
@@ -665,7 +576,7 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
     }
     let (parts, body) = request.into_parts();
     let head = parts.method == Method::HEAD;
-    let query = Fields::parse(parts.uri.query().unwrap_or_default().as_bytes());
+    let query = QueryParams::parse(parts.uri.query().unwrap_or_default().as_bytes());
     let nonce = STANDARD_NO_PAD.encode(rand::rng().random::<[u8; 24]>());
     let Some(relative_path) = relative(app.mount(), parts.uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -697,21 +608,26 @@ async fn dynamic(
     parts: axum::http::request::Parts,
     body: Body,
     nonce: String,
-    query: Fields,
+    query: QueryParams,
 ) -> Response {
     let ajax = path.starts_with("/ajax/");
     let changing = matches!(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    let (form, is_form) = if changing {
-        match fields(&parts.headers, body).await {
-            Ok(fields) => fields,
+    let ParsedBody {
+        form,
+        is_form,
+        json_body,
+        files,
+    } = if changing {
+        match input::parse_body(&parts.headers, body, app.config.file_upload_limit_bytes()).await {
+            Ok(parsed) => parsed,
             Err(Failure::Status(status)) => return status.into_response(),
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
-        (Fields::default(), false)
+        ParsedBody::default()
     };
     // Serialization per incoming cookie prevents a racing refresh from recreating
     // an authenticated file after logout or ID rotation in this server process.
@@ -816,6 +732,8 @@ async fn dynamic(
         actor: None,
         ctx,
         form,
+        json_body,
+        files,
         query,
         method,
     };
@@ -887,6 +805,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
             req.session.intended = intended(req.app.mount(), &req.ctx.current_url);
         }
         return Ok(req.redirect("/login"));
+    }
+    if let Some(result) = m2::dispatch(req, segments).await {
+        return result;
     }
     if matches!(
         segments.first(),

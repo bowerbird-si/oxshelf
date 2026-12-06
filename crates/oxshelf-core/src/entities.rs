@@ -3,6 +3,7 @@
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
+    hooks::EntityEvent,
     models::{Book, Chapter, Entity, EntityKey, EntityType, Page, Shelf},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
     repository::Repository,
@@ -890,6 +891,7 @@ impl Repository {
         if let Some(books) = books {
             self.edit_memberships_on(&mut tx, actor, id, books, false).await?;
         }
+        self.emit_entity_event(&mut tx, EntityEvent::Created(key)).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -937,7 +939,8 @@ impl Repository {
         validate_name(input.name)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let mut row = self.lock_entity(&mut tx, key).await?;
+        let previous = self.lock_entity(&mut tx, key).await?;
+        let mut row = previous.clone();
         let access = PermissionApplicator::new(self, actor);
         access.require(&mut tx, &row, Permission::View).await?;
         access.require(&mut tx, &row, Permission::Update).await?;
@@ -961,6 +964,8 @@ impl Repository {
                 .await?;
         }
         let row = self.lock_entity(&mut tx, key).await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+            .await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -1072,7 +1077,7 @@ impl Repository {
         let priority = self.next_priority(&mut tx, book, chapter).await?;
         self.move_row(&mut tx, actor, &source, book, chapter, Some(priority))
             .await?;
-        if key.kind == EntityType::Chapter && source.book_id != Some(book) {
+        let moved_children = if key.kind == EntityType::Chapter && source.book_id != Some(book) {
             let table = self.prefix.table("entities");
             let children: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {table} WHERE type=? AND chapter_id=? ORDER BY id FOR UPDATE"
@@ -1081,11 +1086,14 @@ impl Repository {
             .bind(key.id)
             .fetch_all(&mut *tx)
             .await?;
-            for page in children {
-                self.move_row(&mut tx, actor, &page, book, Some(key.id), page.priority)
+            for page in &children {
+                self.move_row(&mut tx, actor, page, book, Some(key.id), page.priority)
                     .await?;
             }
-        }
+            children
+        } else {
+            Vec::new()
+        };
         JointPermissionBuilder(self)
             .rebuild(&mut tx, Some(key), None)
             .await?;
@@ -1102,6 +1110,11 @@ impl Repository {
         )
         .await?;
         let out = self.lock_entity(&mut tx, key).await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Moved(&source))
+            .await?;
+        for page in &moved_children {
+            self.emit_entity_event(&mut tx, EntityEvent::Moved(page)).await?;
+        }
         tx.commit().await?;
         Ok(out)
     }

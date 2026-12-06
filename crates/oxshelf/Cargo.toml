@@ -17,6 +17,7 @@ authors.workspace = true
 [dependencies]
 axum.workspace = true
 base64 = "0.22"
+encoding_rs = "0.8"
 multer = "=4.0.0-rc.1"
 percent-encoding = "2"
 rand = "0.10"
@@ -32,11 +33,12 @@ oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }
 oxshelf-cache = { path = "../oxshelf-cache", version = "0.1.0" }
 oxshelf-mail = { path = "../oxshelf-mail", version = "0.1.0" }
 oxshelf-views = { path = "../oxshelf-views", version = "0.1.0" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tempfile.workspace = true
 
 [dev-dependencies]
+futures-util = "0.3"
 bcrypt = "0.19"
-tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

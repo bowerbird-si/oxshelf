@@ -9,6 +9,7 @@ pub mod schema;
 
 pub mod auth;
 pub mod entities;
+pub mod hooks;
 pub mod permissions;
 pub mod revisions;
 pub mod roles;

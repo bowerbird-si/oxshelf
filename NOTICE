@@ -31,5 +31,8 @@ BookStack's adapted Lexical code is MIT-licensed, copyright Meta Platforms,
 Inc. and affiliates (resources/licenses/lexical.txt). The Sass reset by Eric
 Meyer is public domain.
 
+The legacy TinyMCE bundle is copied unmodified from the pinned BookStack
+source. Its license is in public/libs/tinymce/license.txt.
+
 BookStack uses Google Material Icons (copyright 2020 Google LLC), distributed
 under the Apache License, Version 2.0 (resources/licenses/material-icons.txt).

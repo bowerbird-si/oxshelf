@@ -82,7 +82,7 @@ SMTP requires TLS even when the relay does not require credentials. By default, 
 
 Before M2a/M2b/M2c branch in parallel, a shared foundation lands in `oxshelf` and `oxshelf-core`:
 - **Request parser upgrades (`crates/oxshelf/src/web/mod.rs`):** Preserve existing constant-time CSRF verification before `_method` overrides while adding:
-  - Bounded streaming `multipart/form-data` parsing honoring `FILE_UPLOAD_SIZE_LIMIT` (default 50 MiB, retaining named file parts such as `file` for gallery/attachment uploads without capping uploads at the 4 MiB form limit).
+  - Bounded streaming `multipart/form-data` parsing with named file parts spooled to anonymous request-owned files. `FILE_UPLOAD_SIZE_LIMIT` sets the total file budget per request in MiB (default 50), separate from the 4 MiB form budget. Over-limit requests return 413.
   - Typed JSON array/object request body parsing (preserving structured arrays such as `order` in `PUT /attachments/sort/page/{pageId}` and JSON payloads in sort/comment/AJAX routes).
   - Repeated query parameter parsing (`types[]`, `exact[]`, `tags[]`, `filters[...]`) for advanced search forms.
 - **Modular route dispatch and transaction-scoped domain hooks:** Reserve clean sub-router slots and dedicated modules/test files (`search`, `references`, `collaboration`, `sorting`, `media`, `attachments`, `editors`) plus transaction-scoped lifecycle hook points (entity/tag search reindexing, entity rename/move reference rewrites) so M2a, M2b, and M2c build independently against `M2-base` and merge cleanly in any order.

@@ -3,6 +3,7 @@
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
+    hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
     repository::Repository,
@@ -110,6 +111,10 @@ impl<'a> TrashCan<'a> {
             EntityType::Shelf => "bookshelf_delete",
         };
         repo.record_activity(&mut tx, actor.id(), event, key, "").await?;
+        for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
+            repo.emit_entity_event(&mut tx, EntityEvent::SoftDeleted(entity.key))
+                .await?;
+        }
         tx.commit().await?;
         u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))
     }
@@ -221,6 +226,10 @@ impl<'a> TrashCan<'a> {
             .await?;
         repo.record_activity(&mut tx, actor.id(), "recycle_bin_restore", key, "")
             .await?;
+        for entity in tree.iter().filter(|row| row.deleted_at.is_some()) {
+            repo.emit_entity_event(&mut tx, EntityEvent::Restored(entity.key))
+                .await?;
+        }
         tx.commit().await?;
         Ok(tree.len())
     }
@@ -313,6 +322,11 @@ impl<'a> TrashCan<'a> {
             self.delete_rows(db, row).await?;
         }
         self.remove_deletions(db, key).await?;
+        for row in &tree {
+            self.0
+                .emit_entity_event(db, EntityEvent::PermanentlyDeleted(row.key))
+                .await?;
+        }
         Ok(tree.len())
     }
 

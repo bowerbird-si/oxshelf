@@ -2703,6 +2703,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bcrypt",
+ "encoding_rs",
+ "futures-util",
  "laravel-rust",
  "multer",
  "oxshelf-cache",

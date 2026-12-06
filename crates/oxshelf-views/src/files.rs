@@ -152,6 +152,9 @@ pub fn resolve_public_asset(public_root: impl AsRef<Path>, rel_path: &str) -> io
         Some("gif") => "image/gif",
         Some("svg") => "image/svg+xml",
         Some("woff2") => "font/woff2",
+        Some("woff") if rel_path.starts_with("libs/tinymce/") => "font/woff",
+        Some("json") if rel_path.starts_with("libs/tinymce/") => "application/json",
+        Some("txt" | "md" | "ts") if rel_path.starts_with("libs/tinymce/") => "text/plain; charset=utf-8",
         Some("map") => "application/json",
         _ => return Err(invalid_path()),
     };
@@ -159,4 +162,25 @@ pub fn resolve_public_asset(public_root: impl AsRef<Path>, rel_path: &str) -> io
         file: confined_file(public_root.as_ref(), rel_path)?,
         content_type,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn tinymce_rejects_directory_and_leaf_symlinks() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("script.js"), "not public")?;
+        let tinymce = root.path().join("libs/tinymce");
+        fs::create_dir_all(&tinymce)?;
+        symlink(outside.path(), tinymce.join("plugins"))?;
+        symlink(outside.path().join("script.js"), tinymce.join("tinymce.min.js"))?;
+        for path in ["libs/tinymce/plugins/script.js", "libs/tinymce/tinymce.min.js"] {
+            assert!(resolve_public_asset(root.path(), path).is_err());
+        }
+        Ok(())
+    }
 }

@@ -6,6 +6,7 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     entities::validate_name,
+    hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType, Page},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
     repository::Repository,
@@ -157,6 +158,8 @@ impl Repository {
             .rebuild(&mut tx, Some(key(id)), None)
             .await?;
         let draft = self.page_on(&mut tx, id).await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
+            .await?;
         tx.commit().await?;
         Ok(draft)
     }
@@ -204,6 +207,8 @@ impl Repository {
         let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
         let initial = self.page_on(&mut tx, id).await?;
         let page = self.publish_on(&mut tx, actor, initial, input).await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
+            .await?;
         tx.commit().await?;
         Ok(page)
     }
@@ -358,10 +363,14 @@ impl Repository {
         } else {
             access.require(&mut tx, &page.entity, Permission::Update).await?;
         }
+        let previous = page.entity.clone();
         self.apply_page_input(actor, &mut page, input)?;
         let saved = if page.draft {
             self.write_page(&mut tx, actor, &page).await?;
-            SavedDraft::Page(self.page_on(&mut tx, page_id).await?)
+            let draft = self.page_on(&mut tx, page_id).await?;
+            self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+                .await?;
+            SavedDraft::Page(draft)
         } else {
             let table = self.prefix.table("page_revisions");
             let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -419,6 +428,8 @@ impl Repository {
             .require(&mut tx, &parent, Permission::PageCreate)
             .await?;
         let page = self.publish_on(&mut tx, actor, page, input).await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
+            .await?;
         tx.commit().await?;
         Ok(page)
     }
@@ -467,7 +478,10 @@ impl Repository {
         let page = self
             .editable_page(&mut tx, actor, page_id, Permission::Update)
             .await?;
+        let previous = page.entity.clone();
         let page = self.update_version(&mut tx, actor, page, input, false).await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+            .await?;
         tx.commit().await?;
         Ok(page)
     }
@@ -787,8 +801,11 @@ impl Repository {
             summary: Some(&summary),
             ..Default::default()
         };
+        let previous = current.entity.clone();
         let out = self.update_version(&mut tx, actor, current, &input, true).await?;
         self.record_revision_activity(&mut tx, actor, "revision_restore", &old)
+            .await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
         tx.commit().await?;
         Ok(out)

@@ -36,6 +36,7 @@ pub struct OxShelfConfig {
     prefix: TablePrefix,
     db_host: String,
     db_port: u16,
+    file_upload_limit_bytes: u64,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -89,6 +90,13 @@ impl OxShelfConfig {
         if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
             return Err(ConfigError::Invalid("DB_CONNECTION"));
         }
+        let file_upload_limit_bytes = get("FILE_UPLOAD_SIZE_LIMIT")
+            .unwrap_or("50")
+            .parse::<u64>()
+            .ok()
+            .filter(|mib| *mib > 0)
+            .and_then(|mib| mib.checked_mul(1024 * 1024))
+            .ok_or(ConfigError::Invalid("FILE_UPLOAD_SIZE_LIMIT"))?;
         Ok(Self {
             values,
             app_url,
@@ -96,6 +104,7 @@ impl OxShelfConfig {
             prefix,
             db_host,
             db_port,
+            file_upload_limit_bytes,
         })
     }
 
@@ -128,6 +137,17 @@ impl OxShelfConfig {
     /// Returns the router mount path, or an empty string at the site root.
     pub fn mount_path(&self) -> &str {
         &self.mount_path
+    }
+
+    /// Returns the multipart file-byte budget. `FILE_UPLOAD_SIZE_LIMIT` is set in MiB.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "2")])?;
+    /// assert_eq!(config.file_upload_limit_bytes(), 2 * 1024 * 1024);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn file_upload_limit_bytes(&self) -> u64 {
+        self.file_upload_limit_bytes
     }
 
     /// Builds an absolute application URL from unescaped path segments.
@@ -235,6 +255,7 @@ mod tests {
         assert_eq!(config.get("DB_PASSWORD"), Some("quoted # value"));
         assert_eq!(config.table_prefix().as_str(), "bs_");
         assert_eq!(config.mount_path(), "/team/kb");
+        assert_eq!(config.file_upload_limit_bytes(), 50 * 1024 * 1024);
         assert_eq!(
             config.url(&["books", "a b/c"])?.as_str(),
             "https://wiki.example.test/team/kb/books/a%20b%2Fc"
@@ -257,6 +278,8 @@ mod tests {
     #[test]
     fn rejects_invalid_options() {
         assert!(OxShelfConfig::from_pairs([("DB_PORT", "0")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "0")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "18446744073709551615")]).is_err());
         assert!(OxShelfConfig::from_pairs([("APP_URL", "file:///tmp")]).is_err());
         assert!(OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test/{x}")]).is_err());
         assert!(OxShelfConfig::from_pairs([("DB_TABLE_PREFIX", "bad-prefix")]).is_err());
