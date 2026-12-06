@@ -1,0 +1,43 @@
+<main class="content-wrap mt-m card">
+
+    <div class="grid half v-center">
+        <h1 class="list-heading">{{ php::echo(trans('entities.shelves')) }}</h1>
+        <div class="text-right">
+            @include('common.sort', list_options.sort_control)
+        </div>
+    </div>
+
+    @if(shelves.len() > 0)
+        @if([view].contains_strict('list'))
+            <div class="entity-list">
+                @foreach((index, shelf) in shelves)
+                    @if (![index].contains_strict(0))
+                        <hr class="my-m">
+                    @endif
+                    @include('shelves.parts.list-item', { shelf })
+                @endforeach
+            </div>
+        @else
+            <div class="grid third">
+                @foreach((key, shelf) in shelves)
+                    @include('entities.grid-item', { entity: shelf })
+                @endforeach
+            </div>
+        @endif
+        <div>
+            @include('common.pagination', { pagination: shelves_pagination ?? {} })
+        </div>
+    @else
+        <p class="text-muted">{{ php::echo(trans('entities.shelves_empty')) }}</p>
+        @if(php::boolval(user_can(context('permissions'), permission('BookshelfCreateAll'))))
+            <div class="icon-list block inline">
+                <a href="{{ php::echo(url(context('app_url'), "/create-shelf")) }}"
+                   class="icon-list-item text-bookshelf">
+                    <span>@icon('add')</span>
+                    <span>{{ php::echo(trans('entities.create_now')) }}</span>
+                </a>
+            </div>
+        @endif
+    @endif
+
+</main>

@@ -1,0 +1,41 @@
+@extends('layouts.simple')
+
+@section('body')
+    <div class="container medium">
+
+        @include('settings.parts.navbar', { selected: 'settings' })
+
+        <div class="grid gap-xxl right-focus">
+
+            <div>
+                <h5>{{ php::echo(trans('settings.categories')) }}</h5>
+                <nav class="active-link-list in-sidebar">
+                    <a href="{{ php::echo(url(context('app_url'), '/settings/features')) }}" class="{{ if [category].contains_strict('features') { 'active' } else { '' } }}">@icon('star') {{ php::echo(trans('settings.app_features_security')) }}</a>
+                    <a href="{{ php::echo(url(context('app_url'), '/settings/customization')) }}" class="{{ if [category].contains_strict('customization') { 'active' } else { '' } }}">@icon('palette') {{ php::echo(trans('settings.app_customization')) }}</a>
+                    <a href="{{ php::echo(url(context('app_url'), '/settings/registration')) }}" class="{{ if [category].contains_strict('registration') { 'active' } else { '' } }}">@icon('security') {{ php::echo(trans('settings.reg_settings')) }}</a>
+                    <a href="{{ php::echo(url(context('app_url'), '/settings/sorting')) }}" class="{{ if [category].contains_strict('sorting') { 'active' } else { '' } }}">@icon('sort') {{ php::echo(trans('settings.sorting')) }}</a>
+                </nav>
+
+                <h5 class="mt-xl">{{ php::echo(trans('settings.system_version')) }}</h5>
+                <div class="py-xs">
+                    <a target="_blank" rel="noopener noreferrer" href="https://codeberg.org/bookstack/bookstack/releases">
+                        BookStack @if(!(version.starts_with('v'))) version @endif {{ php::echo(version) }}
+                    </a>
+                    <br>
+                    <a target="_blank" href="{{ php::echo(url(context('app_url'), '/licenses')) }}" class="text-muted">{{ php::echo(trans('settings.license_details')) }}</a>
+                </div>
+            </div>
+
+            <div>
+                <div class="card content-wrap auto-height">
+                    @yield('card')
+                </div>
+                @yield('after-card')
+            </div>
+
+        </div>
+
+    </div>
+
+    @yield('after-content')
+@stop

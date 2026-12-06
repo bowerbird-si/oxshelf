@@ -1,0 +1,59 @@
+<div class="item-list-row flex-container-row items-center px-s wrap">
+    <div class="flex-2 px-m py-xs min-width-xl">
+        <div class="flex-container-row items-center py-xs">
+            <span role="presentation" class="flex-none icon text-{{php::echo(deletion.deletable.type)}}">@icon(deletion.deletable.type)</span>
+            <div class="text-{{ php::echo(deletion.deletable.type) }}">
+                {{ php::echo(deletion.deletable.name) }}
+            </div>
+        </div>
+        @if(deletion.deletable.type == 'book')
+            <div class="pl-l block inline">
+                <div class="text-chapter">
+                    @icon('chapter') {{ php::echo(trans_choice('entities.x_chapters', deletion.deletable.chapters.len())) }}
+                </div>
+            </div>
+        @endif
+        @if(['book', 'chapter'].contains_strict(deletion.deletable.type))
+            <div class="pl-l block inline">
+                <div class="text-page">
+                    @icon('page') {{ php::echo(trans_choice('entities.x_pages', deletion.deletable.pages.len())) }}
+                </div>
+            </div>
+        @endif
+    </div>
+    <div class="flex-2 px-m py-xs min-width-m">
+        @if(php::boolval(deletion.deletable.parent))
+            <strong class="hide-over-l">{{ php::echo(trans('settings.recycle_bin_deleted_parent')) }}:<br></strong>
+            <div class="flex-container-row items-center">
+                <span role="presentation" class="flex-none icon text-{{php::echo(deletion.deletable.parent.type)}}">@icon(deletion.deletable.parent.type)</span>
+                <div class="text-{{ php::echo(deletion.deletable.parent.type) }}">
+                    {{ php::echo(deletion.deletable.parent.name) }}
+                </div>
+            </div>
+        @endif
+    </div>
+    <div class="flex-2 px-m py-xs flex-container-row items-center min-width-m">
+        <div>
+            <strong class="hide-over-l">{{ php::echo(trans('settings.recycle_bin_deleted_by')) }}:<br></strong>
+            @if(php::boolval(deletion.deleter))
+                @include('settings.parts.table-user', { user: deletion.deleter, user_id: deletion.deleted_by })
+            @else
+                {{ php::echo(trans('common.deleted_user')) }}
+            @endif
+        </div>
+    </div>
+    <div class="flex px-m py-xs min-width-s"><strong class="hide-over-l">{{ php::echo(trans('settings.recycle_bin_deleted_at')) }}:<br></strong>{{ php::echo(deletion.created_at) }}</div>
+    <div class="flex px-m py-xs text-m-right min-width-s">
+        <div component="dropdown" class="dropdown-container">
+            <button type="button"
+                    refs="dropdown@toggle"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    class="button outline">{{ php::echo(trans('common.actions')) }}</button>
+            <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
+                <li><a class="text-item" href="{{ php::echo(entity_url(context('app_url'), deletion, '/restore')) }}" role="menuitem">{{ php::echo(trans('settings.recycle_bin_restore')) }}</a></li>
+                <li><a class="text-item" href="{{ php::echo(entity_url(context('app_url'), deletion, '/destroy')) }}" role="menuitem">{{ php::echo(trans('settings.recycle_bin_permanently_delete')) }}</a></li>
+            </ul>
+        </div>
+    </div>
+</div>

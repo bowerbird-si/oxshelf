@@ -1,0 +1,85 @@
+@extends('settings.layout')
+
+
+
+@section('card')
+    <h1 id="sorting" class="list-heading">{{ php::echo(trans('settings.sorting')) }}</h1>
+    <form action="{{ php::echo(url(context('app_url'), "/settings/sorting")) }}" method="POST">
+        {!! csrf_field() !!}
+        <input type="hidden" name="section" value="sorting">
+
+        <div class="setting-list">
+            <div>
+                <div class="mb-m">
+                    <label class="setting-list-label">{{ php::echo(trans('settings.sorting_page_limits')) }}</label>
+                    <p class="small">{{ php::echo(trans('settings.sorting_page_limits_desc')) }}</p>
+                </div>
+                <div class="flex-container-row wrap gap-m small-inputs">
+                    @let(label_by_key = { shelves: trans('entities.shelves'), books: trans('entities.books'), search: trans('entities.search_results') })
+                    @foreach((key, label) in label_by_key)
+                        <div>
+                            <label for="setting-lists-page-count-{{ php::echo(key) }}">{{ php::echo(label) }}</label>
+                            @include('form.number', { name: format('setting-lists-page-count-{}', php::strval(key)), value: integer_setting(context('settings'), format('lists-page-count-{}', php::strval(key)), 18, 1, 1000), min: 1, step: 1 })
+                        </div>
+                    @endforeach
+                </div>
+            </div>
+
+            <div class="grid half gap-xl items-center">
+                <div>
+                    <label for="setting-sorting-book-default"
+                           class="setting-list-label">{{ php::echo(trans('settings.sorting_book_default')) }}</label>
+                    <p class="small mb-s">{{ php::echo(trans('settings.sorting_book_default_desc')) }}</p>
+                </div>
+                <div class="pt-s">
+                    <select id="setting-sorting-book-default" name="setting-sorting-book-default"
+                            @if(errors.has('setting-sorting-book-default')) class="neg" @endif>
+                        <option value="0" @if(php::intval(setting(context('settings'), 'sorting-book-default', '0')) == 0) selected @endif>
+                            -- {{ php::echo(trans('common.none')) }} --
+                        </option>
+                        @foreach(set in sort_rules)
+                            <option value="{{php::echo(set.id)}}"
+                                    @if([php::intval(setting(context('settings'), 'sorting-book-default', '0'))].contains_strict(set.id)) selected @endif
+                            >
+                                {{ php::echo(set.name) }}
+                            </option>
+                        @endforeach
+                    </select>
+                    <p class="small">
+                        <a href="{{ php::echo(url(context('app_url'), '/settings/sorting/rules/new')) }}" class="text-button" target="_blank">{{ php::echo(trans('settings.sort_rule_create')) }}</a>
+                    </p>
+                </div>
+            </div>
+
+        </div>
+
+        <div class="form-group text-right">
+            <button type="submit" class="button">{{ php::echo(trans('settings.settings_save')) }}</button>
+        </div>
+    </form>
+@endsection
+
+@section('after-card')
+    <div class="card content-wrap auto-height">
+        <div class="flex-container-row items-center gap-m">
+            <div class="flex">
+                <h2 class="list-heading">{{ php::echo(trans('settings.sorting_rules')) }}</h2>
+                <p class="text-muted">{{ php::echo(trans('settings.sorting_rules_desc')) }}</p>
+            </div>
+            <div>
+                <a href="{{ php::echo(url(context('app_url'), '/settings/sorting/rules/new')) }}"
+                   class="button outline">{{ php::echo(trans('settings.sort_rule_create')) }}</a>
+            </div>
+        </div>
+
+        @if(!php::boolval(sort_rules ?? None))
+            <p class="italic text-muted">{{ php::echo(trans('common.no_items')) }}</p>
+        @else
+            <div class="item-list">
+                @foreach(rule in sort_rules)
+                    @include('settings.sort-rules.parts.sort-rule-list-item', { rule })
+                @endforeach
+            </div>
+        @endif
+    </div>
+@endsection

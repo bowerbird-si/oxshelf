@@ -1,0 +1,33 @@
+<div component="image-picker"
+     option:image-picker:default-image="{{ php::echo(default_image) }}"
+     class="image-picker @if(errors.has(name)) has-error @endif">
+
+    <div class="grid half">
+        <div class="text-center">
+            <img refs="image-picker@image"
+                @if(php::boolval(current_image) && ![current_image].contains_strict('none')) src="{{php::echo(current_image)}}" @else src="{{php::echo(default_image)}}" @endif
+                class="{{php::echo(image_class)}} @if([current_image].contains_strict('none')) none @endif" alt="{{ php::echo(trans('components.image_preview')) }}">
+        </div>
+        <div class="text-center">
+            <input refs="image-picker@image-input" type="file" class="custom-file-input" accept="image/*" name="{{ php::echo(name) }}" id="{{ php::echo(name) }}">
+            <label for="{{ php::echo(name) }}" class="button outline">{{ php::echo(trans('components.image_select_image')) }}</label>
+            <input refs="image-picker@reset-input" type="hidden" name="{{ php::echo(name) }}_reset" value="true" disabled="disabled">
+            @if(isset(remove_name))
+                <input refs="image-picker@remove-input" type="hidden" name="{{ php::echo(remove_name) }}" value="{{ php::echo(remove_value) }}" disabled="disabled">
+            @endif
+
+            <br>
+            <button refs="image-picker@reset-button" class="text-button text-muted" type="button">{{ php::echo(trans('common.reset')) }}</button>
+
+            @if(isset(remove_name))
+                <span class="sep">|</span>
+                <button refs="image-picker@remove-button" class="text-button text-muted" type="button">{{ php::echo(trans('common.remove')) }}</button>
+            @endif
+        </div>
+    </div>
+
+    @if(errors.has(name))
+        <div class="text-neg text-small">{{ php::echo(errors.first(name)) }}</div>
+    @endif
+
+</div>

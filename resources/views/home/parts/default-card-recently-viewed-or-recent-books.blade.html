@@ -1,0 +1,10 @@
+{{--
+$recents - array
+--}}
+
+<div id="{{ if current_user(context('user')).is_guest { 'recent-books' } else { 'recently-viewed' } }}" class="card mb-xl">
+    <h3 class="card-title">{{ trans(if current_user(context('user')).is_guest { 'entities.books_recent' } else { 'entities.my_recently_viewed' }) }}</h3>
+    <div class="px-m">
+        @include('entities.list', { entities: recents ?? [], style: 'compact', empty_text: trans(if current_user(context('user')).is_guest { 'entities.books_empty' } else { 'entities.no_pages_viewed' }) })
+    </div>
+</div>

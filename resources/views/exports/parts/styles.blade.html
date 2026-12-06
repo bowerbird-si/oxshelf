@@ -1,0 +1,18 @@
+{{-- Fetch in our standard export styles --}}
+<style>
+    {!! trusted_html(export_styles_css ?? '') !!}
+</style>
+
+{{-- Apply any additional styles that can't be applied via our standard SCSS export styles --}}
+@if ([format].contains_strict('pdf'))
+    <style>
+        /* Patches for CSS variable colors within PDF exports */
+        a {
+            color: {{ php::echo(setting(context('settings'), 'app-link')) }};
+        }
+
+        blockquote {
+            border-left-color: {{ php::echo(setting(context('settings'), 'app-color')) }};
+        }
+    </style>
+@endif

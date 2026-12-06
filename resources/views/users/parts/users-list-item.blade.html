@@ -1,0 +1,27 @@
+<div class="flex-container-row item-list-row items-center wrap py-xs">
+    <div class="px-m py-xs flex-container-row items-center flex-2 gap-l min-width-m">
+        <img class="avatar med" width="40" height="40" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png'))}}" alt="{{ php::echo(user.name) }}">
+        <a href="{{ php::echo(url(context('app_url'), format('/settings/users/{}', php::strval(user.id)))) }}">
+            {{ php::echo(user.name) }}
+            <br>
+            <span class="text-muted">{{ php::echo(user.email) }}</span>
+            @if((user.mfa_values_count ?? 0) > 0)
+                <span title="MFA Configured" class="text-pos">@icon('lock')</span>
+            @endif
+        </a>
+    </div>
+    <div class="flex-container-row items-center flex-3 min-width-m">
+        <div class="px-m py-xs flex">
+            @foreach((index, role) in user.roles)
+                <small><a href="{{ php::echo(url(context('app_url'), format('/settings/roles/{}', php::strval(role.id)))) }}">{{php::echo(role.display_name)}}</a>@if(![index].contains_strict(user.roles.len() - 1)),@endif</small>
+            @endforeach
+        </div>
+        <div class="px-m py-xs flex text-right text-muted">
+            @if(isset(user.last_activity_at))
+                <small>{{ php::echo(trans('settings.users_latest_activity')) }}</small>
+                <br>
+                <small title="{{ php::echo(user.last_activity_at_absolute) }}">{{ php::echo(user.last_activity_at_relative) }}</small>
+            @endif
+        </div>
+    </div>
+</div>

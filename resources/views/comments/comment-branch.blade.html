@@ -1,0 +1,18 @@
+{{--
+$branch CommentTreeNode
+--}}
+<div class="comment-branch">
+    <div>
+        @include('comments.comment', { comment: branch.comment })
+    </div>
+    <div class="flex-container-row">
+        <div class="comment-thread-indicator-parent">
+            <div class="comment-thread-indicator"></div>
+        </div>
+        <div class="comment-branch-children flex">
+            @foreach(child_branch in branch.children)
+                @include('comments.comment-branch', { branch: child_branch })
+            @endforeach
+        </div>
+    </div>
+</div>

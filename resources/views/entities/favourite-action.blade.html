@@ -1,0 +1,10 @@
+@let(is_favourite = entity.is_favourite)
+<form action="{{ php::echo(url(context('app_url'), '/favourites/' + (if php::boolval(is_favourite) { 'remove' } else { 'add' }))) }}" method="POST">
+    {!! csrf_field() !!}
+    <input type="hidden" name="type" value="{{ php::echo(entity.type) }}">
+    <input type="hidden" name="id" value="{{ php::echo(entity.id) }}">
+    <button type="submit" data-shortcut="favourite" class="icon-list-item text-link">
+        <span>@icon(if php::boolval(is_favourite) { 'star' } else { 'star-outline' })</span>
+        <span>{{ php::echo(if php::boolval(is_favourite) { trans('common.unfavourite') } else { trans('common.favourite') }) }}</span>
+    </button>
+</form>

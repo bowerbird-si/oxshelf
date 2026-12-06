@@ -1,0 +1,7 @@
+<textarea component="wysiwyg-input"
+          option:wysiwyg-input:text-direction="{{ php::echo(locale.html_direction) }}"
+          id="description_html" name="description_html" rows="5"
+          @if(errors.has('description_html')) class="text-neg" @endif>@if(isset(model) || php::boolval(old('description_html'))){{ php::echo(old('description_html') ?? model.description_html) }}@else{{ '<p></p>' }}@endif</textarea>
+@if(errors.has('description_html'))
+    <div class="text-neg text-small">{{ php::echo(errors.first('description_html')) }}</div>
+@endif

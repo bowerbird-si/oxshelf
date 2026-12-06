@@ -1,0 +1,37 @@
+@extends('layouts.simple')
+
+@section('content')
+
+    <div class="container very-small">
+
+        <div class="my-l">&nbsp;</div>
+
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(title(trans('auth.log_in'))) }}</h1>
+
+            @include('auth.parts.login-message')
+
+            @include(format('auth.parts.login-form-{}', php::strval(auth_method)))
+
+            @if(social_drivers.len() > 0)
+                <hr class="my-l">
+                @foreach((driver, name) in social_drivers)
+                    <div>
+                        <a id="social-login-{{php::echo(driver)}}" class="button outline svg" href="{{ php::echo(url(context('app_url'), format('/login/service/{}', php::strval(driver)))) }}">
+                            @icon(format('auth/{}', php::strval(driver)))
+                            <span>{{ php::echo(trans('auth.log_in_with', { socialDriver: name })) }}</span>
+                        </a>
+                    </div>
+                @endforeach
+            @endif
+
+            @if(php::boolval(setting(context('settings'), 'registration-enabled')) && [config(context('config'), 'auth.method')].contains_strict('standard'))
+                <div class="text-center pb-s">
+                    <hr class="my-l">
+                    <a href="{{ php::echo(url(context('app_url'), '/register')) }}">{{ php::echo(trans('auth.dont_have_account')) }}</a>
+                </div>
+            @endif
+        </div>
+    </div>
+
+@stop

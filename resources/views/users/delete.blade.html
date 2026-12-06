@@ -1,0 +1,42 @@
+@extends('layouts.simple')
+
+@section('body')
+    <div class="container small">
+
+        @include('settings.parts.navbar', { selected: 'users' })
+
+        <form action="{{ php::echo(url(context('app_url'), format('/settings/users/{}', php::strval(user.id)))) }}" method="POST">
+            {!! csrf_field() !!}
+            {!! method_field('delete') !!}
+
+            <div class="card content-wrap auto-height">
+                <h1 class="list-heading">{{ php::echo(trans('settings.users_delete')) }}</h1>
+
+                <p>{{ php::echo(trans('settings.users_delete_warning', { userName: user.name })) }}</p>
+
+                <hr class="my-l">
+
+                <div class="grid half gap-xl v-center">
+                    <div>
+                        <label class="setting-list-label">{{ php::echo(trans('settings.users_migrate_ownership')) }}</label>
+                        <p class="small">{{ php::echo(trans('settings.users_migrate_ownership_desc')) }}</p>
+                    </div>
+                    <div>
+                        @include('form.user-select', { name: 'new_owner_id', user: None })
+                    </div>
+                </div>
+
+                <hr class="my-l">
+
+                <div class="grid half">
+                    <p class="text-neg"><strong>{{ php::echo(trans('settings.users_delete_confirm')) }}</strong></p>
+                    <div class="text-right">
+                        <a href="{{ php::echo(url(context('app_url'), format('/settings/users/{}', php::strval(user.id)))) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                        <button type="submit" class="button">{{ php::echo(trans('common.confirm')) }}</button>
+                    </div>
+                </div>
+
+            </div>
+        </form>
+    </div>
+@stop

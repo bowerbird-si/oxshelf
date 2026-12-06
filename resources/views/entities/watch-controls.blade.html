@@ -1,0 +1,52 @@
+<div component="dropdown"
+     class="dropdown-container block my-xxs">
+    <a refs="dropdown@toggle"
+       aria-haspopup="menu"
+       aria-expanded="false"
+       role="button"
+       href="#"
+       class="entity-meta-item my-none">
+        @icon(if php::boolval(ignoring) { 'watch-ignore' } else { 'watch' })
+        <span>{{ php::echo(label) }}</span>
+    </a>
+    <form action="{{ php::echo(url(context('app_url'), '/watching/update')) }}" method="POST">
+        {!! method_field('PUT') !!}
+        {!! csrf_field() !!}
+        <input type="hidden" name="type" value="{{ php::echo(entity.type) }}">
+        <input type="hidden" name="id" value="{{ php::echo(entity.id) }}">
+
+        <ul refs="dropdown@menu" class="dropdown-menu xl-limited anchor-left pb-none" role="menu">
+            @foreach((option, value) in entity.watch_levels ?? {})
+                <li>
+                    <button name="level" value="{{ php::echo(option) }}" class="icon-item" role="menuitem">
+                        @if([watch_level].contains_strict(option))
+                            <span class="text-pos pt-m"
+                                  title="{{ php::echo(trans('common.status_active')) }}">@icon('check-circle')</span>
+                        @else
+                            <span title="{{ php::echo(trans('common.status_inactive')) }}"></span>
+                        @endif
+                        <div class="break-text">
+                            <div class="mb-xxs"><strong>{{ php::echo(trans(format('entities.watch_title_{}', php::strval(option)))) }}</strong></div>
+                            <div class="text-muted text-small">
+                                @if(trans(format('entities.watch_desc_{}_{}', option, entity.type)) != format('entities.watch_desc_{}_{}', option, entity.type))
+                                    {{ php::echo(trans(format('entities.watch_desc_{}_{}', php::strval(option), php::strval(entity.type)))) }}
+                                @else
+                                    {{ php::echo(trans(format('entities.watch_desc_{}', php::strval(option)))) }}
+                                @endif
+                            </div>
+                        </div>
+                    </button>
+                </li>
+                <li role="presentation">
+                    <hr class="my-none">
+                </li>
+            @endforeach
+            <li>
+                <a href="{{ php::echo(url(context('app_url'), '/my-account/notifications')) }}"
+                   role="menuitem"
+                   target="_blank"
+                   class="text-item text-muted text-small break-text">{{ php::echo(trans('entities.watch_change_default')) }}</a>
+            </li>
+        </ul>
+    </form>
+</div>

@@ -1,0 +1,40 @@
+@extends('layouts.tri')
+
+@push('social-meta')
+    <meta property="og:description" content="{{ php::echo(limit(page.text, 100, '...')) }}">
+@endpush
+
+@include('entities.body-tag-classes', { entity: page })
+
+@section('body')
+
+    <div class="mb-m print-hidden">
+        @include('entities.breadcrumbs', { crumbs: [page.book, if php::boolval(page.has_chapter) { page.chapter }, page] })
+    </div>
+
+    <main class="content-wrap card">
+        <div component="page-display"
+             option:page-display:page-id="{{ php::echo(page.id) }}"
+             class="page-content clearfix">
+            @include('pages.parts.page-display')
+        </div>
+        @include('pages.parts.pointer', { page, comment_tree: comment_tree })
+    </main>
+
+    @include('entities.sibling-navigation', { next: next ?? None, previous: previous ?? None })
+
+    @if (php::boolval(comment_tree.enabled))
+        <div class="comments-container mb-l print-hidden">
+            @include('comments.comments', { comment_tree: comment_tree, page })
+            <div class="clearfix"></div>
+        </div>
+    @endif
+@stop
+
+@section('left')
+    @include('common.view-blocks', { location: 'pages-show', position: 'left' })
+@stop
+
+@section('right')
+    @include('common.view-blocks', { location: 'pages-show', position: 'right' })
+@stop

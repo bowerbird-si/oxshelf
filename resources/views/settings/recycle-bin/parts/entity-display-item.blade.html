@@ -1,0 +1,7 @@
+@let(type = entity.type)
+<div class="{{php::echo(type)}} {{if [type].contains_strict('page') && php::boolval(entity.draft) { 'draft' } else { '' }}} {{php::echo(classes ?? '')}} entity-list-item no-hover">
+    <span role="presentation" class="icon text-{{php::echo(type)}} {{if [type].contains_strict('page') && php::boolval(entity.draft) { 'draft' } else { '' }}}">@icon(type)</span>
+    <div class="content">
+        <div class="entity-list-item-name break-text">{{ php::echo(entity.name) }}</div>
+    </div>
+</div>

@@ -2584,6 +2584,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxblade-icons"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69da50fb5bb7db13c97aa01c45dc1652565a4bbb60648248f25b58cc3e3f6c18"
+
+[[package]]
 name = "oxblade-macros"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2649,6 +2655,20 @@ dependencies = [
  "log",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "oxshelf-views"
+version = "0.1.0"
+dependencies = [
+ "oxblade",
+ "oxblade-icons",
+ "oxshelf-lang",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
 ]
 
 [[package]]

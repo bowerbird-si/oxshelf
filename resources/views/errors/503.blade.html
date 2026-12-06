@@ -1,0 +1,12 @@
+@extends('layouts.plain')
+
+@section('content')
+    <div id="content" class="block">
+        <div class="container small mt-xl">
+            <div class="card content-wrap auto-height">
+                <h1 class="list-heading">{{ php::echo(trans('errors.app_down', { appName: setting(context('settings'), 'app-name') })) }}</h1>
+                <p>{{ php::echo(trans('errors.back_soon')) }}</p>
+            </div>
+        </div>
+    </div>
+@endsection

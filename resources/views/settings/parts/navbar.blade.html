@@ -1,0 +1,19 @@
+
+<nav class="active-link-list py-m flex-container-row justify-center wrap">
+    @if(php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings')) }}" @if(php::loose_eq(selected, 'settings')) class="active" @endif>@icon('settings'){{ php::echo(trans('settings.settings')) }}</a>
+        <a href="{{ php::echo(url(context('app_url'), '/settings/maintenance')) }}" @if(php::loose_eq(selected, 'maintenance')) class="active" @endif>@icon('spanner'){{ php::echo(trans('settings.maint')) }}</a>
+    @endif
+    @if(php::boolval(user_can(context('permissions'), permission('SettingsManage'))) && php::boolval(user_can(context('permissions'), permission('UsersManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings/audit')) }}" @if(php::loose_eq(selected, 'audit')) class="active" @endif>@icon('open-book'){{ php::echo(trans('settings.audit')) }}</a>
+    @endif
+    @if(php::boolval(user_can(context('permissions'), permission('UsersManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings/users')) }}" @if(php::loose_eq(selected, 'users')) class="active" @endif>@icon('users'){{ php::echo(trans('settings.users')) }}</a>
+    @endif
+    @if(php::boolval(user_can(context('permissions'), permission('UserRolesManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings/roles')) }}" @if(php::loose_eq(selected, 'roles')) class="active" @endif>@icon('lock-open'){{ php::echo(trans('settings.roles')) }}</a>
+    @endif
+    @if(php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings/webhooks')) }}" @if(php::loose_eq(selected, 'webhooks')) class="active" @endif>@icon('webhooks'){{ php::echo(trans('settings.webhooks')) }}</a>
+    @endif
+</nav>

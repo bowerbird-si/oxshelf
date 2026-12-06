@@ -1,0 +1,10 @@
+<form action="{{ php::echo(url(context('app_url'), '/preferences/toggle-dark-mode')) }}" method="post">
+    {!! csrf_field() !!}
+    {!! method_field('patch') !!}
+    <input type="hidden" name="_return" value="{{ php::echo(context('current_url')) }}">
+    @if(php::boolval(preference(context('preferences'), 'dark-mode-enabled')))
+        <button class="{{ php::echo(classes ?? '') }}" role="{{ php::echo(buton_role ?? '') }}"><span>@icon('light-mode')</span><span>{{ php::echo(trans('common.light_mode')) }}</span></button>
+    @else
+        <button class="{{ php::echo(classes ?? '') }}" role="{{ php::echo(buton_role ?? '') }}"><span>@icon('dark-mode')</span><span>{{ php::echo(trans('common.dark_mode')) }}</span></button>
+    @endif
+</form>

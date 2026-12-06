@@ -1,0 +1,25 @@
+@include('layouts.parts.header-links-start')
+
+@if (php::boolval(current_user(context('user')).has_app_access))
+    <a class="hide-over-l" href="{{ php::echo(url(context('app_url'), '/search')) }}">@icon('search'){{ php::echo(trans('common.search')) }}</a>
+    @if(user_can(context('permissions'), 'view:any:bookshelf') || user_can(context('permissions'), 'bookshelf-view-all') || user_can(context('permissions'), 'bookshelf-view-own'))
+        <a href="{{ php::echo(url(context('app_url'), '/shelves')) }}"
+           data-shortcut="shelves_view">@icon('bookshelf'){{ php::echo(trans('entities.shelves')) }}</a>
+    @endif
+    <a href="{{ php::echo(url(context('app_url'), '/books')) }}" data-shortcut="books_view">@icon('books'){{ php::echo(trans('entities.books')) }}</a>
+    @if(!php::boolval(current_user(context('user')).is_guest) && php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings')) }}"
+           data-shortcut="settings_view">@icon('settings'){{ php::echo(trans('settings.settings')) }}</a>
+    @endif
+    @if(!php::boolval(current_user(context('user')).is_guest) && php::boolval(user_can(context('permissions'), permission('UsersManage'))) && !php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
+        <a href="{{ php::echo(url(context('app_url'), '/settings/users')) }}"
+           data-shortcut="settings_view">@icon('users'){{ php::echo(trans('settings.users')) }}</a>
+    @endif
+@endif
+
+@if(php::boolval(current_user(context('user')).is_guest))
+    @if(php::boolval(setting(context('settings'), 'registration-enabled')) && [config(context('config'), 'auth.method')].contains_strict('standard'))
+        <a href="{{ php::echo(url(context('app_url'), '/register')) }}">@icon('new-user'){{ php::echo(trans('auth.sign_up')) }}</a>
+    @endif
+    <a href="{{ php::echo(url(context('app_url'), '/login'))  }}">@icon('login'){{ php::echo(trans('auth.log_in')) }}</a>
+@endif

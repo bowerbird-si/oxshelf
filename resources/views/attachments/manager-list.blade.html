@@ -1,0 +1,47 @@
+<div component="sortable-list"
+     option:sortable-list:handle-selector=".handle, a">
+    @foreach(attachment in attachments)
+        <div component="ajax-delete-row"
+             option:ajax-delete-row:url="{{ php::echo(url(context('app_url'), format('/attachments/{}', php::strval(attachment.id)))) }}"
+             data-id="{{ php::echo(attachment.id) }}"
+             data-drag-content="{{ php::json_encode(attachment.editor_content) }}"
+             class="card drag-card">
+            <div class="handle">@icon('grip')</div>
+            <div class="py-s">
+                <a href="{{ php::echo(entity_url(context('app_url'), attachment)) }}" target="_blank" rel="noopener">{{ php::echo(attachment.name) }}</a>
+            </div>
+            <div class="flex-fill justify-flex-end">
+                <button component="event-emit-select"
+                        option:event-emit-select:name="insert"
+                        type="button"
+                        title="{{ php::echo(trans('entities.attachments_insert_link')) }}"
+                        class="drag-card-action text-center text-link">@icon('link')</button>
+                @if(php::boolval(user_can(context('permissions'), permission('AttachmentUpdate'), attachment)))
+                    <button component="event-emit-select"
+                            option:event-emit-select:name="edit"
+                            option:event-emit-select:id="{{ php::echo(attachment.id) }}"
+                            type="button"
+                            title="{{ php::echo(trans('common.edit')) }}"
+                            class="drag-card-action text-center text-link">@icon('edit')</button>
+                @endif
+                @if(php::boolval(user_can(context('permissions'), permission('AttachmentDelete'), attachment)))
+                    <div component="dropdown" class="flex-fill relative">
+                        <button refs="dropdown@toggle"
+                                type="button"
+                                title="{{ php::echo(trans('common.delete')) }}"
+                                class="drag-card-action text-center text-neg">@icon('close')</button>
+                        <div refs="dropdown@menu" class="dropdown-menu">
+                            <p class="text-neg small px-m mb-xs">{{ php::echo(trans('entities.attachments_delete')) }}</p>
+                            <button refs="ajax-delete-row@delete" type="button" class="text-link small delete text-item">{{ php::echo(trans('common.confirm')) }}</button>
+                        </div>
+                    </div>
+                @endif
+            </div>
+        </div>
+    @endforeach
+    @if (attachments.len() == 0)
+        <p class="small text-muted">
+            {{ php::echo(trans('entities.attachments_no_files')) }}
+        </p>
+    @endif
+</div>

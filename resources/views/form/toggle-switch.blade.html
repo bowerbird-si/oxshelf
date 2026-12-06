@@ -1,0 +1,10 @@
+<label components="custom-checkbox toggle-switch" id="toggle-switch-label-{{ php::echo(name) }}" class="toggle-switch">
+    <input type="hidden" name="{{php::echo(name)}}" value="{{if php::boolval(value) { 'true' } else { 'false' }}}"/>
+    <input type="checkbox" @if(php::boolval(value)) checked="checked" @endif>
+    <span tabindex="0"
+          role="checkbox"
+          aria-labelledby="toggle-switch-label-{{ php::echo(name) }}"
+          aria-checked="{{ if php::boolval(value) { 'true' } else { 'false' } }}"
+          class="custom-checkbox text-primary">@icon('check')</span>
+    <span class="label">{{ php::echo(label) }}</span>
+</label>

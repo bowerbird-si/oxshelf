@@ -1,0 +1,22 @@
+<div components="popup confirm-dialog"
+     @if(php::boolval(id ?? false)) id="{{ php::echo(id) }}" @endif
+     refs="confirm-dialog@popup {{ php::echo(ref ?? false) }}"
+     class="popup-background">
+    <div class="popup-body very-small" tabindex="-1">
+
+        <div class="popup-header primary-background">
+            <div class="popup-title">{{ php::echo(title) }}</div>
+            <button refs="popup@hide" type="button" class="popup-header-close">@icon('close')</button>
+        </div>
+
+        <div class="px-m py-m">
+            {{ slot }}
+
+            <div class="text-right">
+                <button type="button" class="button outline" refs="popup@hide">{{ php::echo(trans('common.cancel')) }}</button>
+                <button type="button" class="button" refs="confirm-dialog@confirm">{{ php::echo(trans('common.continue')) }}</button>
+            </div>
+        </div>
+
+    </div>
+</div>

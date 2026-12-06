@@ -1,0 +1,21 @@
+@extends('layouts.simple')
+
+@section('body')
+    <div class="container small">
+        <div class="my-s">
+            @if (isset(bookshelf))
+                @include('entities.breadcrumbs', { crumbs: { [0]: bookshelf, [entity_url(context('app_url'), bookshelf, '/create-book')]: { text: trans('entities.books_create'), icon: 'add' } } })
+            @else
+                @include('entities.breadcrumbs', { crumbs: { '/books': { text: trans('entities.books'), icon: 'book' }, '/create-book': { text: trans('entities.books_create'), icon: 'add' } } })
+            @endif
+        </div>
+
+        <main class="content-wrap card">
+            <h1 class="list-heading">{{ php::echo(trans('entities.books_create')) }}</h1>
+            <form action="{{ php::echo(entity_url(context('app_url'), bookshelf, '/create-book') ?? url(context('app_url'), '/books')) }}" method="POST" enctype="multipart/form-data">
+                @include('books.parts.form', { return_location: entity_url(context('app_url'), bookshelf) ?? url(context('app_url'), '/books') })
+            </form>
+        </main>
+    </div>
+
+@stop

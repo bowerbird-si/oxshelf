@@ -1,0 +1,13 @@
+<input type="number" id="{{ php::echo(name) }}" name="{{ php::echo(name) }}"
+       @if(errors.has(name)) class="text-neg" @endif
+       @if(isset(placeholder)) placeholder="{{php::echo(placeholder)}}" @endif
+       @if(php::boolval(autofocus ?? false)) autofocus @endif
+       @if(php::boolval(disabled ?? false)) disabled="disabled" @endif
+       @if(php::boolval(readonly ?? false)) readonly="readonly" @endif
+       @if(php::boolval(min ?? false)) min="{{ php::echo(min) }}" @endif
+       @if(php::boolval(max ?? false)) max="{{ php::echo(max) }}" @endif
+       @if(php::boolval(step ?? false)) step="{{ php::echo(step) }}" @endif
+       @if(isset(model) || isset(old(name)) || isset(value)) value="{{ old(name) ?? php::offset_coalesce(model ?? {}, name) ?? value }}" @endif>
+@if(errors.has(name))
+    <div class="text-neg text-small">{{ php::echo(errors.first(name)) }}</div>
+@endif

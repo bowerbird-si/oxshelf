@@ -1,0 +1,11 @@
+<a href="{{ php::echo(entity_url(context('app_url'), book)) }}" class="book entity-list-item" data-entity-type="book" data-entity-id="{{php::echo(book.id)}}">
+    <div class="entity-list-item-image bg-book" style="background-image: url('{{ css_url(context('app_url'), book.cover_url ?? '/book_default_cover.png') }}')">
+        @icon('book')
+    </div>
+    <div class="content">
+        <h4 class="entity-list-item-name break-text">{{ php::echo(book.name) }}</h4>
+        <div class="entity-item-snippet">
+            <p class="text-muted break-text mb-s text-limit-lines-1">{{ php::echo(book.description_plain ?? book.excerpt ?? '') }}</p>
+        </div>
+    </div>
+</a>

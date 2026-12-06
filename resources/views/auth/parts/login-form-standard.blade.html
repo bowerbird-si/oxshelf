@@ -1,0 +1,29 @@
+<form action="{{ php::echo(url(context('app_url'), '/login')) }}" method="POST" id="login-form" class="mt-l">
+    {!! csrf_field() !!}
+
+    <div class="stretch-inputs">
+        <div class="form-group">
+            <label for="email">{{ php::echo(trans('auth.email')) }}</label>
+            @include('form.text', { name: 'email', autofocus: true })
+        </div>
+
+        <div class="form-group">
+            <label for="password">{{ php::echo(trans('auth.password')) }}</label>
+            @include('form.password', { name: 'password' })
+            <div class="small mt-s">
+                <a href="{{ php::echo(url(context('app_url'), '/password/email')) }}">{{ php::echo(trans('auth.forgot_password')) }}</a>
+            </div>
+        </div>
+    </div>
+
+    <div class="grid half collapse-xs gap-xl v-center">
+        <div class="text-left ml-xxs">
+            @include('form.custom-checkbox', { name: 'remember', checked: false, value: 'on', label: trans('auth.remember_me') })
+        </div>
+
+        <div class="text-right">
+            <button class="button">{{ php::echo(title(trans('auth.log_in'))) }}</button>
+        </div>
+    </div>
+
+</form>

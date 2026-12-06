@@ -1,0 +1,9 @@
+<div class="flex-container-row gap-l justify-space-between pb-xs wrap">
+    <p class="text-muted small my-none min-width-xs flex">
+        {{ php::echo(trans('entities.default_template_explain')) }}
+    </p>
+
+    <div class="min-width-m">
+        @include('form.page-picker', { name: 'default_template_id', placeholder: trans('entities.default_template_select'), value: entity.default_template_id ?? None, selector_endpoint: '/search/entity-selector-templates' })
+    </div>
+</div>

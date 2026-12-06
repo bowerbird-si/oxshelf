@@ -1,0 +1,34 @@
+{{--
+$value - Setting value
+$name - Setting input name
+--}}
+<div components="add-remove-rows"
+     option:add-remove-rows:row-selector=".card"
+     option:add-remove-rows:remove-selector="button.text-neg">
+
+    <div component="sortable-list"
+         option:sortable-list:handle-selector=".handle">
+        @foreach((index, link) in append_items(value ?? [], [{ label: '', url: '' }]))
+            <div class="card drag-card {{ if loop.last { 'hidden' } else { '' } }}" @if(loop.last) refs="add-remove-rows@model" @endif>
+                <div class="handle">@icon('grip')</div>
+                @foreach(prop in ['label', 'url'])
+                    <div class="outline">
+                        <input value="{{ php::echo(php::offset_coalesce(link ?? None, prop) ?? '') }}"
+                               placeholder="{{ php::echo(trans('settings.app_footer_links_' + prop)) }}"
+                               aria-label="{{ php::echo(trans('settings.app_footer_links_' + prop)) }}"
+                               name="{{ php::echo(name) }}[{{ php::echo(if loop.parent.last { 'randrowid' } else { index }) }}][{{prop}}]"
+                               type="text"
+                               autocomplete="off"/>
+                    </div>
+                @endforeach
+                <button type="button"
+                        aria-label="{{ php::echo(trans('common.remove')) }}"
+                        class="text-center drag-card-action text-neg">
+                    @icon('close')
+                </button>
+            </div>
+        @endforeach
+    </div>
+
+    <button refs="add-remove-rows@add" type="button" class="text-button">{{ php::echo(trans('settings.app_footer_links_add')) }}</button>
+</div>

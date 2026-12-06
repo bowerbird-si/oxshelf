@@ -1,0 +1,36 @@
+@extends('layouts.simple')
+
+@section('content')
+
+    <div class="container very-small mt-xl">
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('auth.reset_password')) }}</h1>
+
+            <form action="{{ php::echo(url(context('app_url'), "/password/reset")) }}" method="POST" class="stretch-inputs">
+                {!! csrf_field() !!}
+                <input type="hidden" name="token" value="{{ php::echo(token) }}">
+
+                <div class="form-group">
+                    <label for="email">{{ php::echo(trans('auth.email')) }}</label>
+                    @include('form.text', { name: 'email' })
+                </div>
+
+                <div class="form-group">
+                    <label for="password">{{ php::echo(trans('auth.password')) }}</label>
+                    @include('form.password', { name: 'password' })
+                </div>
+
+                <div class="form-group">
+                    <label for="password_confirmation">{{ php::echo(trans('auth.password_confirm')) }}</label>
+                    @include('form.password', { name: 'password_confirmation' })
+                </div>
+
+                <div class="from-group text-right mt-m">
+                    <button class="button">{{ php::echo(trans('auth.reset_password')) }}</button>
+                </div>
+            </form>
+
+        </div>
+    </div>
+
+@stop

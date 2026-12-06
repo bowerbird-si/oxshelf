@@ -1,0 +1,24 @@
+{{--
+    @type - Name of color setting
+--}}
+@let(key_appends = if [mode].contains_strict('light') { '' } else { format('-{}', php::strval(mode)) })
+<div component="setting-color-picker"
+     option:setting-color-picker:default="{{ php::echo(config(context('config'), format('setting-defaults.{}-color{}', php::strval(type), key_appends))) }}"
+     option:setting-color-picker:current="{{ php::echo(setting(context('settings'), format('{}-color{}', php::strval(type), key_appends))) }}"
+     class="grid no-break half mb-l">
+    <div>
+        <label for="setting-{{ php::echo(type) }}-color{{ key_appends }}" class="text-dark">{{ php::echo(trans('settings.' + php::str_replace('-', '_', type) + '_color')) }}</label>
+        <button refs="setting-color-picker@default-button" type="button" class="text-button text-muted">{{ php::echo(trans('common.default')) }}</button>
+        <span class="sep">|</span>
+        <button refs="setting-color-picker@reset-button" type="button" class="text-button text-muted">{{ php::echo(trans('common.reset')) }}</button>
+    </div>
+    <div>
+        <input type="color"
+               refs="setting-color-picker@input"
+               value="{{ php::echo(setting(context('settings'), format('{}-color{}', php::strval(type), key_appends))) }}"
+               name="setting-{{ php::echo(type) }}-color{{ key_appends }}"
+               id="setting-{{ php::echo(type) }}-color{{ key_appends }}"
+               placeholder="{{ php::echo(config(context('config'), format('setting-defaults.{}-color{}', php::strval(type), key_appends))) }}"
+               class="small">
+    </div>
+</div>

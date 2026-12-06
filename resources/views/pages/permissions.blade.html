@@ -1,0 +1,16 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: page.book, [1]: page.chapter, [2]: page, [entity_url(context('app_url'), page, '/permissions')]: { text: trans('entities.pages_permissions'), icon: 'lock' } } })
+        </div>
+
+        <main class="card content-wrap auto-height">
+            @include('form.entity-permissions', { model: page, title: trans('entities.pages_permissions') })
+        </main>
+    </div>
+
+@stop

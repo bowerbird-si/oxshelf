@@ -1,0 +1,20 @@
+{{--
+$name - string
+$value - string
+$checked - boolean
+$disabled - boolean
+$label - string
+$ariaLabel? (optional, falls back to $label)
+--}}
+<label component="custom-checkbox" id="custom-checkbox-label-{{ php::echo(name) }}" class="toggle-switch @if(errors.has(name)) text-neg @endif">
+    <input type="checkbox" name="{{php::echo(name)}}" value="{{ php::echo(value) }}" @if(php::boolval(checked)) checked="checked" @endif @if(php::boolval(disabled ?? false)) disabled="disabled" @endif>
+    <span tabindex="0" role="checkbox"
+          aria-checked="{{ if php::boolval(checked) { 'true' } else { 'false' } }}"
+          @if(isset(aria_label))
+              aria-label="{{ php::echo(aria_label) }}"
+          @else
+              aria-labelledby="custom-checkbox-label-{{ php::echo(name) }}"
+          @endif
+          class="custom-checkbox text-primary">@icon('check')</span>
+    <span class="label">{{php::echo(label)}}</span>
+</label>

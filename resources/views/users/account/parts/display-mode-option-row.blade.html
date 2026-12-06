@@ -1,0 +1,18 @@
+<div class="grid half gap-xl v-center">
+    <div>
+        <label for="user-language" class="setting-list-label">{{ php::echo(trans('preferences.interface_display_mode')) }}</label>
+        <p class="small">
+            {{ php::echo(trans('preferences.interface_display_mode_desc')) }}
+        </p>
+    </div>
+    <div>
+        @code
+            let user_options = if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { 'dark' } else { 'light' };
+            let value = old('display_mode') ?? user_options;
+        @endcode
+        <select name="display_mode" id="display-mode">
+            <option @if([value].contains_strict('light')) selected @endif value="light">{{ php::echo(trans('common.light_mode')) }}</option>
+            <option @if([value].contains_strict('dark')) selected @endif value="dark">{{ php::echo(trans('common.dark_mode')) }}</option>
+        </select>
+    </div>
+</div>

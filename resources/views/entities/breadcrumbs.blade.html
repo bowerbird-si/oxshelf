@@ -1,0 +1,49 @@
+<nav class="breadcrumbs text-center" aria-label="{{ php::echo(trans('common.breadcrumb')) }}">
+    @let(first_type = php::offset_get(crumbs, 0)?.type)
+
+    {{-- Show top level books item --}}
+    @if (first_type == 'book')
+        <a href="{{  php::echo(url(context('app_url'), '/books'))  }}" class="text-book icon-list-item outline-hover">
+            <span>@icon('books')</span>
+            <span>{{ php::echo(trans('entities.books')) }}</span>
+        </a>
+    @endif
+
+    {{-- Show top level shelves item --}}
+    @if (first_type == 'bookshelf')
+        <a href="{{  php::echo(url(context('app_url'), '/shelves'))  }}" class="text-bookshelf icon-list-item outline-hover">
+            <span>@icon('bookshelf')</span>
+            <span>{{ php::echo(trans('entities.shelves')) }}</span>
+        </a>
+    @endif
+
+    @foreach((key, crumb) in crumbs)
+        @let(is_entity = isset(crumb.type))
+
+        @continue(php::is_null(crumb))
+        @if ((!loop.first || ['book', 'bookshelf'].contains_strict(first_type)) && !php::boolval(is_entity))
+            <div class="separator">@icon('chevron-right')</div>
+        @endif
+
+        @if (php::is_string(crumb))
+            <a href="{{  php::echo(url(context('app_url'), key))  }}">
+                {{ php::echo(crumb) }}
+            </a>
+        @elseif (!is_entity)
+            <a href="{{  php::echo(url(context('app_url'), key))  }}" class="icon-list-item outline-hover">
+                <span>@if(isset(crumb.icon)) @icon(crumb.icon) @endif</span>
+                <span>{{ php::echo(php::offset_get(crumb, 'text')) }}</span>
+            </a>
+        @elseif(php::boolval(is_entity) && php::boolval(user_can(context('permissions'), permission('View'), crumb)))
+            @if(!loop.first || ['book', 'bookshelf'].contains_strict(first_type))
+                @include('entities.breadcrumb-listing', { entity: crumb })
+            @endif
+            <a href="{{ php::echo(entity_url(context('app_url'), crumb)) }}" class="text-{{php::echo(crumb.type)}} icon-list-item outline-hover">
+                <span>@icon(crumb.type)</span>
+                <span>
+                    {{ php::echo(limit(crumb.name, 50)) }}
+                </span>
+            </a>
+        @endif
+    @endforeach
+</nav>

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="{{ php::echo(if isset(locale) { locale.html_lang } else { config(context('config'), 'app.default_locale') }) }}"
+      dir="{{ php::echo(if isset(locale) { locale.html_direction } else { 'auto' }) }}"
+      class="@yield('document-class')">
+<head>
+    <title>{{ if isset(page_title) { format('{} | ', php::strval(page_title)) } else { '' } }}{{ php::echo(setting(context('settings'), 'app-name')) }}</title>
+
+    <!-- Meta -->
+    <meta name="viewport" content="width=device-width">
+    <meta charset="utf-8">
+
+    <!-- Styles -->
+    <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/styles.css')) }}">
+
+    <!-- Custom Styles & Head Content -->
+    @include('layouts.parts.custom-styles')
+    @include('layouts.parts.custom-head')
+</head>
+<body>
+    @yield('content')
+</body>
+</html>

@@ -21,3 +21,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+BookStack frontend assets and inline icons
+-----------------------------------------
+The copies in public/dist were reproduced from the pinned BookStack source
+using its unmodified npm production build. The JavaScript bundle dependencies
+and their license texts are in resources/licenses/bookstack-dist-js.txt.
+BookStack's adapted Lexical code is MIT-licensed, copyright Meta Platforms,
+Inc. and affiliates (resources/licenses/lexical.txt). The Sass reset by Eric
+Meyer is public domain.
+
+BookStack uses Google Material Icons (copyright 2020 Google LLC), distributed
+under the Apache License, Version 2.0 (resources/licenses/material-icons.txt).

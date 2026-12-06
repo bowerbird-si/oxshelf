@@ -1,0 +1,29 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: page.book, [1]: page.chapter, [2]: page, [entity_url(context('app_url'), page, '/move')]: { text: trans('entities.pages_move'), icon: 'folder' } } })
+        </div>
+
+        <main class="card content-wrap">
+            <h1 class="list-heading">{{ php::echo(trans('entities.pages_move')) }}</h1>
+
+            <form action="{{ php::echo(entity_url(context('app_url'), page, '/move')) }}" method="POST">
+                {!! csrf_field() !!}
+                <input type="hidden" name="_method" value="PUT">
+
+                @include('entities.selector', { name: 'entity_selection', selector_size: 'large', entity_types: 'book,chapter', entity_permission: 'page-create', autofocus: true })
+
+                <div class="form-group text-right">
+                    <a href="{{ php::echo(entity_url(context('app_url'), page)) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <button type="submit" class="button">{{ php::echo(trans('entities.pages_move')) }}</button>
+                </div>
+            </form>
+
+        </main>
+    </div>
+
+@stop

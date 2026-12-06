@@ -1,0 +1,54 @@
+@extends('users.account.layout')
+
+@section('main')
+    <section class="card content-wrap auto-height">
+        <form action="{{ php::echo(url(context('app_url'), '/my-account/interface')) }}" method="post">
+            {!! method_field('put') !!}
+            {!! csrf_field() !!}
+
+            <h1 class="list-heading">{{ php::echo(trans('preferences.interface')) }}</h1>
+            <p class="text-small text-muted mb-none">{{ php::echo(trans('preferences.interface_desc')) }}</p>
+
+            <div class="setting-list">
+                @include('users.parts.language-option-row', { value: old('language') ?? locale.app_locale })
+                @include('users.account.parts.display-mode-option-row')
+            </div>
+
+            <div class="form-group text-right">
+                <button class="button">{{ php::echo(trans('common.save')) }}</button>
+            </div>
+
+        </form>
+    </section>
+
+    <section class="card content-wrap auto-height">
+        <h2 class="list-heading">{{ php::echo(trans('preferences.layouts')) }}</h2>
+        <p class="text-small text-muted">{{ php::echo(trans('preferences.layouts_desc')) }}</p>
+
+        <div class="item-list mb-m">
+            @foreach((location_key, location_name) in named_locations)
+                <div class="flex-container-row justify-space-between item-list-row items-center wrap px-xs">
+                    <div class="py-xs px-s min-width-m">
+                        <a href="{{ php::echo(url(context('app_url'), format('/layouts/{}', php::strval(location_key)))) }}">{{ php::echo(location_name) }}</a>
+                    </div>
+                    <div class="py-xs min-width-m text-m-right px-m">
+                        <a class="button outline small" href="{{ php::echo(url(context('app_url'), format('/layouts/{}', php::strval(location_key)))) }}">{{ php::echo(trans('common.configure')) }}</a>
+                    </div>
+                </div>
+            @endforeach
+        </div>
+
+    </section>
+
+    <section class="card content-wrap auto-height">
+        <div class="flex-container-row gap-l items-center wrap">
+            <div class="flex">
+                <h2 class="list-heading">{{ php::echo(trans('preferences.shortcuts_interface')) }}</h2>
+                <p class="text-small text-muted">{{ php::echo(trans('preferences.shortcuts_overview_desc')) }}</p>
+            </div>
+            <div class="text-m-right">
+                <a class="button outline" href="{{ php::echo(url(context('app_url'), '/my-account/shortcuts')) }}">{{ php::echo(trans('common.open')) }}</a>
+            </div>
+        </div>
+    </section>
+@stop

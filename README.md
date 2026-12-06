@@ -46,10 +46,11 @@ See the [guide](docs/index.md).
 | `oxshelf-core` | none | 1.99 |
 | `oxshelf-lang` | none | 1.99 |
 | `oxshelf-mail` | none | 1.99 |
+| `oxshelf-views` | none | 1.99 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-22 tests (counted by `kit readme`)
+28 tests (counted by `kit readme`)
 <!-- /kit:counts -->
 
 ## Contributing

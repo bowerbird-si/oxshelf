@@ -1,0 +1,2 @@
+
+@include('form.custom-checkbox', { name: format('permissions[{}]', php::strval(permission)), value: 'true', checked: php::boolval(old(format('permissions{}', php::strval(permission)), false)) || !php::boolval(old('display_name', false)) && (isset(role) && php::boolval((role.permissions ?? []).contains_strict(permission))), label, aria_label: aria_label ?? None })

@@ -1,0 +1,30 @@
+
+{{--Requires an Activity item with the name $activity passed in--}}
+
+<div>
+    @if(php::boolval(activity.user))
+    <img class="avatar" src="{{ php::echo(url(context('app_url'), activity.user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(activity.user.name) }}">
+    @endif
+</div>
+
+<div>
+    @if(php::boolval(activity.user))
+        <a href="{{ php::echo(url(context('app_url'), activity.user.profile_url)) }}">{{ php::echo(activity.user.name) }}</a>
+    @else
+        {{ php::echo(trans('common.deleted_user')) }}
+    @endif
+
+    {{ php::echo(activity.text) }}
+
+    @if(php::boolval(activity.loggable) && php::is_null(activity.loggable.deleted_at))
+        <a href="{{ php::echo(entity_url(context('app_url'), activity.loggable)) }}">{{ php::echo(activity.loggable.name) }}</a>
+    @endif
+
+    @if(php::boolval(activity.loggable) && !(php::is_null(activity.loggable.deleted_at)))
+        "{{ php::echo(activity.loggable.name) }}"
+    @endif
+
+    <br>
+
+    <span class="text-muted" title="{{ php::echo(activity.created_at_absolute) }}"><small>@icon('time'){{ php::echo(activity.created_at_relative) }}</small></span>
+</div>

@@ -1,0 +1,14 @@
+@if(is_empty(users))
+    <div class="flex-container-row items-center dropdown-search-item dropdown-search-item text-muted mt-m">
+        <span>{{ php::echo(trans('common.no_items')) }}</span>
+    </div>
+@endif
+@foreach(user in users)
+<a href="{{ php::echo(url(context('app_url'), user.profile_url)) }}" class="flex-container-row items-center dropdown-search-item"
+   data-id="{{ php::echo(user.id) }}"
+   data-name="{{ php::echo(user.name) }}"
+   data-slug="{{ php::echo(user.slug) }}">
+    <img class="avatar mr-m" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
+    <span>{{ php::echo(user.name) }}</span>
+</a>
+@endforeach

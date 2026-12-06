@@ -1,0 +1,22 @@
+<style>
+    :root {
+        --color-primary: {{ php::echo(setting(context('settings'), 'app-color')) }};
+        --color-primary-light: {{ php::echo(setting(context('settings'), 'app-color-light')) }};
+        --color-link: {{ php::echo(setting(context('settings'), 'link-color')) }};
+        --color-bookshelf: {{ php::echo(setting(context('settings'), 'bookshelf-color')) }};
+        --color-book: {{ php::echo(setting(context('settings'), 'book-color')) }};
+        --color-chapter: {{ php::echo(setting(context('settings'), 'chapter-color')) }};
+        --color-page: {{ php::echo(setting(context('settings'), 'page-color')) }};
+        --color-page-draft: {{ php::echo(setting(context('settings'), 'page-draft-color')) }};
+    }
+    :root.dark-mode {
+        --color-primary: {{ php::echo(setting(context('settings'), 'app-color-dark')) }};
+        --color-primary-light: {{ php::echo(setting(context('settings'), 'app-color-light-dark')) }};
+        --color-link: {{ php::echo(setting(context('settings'), 'link-color-dark')) }};
+        --color-bookshelf: {{ php::echo(setting(context('settings'), 'bookshelf-color-dark')) }};
+        --color-book: {{ php::echo(setting(context('settings'), 'book-color-dark')) }};
+        --color-chapter: {{ php::echo(setting(context('settings'), 'chapter-color-dark')) }};
+        --color-page: {{ php::echo(setting(context('settings'), 'page-color-dark')) }};
+        --color-page-draft: {{ php::echo(setting(context('settings'), 'page-draft-color-dark')) }};
+    }
+</style>

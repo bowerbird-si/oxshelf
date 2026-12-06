@@ -1,0 +1,9 @@
+{{--
+$draftPages - array
+--}}
+@if(draft_pages.len() > 0)
+    <div id="recent-drafts" class="mb-xl">
+        <h5>{{ php::echo(trans('entities.my_recent_drafts')) }}</h5>
+        @include('entities.list', { entities: draft_pages, style: 'compact' })
+    </div>
+@endif

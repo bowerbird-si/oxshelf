@@ -1,0 +1,14 @@
+
+{{--Depends on entity selector popup--}}
+<div component="page-picker"
+     option:page-picker:selector-endpoint="{{ php::echo(selector_endpoint) }}">
+    <div class="input-base overflow-hidden height-auto">
+        <span @if(php::boolval(value)) hidden @endif refs="page-picker@default-display" class="text-muted italic">{{ php::echo(placeholder) }}</span>
+        <a @if(!php::boolval(value)) hidden @endif href="{{ php::echo(url(context('app_url'), format('/link/{}', php::strval(value)))) }}" target="_blank" rel="noopener" class="text-page" refs="page-picker@display">#{{php::echo(value)}}, {{ page_name ?? '' }}</a>
+    </div>
+    <br>
+    <input refs="page-picker@input" type="hidden" value="{{php::echo(value)}}" name="{{php::echo(name)}}" id="{{php::echo(name)}}">
+    <button @if(!php::boolval(value)) hidden @endif type="button" refs="page-picker@reset-button" class="text-button">{{ php::echo(trans('common.reset')) }}</button>
+    <span refs="page-picker@button-seperator" @if(!php::boolval(value)) hidden @endif class="sep">|</span>
+    <button type="button" refs="page-picker@select-button" class="text-button">{{ php::echo(trans('common.select')) }}</button>
+</div>

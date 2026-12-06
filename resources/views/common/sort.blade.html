@@ -1,0 +1,49 @@
+@let(selected_sort = if php::offset_isset(options, sort ?? '') { sort } else { first_key(options) })
+@let(order = if order == 'desc' { 'desc' } else { 'asc' })
+<div component="list-sort-control" class="list-sort-container">
+    <div class="list-sort-label">{{ php::echo(trans('common.sort')) }}</div>
+    <form refs="list-sort-control@form"
+          @if(php::boolval(use_query ?? false))
+              action="{{ php::echo(context('current_url')) }}"
+              method="get"
+          @else
+              action="{{ php::echo(url(context('app_url'), format('/preferences/change-sort/{}', php::strval(type)))) }}"
+              method="post"
+          @endif
+    >
+        <input type="hidden" name="_return" value="{{ php::echo(context('current_url')) }}">
+
+        @if(php::boolval(use_query ?? false))
+            @foreach((key, value) in context('query'))
+                @if(key != 'sort' && key != 'order' && php::boolval(value))
+                    <input type="hidden" name="{{ php::echo(key) }}" value="{{ php::echo(value) }}">
+                @endif
+            @endforeach
+        @else
+            {!! method_field('PATCH') !!}
+            {!! csrf_field() !!}
+        @endif
+
+        <input refs="list-sort-control@sort" type="hidden" value="{{ php::echo(selected_sort) }}" name="sort">
+        <input refs="list-sort-control@order" type="hidden" value="{{ php::echo(order) }}" name="order">
+
+        <div class="list-sort">
+            <div component="dropdown" class="list-sort-type dropdown-container">
+                <button refs="dropdown@toggle"
+                        aria-haspopup="true"
+                        aria-expanded="false"
+                        aria-label="{{ php::echo(trans('common.sort_options')) }}"
+                        class="list-sort-toggle">{{ php::echo(php::offset_get(options, selected_sort)) }}</button>
+                <ul refs="dropdown@menu list-sort-control@menu" class="dropdown-menu" role="menu">
+                    @foreach((key, label) in options)
+                        <li @if([key].contains_strict(selected_sort)) class="active" @endif><a href="#" data-sort-value="{{php::echo(key)}}" role="menuitem" class="text-item">{{ php::echo(label) }}</a></li>
+                    @endforeach
+                </ul>
+            </div>
+            <button class="list-sort-dir" type="button" data-sort-dir
+                    aria-label="{{ php::echo(trans('common.sort_direction_toggle')) }} - {{ php::echo(if [order].contains_strict('asc') { trans('common.sort_ascending') } else { trans('common.sort_descending') }) }}" tabindex="0">
+                @icon(if [order].contains_strict('desc') { 'sort-up' } else { 'sort-down' })
+            </button>
+        </div>
+    </form>
+</div>

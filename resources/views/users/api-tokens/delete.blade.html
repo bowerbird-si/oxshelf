@@ -1,0 +1,26 @@
+@extends('layouts.simple')
+
+@section('body')
+    <div class="container small pt-xl">
+
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('settings.user_api_token_delete')) }}</h1>
+
+            <p>{{ php::echo(trans('settings.user_api_token_delete_warning', { tokenName: token.name })) }}</p>
+
+            <div class="grid half">
+                <p class="text-neg"><strong>{{ php::echo(trans('settings.user_api_token_delete_confirm')) }}</strong></p>
+                <div>
+                    <form action="{{ php::echo(entity_url(context('app_url'), token)) }}" method="POST" class="text-right">
+                        {!! csrf_field() !!}
+                        {!! method_field('delete') !!}
+
+                        <a href="{{ php::echo(entity_url(context('app_url'), token)) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                        <button type="submit" class="button">{{ php::echo(trans('common.confirm')) }}</button>
+                    </form>
+                </div>
+            </div>
+
+        </div>
+    </div>
+@stop

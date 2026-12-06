@@ -1,0 +1,35 @@
+<section class="card content-wrap auto-height" id="api_tokens">
+    <div class="flex-container-row wrap justify-space-between items-center mb-s">
+        <h2 class="list-heading">{{ php::echo(trans('settings.users_api_tokens')) }}</h2>
+        <div class="text-right pt-xs">
+            @if(php::boolval(user_can(context('permissions'), permission('AccessApi'))))
+                <a href="{{ php::echo(url(context('app_url'), '/api/docs')) }}" class="button outline">{{ php::echo(trans('settings.users_api_tokens_docs')) }}</a>
+                <a href="{{ php::echo(url(context('app_url'), format('/api-tokens/{}/create?context={}', php::strval(user.id), php::strval(context)))) }}" class="button outline">{{ php::echo(trans('settings.users_api_tokens_create')) }}</a>
+            @endif
+        </div>
+    </div>
+    <p class="text-small text-muted">{{ php::echo(trans('settings.users_api_tokens_desc')) }}</p>
+    @if (user.api_tokens.len() > 0)
+        <div class="item-list my-m">
+            @foreach(token in user.api_tokens)
+                <div class="item-list-row flex-container-row items-center wrap py-xs gap-x-m">
+                    <div class="flex px-m py-xs min-width-m">
+                        <a href="{{ php::echo(entity_url(context('app_url'), token, format('?context={}', php::strval(context)))) }}">{{ php::echo(token.name) }}</a> <br>
+                        <span class="small text-muted italic">{{ php::echo(token.token_id) }}</span>
+                    </div>
+                    <div class="flex flex-container-row items-center min-width-m">
+                        <div class="flex px-m py-xs text-muted">
+                            <strong class="text-small">{{ php::echo(trans('settings.users_api_tokens_expires')) }}</strong> <br>
+                            {{ date(token.expires_at).format('Y-m-d') ?? '' }}
+                        </div>
+                        <div class="flex px-m py-xs text-right">
+                            <a class="button outline small" href="{{ php::echo(entity_url(context('app_url'), token, format('?context={}', php::strval(context)))) }}">{{ php::echo(trans('common.edit')) }}</a>
+                        </div>
+                    </div>
+                </div>
+            @endforeach
+        </div>
+    @else
+        <p class="text-muted italic py-m">{{ php::echo(trans('settings.users_api_tokens_none')) }}</p>
+    @endif
+</section>

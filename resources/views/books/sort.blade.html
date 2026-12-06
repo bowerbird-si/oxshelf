@@ -1,0 +1,78 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: book, [entity_url(context('app_url'), book, '/sort')]: { text: trans('entities.books_sort'), icon: 'sort' } } })
+        </div>
+
+        <div class="grid left-focus gap-xl">
+            <div>
+                <div component="book-sort" class="card content-wrap auto-height">
+                    <h1 class="list-heading">{{ php::echo(trans('entities.books_sort')) }}</h1>
+
+                    <div class="flex-container-row gap-m wrap mb-m">
+                        <div class="flex min-width-s">
+                            <p class="text-muted  mb-none">{{ php::echo(trans('entities.books_sort_desc')) }}</p>
+                            @if(!php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
+                                <p class="text-muted mb-none mt-s small">{{ php::echo(trans('entities.books_sort_auto_sort_creation_hint')) }}</p>
+                            @endif
+                        </div>
+                        <div class="min-width-s">
+                            @let(auto_sort_val = php::intval(old('auto-sort') ?? book.sort_rule_id ?? 0))
+                            <label for="auto-sort">{{ php::echo(trans('entities.books_sort_auto_sort')) }}</label>
+                            <select id="auto-sort"
+                                    name="auto-sort"
+                                    form="sort-form"
+                                    class="{{ if errors.has('auto-sort') { 'neg' } else { '' } }}">
+                                <option value="0" @if(auto_sort_val == 0) selected @endif>-- {{ php::echo(trans('common.none')) }}
+                                    --
+                                </option>
+                                @foreach(rule in sort_rules ?? [])
+                                    <option value="{{php::echo(rule.id)}}"
+                                            @if([auto_sort_val].contains_strict(rule.id)) selected @endif
+                                    >
+                                        {{ php::echo(rule.name) }}
+                                    </option>
+                                @endforeach
+                            </select>
+                            @if(php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
+                                <p class="small">
+                                    <a href="{{ php::echo(url(context('app_url'), '/settings/sorting/rules/new')) }}" class="text-button" target="_blank">{{ php::echo(trans('settings.sort_rule_create')) }}</a>
+                                </p>
+                            @endif
+                        </div>
+                    </div>
+
+                    <div refs="book-sort@sortContainer">
+                        @include('books.parts.sort-box', { book, book_children: book_children })
+                    </div>
+
+                    <form id="sort-form" action="{{ php::echo(entity_url(context('app_url'), book, '/sort')) }}" method="POST">
+                        {!! csrf_field() !!}
+                        <input type="hidden" name="_method" value="PUT">
+                        <input refs="book-sort@input" type="hidden" name="sort-tree">
+                        <div class="list text-right">
+                            <a href="{{ php::echo(entity_url(context('app_url'), book)) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                            <button class="button" type="submit">{{ php::echo(trans('entities.books_sort_save')) }}</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+
+            <div>
+                <main class="card content-wrap auto-height sticky-top-m">
+                    <h2 class="list-heading">{{ php::echo(trans('entities.books_sort_show_other')) }}</h2>
+                    <p class="text-muted">{{ php::echo(trans('entities.books_sort_show_other_desc')) }}</p>
+
+                    @include('entities.selector', { name: 'books_list', selector_size: 'compact', entity_types: 'book', entity_permission: 'update' })
+
+                </main>
+            </div>
+        </div>
+
+    </div>
+
+@stop

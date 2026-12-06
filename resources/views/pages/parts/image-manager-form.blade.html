@@ -1,0 +1,117 @@
+<div component="dropzone"
+     option:dropzone:url="{{ php::echo(url(context('app_url'), format('/images/{}/file', php::strval(image.id)))) }}"
+     option:dropzone:method="PUT"
+     option:dropzone:success-message="{{ php::echo(trans('components.image_update_success')) }}"
+     option:dropzone:upload-limit="{{ php::echo(config(context('config'), 'app.upload_limit')) }}"
+     option:dropzone:upload-limit-message="{{ php::echo(trans('errors.server_upload_limit')) }}"
+     option:dropzone:zone-text="{{ php::echo(trans('entities.attachments_dropzone')) }}"
+     option:dropzone:file-accept="image/*"
+     class="image-manager-details">
+
+    @if(php::boolval(warning ?? ''))
+        <div class="image-manager-warning px-m py-xs flex-container-row gap-xs items-center mb-l">
+            <div>@icon('warning')</div>
+            <div class="flex">{{ php::echo(warning) }}</div>
+        </div>
+    @endif
+
+    <div refs="dropzone@status-area dropzone@drop-target"></div>
+
+    <script id="image-manager-form-image-data" type="application/json">@json(image)</script>
+
+    <form component="ajax-form"
+          option:ajax-form:success-message="{{ php::echo(trans('components.image_update_success')) }}"
+          option:ajax-form:method="put"
+          option:ajax-form:response-container=".image-manager-details"
+          option:ajax-form:url="{{ php::echo(url(context('app_url'), format('images/{}', php::strval(image.id)))) }}">
+
+        <div class="image-manager-viewer">
+            <a href="{{ php::echo(image.url) }}" target="_blank" rel="noopener" class="block">
+                <img src="{{ php::echo(php::offset_coalesce(image.thumbs ?? None, 'display') ?? image.url) }}"
+                     alt="{{ php::echo(image.name) }}"
+                     class="anim fadeIn"
+                     title="{{ php::echo(image.name) }}">
+            </a>
+        </div>
+        <div class="form-group stretch-inputs">
+            <label for="name">{{ php::echo(trans('components.image_image_name')) }}</label>
+            <input id="name" class="input-base" type="text" name="name" value="{{ php::echo(image.name) }}">
+        </div>
+        <div class="flex-container-row justify-space-between gap-m">
+            @if(php::boolval(user_can(context('permissions'), permission('ImageDelete'), image)) || php::boolval(user_can(context('permissions'), permission('ImageUpdate'), image)))
+                <div component="dropdown"
+                     class="dropdown-container">
+                    <button refs="dropdown@toggle" type="button" class="button icon outline">@icon('more')</button>
+                    <div refs="dropdown@menu" class="dropdown-menu anchor-left">
+                        @if(php::boolval(user_can(context('permissions'), permission('ImageDelete'), image)))
+                            <button type="button"
+                                    id="image-manager-delete"
+                                    class="text-item">{{ php::echo(trans('common.delete')) }}</button>
+                        @endif
+                        @if(php::boolval(user_can(context('permissions'), permission('ImageUpdate'), image)))
+                            <button type="button"
+                                    id="image-manager-replace"
+                                    refs="dropzone@select-button"
+                                    class="text-item">{{ php::echo(trans('components.image_replace')) }}</button>
+                            <button type="button"
+                                    id="image-manager-rebuild-thumbs"
+                                    class="text-item">{{ php::echo(trans('components.image_rebuild_thumbs')) }}</button>
+                        @endif
+                    </div>
+                </div>
+            @endif
+                <button type="submit"
+                        class="button icon outline">{{ php::echo(trans('common.save')) }}</button>
+        </div>
+    </form>
+
+    @if(!(php::is_null(dependant_pages)))
+        <hr>
+        @if(dependant_pages.len() > 0)
+            <p class="text-neg mb-xs mt-m">{{ php::echo(trans('components.image_delete_used')) }}</p>
+            <ul class="text-neg">
+                @foreach(page in dependant_pages)
+                    <li>
+                        <a href="{{ php::echo(page.url) }}"
+                           target="_blank"
+                           rel="noopener"
+                           class="text-neg">{{ php::echo(page.name) }}</a>
+                    </li>
+                @endforeach
+            </ul>
+        @endif
+        <p class="text-neg mb-xs">{{ php::echo(trans('components.image_delete_confirm_text')) }}</p>
+        <form component="ajax-form"
+              option:ajax-form:success-message="{{ php::echo(trans('components.image_delete_success')) }}"
+              option:ajax-form:method="delete"
+              option:ajax-form:response-container=".image-manager-details"
+              option:ajax-form:url="{{ php::echo(url(context('app_url'), format('images/{}', php::strval(image.id)))) }}">
+            <button type="submit" class="button neg">
+                {{ php::echo(trans('common.delete_confirm')) }}
+            </button>
+        </form>
+    @endif
+
+    <div class="text-muted text-small">
+        <hr class="my-m">
+        <div title="{{ php::echo(image.created_at_absolute) }}">
+            @icon('star') {{ php::echo(trans('components.image_uploaded', { uploadedDate: image.created_at_relative })) }}
+        </div>
+        @if(![image.created_at].contains_strict(image.updated_at))
+            <div title="{{ php::echo(image.updated_at_absolute) }}">
+                @icon('edit') {{ php::echo(trans('components.image_updated', { updateDate: image.updated_at_relative })) }}
+            </div>
+        @endif
+        @if(php::boolval(image.created_by))
+            <div>@icon('user') {{ php::echo(trans('components.image_uploaded_by', { userName: image.created_by.name })) }}</div>
+        @endif
+        @let(page = image.page)
+        @if(isset(image.page) && user_can(context('permissions'), 'page-view', image.page))
+            <div>
+                @icon('page')
+                {!! trusted_html(trans('components.image_uploaded_to', { pageLink: '<a class="text-page" href="' + e(entity_url(context('app_url'), page)) + '" target="_blank">' + e(page.name) + '</a>' })) !!}
+            </div>
+        @endif
+    </div>
+
+</div>

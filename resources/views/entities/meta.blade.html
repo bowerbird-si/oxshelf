@@ -1,0 +1,71 @@
+<div class="entity-meta">
+    @if(php::boolval([entity.type].contains_strict('revision')))
+        <div class="entity-meta-item">
+            @icon('history')
+            <div>
+                {{ php::echo(trans('entities.pages_revision')) }}
+                {{ php::echo(trans('entities.pages_revisions_number')) }}{{ php::echo(if php::loose_eq(entity.revision_number, 0) { '' } else { entity.revision_number }) }}
+            </div>
+        </div>
+    @endif
+
+    @if (php::boolval([entity.type].contains_strict('page')) && php::boolval(user_can(context('permissions'), permission('RevisionViewAll'))))
+        <a href="{{ php::echo(entity_url(context('app_url'), entity, '/revisions')) }}" class="entity-meta-item">
+            @icon('history'){{ php::echo(trans('entities.meta_revision', { revisionCount: entity.revision_count })) }}
+        </a>
+    @endif
+
+    @if (php::boolval(entity.owned_by) && ![entity.owned_by].contains_strict(entity.created_by))
+        <div class="entity-meta-item">
+            @icon('user')
+            <div>
+                {!! trusted_html(trans('entities.meta_owned_name', { user: format('<a href=\'{}\'>', e(url(context('app_url'), entity.owned_by.profile_url))) + e(entity.owned_by.name) + "</a>" })) !!}
+            </div>
+        </div>
+    @endif
+
+    @if (php::boolval(entity.created_by))
+        <div class="entity-meta-item">
+            @icon('star')
+            <div>
+                {!! trusted_html(trans('entities.meta_created_name', { timeLength: format('<span title="{}">{}</span>', e(entity.created_at_absolute), e(entity.created_at_relative)), user: format('<a href=\'{}\'>', e(url(context('app_url'), entity.created_by.profile_url))) + e(entity.created_by.name) + "</a>" })) !!}
+            </div>
+        </div>
+    @else
+        <div class="entity-meta-item">
+            @icon('star')
+            <span title="{{ php::echo(entity.created_at_absolute) }}">{{ php::echo(trans('entities.meta_created', { timeLength: entity.created_at_relative })) }}</span>
+        </div>
+    @endif
+
+    @if (php::boolval(entity.updated_by))
+        <div class="entity-meta-item">
+            @icon('edit')
+            <div>
+                {!! trusted_html(trans('entities.meta_updated_name', { timeLength: format('<span title="{}">{}</span>', e(entity.updated_at_absolute), e(entity.updated_at_relative)), user: format('<a href=\'{}\'>', e(url(context('app_url'), entity.updated_by.profile_url))) + e(entity.updated_by.name) + "</a>" })) !!}
+            </div>
+        </div>
+    @elseif (!php::boolval([entity.type].contains_strict('revision')))
+        <div class="entity-meta-item">
+            @icon('edit')
+            <span title="{{ php::echo(entity.updated_at_absolute) }}">{{ php::echo(trans('entities.meta_updated', { timeLength: entity.updated_at_relative })) }}</span>
+        </div>
+    @endif
+
+    @if(php::boolval(reference_count ?? 0))
+        <a href="{{ php::echo(entity_url(context('app_url'), entity, '/references')) }}" class="entity-meta-item">
+            @icon('reference')
+            <div>
+                {{ php::echo(trans_choice('entities.meta_reference_count', reference_count, { count: reference_count })) }}
+            </div>
+        </a>
+    @endif
+
+    @if(php::boolval(watch_options?.can_watch ?? false))
+        @if(php::boolval(watch_options.is_watching))
+            @include('entities.watch-controls', { entity, watch_level: watch_options.watch_level, label: trans(format('entities.watch_detail_{}', php::strval(watch_options.watch_level))), ignoring: [watch_options.watch_level].contains_strict('ignore') })
+        @elseif(isset(watch_options.watched_parent))
+            @include('entities.watch-controls', { entity, watch_level: watch_options.watch_level, label: trans(format('entities.watch_detail_parent_{}{}', php::strval(watch_options.watched_parent.type), if php::boolval(watch_options.watched_parent.ignoring) { '_ignore' } else { '' })), ignoring: watch_options.watched_parent.ignoring })
+        @endif
+    @endif
+</div>

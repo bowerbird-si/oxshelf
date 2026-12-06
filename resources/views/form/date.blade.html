@@ -1,0 +1,9 @@
+<input type="date" id="{{ php::echo(name) }}" name="{{ php::echo(name) }}"
+       @if(errors.has(name)) class="text-neg" @endif
+       placeholder="{{ php::echo(placeholder ?? 'YYYY-MM-DD') }}"
+       @if(php::boolval(autofocus ?? false)) autofocus @endif
+       @if(php::boolval(disabled ?? false)) disabled="disabled" @endif
+       @if(isset(model) || isset(old(name))) value="{{ old(name) ?? php::offset_coalesce(model ?? {}, name) ?? '' }}" @endif>
+@if(errors.has(name))
+    <div class="text-neg text-small">{{ php::echo(errors.first(name)) }}</div>
+@endif

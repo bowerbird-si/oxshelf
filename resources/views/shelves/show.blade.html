@@ -1,0 +1,75 @@
+@extends('layouts.tri')
+
+@push('social-meta')
+    <meta property="og:description" content="{{ php::echo(limit(shelf.description ?? '', 100, '...')) }}">
+    @if(php::boolval(isset(shelf.cover_url)))
+        <meta property="og:image" content="{{ php::echo(shelf.cover_url) }}">
+    @endif
+@endpush
+
+@include('entities.body-tag-classes', { entity: shelf })
+
+@section('body')
+
+    <div class="mb-s print-hidden">
+        @include('entities.breadcrumbs', { crumbs: [shelf] })
+    </div>
+
+    <main class="card content-wrap">
+
+        <div class="flex-container-row wrap v-center">
+            <h1 class="flex fit-content break-text">{{ php::echo(shelf.name) }}</h1>
+            <div class="flex"></div>
+            <div class="flex fit-content text-m-right my-m ml-m">
+                @include('common.sort', list_options.sort_control)
+            </div>
+        </div>
+
+        <div class="book-content">
+            <div class="text-muted break-text">{!! trusted_html(shelf.description_html ?? '') !!}</div>
+            @if(sorted_visible_shelf_books.len() > 0)
+                @if([view].contains_strict('list'))
+                    <div class="entity-list">
+                        @foreach(book in sorted_visible_shelf_books)
+                            @include('books.parts.list-item', { book })
+                        @endforeach
+                    </div>
+                @else
+                    <div class="grid third">
+                        @foreach(book in sorted_visible_shelf_books)
+                            @include('entities.grid-item', { entity: book })
+                        @endforeach
+                    </div>
+                @endif
+            @else
+                <div class="mt-xl">
+                    <hr>
+                    <p class="text-muted italic mt-xl mb-m">{{ php::echo(trans('entities.shelves_empty_contents')) }}</p>
+                    <div class="icon-list inline block">
+                        @if(php::boolval(user_can(context('permissions'), permission('BookCreateAll'))) && php::boolval(user_can(context('permissions'), permission('BookshelfUpdate'), shelf)))
+                            <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/create-book')) }}" class="icon-list-item text-book">
+                                <span class="icon">@icon('add')</span>
+                                <span>{{ php::echo(trans('entities.books_create')) }}</span>
+                            </a>
+                        @endif
+                        @if(php::boolval(user_can(context('permissions'), permission('BookshelfUpdate'), shelf)))
+                            <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/edit')) }}" class="icon-list-item text-bookshelf">
+                                <span class="icon">@icon('edit')</span>
+                                <span>{{ php::echo(trans('entities.shelves_edit_and_assign')) }}</span>
+                            </a>
+                        @endif
+                    </div>
+                </div>
+            @endif
+        </div>
+    </main>
+
+@stop
+
+@section('left')
+    @include('common.view-blocks', { location: 'shelves-show', position: 'left' })
+@stop
+
+@section('right')
+    @include('common.view-blocks', { location: 'shelves-show', position: 'right' })
+@stop

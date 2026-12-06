@@ -1,0 +1,15 @@
+@if(isset(page_nav) && page_nav.len() != 0)
+    <nav id="page-navigation" class="mb-xl" aria-label="{{ php::echo(trans('entities.pages_navigation')) }}">
+        <h5>{{ php::echo(trans('entities.pages_navigation')) }}</h5>
+        <div class="body">
+            <ul class="sidebar-page-nav menu">
+                @foreach(nav_item in page_nav)
+                    <li class="page-nav-item h{{ php::echo(php::offset_get(nav_item, 'level')) }}">
+                        <a href="{{ php::echo(php::offset_get(nav_item, 'link')) }}" class="text-limit-lines-1 block">{{ php::echo(php::offset_get(nav_item, 'text')) }}</a>
+                        <div class="link-background sidebar-page-nav-bullet"></div>
+                    </li>
+                @endforeach
+            </ul>
+        </div>
+    </nav>
+@endif

@@ -1,0 +1,7 @@
+
+
+@if(php::boolval(setting(context('settings'), 'app-custom-head')))
+<!-- Custom user content -->
+{!! theme(context('theme'), 'export_head') !!}
+<!-- End custom user content -->
+@endif

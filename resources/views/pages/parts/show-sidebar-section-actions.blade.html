@@ -1,0 +1,59 @@
+<div id="actions" class="actions mb-xl">
+    <h5>{{ php::echo(trans('common.actions')) }}</h5>
+
+    <div class="icon-list text-link">
+
+        {{--User Actions--}}
+        @if(php::boolval(user_can(context('permissions'), permission('PageUpdate'), page)))
+            <a href="{{ php::echo(entity_url(context('app_url'), page, '/edit')) }}" data-shortcut="edit" class="icon-list-item">
+                <span>@icon('edit')</span>
+                <span>{{ php::echo(trans('common.edit')) }}</span>
+            </a>
+        @endif
+        @if(user_can(context('permissions'), 'page-create-all') || user_can(context('permissions'), 'page-create-own') || user_can(context('permissions'), 'create:any:book') || user_can(context('permissions'), 'create:any:chapter'))
+            <a href="{{ php::echo(entity_url(context('app_url'), page, '/copy')) }}" data-shortcut="copy" class="icon-list-item">
+                <span>@icon('copy')</span>
+                <span>{{ php::echo(trans('common.copy')) }}</span>
+            </a>
+        @endif
+        @if(php::boolval(user_can(context('permissions'), permission('PageUpdate'), page)))
+            @if(php::boolval(user_can(context('permissions'), permission('PageDelete'), page)))
+                <a href="{{ php::echo(entity_url(context('app_url'), page, '/move')) }}" data-shortcut="move" class="icon-list-item">
+                    <span>@icon('folder')</span>
+                    <span>{{ php::echo(trans('common.move')) }}</span>
+                </a>
+            @endif
+        @endif
+        @if(php::boolval(user_can(context('permissions'), permission('RevisionViewAll'))))
+            <a href="{{ php::echo(entity_url(context('app_url'), page, '/revisions')) }}" data-shortcut="revisions" class="icon-list-item">
+                <span>@icon('history')</span>
+                <span>{{ php::echo(trans('entities.revisions')) }}</span>
+            </a>
+        @endif
+        @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), page)))
+            <a href="{{ php::echo(entity_url(context('app_url'), page, '/permissions')) }}" data-shortcut="permissions" class="icon-list-item">
+                <span>@icon('lock')</span>
+                <span>{{ php::echo(trans('entities.permissions')) }}</span>
+            </a>
+        @endif
+        @if(php::boolval(user_can(context('permissions'), permission('PageDelete'), page)))
+            <a href="{{ php::echo(entity_url(context('app_url'), page, '/delete')) }}" data-shortcut="delete" class="icon-list-item">
+                <span>@icon('delete')</span>
+                <span>{{ php::echo(trans('common.delete')) }}</span>
+            </a>
+        @endif
+
+        <hr class="primary-background"/>
+
+        @if(php::boolval(watch_options.can_watch) && !php::boolval(watch_options.is_watching))
+            @include('entities.watch-action', { entity: page })
+        @endif
+        @if(!php::boolval(current_user(context('user')).is_guest))
+            @include('entities.favourite-action', { entity: page })
+        @endif
+        @if(php::boolval(user_can(context('permissions'), permission('ContentExport'))))
+            @include('entities.export-menu', { entity: page })
+        @endif
+    </div>
+
+</div>

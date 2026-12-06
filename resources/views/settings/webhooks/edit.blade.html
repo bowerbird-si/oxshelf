@@ -1,0 +1,60 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+        @include('settings.parts.navbar', { selected: 'webhooks' })
+
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('settings.webhooks_edit')) }}</h1>
+
+
+            <div class="setting-list">
+            <div class="grid half">
+                <div>
+                    <label class="setting-list-label">{{ php::echo(trans('settings.webhooks_status')) }}</label>
+                    <p class="mb-none">
+                        @if(php::boolval(webhook.last_called_at))
+                            <span title="{{ php::echo(webhook.last_called_at_absolute) }}">{{ php::echo(trans('settings.webhooks_last_called')) }} {{  php::echo(webhook.last_called_at_relative) }}</span>
+                        @else
+                            <span>{{ php::echo(trans('settings.webhooks_last_called')) }} {{ php::echo(trans('common.never')) }}</span>
+                        @endif
+                        <br>
+                        @if(php::boolval(webhook.last_errored_at))
+                            <span title="{{ php::echo(webhook.last_errored_at_absolute) }}">{{ php::echo(trans('settings.webhooks_last_errored')) }} {{  php::echo(webhook.last_errored_at_relative) }}</span>
+                        @else
+                            <span>{{ php::echo(trans('settings.webhooks_last_errored')) }} {{ php::echo(trans('common.never')) }}</span>
+                        @endif
+                    </p>
+                </div>
+                <div class="text-muted">
+                    <br>
+                    @if(php::boolval(webhook.last_error))
+                        {{ php::echo(trans('settings.webhooks_last_error_message')) }} <br>
+                        <span class="text-warn text-small">{{ php::echo(webhook.last_error) }}</span>
+                    @endif
+                </div>
+            </div>
+            </div>
+
+
+            <hr>
+
+            <form action="{{ php::echo(entity_url(context('app_url'), webhook)) }}" method="POST">
+                {!! csrf_field() !!}
+                {!! method_field('PUT') !!}
+                @include('settings.webhooks.parts.form', { model: webhook, title: trans('settings.webhooks_edit') })
+
+                <div class="form-group text-right">
+                    <a href="{{ php::echo(url(context('app_url'), "/settings/webhooks")) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <a href="{{ php::echo(entity_url(context('app_url'), webhook, '/delete')) }}" class="button outline">{{ php::echo(trans('settings.webhooks_delete')) }}</a>
+                    <button type="submit" class="button">{{ php::echo(trans('settings.webhooks_save')) }}</button>
+                </div>
+
+            </form>
+        </div>
+
+        @include('settings.webhooks.parts.format-example')
+    </div>
+
+@stop

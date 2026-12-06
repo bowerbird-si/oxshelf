@@ -1,0 +1,34 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: book, [entity_url(context('app_url'), book, '/copy')]: { text: trans('entities.books_copy'), icon: 'copy' } } })
+        </div>
+
+        <div class="card content-wrap auto-height">
+
+            <h1 class="list-heading">{{ php::echo(trans('entities.books_copy')) }}</h1>
+
+            <form action="{{ php::echo(entity_url(context('app_url'), book, '/copy')) }}" method="POST">
+                {!! csrf_field() !!}
+
+                <div class="form-group title-input">
+                    <label for="name">{{ php::echo(trans('common.name')) }}</label>
+                    @include('form.text', { name: 'name' })
+                </div>
+
+                @include('entities.copy-considerations')
+
+                <div class="form-group text-right">
+                    <a href="{{ php::echo(entity_url(context('app_url'), book)) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <button type="submit" class="button">{{ php::echo(trans('entities.books_copy')) }}</button>
+                </div>
+            </form>
+
+        </div>
+    </div>
+
+@stop

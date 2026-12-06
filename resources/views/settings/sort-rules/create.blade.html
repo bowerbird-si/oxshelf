@@ -1,0 +1,24 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        @include('settings.parts.navbar', { selected: 'settings' })
+
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('settings.sort_rule_create')) }}</h1>
+
+            <form action="{{ php::echo(url(context('app_url'), "/settings/sorting/rules")) }}" method="POST">
+                {!! csrf_field() !!}
+                @include('settings.sort-rules.parts.form', { model: None })
+
+                <div class="form-group text-right">
+                    <a href="{{ php::echo(url(context('app_url'), "/settings/sorting")) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <button type="submit" class="button">{{ php::echo(trans('common.save')) }}</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+@stop

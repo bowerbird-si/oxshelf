@@ -1,0 +1,62 @@
+@extends('users.account.layout')
+
+@section('main')
+    <section class="card content-wrap auto-height">
+        <form action="{{ php::echo(url(context('app_url'), '/my-account/notifications')) }}" method="post">
+            {!! method_field('put') !!}
+            {!! csrf_field() !!}
+
+            <h1 class="list-heading">{{ php::echo(trans('preferences.notifications')) }}</h1>
+            <p class="text-small text-muted">{{ php::echo(trans('preferences.notifications_desc')) }}</p>
+
+            <div class="flex-container-row wrap justify-space-between pb-m">
+                <div class="toggle-switch-list min-width-l">
+                    <div>
+                        @include('form.toggle-switch', { name: 'preferences[own-page-changes]', value: preferences.notify_on_own_page_changes, label: trans('preferences.notifications_opt_own_page_changes') })
+                    </div>
+                    @if (!php::boolval(setting(context('settings'), 'app-disable-comments')))
+                        <div>
+                            @include('form.toggle-switch', { name: 'preferences[own-page-comments]', value: preferences.notify_on_own_page_comments, label: trans('preferences.notifications_opt_own_page_comments') })
+                        </div>
+                        <div>
+                            @include('form.toggle-switch', { name: 'preferences[comment-replies]', value: preferences.notify_on_comment_replies, label: trans('preferences.notifications_opt_comment_replies') })
+                        </div>
+                        <div>
+                            @include('form.toggle-switch', { name: 'preferences[comment-mentions]', value: preferences.notify_on_comment_mentions, label: trans('preferences.notifications_opt_comment_mentions') })
+                        </div>
+                    @endif
+                </div>
+
+                <div class="mt-auto">
+                    <button class="button">{{ php::echo(trans('preferences.notifications_save')) }}</button>
+                </div>
+            </div>
+
+        </form>
+    </section>
+
+    <section class="card content-wrap auto-height">
+        <h2 class="list-heading">{{ php::echo(trans('preferences.notifications_watched')) }}</h2>
+        <p class="text-small text-muted">{{ php::echo(trans('preferences.notifications_watched_desc')) }}</p>
+
+        @if(is_empty(watches))
+            <p class="text-muted italic">{{ php::echo(trans('common.no_items')) }}</p>
+        @else
+            <div class="item-list">
+                @foreach(watch in watches)
+                    <div class="flex-container-row justify-space-between item-list-row items-center wrap px-m py-s">
+                        <div class="py-xs px-s min-width-m">
+                            @include('entities.icon-link', { entity: watch.watchable })
+                        </div>
+                        <div class="py-xs min-width-m text-m-right px-m">
+                            @icon('watch' + (if php::boolval(watch.ignoring) { '-ignore' } else { '' }))
+                            {{ php::echo(trans(format('entities.watch_title_{}', php::strval(watch.level_name)))) }}
+                        </div>
+                    </div>
+                @endforeach
+            </div>
+        @endif
+
+        <div class="my-m">@include('common.pagination', { pagination: watches_pagination ?? {} })</div>
+    </section>
+@stop

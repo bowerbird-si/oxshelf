@@ -1,0 +1,11 @@
+{{--
+$name
+$label
+$errors?
+$model?
+--}}
+@include('form.custom-checkbox', { name, label, value: 'true', checked: php::boolval(old(name)) || (!context('has_old_input') && php::boolval(php::offset_coalesce(model ?? {}, name))) })
+
+@if(errors.has(name))
+    <div class="text-neg text-small">{{ php::echo(errors.first(name)) }}</div>
+@endif

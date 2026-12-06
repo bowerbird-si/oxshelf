@@ -1,0 +1,69 @@
+@extends('settings.layout')
+
+@section('card')
+    <h1 id="registration" class="list-heading">{{ php::echo(trans('settings.reg_settings')) }}</h1>
+    <form action="{{ php::echo(url(context('app_url'), "/settings/registration")) }}" method="POST">
+        {!! csrf_field() !!}
+        <input type="hidden" name="section" value="registration">
+
+        <div class="setting-list">
+            <div class="grid half gap-xl">
+                <div>
+                    <label class="setting-list-label">{{ php::echo(trans('settings.reg_enable')) }}</label>
+                    <p class="small">{!! trusted_html(trans('settings.reg_enable_desc')) !!}</p>
+                </div>
+                <div>
+                    @include('form.toggle-switch', { name: 'setting-registration-enabled', value: setting(context('settings'), 'registration-enabled'), label: trans('settings.reg_enable_toggle') })
+
+                    @if((|_oxblade_needle, _oxblade_input| _oxblade_input.contains(|_oxblade_item| php::loose_eq(_oxblade_needle, _oxblade_item)))(config(context('config'), 'auth.method'), ['ldap', 'saml2', 'oidc']))
+                        <div class="text-warn text-small mb-l">{{ php::echo(trans('settings.reg_enable_external_warning')) }}</div>
+                    @endif
+
+                    <label for="setting-registration-role">{{ php::echo(trans('settings.reg_default_role')) }}</label>
+                    <select id="setting-registration-role" name="setting-registration-role"
+                            @if(errors.has('setting-registration-role')) class="neg" @endif>
+                        <option value="0" @if(php::intval(setting(context('settings'), 'registration-role', '0')) == 0) selected @endif>
+                            -- {{ php::echo(trans('common.none')) }} --
+                        </option>
+                        @foreach(role in roles ?? [])
+                            <option value="{{php::echo(role.id)}}"
+                                    data-system-role-name="{{ php::echo(role.system_name ?? '') }}"
+                                    @if([php::intval(setting(context('settings'), 'registration-role', '0'))].contains_strict(role.id)) selected @endif
+                            >
+                                {{ php::echo(role.display_name) }}
+                            </option>
+                        @endforeach
+                    </select>
+                </div>
+            </div>
+
+            <div class="grid half gap-xl">
+                <div>
+                    <label for="setting-registration-restrict"
+                           class="setting-list-label">{{ php::echo(trans('settings.reg_confirm_restrict_domain')) }}</label>
+                    <p class="small">{!! trusted_html(trans('settings.reg_confirm_restrict_domain_desc')) !!}</p>
+                </div>
+                <div class="pt-xs">
+                    <input type="text" id="setting-registration-restrict" name="setting-registration-restrict"
+                           placeholder="{{ php::echo(trans('settings.reg_confirm_restrict_domain_placeholder')) }}"
+                           value="{{ php::echo(setting(context('settings'), 'registration-restrict', '')) }}">
+                </div>
+            </div>
+
+            <div class="grid half gap-xl">
+                <div>
+                    <label class="setting-list-label">{{ php::echo(trans('settings.reg_email_confirmation')) }}</label>
+                    <p class="small">{{ php::echo(trans('settings.reg_confirm_email_desc')) }}</p>
+                </div>
+                <div>
+                    @include('form.toggle-switch', { name: 'setting-registration-confirmation', value: setting(context('settings'), 'registration-confirmation'), label: trans('settings.reg_email_confirmation_toggle') })
+                </div>
+            </div>
+
+        </div>
+
+        <div class="form-group text-right">
+            <button type="submit" class="button">{{ php::echo(trans('settings.settings_save')) }}</button>
+        </div>
+    </form>
+@endsection

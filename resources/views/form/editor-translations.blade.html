@@ -1,0 +1,9 @@
+@code
+    let mut merged_text = {};
+    for (key, english) in editor_strings {
+        merged_text[english] = trans(format('editor.{}', key));
+    }
+@endcode
+<script nonce="{{ php::echo(csp_nonce) }}">
+    window.editor_translations = @json(merged_text);
+</script>

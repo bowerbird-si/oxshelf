@@ -1,0 +1,11 @@
+@if(entities.len() > 0)
+    <div class="entity-list {{ php::echo(style ?? '') }}">
+        @foreach((index, entity) in entities)
+            @include('entities.list-item', { entity, show_path: show_path ?? false, show_tags: show_tags ?? false })
+        @endforeach
+    </div>
+@else
+    <p class="text-muted empty-text pb-l mb-none">
+        {{ php::echo(empty_text ?? trans('common.no_items')) }}
+    </p>
+@endif

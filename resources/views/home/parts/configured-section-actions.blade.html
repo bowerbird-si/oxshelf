@@ -1,0 +1,36 @@
+{{--
+$homeView - string - The type of home view being used
+$view - string - Configured view type from parent (for books/shelves list/grid view)
+--}}
+<div class="actions mb-xl">
+    <h5>{{ php::echo(trans('common.actions')) }}</h5>
+    <div class="icon-list text-link">
+        @if([home_view].contains_strict('books'))
+            @if(php::boolval(user_can(context('permissions'), permission('BookCreateAll'))))
+                <a href="{{ php::echo(url(context('app_url'), "/create-book")) }}" class="icon-list-item">
+                    <span>@icon('add')</span>
+                    <span>{{ php::echo(trans('entities.books_create')) }}</span>
+                </a>
+            @endif
+            @include('entities.view-toggle', { view, type: 'books' })
+            <a href="{{ php::echo(url(context('app_url'), '/tags')) }}" class="icon-list-item">
+                <span>@icon('tag')</span>
+                <span>{{ php::echo(trans('entities.tags_view_tags')) }}</span>
+            </a>
+        @elseif ([home_view].contains_strict('bookshelves'))
+            @if(php::boolval(user_can(context('permissions'), permission('BookshelfCreateAll'))))
+                <a href="{{ php::echo(url(context('app_url'), "/create-shelf")) }}" class="icon-list-item">
+                    <span>@icon('add')</span>
+                    <span>{{ php::echo(trans('entities.shelves_new_action')) }}</span>
+                </a>
+            @endif
+            @include('entities.view-toggle', { view, type: 'bookshelves' })
+            <a href="{{ php::echo(url(context('app_url'), '/tags')) }}" class="icon-list-item">
+                <span>@icon('tag')</span>
+                <span>{{ php::echo(trans('entities.tags_view_tags')) }}</span>
+            </a>
+        @endif
+        @include('home.parts.expand-toggle', { classes: 'text-link', target: '.entity-list.compact .entity-item-snippet', key: 'home-details' })
+        @include('common.dark-mode-toggle', { classes: 'icon-list-item text-link' })
+    </div>
+</div>

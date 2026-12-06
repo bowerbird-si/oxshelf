@@ -1,0 +1,26 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: book, [entity_url(context('app_url'), book, '/delete')]: { text: trans('entities.books_delete'), icon: 'delete' } } })
+        </div>
+
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('entities.books_delete')) }}</h1>
+            <p>{{ php::echo(trans('entities.books_delete_explain', { bookName: book.name })) }}</p>
+            <p class="text-neg"><strong>{{ php::echo(trans('entities.books_delete_confirmation')) }}</strong></p>
+
+            <form action="{{php::echo(entity_url(context('app_url'), book))}}" method="POST" class="text-right">
+                {!! csrf_field() !!}
+                <input type="hidden" name="_method" value="DELETE">
+                <a href="{{php::echo(entity_url(context('app_url'), book))}}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                <button type="submit" class="button">{{ php::echo(trans('common.confirm')) }}</button>
+            </form>
+        </div>
+
+    </div>
+
+@stop

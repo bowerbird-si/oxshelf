@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="{{ php::echo(if isset(locale) { locale.html_lang } else { config(context('config'), 'app.default_locale') }) }}"
+      dir="{{ php::echo(if isset(locale) { locale.html_direction } else { 'auto' }) }}"
+      class="{{ if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { 'dark-mode ' } else { '' } }}">
+<head>
+    <title>{{ if isset(page_title) { format('{} | ', php::strval(page_title)) } else { '' } }}{{ php::echo(setting(context('settings'), 'app-name')) }}</title>
+
+    <!-- Meta -->
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <meta name="token" content="{{ php::echo(csrf_token()) }}">
+    <meta name="base-url" content="{{ php::echo(url(context('app_url'), '/')) }}">
+    <meta name="theme-color" content="{{php::echo(if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { setting(context('settings'), 'app-color-dark') } else { setting(context('settings'), 'app-color') })}}"/>
+
+    <!-- Social Cards Meta -->
+    <meta property="og:title" content="{{ if isset(page_title) { format('{} | ', php::strval(page_title)) } else { '' } }}{{ php::echo(setting(context('settings'), 'app-name')) }}">
+    <meta property="og:url" content="{{ php::echo(context('current_url')) }}">
+    @stack('social-meta')
+
+    <!-- Styles -->
+    <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/styles.css')) }}">
+
+    <!-- Icons -->
+    <link rel="icon" type="image/png" sizes="256x256" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon.png') })(setting(context('settings'), 'app-icon'))) }}">
+    <link rel="icon" type="image/png" sizes="180x180" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-180.png') })(setting(context('settings'), 'app-icon-180'))) }}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-180.png') })(setting(context('settings'), 'app-icon-180'))) }}">
+    <link rel="icon" type="image/png" sizes="128x128" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-128.png') })(setting(context('settings'), 'app-icon-128'))) }}">
+    <link rel="icon" type="image/png" sizes="64x64" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-64.png') })(setting(context('settings'), 'app-icon-64'))) }}">
+    <link rel="icon" type="image/png" sizes="32x32" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { _oxblade_candidate } else { url(context('app_url'), '/icon-32.png') })(setting(context('settings'), 'app-icon-32'))) }}">
+
+    <!-- PWA -->
+    <link rel="manifest" href="{{ php::echo(url(context('app_url'), '/manifest.json')) }}" crossorigin="use-credentials">
+    <meta name="mobile-web-app-capable" content="yes">
+
+    <!-- OpenSearch -->
+    <link rel="search" type="application/opensearchdescription+xml" title="{{ php::echo(setting(context('settings'), 'app-name')) }}" href="{{ php::echo(url(context('app_url'), '/opensearch.xml')) }}">
+
+    <!-- Custom Styles & Head Content -->
+    @include('layouts.parts.custom-styles')
+    @include('layouts.parts.custom-head')
+
+    @stack('head')
+
+    <!-- Translations for JS -->
+    @stack('translations')
+</head>
+<body
+    @if(php::boolval(preference(context('preferences'), 'ui-shortcuts-enabled', false)))
+        component="shortcuts"
+        option:shortcuts:key-map="{{ json(setting(context('preferences'), 'shortcut-key-map', {})) }}"
+    @endif
+      class="@stack('body-class')">
+
+    @include('layouts.parts.base-body-start')
+    @include('layouts.parts.skip-to-content')
+    @include('layouts.parts.notifications')
+    @include('layouts.parts.header')
+
+    <div id="content" components="@yield('content-components')" class="block">
+        @yield('content')
+    </div>
+
+    @include('layouts.parts.footer')
+    @include('layouts.parts.back-to-top')
+
+    @if(php::boolval(csp_nonce ?? false))
+        <script src="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/app.js')) }}" type="module" nonce="{{ php::echo(csp_nonce) }}"></script>
+    @endif
+    @stack('body-end')
+
+    @include('layouts.parts.base-body-end')
+</body>
+</html>

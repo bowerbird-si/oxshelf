@@ -1,0 +1,15 @@
+
+<select id="{{ php::echo(name) }}" name="{{ php::echo(name) }}">
+    @foreach(option in options)
+        <option value="{{php::echo(option.id)}}"
+                @if(errors.has(name)) class="text-neg" @endif
+                @if(isset(model) || php::boolval(old(name))) @if(php::boolval(old(name)) && [old(name)].contains_strict(option.id)) selected @elseif(isset(model) && [model.role.id].contains_strict(option.id)) selected @endif @endif
+                >
+            {{ php::echo(option.display_name) }}
+        </option>
+    @endforeach
+</select>
+
+@if(errors.has(name))
+    <div class="text-neg text-small">{{ php::echo(errors.first(name)) }}</div>
+@endif

@@ -1,0 +1,31 @@
+<nav id="book-tree"
+     class="book-tree mb-xl"
+     aria-label="{{ php::echo(trans('entities.books_navigation')) }}">
+
+    <h5>{{ php::echo(trans('entities.books_navigation')) }}</h5>
+
+    <ul class="sidebar-page-list mt-xs menu entity-list">
+        @if (php::boolval(user_can(context('permissions'), permission('BookView'), book)))
+            <li class="list-item-book book">
+                @include('entities.list-item-basic', { entity: book, classes: if php::boolval(matches(current, book)) { 'selected' } else { '' } })
+            </li>
+        @endif
+
+        @foreach(book_child in book_tree)
+            <li class="list-item-{{ php::echo(book_child.type) }} {{ php::echo(book_child.type) }} {{ if php::boolval([book_child.type].contains_strict('page')) && php::boolval(book_child.draft) { 'draft' } else { '' } }}">
+                @include('entities.list-item-basic', { entity: book_child, classes: if php::boolval(matches(current, book_child)) { 'selected' } else { '' } })
+
+                @if(php::boolval([book_child.type].contains_strict('chapter')) && book_child.visible_pages.len() > 0)
+                    <div class="entity-list-item no-hover">
+                        <span role="presentation" class="icon text-chapter"></span>
+                        <div class="content">
+                            @include('chapters.parts.child-menu', { chapter: book_child, current, is_open: matches_or_contains(book_child, current) })
+                        </div>
+                    </div>
+
+                @endif
+
+            </li>
+        @endforeach
+    </ul>
+</nav>

@@ -1,0 +1,23 @@
+@if(php::boolval(pagination.links ?? []))
+    <ul class="pagination">
+        @if(isset(pagination.previous))
+            <li><a href="{{ url(context('app_url'), pagination.previous) }}" rel="prev">&laquo;</a></li>
+        @else
+            <li class="disabled"><span>&laquo;</span></li>
+        @endif
+        @foreach(link in pagination.links)
+            @if(link.active ?? false)
+                <li class="active primary-background"><span>{{ link.label }}</span></li>
+            @elseif(isset(link.url))
+                <li><a href="{{ url(context('app_url'), link.url) }}">{{ link.label }}</a></li>
+            @else
+                <li class="disabled"><span>{{ link.label }}</span></li>
+            @endif
+        @endforeach
+        @if(isset(pagination.next))
+            <li><a href="{{ url(context('app_url'), pagination.next) }}" rel="next">&raquo;</a></li>
+        @else
+            <li class="disabled"><span>&raquo;</span></li>
+        @endif
+    </ul>
+@endif

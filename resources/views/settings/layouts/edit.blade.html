@@ -1,0 +1,71 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container medium my-xl">
+
+        <div class="grid gap-xxl right-focus">
+
+            <div>
+                <div class="mb-l">
+                    <a href="{{ php::echo(url(context('app_url'), '/my-account/interface')) }}" class="text-link">@icon('back') {{ php::echo(trans('preferences.layout_edit_back_to_preferences')) }}</a>
+                </div>
+                <h5>{{ php::echo(trans('preferences.layout_edit_layouts')) }}</h5>
+                <nav class="active-link-list in-sidebar">
+                    @foreach((location_opt_key, location_opt_name) in named_locations)
+                        <a href="{{ php::echo(url(context('app_url'), format('/layouts/{}', php::strval(location_opt_key)))) }}" class="{{ if [location_opt_key].contains_strict(location) { 'active' } else { '' } }}">{{ php::echo(location_opt_name) }}</a>
+                    @endforeach
+                </nav>
+            </div>
+
+            <div>
+                <div class="card content-wrap auto-height">
+                    <div class="flex-container-row justify-space-between items-center">
+                        <h1 class="list-heading">{{ php::echo(trans('preferences.layout_edit')) }}</h1>
+                        <span class="text-muted text-bigger">{{ php::echo(location_name) }}</span>
+                    </div>
+
+                    <p class="small text-muted">{{ php::echo(trans('preferences.layout_edit_desc')) }}</p>
+                    @if(!(php::offset_isset(blocks ?? None, 'center')))
+                        <p class="small text-muted">
+                            {{ php::echo(trans('preferences.layout_edit_column_hint')) }}
+                        </p>
+                    @endif
+
+                    <form component="layout-editor" action="{{ php::echo(url(context('app_url'), format('layouts/{}', php::strval(location)))) }}" method="POST">
+                        {!! method_field('PUT') !!}
+                        {!! csrf_field() !!}
+
+                        <input refs="layout-editor@input" type="hidden" name="layout" value="">
+
+                        <div class="flex-container-row gap-m mb-m wrap">
+                            @include('settings.layouts.parts.block-column', { column_blocks: php::offset_coalesce(blocks ?? None, 'left') ?? [], label: trans('preferences.layout_edit_left'), id: 'left' })
+                            @if(php::offset_isset(blocks ?? None, 'center'))
+                                @include('settings.layouts.parts.block-column', { column_blocks: php::offset_coalesce(blocks ?? None, 'center') ?? [], label: trans('preferences.layout_edit_center'), id: 'center' })
+                            @endif
+                            @include('settings.layouts.parts.block-column', { column_blocks: php::offset_coalesce(blocks ?? None, 'right') ?? [], label: trans('preferences.layout_edit_right'), id: 'right' })
+                        </div>
+
+                        <div class="mb-l">
+                            @include('settings.layouts.parts.block-column', { column_blocks: php::offset_coalesce(blocks ?? None, 'unused') ?? [], label: trans('preferences.layout_edit_unused'), id: 'unused' })
+                        </div>
+
+                        <div class="form-group text-right">
+                            <a href="{{ php::echo(url(context('app_url'), '/my-account/interface')) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                            <button type="submit" form="layout-reset-form" class="button outline">{{ php::echo(trans('preferences.layout_edit_reset_to_defaults')) }}</button>
+                            <button type="submit" class="button">{{ php::echo(trans('preferences.layout_edit_save')) }}</button>
+                        </div>
+                    </form>
+
+                    <form id="layout-reset-form" action="{{ php::echo(url(context('app_url'), format('/layouts/{}/reset', php::strval(location)))) }}" method="POST">
+                        {!! csrf_field() !!}
+                        {!! method_field('PUT') !!}
+                    </form>
+                </div>
+            </div>
+
+        </div>
+
+    </div>
+
+@stop

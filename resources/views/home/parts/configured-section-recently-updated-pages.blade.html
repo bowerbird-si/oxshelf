@@ -1,0 +1,10 @@
+{{--
+$recentlyUpdatedPages - array
+--}}
+<div class="mb-xl">
+    <h5>{{ php::echo(trans('entities.recently_updated_pages')) }}</h5>
+    <div id="recently-updated-pages">
+        @include('entities.list', { entities: recently_updated_pages, style: 'compact', empty_text: trans('entities.no_pages_recently_updated') })
+    </div>
+    <a href="{{ php::echo(url(context('app_url'), '/pages/recently-updated'))  }}" class="text-muted block py-xs">{{ php::echo(trans('common.view_all')) }}</a>
+</div>

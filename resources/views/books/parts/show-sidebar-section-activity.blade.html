@@ -1,0 +1,6 @@
+@if(activity.len() > 0)
+    <div id="recent-activity" class="mb-xl">
+        <h5>{{ php::echo(trans('entities.recent_activity')) }}</h5>
+        @include('common.activity-list', { activity })
+    </div>
+@endif

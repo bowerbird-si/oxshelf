@@ -1,0 +1,43 @@
+<div id="actions" class="actions mb-xl">
+    <h5>{{ php::echo(trans('common.actions')) }}</h5>
+    <div class="icon-list text-link">
+
+        @if(php::boolval(user_can(context('permissions'), permission('BookCreateAll'))) && php::boolval(user_can(context('permissions'), permission('BookshelfUpdate'), shelf)))
+            <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/create-book')) }}" data-shortcut="new" class="icon-list-item">
+                <span class="icon">@icon('add')</span>
+                <span>{{ php::echo(trans('entities.books_new_action')) }}</span>
+            </a>
+        @endif
+
+        @include('entities.view-toggle', { view, type: 'bookshelf' })
+
+        <hr class="primary-background">
+
+        @if(php::boolval(user_can(context('permissions'), permission('BookshelfUpdate'), shelf)))
+            <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/edit')) }}" data-shortcut="edit" class="icon-list-item">
+                <span>@icon('edit')</span>
+                <span>{{ php::echo(trans('common.edit')) }}</span>
+            </a>
+        @endif
+
+        @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), shelf)))
+            <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/permissions')) }}" data-shortcut="permissions" class="icon-list-item">
+                <span>@icon('lock')</span>
+                <span>{{ php::echo(trans('entities.permissions')) }}</span>
+            </a>
+        @endif
+
+        @if(php::boolval(user_can(context('permissions'), permission('BookshelfDelete'), shelf)))
+            <a href="{{ php::echo(entity_url(context('app_url'), shelf, '/delete')) }}" data-shortcut="delete" class="icon-list-item">
+                <span>@icon('delete')</span>
+                <span>{{ php::echo(trans('common.delete')) }}</span>
+            </a>
+        @endif
+
+        @if(!php::boolval(current_user(context('user')).is_guest))
+            <hr class="primary-background">
+            @include('entities.favourite-action', { entity: shelf })
+        @endif
+
+    </div>
+</div>

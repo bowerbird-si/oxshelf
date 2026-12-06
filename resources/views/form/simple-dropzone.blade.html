@@ -1,0 +1,21 @@
+{{--
+@url - URL to upload to.
+@placeholder - Placeholder text
+@successMessage
+--}}
+<div component="dropzone"
+     option:dropzone:url="{{ php::echo(url) }}"
+     option:dropzone:success-message="{{ php::echo(success_message) }}"
+     option:dropzone:error-message="{{ php::echo(trans('errors.attachment_upload_error')) }}"
+     option:dropzone:upload-limit="{{ php::echo(config(context('config'), 'app.upload_limit')) }}"
+     option:dropzone:upload-limit-message="{{ php::echo(trans('errors.server_upload_limit')) }}"
+     option:dropzone:zone-text="{{ php::echo(trans('entities.attachments_dropzone')) }}"
+     option:dropzone:file-accept="*"
+     class="relative">
+    <div refs="dropzone@status-area"></div>
+    <button type="button"
+            refs="dropzone@select-button dropzone@drop-target"
+            class="dropzone-landing-area text-center">
+        {{ php::echo(placeholder) }}
+    </button>
+</div>

@@ -1,0 +1,21 @@
+<a href="{{ php::echo(entity_url(context('app_url'), shelf)) }}" class="shelf entity-list-item" data-entity-type="bookshelf" data-entity-id="{{php::echo(shelf.id)}}">
+    <div class="entity-list-item-image bg-bookshelf @if(php::boolval(isset(shelf.cover_url))) has-image @endif" style="background-image: url('{{ css_url(context('app_url'), shelf.cover_url ?? '') }}')">
+        @icon('bookshelf')
+    </div>
+    <div class="content py-xs">
+        <h4 class="entity-list-item-name break-text">{{ php::echo(shelf.name) }}</h4>
+        <div class="entity-item-snippet">
+            <p class="text-muted break-text mb-none">{{ php::echo(shelf.excerpt ?? '') }}</p>
+        </div>
+    </div>
+</a>
+<div class="entity-shelf-books grid third gap-y-xs entity-list-item-children">
+    @foreach(book in shelf.visible_books ?? [])
+        <div>
+            <a href="{{ php::echo(entity_url(context('app_url'), book, format('?shelf={}', php::strval(shelf.id)))) }}" class="entity-chip text-book">
+                @icon('book')
+                {{ php::echo(book.name) }}
+            </a>
+        </div>
+    @endforeach
+</div>

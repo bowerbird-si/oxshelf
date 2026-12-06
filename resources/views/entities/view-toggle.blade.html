@@ -1,0 +1,19 @@
+<div>
+    <form action="{{ php::echo(url(context('app_url'), format('/preferences/change-view/{}', php::strval(type)))) }}" method="POST" class="inline">
+        {!! csrf_field() !!}
+        {!! method_field('patch') !!}
+        <input type="hidden" name="_return" value="{{ php::echo(context('current_url')) }}">
+
+        @if ([view].contains_strict('list'))
+            <button type="submit" name="view" value="grid" class="icon-list-item text-link">
+                <span class="icon">@icon('grid')</span>
+                <span>{{ php::echo(trans('common.grid_view')) }}</span>
+            </button>
+        @else
+            <button type="submit" name="view" value="list" class="icon-list-item text-link">
+                <span class="icon">@icon('list')</span>
+                <span>{{ php::echo(trans('common.list_view')) }}</span>
+            </button>
+        @endif
+    </form>
+</div>

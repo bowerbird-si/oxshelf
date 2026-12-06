@@ -1,0 +1,35 @@
+@component('entities.list-item-basic', { entity, classes: format('{}{}', if php::boolval(locked ?? false) { 'disabled ' } else { '' }, php::strval(classes ?? '')) })
+
+<div class="entity-item-snippet">
+
+    @if(php::boolval(locked ?? false))
+        <div class="text-warn my-xxs bold">
+            @icon('lock'){{ php::echo(trans('entities.entity_select_lack_permission')) }}
+        </div>
+    @endif
+
+    @if(php::boolval(show_path ?? false))
+        @if(php::boolval(isset(entity.book)) && php::boolval(entity.book))
+            <span class="text-book">{{ php::echo(limit(entity.book.name, 42)) }}</span>
+            @if(php::boolval(isset(entity.chapter)) && php::boolval(entity.chapter))
+                <span class="text-muted entity-list-item-path-sep">@icon('chevron-right')</span> <span class="text-chapter">{{ php::echo(limit(entity.chapter.name, 42)) }}</span>
+            @endif
+        @endif
+    @endif
+
+    <p class="text-muted break-text">{{ php::echo(entity.preview_content ?? entity.excerpt) }}</p>
+</div>
+
+@if(php::boolval(show_tags ?? false) && entity.tags.len() > 0)
+    <div class="entity-item-tags mt-xs">
+        @include('entities.tag-list', { entity, linked: false })
+    </div>
+@endif
+
+@if(php::boolval(show_updated_by ?? false) && php::boolval(entity.updated_by_loaded) && php::boolval(entity.updated_by))
+    <small title="{{ php::echo(entity.updated_at_absolute) }}">
+        {!! trusted_html(trans('entities.meta_updated_name', { timeLength: e(entity.updated_at_relative), user: e(entity.updated_by.name) })) !!}
+    </small>
+@endif
+
+@endcomponent

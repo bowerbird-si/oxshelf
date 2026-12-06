@@ -1,0 +1,34 @@
+<div class="item-list-row flex-container-row items-center wrap">
+    <div class="flex py-s px-m min-width-s">
+        <strong>{{ php::echo(title) }}</strong> <br>
+        <a href="#" refs="permissions-table@toggle-row" class="text-small text-link">{{ php::echo(trans('common.toggle_all')) }}</a>
+    </div>
+    <div class="flex py-s px-m min-width-xxs">
+        <small class="hide-over-m bold">{{ php::echo(trans('common.create')) }}<br></small>
+        @let(create_all_aria = trans('settings.role_permission_aria', { action: trans('common.create'), resource: php::strtolower(title), value: trans('settings.role_all') }))
+        @include('settings.roles.parts.checkbox', { permission: format('{}-create-all', php::strval(permission_prefix)), label: '', aria_label: create_all_aria })
+        @if([permission_prefix].contains_strict('comment'))<sup class="text-muted">2</sup>@endif
+    </div>
+    <div class="flex py-s px-m min-width-xxs">
+        <small class="hide-over-m bold">{{ php::echo(trans('common.view')) }}<br></small>
+        <small class="faded">{{ php::echo(trans('settings.role_controlled_by_asset')) }}@if([permission_prefix].contains_strict('image'))<sup class="text-muted">1</sup>@endif</small>
+    </div>
+    <div class="flex py-s px-m min-width-xxs">
+        <small class="hide-over-m bold">{{ php::echo(trans('common.edit')) }}<br></small>
+        @let(edit_own_aria = trans('settings.role_permission_aria', { action: trans('common.edit'), resource: php::strtolower(title), value: trans('settings.role_own') }))
+        @include('settings.roles.parts.checkbox', { permission: format('{}-update-own', php::strval(permission_prefix)), label: trans('settings.role_own'), aria_label: edit_own_aria })
+        @if([permission_prefix].contains_strict('comment'))<sup class="text-muted">2</sup>@endif
+        <br>
+        @let(edit_all_aria = trans('settings.role_permission_aria', { action: trans('common.edit'), resource: php::strtolower(title), value: trans('settings.role_all') }))
+        @include('settings.roles.parts.checkbox', { permission: format('{}-update-all', php::strval(permission_prefix)), label: trans('settings.role_all'), aria_label: edit_all_aria })
+        @if([permission_prefix].contains_strict('comment'))<sup class="text-muted">2</sup>@endif
+    </div>
+    <div class="flex py-s px-m min-width-xxs">
+        <small class="hide-over-m bold">{{ php::echo(trans('common.delete')) }}<br></small>
+        @let(delete_own_aria = trans('settings.role_permission_aria', { action: trans('common.delete'), resource: php::strtolower(title), value: trans('settings.role_own') }))
+        @include('settings.roles.parts.checkbox', { permission: format('{}-delete-own', php::strval(permission_prefix)), label: trans('settings.role_own'), aria_label: delete_own_aria })
+        <br>
+        @let(delete_all_aria = trans('settings.role_permission_aria', { action: trans('common.delete'), resource: php::strtolower(title), value: trans('settings.role_all') }))
+        @include('settings.roles.parts.checkbox', { permission: format('{}-delete-all', php::strval(permission_prefix)), label: trans('settings.role_all'), aria_label: delete_all_aria })
+    </div>
+</div>

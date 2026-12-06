@@ -1,0 +1,11 @@
+@include('settings.recycle-bin.parts.entity-display-item', { entity })
+@if(php::boolval([entity.type].contains_strict('book')))
+    @foreach(chapter in entity.chapters)
+        @include('settings.recycle-bin.parts.entity-display-item', { entity: chapter })
+    @endforeach
+@endif
+@if(php::boolval([entity.type].contains_strict('book')) || php::boolval([entity.type].contains_strict('chapter')))
+    @foreach(page in entity.pages)
+        @include('settings.recycle-bin.parts.entity-display-item', { entity: page })
+    @endforeach
+@endif

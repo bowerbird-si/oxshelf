@@ -1,0 +1,30 @@
+@extends('layouts.simple')
+
+@section('body')
+    <div class="container medium">
+
+        <div class="grid gap-xxl right-focus my-xl">
+
+            <div>
+                <div class="sticky-top-m">
+                    <h5>{{ php::echo(trans('preferences.my_account')) }}</h5>
+                    <nav class="active-link-list in-sidebar">
+                        <a href="{{ php::echo(url(context('app_url'), '/my-account/profile')) }}" class="{{ if [category].contains_strict('profile') { 'active' } else { '' } }}">@icon('user') {{ php::echo(trans('preferences.profile')) }}</a>
+                        <a href="{{ php::echo(url(context('app_url'), '/my-account/auth')) }}" class="{{ if [category].contains_strict('auth') { 'active' } else { '' } }}">@icon('security') {{ php::echo(trans('preferences.auth')) }}</a>
+                        <a href="{{ php::echo(url(context('app_url'), '/my-account/interface')) }}" class="{{ if [category].contains_strict('interface') { 'active' } else { '' } }}">@icon('interface') {{ php::echo(trans('preferences.interface')) }}</a>
+                        <a href="{{ php::echo(url(context('app_url'), '/my-account/shortcuts')) }}" class="{{ if [category].contains_strict('shortcuts') { 'active' } else { '' } }}">@icon('shortcuts') {{ php::echo(trans('preferences.shortcuts_interface')) }}</a>
+                        @if(php::boolval(user_can(context('permissions'), permission('ReceiveNotifications'))))
+                            <a href="{{ php::echo(url(context('app_url'), '/my-account/notifications')) }}" class="{{ if [category].contains_strict('notifications') { 'active' } else { '' } }}">@icon('notifications') {{ php::echo(trans('preferences.notifications')) }}</a>
+                        @endif
+                    </nav>
+                </div>
+            </div>
+
+            <div>
+                @yield('main')
+            </div>
+
+        </div>
+
+    </div>
+@stop

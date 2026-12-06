@@ -1,0 +1,14 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: page.book, [1]: page.chapter, [2]: page, [entity_url(context('app_url'), page, '/references')]: { text: trans('entities.references'), icon: 'reference' } } })
+        </div>
+
+        @include('entities.references', { references })
+    </div>
+
+@stop

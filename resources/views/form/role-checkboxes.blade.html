@@ -1,0 +1,13 @@
+
+<div class="toggle-switch-list dual-column-content">
+    <input type="hidden" name="{{ php::echo(name) }}[0]" value="0">
+    @foreach(role in roles)
+        <div>
+            @include('form.custom-checkbox', { name: format('{}[{}]', php::strval(name), php::strval(role.id)), label: role.display_name, value: role.id, checked: php::boolval(old(format('{}.{}', php::strval(name), php::strval(role.id)))) || !php::boolval(old('name')) && isset(model) && php::boolval((model.role_ids ?? []).contains_strict(role.id)) })
+        </div>
+    @endforeach
+</div>
+
+@if(errors.has(name))
+    <div class="text-neg text-small">{{ php::echo(errors.first(name)) }}</div>
+@endif

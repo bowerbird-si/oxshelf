@@ -1,0 +1,34 @@
+@if(php::boolval(warning ?? ''))
+    <div class="image-manager-list-warning image-manager-warning px-m py-xs flex-container-row gap-xs items-center">
+        <div>@icon('warning')</div>
+        <div class="flex">{{ php::echo(warning) }}</div>
+    </div>
+@endif
+@foreach((index, image) in images)
+<div>
+    <button component="event-emit-select"
+         option:event-emit-select:name="image"
+         option:event-emit-select:data="{{ php::json_encode(image) }}"
+         class="image anim fadeIn text-link"
+         style="animation-delay: {{ format('{}ms', if index < 26 { index * 10 } else { 260 }) }};">
+        <img src="{{ php::echo(php::offset_coalesce(image.thumbs ?? None, 'gallery') ?? '') }}"
+             alt="{{ php::echo(image.name) }}"
+             role="none"
+             width="150"
+             height="150"
+             loading="lazy">
+        <div class="image-meta">
+            <span class="name">{{ php::echo(image.name) }}</span>
+            <span class="date">{{ php::echo(trans('components.image_uploaded', { uploadedDate: date(image.created_at).format('Y-m-d') })) }}</span>
+        </div>
+    </button>
+</div>
+@endforeach
+@if(images.len() == 0)
+    <p class="m-m text-bigger italic text-muted">{{ php::echo(trans('common.no_items')) }}</p>
+@endif
+@if(php::boolval(has_more))
+    <div class="load-more">
+        <button type="button" class="button small outline">{{ php::echo(trans('components.image_load_more')) }}</button>
+    </div>
+@endif

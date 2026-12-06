@@ -1,0 +1,31 @@
+[package]
+name = "oxshelf-views"
+description = "BookStack-compatible view rendering for OxShelf. Community package, not affiliated with Laravel."
+documentation = "https://docs.rs/oxshelf-views"
+readme = "README.md"
+keywords = ["oxshelf", "laravel"]
+categories = ["web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+oxblade.workspace = true
+oxblade-icons = { version = "0.1", default-features = false }
+oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

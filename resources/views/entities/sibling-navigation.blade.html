@@ -1,0 +1,28 @@
+<div id="sibling-navigation" class="grid half collapse-xs items-center mb-m px-m no-row-gap fade-in-when-active print-hidden">
+    <div>
+        @if(php::boolval(previous))
+            <a href="{{  php::echo(entity_url(context('app_url'), previous))  }}" data-shortcut="previous" class="outline-hover no-link-style block rounded">
+                <div class="px-m pt-xs text-muted">{{ php::echo(trans('common.previous')) }}</div>
+                <div class="inline-block">
+                    <div class="icon-list-item no-hover">
+                        <span class="text-{{ php::echo(previous.type) }} ">@icon(previous.type)</span>
+                        <span>{{ php::echo(limit(previous.name, 48)) }}</span>
+                    </div>
+                </div>
+            </a>
+        @endif
+    </div>
+    <div>
+        @if(php::boolval(next))
+            <a href="{{  php::echo(entity_url(context('app_url'), next))  }}" data-shortcut="next" class="outline-hover no-link-style block rounded text-xs-right">
+                <div class="px-m pt-xs text-muted text-xs-right">{{ php::echo(trans('common.next')) }}</div>
+                <div class="inline block">
+                    <div class="icon-list-item no-hover">
+                        <span class="text-{{ php::echo(next.type) }} ">@icon(next.type)</span>
+                        <span>{{ php::echo(limit(next.name, 48)) }}</span>
+                    </div>
+                </div>
+            </a>
+        @endif
+    </div>
+</div>

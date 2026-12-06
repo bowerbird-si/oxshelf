@@ -1,0 +1,139 @@
+use std::{fs::File, io, path::Path};
+
+/// An opened public file and the MIME type for its response.
+///
+/// ```no_run
+/// # fn example() -> std::io::Result<()> {
+/// let asset = oxshelf_views::resolve_public_asset("public", "dist/app.js")?;
+/// assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
+/// # Ok(())
+/// # }
+/// ```
+pub struct PublicAsset {
+    /// File handle for streaming the response.
+    ///
+    /// ```no_run
+    /// # fn example() -> std::io::Result<()> {
+    /// let asset = oxshelf_views::resolve_public_asset("public", "icon.png")?;
+    /// assert!(asset.file.metadata()?.is_file());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub file: File,
+    /// MIME type including a charset for textual assets.
+    ///
+    /// ```no_run
+    /// # fn example() -> std::io::Result<()> {
+    /// assert_eq!(oxshelf_views::resolve_public_asset("public", "icon.png")?.content_type, "image/png");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub content_type: &'static str,
+}
+
+pub(crate) fn invalid_path() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid asset path")
+}
+
+pub(crate) fn safe_parts(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+// Use descriptor-relative opens on Unix so a symlink swap cannot escape the tree.
+#[cfg(unix)]
+pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use std::{ffi::OsStr, path::Component};
+
+    if !safe_parts(relative) || root.as_os_str().is_empty() {
+        return Err(invalid_path());
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = openat(
+        CWD,
+        if root.is_absolute() { "/" } else { "." },
+        dir_flags,
+        Mode::empty(),
+    )?;
+    for component in root.components() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::ParentDir => OsStr::new(".."),
+            Component::RootDir | Component::CurDir => continue,
+            Component::Prefix(_) => return Err(invalid_path()),
+        };
+        directory = openat(&directory, name, dir_flags, Mode::empty())?;
+    }
+
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            let fd = openat(
+                &directory,
+                part,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let file = File::from(fd);
+            return file
+                .metadata()?
+                .is_file()
+                .then_some(file)
+                .ok_or_else(invalid_path);
+        }
+        directory = openat(&directory, part, dir_flags, Mode::empty())?;
+    }
+    Err(invalid_path())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
+    use std::fs;
+
+    if !safe_parts(relative) || !fs::symlink_metadata(root)?.is_dir() {
+        return Err(invalid_path());
+    }
+    let mut path = root.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)?;
+        if (parts.peek().is_some() && !metadata.is_dir()) || (parts.peek().is_none() && !metadata.is_file()) {
+            return Err(invalid_path());
+        }
+    }
+    File::open(path)
+}
+
+/// Opens a known public asset from an operator-managed, read-only deployment tree.
+/// Paths are unescaped and relative to the public root. Symlinks within the tree
+/// (including its root), unknown extensions and ambiguous paths are rejected.
+///
+/// ```
+/// assert!(oxshelf_views::resolve_public_asset("public", "../secret.js").is_err());
+/// ```
+pub fn resolve_public_asset(public_root: impl AsRef<Path>, rel_path: &str) -> io::Result<PublicAsset> {
+    let content_type = match Path::new(rel_path).extension().and_then(|ext| ext.to_str()) {
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("png") => "image/png",
+        Some("ico") => "image/vnd.microsoft.icon",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        Some("map") => "application/json",
+        _ => return Err(invalid_path()),
+    };
+    Ok(PublicAsset {
+        file: confined_file(public_root.as_ref(), rel_path)?,
+        content_type,
+    })
+}

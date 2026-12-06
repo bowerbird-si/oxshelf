@@ -1,0 +1,6 @@
+@if(shelves.len() > 0)
+    <div class="actions mb-xl">
+        <h5>{{ php::echo(trans('entities.shelves')) }}</h5>
+        @include('entities.list', { entities: shelves, style: 'compact' })
+    </div>
+@endif

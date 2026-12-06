@@ -1,0 +1,11 @@
+@let(type = entity.type)
+<a href="{{ php::echo(entity_url(context('app_url'), entity)) }}"
+   class="{{php::echo(type)}} {{if [type].contains_strict('page') && php::boolval(entity.draft) { 'draft' } else { '' }}} {{php::echo(classes ?? '')}} entity-list-item"
+   data-entity-type="{{php::echo(type)}}"
+   data-entity-id="{{php::echo(entity.id)}}">
+    <span role="presentation" class="icon text-{{php::echo(type)}}">@icon(type)</span>
+    <div class="content">
+            <h4 class="entity-list-item-name break-text">{{ php::echo(entity.preview_name ?? entity.name) }}</h4>
+            {{ php::echo(slot ?? '') }}
+    </div>
+</a>

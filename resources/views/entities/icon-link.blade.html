@@ -1,0 +1,7 @@
+<a href="{{ php::echo(entity_url(context('app_url'), entity)) }}" class="flex-container-row items-center">
+    <span role="presentation"
+          class="icon flex-none text-{{php::echo(entity.type)}}">@icon(entity.type)</span>
+    <div class="flex text-{{ php::echo(entity.type) }}">
+        {{ php::echo(entity.name) }}
+    </div>
+</a>

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="{{ php::echo(locale.html_lang) }}">
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>
+    <title>@yield('title')</title>
+
+    @if(php::boolval(csp_content ?? false))
+        <meta http-equiv="Content-Security-Policy" content="{{ php::echo(csp_content) }}">
+    @endif
+
+    @include('exports.parts.styles', { format, engine: engine ?? '' })
+    @include('exports.parts.custom-head')
+</head>
+<body class="export export-format-{{ php::echo(format) }} export-engine-{{ php::echo(engine ?? 'none') }}">
+@include('layouts.parts.export-body-start')
+<div class="page-content" dir="auto">
+    @yield('content')
+</div>
+@include('layouts.parts.export-body-end')
+</body>
+</html>

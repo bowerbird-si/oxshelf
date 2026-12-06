@@ -1,0 +1,18 @@
+<div component="chapter-contents" class="chapter-child-menu">
+    <button type="button"
+            refs="chapter-contents@toggle"
+            aria-expanded="{{ if php::boolval(is_open) { 'true' } else { 'false' } }}"
+            class="text-muted chapter-contents-toggle @if(php::boolval(is_open)) open @endif">
+        @icon('caret-right') @icon('page') <span>{{ php::echo(trans_choice('entities.x_pages', book_child.visible_pages.len())) }}</span>
+    </button>
+    <ul refs="chapter-contents@list"
+        class="chapter-contents-list sub-menu inset-list @if(php::boolval(is_open)) open @endif" @if(php::boolval(is_open))
+        style="display: block;" @endif
+        role="menu">
+        @foreach(child_page in book_child.visible_pages)
+            <li class="list-item-page {{ if php::boolval([child_page.type].contains_strict('page')) && php::boolval(child_page.draft) { 'draft' } else { '' } }}" role="presentation">
+                @include('entities.list-item-basic', { entity: child_page, classes: if php::boolval(matches(current, child_page)) { 'selected' } else { '' } })
+            </li>
+        @endforeach
+    </ul>
+</div>

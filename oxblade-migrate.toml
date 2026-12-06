@@ -1,0 +1,28 @@
+# The mechanical first pass. PHP object access, authorization and service calls
+# still need to be projected into view models after running the converter.
+[extensions]
+directives = ["icon"]
+
+[classes]
+# The first pass preserves enum names. Adapt the emitted Rust-style paths
+# to permission('…') and page_editor_type('…') values in the final templates.
+'BookStack\Permissions\Permission' = 'oxshelf_views::Permission'
+'BookStack\Entities\Tools\PageEditorType' = 'oxshelf_views::PageEditorType'
+'Illuminate\Support\Str' = 'oxshelf_views::Str'
+
+[helpers]
+trans = 'trans'
+trans_choice = 'trans_choice'
+url = 'url'
+versioned_asset = 'versioned_asset'
+setting = 'setting'
+user = 'current_user'
+userCan = 'user_can'
+theme = 'theme'
+old = 'old'
+csrf_field = 'csrf_field'
+csrf_token = 'csrf_token'
+method_field = 'method_field'
+session = 'session'
+'Str::title' = 'title'
+'Str::limit' = 'limit'

@@ -1,0 +1,4 @@
+{{-- Blocks are projected as {view, data}, keyed by "location:position". --}}
+@foreach(block in php::offset_get(view_blocks ?? {}, format('{}:{}', location, position)) ?? [])
+    @include(block.view, block.data ?? {})
+@endforeach

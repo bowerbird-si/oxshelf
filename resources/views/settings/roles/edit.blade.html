@@ -1,0 +1,57 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+        @include('settings.parts.navbar', { selected: 'roles' })
+
+        <div class="card content-wrap">
+            <h1 class="list-heading">{{ php::echo(trans('settings.role_edit')) }}</h1>
+
+            <form action="{{ php::echo(url(context('app_url'), format('/settings/roles/{}', php::strval(role.id)))) }}" method="POST">
+                {!! csrf_field() !!}
+                {!! method_field('PUT') !!}
+
+                @include('settings.roles.parts.form', { role })
+
+                <div class="form-group text-right">
+                    <a href="{{ php::echo(url(context('app_url'), "/settings/roles")) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <a href="{{ php::echo(url(context('app_url'), format('/settings/roles/new?copy_from={}', php::strval(role.id)))) }}" class="button outline">{{ php::echo(trans('common.copy')) }}</a>
+                    <a href="{{ php::echo(url(context('app_url'), format('/settings/roles/delete/{}', php::strval(role.id)))) }}" class="button outline">{{ php::echo(trans('settings.role_delete')) }}</a>
+                    <button type="submit" class="button">{{ php::echo(trans('settings.role_save')) }}</button>
+                </div>
+            </form>
+
+        </div>
+
+
+        <div class="card content-wrap auto-height">
+            <h2 class="list-heading">{{ php::echo(trans('settings.role_users')) }}</h2>
+            @if((role.users ?? []).len() > 0)
+                <div class="grid third">
+                    @foreach(user in role.users)
+                        <div class="user-list-item">
+                            <div>
+                                <img class="avatar small" src="{{ php::echo(url(context('app_url'), user.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(user.name) }}">
+                            </div>
+                            <div>
+                                @if(php::boolval(user_can(context('permissions'), permission('UsersManage'))) || php::loose_eq(current_user(context('user')).id, user.id))
+                                    <a href="{{ php::echo(url(context('app_url'), format('/settings/users/{}', php::strval(user.id)))) }}">
+                                        @endif
+                                        {{ php::echo(user.name) }}
+                                        @if(php::boolval(user_can(context('permissions'), permission('UsersManage'))) || php::loose_eq(current_user(context('user')).id, user.id))
+                                    </a>
+                                @endif
+                            </div>
+                        </div>
+                    @endforeach
+                </div>
+            @else
+                <p class="text-muted">
+                    {{ php::echo(trans('settings.role_users_none')) }}
+                </p>
+            @endif
+        </div>
+    </div>
+
+@stop

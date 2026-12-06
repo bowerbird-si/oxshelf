@@ -1,0 +1,29 @@
+{{--
+    @mode - 'light' or 'dark'.
+--}}
+<p class="small">{{ php::echo(trans('settings.ui_colors_desc')) }}</p>
+<div class="grid half pt-m">
+    <div>
+        @include('settings.parts.setting-color-picker', { type: 'app', mode })
+    </div>
+    <div>
+        @include('settings.parts.setting-color-picker', { type: 'link', mode })
+    </div>
+</div>
+<hr>
+<p class="small">{!! trusted_html(trans('settings.content_colors_desc')) !!}</p>
+<div class="grid half pt-m">
+    <div>
+        @include('settings.parts.setting-color-picker', { type: 'bookshelf', mode })
+        @include('settings.parts.setting-color-picker', { type: 'book', mode })
+        @include('settings.parts.setting-color-picker', { type: 'chapter', mode })
+    </div>
+    <div>
+        @include('settings.parts.setting-color-picker', { type: 'page', mode })
+        @include('settings.parts.setting-color-picker', { type: 'page-draft', mode })
+    </div>
+</div>
+
+<input type="hidden"
+       value="{{ php::echo(setting(context('settings'), 'app-color-light' + (if [mode].contains_strict('dark') { '-dark' } else { '' }))) }}"
+       name="setting-app-color-light{{ if [mode].contains_strict('dark') { '-dark' } else { '' } }}">

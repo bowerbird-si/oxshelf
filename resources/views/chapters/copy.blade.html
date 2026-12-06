@@ -1,0 +1,43 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        <div class="my-s">
+            @include('entities.breadcrumbs', { crumbs: { [0]: chapter.book, [1]: chapter, [entity_url(context('app_url'), chapter, '/copy')]: { text: trans('entities.chapters_copy'), icon: 'copy' } } })
+        </div>
+
+        <div class="card content-wrap auto-height">
+
+            <h1 class="list-heading">{{ php::echo(trans('entities.chapters_copy')) }}</h1>
+
+            <form action="{{ php::echo(entity_url(context('app_url'), chapter, '/copy')) }}" method="POST">
+                {!! csrf_field() !!}
+
+                <div class="form-group title-input">
+                    <label for="name">{{ php::echo(trans('common.name')) }}</label>
+                    @include('form.text', { name: 'name' })
+                </div>
+
+                <div class="form-group" collapsible>
+                    <button type="button" class="collapse-title text-link" collapsible-trigger aria-expanded="false">
+                        <label for="entity_selection">{{ php::echo(trans('entities.pages_copy_desination')) }}</label>
+                    </button>
+                    <div class="collapse-content" collapsible-content>
+                        @include('entities.selector', { name: 'entity_selection', selector_size: 'large', entity_types: 'book', entity_permission: 'chapter-create' })
+                    </div>
+                </div>
+
+                @include('entities.copy-considerations')
+
+                <div class="form-group text-right">
+                    <a href="{{ php::echo(entity_url(context('app_url'), chapter)) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <button type="submit" class="button">{{ php::echo(trans('entities.chapters_copy')) }}</button>
+                </div>
+            </form>
+
+        </div>
+    </div>
+
+@stop

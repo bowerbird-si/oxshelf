@@ -1,0 +1,17 @@
+{{--
+$columnBlocks - array - Blocks to list
+$label - string - Section title
+$id - string - identifier for location/column
+--}}
+<div class="form-group flex min-width-m">
+    <label id="layout-blocks-{{ php::echo(id) }}">{{ php::echo(label) }}</label>
+    <ul refs="layout-editor@column"
+        data-column="{{ php::echo(id) }}"
+        aria-labelledby="layout-blocks-{{ php::echo(id) }}"
+        class="scroll-box layout-editor-column-{{ php::echo(id) }}">
+        <li class="text-muted empty-state px-m py-s italic text-small">{{ php::echo(trans('preferences.layout_edit_empty')) }}</li>
+        @foreach(block in column_blocks)
+            @include('settings.layouts.parts.block', { block })
+        @endforeach
+    </ul>
+</div>

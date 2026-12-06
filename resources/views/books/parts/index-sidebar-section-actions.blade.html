@@ -1,0 +1,25 @@
+<div id="actions" class="actions mb-xl">
+    <h5>{{ php::echo(trans('common.actions')) }}</h5>
+    <div class="icon-list text-link">
+        @if(php::boolval(user_can(context('permissions'), permission('BookCreateAll'))))
+            <a href="{{ php::echo(url(context('app_url'), "/create-book")) }}" data-shortcut="new" class="icon-list-item">
+                <span>@icon('add')</span>
+                <span>{{ php::echo(trans('entities.books_create')) }}</span>
+            </a>
+        @endif
+
+        @include('entities.view-toggle', { view, type: 'books' })
+
+        <a href="{{ php::echo(url(context('app_url'), '/tags')) }}" class="icon-list-item">
+            <span>@icon('tag')</span>
+            <span>{{ php::echo(trans('entities.tags_view_tags')) }}</span>
+        </a>
+
+        @if(php::boolval(user_can(context('permissions'), permission('ContentImport'))))
+            <a href="{{ php::echo(url(context('app_url'), '/import')) }}" class="icon-list-item">
+                <span>@icon('upload')</span>
+                <span>{{ php::echo(trans('entities.import')) }}</span>
+            </a>
+        @endif
+    </div>
+</div>

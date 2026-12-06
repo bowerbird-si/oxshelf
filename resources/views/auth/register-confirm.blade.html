@@ -1,0 +1,12 @@
+@extends('layouts.simple')
+
+@section('content')
+
+    <div class="container very-small mt-xl">
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('auth.register_thanks')) }}</h1>
+            <p>{{ php::echo(trans('auth.register_confirm', { appName: setting(context('settings'), 'app-name') })) }}</p>
+        </div>
+    </div>
+
+@stop

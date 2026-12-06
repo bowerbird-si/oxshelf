@@ -1,0 +1,57 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        @include('settings.parts.navbar', { selected: 'webhooks' })
+
+        <div class="card content-wrap auto-height">
+
+            <div class="flex-container-row items-center justify-space-between wrap">
+                <h1 class="list-heading">{{ php::echo(trans('settings.webhooks')) }}</h1>
+
+                <div>
+                    <a href="{{ php::echo(url(context('app_url'), "/settings/webhooks/create")) }}"
+                       class="button outline">{{ php::echo(trans('settings.webhooks_create')) }}</a>
+                </div>
+            </div>
+
+            <p class="text-muted">{{ php::echo(trans('settings.webhooks_index_desc')) }}</p>
+
+            <div class="flex-container-row items-center justify-space-between gap-m mt-m mb-l wrap">
+                <div>
+                    <div class="block inline mr-xs">
+                        <form method="get" action="{{ php::echo(url(context('app_url'), "/settings/webhooks")) }}">
+                            <input type="text"
+                                   name="search"
+                                   placeholder="{{ php::echo(trans('common.search')) }}"
+                                   value="{{ php::echo(list_options.search) }}">
+                        </form>
+                    </div>
+                </div>
+                <div class="justify-flex-end">
+                    @include('common.sort', list_options.sort_control)
+                </div>
+            </div>
+
+            @if(webhooks.len() > 0)
+                <div class="item-list">
+                    @foreach(webhook in webhooks)
+                        @include('settings.webhooks.parts.webhooks-list-item', { webhook })
+                    @endforeach
+                </div>
+            @else
+                <p class="text-muted empty-text px-none">
+                    {{ php::echo(trans('settings.webhooks_none_created')) }}
+                </p>
+            @endif
+
+            <div class="my-m">
+                @include('common.pagination', { pagination: webhooks_pagination ?? {} })
+            </div>
+
+        </div>
+    </div>
+
+@stop

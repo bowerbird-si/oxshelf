@@ -1,0 +1,13 @@
+@extends('layouts.tri')
+
+@section('body')
+    @include('books.parts.list', { books, view, list_options: list_options })
+@stop
+
+@section('left')
+    @include('common.view-blocks', { location: 'books-index', position: 'left' })
+@stop
+
+@section('right')
+    @include('common.view-blocks', { location: 'books-index', position: 'right' })
+@stop

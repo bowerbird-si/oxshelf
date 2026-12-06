@@ -1,0 +1,29 @@
+<div component="attachments-list">
+    @foreach(attachment in attachments)
+        <div class="attachment icon-list">
+            <div class="split-icon-list-item attachment-{{ if php::boolval(attachment.external) { 'link' } else { 'file' } }}">
+                <a href="{{ php::echo(entity_url(context('app_url'), attachment)) }}"
+                   refs="attachments-list@link-type-{{ if php::boolval(attachment.external) { 'link' } else { 'file' } }}"
+                   @if(php::boolval(attachment.external)) target="_blank" @endif>
+                    <div class="icon">@icon(if php::boolval(attachment.external) { 'export' } else { 'file' })</div>
+                    <div class="label">{{ php::echo(attachment.name) }}</div>
+                </a>
+                @if(!php::boolval(attachment.external))
+                    <div component="dropdown" class="icon-list-item-dropdown">
+                        <button refs="dropdown@toggle" type="button" class="icon-list-item-dropdown-toggle">@icon('caret-down')</button>
+                        <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
+                            <a href="{{ php::echo(entity_url(context('app_url'), attachment, false)) }}" class="icon-item">
+                                @icon('download')
+                                <div>{{ php::echo(trans('common.download')) }}</div>
+                            </a>
+                            <a href="{{ php::echo(entity_url(context('app_url'), attachment, true)) }}" target="_blank" class="icon-item">
+                                @icon('export')
+                                <div>{{ php::echo(trans('common.open_in_tab')) }}</div>
+                            </a>
+                        </ul>
+                    </div>
+                @endif
+            </div>
+        </div>
+    @endforeach
+</div>

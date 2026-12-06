@@ -1,0 +1,31 @@
+@extends('layouts.tri')
+
+@section('left')
+    <div id="revision-details" class="entity-details mb-xl">
+        <h5>{{ php::echo(trans('common.details')) }}</h5>
+        <div class="body text-small text-muted">
+            @include('entities.meta', { entity: revision, watch_options: None })
+        </div>
+    </div>
+@stop
+
+@section('body')
+
+    <div class="mb-m print-hidden">
+        @include('entities.breadcrumbs', { crumbs: {
+                [0]: page.book,
+                [1]: page.chapter,
+                [2]: page,
+                [entity_url(context('app_url'), page, '/revisions')]: { text: trans('entities.pages_revisions'), icon: 'history' },
+                [entity_url(context('app_url'), revision, '/changes')]: if diff { trans('entities.pages_revisions_numbered_changes', { id: revision.id }) },
+                [entity_url(context('app_url'), revision)]: if !diff { trans('entities.pages_revisions_numbered', { id: revision.id }) }
+            } })
+    </div>
+
+    <main class="card content-wrap">
+        <div class="page-content page-revision">
+            @include('pages.parts.page-display')
+        </div>
+    </main>
+
+@stop

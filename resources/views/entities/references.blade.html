@@ -1,0 +1,13 @@
+<main class="card content-wrap">
+    <h1 class="list-heading">{{ php::echo(trans('entities.references')) }}</h1>
+    <p>{{ php::echo(trans('entities.references_to_desc')) }}</p>
+
+    @if(references.len() > 0)
+        <div class="book-contents">
+            @include('entities.list', { entities: references.map(|reference| reference.from), show_path: true })
+        </div>
+    @else
+        <p class="text-muted italic">{{ php::echo(trans('entities.references_none')) }}</p>
+    @endif
+
+</main>

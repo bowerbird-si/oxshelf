@@ -1,0 +1,7 @@
+{{--
+$recents - array
+--}}
+<div class="mb-xl">
+    <h5>{{ trans(if current_user(context('user')).is_guest { 'entities.books_recent' } else { 'entities.my_recently_viewed' }) }}</h5>
+    @include('entities.list', { entities: recents ?? [], style: 'compact', empty_text: trans(if current_user(context('user')).is_guest { 'entities.books_empty' } else { 'entities.no_pages_viewed' }) })
+</div>

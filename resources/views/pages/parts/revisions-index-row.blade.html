@@ -1,0 +1,82 @@
+<div class="item-list-row flex-container-row items-center wrap">
+    <div class="flex fit-content min-width-xxxxs px-m py-xs">
+        <span class="hide-over-l">{{ php::echo(trans('entities.pages_revisions_number')) }}</span>
+        {{ php::echo(if php::loose_eq(revision.revision_number, 0) { '' } else { revision.revision_number }) }}
+    </div>
+    <div class="flex-2 px-m py-xs min-width-s">
+        {{ php::echo(revision.name) }}
+        <br>
+        <small class="text-muted">(<strong class="hide-over-l">{{ php::echo(trans('entities.pages_revisions_editor')) }}: </strong>{{ if php::boolval(revision.is_markdown) { 'Markdown' } else { 'WYSIWYG' } }})</small>
+    </div>
+    <div class="flex-3 px-m py-xs min-width-l">
+        <div class="flex-container-row items-center gap-s">
+            @if(php::boolval(revision.created_by))
+                <img class="avatar flex-none" height="30" width="30" src="{{ php::echo(url(context('app_url'), revision.created_by.avatar_url ?? '/user_avatar.png')) }}" alt="{{ php::echo(revision.created_by.name) }}">
+            @endif
+            <div>
+                @if(php::boolval(revision.created_by)) {{ php::echo(revision.created_by.name) }} @else {{ php::echo(trans('common.deleted_user')) }} @endif
+                <br>
+                <div class="text-muted">
+                    <small>{{ php::echo(revision.created_at_absolute) }}</small>
+                    <small>({{ php::echo(revision.created_at_relative) }})</small>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="flex-2 px-m py-xs min-width-m text-small">
+        {{ php::echo(revision.summary) }}
+    </div>
+    <div class="flex-2 px-m py-xs actions text-small text-l-right min-width-l">
+        @if(!php::boolval(oldest))
+            <a href="{{ php::echo(entity_url(context('app_url'), revision, 'changes')) }}" target="_blank" rel="noopener">{{ php::echo(trans('entities.pages_revisions_changes')) }}</a>
+            <span class="text-muted opacity-70">&nbsp;|&nbsp;</span>
+        @endif
+
+
+        @if (php::boolval(current))
+            <a target="_blank" rel="noopener" href="{{ php::echo(entity_url(context('app_url'), revision.page)) }}"><i>{{ php::echo(trans('entities.pages_revisions_current')) }}</i></a>
+        @else
+            <a href="{{ php::echo(entity_url(context('app_url'), revision)) }}" target="_blank" rel="noopener">{{ php::echo(trans('entities.pages_revisions_preview')) }}</a>
+
+            @if(php::boolval(user_can(context('permissions'), permission('PageUpdate'), revision.page)))
+                <span class="text-muted opacity-70">&nbsp;|&nbsp;</span>
+                <div component="dropdown" class="dropdown-container">
+                    <a refs="dropdown@toggle" href="#" aria-haspopup="true" aria-expanded="false">{{ php::echo(trans('entities.pages_revisions_restore')) }}</a>
+                    <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
+                        <li class="px-m py-s"><small class="text-muted">{{php::echo(trans('entities.revision_restore_confirm'))}}</small></li>
+                        <li>
+                            <form action="{{ php::echo(entity_url(context('app_url'), revision, '/restore')) }}" method="POST">
+                                {!! csrf_field() !!}
+                                <input type="hidden" name="_method" value="PUT">
+                                <button type="submit" class="text-link icon-item">
+                                    @icon('history')
+                                    <div>{{ php::echo(trans('entities.pages_revisions_restore')) }}</div>
+                                </button>
+                            </form>
+                        </li>
+                    </ul>
+                </div>
+            @endif
+
+            @if(php::boolval(user_can(context('permissions'), permission('PageDelete'), revision.page)))
+                <span class="text-muted opacity-70">&nbsp;|&nbsp;</span>
+                <div component="dropdown" class="dropdown-container">
+                    <a refs="dropdown@toggle" href="#" aria-haspopup="true" aria-expanded="false">{{ php::echo(trans('common.delete')) }}</a>
+                    <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
+                        <li class="px-m py-s"><small class="text-muted">{{php::echo(trans('entities.revision_delete_confirm'))}}</small></li>
+                        <li>
+                            <form action="{{ php::echo(entity_url(context('app_url'), revision, '/delete/')) }}" method="POST">
+                                {!! csrf_field() !!}
+                                <input type="hidden" name="_method" value="DELETE">
+                                <button type="submit" class="text-neg icon-item">
+                                    @icon('delete')
+                                    <div>{{ php::echo(trans('common.delete')) }}</div>
+                                </button>
+                            </form>
+                        </li>
+                    </ul>
+                </div>
+            @endif
+        @endif
+    </div>
+</div>

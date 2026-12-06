@@ -1,0 +1,8 @@
+@if(page.attachments.len() > 0)
+    <div id="page-attachments" class="mb-l">
+        <h5>{{ php::echo(trans('entities.pages_attachments')) }}</h5>
+        <div class="body">
+            @include('attachments.list', { attachments: page.attachments })
+        </div>
+    </div>
+@endif

@@ -1,0 +1,61 @@
+<div id="page-details" class="entity-details mb-xl">
+    <h5>{{ php::echo(trans('common.details')) }}</h5>
+    <div class="blended-links">
+        @include('entities.meta', { entity: page, watch_options: watch_options })
+
+        @if(php::boolval(book.has_permissions))
+            <div class="active-restriction">
+                @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), book)))
+                    <a href="{{ php::echo(entity_url(context('app_url'), book, '/permissions')) }}" class="entity-meta-item">
+                        @icon('lock')
+                        <div>{{ php::echo(trans('entities.books_permissions_active')) }}</div>
+                    </a>
+                @else
+                    <div class="entity-meta-item">
+                        @icon('lock')
+                        <div>{{ php::echo(trans('entities.books_permissions_active')) }}</div>
+                    </div>
+                @endif
+            </div>
+        @endif
+
+        @if(php::boolval(page.chapter) && php::boolval(page.chapter.has_permissions))
+            <div class="active-restriction">
+                @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), page.chapter)))
+                    <a href="{{ php::echo(entity_url(context('app_url'), page.chapter, '/permissions')) }}" class="entity-meta-item">
+                        @icon('lock')
+                        <div>{{ php::echo(trans('entities.chapters_permissions_active')) }}</div>
+                    </a>
+                @else
+                    <div class="entity-meta-item">
+                        @icon('lock')
+                        <div>{{ php::echo(trans('entities.chapters_permissions_active')) }}</div>
+                    </div>
+                @endif
+            </div>
+        @endif
+
+        @if(php::boolval(page.has_permissions))
+            <div class="active-restriction">
+                @if(php::boolval(user_can(context('permissions'), permission('RestrictionsManage'), page)))
+                    <a href="{{ php::echo(entity_url(context('app_url'), page, '/permissions')) }}" class="entity-meta-item">
+                        @icon('lock')
+                        <div>{{ php::echo(trans('entities.pages_permissions_active')) }}</div>
+                    </a>
+                @else
+                    <div class="entity-meta-item">
+                        @icon('lock')
+                        <div>{{ php::echo(trans('entities.pages_permissions_active')) }}</div>
+                    </div>
+                @endif
+            </div>
+        @endif
+
+        @if(php::boolval(page.template))
+            <div class="entity-meta-item">
+                @icon('template')
+                <div>{{ php::echo(trans('entities.pages_is_template')) }}</div>
+            </div>
+        @endif
+    </div>
+</div>

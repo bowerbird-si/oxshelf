@@ -1,0 +1,115 @@
+@let(comment_html = comment.safe_html)
+<div component="{{ if php::boolval(read_only) { '' } else { 'page-comment' } }}"
+     option:page-comment:comment-id="{{ php::echo(comment.id) }}"
+     option:page-comment:comment-local-id="{{ php::echo(comment.local_id) }}"
+     option:page-comment:updated-text="{{ php::echo(trans('entities.comment_updated_success')) }}"
+     option:page-comment:deleted-text="{{ php::echo(trans('entities.comment_deleted_success')) }}"
+     option:page-comment:archive-text="{{ php::echo(if php::boolval(comment.archived) { trans('entities.comment_unarchive_success') } else { trans('entities.comment_archive_success') }) }}"
+     option:page-comment:wysiwyg-text-direction="{{ php::echo(locale.html_direction) }}"
+     id="comment{{php::echo(comment.local_id)}}"
+     class="comment-box">
+    <div class="header">
+        <div class="flex-container-row wrap items-center gap-x-xs">
+            @if (php::boolval(comment.created_by))
+                <div>
+                    <img width="50" src="{{ php::echo(url(context('app_url'), comment.created_by.avatar_url ?? '/user_avatar.png')) }}" class="avatar block mr-xs"
+                         alt="{{ php::echo(comment.created_by.name) }}">
+                </div>
+            @endif
+            <div class="meta text-muted flex-container-row wrap items-center flex text-small">
+                @if (php::boolval(comment.created_by))
+                    <a href="{{ php::echo(url(context('app_url'), comment.created_by.profile_url)) }}">{{ php::echo(limit(comment.created_by.name, 16)) }}</a>
+                @else
+                    {{ php::echo(trans('common.deleted_user')) }}
+                @endif
+                <span title="{{ php::echo(comment.created_at_absolute) }}">&nbsp;{{ php::echo(trans('entities.comment_created', { createDiff: comment.created_at_relative })) }}</span>
+                @if(php::boolval(comment.is_updated))
+                    <span class="mx-xs">&bull;</span>
+                    <span title="{{ php::echo(trans('entities.comment_updated', { updateDiff: comment.updated_at_absolute, username: comment.updated_by.name ?? trans('common.deleted_user') })) }}">
+                 {{ php::echo(trans('entities.comment_updated_indicator')) }}
+                    </span>
+                @endif
+            </div>
+            <div class="right-meta flex-container-row justify-flex-end items-center px-s">
+                @if(!php::boolval(read_only) && (php::boolval(user_can(context('permissions'), permission('CommentCreateAll'))) || php::boolval(user_can(context('permissions'), permission('CommentUpdate'), comment)) || php::boolval(user_can(context('permissions'), permission('CommentDelete'), comment))))
+                    <div class="actions mr-s">
+                        @if(php::boolval(user_can(context('permissions'), permission('CommentCreateAll'))))
+                            <button refs="page-comment@reply-button" type="button"
+                                    class="text-button text-muted hover-underline text-small p-xs">@icon('reply') {{ php::echo(trans('common.reply')) }}</button>
+                        @endif
+                        @if(!php::boolval(comment.parent_id) && (php::boolval(user_can(context('permissions'), permission('CommentUpdate'), comment)) || php::boolval(user_can(context('permissions'), permission('CommentDelete'), comment))))
+                            <button refs="page-comment@archive-button"
+                                    type="button"
+                                    data-is-archived="{{ if php::boolval(comment.archived) { 'true' } else { 'false' } }}"
+                                    class="text-button text-muted hover-underline text-small p-xs">@icon('archive') {{ php::echo(trans('common.' + (if php::boolval(comment.archived) { 'unarchive' } else { 'archive' }))) }}</button>
+                        @endif
+                        @if(php::boolval(user_can(context('permissions'), permission('CommentUpdate'), comment)))
+                            <button refs="page-comment@edit-button" type="button"
+                                    class="text-button text-muted hover-underline text-small p-xs">@icon('edit') {{ php::echo(trans('common.edit')) }}</button>
+                        @endif
+                        @if(php::boolval(user_can(context('permissions'), permission('CommentDelete'), comment)))
+                            <div component="dropdown" class="dropdown-container">
+                                <button type="button" refs="dropdown@toggle" aria-haspopup="true" aria-expanded="false"
+                                        class="text-button text-muted hover-underline text-small p-xs">@icon('delete') {{ php::echo(trans('common.delete')) }}</button>
+                                <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
+                                    <li class="px-m text-small text-muted pb-s">{{php::echo(trans('entities.comment_delete_confirm'))}}</li>
+                                    <li>
+                                        <button refs="page-comment@delete-button" type="button"
+                                                class="text-button text-neg icon-item">
+                                            @icon('delete')
+                                            <div>{{ php::echo(trans('common.delete')) }}</div>
+                                        </button>
+                                    </li>
+                                </ul>
+                            </div>
+                        @endif
+                        <span class="text-muted">
+                        &nbsp;&bull;&nbsp;
+                    </span>
+                    </div>
+                @endif
+                <div>
+                    <a class="bold text-muted text-small"
+                       href="#comment{{php::echo(comment.local_id)}}">#{{php::echo(comment.local_id)}}</a>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <div refs="page-comment@content-container" class="content">
+        @if (php::boolval(comment.parent_id))
+            <p class="comment-reply">
+                <a class="text-muted text-small"
+                   href="#comment{{ php::echo(comment.parent_id) }}">@icon('reply'){{ php::echo(trans('entities.comment_in_reply_to', { commentId: format('#{}', php::strval(comment.parent_id)) })) }}</a>
+            </p>
+        @endif
+        @if(php::boolval(comment.content_ref))
+            <div class="comment-reference-indicator-wrap">
+                <a component="page-comment-reference"
+                   option:page-comment-reference:reference="{{ php::echo(comment.content_ref) }}"
+                   option:page-comment-reference:view-comment-text="{{ php::echo(trans('entities.comment_view')) }}"
+                   option:page-comment-reference:jump-to-thread-text="{{ php::echo(trans('entities.comment_jump_to_thread')) }}"
+                   option:page-comment-reference:close-text="{{ php::echo(trans('common.close')) }}"
+                   href="#">@icon('bookmark'){{ php::echo(trans('entities.comment_reference')) }}
+                    <span>{{ php::echo(trans('entities.comment_reference_outdated')) }}</span></a>
+            </div>
+        @endif
+        {!! trusted_html(comment_html ) !!}
+    </div>
+
+    @if(!php::boolval(read_only) && php::boolval(user_can(context('permissions'), permission('CommentUpdate'), comment)))
+        <form novalidate refs="page-comment@form" hidden class="content pt-s px-s block">
+            <div class="form-group description-input">
+                <textarea refs="page-comment@input" name="html" rows="3"
+                          placeholder="{{ php::echo(trans('entities.comment_placeholder')) }}">{{ php::echo(comment_html) }}</textarea>
+            </div>
+            <div class="form-group text-right">
+                <button type="button" class="button outline"
+                        refs="page-comment@form-cancel">{{ php::echo(trans('common.cancel')) }}</button>
+                <button type="submit" class="button">{{ php::echo(trans('entities.comment_save')) }}</button>
+            </div>
+        </form>
+    @endif
+
+</div>

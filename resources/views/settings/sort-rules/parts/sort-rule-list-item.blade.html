@@ -1,0 +1,12 @@
+<div class="item-list-row flex-container-row py-xs px-m gap-m items-center">
+    <div class="py-xs flex">
+        <a href="{{ php::echo(entity_url(context('app_url'), rule)) }}">{{ php::echo(rule.name) }}</a>
+    </div>
+    <div class="px-m text-small text-muted ml-auto">
+        {{ rule.operations.map(|op| op.label).join(', ') }}
+    </div>
+    <div>
+        <span title="{{ php::echo(trans_choice('settings.sort_rule_assigned_to_x_books', rule.books_count ?? 0)) }}"
+              class="flex fill-area min-width-xxs bold text-right text-book"><span class="opacity-60">@icon('book')</span>{{ php::echo(rule.books_count ?? 0) }}</span>
+    </div>
+</div>
