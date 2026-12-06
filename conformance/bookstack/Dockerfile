@@ -12,5 +12,5 @@ RUN git clone --depth 1 --branch v26.09.3 https://github.com/BookStackApp/BookSt
     && test "$(git -C /bookstack rev-parse HEAD)" = bf680915b6dbaf93eee5234ec72dc33bc5abafbf
 WORKDIR /bookstack
 RUN COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --no-interaction --no-scripts --prefer-dist
-COPY check-schema.php capture-baseline.php /fixture/
+COPY check-schema.php capture-baseline.php run-permission-scenarios.php /fixture/
 CMD ["sh", "-ec", "php artisan migrate --force && exec php artisan serve --host=0.0.0.0 --port=8080"]

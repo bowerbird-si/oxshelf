@@ -1,5 +1,7 @@
 //! Integration coverage against a disposable MySQL or MariaDB database.
 
+#[path = "common/cleanup.rs"]
+mod mysql_cleanup;
 #[path = "common/mysql.rs"]
 mod mysql_support;
 
@@ -19,7 +21,7 @@ async fn baseline_and_repositories() -> Result {
     let pool = MySqlPoolOptions::new().max_connections(2).connect(&url).await?;
     let prefix = mysql_support::unique_prefix()?;
     let result = check(&pool, &prefix).await;
-    mysql_support::cleanup(&pool, &prefix).await?;
+    mysql_cleanup::cleanup(&pool, &prefix).await?;
     result
 }
 
