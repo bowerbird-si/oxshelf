@@ -1,10 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+mod mysql;
 
 use oxshelf_core::{
     repository::Repository,
     schema::{TablePrefix, migrate},
 };
-use sqlx::{AssertSqlSafe, MySqlPool, mysql::MySqlPoolOptions};
+use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -16,13 +16,9 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn open() -> Result<Option<Self>> {
-        let Some(url) = std::env::var_os("TEST_MYSQL_URL") else {
-            if std::env::var_os("OXSHELF_REQUIRE_MYSQL_TESTS").as_deref() == Some("1".as_ref()) {
-                return Err("TEST_MYSQL_URL is required when OXSHELF_REQUIRE_MYSQL_TESTS=1".into());
-            }
+        let Some(url) = mysql::test_url()? else {
             return Ok(None);
         };
-        let url = url.into_string().map_err(|_| "TEST_MYSQL_URL is not UTF-8")?;
         let pool = MySqlPoolOptions::new()
             .max_connections(2)
             .after_connect(|conn, _| {
@@ -36,8 +32,7 @@ impl Fixture {
             })
             .connect(&url)
             .await?;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let prefix = TablePrefix::new(&format!("qa{nanos:x}_"))?;
+        let prefix = mysql::unique_prefix()?;
         let repo = Repository::new(pool.clone(), prefix.clone());
         let this = Self { pool, repo, prefix };
         if let Err(err) = migrate(&this.pool, &this.prefix).await {
@@ -52,22 +47,7 @@ impl Fixture {
     }
 
     pub async fn cleanup(&self) -> Result {
-        let mut conn = self.pool.acquire().await?;
-        conn.close_on_drop();
-        let p = self.prefix.as_str();
-        let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(TABLE_NAME, CHAR_LENGTH(?))=?",
-        ).bind(p).bind(p).fetch_all(&mut *conn).await?;
-        sqlx::query("SET FOREIGN_KEY_CHECKS=0")
-            .execute(&mut *conn)
-            .await?;
-        for table in tables {
-            if table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                sqlx::query(AssertSqlSafe(format!("DROP TABLE `{table}`")))
-                    .execute(&mut *conn)
-                    .await?;
-            }
-        }
+        mysql::cleanup(&self.pool, &self.prefix).await?;
         Ok(())
     }
 }

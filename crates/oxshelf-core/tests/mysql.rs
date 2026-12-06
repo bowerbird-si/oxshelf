@@ -1,28 +1,29 @@
 //! Integration coverage against a disposable MySQL or MariaDB database.
 
+#[path = "common/mysql.rs"]
+mod mysql_support;
+
+use mysql_support::Result;
 use oxshelf_core::{
     models::{EntityKey, EntityType},
     repository::Repository,
     schema::{Baseline, MigrationError, TablePrefix, migrate},
 };
 use sqlx::{AssertSqlSafe, MySqlPool, mysql::MySqlPoolOptions};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
-async fn baseline_and_repositories() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(url) = std::env::var_os("TEST_MYSQL_URL") else {
+async fn baseline_and_repositories() -> Result {
+    let Some(url) = mysql_support::test_url()? else {
         return Ok(());
     };
-    let url = url.into_string().map_err(|_| "TEST_MYSQL_URL is not UTF-8")?;
     let pool = MySqlPoolOptions::new().max_connections(2).connect(&url).await?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let prefix = TablePrefix::new(&format!("ox{nanos:x}_"))?;
+    let prefix = mysql_support::unique_prefix()?;
     let result = check(&pool, &prefix).await;
-    cleanup(&pool, &prefix).await?;
+    mysql_support::cleanup(&pool, &prefix).await?;
     result
 }
 
-async fn check(pool: &MySqlPool, prefix: &TablePrefix) -> Result<(), Box<dyn std::error::Error>> {
+async fn check(pool: &MySqlPool, prefix: &TablePrefix) -> Result {
     let p = prefix.as_str();
     assert_eq!(migrate(pool, prefix).await?, Baseline::Installed);
     let count: i64 = sqlx::query_scalar(
@@ -119,25 +120,5 @@ async fn check(pool: &MySqlPool, prefix: &TablePrefix) -> Result<(), Box<dyn std
         migrate(pool, prefix).await,
         Err(MigrationError::Incompatible)
     ));
-    Ok(())
-}
-
-async fn cleanup(pool: &MySqlPool, prefix: &TablePrefix) -> sqlx::Result<()> {
-    let mut conn = pool.acquire().await?;
-    conn.close_on_drop();
-    let p = prefix.as_str();
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, CHAR_LENGTH(?)) = ?",
-    ).bind(p).bind(p).fetch_all(&mut *conn).await?;
-    sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
-        .execute(&mut *conn)
-        .await?;
-    for table in tables {
-        if table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            sqlx::query(AssertSqlSafe(format!("DROP TABLE `{table}`")))
-                .execute(&mut *conn)
-                .await?;
-        }
-    }
     Ok(())
 }

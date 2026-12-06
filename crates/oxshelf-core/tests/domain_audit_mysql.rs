@@ -401,6 +401,118 @@ async fn entity_rebuild_drops_stale_grants_for_it_and_its_children() -> Result {
 }
 
 #[tokio::test]
+async fn setting_a_pending_users_password_invalidates_the_invite() -> Result {
+    live(|f| async move {
+        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&config);
+        let admin = repo.user_context(1).await?;
+        let pending = actor(&f, &admin, &[]).await?;
+        let invite = repo.create_invite(&admin, pending.id()).await?;
+        assert_eq!(
+            repo.verify_account_token(AccountToken::Invite, &invite).await?,
+            Some(pending.id())
+        );
+        repo.update_user(
+            &admin,
+            pending.id(),
+            &UserInput {
+                name: &pending.user().name,
+                email: &pending.user().email,
+                password: Some("example password"),
+                role_ids: &[],
+            },
+        )
+        .await?;
+        assert_eq!(
+            repo.verify_account_token(AccountToken::Invite, &invite).await?,
+            None
+        );
+        assert!(!repo.consume_invite(&invite, "different password").await?);
+        let users = f.table("users");
+        let hash: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+                .bind(pending.id())
+                .fetch_one(&f.pool)
+                .await?;
+        assert!(oxshelf_core::auth::verify_password("example password", &hash));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn resetting_a_pending_users_password_invalidates_the_invite() -> Result {
+    live(|f| async move {
+        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&config);
+        let admin = repo.user_context(1).await?;
+        let pending = actor(&f, &admin, &[]).await?;
+        let email = &pending.user().email;
+        let invite = repo.create_invite(&admin, pending.id()).await?;
+        let reset = repo.create_password_reset(email).await?.ok_or("missing reset")?;
+        assert!(
+            repo.consume_password_reset(email, &reset, "example password")
+                .await?
+        );
+        assert_eq!(
+            repo.verify_account_token(AccountToken::Invite, &invite).await?,
+            None
+        );
+        assert!(!repo.consume_invite(&invite, "different password").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn redemption_removes_stale_invites_without_changing_ineligible_users() -> Result {
+    live(|f| async move {
+        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&config);
+        let admin = repo.user_context(1).await?;
+        let pending = actor(&f, &admin, &[]).await?;
+        let id = pending.id();
+        let users = f.table("users");
+        let invites = f.table("user_invites");
+        // Simulate out-of-band changes from an import while an invite is outstanding.
+        for (system_name, password) in [(None, "legacy-hash"), (Some("public"), "!")] {
+            let invite = repo.create_invite(&admin, id).await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {users} SET system_name=?,password=? WHERE id=?"
+            )))
+            .bind(system_name)
+            .bind(password)
+            .bind(id)
+            .execute(&f.pool)
+            .await?;
+            assert!(!repo.consume_invite(&invite, "different password").await?);
+            let remaining: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {invites} WHERE user_id=?"
+            )))
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await?;
+            assert_eq!(remaining, 0);
+            let state: (String, bool) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT password,email_confirmed FROM {users} WHERE id=?"
+            )))
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await?;
+            assert_eq!(state, (password.to_owned(), false));
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {users} SET system_name=NULL,password='!' WHERE id=?"
+            )))
+            .bind(id)
+            .execute(&f.pool)
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn registration_role_cannot_be_deleted_until_replaced() -> Result {
     live(|f| async move {
         let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
@@ -408,18 +520,49 @@ async fn registration_role_cannot_be_deleted_until_replaced() -> Result {
         let admin = repo.user_context(1).await?;
         let settings = SettingsRepo::new(&repo);
         settings.set("registration-enabled", &json!(true)).await?;
+        let fallback = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Fallback role",
+                    ..Default::default()
+                },
+            )
+            .await?
+            .id;
+        settings
+            .set("registration-default-role", &json!(fallback))
+            .await?;
         settings.set("registration-role", &json!("3")).await?;
-        assert!(matches!(
-            repo.delete_role(&admin, 3).await,
-            Err(DomainError::Invalid(_))
-        ));
+        for id in [3, fallback] {
+            assert!(matches!(
+                repo.delete_role(&admin, id).await,
+                Err(DomainError::Invalid(_))
+            ));
+        }
         let member = repo
             .register("New member", "member@example.test", "example password")
             .await?;
         assert_eq!(repo.user_context(member.user.id).await?.role_ids(), [3]);
+        settings.set("registration-role", &json!("")).await?;
+        let member = repo
+            .register("Fallback member", "fallback@example.test", "example password")
+            .await?;
+        assert_eq!(repo.user_context(member.user.id).await?.role_ids(), [fallback]);
         settings.remove("registration-role").await?;
+        let member = repo
+            .register("Default member", "default@example.test", "example password")
+            .await?;
+        assert_eq!(repo.user_context(member.user.id).await?.role_ids(), [fallback]);
+        assert!(matches!(
+            repo.delete_role(&admin, fallback).await,
+            Err(DomainError::Invalid(_))
+        ));
         repo.delete_role(&admin, 3).await?;
         assert!(repo.role(3).await?.is_none());
+        settings.remove("registration-default-role").await?;
+        repo.delete_role(&admin, fallback).await?;
+        assert!(repo.role(fallback).await?.is_none());
         Ok(())
     })
     .await

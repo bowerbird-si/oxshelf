@@ -6,7 +6,7 @@ use crate::{
     models::User,
     permissions::Permission,
     repository::Repository,
-    settings::{REGISTRATION_ROLE, SettingsRepo, integer, truthy},
+    settings::{SettingsRepo, truthy},
     users::UserInput,
 };
 use rand::distr::{Alphanumeric, SampleString};
@@ -53,6 +53,10 @@ fn dummy_hash(cost: u32) -> String {
 fn valid_bcrypt(hash: &str) -> bool {
     hash.parse::<bcrypt::HashParts>()
         .is_ok_and(|parts| BCRYPT_COSTS.contains(&parts.get_cost()))
+}
+
+fn has_usable_password(password: &str) -> bool {
+    !matches!(password, "" | "!")
 }
 
 /// Returns a PHP-compatible `$2y$` bcrypt hash at cost 12. This is CPU-bound.
@@ -333,9 +337,7 @@ impl Repository {
         }
         let confirm = restricted_registration(&restriction)
             || truthy(&settings.get_on(&mut tx, "registration-confirmation").await?);
-        let role = integer(&settings.get_on(&mut tx, REGISTRATION_ROLE).await?)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n > 0);
+        let role = settings.registration_roles(&mut tx).await?.effective;
         let mut roles = Vec::new();
         if let Some(id) = role {
             let table = self.prefix.table("roles");
@@ -400,6 +402,15 @@ impl Repository {
         Ok(raw)
     }
 
+    pub(crate) async fn clear_invites(&self, db: &mut MySqlConnection, user: u32) -> DomainResult<()> {
+        let table = self.prefix.table(AccountToken::Invite.table());
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+            .bind(user)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
     /// Creates a fresh invitation for a non-public account without a usable password.
     /// Only a system administrator may invite another administrator.
     pub async fn create_invite(&self, actor: &UserContext, user: u32) -> DomainResult<String> {
@@ -416,7 +427,7 @@ impl Repository {
         .fetch_one(&mut *tx)
         .await?;
         // BookStack sends invites during user creation, not to established accounts.
-        if valid_bcrypt(&password) {
+        if has_usable_password(&password) {
             return Err(DomainError::Invalid(
                 "cannot invite an account with a usable password",
             ));
@@ -447,13 +458,15 @@ impl Repository {
         let table = self.prefix.table(kind.table());
         let users = self.prefix.table("users");
         let locking = if lock { " FOR UPDATE" } else { "" };
+        // Redemption must see even ineligible invite targets so it can clear stale rows.
+        let include_public = lock && kind == AccountToken::Invite;
         // A digest or an indexed legacy prefix narrows the lookup. SQL collation
         // does not decide equality. In particular, legacy tokens are case-sensitive.
         let digest = digest(raw);
         let prefix = format!("{}%", &raw[..12]);
         let candidates: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token=? OR t.token LIKE ?) AND (u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=DATE_SUB(NOW(), INTERVAL ? HOUR) ORDER BY t.id{locking}"
-        ))).bind(&digest).bind(prefix).bind("public").bind(kind.hours()).fetch_all(db).await?;
+            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token=? OR t.token LIKE ?) AND (? OR u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=DATE_SUB(NOW(), INTERVAL ? HOUR) ORDER BY t.id{locking}"
+        ))).bind(&digest).bind(prefix).bind(include_public).bind("public").bind(kind.hours()).fetch_all(db).await?;
         let mut matched = None;
         for (user, stored) in candidates {
             let bytes = stored.as_bytes();
@@ -490,6 +503,19 @@ impl Repository {
         };
         let users = self.prefix.table("users");
         let table = self.prefix.table(kind.table());
+        if kind == AccountToken::Invite {
+            let (system_name, password): (Option<String>, String) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT system_name,password FROM {users} WHERE id=? FOR UPDATE"
+            )))
+            .bind(user)
+            .fetch_one(&mut *tx)
+            .await?;
+            if system_name.is_some() || has_usable_password(&password) {
+                self.clear_invites(&mut tx, user).await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
+        }
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {users} SET email_confirmed=?, password=COALESCE(?,password), updated_at=NOW() WHERE id=?"
         )))
@@ -573,6 +599,7 @@ impl Repository {
         let table = self.prefix.table("password_resets");
         let hash = self.hash_in_background(password).await?;
         let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
         let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
         )))
@@ -593,6 +620,7 @@ impl Repository {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        self.clear_invites(&mut tx, id).await?;
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE email=?")))
             .bind(email)
             .execute(&mut *tx)

@@ -6,7 +6,7 @@ use crate::{
     models::Role,
     permissions::{JointPermissionBuilder, Permission},
     repository::Repository,
-    settings::{REGISTRATION_ROLE, SettingsRepo, integer},
+    settings::SettingsRepo,
 };
 use sqlx::{AssertSqlSafe, MySqlConnection};
 use std::collections::BTreeSet;
@@ -129,7 +129,11 @@ impl Repository {
         if !system.is_empty() {
             return Err(DomainError::Invalid("cannot delete a system role"));
         }
-        if integer(&SettingsRepo(self).get_locked(&mut tx, REGISTRATION_ROLE).await?) == Some(i64::from(id)) {
+        if SettingsRepo(self)
+            .registration_roles(&mut tx)
+            .await?
+            .references(id)
+        {
             return Err(DomainError::Invalid("cannot delete the registration role"));
         }
         for table in ["entity_permissions", "joint_permissions"] {

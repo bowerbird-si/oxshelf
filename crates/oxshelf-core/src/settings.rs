@@ -4,7 +4,19 @@ use crate::{models::Setting, repository::Repository};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, MySqlConnection};
 
-pub(crate) const REGISTRATION_ROLE: &str = "registration-role";
+const REGISTRATION_ROLE: &str = "registration-role";
+const REGISTRATION_DEFAULT_ROLE: &str = "registration-default-role";
+
+pub(crate) struct RegistrationRoles {
+    pub(crate) effective: Option<u32>,
+    fallback: Option<u32>,
+}
+
+impl RegistrationRoles {
+    pub(crate) fn references(&self, id: u32) -> bool {
+        self.effective == Some(id) || self.fallback == Some(id)
+    }
+}
 
 /// Converts a stored setting to its BookStack value, using the supplied fallback for empty strings.
 ///
@@ -106,25 +118,46 @@ impl<'a> SettingsRepo<'a> {
     }
 
     pub(crate) async fn get_on(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<Value> {
-        self.read_on(db, key, false).await
+        Ok(match self.read_on(db, key, false).await? {
+            Some(row) => coerce(&row.value, &row.value_type, default_value(key)),
+            None => default_value(key),
+        })
     }
 
-    pub(crate) async fn get_locked(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<Value> {
-        self.read_on(db, key, true).await
-    }
-
-    async fn read_on(&self, db: &mut MySqlConnection, key: &str, lock: bool) -> sqlx::Result<Value> {
+    async fn read_on(
+        &self,
+        db: &mut MySqlConnection,
+        key: &str,
+        lock: bool,
+    ) -> sqlx::Result<Option<Setting>> {
         let table = self.0.prefix.table("settings");
         let locking = if lock { " FOR UPDATE" } else { "" };
-        let row: Option<Setting> = sqlx::query_as(AssertSqlSafe(format!(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE setting_key=?{locking}"
         )))
         .bind(key)
         .fetch_optional(db)
-        .await?;
-        Ok(match row {
-            Some(row) => coerce(&row.value, &row.value_type, default_value(key)),
-            None => default_value(key),
+        .await
+    }
+
+    // Lock both keys so registration and role deletion see the same precedence and references.
+    pub(crate) async fn registration_roles(
+        &self,
+        db: &mut MySqlConnection,
+    ) -> sqlx::Result<RegistrationRoles> {
+        let primary = self.read_on(db, REGISTRATION_ROLE, true).await?;
+        let default = self.read_on(db, REGISTRATION_DEFAULT_ROLE, true).await?;
+        let role_id = |row: Setting| {
+            integer(&coerce(&row.value, &row.value_type, Value::Null))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+        };
+        let fallback = default.and_then(role_id);
+        Ok(RegistrationRoles {
+            effective: primary
+                .filter(|row| !row.value.is_empty())
+                .map_or(fallback, role_id),
+            fallback,
         })
     }
 

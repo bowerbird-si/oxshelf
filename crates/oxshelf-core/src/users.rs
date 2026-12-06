@@ -123,19 +123,23 @@ impl Repository {
         };
         sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),updated_at=NOW() WHERE id=?")))
             .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(id).execute(&mut *tx).await?;
-        if user.email != input.email.trim() {
+        let email_changed = user.email != input.email.trim();
+        if email_changed {
             let resets = self.prefix.table("password_resets");
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
                 .bind(user.email)
                 .execute(&mut *tx)
                 .await?;
-            for table in ["email_confirmations", "user_invites"] {
-                let table = self.prefix.table(table);
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            let confirmations = self.prefix.table("email_confirmations");
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM {confirmations} WHERE user_id=?"
+            )))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if email_changed || input.password.is_some() {
+            self.clear_invites(&mut tx, id).await?;
         }
         self.sync_user_roles(&mut tx, id, input.role_ids).await?;
         tx.commit().await?;
