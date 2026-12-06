@@ -782,19 +782,37 @@ fn parse_date(input: &str, now: time::PrimitiveDateTime) -> Option<time::Primiti
                 Some(date.midnight())
             } else {
                 let clock = timestamp.strip_prefix(['t', ' '])?;
-                let clock = clock.strip_suffix('z').unwrap_or(clock);
-                let mut parts = clock.split(':');
-                let mut component = || {
-                    let part = parts.next()?;
-                    (part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
-                        .then(|| part.parse::<u8>().ok())
-                        .flatten()
-                };
-                let time = Time::from_hms(component()?, component()?, component()?).ok()?;
-                if parts.next().is_some() {
+                let (clock, tail) = clock.split_at_checked(5)?;
+                let [h1, h2, b':', m1, m2] = clock.as_bytes() else {
                     return None;
-                }
-                Some(date.with_time(time))
+                };
+                let pair = |a: u8, b: u8| {
+                    (a.is_ascii_digit() && b.is_ascii_digit()).then(|| (a - b'0') * 10 + (b - b'0'))
+                };
+                let (second, offset) = if let Some(after_colon) = tail.strip_prefix(':') {
+                    let (second, offset) = after_colon.split_at_checked(2)?;
+                    let [s1, s2] = second.as_bytes() else {
+                        return None;
+                    };
+                    (pair(*s1, *s2)?, offset)
+                } else {
+                    (0, tail)
+                };
+                let time = Time::from_hms(pair(*h1, *h2)?, pair(*m1, *m2)?, second).ok()?;
+                let seconds = match offset.trim_start().as_bytes() {
+                    b"" | b"z" => 0,
+                    [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] | [sign @ (b'+' | b'-'), h1, h2, m1, m2] => {
+                        let hours = pair(*h1, *h2)?;
+                        let minutes = pair(*m1, *m2)?;
+                        if hours > 23 || minutes > 59 {
+                            return None;
+                        }
+                        let direction = if *sign == b'+' { 1 } else { -1 };
+                        direction * (i64::from(hours) * 3600 + i64::from(minutes) * 60)
+                    }
+                    _ => return None,
+                };
+                date.with_time(time).checked_sub(Duration::seconds(seconds))
             }
         }
     }?;
@@ -805,7 +823,7 @@ fn ordinary_excerpt(text: &str) -> String {
     let mut out = String::new();
     if text.chars().nth(100).is_some() {
         let end = text.char_indices().nth(97).map_or(text.len(), |(i, _)| i);
-        escape_html_into(&text[..end], &mut out);
+        escape_html_into(text[..end].trim_start(), &mut out);
         out.push_str("...");
     } else {
         escape_html_into(text.trim(), &mut out);
@@ -1044,6 +1062,40 @@ mod tests {
         ] {
             assert_eq!(parse_date(invalid, now), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn numeric_date_offsets_are_validated_and_normalized_to_utc() {
+        let now = time::Date::from_calendar_date(2025, time::Month::January, 2)
+            .unwrap()
+            .midnight();
+        for local in [
+            "2025-01-02T05:30:00+05:30",
+            "2025-01-02 05:30:00 +0530",
+            "2025-01-01T20:30:00-03:30",
+            "2025-01-01 20:30-0330",
+            "2025-01-02T00:00:00Z",
+        ] {
+            assert_eq!(parse_date(local, now), Some(now), "{local}");
+        }
+        for invalid in [
+            "0",
+            "2025-02-29T05:30:00+05:30",
+            "2025-01-02T00:00:00+24:00",
+            "2025-01-02T00:00:00-0360",
+            "2025-01-02T00:00:00+4:30",
+            "2025-01-02T00:00:00+04:30Z",
+            "1000-01-01T00:00:00+04:30",
+        ] {
+            assert_eq!(parse_date(invalid, now), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ordinary_excerpt_trims_after_deciding_where_to_truncate() {
+        let input = format!("  <{}tail  ", "é".repeat(100));
+        assert_eq!(ordinary_excerpt(&input), format!("&lt;{}...", "é".repeat(94)));
+        assert_eq!(ordinary_excerpt("  <short>  "), "&lt;short&gt;");
     }
 
     #[test]

@@ -494,6 +494,8 @@ fn generate_bookmarks(doc: &Document) {
 
 fn repair_ids(html: &str, mut limit: usize) -> io::Result<String> {
     let doc = Document::fragment(html);
+    // Expansion can split paragraphs and introduce headings without IDs.
+    generate_bookmarks(&doc);
     let elements = doc.select("[id]");
     let mut reserved: HashSet<_> = elements
         .nodes()
@@ -546,6 +548,31 @@ mod tests {
         assert!(result.starts_with("<p>two "));
         let repaired = repair_ids(&result, MAX_INCLUDED_BYTES).unwrap();
         assert!(repaired.contains("id=\"same-1\""));
+    }
+
+    #[test]
+    fn bookmarks_cover_source_headings_and_split_paragraphs_after_expansion() {
+        let cache = HashMap::from([(2, Some("<p>Inserted</p>".into()))]);
+        let (rendered, _) = render_fragment(
+            r#"<section id="section"><h2>Same Heading</h2><h2>Same Heading</h2></section><p id="bkmrk-stays">Leading text {{@2}} trailing text</p>"#,
+            1,
+            &cache,
+            MAX_INCLUDED_BYTES,
+        )
+        .unwrap();
+        let repaired = repair_ids(&rendered, MAX_INCLUDED_BYTES).unwrap();
+        let doc = Document::fragment(repaired.as_str());
+        let ids = |selector| {
+            doc.select(selector)
+                .nodes()
+                .iter()
+                .map(|node| node.attr("id").unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("h2"), ["bkmrk-same-heading", "bkmrk-same-heading-1"]);
+        assert_eq!(ids("p"), ["bkmrk-leading-text", "bkmrk-inserted", "bkmrk-stays"]);
+        let all = ids("[id]");
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
     }
 
     #[test]

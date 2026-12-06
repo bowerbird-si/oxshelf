@@ -139,7 +139,10 @@ impl CrossLinkParser {
         let path_end = path.find(['?', '#']).unwrap_or(path.len());
         let parts: Vec<_> = path[..path_end].splitn(5, '/').collect();
         let (target, consumed) = match parts.as_slice() {
-            ["link", id] | ["link", id, ""] => (Target::Permalink(id.parse().ok()?), 5 + id.len()),
+            ["link", id, ..] => {
+                let digits = id.bytes().take_while(u8::is_ascii_digit).count();
+                (Target::Permalink(id[..digits].parse().ok()?), 5 + digits)
+            }
             ["shelves", slug, ..] => (Target::Shelf(segment(slug)?), 8 + slug.len()),
             ["books", book, kind @ ("page" | "chapter"), slug, ..] => (
                 Target::Child {
@@ -198,18 +201,26 @@ impl CrossLinkParser {
                 && let Some(marker) = reference_marker(raw)
                 && let Some(range) = markdown_destination(raw, marker)
             {
-                self.markdown_edit(raw, definition.span.start, range, paths, &mut edits);
+                let base = definition.span.start;
+                self.markdown_edit(
+                    markdown,
+                    base + range.start..base + range.end,
+                    &definition.dest,
+                    paths,
+                    &mut edits,
+                );
             }
         }
-        let mut inline_link: Option<(Range<usize>, usize)> = None;
+        let mut inline_link = None;
         for (event, span) in parser.into_offset_iter() {
             match event {
                 Event::Start(Tag::Link {
                     link_type: LinkType::Inline,
+                    dest_url,
                     ..
                 }) => {
                     let start = span.start;
-                    inline_link = Some((span, start));
+                    inline_link = Some((span, start, dest_url));
                 }
                 Event::Start(Tag::Link {
                     link_type: LinkType::Autolink,
@@ -217,29 +228,38 @@ impl CrossLinkParser {
                 }) => {
                     if let Some(raw) = markdown.get(span.clone())
                         && let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+                        && let Some(url) = self.rewrite(inner, paths)
                     {
-                        self.markdown_edit(raw, span.start, 1..1 + inner.len(), paths, &mut edits);
+                        edits.push((span.start + 1..span.end - 1, url));
                     }
                 }
                 Event::End(TagEnd::Link) => {
-                    if let Some((link, label_end)) = inline_link.take()
+                    if let Some((link, label_end, dest)) = inline_link.take()
                         && let Some(raw) = markdown.get(link.clone())
                         && let Some(tail) = markdown.get(label_end..link.end)
                         && let Some(marker) = tail.find("](")
                         && let Some(range) = markdown_destination(raw, label_end - link.start + marker + 2)
                     {
-                        self.markdown_edit(raw, link.start, range, paths, &mut edits);
+                        self.markdown_edit(
+                            markdown,
+                            link.start + range.start..link.start + range.end,
+                            &dest,
+                            paths,
+                            &mut edits,
+                        );
                     }
                 }
                 event => {
-                    if let Some((link, label_end)) = &mut inline_link {
+                    if let Some((link, label_end, _)) = &mut inline_link {
                         *label_end = (*label_end).max(span.end.min(link.end));
                     }
                     if matches!(event, Event::Html(_) | Event::InlineHtml(_))
                         && let Some(raw) = markdown.get(span.clone())
                     {
                         for range in html_href_ranges(raw) {
-                            self.markdown_edit(raw, span.start, range, paths, &mut edits);
+                            if let Some(url) = self.rewrite(&raw[range.clone()], paths) {
+                                edits.push((span.start + range.start..span.start + range.end, url));
+                            }
                         }
                     }
                 }
@@ -264,15 +284,40 @@ impl CrossLinkParser {
 
     fn markdown_edit(
         &self,
-        raw: &str,
-        base: usize,
+        markdown: &str,
         range: Range<usize>,
+        decoded: &str,
         paths: &HashMap<Target, Target>,
         edits: &mut Vec<(Range<usize>, String)>,
     ) {
-        if let Some(url) = raw.get(range.clone()).and_then(|href| self.rewrite(href, paths)) {
-            edits.push((base + range.start..base + range.end, url));
-        }
+        let Some(url) = self.rewrite(decoded, paths) else {
+            return;
+        };
+        // Use the parser's decoded destination for matching. If decoding changed
+        // the spelling, escape the replacement for its original Markdown syntax.
+        let angle = markdown.as_bytes().get(range.start.wrapping_sub(1)) == Some(&b'<');
+        let url = if markdown.get(range.clone()) == Some(decoded) {
+            url
+        } else {
+            let mut escaped = String::new();
+            for c in url.chars() {
+                match c {
+                    '&' => escaped.push_str("&amp;"),
+                    ' ' if !angle => escaped.push_str("&#32;"),
+                    '<' | '>' | '|' => {
+                        escaped.push('\\');
+                        escaped.push(c);
+                    }
+                    '(' | ')' if !angle => {
+                        escaped.push('\\');
+                        escaped.push(c);
+                    }
+                    _ => escaped.push(c),
+                }
+            }
+            escaped
+        };
+        edits.push((range, url));
     }
 }
 
@@ -294,8 +339,16 @@ fn markdown_destination(raw: &str, mut start: usize) -> Option<Range<usize>> {
     }
     if bytes.get(start) == Some(&b'<') {
         start += 1;
-        let end = raw.get(start..)?.find('>')? + start;
-        return Some(start..end);
+        let mut end = start;
+        while let Some(&byte) = bytes.get(end) {
+            match byte {
+                b'>' => return Some(start..end),
+                b'\\' if bytes.get(end + 1).is_some_and(u8::is_ascii_punctuation) => end += 1,
+                _ => {}
+            }
+            end += 1;
+        }
+        return None;
     }
     let mut end = start;
     let mut parens = 0;
@@ -428,6 +481,75 @@ mod tests {
             assert!(parser.target(old).is_some());
             assert_eq!(parser.rewrite(old, &paths).as_deref(), Some(new));
         }
+    }
+
+    #[test]
+    fn permalink_rewriting_preserves_subpaths_and_suffixes() {
+        let parser = CrossLinkParser::default();
+        let routes = HashMap::from([(Target::Permalink(42), Target::Permalink(85))]);
+        let old = "/link/42/extra/path?q=1#frag";
+        let new = "/link/85/extra/path?q=1#frag";
+        let html = format!("<a href=\"{old}\">permalink</a>");
+        assert_eq!(parser.links(&html), [old]);
+        assert_eq!(parser.target(old), Some(Target::Permalink(42)));
+        assert_eq!(
+            parser.rewrite_html(&html, &routes).unwrap(),
+            html.replace(old, new)
+        );
+        let markdown = format!("[permalink]({old})");
+        assert_eq!(
+            parser.rewrite_markdown(&markdown, &routes).unwrap(),
+            markdown.replace(old, new)
+        );
+        assert_eq!(parser.target("/link/invalid/extra"), None);
+    }
+
+    #[test]
+    fn escaped_markdown_destinations_match_decoded_urls_and_round_trip() {
+        let parser = CrossLinkParser::default();
+        let routes = HashMap::from([
+            (Target::Book("my-book".into()), Target::Book("new".into())),
+            (
+                Target::Child {
+                    book: "my-book".into(),
+                    kind: EntityType::Page,
+                    slug: "a_b".into(),
+                },
+                Target::Child {
+                    book: "new".into(),
+                    kind: EntityType::Page,
+                    slug: "new-page".into(),
+                },
+            ),
+        ]);
+        let ordinary = r#"[Book](/books/my\-book) [Page](/books/my\-book/page/a\_b) [Ref][id]
+[Angle](</books/my&#45;book/extra?q=one two&amp;x=\>> "title")
+[Bare](/books/my\-book/extra?q=a&#32;b&amp;x=\))
+
+[id]: /books/my&#45;book#frag
+
+"#;
+        let code = "~~~md\n[Code](/books/my\\-book)\n~~~\n\n    [Code](/books/my\\-book)\n\n`[Code](/books/my\\-book)`\n";
+        let markdown = format!("{ordinary}{code}");
+        let rendered = |md| comrak::markdown_to_html(md, &comrak::Options::default());
+        let original = parser.links(&rendered(&markdown));
+        assert_eq!(original.len(), 5);
+        assert_eq!(original[0], "/books/my-book");
+        assert_eq!(original[1], "/books/my-book/page/a_b");
+        let updated = parser.rewrite_markdown(&markdown, &routes).unwrap();
+        assert!(updated.ends_with(code));
+        assert!(updated.contains("[Book](/books/new) [Page](/books/new/page/new-page)"));
+        assert!(updated.contains("[id]: /books/new#frag"));
+        assert!(updated.contains(r#"[Angle](</books/new/extra?q=one two&amp;x=\>> "title")"#));
+        let links = parser.links(&rendered(&updated));
+        assert_eq!(links.len(), original.len());
+        assert_eq!(
+            links,
+            original
+                .iter()
+                .map(|href| parser.rewrite(href, &routes).unwrap())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

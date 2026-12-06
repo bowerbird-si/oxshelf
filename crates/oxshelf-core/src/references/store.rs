@@ -242,6 +242,7 @@ async fn resolve(
     db: &mut MySqlConnection,
     prefix: &TablePrefix,
     target: Target,
+    source: EntityKey,
 ) -> DomainResult<Option<EntityKey>> {
     let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
     let mut q = QueryBuilder::new(format!(
@@ -270,8 +271,17 @@ async fn resolve(
                 .push(")");
         }
     }
-    // Keep links to trashed targets, preferring a live slug if it was reused.
-    q.push(" ORDER BY e.deleted_at IS NOT NULL,e.id LIMIT 1");
+    // Slugs can be reused while a target is trashed, and restore keeps its slug.
+    // If the URL still matches, prefer the existing edge over a new claimant.
+    // Links without a prior edge resolve to the live target first.
+    let r = prefix.table("references");
+    q.push(format!(
+        " ORDER BY EXISTS (SELECT 1 FROM {r} r WHERE r.to_id=e.id AND r.to_type=e.type AND r.from_id="
+    ))
+    .push_bind(source.id)
+    .push(" AND r.from_type=")
+    .push_bind(source.kind.as_str())
+    .push(") DESC,e.deleted_at IS NOT NULL,e.id LIMIT 1");
     Ok(q.build_query_as().fetch_optional(db).await?)
 }
 
@@ -282,6 +292,19 @@ async fn refresh(
     parser: &CrossLinkParser,
 ) -> DomainResult<()> {
     let table = prefix.table("references");
+    let mut targets = HashSet::new();
+    if let Some(source) = content(db, prefix, key).await? {
+        let paths: HashSet<_> = parser
+            .links(&source.html)
+            .iter()
+            .filter_map(|href| parser.target(href))
+            .collect();
+        for path in paths {
+            if let Some(target) = resolve(db, prefix, path, key).await? {
+                targets.insert(target);
+            }
+        }
+    }
     sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE from_id=? AND from_type=?"
     )))
@@ -289,20 +312,6 @@ async fn refresh(
     .bind(key.kind.as_str())
     .execute(&mut *db)
     .await?;
-    let Some(source) = content(db, prefix, key).await? else {
-        return Ok(());
-    };
-    let paths: HashSet<_> = parser
-        .links(&source.html)
-        .iter()
-        .filter_map(|href| parser.target(href))
-        .collect();
-    let mut targets = HashSet::new();
-    for path in paths {
-        if let Some(target) = resolve(db, prefix, path).await? {
-            targets.insert(target);
-        }
-    }
     let rows: Vec<_> = targets.into_iter().collect();
     for chunk in rows.chunks(500) {
         let mut q =
@@ -318,16 +327,36 @@ async fn refresh(
     Ok(())
 }
 
-fn path(entity: &Entity, book: Option<&str>) -> Option<Target> {
-    Some(match entity.key.kind {
-        EntityType::Shelf => Target::Shelf(entity.slug.clone()),
-        EntityType::Book => Target::Book(entity.slug.clone()),
+fn path(kind: EntityType, slug: String, book: Option<&str>) -> Option<Target> {
+    Some(match kind {
+        EntityType::Shelf => Target::Shelf(slug),
+        EntityType::Book => Target::Book(slug),
         kind => Target::Child {
             book: book?.to_owned(),
             kind,
-            slug: entity.slug.clone(),
+            slug,
         },
     })
+}
+
+async fn copy_path(
+    db: &mut MySqlConnection,
+    prefix: &TablePrefix,
+    key: EntityKey,
+) -> DomainResult<Option<Target>> {
+    let entities = prefix.table("entities");
+    let pages = prefix.table("entity_page_data");
+    let (slug, book): (String, Option<String>) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT e.slug,b.slug FROM {entities} e LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book'
+         LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
+         WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+    )))
+    .bind(key.id)
+    .bind(key.kind.as_str())
+    .fetch_optional(db)
+    .await?
+    .ok_or(DomainError::NotFound)?;
+    Ok(path(key.kind, slug, book.as_deref()))
 }
 
 async fn slug(
@@ -388,28 +417,28 @@ impl ReferenceUpdater {
         let prefix = tx.prefix().clone();
         let db = tx.conn();
         let mut paths = HashMap::new();
-        let mut sources = Vec::new();
         for &(from, to) in copies {
             if from == to || from.kind != to.kind {
                 return Err(DomainError::Invalid("invalid copy mapping"));
             }
-            let old = content(db, &prefix, from).await?.ok_or(DomainError::NotFound)?;
-            let new = content(db, &prefix, to).await?.ok_or(DomainError::NotFound)?;
             if let (Some(a), Some(b)) = (
-                path(&old.entity, old.book_slug.as_deref()),
-                path(&new.entity, new.book_slug.as_deref()),
+                copy_path(db, &prefix, from).await?,
+                copy_path(db, &prefix, to).await?,
             ) {
                 paths.insert(a.identity(), b);
             }
             if from.kind == EntityType::Page {
                 paths.insert(Target::Permalink(from.id), Target::Permalink(to.id));
             }
-            sources.push(new);
         }
-        for source in sources {
-            self.rewrite(db, &prefix, &source, &paths, source.entity.created_by)
-                .await?;
-            refresh(db, &prefix, source.entity.key, &self.parser).await?;
+        // Keep only the mapping in memory, even when copying an entire book.
+        for &(_, key) in copies {
+            {
+                let source = content(db, &prefix, key).await?.ok_or(DomainError::NotFound)?;
+                self.rewrite(db, &prefix, &source, &paths, source.entity.created_by)
+                    .await?;
+            }
+            refresh(db, &prefix, key, &self.parser).await?;
         }
         Ok(())
     }
@@ -429,8 +458,12 @@ impl ReferenceUpdater {
         }
         let old_book = slug(db, prefix, previous.book_id).await?;
         let (Some(old), Some(new)) = (
-            path(previous, old_book.as_deref()),
-            path(&current.entity, current.book_slug.as_deref()),
+            path(key.kind, previous.slug.clone(), old_book.as_deref()),
+            path(
+                key.kind,
+                current.entity.slug.clone(),
+                current.book_slug.as_deref(),
+            ),
         ) else {
             return Ok(());
         };
@@ -453,8 +486,8 @@ impl ReferenceUpdater {
             .await?;
             for child in children {
                 if let (Some(old), Some(new)) = (
-                    path(&child, Some(&previous.slug)),
-                    path(&child, Some(&current.entity.slug)),
+                    path(child.key.kind, child.slug.clone(), Some(&previous.slug)),
+                    path(child.key.kind, child.slug.clone(), Some(&current.entity.slug)),
                 ) {
                     paths.insert(old.identity(), new);
                 }

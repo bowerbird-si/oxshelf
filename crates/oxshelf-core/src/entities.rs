@@ -1298,9 +1298,14 @@ impl Repository {
             }
         };
         let root = self.insert_copy(db, actor, key, request).await?;
+        let root_row = self.lock_entity(db, root).await?;
         let mut copies = vec![(key, root)];
         let mut chapters = HashMap::new();
-        if key.kind == EntityType::Chapter {
+        let allows_book_chapters =
+            key.kind == EntityType::Book && access.check_on(db, &root_row, Permission::ChapterCreate).await?;
+        let allows_book_pages =
+            key.kind == EntityType::Book && access.check_on(db, &root_row, Permission::PageCreate).await?;
+        if key.kind == EntityType::Chapter && access.check_on(db, &root_row, Permission::PageCreate).await? {
             chapters.insert(key.id, root.id);
         }
         let book = if key.kind == EntityType::Book {
@@ -1309,12 +1314,14 @@ impl Repository {
             input.book_id
         };
         for child in children {
-            let chapter = match child.chapter_id.filter(|id| *id != 0) {
-                Some(id) => {
+            let chapter = match (child.key.kind, child.chapter_id.filter(|id| *id != 0)) {
+                (EntityType::Chapter, _) if allows_book_chapters => None,
+                (EntityType::Page, Some(id)) => {
                     let Some(&copy) = chapters.get(&id) else { continue };
                     Some(copy)
                 }
-                None => None,
+                (EntityType::Page, None) if allows_book_pages => None,
+                _ => continue,
             };
             let new = self
                 .insert_copy(
@@ -1330,17 +1337,22 @@ impl Repository {
                 )
                 .await?;
             if child.key.kind == EntityType::Chapter {
-                chapters.insert(child.key.id, new.id);
+                let copied_chapter = self.lock_entity(db, new).await?;
+                if access
+                    .check_on(db, &copied_chapter, Permission::PageCreate)
+                    .await?
+                {
+                    chapters.insert(child.key.id, new.id);
+                }
             }
             copies.push((child.key, new));
         }
-        let root = self.lock_entity(db, root).await?;
         // Parents have already been inserted. Rebuild permissions and then
         // maintain the derived indexes only after the links point at the copies.
         for &(_, copy) in &copies {
             JointPermissionBuilder(self).rebuild(db, Some(copy), None).await?;
         }
-        self.record_activity(db, actor.id(), event(key.kind, true), root.key, "")
+        self.record_activity(db, actor.id(), event(key.kind, true), root, "")
             .await?;
         references.remap_copy(&mut tx, &copies).await?;
         for (_, copy) in copies {
@@ -1348,7 +1360,7 @@ impl Repository {
                 .await?;
         }
         tx.commit().await?;
-        Ok(root)
+        Ok(root_row)
     }
 
     async fn insert_copy(
@@ -1373,9 +1385,10 @@ impl Repository {
             let pages = self.prefix.table("entity_page_data");
             sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown)
-                 SELECT ?,false,template,0,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=0"
+                 SELECT ?,false,template AND ?,0,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=0"
             )))
             .bind(id)
+            .bind(actor.has(Permission::TemplatesManage))
             .bind(source.id)
             .execute(&mut *db)
             .await?

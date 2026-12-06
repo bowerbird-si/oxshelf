@@ -136,7 +136,11 @@ impl SearchOptions {
         result.exacts.append(&mut advanced.exacts);
         result.tags = advanced.tags;
         for (name, val) in filters {
-            if !matches!(val, "" | "0") {
+            let date_filter = matches!(
+                name,
+                "created_after" | "created_before" | "updated_after" | "updated_before"
+            );
+            if !val.is_empty() && (val != "0" || date_filter) {
                 result.filters.push(Filter {
                     key: name.to_owned(),
                     option: value(if val == "true" { "" } else { val }, false),
@@ -370,6 +374,23 @@ mod tests {
         assert!(parsed.exacts[1].negated);
         assert_eq!(parsed.tags[0].value, "some]tag");
         assert_eq!(parsed.filters[1].option.value, "page");
+    }
+
+    #[test]
+    fn advanced_form_keeps_zero_dates_but_not_false_checkboxes() {
+        let parsed = SearchOptions::from_pairs(
+            [
+                ("search", ""),
+                ("filters[created_after]", "0"),
+                ("filters[created_before]", "0"),
+                ("filters[updated_after]", "0"),
+                ("filters[updated_before]", "0"),
+                ("filters[is_template]", "0"),
+            ],
+            true,
+        );
+        assert_eq!(parsed.filters.len(), 4);
+        assert!(parsed.filters.iter().all(|f| f.option.value == "0"));
     }
 
     #[test]

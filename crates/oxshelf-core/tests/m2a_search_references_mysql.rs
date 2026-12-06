@@ -205,7 +205,7 @@ async fn reference_graph_rewrites_book_children_markdown_and_copy_mapping() -> R
         let private = repo.create_page(&admin, source_book.id, None, &page("Hidden source", &format!("<a href=\"/link/{}\">private</a>", target.id))).await?.entity.key;
         PermissionsUpdater::new(&repo).update_entity_permissions(&admin, private, &[DENY_PUBLIC], None).await?;
         let markdown = format!(
-            "[target](/books/old-name/page/target#example) [target again](/link/{}) [chapter][ch] [book](/books/old-name) [external](https://external.test/books/old-name/page/target)\n\n[ch]: /books/old-name/chapter/chapter-a",
+            "[target](/books/old-name/page/target#example) [target again](/link/{}) [chapter][ch] [book](/books/old\\-name) [external](https://external.test/books/old-name/page/target)\n\n[ch]: /books/old-name/chapter/chapter-a",
             target.id
         );
         let source = repo.create_page(&admin, source_book.id, None, &PageInput {
@@ -220,6 +220,7 @@ async fn reference_graph_rewrites_book_children_markdown_and_copy_mapping() -> R
         repo.update_container(&admin, old, &container("New Name")).await?;
         let changed = repo.page(source.entity.key.id).await?.ok_or("lost source")?;
         assert_eq!(changed.revision_count, source.revision_count + 1);
+        assert!(changed.markdown.contains("[book](/books/new-name)"));
         assert!(changed.html.contains("/books/new-name/page/target#example"), "{}", changed.html);
         assert!(changed.markdown.contains("[ch]: /books/new-name/chapter/chapter-a"));
         assert!(changed.markdown.contains("https://external.test/books/old-name/page/target"));
@@ -292,24 +293,107 @@ async fn regeneration_keeps_trashed_targets_for_restore_and_later_rename() -> Re
         let repo = f.repo.clone().with_domain_hook(ReferenceUpdater::default());
         let admin = repo.user_context(1).await?;
         let book = repo.create_book(&admin, &container("My Book")).await?.entity.key;
-        let target = repo.create_page(&admin, book.id, None, &page("My Page", "")).await?.entity.key;
-        let source = repo.create_page(&admin, book.id, None, &page("Source", "<a href='/books/My-Book/page/My-Page#part'>Example</a><a href='/books/My-Book/references?sort=1#top'>Book links</a>")).await?.entity.key;
+        let target = repo
+            .create_page(&admin, book.id, None, &page("My Page", ""))
+            .await?;
+        let old_href = "/books/My-Book/page/My-Page#part";
+        let link = format!("<a href='{old_href}'>Example</a>");
+        let source = repo
+            .create_page(
+                &admin,
+                book.id,
+                None,
+                &page(
+                    "Source",
+                    &format!("{link}<a href='/books/My-Book/references?sort=1#top'>Book links</a>"),
+                ),
+            )
+            .await?
+            .entity
+            .key;
         let store = ReferenceStore::new(&repo);
-        assert_eq!(store.incoming_count(&admin, target).await?, 1);
+        assert_eq!(store.incoming_count(&admin, target.entity.key).await?, 1);
         assert_eq!(store.incoming_count(&admin, book).await?, 1);
         let trash = TrashCan::new(&repo);
-        let deletion = trash.soft_destroy_page(&admin, target.id).await?;
+        let deletion = trash.soft_destroy_page(&admin, target.entity.key.id).await?;
+        // BookStack v26.09.3 allows slug reuse during trash and restores
+        // without changing the slug. Keep an existing backlink's identity
+        // through that ambiguity instead of retargeting it at regeneration.
+        let replacement = repo
+            .create_page(&admin, book.id, None, &page("My Page", ""))
+            .await?;
+        assert_eq!(replacement.entity.slug, target.entity.slug);
+        let new_source = repo
+            .create_page(&admin, book.id, None, &page("New source", &link))
+            .await?
+            .entity
+            .key;
         store.regenerate(&admin, &CrossLinkParser::default()).await?;
-        assert!(store.incoming(&admin, target).await.is_err());
+        assert!(store.incoming(&admin, target.entity.key).await.is_err());
+        assert_eq!(
+            store
+                .incoming(&admin, replacement.entity.key)
+                .await?
+                .iter()
+                .map(|(row, _)| row.key)
+                .collect::<Vec<_>>(),
+            [new_source]
+        );
         trash.restore_from_deletion(&admin, deletion).await?;
-        assert_eq!(store.incoming(&admin, target).await?[0].0.key, source);
-        repo.update_page(&admin, target.id, &page("Renamed page", "")).await?;
-        repo.update_container(&admin, book, &container("Renamed book")).await?;
+        let restored = repo
+            .page(target.entity.key.id)
+            .await?
+            .ok_or("lost restored target")?;
+        assert_eq!(restored.entity.slug, replacement.entity.slug);
+        store.regenerate(&admin, &CrossLinkParser::default()).await?;
+        assert_eq!(
+            store
+                .incoming(&admin, target.entity.key)
+                .await?
+                .iter()
+                .map(|(row, _)| row.key)
+                .collect::<Vec<_>>(),
+            [source]
+        );
+        assert_eq!(
+            store
+                .incoming(&admin, replacement.entity.key)
+                .await?
+                .iter()
+                .map(|(row, _)| row.key)
+                .collect::<Vec<_>>(),
+            [new_source]
+        );
+        repo.update_page(&admin, target.entity.key.id, &page("Renamed page", ""))
+            .await?;
+        assert!(
+            repo.page(new_source.id)
+                .await?
+                .ok_or("lost new source")?
+                .html
+                .contains(old_href)
+        );
+        repo.update_container(&admin, book, &container("Renamed book"))
+            .await?;
         let html = repo.page(source.id).await?.ok_or("lost source")?.html;
-        assert!(html.contains("/books/renamed-book/page/renamed-page#part"), "{html}");
-        assert!(html.contains("/books/renamed-book/references?sort=1#top"), "{html}");
+        assert!(
+            html.contains("/books/renamed-book/page/renamed-page#part"),
+            "{html}"
+        );
+        assert!(
+            html.contains("/books/renamed-book/references?sort=1#top"),
+            "{html}"
+        );
+        assert!(
+            repo.page(new_source.id)
+                .await?
+                .ok_or("lost new source")?
+                .html
+                .contains("/books/renamed-book/page/my-page#part")
+        );
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]
@@ -333,12 +417,25 @@ async fn dates_filter_results_instead_of_broadening_them() -> Result {
             ("{created_after:2025-01-02}", Some(new)),
             ("{created_after:2025-01-02 12:00:00}", Some(new)),
             ("{created_before:2025-01-02T12:00:00}", Some(old)),
+            ("{created_after:2025-01-02T17:30:00+05:30}", Some(new)),
+            ("{created_before:2025-01-02 08:30:00 -0330}", Some(old)),
+            ("{created_before:2025-01-02T12:00:00Z}", Some(old)),
+            ("{created_before:2025-01-02T12:00:00+2460}", None),
+            ("-{created_after:2025-02-29T12:00:00+04:30}", None),
             ("{created_after:invalid}", None),
             ("-{updated_before:invalid}", None),
         ] {
             let hits = runner.run(&SearchOptions::parse(filter, true), SearchScope::Book(book.id), 1, 25).await?;
             assert_eq!(hits.results.into_iter().map(|hit| hit.entity.key).collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>(), "{filter}");
         }
+        let form = SearchOptions::from_pairs([("search", ""), ("filters[created_after]", "0")], true);
+        let hits = runner.run(&form, SearchScope::Book(book.id), 1, 25).await?;
+        assert_eq!(hits.total, 0);
+        let form = SearchOptions::from_pairs(
+            [("search", ""), ("filters[created_after]", "2025-01-02 09:00:00-03:00")], true
+        );
+        let hits = runner.run(&form, SearchScope::Book(book.id), 1, 25).await?;
+        assert_eq!(hits.results.into_iter().map(|hit| hit.entity.key).collect::<Vec<_>>(), [new]);
         Ok(())
     }).await
 }
@@ -371,7 +468,7 @@ async fn production_copy_remaps_links_and_graph_in_one_transaction() -> Result {
         let target = repo.create_page(&admin, original.id, Some(chapter.id), &page("Target", "")).await?.entity.key;
         let source = repo.create_page(&admin, original.id, Some(chapter.id), &PageInput {
             name: Some("Source"), markdown: Some(&format!(
-                "[sibling](https://wiki.test/wiki/books/Original/page/Target#frag) [jump](/wiki/link/{}) [chapter](/wiki/books/original/chapter/grouped/references)",
+                "[sibling](https://wiki.test/wiki/books/Original/page/Target#frag) [jump](/wiki/link/{}/extra/path?q=1#frag) [chapter](/wiki/books/original/chapter/grouped/references)",
                 target.id,
             )), ..Default::default()
         }).await?.entity.key;
@@ -386,7 +483,7 @@ async fn production_copy_remaps_links_and_graph_in_one_transaction() -> Result {
         let copied = |name| children.iter().find(|row| row.entity.name == name).map(|row| row.entity.key).ok_or("missing copied child");
         let copied_page = repo.page(copied("Source")?.id).await?.ok_or("missing copy")?;
         assert!(copied_page.markdown.contains("/library-copy/page/target#frag"), "{}", copied_page.markdown);
-        assert!(copied_page.html.contains(&format!("/wiki/link/{}", copied("Target")?.id)));
+        assert!(copied_page.html.contains(&format!("/wiki/link/{}/extra/path?q=1#frag", copied("Target")?.id)));
         assert!(copied_page.html.contains("/library-copy/chapter/grouped/references"));
         let store = ReferenceStore::new(&repo);
         assert_eq!(store.incoming(&guest, copied("Target")?).await?[0].0.key, copied("Source")?);
@@ -404,4 +501,180 @@ async fn production_copy_remaps_links_and_graph_in_one_transaction() -> Result {
         assert_eq!(store.incoming_count(&guest, target).await?, 2);
         Ok(())
     }).await
+}
+
+async fn copy_actor(
+    repo: &oxshelf_core::repository::Repository,
+    admin: &oxshelf_core::auth::UserContext,
+    name: &str,
+    grants: &[oxshelf_core::permissions::Permission],
+) -> Result<oxshelf_core::auth::UserContext> {
+    use oxshelf_core::{roles::RoleInput, users::UserInput};
+    let role = repo
+        .create_role(
+            admin,
+            &RoleInput {
+                name,
+                permissions: grants,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let user = repo
+        .create_user(
+            admin,
+            &UserInput {
+                name,
+                email: &format!("{name}@example.test"),
+                password: None,
+                role_ids: &[role.id],
+            },
+        )
+        .await?;
+    Ok(repo.user_context(user.id).await?)
+}
+
+#[tokio::test]
+async fn copies_skip_descendants_without_creation_permission_on_new_parents() -> Result {
+    live(|f| async move {
+        use oxshelf_core::{entities::CopyInput, permissions::Permission::*};
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let original = repo.create_book(&admin, &container("Original")).await?.entity.key;
+        let chapter = repo
+            .create_chapter(&admin, original.id, &container("Chapter"))
+            .await?
+            .entity
+            .key;
+        repo.create_page(&admin, original.id, Some(chapter.id), &page("Nested page", ""))
+            .await?;
+        repo.create_page(&admin, original.id, None, &page("Direct page", ""))
+            .await?;
+        let chapter_creator = copy_actor(
+            repo,
+            &admin,
+            "chapters",
+            &[
+                BookViewAll,
+                ChapterViewAll,
+                PageViewAll,
+                BookCreateAll,
+                ChapterCreateAll,
+            ],
+        )
+        .await?;
+        let page_creator = copy_actor(
+            repo,
+            &admin,
+            "pages",
+            &[
+                BookViewAll,
+                ChapterViewAll,
+                PageViewAll,
+                BookCreateAll,
+                PageCreateAll,
+            ],
+        )
+        .await?;
+        let updater = ReferenceUpdater::default();
+        let runner = SearchRunner::new(repo, &admin);
+
+        for (actor, name, only_child) in [
+            (&chapter_creator, "Chapters only", "Chapter"),
+            (&page_creator, "Pages only", "Direct page"),
+        ] {
+            let input = CopyInput {
+                name,
+                book_id: None,
+                chapter_id: None,
+            };
+            let copy = repo.copy_entity(actor, original, &input, &updater).await?;
+            let children = runner
+                .run(&SearchOptions::default(), SearchScope::Book(copy.key.id), 1, 20)
+                .await?;
+            assert_eq!(
+                children
+                    .results
+                    .iter()
+                    .map(|row| row.entity.name.as_str())
+                    .collect::<Vec<_>>(),
+                [only_child]
+            );
+        }
+
+        let destination = repo
+            .create_book(&admin, &container("Destination"))
+            .await?
+            .entity
+            .key;
+        let input = CopyInput {
+            name: "Chapter copy",
+            book_id: Some(destination.id),
+            chapter_id: None,
+        };
+        let copy = repo
+            .copy_entity(&chapter_creator, chapter, &input, &updater)
+            .await?;
+        assert_eq!(copy.book_id, Some(destination.id));
+        let children = runner
+            .run(
+                &SearchOptions::default(),
+                SearchScope::Chapter(copy.key.id),
+                1,
+                20,
+            )
+            .await?;
+        assert_eq!(children.total, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn copying_a_template_requires_template_management_to_keep_its_flag() -> Result {
+    live(|f| async move {
+        use oxshelf_core::{entities::CopyInput, permissions::Permission::*};
+        let repo = &f.repo;
+        let admin = repo.user_context(1).await?;
+        let editor = copy_actor(repo, &admin, "editor", &[BookViewAll, PageViewAll, PageCreateAll]).await?;
+        let manager = copy_actor(
+            repo,
+            &admin,
+            "manager",
+            &[BookViewAll, PageViewAll, PageCreateAll, TemplatesManage],
+        )
+        .await?;
+        let book = repo.create_book(&admin, &container("Book")).await?.entity.key;
+        let template = repo
+            .create_page(
+                &admin,
+                book.id,
+                None,
+                &PageInput {
+                    template: Some(true),
+                    ..page("Template", "<p>Body</p>")
+                },
+            )
+            .await?;
+        assert!(template.template);
+        let updater = ReferenceUpdater::default();
+        for (actor, name, expected) in [
+            (&editor, "Regular copy", false),
+            (&manager, "Template copy", true),
+        ] {
+            let input = CopyInput {
+                name,
+                book_id: Some(book.id),
+                chapter_id: None,
+            };
+            let copy = repo
+                .copy_entity(actor, template.entity.key, &input, &updater)
+                .await?;
+            let copy = repo.page(copy.key.id).await?.ok_or("lost copy")?;
+            assert_eq!(copy.template, expected);
+            assert_eq!(copy.html, template.html);
+        }
+        Ok(())
+    })
+    .await
 }
