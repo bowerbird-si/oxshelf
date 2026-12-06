@@ -45,7 +45,7 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Risk:** Newlines (`\r`/`\n`) in sender names, subjects, or addresses could inject arbitrary SMTP headers. Misconfigured TLS could silently downgrade credentials or message contents to cleartext over non-loopback networks.
 - **Mitigation:**
   - Construct messages through an internal `EmailMessage` value type backed by `lettre`'s typed address/header APIs (rejecting CRLF header injection).
-  - Require TLS (`tls`/`smtps` or `starttls`) for all non-loopback SMTP hosts by default (both authenticated and unauthenticated); plaintext `none` is permitted only for loopback hosts (`localhost`, `127.0.0.1`, `::1`) unless an explicit insecure-plaintext opt-in is configured.
+  - Require TLS (`tls`/`smtps` or `starttls`) for all non-loopback SMTP hosts (both authenticated and unauthenticated); plaintext `none` is permitted only for unauthenticated loopback relays (`localhost`, `127.0.0.1`, `::1`).
   - Use `rustls` exclusively (no native OpenSSL dependency).
 
 ### T5. Authorization bypass and stored XSS (M1–M6 forward invariants)
