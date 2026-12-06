@@ -144,19 +144,29 @@ impl QueryParams {
 }
 
 /// Checks whether a static asset query carries a non-empty `version` parameter
-/// without allocating a full decoded query map.
+/// by scanning raw query bytes with zero heap allocation.
 pub(super) fn query_has_version(value: &[u8]) -> bool {
     if value.len() > MAX_QUERY_BYTES {
         return false;
     }
     let mut non_empty = false;
     let mut seen = 0usize;
-    for (key, val) in url::form_urlencoded::parse(value) {
+    for pair in value.split(|&b| b == b'&') {
+        if pair.is_empty() {
+            continue;
+        }
         seen += 1;
-        if seen > MAX_QUERY_PAIRS || key.len() > MAX_QUERY_KEY || val.len() > MAX_QUERY_VALUE {
+        if seen > MAX_QUERY_PAIRS {
             return false;
         }
-        if key == "version" {
+        let (key, val) = match pair.iter().position(|&b| b == b'=') {
+            Some(eq) => (&pair[..eq], &pair[eq + 1..]),
+            None => (pair, &[][..]),
+        };
+        if key.len() > MAX_QUERY_KEY || val.len() > MAX_QUERY_VALUE {
+            return false;
+        }
+        if key == b"version" {
             non_empty = !val.is_empty();
         }
     }

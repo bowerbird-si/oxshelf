@@ -91,28 +91,51 @@ pub trait DomainHook: Send + Sync {
     }
 }
 
-/// A transaction that already holds the repository's shared domain lock.
+/// A transaction bound to a specific [`Repository`] that already holds its
+/// shared domain lock.
 ///
 /// Use [`Repository::begin_domain_transaction`] so callers writing derived or
-/// auxiliary entity rows (such as tags) acquire locks in the same canonical
-/// order as entity mutations before firing lifecycle hooks.
-pub struct DomainTransaction<'a>(Transaction<'a, MySql>);
+/// auxiliary entity rows (such as tags) acquire locks in canonical order and
+/// always dispatch hooks on the originating repository namespace.
+pub struct DomainTransaction<'a> {
+    repo: &'a Repository,
+    tx: Transaction<'a, MySql>,
+}
 
 impl DomainTransaction<'_> {
     /// Returns the underlying transaction connection for reads and writes.
     pub fn conn(&mut self) -> &mut MySqlConnection {
-        &mut self.0
+        &mut self.tx
+    }
+
+    /// Notifies registered hooks on the originating repository after saving an entity's tags.
+    ///
+    /// Propagate errors and commit only after the notification succeeds.
+    ///
+    /// ```no_run
+    /// # async fn notify(repo: &oxshelf_core::repository::Repository, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let mut tx = repo.begin_domain_transaction().await?;
+    /// // After saving tags on tx.conn():
+    /// tx.notify_tags_saved(key).await?;
+    /// tx.commit().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn notify_tags_saved(&mut self, key: EntityKey) -> DomainResult<()> {
+        self.repo
+            .emit_entity_event(&mut self.tx, EntityEvent::TagsSaved(key))
+            .await
     }
 
     /// Commits the transaction.
     pub async fn commit(self) -> DomainResult<()> {
-        self.0.commit().await?;
+        self.tx.commit().await?;
         Ok(())
     }
 
     /// Rolls back the transaction.
     pub async fn rollback(self) -> DomainResult<()> {
-        self.0.rollback().await?;
+        self.tx.rollback().await?;
         Ok(())
     }
 }
@@ -133,16 +156,16 @@ impl Repository {
         self
     }
 
-    /// Begins a transaction and acquires the shared domain lock in canonical order.
+    /// Begins a transaction bound to this repository and acquires its shared domain lock.
     ///
     /// Callers writing auxiliary entity data (such as tags) must use this entry
-    /// point before executing writes and calling [`Repository::notify_tags_saved`].
+    /// point before executing writes and calling [`DomainTransaction::notify_tags_saved`].
     ///
     /// ```no_run
     /// # async fn save_tags(repo: &oxshelf_core::repository::Repository, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
     /// let mut tx = repo.begin_domain_transaction().await?;
     /// // Write tag rows using tx.conn(), then notify hooks before commit:
-    /// repo.notify_tags_saved(&mut tx, key).await?;
+    /// tx.notify_tags_saved(key).await?;
     /// tx.commit().await?;
     /// # Ok(())
     /// # }
@@ -150,30 +173,7 @@ impl Repository {
     pub async fn begin_domain_transaction(&self) -> DomainResult<DomainTransaction<'_>> {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        Ok(DomainTransaction(tx))
-    }
-
-    /// Notifies registered hooks after a tag writer saves an entity's tags.
-    ///
-    /// Requires a [`DomainTransaction`] created by [`Repository::begin_domain_transaction`]
-    /// so the shared domain lock is held before any tag writes or hook callbacks run.
-    ///
-    /// ```no_run
-    /// # async fn notify(repo: &oxshelf_core::repository::Repository, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
-    /// let mut tx = repo.begin_domain_transaction().await?;
-    /// // After saving tags on tx.conn():
-    /// repo.notify_tags_saved(&mut tx, key).await?;
-    /// tx.commit().await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn notify_tags_saved(
-        &self,
-        tx: &mut DomainTransaction<'_>,
-        key: EntityKey,
-    ) -> DomainResult<()> {
-        self.emit_entity_event(tx.conn(), EntityEvent::TagsSaved(key))
-            .await
+        Ok(DomainTransaction { repo: self, tx })
     }
 
     pub(crate) async fn emit_entity_event(

@@ -98,11 +98,11 @@ async fn hooks_read_uncommitted_entity_and_errors_roll_back_both_writes() -> Res
         assert_eq!(observed("restore").await?.as_deref(), Some("New name"));
 
         let mut tx = repo.begin_domain_transaction().await?;
-        repo.notify_tags_saved(&mut tx, key).await?;
+        tx.notify_tags_saved(key).await?;
         tx.rollback().await?;
         assert_eq!(observed("tags").await?, None);
         let mut tx = repo.begin_domain_transaction().await?;
-        repo.notify_tags_saved(&mut tx, key).await?;
+        tx.notify_tags_saved(key).await?;
         tx.commit().await?;
         assert_eq!(observed("tags").await?.as_deref(), Some("New name"));
         Ok(())

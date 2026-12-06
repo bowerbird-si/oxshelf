@@ -642,13 +642,7 @@ async fn dynamic(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    let ParsedBody {
-        form,
-        is_form,
-        json_body,
-        files,
-        upload_permit,
-    } = if changing {
+    let parsed = if changing {
         match input::parse_body(
             &parts.headers,
             body,
@@ -692,7 +686,7 @@ async fn dynamic(
         ..Default::default()
     });
     if changing {
-        let from_form = is_form.then(|| form.get("_token")).flatten();
+        let from_form = parsed.is_form.then(|| parsed.form.get("_token")).flatten();
         let from_header = parts
             .headers
             .get("x-csrf-token")
@@ -710,8 +704,8 @@ async fn dynamic(
             };
         }
     }
-    let method = if parts.method == Method::POST && is_form {
-        match form.text("_method").to_ascii_uppercase().as_str() {
+    let method = if parts.method == Method::POST && parsed.is_form {
+        match parsed.form.text("_method").to_ascii_uppercase().as_str() {
             "PUT" => Method::PUT,
             "PATCH" => Method::PATCH,
             "DELETE" => Method::DELETE,
@@ -766,10 +760,10 @@ async fn dynamic(
         rotate: false,
         actor: None,
         ctx,
-        form,
-        json_body,
-        files,
-        upload_permit,
+        form: parsed.form,
+        json_body: parsed.json_body,
+        files: parsed.files,
+        upload_permit: parsed.upload_permit,
         query,
         method,
     };
