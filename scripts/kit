@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+# Runs the bowerbird-si package kit at the commit kit.toml pins, so every contributor and CI run the
+# same checks. Managed by the kit (`kit upgrade` replaces it); don't edit.
+#
+#   scripts/kit ci            everything CI runs
+#   scripts/kit ci --list     the steps; scripts/kit ci <step> runs one
+#   scripts/kit --help        every command
+#
+# Needs git and Python 3.11 or newer. KIT_HOME=<kit checkout> runs that checkout instead (kit development).
+set -eu
+export BOWERBIRD_KIT_WRAPPER=1
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [ -n "${KIT_HOME:-}" ]; then exec python3 "$KIT_HOME/bin/kit" --root "$root" "$@"; fi
+commit=$(sed -n 's/^commit *= *"\([0-9a-f]\{40\}\)".*/\1/p' "$root/kit.toml" | head -n 1)
+if [ -z "$commit" ]; then echo "scripts/kit: kit.toml has no [kit] commit" >&2; exit 1; fi
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/bowerbird-kit/kit-$commit"
+if [ ! -f "$cache/bin/kit" ]; then
+  tmp="$cache.tmp.$$"
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  git -C "$tmp" init -q
+  git -C "$tmp" fetch -q --depth 1 https://github.com/bowerbird-si/package-kit "$commit"
+  git -C "$tmp" checkout -q FETCH_HEAD
+  mv "$tmp" "$cache" 2>/dev/null || rm -rf "$tmp"
+fi
+exec python3 "$cache/bin/kit" --root "$root" "$@"

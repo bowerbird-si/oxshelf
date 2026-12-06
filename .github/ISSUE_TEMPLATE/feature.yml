@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest an addition or change.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need to do?
+      description: Describe the problem before the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or behaviour
+      description: For a port, link the PHP package's equivalent if there is one.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered

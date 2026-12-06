@@ -1,0 +1,33 @@
+# The package kit's pin and this package's settings for it.
+# `kit upgrade` updates [kit]; the rest is yours. Reference: the kit's README.
+
+[kit]
+version = "0.2.8"
+commit = "20bae50ff528a04c8f11b943d0d52dbf24b9e2d8"
+
+[package]
+name = "oxshelf"
+slug = "oxshelf"
+language = "rust"
+kind = "original"
+description = "Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack. Community package, not affiliated with Laravel."
+status = "pre-release"          # pre-release until the first release, then alpha | beta | stable
+laravel = true
+maintenance = "active"          # active | maintenance | unmaintained
+security_sensitive = true
+trust_line = false              # the maintainers' decision; shows the trust line in the README
+used_in_bowerbird = false       # true only when Bowerbird runs it
+
+[readme]
+listed = false                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
+scorecard_badge = false         # true once an OpenSSF Scorecard report is published
+
+[ci]
+services = []                   # postgres, redis, mysql: started by `kit ci` in CI
+run_examples = []               # examples to run, not just build
+
+[ci.env]
+# TEST_DATABASE_URL = "{postgres_url}"
+
+[ci.skip]
+# step = "Why this step doesn't apply, in a sentence."

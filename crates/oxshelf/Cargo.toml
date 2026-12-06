@@ -1,0 +1,20 @@
+[package]
+name = "oxshelf"
+description = "Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack. Community package, not affiliated with Laravel."
+documentation = "https://docs.rs/oxshelf"
+readme = "README.md"
+keywords = ["oxshelf"]
+categories = ["web-programming"]
+include = ["src/**", "examples/**", "README.md", "LICENSE", "Cargo.toml"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

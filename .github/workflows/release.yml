@@ -1,0 +1,292 @@
+# Managed by kit upgrade. Dispatch from main after the release PR is merged and green.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version in X.Y.Z form
+        required: true
+        type: string
+      crate:
+        description: Crate name for independent workspaces
+        required: false
+        type: string
+      recover:
+        description: Finish an existing tagged release whose packages are already published.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  KIT_SHA: 20bae50ff528a04c8f11b943d0d52dbf24b9e2d8 # kit-v0.2.8
+  VERSION: ${{ inputs.version }}
+  RELEASE_CRATE: ${{ inputs.crate }}
+
+concurrency:
+  group: release
+
+jobs:
+  verify:
+    if: inputs.recover == false && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+      attempt: ${{ steps.verify.outputs.attempt }}
+      digest: ${{ steps.verify.outputs.digest }}
+      artifact: ${{ steps.artifact.outputs.artifact-id }}
+      zip-digest: ${{ steps.artifact.outputs.artifact-digest }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: package
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Install the release toolchain
+        run: |
+          rust_version=$(cd package && rustc --version | cut -d ' ' -f 2)
+          [[ "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install "$rust_version" --profile minimal
+      - name: Verify the release
+        id: verify
+        run: |
+          python3 -I kit/bin/kit --root package release verify --version "$VERSION" --crate "$RELEASE_CRATE" \
+            --artifacts "$RUNNER_TEMP/release-artifacts"
+      - name: Upload the verified artifacts
+        id: artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-${{ github.run_attempt }}-${{ steps.verify.outputs.digest }}
+          path: ${{ runner.temp }}/release-artifacts/
+          if-no-files-found: error
+
+  tag:
+    if: inputs.recover == false
+    needs: verify
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      attempt: ${{ steps.claim.outputs.attempt }}
+      receipt: ${{ steps.receipt.outputs.artifact-id }}
+      receipt-digest: ${{ steps.receipt.outputs.artifact-digest }}
+    env:
+      VERIFIED_ARTIFACT: ${{ needs.verify.outputs.artifact }}
+      VERIFIED_ZIP_DIGEST: ${{ needs.verify.outputs.zip-digest }}
+      VERIFY_ATTEMPT: ${{ needs.verify.outputs.attempt }}
+      VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+      VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          path: package
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Prepare the tag receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage prepare-tag \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
+            --receipt "$RUNNER_TEMP/receipt.json"
+      - name: Upload the tag receipt
+        id: receipt
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-receipt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          overwrite: false
+      - name: Claim and verify the release tags
+        id: claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT_ARTIFACT: ${{ steps.receipt.outputs.artifact-id }}
+          RECEIPT_DIGEST: ${{ steps.receipt.outputs.artifact-digest }}
+        run: |
+          python3 -I kit/bin/kit --root package release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage tag --commit "$VERIFIED_COMMIT"
+
+  upload:
+    if: inputs.recover == false
+    needs: [verify, tag]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      RECEIPT_ARTIFACT: ${{ needs.tag.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ needs.tag.outputs.receipt-digest }}
+      TAG_ATTEMPT: ${{ needs.tag.outputs.attempt }}
+      VERIFIED_ARTIFACT: ${{ needs.verify.outputs.artifact }}
+      VERIFIED_ZIP_DIGEST: ${{ needs.verify.outputs.zip-digest }}
+      VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+      VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+    steps:
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Download and check the receipt and verified archives
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I kit/bin/kit release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry-check \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
+            --receipt "$RUNNER_TEMP/tag-receipt/receipt.json"
+      - name: Request a short-lived crates.io token
+        if: steps.prepare.outputs.upload == 'true'
+        uses: rust-lang/crates-io-auth-action@63a7064947ceca9989005e118db3a5fecdc9259f # v1.0.0
+        id: auth
+      - name: Upload the verified crates
+        if: steps.prepare.outputs.upload == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I kit/bin/kit release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
+            --receipt "$RUNNER_TEMP/tag-receipt/receipt.json"
+
+  recover:
+    if: inputs.recover && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      finalize: ${{ steps.recover.outputs.finalize }}
+      commit: ${{ steps.recover.outputs.commit }}
+      run-id: ${{ steps.recover.outputs.run_id }}
+      attempt: ${{ steps.recover.outputs.attempt }}
+      receipt: ${{ steps.recover.outputs.receipt }}
+      receipt-digest: ${{ steps.recover.outputs.receipt_digest }}
+      artifact: ${{ steps.recover.outputs.artifact }}
+      zip-digest: ${{ steps.recover.outputs.zip_digest }}
+      digest: ${{ steps.recover.outputs.digest }}
+    steps:
+      - name: Check out the dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: package
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Check the release receipt and published packages
+        id: recover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+        run: python3 -I kit/bin/kit --root package release recover --version "$VERSION" --crate "$RELEASE_CRATE"
+
+  finalize:
+    needs: [verify, tag, upload, recover]
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.recover && needs.recover.result == 'success' && needs.recover.outputs.finalize == 'true') ||
+       (inputs.recover == false && needs.verify.result == 'success' &&
+        needs.tag.result == 'success' && needs.upload.result == 'success'))
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      attestations: write
+      id-token: write
+    env:
+      RECOVER: ${{ inputs.recover }}
+      VERIFIED_RUN_ID: ${{ needs.recover.outputs.run-id }}
+      RECEIPT_ARTIFACT: ${{ needs.recover.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ needs.recover.outputs.receipt-digest }}
+      VERIFIED_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.artifact || needs.verify.outputs.artifact }}
+      VERIFIED_ZIP_DIGEST: ${{ inputs.recover && needs.recover.outputs.zip-digest || needs.verify.outputs.zip-digest }}
+      TAG_ATTEMPT: ${{ inputs.recover && needs.recover.outputs.attempt || needs.tag.outputs.attempt }}
+      VERIFIED_COMMIT: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+      VERIFIED_DIGEST: ${{ inputs.recover && needs.recover.outputs.digest || needs.verify.outputs.digest }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+          path: package
+          fetch-depth: ${{ inputs.recover && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Download and check the verified archives
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --crate "$RELEASE_CRATE" --stage artifacts \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts"
+      - name: Attest the release artifacts
+        if: inputs.recover == false
+        uses: actions/attest-build-provenance@e4d4f7c39adfa4c260fb5c147f0622000aa14b99 # v4.0.0
+        with:
+          subject-path: ${{ runner.temp }}/release-artifacts/*.crate
+      - name: Attest the recovered release artifacts
+        if: inputs.recover && steps.prepare.outputs.finalize == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-artifacts/*.crate
+          predicate-type: https://github.com/bowerbird-si/package-kit/attestations/release-recovery/v1
+          predicate-path: ${{ steps.prepare.outputs.predicate }}
+      - name: Publish the GitHub release
+        if: inputs.recover == false || steps.prepare.outputs.finalize == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --crate "$RELEASE_CRATE" \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts"

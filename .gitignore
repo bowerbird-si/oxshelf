@@ -1,0 +1,4 @@
+/target
+/conformance/php/vendor
+/fuzz/target
+/fuzz/corpus/*/.*

@@ -1,0 +1,3 @@
+# Library code never unwraps; tests may.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

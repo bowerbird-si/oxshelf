@@ -1,0 +1,10 @@
+name: Question or idea
+description: Ask something, suggest something, or start a discussion. No template to fill in.
+labels: [question]
+body:
+  - type: textarea
+    id: text
+    attributes:
+      label: Your question or idea
+    validations:
+      required: true
