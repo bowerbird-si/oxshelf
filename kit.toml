@@ -35,8 +35,12 @@ package = "laravel-rust-image"
 why = "Image resizing, thumbnailing and encoding for wiki uploads"
 
 [[readme.related]]
-package = "laravel-rust-pdf"
-why = "Pure-Rust HTML-to-PDF export for books, chapters and pages"
+package = "laravel-rust-markdown"
+why = "Markdown rendering with BookStack editor extensions"
+
+[[readme.related]]
+package = "laravel-rust-html-to-markdown"
+why = "HTML-to-Markdown conversion when switching page editors"
 
 [[readme.related]]
 package = "laravel-rust-format"

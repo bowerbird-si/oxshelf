@@ -1,11 +1,9 @@
 //! Draft page workflow, autosaves, and published page revisions.
 
-use std::borrow::Cow;
-
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
-    entities::validate_name,
+    entities::{ContentOptions, validate_name},
     hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType, Page},
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
@@ -107,15 +105,21 @@ fn key(id: u64) -> EntityKey {
     EntityKey::new(id, EntityType::Page)
 }
 
-fn canonical_html<'a>(html: &'a str, markdown: &str) -> Cow<'a, str> {
+fn prepare_page_content(
+    options: ContentOptions,
+    html: &str,
+    markdown: &str,
+) -> DomainResult<(String, String)> {
     if markdown.is_empty() {
-        return Cow::Borrowed(html);
+        return options.prepare(html);
     }
-    let mut options = comrak::Options::default();
-    options.extension.table = true;
-    options.extension.strikethrough = true;
-    options.extension.tasklist = true;
-    Cow::Owned(comrak::markdown_to_html(markdown, &options))
+    // Markdown intentionally accepts literal HTML, so the resulting HTML must
+    // use the wiki policy even if filtering of submitted editor HTML is disabled.
+    ContentOptions {
+        filtering: true,
+        ..options
+    }
+    .prepare(&crate::markdown::render_markdown(markdown)?)
 }
 
 impl Repository {
@@ -246,7 +250,7 @@ impl Repository {
         ))).bind("page").bind("New Page").bind("").bind(book).bind(chapter).bind(actor.id()).bind(actor.id()).bind(actor.id())
             .execute(&mut *db).await?.last_insert_id();
 
-        let (text, html) = self.content.prepare(&canonical_html(&html, &markdown))?;
+        let (text, html) = prepare_page_content(self.content, &html, &markdown)?;
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown) VALUES (?,?,?,?,?,?,?,?)")))
             .bind(id).bind(true).bind(false).bind(0u32).bind(editor.as_str().unwrap_or("wysiwyg")).bind(html).bind(text).bind(markdown)
             .execute(&mut *db).await?;
@@ -286,7 +290,7 @@ impl Repository {
         let (html, markdown) = self
             .page_template_on(&mut db, actor, parent.key, book, chapter)
             .await?;
-        let (_, html) = self.content.prepare(&canonical_html(&html, &markdown))?;
+        let (_, html) = prepare_page_content(self.content, &html, &markdown)?;
         Ok((html, markdown))
     }
 
@@ -384,9 +388,14 @@ impl Repository {
                 .await?;
             SavedDraft::Page(draft)
         } else {
+            // BookStack stores the source of a Markdown autosave, without its
+            // rendered HTML. The editor projection regenerates HTML when needed.
+            if !page.markdown.is_empty() {
+                page.html.clear();
+            }
             let table = self.prefix.table("page_revisions");
             let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT id FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY id DESC LIMIT 1"
+                "SELECT id FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at DESC,id DESC LIMIT 1"
             )))
             .bind(page_id)
             .bind(actor.id())
@@ -561,18 +570,15 @@ impl Repository {
         if input.html.is_some() || input.markdown.is_some() {
             let markdown = input.markdown.unwrap_or_default();
             if !markdown.is_empty() || input.html.is_some() {
-                let html = canonical_html(input.html.unwrap_or_default(), markdown);
-                (page.text, page.html) = self.content.prepare(&html)?;
+                (page.text, page.html) =
+                    prepare_page_content(self.content, input.html.unwrap_or_default(), markdown)?;
             } else if !page.markdown.is_empty() {
                 (page.text, page.html) = self.content.prepare("")?;
             }
             page.markdown = markdown.into();
         }
         if let Some(editor) = input.editor.filter(|_| actor.has(Permission::EditorChange)) {
-            if !matches!(
-                editor,
-                "markdown" | "wysiwyg" | "wysiwyg-tinymce" | "wysiwyg-lexical" | "wysiwyg2024"
-            ) {
+            if crate::editors::Editor::parse(editor).is_none() {
                 return Err(DomainError::Invalid("unknown page editor"));
             }
             page.editor = editor.into();
@@ -823,6 +829,29 @@ impl Repository {
         Ok(query.build_query_as().fetch_optional(&self.pool).await?)
     }
 
+    /// Finds the highest published revision ID below the requested one, on the same visible page.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let previous = repo.previous_revision(actor, 7, 42).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn previous_revision(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        revision: u32,
+    ) -> DomainResult<Option<Revision>> {
+        actor.require(Permission::RevisionViewAll)?;
+        let mut query = self.visible_revisions(actor, page, "r.*");
+        query
+            .push(" AND r.id<")
+            .push_bind(revision)
+            .push(" ORDER BY r.id DESC LIMIT 1");
+        Ok(query.build_query_as().fetch_optional(&self.pool).await?)
+    }
+
     fn visible_revisions(&self, actor: &UserContext, page: u64, select: &'static str) -> QueryBuilder<MySql> {
         let table = self.prefix.table("page_revisions");
         let mut query =
@@ -931,7 +960,9 @@ impl Repository {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         self.editable_page(&mut tx, actor, page, Permission::View).await?;
-        self.clear_update_draft(&mut tx, actor.id(), page).await?;
+        if !actor.is_guest() {
+            self.clear_update_draft(&mut tx, actor.id(), page).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -951,6 +982,38 @@ impl Repository {
 }
 
 impl Repository {
+    /// Counts other members' update drafts newer than the page and at most an
+    /// hour old. Returns an author's name for the single-editor warning.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let (count, _) = repo.active_page_editors(actor, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn active_page_editors(
+        &self,
+        actor: &UserContext,
+        page: u64,
+    ) -> DomainResult<(i64, Option<String>)> {
+        let mut tx = self.pool.begin().await?;
+        let page = self
+            .editable_page(&mut tx, actor, page, Permission::Update)
+            .await?;
+        let revisions = self.prefix.table("page_revisions");
+        let users = self.prefix.table("users");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT COUNT(*),MIN(u.name) FROM {revisions} r LEFT JOIN {users} u ON u.id=r.created_by
+             WHERE r.page_id=? AND r.type='update_draft' AND r.created_by<>?
+             AND r.updated_at>? AND r.updated_at>=NOW()-INTERVAL 60 MINUTE"
+        )))
+        .bind(page.entity.key.id)
+        .bind(actor.id())
+        .bind(page.entity.updated_at)
+        .fetch_one(&mut *tx)
+        .await?)
+    }
+
     /// Loads a visible page's autosave for the current member only.
     ///
     /// ```no_run
@@ -968,7 +1031,7 @@ impl Repository {
             .await?;
         let table = self.prefix.table("page_revisions");
         Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY id DESC LIMIT 1"
+            "SELECT * FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at DESC,id DESC LIMIT 1"
         )))
         .bind(page)
         .bind(actor.id())
@@ -976,4 +1039,94 @@ impl Repository {
         .fetch_optional(&mut *tx)
         .await?)
     }
+}
+
+/// Highlights changes between two HTML revisions as escaped source with insertion
+/// and deletion marks. User-authored HTML is never interpreted by this view.
+///
+/// ```
+/// use oxshelf_core::revisions::revision_diff;
+/// assert!(revision_diff("", "<p>new</p>").contains("&lt;p&gt;new&lt;/p&gt;"));
+/// ```
+pub fn revision_diff(before: &str, after: &str) -> String {
+    fn tokens(source: &str) -> impl Iterator<Item = &str> {
+        // Keep separating whitespace so unchanged content stays readable.
+        source.split_inclusive(char::is_whitespace)
+    }
+
+    fn emit(out: &mut String, tag: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !tag.is_empty() {
+            out.push_str(if tag == "ins" {
+                "<ins class=\"diffins\">"
+            } else {
+                "<del class=\"diffdel\">"
+            });
+        }
+        out.push_str(&crate::markdown::escape(text));
+        if !tag.is_empty() {
+            out.push_str(if tag == "ins" { "</ins>" } else { "</del>" });
+        }
+    }
+
+    let mut out = String::from("<pre class=\"revision-source-diff\">");
+    let (a, b): (Vec<_>, Vec<_>) = (tokens(before).collect(), tokens(after).collect());
+    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    emit(&mut out, "", &a[..prefix].concat());
+    let old = &a[prefix..a.len() - suffix];
+    let new = &b[prefix..b.len() - suffix];
+    let stride = new.len() + 1;
+    let cells = (old.len() + 1).saturating_mul(stride);
+    // Bound the quadratic portion. Large replacements remain readable.
+    if old.is_empty() || new.is_empty() || cells > 250_000 {
+        emit(&mut out, "del", &old.concat());
+        emit(&mut out, "ins", &new.concat());
+    } else {
+        let mut lcs = vec![0u32; cells];
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                lcs[i * stride + j] = if old[i] == new[j] {
+                    1 + lcs[(i + 1) * stride + j + 1]
+                } else {
+                    lcs[(i + 1) * stride + j].max(lcs[i * stride + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        let mut tag = "";
+        let mut run = String::new();
+        while i < old.len() || j < new.len() {
+            let (next, text) = if i < old.len() && j < new.len() && old[i] == new[j] {
+                i += 1;
+                j += 1;
+                ("", old[i - 1])
+            } else if i < old.len()
+                && (j == new.len() || lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1])
+            {
+                i += 1;
+                ("del", old[i - 1])
+            } else {
+                j += 1;
+                ("ins", new[j - 1])
+            };
+            if tag != next {
+                emit(&mut out, tag, &run);
+                run.clear();
+                tag = next;
+            }
+            run.push_str(text);
+        }
+        emit(&mut out, tag, &run);
+    }
+    emit(&mut out, "", &a[a.len() - suffix..].concat());
+    out.push_str("</pre>");
+    out
 }

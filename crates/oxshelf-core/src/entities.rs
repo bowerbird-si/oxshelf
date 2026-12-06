@@ -181,12 +181,74 @@ impl ContentOptions {
     /// Sanitizes HTML and extracts textual content without interpreting markup as executable code.
     pub fn prepare(self, input: &str) -> DomainResult<(String, String)> {
         let html = if self.filtering {
-            wiki_purifier()?.clean(input, None)?
+            purify_wiki(input)?
         } else {
             input.to_owned()
         };
         Ok((plain_text(&html), html))
     }
+}
+
+// The published purifier deliberately drops form controls and only accepts custom
+// attributes in inert namespaces. Transport just the two BookStack data fields
+// through the sanitizer. Restore fixed disabled controls and serialized DOM
+// attributes, never raw user markup.
+fn purify_wiki(input: &str) -> DomainResult<String> {
+    // Match the purifier's input bound before parsing the transport DOM.
+    if input.len() > 1024 * 1024 {
+        return Ok(wiki_purifier()?.clean(input, None)?);
+    }
+    let lowercase = input.to_ascii_lowercase();
+    if !["<input", "drawio-diagram", "data-oxshelf-"]
+        .iter()
+        .any(|needle| lowercase.contains(needle))
+    {
+        return Ok(wiki_purifier()?.clean(input, None)?);
+    }
+    use dom_query::Document;
+    let document = Document::fragment(input);
+    document
+        .select("[data-oxshelf-checkbox], [data-oxshelf-diagram]")
+        .remove_attrs(&["data-oxshelf-checkbox", "data-oxshelf-diagram"]);
+    for node in document.select("div[drawio-diagram]").nodes() {
+        if let Some(value) = node.attr("drawio-diagram") {
+            node.set_attr("data-oxshelf-diagram", &value);
+            node.remove_attr("drawio-diagram");
+        }
+    }
+    for node in document.select("input[type]").nodes() {
+        if node
+            .attr("type")
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
+        {
+            node.replace_with_html(if node.has_attr("checked") {
+                "<span data-oxshelf-checkbox=\"checked\"></span>"
+            } else {
+                "<span data-oxshelf-checkbox=\"unchecked\"></span>"
+            });
+        }
+    }
+    let cleaned = wiki_purifier()?.clean(&document.select("html").inner_html(), None)?;
+    let document = Document::fragment(cleaned.as_str());
+    for node in document.select("div[data-oxshelf-diagram]").nodes() {
+        if let Some(value) = node.attr("data-oxshelf-diagram") {
+            node.set_attr("drawio-diagram", &value);
+            node.remove_attr("data-oxshelf-diagram");
+        }
+    }
+    for node in document.select("span[data-oxshelf-checkbox]").nodes() {
+        node.replace_with_html(
+            if node
+                .attr("data-oxshelf-checkbox")
+                .is_some_and(|v| v.as_ref() == "checked")
+            {
+                "<input type=\"checkbox\" checked=\"checked\" disabled=\"disabled\">"
+            } else {
+                "<input type=\"checkbox\" disabled=\"disabled\">"
+            },
+        );
+    }
+    Ok(document.select("html").inner_html().into())
 }
 
 fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_rust_purifier::PurifierError> {
@@ -201,16 +263,24 @@ fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_r
             ("HTML.Doctype".into(), json!("HTML 4.01 Transitional")),
             ("HTML.Allowed".into(), json!(concat!(
                 "a[href|title|rel],abbr[title],b,blockquote[cite],br,caption,code[class],col[span],colgroup[span],",
-                "dd,del,details[open],div[class|id|style],dl,dt,em,figcaption,figure[class],",
+                "dd,del,details[open],div[class|id|style|data-oxshelf-diagram],dl,dt,em,figcaption,figure[class],",
                 "h1[id],h2[id],h3[id],h4[id],h5[id],h6[id],hr,i,img[src|alt|width|height|title],ins,kbd,",
-                "li[value],mark,ol[start|reversed|id],p[id|style],pre[class|id],q[cite],s,samp,small,",
-                "span[class|style|id],strong,sub,summary,sup,table[class|style|id],tbody,td[colspan|rowspan|style],",
+                "li[value|class],mark,ol[start|reversed|id],p[id|style|class],pre[class|id],q[cite],s,samp,small,",
+                "span[class|style|id|data-oxshelf-checkbox],strong,sub,summary,sup,table[class|style|id],tbody,td[colspan|rowspan|style],",
                 "tfoot,th[colspan|rowspan|scope|style],thead,tr,u,ul[id],var"
             ))),
             ("Attr.EnableID".into(), json!(true)),
             ("CSS.AllowedProperties".into(), json!(["color","background-color","font-weight","font-style","text-decoration","text-align","padding-left"])),
         ]);
-        Purifier::new(Some(PurifierConfig::default().with_profile("default", policy)))
+        let config = PurifierConfig::from_settings(Some(&json!({
+            "settings": {
+                "custom_attributes": [
+                    ["div", "data-oxshelf-diagram", "Text"],
+                    ["span", "data-oxshelf-checkbox", "Enum#checked,unchecked"]
+                ]
+            }
+        })))?;
+        Purifier::new(Some(config.with_profile("default", policy)))
     }).as_ref().map_err(Clone::clone)
 }
 
@@ -1352,6 +1422,25 @@ impl Repository {
         for &(_, copy) in &copies {
             JointPermissionBuilder(self).rebuild(db, Some(copy), None).await?;
         }
+        if key.kind == EntityType::Book {
+            let membership = self.prefix.table("bookshelves_books");
+            let shelves: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT e.* FROM {entities} e JOIN {membership} m ON m.bookshelf_id=e.id
+                 WHERE e.type='bookshelf' AND e.deleted_at IS NULL AND m.book_id=? ORDER BY e.id FOR UPDATE"
+            )))
+            .bind(key.id)
+            .fetch_all(&mut *db)
+            .await?;
+            for shelf in shelves {
+                if access.check_on(db, &shelf, Permission::View).await?
+                    && access.check_on(db, &shelf, Permission::Update).await?
+                    && access.check_on(db, &root_row, Permission::View).await?
+                {
+                    self.edit_memberships_on(db, actor, shelf.key.id, &[root.id], true)
+                        .await?;
+                }
+            }
+        }
         self.record_activity(db, actor.id(), event(key.kind, true), root, "")
             .await?;
         references.remap_copy(&mut tx, &copies).await?;
@@ -1708,6 +1797,254 @@ impl Repository {
             BookContent::Page(page) => (!page.draft, page.entity.priority.unwrap_or(0)),
         });
         Ok(BookContents { items })
+    }
+}
+
+impl Repository {
+    /// Converts a visible, editable and deletable chapter to a standalone book.
+    /// Its pages retain their identities, revisions and media in the new book.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let book = repo.convert_chapter_to_book(actor, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn convert_chapter_to_book(&self, actor: &UserContext, chapter: u64) -> DomainResult<Entity> {
+        let mut tx = self.begin_domain_transaction().await?;
+        let db = tx.conn();
+        let chapter = self
+            .lock_entity(db, EntityKey::new(chapter, EntityType::Chapter))
+            .await?;
+        self.require_conversion(db, actor, &chapter).await?;
+        let book = self.convert_chapter_on(db, actor, &chapter, None).await?;
+        tx.commit().await?;
+        Ok(book)
+    }
+
+    /// Converts a book's chapters into books on a new shelf. Retains the source
+    /// book and its slug as a shelf member if it has direct pages.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let shelf = repo.convert_book_to_shelf(actor, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn convert_book_to_shelf(&self, actor: &UserContext, book: u64) -> DomainResult<Entity> {
+        let mut tx = self.begin_domain_transaction().await?;
+        let db = tx.conn();
+        let book = self
+            .lock_entity(db, EntityKey::new(book, EntityType::Book))
+            .await?;
+        self.require_conversion(db, actor, &book).await?;
+        actor.require(Permission::BookshelfCreateAll)?;
+        let shelf = self
+            .insert_conversion_container(db, actor, &book, EntityType::Shelf)
+            .await?;
+        self.copy_conversion_permissions(db, book.key, shelf.key).await?;
+        let entities = self.prefix.table("entities");
+        let membership = self.prefix.table("bookshelves_books");
+        let chapters: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE type='chapter' AND book_id=? ORDER BY priority,id FOR UPDATE"
+        )))
+        .bind(book.key.id)
+        .fetch_all(&mut *db)
+        .await?;
+        let mut order = 0u32;
+        for chapter in chapters {
+            let child = self
+                .convert_chapter_on(db, actor, &chapter, Some(shelf.key))
+                .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+            )))
+            .bind(shelf.key.id)
+            .bind(child.key.id)
+            .bind(order)
+            .execute(&mut *db)
+            .await?;
+            order = order.saturating_add(1);
+        }
+
+        let direct_pages: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {entities} WHERE type='page' AND book_id=?)"
+        )))
+        .bind(book.key.id)
+        .fetch_one(&mut *db)
+        .await?;
+        if direct_pages {
+            let name = format!("{} Pages", book.name.chars().take(249).collect::<String>());
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {entities} SET name=?,updated_at=NOW() WHERE id=? AND type='book'"
+            )))
+            .bind(name)
+            .bind(book.key.id)
+            .execute(&mut *db)
+            .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+            )))
+            .bind(shelf.key.id)
+            .bind(book.key.id)
+            .bind(order.saturating_add(1))
+            .execute(&mut *db)
+            .await?;
+            self.emit_entity_event(db, EntityEvent::Updated(&book)).await?;
+        } else {
+            // The cover has the same object key. Transfer its permission owner
+            // when the original book no longer exists instead of making a second
+            // image row for the same path (restricted storage rejects ambiguity).
+            let containers = self.prefix.table("entity_container_data");
+            let images = self.prefix.table("images");
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {images} i JOIN {containers} c ON i.id=c.image_id
+                 SET i.type='cover_bookshelf',i.uploaded_to=? WHERE c.entity_id=? AND c.entity_type='bookshelf'
+                 AND i.type='cover_book' AND i.uploaded_to=?"
+            ))).bind(shelf.key.id).bind(shelf.key.id).bind(book.key.id).execute(&mut *db).await?;
+            self.remove_converted_source(db, &book).await?;
+        }
+        JointPermissionBuilder(self)
+            .rebuild(db, Some(shelf.key), None)
+            .await?;
+        self.record_activity(db, actor.id(), "bookshelf_create_from_book", shelf.key, "")
+            .await?;
+        self.emit_entity_event(db, EntityEvent::Created(shelf.key))
+            .await?;
+        tx.commit().await?;
+        Ok(shelf)
+    }
+
+    async fn require_conversion(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        source: &Entity,
+    ) -> DomainResult<()> {
+        let access = PermissionApplicator::new(self, actor);
+        if let Some(book) = source.book_id {
+            let parent = self
+                .lock_entity(db, EntityKey::new(book, EntityType::Book))
+                .await?;
+            access.require(db, &parent, Permission::View).await?;
+        }
+        for permission in [Permission::View, Permission::Update, Permission::Delete] {
+            access.require(db, source, permission).await?;
+        }
+        actor.require(Permission::BookCreateAll)
+    }
+
+    async fn convert_chapter_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        chapter: &Entity,
+        shelf: Option<EntityKey>,
+    ) -> DomainResult<Entity> {
+        let book = self
+            .insert_conversion_container(db, actor, chapter, EntityType::Book)
+            .await?;
+        if self
+            .copy_conversion_permissions(db, chapter.key, book.key)
+            .await?
+            == 0
+            && let Some(shelf) = shelf
+        {
+            self.copy_conversion_permissions(db, shelf, book.key).await?;
+        }
+
+        let entities = self.prefix.table("entities");
+        let pages: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE type='page' AND book_id=? AND chapter_id=? ORDER BY priority,id FOR UPDATE"
+        ))).bind(chapter.book_id).bind(chapter.key.id).fetch_all(&mut *db).await?;
+        for page in &pages {
+            self.move_row(db, actor, page, book.key.id, None, page.priority)
+                .await?;
+        }
+        if chapter.deleted_at.is_some() {
+            let deletions = self.prefix.table("deletions");
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {deletions} SET deletable_type='book',deletable_id=? WHERE deletable_type='chapter' AND deletable_id=?"
+            ))).bind(book.key.id).bind(chapter.key.id).execute(&mut *db).await?;
+        }
+        JointPermissionBuilder(self)
+            .rebuild(db, Some(book.key), None)
+            .await?;
+        self.record_activity(db, actor.id(), "book_create_from_chapter", book.key, "")
+            .await?;
+        // Rewrite while the old book is still present, so the hook can resolve the old path.
+        for page in &pages {
+            self.emit_entity_event(db, EntityEvent::Moved(page)).await?;
+        }
+        self.remove_converted_source(db, chapter).await?;
+        self.emit_entity_event(db, EntityEvent::Created(book.key)).await?;
+        Ok(book)
+    }
+
+    async fn insert_conversion_container(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        source: &Entity,
+        kind: EntityType,
+    ) -> DomainResult<Entity> {
+        let slug = SlugGenerator(self)
+            .entity_slug(db, kind, None, &source.name, None)
+            .await?;
+        let entities = self.prefix.table("entities");
+        let id = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {entities} (type,name,slug,created_by,updated_by,owned_by,deleted_at,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+        ))).bind(kind.as_str()).bind(&source.name).bind(slug)
+            .bind(actor.id()).bind(actor.id()).bind(actor.id()).bind(source.deleted_at)
+            .execute(&mut *db).await?.last_insert_id();
+        let containers = self.prefix.table("entity_container_data");
+        let copied = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {containers} (entity_id,entity_type,description,description_html,image_id)
+             SELECT ?,?,description,description_html,IF(?='bookshelf',image_id,NULL) FROM {containers} WHERE entity_id=? AND entity_type=?"
+        ))).bind(id).bind(kind.as_str()).bind(kind.as_str()).bind(source.key.id).bind(source.key.kind.as_str())
+            .execute(&mut *db).await?;
+        if copied.rows_affected() != 1 {
+            return Err(DomainError::NotFound);
+        }
+        let tags = self.prefix.table("tags");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {tags} (entity_id,entity_type,name,value,`order`)
+             SELECT ?,?,name,value,`order` FROM {tags} WHERE entity_id=? AND entity_type=?"
+        )))
+        .bind(id)
+        .bind(kind.as_str())
+        .bind(source.key.id)
+        .bind(source.key.kind.as_str())
+        .execute(&mut *db)
+        .await?;
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE id=? AND type=?"
+        )))
+        .bind(id)
+        .bind(kind.as_str())
+        .fetch_one(db)
+        .await?)
+    }
+
+    async fn copy_conversion_permissions(
+        &self,
+        db: &mut MySqlConnection,
+        source: EntityKey,
+        target: EntityKey,
+    ) -> DomainResult<u64> {
+        let permissions = self.prefix.table("entity_permissions");
+        Ok(sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {permissions} (entity_id,entity_type,role_id,`view`,`create`,`update`,`delete`)
+             SELECT ?,?,role_id,`view`,`create`,`update`,`delete` FROM {permissions} WHERE entity_id=? AND entity_type=?"
+        ))).bind(target.id).bind(target.kind.as_str()).bind(source.id).bind(source.kind.as_str())
+            .execute(db).await?.rows_affected())
+    }
+
+    async fn remove_converted_source(&self, db: &mut MySqlConnection, source: &Entity) -> DomainResult<()> {
+        crate::trash::TrashCan::new(self).delete_rows(db, source).await?;
+        self.emit_entity_event(db, EntityEvent::PermanentlyDeleted(source.key))
+            .await
     }
 }
 

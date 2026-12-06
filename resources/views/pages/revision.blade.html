@@ -17,8 +17,8 @@
                 [1]: page.chapter,
                 [2]: page,
                 [entity_url(context('app_url'), page, '/revisions')]: { text: trans('entities.pages_revisions'), icon: 'history' },
-                [entity_url(context('app_url'), revision, '/changes')]: if diff { trans('entities.pages_revisions_numbered_changes', { id: revision.id }) },
-                [entity_url(context('app_url'), revision)]: if !diff { trans('entities.pages_revisions_numbered', { id: revision.id }) }
+                [entity_url(context('app_url'), revision, '/changes')]: if php::boolval(diff) { trans('entities.pages_revisions_numbered_changes', { id: revision.id }) },
+                [entity_url(context('app_url'), revision)]: if !php::boolval(diff) { trans('entities.pages_revisions_numbered', { id: revision.id }) }
             } })
     </div>
 

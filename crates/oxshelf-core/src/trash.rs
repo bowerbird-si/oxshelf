@@ -354,7 +354,7 @@ impl<'a> TrashCan<'a> {
         Ok(())
     }
 
-    async fn delete_rows(&self, db: &mut MySqlConnection, entity: &Entity) -> DomainResult<()> {
+    pub(crate) async fn delete_rows(&self, db: &mut MySqlConnection, entity: &Entity) -> DomainResult<()> {
         let prefix = &self.0.prefix;
         let key = entity.key;
         let activities = prefix.table("activities");

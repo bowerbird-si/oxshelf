@@ -72,6 +72,7 @@ pub struct OxShelfConfig {
     upload_spool_limit_bytes: u64,
     image_storage: StorageMode,
     attachment_storage: StorageMode,
+    drawio: Option<Url>,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -150,7 +151,9 @@ impl OxShelfConfig {
             get("STORAGE_ATTACHMENT_TYPE").unwrap_or(storage),
             "STORAGE_ATTACHMENT_TYPE",
         )?;
+        let drawio = drawio_url(get("DRAWIO"), get("DISABLE_EXTERNAL_SERVICES"))?;
         Ok(Self {
+            drawio,
             values,
             app_url,
             mount_path,
@@ -162,6 +165,17 @@ impl OxShelfConfig {
             image_storage,
             attachment_storage,
         })
+    }
+
+    /// Returns the enabled draw.io embed URL, or `None` if drawings are disabled.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("DRAWIO", "false")])?;
+    /// assert!(config.drawio().is_none());
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn drawio(&self) -> Option<&Url> {
+        self.drawio.as_ref()
     }
 
     /// Reads a BookStack dotenv file with process environment overrides.
@@ -274,6 +288,42 @@ impl OxShelfConfig {
             None => options,
         }
     }
+}
+
+fn drawio_url(value: Option<&str>, disable_external: Option<&str>) -> Result<Option<Url>, ConfigError> {
+    fn flag(value: &str) -> Option<bool> {
+        match value.to_ascii_lowercase().as_str() {
+            "true" | "(true)" | "1" => Some(true),
+            "false" | "(false)" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    let default = "https://embed.diagrams.net/?embed=1&proto=json&spin=1&configure=1";
+    let value = match value {
+        Some(value) => match flag(value) {
+            Some(true) => default,
+            Some(false) => return Ok(None),
+            None => value,
+        },
+        None if disable_external.and_then(flag) == Some(true) => return Ok(None),
+        None => default,
+    };
+    Url::parse(value)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && value
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| !rest.starts_with('/'))
+                && !value.contains('\\')
+                && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+        .map(Some)
+        .ok_or(ConfigError::Invalid("DRAWIO"))
 }
 
 fn database_host(value: &str) -> Result<(&str, Option<&str>), ConfigError> {

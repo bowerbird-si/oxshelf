@@ -414,6 +414,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cap-fs-ext"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56ff379b70af8e08307a8f65e7040c7301cb4a572538ade16b4984f0da77847f"
+dependencies = [
+ "cap-primitives",
+ "cap-std",
+ "io-lifetimes 3.0.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cap-primitives"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -626,6 +638,23 @@ name = "comrak"
 version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5ef59c72b988dfc7c73ec58ec0dc50f95dd87d7f1f39f428902bc379cea8507"
+dependencies = [
+ "caseless",
+ "entities",
+ "finl_unicode",
+ "memchr-n",
+ "phf",
+ "phf_codegen",
+ "rustc-hash",
+ "smallvec",
+ "typed-arena",
+]
+
+[[package]]
+name = "comrak"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac4aefd153647d94f9092ad84c36c0551355375d37ae16f9c1d744aa8b1c6972"
 dependencies = [
  "caseless",
  "entities",
@@ -2217,10 +2246,31 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c18a0acd4dabde6015e80a9539bc63971f553b1eed744146b27fdb01fccb6ca4"
 dependencies = [
- "comrak",
+ "comrak 0.57.0",
  "getrandom 0.4.3",
  "jiff 1.1.0",
  "pcre2",
+]
+
+[[package]]
+name = "laravel-rust-html-to-markdown"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a94f55825f52815f70f099ede556bd00be77eb233676df2a45189de4a8185bac"
+dependencies = [
+ "laravel-rust",
+ "laravel-rust-html-to-markdown-core",
+]
+
+[[package]]
+name = "laravel-rust-html-to-markdown-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4337a1b091ca7ed077190497f799df64d111bfea15dfa1b1980a08de2ee5eee2"
+dependencies = [
+ "html5ever",
+ "serde_json",
+ "web_atoms",
 ]
 
 [[package]]
@@ -2338,6 +2388,35 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "laravel-rust-markdown"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b50addaf2da428cdda1f7157379717336b4fe839ebdfc605c0a915435b065df0"
+dependencies = [
+ "cap-fs-ext",
+ "cap-std",
+ "laravel-rust",
+ "laravel-rust-markdown-core",
+ "oxblade",
+ "oxblade-laravel",
+ "rustix",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
+name = "laravel-rust-markdown-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ab673e547d7fd4d6599ba1587059d66bf96dcc209a1c074f9db7e985154d552"
+dependencies = [
+ "comrak 1.3.0",
+ "regex",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -2922,6 +3001,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxblade-laravel"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6965131defb1e52affb55dad66e34fb43e432ce32b67a357fa2996f91a84c9f"
+dependencies = [
+ "axum",
+ "blake3",
+ "http-body-util",
+ "laravel-rust",
+ "laravel-rust-core",
+ "laravel-vite-rust",
+ "oxblade",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oxblade-macros"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2963,6 +3059,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
  "tower",
@@ -2984,7 +3081,6 @@ name = "oxshelf-core"
 version = "0.1.0"
 dependencies = [
  "bcrypt",
- "comrak",
  "deunicode",
  "dom_query",
  "dotenvy",
@@ -2994,7 +3090,9 @@ dependencies = [
  "html5ever",
  "httpdate",
  "infer",
+ "laravel-rust-html-to-markdown",
  "laravel-rust-image",
+ "laravel-rust-markdown",
  "laravel-rust-purifier",
  "percent-encoding",
  "pulldown-cmark",
@@ -4729,6 +4827,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

@@ -26,6 +26,7 @@
                 </div>
                 <div>
                     <select name="setting-app-editor" id="setting-app-editor">
+                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg')) selected @endif value="wysiwyg">WYSIWYG</option>
                         <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('markdown')) selected @endif value="markdown">Markdown</option>
                         <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg2024')) selected @endif value="wysiwyg2024">New WYSIWYG (beta testing)</option>
                     </select>

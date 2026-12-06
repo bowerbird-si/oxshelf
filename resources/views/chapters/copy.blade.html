@@ -17,7 +17,7 @@
 
                 <div class="form-group title-input">
                     <label for="name">{{ php::echo(trans('common.name')) }}</label>
-                    @include('form.text', { name: 'name' })
+                    @include('form.text', { name: 'name', model: chapter })
                 </div>
 
                 <div class="form-group" collapsible>

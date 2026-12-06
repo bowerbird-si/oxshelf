@@ -2,10 +2,11 @@ use super::*;
 use EntityType::{Book, Chapter, Page as PageKind, Shelf};
 use oxshelf_core::{
     collaboration::sort_columns,
-    entities::{ContainerInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
+    editors::Editor,
+    entities::{ContainerInput, CopyInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
-    references::{PageIncludeParser, ReferenceStore},
+    references::{PageIncludeParser, ReferenceStore, ReferenceUpdater},
     revisions::{PageInput, RevisionMeta, SavedDraft},
     search::SearchRunner,
     trash::TrashCan,
@@ -694,6 +695,16 @@ async fn show_container(
             }));
         }
         ["permissions"] => return permissions(req, row, path).await,
+        ["copy"] if matches!(kind, Book | Chapter) => return copy_form(req, row, &path).await,
+        ["convert-to-shelf"] if kind == Book && req.method == Method::POST => {
+            let shelf = repo.convert_book_to_shelf(req.actor()?, row.key.id).await?;
+            return Ok(req.redirect(&url(&shelf, "", false)));
+        }
+        ["convert-to-book"] if kind == Chapter && req.method == Method::POST => {
+            let book = repo.convert_chapter_to_book(req.actor()?, row.key.id).await?;
+            return Ok(req.redirect(&url(&book, "", false)));
+        }
+        ["convert-to-book" | "convert-to-shelf"] => return Err(method_not_allowed()),
         ["move"] if kind == Chapter => return move_form(req, row, path).await,
         ["copy-permissions"] if kind == Shelf && req.method == Method::POST => {
             PermissionsUpdater::new(repo)
@@ -803,6 +814,125 @@ async fn show_container(
     )
 }
 
+async fn copy_form(req: &mut WebRequest<'_>, row: &Entity, path: &str) -> Result<Response> {
+    let kind = row.key.kind;
+    if get(req) {
+        let item = match kind {
+            Book => entity_view(row, "", false),
+            Chapter => {
+                let book = parent_view(req, row).await?;
+                let mut chapter = entity_view(row, book["slug"].as_str().unwrap_or_default(), false);
+                chapter["book"] = book;
+                chapter
+            }
+            PageKind => {
+                let page = req
+                    .app
+                    .repo
+                    .visible_page(req.actor()?, row.key.id)
+                    .await?
+                    .ok_or_else(missing)?;
+                page_data(req, &page).await?
+            }
+            _ => return Err(missing()),
+        };
+        return req.render(&format!("{}.copy", bucket(kind)), json!({model(kind):item}));
+    }
+    if req.method != Method::POST {
+        return Err(method_not_allowed());
+    }
+    for field in ["name", "entity_selection"] {
+        if req.form.0.iter().filter(|(name, _)| name == field).count() > 1
+            || req
+                .form
+                .0
+                .iter()
+                .any(|(name, _)| name.starts_with(&format!("{field}[")))
+            || req.json_body.as_ref().is_some_and(|body| {
+                !body.is_object()
+                    || body
+                        .get(field)
+                        .is_some_and(|value| !value.is_null() && !value.is_string())
+            })
+        {
+            return Err(Failure::Invalid("Invalid copy form value."));
+        }
+    }
+    let actor = req.actor()?;
+    let name = match req.form.text("name").trim() {
+        "" => row.name.as_str(),
+        name => name,
+    };
+    let form_url = format!("{path}/copy");
+    if name.chars().count() > 255 || name.chars().any(char::is_control) {
+        return Ok(req.validation(
+            &form_url,
+            "name",
+            "Enter a name of at most 255 characters.",
+            &["name"],
+        ));
+    }
+    let selection = req.form.text("entity_selection").trim();
+    let destination = if kind == Book {
+        selection.is_empty().then_some((None, None))
+    } else if selection.is_empty() {
+        Some((row.book_id, row.chapter_id.filter(|id| *id != 0)))
+    } else if let Some((ty, id)) = selection.split_once(':')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(id) = id.parse::<u64>()
+        && id != 0
+    {
+        match ty {
+            "book" => req
+                .app
+                .repo
+                .visible_entity(actor, EntityKey::new(id, Book))
+                .await?
+                .map(|_| (Some(id), None)),
+            "chapter" if kind == PageKind => req
+                .app
+                .repo
+                .visible_chapter(actor, id)
+                .await?
+                .and_then(|chapter| chapter.entity.book_id.map(|book| (Some(book), Some(id)))),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let Some((book_id, chapter_id)) = destination else {
+        return Ok(req.validation(
+            &form_url,
+            "entity_selection",
+            "The selected destination was not found.",
+            &["name"],
+        ));
+    };
+    let copied = req
+        .app
+        .repo
+        .copy_entity(
+            actor,
+            row.key,
+            &CopyInput {
+                name,
+                book_id,
+                chapter_id,
+            },
+            &ReferenceUpdater::from_config(&req.app.config),
+        )
+        .await?;
+    req.flash(
+        "success",
+        match kind {
+            Book => "Book successfully copied",
+            Chapter => "Chapter successfully copied",
+            _ => "Page successfully copied",
+        },
+    );
+    Ok(req.redirect(&canonical(req, &copied).await?))
+}
+
 async fn move_form(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Result<Response> {
     let actor = req.actor()?;
     if req.method == Method::PUT {
@@ -898,13 +1028,9 @@ async fn create_page(
     let (html, markdown) = repo
         .page_template(actor, book.key.id, chapter.map(|row| row.key.id))
         .await?;
-    let configured = req
-        .ctx
-        .settings
-        .get("app-editor")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let editor = editor(req, configured);
+    let (editor, requested) = editor(req, "");
+    let (html, markdown) = editor.content(html, markdown, requested)?;
+    let editor = editor.as_str();
     let path = format!("{}/create-page", url(parent, &book.slug, false));
     let name = "New Page";
     req.render(
@@ -919,15 +1045,34 @@ async fn create_page(
     )
 }
 
-fn editor(req: &WebRequest<'_>, stored: &str) -> &'static str {
+fn editor<'a>(req: &'a WebRequest<'_>, stored: &str) -> (Editor, Option<&'a str>) {
     let requested = req
         .query
         .get("editor")
         .filter(|_| req.actor().is_ok_and(|actor| actor.has(Permission::EditorChange)));
-    match requested.unwrap_or(stored) {
-        "markdown" | "markdown-clean" | "markdown-stable" => "markdown",
-        _ => "wysiwyg2024",
-    }
+    let setting = req
+        .ctx
+        .settings
+        .get("app-editor")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    (Editor::resolve(stored, setting, requested), requested)
+}
+
+async fn active_editor_warning(req: &WebRequest<'_>, page: &Page) -> Result<Option<String>> {
+    let (others, name) = req
+        .app
+        .repo
+        .active_page_editors(req.actor()?, page.entity.key.id)
+        .await?;
+    let message = match others {
+        0 => return Ok(None),
+        1 => format!("{} has started editing this page", name.unwrap_or_default()),
+        count => format!("{count} users have started editing this page"),
+    };
+    Ok(Some(format!(
+        "{message} in the last 60 minutes. Take care not to overwrite each other's updates!"
+    )))
 }
 
 async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> {
@@ -937,6 +1082,12 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
     project_access(req, &page.entity).await?;
     let mut data = page_data(req, page).await?;
     let mut is_draft_revision = false;
+    let mut warnings = Vec::new();
+    if !page.draft
+        && let Some(message) = active_editor_warning(req, page).await?
+    {
+        warnings.push(message);
+    }
     if !page.draft
         && let Some(actor) = req.actor.as_ref().filter(|actor| !actor.is_guest())
         && let Some(revision) = req.app.repo.user_draft(actor, page.entity.key.id).await?
@@ -945,8 +1096,23 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
         data["html"] = json!(ContentOptions::default().prepare(&revision.html)?.1);
         data["markdown"] = json!(revision.markdown);
         is_draft_revision = true;
+        warnings.push("You are currently editing a saved draft.".into());
+        if page.entity.updated_at > revision.updated_at {
+            warnings.push("This page has been updated since the draft was saved. It is recommended that you discard this draft.".into());
+        }
     }
-    let editor = editor(req, &page.editor);
+    if !warnings.is_empty() {
+        req.ctx
+            .session
+            .insert("warning".into(), json!(warnings.join("\n")));
+    }
+    let (editor, requested) = editor(req, &page.editor);
+    let html = data["html"].as_str().unwrap_or_default().to_owned();
+    let markdown = data["markdown"].as_str().unwrap_or_default().to_owned();
+    let (html, markdown) = editor.content(html, markdown, requested)?;
+    data["html"] = json!(html);
+    data["markdown"] = json!(markdown);
+    let editor = editor.as_str();
     req.render(
         "pages.edit",
         json!({"page":data,"editor":editor,"is_draft":page.draft,
@@ -1013,12 +1179,40 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
         if req.method != Method::PUT {
             return Err(method_not_allowed());
         }
-        let draft = repo.save_draft(actor, id, &input(req)?).await?;
+        require(req, &link.page.entity, Permission::Update).await?;
+        if actor.is_guest() {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message":"Guests cannot save drafts","status":"error"})),
+            )
+                .into_response());
+        }
+        let draft = repo
+            .save_draft(
+                actor,
+                id,
+                &PageInput {
+                    name: req.form.get("name"),
+                    html: req.form.get("html"),
+                    markdown: req.form.get("markdown"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let mut warnings: Vec<_> = active_editor_warning(req, &link.page)
+            .await?
+            .into_iter()
+            .collect();
         let updated = match draft {
             SavedDraft::Page(page) => page.entity.updated_at,
-            SavedDraft::Update(revision) => revision.updated_at,
+            SavedDraft::Update(revision) => {
+                if link.page.entity.updated_at > revision.created_at {
+                    warnings.push("This page has been updated since this draft was created. It is recommended that you discard this draft or take care not to overwrite any page changes.".into());
+                }
+                revision.updated_at
+            }
         };
-        return Ok(Json(json!({"status":"success","message":"Draft saved","warning":"","timestamp":updated.map(|time|time.unix_timestamp())})).into_response());
+        return Ok(Json(json!({"status":"success","message":"Draft saved at ","warning":warnings.join("\n"),"timestamp":updated.map(|time|time.unix_timestamp())})).into_response());
     }
     if req.method == Method::DELETE {
         TrashCan::new(repo).soft_destroy_page(actor, id).await?;
@@ -1027,7 +1221,20 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
     if !get(req) {
         return Err(method_not_allowed());
     }
-    Ok(Json(page_data(req, &link.page).await?).into_response())
+    let page = link.page;
+    let entity = page.entity;
+    let html = ContentOptions::default().prepare(&page.html)?.1;
+    let timestamp = |value: Option<time::OffsetDateTime>| {
+        value.and_then(|time| time.format(&time::format_description::well_known::Rfc3339).ok())
+    };
+    Ok(Json(json!({
+        "id": entity.key.id, "type":"page", "name":entity.name, "slug":entity.slug,
+        "book_id":entity.book_id, "chapter_id":entity.chapter_id, "priority":entity.priority,
+        "created_at":timestamp(entity.created_at), "updated_at":timestamp(entity.updated_at),
+        "created_by":entity.created_by, "updated_by":entity.updated_by, "owned_by":entity.owned_by,
+        "page_id":entity.key.id, "html":html, "markdown":page.markdown,
+        "draft":page.draft, "template":page.template, "revision_count":page.revision_count, "editor":page.editor
+    })).into_response())
 }
 
 async fn published(
@@ -1087,6 +1294,7 @@ async fn published(
             Ok(req.redirect(&parent_location(req, &page).await?))
         }
         ["move"] => move_form(req, row, location).await,
+        ["copy"] => copy_form(req, row, &location).await,
         ["permissions"] => permissions(req, row, location).await,
         ["revisions", tail @ ..] => revisions(req, &page, &location, tail).await,
         [] | ["edit" | "delete"] => Err(method_not_allowed()),
@@ -1162,13 +1370,22 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
             repo.delete_revision(req.actor()?, id, number(revision)?).await?;
             Ok(req.redirect(&format!("{location}/revisions")))
         }
-        [revision] if get(req) => {
+        [revision] | [revision, "changes"] if get(req) => {
             project_access(req, &page.entity).await?;
             let mut display = page_data(req, page).await?;
             let row = repo
                 .get_revision(req.actor()?, id, number(revision)?)
                 .await?
                 .ok_or_else(missing)?;
+            let diff = if tail.len() == 2 {
+                let previous = repo.previous_revision(req.actor()?, id, row.id).await?;
+                json!(oxshelf_core::revisions::revision_diff(
+                    previous.as_ref().map_or("", |row| row.html.as_str()),
+                    &row.html
+                ))
+            } else {
+                Value::Null
+            };
             let meta = RevisionMeta {
                 id: row.id,
                 name: row.name,
@@ -1179,11 +1396,15 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
                 is_markdown: !row.markdown.is_empty(),
             };
             let revision = rev_view(req, &meta, &display, location).await?;
-            display["html"] = json!(ContentOptions::default().prepare(&row.html)?.1);
+            display["html"] = if diff.is_null() {
+                json!(ContentOptions::default().prepare(&row.html)?.1)
+            } else {
+                json!("")
+            };
             display["name"] = json!(meta.name);
             req.render(
                 "pages.revision",
-                json!({"page":display,"revision":revision,"diff":false}),
+                json!({"page":display,"revision":revision,"diff":diff}),
             )
         }
         _ => Err(method_not_allowed()),
@@ -1317,15 +1538,14 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         ["ajax", "page", id, "save-draft"] => ajax_page(req, number(id)?, true).await,
         ["page-revisions", "user-drafts", id] if req.method == Method::DELETE => {
             let id = number(id)?;
-            req.app.repo.destroy_user_draft(req.member()?, id).await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
+            req.app.repo.destroy_user_draft(req.actor()?, id).await?;
+            Ok(StatusCode::OK.into_response())
         }
         ["permissions", "form-row", kind, id] if get(req) => {
-            let actor = req.member()?;
+            let actor = req.actor()?;
             if ![
                 Permission::RestrictionsManageAll,
                 Permission::RestrictionsManageOwn,
-                Permission::UserRolesManage,
             ]
             .into_iter()
             .any(|p| actor.has(p))

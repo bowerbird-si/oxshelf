@@ -199,10 +199,10 @@ pub(crate) fn register<L: Loader>(
         .helper(
             "supported_editor",
             Arc::new(|args| {
-                Ok(Value::string(if text(args, 0) == "markdown" {
-                    "markdown"
-                } else {
-                    "wysiwyg2024"
+                Ok(Value::string(match text(args, 0) {
+                    "markdown" => "markdown",
+                    "wysiwyg2024" => "wysiwyg2024",
+                    _ => "wysiwyg",
                 }))
             }),
         )

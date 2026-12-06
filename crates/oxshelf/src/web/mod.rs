@@ -427,6 +427,13 @@ impl WebRequest<'_> {
             "auth.method".into(),
             json!(self.app.config.get("AUTH_METHOD").unwrap_or("standard")),
         );
+        self.ctx.config.insert(
+            "services.drawio".into(),
+            self.app
+                .config
+                .drawio()
+                .map_or(json!(false), |url| json!(url.as_str())),
+        );
         self.ctx.query = self
             .query
             .iter()
@@ -520,7 +527,7 @@ fn redirect(path: &str) -> Response {
     }
 }
 
-fn headers(response: &mut Response, nonce: &str, dynamic: bool) {
+fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelfConfig) {
     let h = response.headers_mut();
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
@@ -534,8 +541,11 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool) {
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
+        let drawio_origin = config.drawio().map_or(String::new(), |url| {
+            format!(" {}", url.origin().ascii_serialization())
+        });
         let policy = format!(
-            "script-src 'nonce-{nonce}' 'strict-dynamic' 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+            "script-src 'nonce-{nonce}' 'strict-dynamic' 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; frame-src 'self' about:{drawio_origin}"
         );
         if let Ok(value) = HeaderValue::from_str(&policy) {
             h.insert(header::CONTENT_SECURITY_POLICY, value);
@@ -564,8 +574,34 @@ fn static_file(app: &WebApp, file: &str, raw_query: &[u8]) -> Response {
         .into_response()
 }
 
+fn licenses(app: &WebApp) -> Response {
+    let Some(root) = app.public.parent() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let files = [
+        "LICENSE",
+        "NOTICE",
+        "resources/licenses/lexical.txt",
+        "resources/licenses/bookstack-dist-js.txt",
+        "resources/licenses/material-icons.txt",
+    ];
+    let Ok(notices) = files
+        .map(|name| std::fs::read_to_string(root.join(name)))
+        .into_iter()
+        .collect::<std::io::Result<Vec<_>>>()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        notices.join("\n\n"),
+    )
+        .into_response()
+}
+
 fn meta(app: &WebApp, path: &str, raw_query: &[u8]) -> Option<Response> {
     Some(match path {
+        "/licenses" => licenses(app),
         "/status" => Json(json!({"status": "ok"})).into_response(),
         "/robots.txt" => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "User-agent: *\nDisallow: /\n").into_response(),
         "/manifest.json" => Json(json!({"name":"OxShelf", "short_name":"OxShelf", "start_url":app.location("/"), "scope":app.location("/"), "display":"standalone", "icons":[{"src":app.location("/icon-180.png"),"sizes":"180x180","type":"image/png"}]})).into_response(),
@@ -605,31 +641,31 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
     };
     let Some(path) = decode_path(relative_path) else {
         let mut response = StatusCode::NOT_FOUND.into_response();
-        headers(&mut response, &nonce, true);
+        headers(&mut response, &nonce, true, &app.config);
         return response;
     };
     let raw_query = parts.uri.query().unwrap_or_default().as_bytes();
     let mut response = if (parts.method == Method::GET || head)
         && let Some(mut response) = meta(&app, &path, raw_query)
     {
-        headers(&mut response, &nonce, false);
+        headers(&mut response, &nonce, false, &app.config);
         response
     } else {
         let query = match QueryParams::parse(raw_query) {
             Ok(query) => query,
             Err(Failure::Status(status)) => {
                 let mut response = status.into_response();
-                headers(&mut response, &nonce, true);
+                headers(&mut response, &nonce, true, &app.config);
                 return response;
             }
             Err(_) => {
                 let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                headers(&mut response, &nonce, true);
+                headers(&mut response, &nonce, true, &app.config);
                 return response;
             }
         };
         let mut response = dynamic(&app, &path, parts, body, nonce.clone(), query).await;
-        headers(&mut response, &nonce, true);
+        headers(&mut response, &nonce, true, &app.config);
         response
     };
     if head {
@@ -833,6 +869,12 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         Some(&("login" | "logout" | "register" | "password"))
     ) {
         return auth::dispatch(req, segments).await;
+    }
+    if let ["help", page @ ("tinymce" | "wysiwyg")] = segments {
+        if !matches!(req.method, Method::GET | Method::HEAD) {
+            return Err(method_not_allowed());
+        }
+        return req.render(&format!("help.{page}"), json!({}));
     }
     // Public disks and system logos are available even on a private wiki.
     if matches!(segments, ["uploads", "images", ..]) {

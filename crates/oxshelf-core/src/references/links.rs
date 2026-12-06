@@ -531,7 +531,7 @@ mod tests {
 "#;
         let code = "~~~md\n[Code](/books/my\\-book)\n~~~\n\n    [Code](/books/my\\-book)\n\n`[Code](/books/my\\-book)`\n";
         let markdown = format!("{ordinary}{code}");
-        let rendered = |md| comrak::markdown_to_html(md, &comrak::Options::default());
+        let rendered = |md| crate::markdown::render_markdown(md).unwrap();
         let original = parser.links(&rendered(&markdown));
         assert_eq!(original.len(), 5);
         assert_eq!(original[0], "/books/my-book");

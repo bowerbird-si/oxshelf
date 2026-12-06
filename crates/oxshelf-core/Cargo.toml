@@ -16,9 +16,10 @@ authors.workspace = true
 [dependencies]
 dotenvy.workspace = true
 bcrypt = "0.19"
-comrak = { version = "0.57", default-features = false }
 deunicode = "1"
 laravel-rust-purifier = "0.1"
+laravel-rust-markdown = "0.1"
+laravel-rust-html-to-markdown = "0.1"
 laravel-rust-image = "0.1"
 httpdate = "1"
 infer = { version = "0.19", default-features = false }

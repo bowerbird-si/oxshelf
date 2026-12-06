@@ -73,6 +73,12 @@
                                 </div>
                             </a>
                         @endif
+                        @if(![editor].contains_strict(page_editor_type('WysiwygTinymce')))
+                            <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
+                                @icon('swap-horizontal')
+                                <div>{{ php::echo(trans('entities.pages_edit_switch_to_wysiwyg')) }}</div>
+                            </a>
+                        @endif
                         @if(![editor].contains_strict(page_editor_type('WysiwygLexical')))
                             <a href="{{ php::echo(entity_url(context('app_url'), model, if php::boolval(is_draft) { '' } else { '/edit' })) }}?editor=wysiwyg2024" refs="page-editor@changeEditor" role="menuitem" class="icon-item">
                                 @icon('swap-horizontal')

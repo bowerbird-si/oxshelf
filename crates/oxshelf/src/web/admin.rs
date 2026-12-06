@@ -549,6 +549,9 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             | "app-name-header"
             | "registration-enabled"
             | "registration-confirmation" => json!(checked(value)),
+            "app-editor" if oxshelf_core::editors::Editor::parse(value).is_none() => {
+                return Err(Failure::Invalid("Invalid page editor."));
+            }
             "app-homepage-type" if !matches!(value, "default" | "books" | "bookshelves" | "page") => {
                 return Err(Failure::Invalid("Invalid homepage type."));
             }

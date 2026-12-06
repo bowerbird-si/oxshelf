@@ -39,6 +39,10 @@
                         @include('pages.parts.wysiwyg-editor', { model })
                     @endif
 
+                    @if([editor].contains_strict(page_editor_type('WysiwygTinymce')))
+                        @include('pages.parts.wysiwyg-editor-tinymce', { model })
+                    @endif
+
                     {{--Markdown Editor--}}
                     @if([editor].contains_strict(page_editor_type('Markdown')))
                         @include('pages.parts.markdown-editor', { model })

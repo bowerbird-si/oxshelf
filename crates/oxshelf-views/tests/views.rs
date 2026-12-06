@@ -8,7 +8,7 @@ fn root() -> &'static Path {
 
 #[test]
 fn all_views_compile() -> Result<(), oxshelf_views::ViewError> {
-    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 291);
+    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 293);
     Ok(())
 }
 
@@ -282,7 +282,7 @@ fn theme_overrides_base_view_icon_and_catalog() -> Result<(), Box<dyn std::error
     )?;
     fs::write(theme.path().join("lang/en/common.json"), r#"{"save":"Keep"}"#)?;
     let engine = ViewEngine::new(root(), Some(theme.path()))?;
-    assert_eq!(engine.compile_all()?, 292);
+    assert_eq!(engine.compile_all()?, 294);
     let html = engine.render("errors.404", json!({}), &RenderRequestContext::default())?;
     assert!(html.contains("Keep"));
     assert!(html.contains("viewBox=\"0 0 42 42\""));
@@ -473,8 +473,7 @@ fn asset_version_is_present_by_default_and_when_explicitly_empty() -> Result<(),
 }
 
 #[test]
-fn editors_only_offer_supported_choices_and_legacy_pages_render_lexical()
--> Result<(), oxshelf_views::ViewError> {
+fn editors_offer_all_stock_choices_and_legacy_pages_render_tinymce() -> Result<(), oxshelf_views::ViewError> {
     use oxshelf_views::RenderRequestContext;
     use serde_json::json;
 
@@ -491,24 +490,28 @@ fn editors_only_offer_supported_choices_and_legacy_pages_render_lexical()
         json!({"category": "customization", "version": "0.1.0"}),
         &request,
     )?;
-    assert!(!html.contains(r#"value="wysiwyg""#));
+    assert!(html.contains(r#"selected  value="wysiwyg""#), "{html}");
     assert!(html.contains(r#"value="markdown""#));
-    assert!(html.contains(r#"selected  value="wysiwyg2024""#), "{html}");
+    assert!(html.contains(r#"value="wysiwyg2024""#), "{html}");
 
     let model = json!({"id": 5, "url": "/books/guide/page/start", "editor": "wysiwyg", "name": "Welcome", "tags": [], "markdown": "Welcome"});
     let legacy = engine.render("pages.edit", edit_data(model.clone(), None), &request)?;
     let projected_legacy =
         engine.render("pages.edit", edit_data(model.clone(), Some("wysiwyg")), &request)?;
     for html in [&legacy, &projected_legacy] {
-        assert!(html.contains(r#"component="wysiwyg-editor""#));
-        assert!(html.contains(r#"name="editor" value="wysiwyg2024""#));
+        assert!(html.contains(r#"component="wysiwyg-editor-tinymce""#));
+        assert!(html.contains(r#"name="editor" value="wysiwyg""#));
         assert!(html.contains("?editor=markdown-clean"));
-        assert!(!html.contains("/libs/tinymce"));
+        assert!(html.contains("/kb/libs/tinymce/tinymce.min.js"));
     }
-    let markdown = engine.render("pages.edit", edit_data(model, Some("markdown")), &request)?;
+    let markdown = engine.render("pages.edit", edit_data(model.clone(), Some("markdown")), &request)?;
     assert!(markdown.contains(r#"component="markdown-editor""#));
     assert!(markdown.contains("?editor=wysiwyg2024"));
-    assert!(!markdown.contains(r#"?editor=wysiwyg""#));
+    assert!(markdown.contains(r#"?editor=wysiwyg""#));
+    assert!(!markdown.contains("/libs/tinymce"));
+    let lexical = engine.render("pages.edit", edit_data(model, Some("wysiwyg2024")), &request)?;
+    assert!(lexical.contains(r#"component="wysiwyg-editor""#));
+    assert!(!lexical.contains("/libs/tinymce"));
     Ok(())
 }
 
@@ -679,5 +682,28 @@ fn oxblade_icons_blade_directive_and_component_render_on_oxblade_034()
     let component = parts.next().ok_or("missing <x-icon> output")?;
     assert!(directive.contains("<svg") && directive.contains("svg-icon"));
     assert!(component.contains("<svg") && component.contains("custom-icon"));
+    Ok(())
+}
+
+#[test]
+fn editor_help_uses_stock_shortcuts_and_mounted_license_links() -> Result<(), oxshelf_views::ViewError> {
+    let engine = ViewEngine::new(root(), None)?;
+    let request = oxshelf_views::RenderRequestContext {
+        app_url: "/kb".into(),
+        ..Default::default()
+    };
+    for (view, project, license) in [
+        (
+            "help.tinymce",
+            "https://www.tiny.cloud/",
+            "/kb/libs/tinymce/license.txt",
+        ),
+        ("help.wysiwyg", "https://lexical.dev/", "/kb/licenses"),
+    ] {
+        let html = engine.render(view, serde_json::json!({}), &request)?;
+        assert!(html.contains(project), "{html}");
+        assert!(html.contains(license), "{html}");
+        assert!(html.contains("Shortcuts"), "{html}");
+    }
     Ok(())
 }
