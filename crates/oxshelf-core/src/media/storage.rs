@@ -35,6 +35,7 @@ pub struct MediaStorage {
     attachment: StorageMode,
     app_base: String,
     image_base: String,
+    pub(super) drawing_limit: u64,
     remote: Option<Arc<S3>>,
 }
 
@@ -74,6 +75,7 @@ impl MediaStorage {
             attachment,
             app_base,
             image_base,
+            drawing_limit: config.file_upload_limit_bytes(),
             remote,
         })
     }
@@ -129,7 +131,9 @@ impl MediaStorage {
             });
         }
         let s3 = self.s3()?.clone();
-        let response = s3::send(s3.request(Method::HEAD, key, None)?, StatusCode::OK).await?;
+        let response = s3
+            .send(s3.request(Method::HEAD, key, None)?, StatusCode::OK)
+            .await?;
         let headers = response.headers();
         let value = |name| headers.get(name).and_then(|v| v.to_str().ok());
         let len = value(header::CONTENT_LENGTH)
@@ -157,10 +161,25 @@ impl MediaStorage {
         &self,
         disk: Disk,
         path: &str,
-        mut data: R,
+        data: R,
         len: u64,
         mime: &'static str,
     ) -> DomainResult<()>
+    where
+        R: AsyncRead + AsyncSeek + Unpin + Send + Sync + 'static,
+    {
+        self.write(disk, path, data, len, mime, false).await.map(|_| ())
+    }
+
+    pub(super) async fn write<R>(
+        &self,
+        disk: Disk,
+        path: &str,
+        mut data: R,
+        len: u64,
+        mime: &'static str,
+        exclusive: bool,
+    ) -> DomainResult<bool>
     where
         R: AsyncRead + AsyncSeek + Unpin + Send + Sync + 'static,
     {
@@ -172,6 +191,7 @@ impl MediaStorage {
                 data,
                 len,
                 self.mode(disk) == StorageMode::Local && !matches!(disk, Disk::Attachment),
+                exclusive,
             )
             .await;
         }
@@ -188,24 +208,60 @@ impl MediaStorage {
         }
         data.rewind().await.map_err(|_| DomainError::Storage)?;
         let hash = hex::encode(hash.finalize());
-        let request = self
-            .s3()?
+        let s3 = self.s3()?;
+        let mut request = s3
             .request(Method::PUT, key, Some(&hash))?
             .header(header::CONTENT_LENGTH, len)
             .header(header::CONTENT_TYPE, mime)
             .body(reqwest::Body::wrap_stream(ReaderStream::new(data.take(len))));
-        s3::send(request, StatusCode::OK).await?;
-        Ok(())
+        if exclusive {
+            request = request.header(header::IF_NONE_MATCH, "*");
+        }
+        let response = s3.execute(request).await?;
+        match response.status() {
+            StatusCode::OK => Ok(true),
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT if exclusive => Ok(false),
+            _ => Err(DomainError::Storage),
+        }
+    }
+
+    pub(super) async fn image_rendition_paths(&self, path: &str) -> DomainResult<Vec<String>> {
+        let image_key = key(Disk::Image, path)?;
+        let (parent, name) = image_key.rsplit_once('/').ok_or(DomainError::NotFound)?;
+        let prefix = format!("{parent}/");
+        if self.image == StorageMode::S3 {
+            return self
+                .s3()?
+                .list_keys(&prefix, |candidate| {
+                    key(Disk::Image, candidate).is_ok()
+                        && candidate
+                            .strip_prefix(&prefix)
+                            .and_then(|tail| tail.split_once('/'))
+                            .is_some_and(|(dir, file)| {
+                                (dir.starts_with("thumbs-") || dir.starts_with("scaled-")) && file == name
+                            })
+                })
+                .await;
+        }
+        let root = self.root.clone();
+        let local_key = self.local_key(Disk::Image, image_key);
+        let dirs = tokio::task::spawn_blocking(move || local::rendition_dirs(&root, &local_key))
+            .await
+            .map_err(|_| DomainError::Storage)??;
+        Ok(dirs
+            .into_iter()
+            .map(|dir| format!("{prefix}{dir}/{name}"))
+            .filter(|path| key(Disk::Image, path).is_ok())
+            .collect())
     }
 
     pub(crate) async fn delete(&self, disk: Disk, path: &str) -> DomainResult<()> {
         let key = key(disk, path)?;
         if self.mode(disk) == StorageMode::S3 {
-            return match s3::send(
-                self.s3()?.request(Method::DELETE, key, None)?,
-                StatusCode::NO_CONTENT,
-            )
-            .await
+            let s3 = self.s3()?;
+            return match s3
+                .send(s3.request(Method::DELETE, key, None)?, StatusCode::NO_CONTENT)
+                .await
             {
                 Err(DomainError::NotFound) | Ok(_) => Ok(()),
                 Err(error) => Err(error),
@@ -349,11 +405,12 @@ async fn remote_reader(
         req = req.header(header::IF_MATCH, tag);
     }
     let response = if let Some((start, end)) = range {
-        let resp = s3::send(
-            req.header(header::RANGE, format!("bytes={start}-{end}")),
-            StatusCode::PARTIAL_CONTENT,
-        )
-        .await?;
+        let resp = s3
+            .send(
+                req.header(header::RANGE, format!("bytes={start}-{end}")),
+                StatusCode::PARTIAL_CONTENT,
+            )
+            .await?;
         let expected = format!("bytes {start}-{end}/{}", meta.len);
         if resp
             .headers()
@@ -365,7 +422,7 @@ async fn remote_reader(
         }
         resp
     } else {
-        s3::send(req, StatusCode::OK).await?
+        s3.send(req, StatusCode::OK).await?
     };
     if response
         .headers()

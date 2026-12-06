@@ -5,10 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use oxshelf_core::{
-    media::{GalleryFilter, ImageRecord, ImageService, PageImageKind},
-    models::{EntityKey, EntityType},
-};
+use oxshelf_core::media::{GalleryFilter, ImageRecord, ImageService, PageImageKind};
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
@@ -87,7 +84,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             let encoded = req
                 .form
                 .text("image")
-                .strip_prefix("data:image/png;base64,")
+                .strip_prefix(crate::web::input::DRAWIO_PREFIX)
                 .ok_or(INVALID_DRAWING)?;
             let data = STANDARD.decode(encoded).map_err(|_| INVALID_DRAWING)?;
             if data.len() as u64 > req.app.config.file_upload_limit_bytes() {
@@ -173,15 +170,15 @@ async fn render_edit(
         serde_json::Value::Null
     };
     image["page"] = serde_json::Value::Null;
-    if let Some(id) = row.uploaded_to
-        && let Some(page) = req
-            .app
-            .repo
-            .visible_entity(req.actor()?, EntityKey::new(id, EntityType::Page))
-            .await?
-    {
-        image["page"] = json!({"id": id, "type": "page", "name": page.name, "url": format!("/link/{id}")});
-        req.ctx.permissions.insert(format!("page-view:page:{id}"), true);
+    match service.owning_page(req.actor()?, &row).await {
+        Ok(page) => {
+            let id = page.key.id;
+            image["page"] =
+                json!({"id": id, "type": "page", "name": page.name, "url": format!("/link/{id}")});
+            req.ctx.permissions.insert(format!("page-view:page:{id}"), true);
+        }
+        Err(oxshelf_core::DomainError::NotFound) => {}
+        Err(error) => return Err(error.into()),
     }
     let dependant_pages = if usage {
         let pages = service.usage(req.actor()?, &row).await?;

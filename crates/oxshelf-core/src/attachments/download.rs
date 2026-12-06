@@ -1,3 +1,5 @@
+use std::time::{Duration, SystemTime};
+
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::media::ObjectMeta;
@@ -135,9 +137,14 @@ pub enum ByteRange {
 /// ```
 /// use oxshelf_core::{attachments::{select_range, ByteRange}, media::ObjectMeta};
 /// let obj = ObjectMeta { len: 8, etag: None, last_modified: None };
-/// assert_eq!(select_range(&obj, Some("bytes=-2"), None), ByteRange::Partial(6,7));
+/// assert_eq!(select_range(&obj, Some("bytes=-2"), None, std::time::SystemTime::now()), ByteRange::Partial(6,7));
 /// ```
-pub fn select_range(meta: &ObjectMeta, range: Option<&str>, if_range: Option<&str>) -> ByteRange {
+pub fn select_range(
+    meta: &ObjectMeta,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    response_date: SystemTime,
+) -> ByteRange {
     let Some((unit, raw)) = range.and_then(|r| r.trim().split_once('=')) else {
         return ByteRange::Full;
     };
@@ -154,7 +161,12 @@ pub fn select_range(meta: &ObjectMeta, range: Option<&str>, if_range: Option<&st
                 .last_modified
                 .as_deref()
                 .and_then(|d| httpdate::parse_http_date(d).ok());
-            expected.is_some() && httpdate::parse_http_date(condition).ok() == expected
+            expected.is_some_and(|modified| {
+                httpdate::parse_http_date(condition).ok() == Some(modified)
+                    && response_date
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= Duration::from_secs(1))
+            })
         };
         if !valid {
             return ByteRange::Full;
@@ -216,6 +228,7 @@ mod tests {
             etag: Some("\"tag\"".into()),
             last_modified: Some("Sun, 06 Nov 1994 08:49:37 GMT".into()),
         };
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(784111779);
         for (range, condition, expected) in [
             ("bytes=2-4", Some("\"tag\""), ByteRange::Partial(2, 4)),
             ("bytes=2-4", Some("W/\"tag\""), ByteRange::Full),
@@ -239,7 +252,11 @@ mod tests {
             ("bytes=2-4,6-7", None, ByteRange::Full),
             ("words=2-4", None, ByteRange::Full),
         ] {
-            assert_eq!(select_range(&meta, Some(range), condition), expected, "{range}");
+            assert_eq!(
+                select_range(&meta, Some(range), condition, date),
+                expected,
+                "{range}"
+            );
         }
     }
 

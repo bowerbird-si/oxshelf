@@ -533,6 +533,23 @@ impl Repository {
             .map(|rows| rows.into_iter().next())
     }
 
+    pub(crate) async fn visible_media_page(&self, actor: &UserContext, id: u64) -> DomainResult<Entity> {
+        let entities = self.prefix.table("entities");
+        let pages = self.prefix.table("entity_page_data");
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT e.* FROM {entities} e JOIN {pages} p ON p.page_id=e.id \
+             LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL \
+             WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
+        ));
+        query.push_bind(id);
+        PermissionApplicator::new(self, actor).restrict_media_page_sql(&mut query);
+        query
+            .build_query_as()
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(DomainError::NotFound)
+    }
+
     async fn visible_select(
         &self,
         actor: &UserContext,

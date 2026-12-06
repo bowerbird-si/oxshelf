@@ -180,6 +180,9 @@ async fn download(req: &WebRequest<'_>, service: &AttachmentService<'_>, id: u32
     };
     let head = req.method == Method::HEAD;
     let meta = object.metadata().clone();
+    let now = std::time::SystemTime::now();
+    let date = httpdate::fmt_http_date(now);
+    let response_date = httpdate::parse_http_date(&date).map_err(|_| Failure::Internal)?;
     let range = if head {
         ByteRange::Full
     } else {
@@ -190,10 +193,11 @@ async fn download(req: &WebRequest<'_>, service: &AttachmentService<'_>, id: u32
         if ranges.next().is_some() || validators.next().is_some() {
             ByteRange::Full
         } else {
-            select_range(&meta, range, if_range)
+            select_range(&meta, range, if_range, response_date)
         }
     };
     let mut response = Response::builder()
+        .header(header::DATE, date)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some(etag) = meta.etag {

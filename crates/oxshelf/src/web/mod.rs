@@ -650,6 +650,7 @@ async fn dynamic(
             body,
             app.config.file_upload_limit_bytes(),
             &app.upload_limiter,
+            parts.method == Method::POST && path.trim_end_matches('/') == "/images/drawio",
         )
         .await
         {

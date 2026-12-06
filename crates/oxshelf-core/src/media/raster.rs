@@ -145,7 +145,10 @@ pub(super) struct Processed {
     pub kind: Raster,
 }
 
-pub(super) async fn process(bytes: Vec<u8>, ext: &str) -> DomainResult<Processed> {
+pub(super) async fn process(bytes: Vec<u8>, ext: &str, max_bytes: u64) -> DomainResult<Processed> {
+    if bytes.len() as u64 > max_bytes {
+        return Err(INVALID);
+    }
     let kind = Raster::sniff(&bytes)
         .filter(|kind| kind.permits(ext))
         .ok_or(INVALID)?;
@@ -186,7 +189,7 @@ pub(super) async fn process(bytes: Vec<u8>, ext: &str) -> DomainResult<Processed
         let mut options = ImageOptions::default();
         options.max_dimension = 8192;
         options.max_pixels = 20_000_000;
-        options.max_input_bytes = MAX_BYTES as usize;
+        options.max_input_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         options.decode_animation = false;
         options.strip = true;
         let mut image = ImageManager::new(options).read(&bytes).map_err(|_| INVALID)?;
@@ -227,17 +230,21 @@ mod tests {
     #[tokio::test]
     async fn rejects_disguised_or_appended_content() -> Result<(), laravel_rust_image::Error> {
         let png = ImageManager::default().create(12, 12)?.to_png()?.into_bytes();
-        assert!(process(png.clone(), "png").await.is_ok());
+        assert!(process(png.clone(), "png", MAX_BYTES).await.is_ok());
         let mut trailing = png;
         trailing.extend_from_slice(b"<script>alert(1)</script>");
-        assert!(process(trailing, "png").await.is_err());
+        assert!(process(trailing, "png", MAX_BYTES).await.is_err());
         assert!(
-            process(b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(), "png")
-                .await
-                .is_err()
+            process(
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
+                "png",
+                MAX_BYTES
+            )
+            .await
+            .is_err()
         );
         assert!(
-            process(b"<!doctype html><title>a</title>".to_vec(), "png")
+            process(b"<!doctype html><title>a</title>".to_vec(), "png", MAX_BYTES)
                 .await
                 .is_err()
         );

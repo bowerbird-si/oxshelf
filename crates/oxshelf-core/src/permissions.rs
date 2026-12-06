@@ -658,11 +658,11 @@ impl<'a> PermissionApplicator<'a> {
 
     /// Appends an `AND` visibility predicate referencing entity alias `e` (`id`, `type`).
     pub fn restrict_entity_sql(&self, query: &mut QueryBuilder<MySql>) {
-        self.joint_sql(query, "e.id", Some("e.type"));
+        self.joint_sql(query, "e.id", "e.type");
     }
 
     pub(crate) fn restrict_book_sql(&self, query: &mut QueryBuilder<MySql>) {
-        self.joint_sql(query, "b.id", Some("b.type"));
+        self.joint_sql(query, "b.id", "b.type");
     }
 
     pub(crate) fn restrict_navigation_sql(&self, query: &mut QueryBuilder<MySql>) {
@@ -672,7 +672,7 @@ impl<'a> PermissionApplicator<'a> {
         query.push("))");
     }
 
-    fn joint_sql(&self, query: &mut QueryBuilder<MySql>, id: &'static str, kind: Option<&'static str>) {
+    fn joint_sql(&self, query: &mut QueryBuilder<MySql>, id: &'static str, kind: &'static str) {
         if self.user.role_ids().is_empty() {
             query.push(" AND FALSE");
             return;
@@ -683,13 +683,9 @@ impl<'a> PermissionApplicator<'a> {
                 " AND EXISTS (SELECT j.entity_id FROM {table} j WHERE j.entity_id="
             ))
             .push(id)
-            .push(" AND j.entity_type=");
-        if let Some(kind) = kind {
-            query.push(kind);
-        } else {
-            query.push_bind("page");
-        }
-        query.push(" AND j.role_id IN (");
+            .push(" AND j.entity_type=")
+            .push(kind)
+            .push(" AND j.role_id IN (");
         self.bind_roles(query);
         query
             .push(") GROUP BY j.entity_type, j.entity_id HAVING (MAX(j.status) IN (")
@@ -706,6 +702,15 @@ impl<'a> PermissionApplicator<'a> {
     /// Appends an `AND` predicate allowing published and own-draft pages.
     /// Requires entity alias `e` and page data alias `p`, which may be left-joined for mixed queries.
     pub fn restrict_drafts_sql(&self, query: &mut QueryBuilder<MySql>) {
+        self.restrict_draft_owner_sql(query, "e.owned_by");
+    }
+
+    pub(crate) fn restrict_media_page_sql(&self, query: &mut QueryBuilder<MySql>) {
+        self.restrict_navigation_sql(query);
+        self.restrict_draft_owner_sql(query, "e.created_by");
+    }
+
+    fn restrict_draft_owner_sql(&self, query: &mut QueryBuilder<MySql>, user_column: &'static str) {
         query
             .push(" AND (e.type<>")
             .push_bind("page")
@@ -715,7 +720,9 @@ impl<'a> PermissionApplicator<'a> {
             query
                 .push(" OR (p.draft=")
                 .push_bind(true)
-                .push(" AND e.owned_by=")
+                .push(" AND ")
+                .push(user_column)
+                .push("=")
                 .push_bind(self.user.id())
                 .push(")");
         }
@@ -725,46 +732,34 @@ impl<'a> PermissionApplicator<'a> {
     /// Appends an `AND` predicate for a polymorphic relation projected as `r.entity_id` and `r.entity_type`.
     /// Excludes all drafts and soft-deleted entities.
     pub fn restrict_entity_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
-        self.restrict_relation(query, "r.entity_id", Some("r.entity_type"), false);
+        self.restrict_relation(query, "r.entity_id", "r.entity_type");
     }
 
     /// Appends an `AND` predicate for a page relation projected as `r.page_id`.
-    /// Drafts are visible only to their current owner.
+    /// Includes only visible pages in visible books, with drafts limited to their creator.
     pub fn restrict_page_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
-        self.restrict_relation(query, "r.page_id", None, true);
+        let entities = self.repo.prefix.table("entities");
+        let pages = self.repo.prefix.table("entity_page_data");
+        query.push(format!(
+            " AND EXISTS (SELECT 1 FROM {entities} e JOIN {pages} p ON p.page_id=e.id \
+             LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL \
+             WHERE e.id=r.page_id AND e.type='page' AND e.deleted_at IS NULL"
+        ));
+        self.restrict_media_page_sql(query);
+        query.push(")");
     }
 
-    fn restrict_relation(
-        &self,
-        query: &mut QueryBuilder<MySql>,
-        id: &'static str,
-        kind: Option<&'static str>,
-        drafts: bool,
-    ) {
+    fn restrict_relation(&self, query: &mut QueryBuilder<MySql>, id: &'static str, kind: &'static str) {
         self.joint_sql(query, id, kind);
         let entities = self.repo.prefix.table("entities");
         let pages = self.repo.prefix.table("entity_page_data");
-        query.push(format!(" AND EXISTS (SELECT 1 FROM {entities} re LEFT JOIN {pages} rp ON rp.page_id=re.id WHERE re.id="))
-            .push(id).push(" AND re.type=");
-        if let Some(kind) = kind {
-            query.push(kind);
-        } else {
-            query.push_bind("page");
-        }
-        query
-            .push(" AND re.deleted_at IS NULL AND (re.type<>")
-            .push_bind("page")
-            .push(" OR rp.draft=")
-            .push_bind(false);
-        if drafts && !self.user.is_guest() {
-            query
-                .push(" OR (rp.draft=")
-                .push_bind(true)
-                .push(" AND re.owned_by=")
-                .push_bind(self.user.id())
-                .push(")");
-        }
-        query.push("))");
+        query.push(format!(
+            " AND EXISTS (SELECT 1 FROM {entities} re LEFT JOIN {pages} rp ON rp.page_id=re.id WHERE re.id="
+        ))
+        .push(id)
+        .push(" AND re.type=")
+        .push(kind)
+        .push(" AND re.deleted_at IS NULL AND (re.type<>'page' OR rp.draft=FALSE))");
     }
 }
 

@@ -26,6 +26,7 @@ pub struct Attachment {
     pub id: u32,
     /// Display name.
     pub name: String,
+    #[serde(skip_serializing)]
     path: String,
     /// Client filename extension.
     pub extension: String,
@@ -112,11 +113,7 @@ impl<'a> AttachmentService<'a> {
     }
 
     async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
-        let page = self
-            .repo
-            .visible_entity(actor, EntityKey::new(id, EntityType::Page))
-            .await?
-            .ok_or(DomainError::NotFound)?;
+        let page = self.repo.visible_media_page(actor, id).await?;
         if update
             && !PermissionApplicator::new(self.repo, actor)
                 .check_ownable_user_access(&page, Permission::Update)
@@ -277,7 +274,6 @@ impl<'a> AttachmentService<'a> {
         id: u32,
         input: AttachmentUpload,
     ) -> DomainResult<Attachment> {
-        actor.require(Permission::AttachmentCreateAll)?;
         // The parent and creator are immutable for this attachment ID.
         self.editable(actor, id).await?;
         let mut tx = self.repo.pool.begin().await?;
@@ -393,15 +389,15 @@ impl<'a> AttachmentService<'a> {
         }
         let mut tx = self.repo.pool.begin().await?;
         let row = self.row(&mut tx, id, true).await?;
-        if !row.external {
-            self.disks.delete(Disk::Attachment, &row.path).await?;
-        }
         let table = self.repo.prefix.table("attachments");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if !row.external {
+            self.disks.delete(Disk::Attachment, &row.path).await?;
+        }
         Ok(())
     }
 

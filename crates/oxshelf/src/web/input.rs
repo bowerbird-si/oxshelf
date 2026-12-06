@@ -16,6 +16,7 @@ use tokio::{
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_FIELDS: usize = 1024;
 const MAX_KEY: usize = 256;
+pub(super) const DRAWIO_PREFIX: &str = "data:image/png;base64,";
 const MAX_VALUE: usize = 1024 * 1024;
 const MAX_FILES: usize = 32;
 const MAX_CONCURRENT_UPLOADS: usize = 8;
@@ -82,11 +83,27 @@ impl UploadLimiter {
 pub(super) struct Fields(pub(super) Vec<(String, String)>);
 
 impl Fields {
-    fn bounded(pairs: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
+    fn bounded(pairs: impl IntoIterator<Item = (String, String)>, drawio: Option<usize>) -> Result<Self> {
         let mut fields = Vec::new();
+        let mut ordinary_budget = MAX_BODY;
+        let mut drawing_seen = false;
         for (key, value) in pairs {
-            if fields.len() >= MAX_FIELDS || key.len() > MAX_KEY || value.len() > MAX_VALUE {
-                return Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE));
+            if fields.len() >= MAX_FIELDS || key.len() > MAX_KEY {
+                return Err(too_large());
+            }
+            let limit = if let Some(limit) = drawio.filter(|_| key == "image") {
+                if std::mem::replace(&mut drawing_seen, true) {
+                    return Err(bad_request());
+                }
+                limit
+            } else {
+                ordinary_budget = ordinary_budget
+                    .checked_sub(key.len() + value.len())
+                    .ok_or_else(too_large)?;
+                MAX_VALUE
+            };
+            if value.len() > limit {
+                return Err(too_large());
             }
             fields.push((key, value));
         }
@@ -330,7 +347,10 @@ pub(super) async fn parse_body(
     body: Body,
     upload_limit: u64,
     limiter: &UploadLimiter,
+    drawio: bool,
 ) -> Result<ParsedBody> {
+    let drawing_limit = drawio
+        .then(|| (upload_limit.div_ceil(3).saturating_mul(4) as usize).saturating_add(DRAWIO_PREFIX.len()));
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -340,7 +360,7 @@ pub(super) async fn parse_body(
         let permit = limiter.acquire()?;
         let mut parsed = timeout(
             limiter.body_timeout,
-            multipart(content_type, headers, body, upload_limit),
+            multipart(content_type, headers, body, upload_limit, drawing_limit),
         )
         .await
         .map_err(|_| request_timeout())??;
@@ -348,26 +368,32 @@ pub(super) async fn parse_body(
         return Ok(parsed);
     }
 
-    let bytes = timeout(limiter.body_timeout, to_bytes(body, MAX_BODY))
+    let permit = drawio.then(|| limiter.acquire()).transpose()?;
+    // Percent encoding can triple wire size. JSON can use a six-byte Unicode escape.
+    let expansion = if mime == "application/json" { 6 } else { 3 };
+    let body_limit = MAX_BODY.saturating_add(drawing_limit.unwrap_or(0).saturating_mul(expansion));
+    let bytes = timeout(limiter.body_timeout, to_bytes(body, body_limit))
         .await
         .map_err(|_| request_timeout())?
         .map_err(|_| too_large())?;
     match mime {
         "application/x-www-form-urlencoded" => Ok(ParsedBody {
-            form: Fields::bounded(url::form_urlencoded::parse(&bytes).into_owned())?,
+            form: Fields::bounded(url::form_urlencoded::parse(&bytes).into_owned(), drawing_limit)?,
+            upload_permit: permit,
             is_form: true,
             ..Default::default()
         }),
         "application/json" if !bytes.is_empty() => {
             let json_body = parse_bounded_json(&bytes)?;
             let form = match &json_body {
-                Value::Object(object) => scalar_fields(object)?,
+                Value::Object(object) => scalar_fields(object, drawing_limit)?,
                 Value::Array(_) => Fields::default(),
                 _ => return Err(bad_request()),
             };
             Ok(ParsedBody {
                 form,
-                json_body: Some(json_body),
+                json_body: if drawio { None } else { Some(json_body) },
+                upload_permit: permit,
                 ..Default::default()
             })
         }
@@ -506,18 +532,21 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
     }
 }
 
-fn scalar_fields(object: &Map<String, Value>) -> Result<Fields> {
+fn scalar_fields(object: &Map<String, Value>, drawing_limit: Option<usize>) -> Result<Fields> {
     if object.len() > MAX_FIELDS || object.keys().any(|key| key.len() > MAX_KEY) {
         return Err(too_large());
     }
-    Fields::bounded(object.iter().filter_map(|(key, value)| {
-        let scalar = match value {
-            Value::String(value) => value.clone(),
-            Value::Bool(_) | Value::Number(_) => value.to_string(),
-            _ => return None,
-        };
-        Some((key.clone(), scalar))
-    }))
+    Fields::bounded(
+        object.iter().filter_map(|(key, value)| {
+            let scalar = match value {
+                Value::String(value) => value.clone(),
+                Value::Bool(_) | Value::Number(_) => value.to_string(),
+                _ => return None,
+            };
+            Some((key.clone(), scalar))
+        }),
+        drawing_limit,
+    )
 }
 
 async fn multipart(
@@ -525,9 +554,12 @@ async fn multipart(
     headers: &HeaderMap,
     body: Body,
     upload_limit: u64,
+    drawing_limit: Option<usize>,
 ) -> Result<ParsedBody> {
     // The upload allowance is for file data, with a separate budget for form data and framing.
-    let stream_limit = upload_limit.saturating_add(MAX_BODY as u64);
+    let stream_limit = drawing_limit
+        .map_or(upload_limit, |limit| limit as u64)
+        .saturating_add(MAX_BODY as u64);
     if headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -550,6 +582,7 @@ async fn multipart(
     let mut files = Vec::new();
     let mut file_budget = upload_limit;
     let mut text_budget = MAX_BODY;
+    let mut drawing_seen = false;
     while let Some(mut part) = multipart.next_field().await.map_err(multipart_error)? {
         let Some(name) = part.name().filter(|n| !n.is_empty()).map(str::to_owned) else {
             return Err(bad_request());
@@ -558,6 +591,9 @@ async fn multipart(
             return Err(too_large());
         }
         if let Some(file_name) = part.file_name().map(str::to_owned) {
+            if drawing_limit.is_some() {
+                return Err(bad_request());
+            }
             if files.len() == MAX_FILES || file_name.len() > 1024 {
                 return Err(too_large());
             }
@@ -581,12 +617,19 @@ async fn multipart(
                 file,
             });
         } else {
+            let is_drawing = drawing_limit.is_some() && name == "image";
+            if is_drawing && std::mem::replace(&mut drawing_seen, true) {
+                return Err(bad_request());
+            }
+            let limit = drawing_limit.filter(|_| is_drawing).unwrap_or(MAX_VALUE);
             let mut bytes = Vec::new();
             while let Some(chunk) = part.chunk().await.map_err(multipart_error)? {
-                if bytes.len() + chunk.len() > MAX_VALUE {
+                if bytes.len() + chunk.len() > limit {
                     return Err(too_large());
                 }
-                text_budget = text_budget.checked_sub(chunk.len()).ok_or_else(too_large)?;
+                if !is_drawing {
+                    text_budget = text_budget.checked_sub(chunk.len()).ok_or_else(too_large)?;
+                }
                 bytes.extend_from_slice(&chunk);
             }
             // Multer previously decoded text with the part's declared charset (UTF-8 by default).
@@ -595,10 +638,12 @@ async fn multipart(
                 .and_then(|label| encoding_rs::Encoding::for_label(label.as_str().as_bytes()))
                 .unwrap_or(encoding_rs::UTF_8);
             let (value, _, _) = encoding.decode(&bytes);
-            text_budget = text_budget
-                .checked_sub(name.len() + value.len().saturating_sub(bytes.len()))
-                .ok_or_else(too_large)?;
-            if value.len() > MAX_VALUE {
+            if !is_drawing {
+                text_budget = text_budget
+                    .checked_sub(name.len() + value.len().saturating_sub(bytes.len()))
+                    .ok_or_else(too_large)?;
+            }
+            if value.len() > limit {
                 return Err(too_large());
             }
             pairs.push((name, value.into_owned()));
@@ -682,7 +727,7 @@ mod tests {
         let source =
             json!({"order":[3,1,2],"nested":{"list":[true,null]},"name":"Heading","flag":true,"id":23});
         let limiter = test_limiter(64 * 1024 * 1024, 1024 * 1024);
-        let parsed = parse_body(&headers, Body::from(source.to_string()), 0, &limiter)
+        let parsed = parse_body(&headers, Body::from(source.to_string()), 0, &limiter, false)
             .await
             .map_err(|_| "JSON was rejected")?;
         assert_eq!(parsed.json_body.as_ref(), Some(&source));
@@ -703,7 +748,7 @@ mod tests {
         let wide = format!("[{}]", vec!["0"; MAX_JSON_NODES + 1].join(","));
         assert!(wide.len() < MAX_BODY);
         assert!(matches!(
-            parse_body(&headers, Body::from(wide), 1024 * 1024, &limiter).await,
+            parse_body(&headers, Body::from(wide), 1024 * 1024, &limiter, false).await,
             Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
         ));
         Ok(())
@@ -730,7 +775,7 @@ mod tests {
             headers.insert(header::CONTENT_TYPE, mime.parse()?);
             assert!(
                 matches!(
-                    parse_body(&headers, Body::from(source), 50 * 1024 * 1024, &limiter).await,
+                    parse_body(&headers, Body::from(source), 50 * 1024 * 1024, &limiter, false).await,
                     Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
                 ),
                 "{mime}"
@@ -757,10 +802,10 @@ mod tests {
             ))
         };
         assert!(matches!(
-            parse_body(&headers, chunked(), 1, &limiter).await,
+            parse_body(&headers, chunked(), 1, &limiter, false).await,
             Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
         ));
-        let mut parsed = parse_body(&headers, chunked(), 2, &limiter)
+        let mut parsed = parse_body(&headers, chunked(), 2, &limiter, false)
             .await
             .map_err(|_| "valid multipart rejected")?;
         assert!(parsed.is_form);
@@ -790,20 +835,27 @@ mod tests {
         let limiter = UploadLimiter::new(2 * 1024 * 1024, 2 * 1024 * 1024).ok_or("limiter")?;
         let unnamed = b"--boundary\r\nContent-Disposition: form-data\r\n\r\nignored\r\n--boundary--\r\n";
         assert!(matches!(
-            parse_body(&headers, Body::from(&unnamed[..]), 2 * 1024 * 1024, &limiter).await,
+            parse_body(
+                &headers,
+                Body::from(&unnamed[..]),
+                2 * 1024 * 1024,
+                &limiter,
+                false
+            )
+            .await,
             Err(Failure::Status(StatusCode::BAD_REQUEST))
         ));
 
         let valid = b"--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\nhi\r\n--boundary--\r\n";
-        let first = parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter)
+        let first = parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter, false)
             .await
             .map_err(|_| "first upload rejected")?;
         assert!(matches!(
-            parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter).await,
+            parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter, false).await,
             Err(Failure::Status(StatusCode::SERVICE_UNAVAILABLE))
         ));
         drop(first);
-        let second = parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter)
+        let second = parse_body(&headers, Body::from(&valid[..]), 2 * 1024 * 1024, &limiter, false)
             .await
             .map_err(|_| "second upload after drop rejected")?;
         drop(second);
@@ -812,10 +864,36 @@ mod tests {
         fast_timeout.body_timeout = Duration::from_millis(20);
         let stalled = Body::from_stream(stream::pending::<std::result::Result<Bytes, Infallible>>());
         assert!(matches!(
-            parse_body(&headers, stalled, 2 * 1024 * 1024, &fast_timeout).await,
+            parse_body(&headers, stalled, 2 * 1024 * 1024, &fast_timeout, false).await,
             Err(Failure::Status(StatusCode::REQUEST_TIMEOUT))
         ));
         assert!(UploadLimiter::new(1024 * 1024, 2 * 1024 * 1024).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drawio_body_holds_an_upload_permit_and_obeys_the_read_timeout()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let limit = 2 * 1024 * 1024;
+        let mut limiter = UploadLimiter::new(limit, limit).ok_or("limiter")?;
+        limiter.body_timeout = Duration::from_millis(100);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let body = || Body::from(r#"{"image":"data:image/png;base64,abc="}"#);
+        let first = parse_body(&headers, body(), limit, &limiter, true)
+            .await
+            .map_err(|_| "first drawing rejected")?;
+        assert!(matches!(
+            parse_body(&headers, body(), limit, &limiter, true).await,
+            Err(Failure::Status(StatusCode::SERVICE_UNAVAILABLE))
+        ));
+        drop(first);
+        let stalled = Body::from_stream(stream::pending::<std::result::Result<Bytes, Infallible>>());
+        assert!(matches!(
+            parse_body(&headers, stalled, limit, &limiter, true).await,
+            Err(Failure::Status(StatusCode::REQUEST_TIMEOUT))
+        ));
+        assert!(parse_body(&headers, body(), limit, &limiter, true).await.is_ok());
         Ok(())
     }
 

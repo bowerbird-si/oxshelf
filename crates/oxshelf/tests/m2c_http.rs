@@ -21,9 +21,11 @@ use oxshelf_core::{
     config::OxShelfConfig,
     entities::ContainerInput,
     models::{EntityKey, EntityType},
-    permissions::{EntityPermissionRule, PermissionsUpdater},
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
     revisions::PageInput,
+    roles::RoleInput,
     settings::SettingsRepo,
+    users::UserInput,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,6 +36,7 @@ use tower::ServiceExt;
 const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SESSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const READER_SESSION: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const MULTIPART: &str = "multipart/form-data; boundary=oxshelf-m2c";
 const APP: &str = "https://example.test/wiki";
 const FIXTURE_KEY: &str = "mock-access";
@@ -42,6 +45,7 @@ const FIXTURE_SECRET: &str = "mock-signing-fixture";
 struct App {
     root: tempfile::TempDir,
     router: Router,
+    session: &'static str,
 }
 
 struct Reply(StatusCode, HeaderMap, Bytes);
@@ -85,6 +89,10 @@ fn copy(source: &Path, target: &Path) -> std::io::Result<()> {
 
 impl App {
     async fn new(fixture: &Fixture, options: &[(&str, &str)]) -> Result<Self> {
+        Self::new_with_user(fixture, options, None).await
+    }
+
+    async fn new_with_user(fixture: &Fixture, options: &[(&str, &str)], reader: Option<u32>) -> Result<Self> {
         let root = tempfile::tempdir()?;
         for dir in ["resources/views", "resources/icons", "lang"] {
             copy(&Path::new(SOURCE).join(dir), &root.path().join(dir))?;
@@ -104,20 +112,27 @@ impl App {
             .bind(bcrypt::hash("fixture-only password", 4)?)
             .execute(&fixture.pool)
             .await?;
-        let admin = fixture
-            .repo
-            .session_user(1)
-            .await?
-            .ok_or("missing seeded admin")?;
-        services.sessions.write(
-            SESSION,
-            &serde_json::to_vec(&json!({
-                "csrf": TOKEN, "user_id": 1, "fingerprint": admin.session_fingerprint(TOKEN.as_bytes()),
-                "flash": {}, "old": {}, "errors": {},
-            }))?,
-        )?;
+        for (session, id) in [(SESSION, Some(1)), (READER_SESSION, reader)] {
+            let Some(id) = id else { continue };
+            let user = fixture
+                .repo
+                .session_user(id)
+                .await?
+                .ok_or("missing seeded member")?;
+            services.sessions.write(
+                session,
+                &serde_json::to_vec(&json!({
+                    "csrf": TOKEN, "user_id": id, "fingerprint": user.session_fingerprint(TOKEN.as_bytes()),
+                    "flash": {}, "old": {}, "errors": {},
+                }))?,
+            )?;
+        }
         let router = web_router(WebApp::new(config, fixture.repo.clone(), services, root.path())?);
-        Ok(Self { root, router })
+        Ok(Self {
+            root,
+            router,
+            session: SESSION,
+        })
     }
 
     async fn request(
@@ -131,7 +146,7 @@ impl App {
         let mut req = Request::builder().method(method).uri(format!("/wiki{path}"));
         if member {
             req = req
-                .header(header::COOKIE, format!("oxshelf_session={SESSION}"))
+                .header(header::COOKIE, format!("oxshelf_session={}", self.session))
                 .header("X-CSRF-TOKEN", TOKEN);
         }
         for (k, v) in headers {
@@ -261,7 +276,13 @@ async fn secure_images_drawio_and_attachment_http_contract() -> Result {
         file.resize(8500, b'A');
         file.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         let uploaded = app.upload(Method::POST, "/attachments/upload", page, "Café.html", &file).await?.json()?;
+        assert!(uploaded.get("path").is_none());
         let id = uploaded["id"].as_u64().ok_or("attachment id")?;
+        let path: String = sqlx::query_scalar(AssertSqlSafe(format!("SELECT path FROM {} WHERE id=?", f.table("attachments"))))
+            .bind(id).fetch_one(&f.pool).await?;
+        let file_path = app.root.path().join("storage").join(path);
+        let object = std::fs::File::options().write(true).open(file_path)?;
+        object.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2))?;
         let uri = format!("/attachments/{id}?open=true");
         let reply = app.request(Method::GET, &uri, true, &[("range", "bytes=8500-")], Body::empty()).await?;
         reply.status(StatusCode::PARTIAL_CONTENT);
@@ -279,6 +300,24 @@ async fn secure_images_drawio_and_attachment_http_contract() -> Result {
             assert_eq!(suffix.1[header::CONTENT_LENGTH], "4");
             assert_eq!(&suffix.2[..], &file[file.len() - 4..]);
         }
+        let date = httpdate::parse_http_date(reply.1[header::DATE].to_str()?)?;
+        assert!(date.duration_since(httpdate::parse_http_date(modified)?)?.as_secs() >= 2);
+        // Retry only when the wall clock rolls over between setting mtime and building the reply.
+        let mut same_second = None;
+        for _ in 0..10 {
+            let now = std::time::SystemTime::now();
+            object.set_modified(now)?;
+            let modified = httpdate::fmt_http_date(now);
+            let reply = app.request(Method::GET, &uri, true, &[("range", "bytes=-4"), ("if-range", &modified)], Body::empty()).await?;
+            if reply.1[header::DATE] == modified {
+                same_second = Some(reply);
+                break;
+            }
+        }
+        let full = same_second.ok_or("could not exercise same-second If-Range")?;
+        full.status(StatusCode::OK);
+        assert_eq!(&full.2[..], &file);
+        let etag = app.get(&uri).await?.1[header::ETAG].to_str()?.to_owned();
         let stale = app.request(Method::GET, &uri, true, &[("range", "bytes=5-10"), ("if-range", "\"other\"")], Body::empty()).await?;
         stale.status(StatusCode::OK);
         assert_eq!(&stale.2[..], &file);
@@ -308,7 +347,8 @@ async fn secure_images_drawio_and_attachment_http_contract() -> Result {
         let list = app.get(&format!("/attachments/get/page/{page}")).await?;
         list.status(StatusCode::OK);
         assert!(list.text()?.find("Updated external").ok_or("link missing")? < list.text()?.find("Café.html").ok_or("file missing")?);
-        app.upload(Method::POST, &format!("/attachments/upload/{id}"), page, "Picture.png", &png).await?.status(StatusCode::OK);
+        let replaced = app.upload(Method::POST, &format!("/attachments/upload/{id}"), page, "Picture.png", &png).await?.json()?;
+        assert!(replaced.get("path").is_none());
         let new = app.get(&uri).await?;
         assert!(new.1[header::CONTENT_DISPOSITION].to_str()?.starts_with("inline;"));
 
@@ -335,9 +375,15 @@ async fn secure_images_drawio_and_attachment_http_contract() -> Result {
 struct S3 {
     objects: HashMap<String, Bytes>,
     operations: Vec<(Method, String, String)>,
+    fail_put: Option<String>,
 }
 
-fn signature(method: &Method, uri: &str, host: &str, date: &str, digest: &str) -> Result<String> {
+fn signature(
+    parts: &axum::http::request::Parts,
+    signed_headers: &str,
+    date: &str,
+    digest: &str,
+) -> Result<String> {
     fn hmac(key: &[u8], data: &str) -> Result<Vec<u8>> {
         let mut mac = Hmac::<Sha256>::new_from_slice(key)?;
         mac.update(data.as_bytes());
@@ -345,19 +391,31 @@ fn signature(method: &Method, uri: &str, host: &str, date: &str, digest: &str) -
     }
     let day = date.get(..8).ok_or("short signing timestamp")?;
     let scope = format!("{day}/test-region/s3/aws4_request");
-    let headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical = [
-        method.as_str(),
-        uri,
-        "",
-        &format!("host:{host}"),
-        &format!("x-amz-content-sha256:{digest}"),
-        &format!("x-amz-date:{date}"),
-        "",
-        headers,
-        digest,
-    ]
-    .join("\n");
+    let mut canonical_headers = String::new();
+    for name in signed_headers.split(';') {
+        let values = parts
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                Ok(value
+                    .to_str()?
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if values.is_empty() {
+            return Err("signed header missing".into());
+        }
+        canonical_headers.push_str(&format!("{name}:{}\n", values.join(",")));
+    }
+    let canonical = format!(
+        "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{digest}",
+        parts.method,
+        parts.uri.path(),
+        parts.uri.query().unwrap_or_default()
+    );
     let signed = format!(
         "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
         hex::encode(Sha256::digest(canonical.as_bytes()))
@@ -371,7 +429,7 @@ fn signature(method: &Method, uri: &str, host: &str, date: &str, digest: &str) -
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     Ok(format!(
-        "AWS4-HMAC-SHA256 Credential={FIXTURE_KEY}/{scope}, SignedHeaders={headers}, Signature={signature}"
+        "AWS4-HMAC-SHA256 Credential={FIXTURE_KEY}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     ))
 }
 
@@ -390,10 +448,26 @@ async fn mock(State(s3): State<Arc<Mutex<S3>>>, req: Request) -> Response {
         let date = h("x-amz-date");
         let digest = h("x-amz-content-sha256");
         let auth = h("authorization");
-        if date.len() != 16
+        let signed = auth
+            .split_once(", SignedHeaders=")
+            .and_then(|(_, tail)| tail.split_once(','))
+            .map_or("", |(headers, _)| headers);
+        let names = signed.split(';').collect::<Vec<_>>();
+        let required = |name| names.contains(&name);
+        if names.windows(2).any(|pair| pair[0] >= pair[1])
+            || !["host", "x-amz-date", "x-amz-content-sha256"]
+                .into_iter()
+                .all(required)
+            || parts.headers.keys().any(|name| {
+                let name = name.as_str();
+                (name.starts_with("x-amz-")
+                    || matches!(name, "content-type" | "range" | "if-match" | "if-none-match"))
+                    && !required(name)
+            })
+            || date.len() != 16
             || !date.ends_with('Z')
             || digest != hex::encode(Sha256::digest(&bytes))
-            || auth != signature(&parts.method, uri, h("host"), date, digest)?
+            || auth != signature(&parts, signed, date, digest)?
         {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
@@ -403,6 +477,12 @@ async fn mock(State(s3): State<Arc<Mutex<S3>>>, req: Request) -> Response {
         let mut response = Response::builder();
         let body = match parts.method {
             Method::PUT => {
+                if s3.fail_put.as_deref() == Some(uri) {
+                    return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                }
+                if h("if-none-match") == "*" && s3.objects.contains_key(uri) {
+                    return Ok(StatusCode::PRECONDITION_FAILED.into_response());
+                }
                 s3.objects.insert(uri.into(), bytes);
                 Body::empty()
             }
@@ -410,6 +490,47 @@ async fn mock(State(s3): State<Arc<Mutex<S3>>>, req: Request) -> Response {
                 s3.objects.remove(uri);
                 response = response.status(StatusCode::NO_CONTENT);
                 Body::empty()
+            }
+            Method::GET if parts.uri.query().is_some() => {
+                let query: HashMap<_, _> =
+                    url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes()).collect();
+                if query.get("list-type").map(AsRef::as_ref) != Some("2")
+                    || query.get("encoding-type").map(AsRef::as_ref) != Some("url")
+                {
+                    return Ok(StatusCode::BAD_REQUEST.into_response());
+                }
+                let prefix = format!("{uri}{}", query.get("prefix").ok_or("missing prefix")?);
+                let mut keys = s3
+                    .objects
+                    .keys()
+                    .filter(|key| key.starts_with(&prefix))
+                    .collect::<Vec<_>>();
+                keys.sort_unstable();
+                let offset = query.get("continuation-token").map_or(Ok(0usize), |value| {
+                    value
+                        .strip_suffix("+token")
+                        .ok_or("invalid token")?
+                        .parse()
+                        .map_err(|_| "invalid offset")
+                })?;
+                let count = 2;
+                let truncated = keys.len() > offset + count;
+                let mut xml = format!(
+                    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>{truncated}</IsTruncated>"
+                );
+                if truncated {
+                    xml.push_str(&format!(
+                        "<NextContinuationToken>{}+token</NextContinuationToken>",
+                        offset + count
+                    ));
+                }
+                for key in keys.into_iter().skip(offset).take(count) {
+                    let key = key.strip_prefix(uri).ok_or("missing bucket")?;
+                    let key = percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC);
+                    xml.push_str(&format!("<Contents><Key>{key}</Key></Contents>"));
+                }
+                xml.push_str("</ListBucketResult>");
+                Body::from(xml)
             }
             Method::GET | Method::HEAD => {
                 let Some(bytes) = s3.objects.get(uri) else {
@@ -484,16 +605,49 @@ async fn s3_objects_are_signed_and_attachment_ranges_are_forwarded() -> Result {
         assert_eq!(img["url"], format!("https://cdn.example.test/wiki{image_path}"));
         assert_eq!(&app.get(image_path).await?.2[..], png);
         let image_key = format!("/s3/mock-bucket{image_path}");
-        let stem = image_key.rsplit_once('/').ok_or("missing S3 image folder")?.0;
+        let (stem, basename) = image_key.rsplit_once('/').ok_or("missing S3 image folder")?;
         assert!(image_key.starts_with("/s3/mock-bucket/uploads/images/gallery/"));
-        assert!(image_key.ends_with("/object.png"));
+        assert!(image_key.ends_with("-object.png"));
         {
             let s3 = state.lock().await;
             assert_eq!(&s3.objects[&image_key][..], png);
             for variant in ["thumbs-150-150", "scaled-1680-"] {
-                assert!(s3.objects.contains_key(&format!("{stem}/{variant}/object.png")));
+                assert!(s3.objects.contains_key(&format!("{stem}/{variant}/{basename}")));
             }
         }
+        let thumbnail = format!("{stem}/thumbs-150-150/{basename}");
+        let (before, first_op) = {
+            let mut s3 = state.lock().await;
+            for dir in ["thumbs-300-200", "scaled-500-"] {
+                s3.objects
+                    .insert(format!("{stem}/{dir}/{basename}"), Bytes::from(png.clone()));
+            }
+            s3.fail_put = Some(image_key.clone());
+            (s3.objects[&thumbnail].clone(), s3.operations.len())
+        };
+        let replacement = Image::create(7, 11)?.to_png()?.into_bytes();
+        let edit = format!("/images/{}/file", img["id"]);
+        assert!(
+            app.upload(Method::PUT, &edit, page, "New.png", &replacement)
+                .await?
+                .0
+                .is_server_error()
+        );
+        {
+            let mut s3 = state.lock().await;
+            assert_eq!(s3.objects[&thumbnail], before);
+            assert_eq!(&s3.objects[&image_key][..], png);
+            assert_eq!(
+                &s3.operations[first_op..],
+                &[(Method::PUT, image_key.clone(), String::new())]
+            );
+            s3.fail_put = None;
+        }
+        app.upload(Method::PUT, &edit, page, "New.png", &replacement)
+            .await?
+            .status(StatusCode::OK);
+        assert_eq!(&app.get(image_path).await?.2[..], replacement);
+
         let data = b"GIF89atest attachment payload";
         let upload = app
             .upload(Method::POST, "/attachments/upload", page, "archive.gif", data)
@@ -554,4 +708,136 @@ async fn s3_objects_are_signed_and_attachment_ranges_are_forwarded() -> Result {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn page_media_routes_hide_granted_pages_in_hidden_books() -> Result {
+    live(|f| async move {
+        let visible = page(&f).await?;
+        let hidden = page(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let hidden_page = f.repo.visible_entity(&admin, EntityKey::new(hidden, EntityType::Page))
+            .await?.ok_or("missing hidden fixture page")?;
+        let book = EntityKey::new(hidden_page.book_id.ok_or("missing parent book")?, EntityType::Book);
+        let role = f.repo.create_role(&admin, &RoleInput {
+            name: "Attachment editor",
+            permissions: &[Permission::PageViewAll, Permission::BookViewAll, Permission::PageUpdateAll, Permission::AttachmentUpdateAll],
+            ..Default::default()
+        }).await?;
+        let user = f.repo.create_user(&admin, &UserInput {
+            name: "Attachment editor",
+            email: "attachment-editor@example.test",
+            password: Some("example-password"),
+            role_ids: &[role.id],
+        }).await?;
+        let mut app = App::new_with_user(&f, &[("STORAGE_TYPE", "local_secure_restricted")], Some(user.id)).await?;
+        let png = Image::create(46, 22)?.to_png()?.into_bytes();
+        let gallery = app.upload(Method::POST, "/images/gallery", visible, "Visible image.png", &png).await?.json()?;
+        let restricted = app.upload(Method::POST, "/images/gallery", hidden, "Hidden image.png", &png).await?.json()?;
+        let drawing = app.json(Method::POST, "/images/drawio", json!({
+            "image": format!("data:image/png;base64,{}", STANDARD.encode(&png)), "uploaded_to": hidden,
+        })).await?.json()?;
+        let file = app.upload(Method::POST, "/attachments/upload", visible, "Visible.txt", b"before").await?.json()?;
+        let hidden_file = app.upload(Method::POST, "/attachments/upload", hidden, "Hidden.txt", b"hidden").await?.json()?;
+
+        let visible_thumb = gallery["thumbs"]["gallery"].as_str().ok_or("visible thumbnail")?.strip_prefix(APP).ok_or("thumb mount")?;
+        let hidden_thumb = restricted["thumbs"]["gallery"].as_str().ok_or("hidden thumbnail")?.strip_prefix(APP).ok_or("thumb mount")?;
+        let draw_thumb = drawing["thumbs"]["gallery"].as_str().ok_or("drawing thumbnail")?.strip_prefix(APP).ok_or("thumb mount")?;
+        let gallery_path = gallery["path"].as_str().ok_or("original")?;
+        let draw_path = drawing["path"].as_str().ok_or("drawing original")?;
+        let hidden_path = restricted["path"].as_str().ok_or("hidden original")?;
+        let usage = format!("/images/edit/{}?delete", gallery["id"]);
+        let base64 = format!("/images/drawio/base64/{}", drawing["id"]);
+        let hidden_download = format!("/attachments/{}", hidden_file["id"]);
+        let hidden_edit = format!("/attachments/edit/{}", hidden_file["id"]);
+        let hidden_list = format!("/attachments/get/page/{hidden}");
+        let page_data = f.table("entity_page_data");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {page_data} SET html=? WHERE page_id IN (?,?)")))
+            .bind(format!("<img src=\"{}\">", gallery["url"].as_str().ok_or("gallery URL")?))
+            .bind(visible).bind(hidden).execute(&f.pool).await?;
+
+        let paths = [hidden_path, hidden_thumb, draw_path, draw_thumb, &base64, &hidden_download, &hidden_edit, &hidden_list];
+        for path in paths {
+            app.get(path).await?.status(StatusCode::OK);
+        }
+        let admin_usage = app.get(&usage).await?;
+        assert!(admin_usage.text()?.contains(&format!("/wiki/link/{hidden}")));
+        PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, book,
+            &[EntityPermissionRule {role_id: role.id, ..Default::default()}], None).await?;
+        PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, hidden_page.key,
+            &[EntityPermissionRule {role_id: role.id, view: true, update: true, ..Default::default()}], None).await?;
+        let images = f.table("images");
+        sqlx::query(AssertSqlSafe(format!("INSERT INTO {images} (type,uploaded_to,path,url,name) VALUES ('gallery',?,?,?,'Independent original')")))
+            .bind(hidden).bind(visible_thumb).bind(visible_thumb).execute(&f.pool).await?;
+        let independent = Image::create(13, 17)?.to_png()?.into_bytes();
+        std::fs::write(app.root.path().join("storage").join(visible_thumb.trim_start_matches('/')), &independent)?;
+        let exact = app.get(visible_thumb).await?;
+        exact.status(StatusCode::OK);
+        assert_eq!(&exact.2[..], independent);
+
+        app.session = READER_SESSION;
+        for path in paths.into_iter().chain([visible_thumb]) {
+            app.get(path).await?.status(StatusCode::NOT_FOUND);
+        }
+        app.get(gallery_path).await?.status(StatusCode::OK);
+        let list = app.get("/images/gallery").await?;
+        list.status(StatusCode::OK);
+        assert!(list.text()?.contains("Visible image.png"));
+        assert!(!list.text()?.contains("Hidden image.png"));
+        assert!(!list.text()?.contains("Independent original"));
+        let draw_list = app.get("/images/drawio").await?;
+        draw_list.status(StatusCode::OK);
+        let drawing_name = drawing["name"].as_str().ok_or("drawing name")?;
+        assert!(!draw_list.text()?.contains(drawing_name));
+        let list = app.get(&format!("/images/gallery?uploaded_to={hidden}&filter_type=page")).await?;
+        list.status(StatusCode::NOT_FOUND);
+        let usage = app.get(&usage).await?;
+        usage.status(StatusCode::OK);
+        assert!(usage.text()?.contains(&format!("/wiki/link/{visible}")));
+        assert!(!usage.text()?.contains(&format!("/wiki/link/{hidden}")));
+
+        app.upload(Method::POST, "/attachments/upload", visible, "Create.txt", b"new").await?
+            .status(StatusCode::FORBIDDEN);
+        let replaced = app.upload(Method::POST, &format!("/attachments/upload/{}", file["id"]), visible, "Replaced.txt", b"after").await?.json()?;
+        assert_eq!(replaced["id"], file["id"]);
+        assert!(replaced.get("path").is_none());
+        assert_eq!(&app.get(&format!("/attachments/{}", file["id"])).await?.2[..], b"after");
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn drawio_post_uses_the_configured_file_limit_not_the_scalar_limit() -> Result {
+    live(|f| async move {
+        let page = page(&f).await?;
+        let app = App::new(&f, &[("FILE_UPLOAD_SIZE_LIMIT", "4")]).await?;
+        let base = Image::create(22, 18)?.to_png()?.into_bytes();
+        let drawing = |len| -> Result<_> {
+            // Add a valid PNG ancillary chunk before IEND, like diagrams embedded in PNG metadata.
+            let mut chunk = b"tEXtdiagram\0".to_vec();
+            chunk.resize(len, b'x');
+            let mut png = base[..base.len() - 12].to_vec();
+            png.extend_from_slice(&u32::try_from(chunk.len() - 4)?.to_be_bytes());
+            png.extend_from_slice(&chunk);
+            png.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
+            png.extend_from_slice(&base[base.len() - 12..]);
+            Ok(format!("data:image/png;base64,{}", STANDARD.encode(png)))
+        };
+        let within = drawing(3 * 1024 * 1024 + 128)?;
+        assert!(within.len() > 4 * 1024 * 1024);
+        app.json(Method::POST, "/images/drawio", json!({"uploaded_to": page, "image": &within})).await?.json()?;
+
+        let multipart = format!(
+            "--oxshelf-m2c\r\nContent-Disposition: form-data; name=\"uploaded_to\"\r\n\r\n{page}\r\n--oxshelf-m2c\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\n{within}\r\n--oxshelf-m2c--\r\n"
+        );
+        app.request(Method::POST, "/images/drawio", true, &[("content-type", MULTIPART)], Body::from(multipart)).await?.json()?;
+        let form = url::form_urlencoded::Serializer::new(String::new()).append_pair("uploaded_to", &page.to_string()).append_pair("image", &within).finish();
+        app.request(Method::POST, "/images/drawio", true, &[("content-type", "application/x-www-form-urlencoded")], Body::from(form)).await?.json()?;
+        // One decoded byte over the limit still fits within the rounded-up base64 field limit.
+        let oversized = drawing(4 * 1024 * 1024 + 1 - base.len() - 8)?;
+        app.json(Method::POST, "/images/drawio", json!({"uploaded_to":page,"image":oversized})).await?.status(StatusCode::PAYLOAD_TOO_LARGE);
+        app.json(Method::POST, "/images/drawio", json!({"uploaded_to":page,"image": &within, "other": "x".repeat(1024 * 1024 + 1)})).await?.status(StatusCode::PAYLOAD_TOO_LARGE);
+        app.json(Method::POST, "/attachments/link", json!({"uploaded_to":page,"image": "x".repeat(1024 * 1024 + 1)})).await?.status(StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }).await
 }

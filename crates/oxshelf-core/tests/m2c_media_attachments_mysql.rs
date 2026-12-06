@@ -208,6 +208,7 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
                     name: "Media owner",
                     permissions: &[
                         Permission::PageViewAll,
+                        Permission::BookViewAll,
                         Permission::ImageCreateAll,
                         Permission::AttachmentCreateAll,
                         Permission::ImageUpdateOwn,
@@ -275,12 +276,13 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
             .await?;
         let path = image.path.trim_start_matches('/');
         assert!(path.starts_with("uploads/images/gallery/"));
-        assert!(path.ends_with("/safe-name.png"));
+        assert!(path.ends_with("-safe-name.png"));
+        let basename = path.rsplit('/').next().ok_or("basename")?;
         let target = root.path().join("public").join(path);
         assert!(target.is_file());
         let parent = target.parent().ok_or("parent")?;
-        let thumb = parent.join("thumbs-150-150/safe-name.png");
-        let scaled = parent.join("scaled-1680-/safe-name.png");
+        let thumb = parent.join("thumbs-150-150").join(basename);
+        let scaled = parent.join("scaled-1680-").join(basename);
         assert_eq!(Image::read(&std::fs::read(&thumb)?)?.dimensions(), (150, 150));
         assert!(scaled.is_file());
         let (found, more) = images
@@ -346,6 +348,14 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
             .read_to_string(&mut result)
             .await?;
         assert_eq!(result, "content");
+        let trigger = f.table("refuse_attachment_delete");
+        let table = f.table("attachments");
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TRIGGER {trigger} BEFORE DELETE ON {table} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'"
+        ))).execute(&f.pool).await?;
+        assert!(attachments.delete(&admin, row.id).await.is_err());
+        assert!(attachments.download(&admin, row.id).await.is_ok());
+        sqlx::query(AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).execute(&f.pool).await?;
         attachments.delete(&admin, row.id).await?;
         assert!(!root.path().join("storage").join(&path).exists());
 
@@ -356,7 +366,7 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
         let folder_link = root.path().join("public/uploads/images/gallery/alias");
         std::os::unix::fs::symlink(parent, folder_link)?;
         for path in [
-            "uploads/images/gallery/alias/safe-name.png".into(),
+            format!("uploads/images/gallery/alias/{basename}"),
             "uploads/images/../outside.png".into(),
             "uploads/images/x\0.png".into(),
             format!(
@@ -373,10 +383,153 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
                 "{path:?}"
             );
         }
+        let concurrent_disks = MediaStorage::new(&config, root.path())?;
+        let concurrent_images = ImageService::new(&f.repo, &concurrent_disks);
+        let (first, second) = tokio::try_join!(
+            images.create(&admin, PageImageKind::Gallery, page, "Safe Name.png", png.clone()),
+            concurrent_images.create(&admin, PageImageKind::Gallery, page, "Safe Name.png", png.clone())
+        )?;
+        assert_ne!(first.path, second.path);
+        assert_ne!(first.path, image.path);
+        assert_ne!(second.path, image.path);
+        let trigger = f.table("refuse_image_insert");
+        let table = f.table("images");
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'"
+        ))).execute(&f.pool).await?;
+        let files = |folder: &std::path::Path| -> Result<_> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(folder)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    out.push(entry.file_name());
+                }
+            }
+            out.sort_unstable();
+            Ok(out)
+        };
+        let dirs = [parent.to_path_buf(), parent.join("thumbs-150-150"), parent.join("scaled-1680-")];
+        let before = dirs.iter().map(|dir| files(dir)).collect::<Result<Vec<_>>>()?;
+        assert!(images.create(&admin, PageImageKind::Gallery, page, "Safe Name.png", png.clone()).await.is_err());
+        let after = dirs.iter().map(|dir| files(dir)).collect::<Result<Vec<_>>>()?;
+        assert_eq!(before, after);
+        assert_eq!(std::fs::read(&target)?, png);
+        let mut legacy = Vec::new();
+        for dir in ["thumbs-300-200", "scaled-500-", "thumbs-legacy"] {
+            std::fs::create_dir(parent.join(dir))?;
+            let path = parent.join(dir).join(basename);
+            std::fs::write(&path, &png)?;
+            legacy.push(path);
+        }
         images.delete(&admin, image.id).await?;
         assert!(!target.exists() && !thumb.exists() && !scaled.exists());
+        assert!(legacy.iter().all(|path| !path.exists()));
         assert_eq!(std::fs::read(outside)?, png);
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Result {
+    live(|f| async move {
+        let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local_secure_restricted")])?;
+        let root = tempfile::tempdir()?;
+        let disks = MediaStorage::new(&config, root.path())?;
+        let images = ImageService::new(&f.repo, &disks);
+        let attachments = AttachmentService::new(&f.repo, &disks);
+        let admin = f.repo.user_context(1).await?;
+        let role = f.repo.create_role(&admin, &RoleInput {
+            name: "Reader",
+            permissions: &[Permission::PageViewAll, Permission::BookViewAll, Permission::AttachmentUpdateAll, Permission::PageUpdateAll],
+            ..Default::default()
+        }).await?;
+        let reader = f.repo.create_user(&admin, &UserInput {
+            name: "Reader",
+            email: "media-reader@example.test",
+            password: Some("example-password"),
+            role_ids: &[role.id],
+        }).await?;
+        let reader = f.repo.user_context(reader.id).await?;
+        let mut pages = Vec::new();
+        for name in ["Visible Book", "Hidden Book"] {
+            let book = f.repo.create_book(&admin, &ContainerInput {name, ..Default::default()}).await?;
+            let page = f.repo.create_page(&admin, book.entity.key.id, None, &PageInput {
+                name: Some(name), ..Default::default()
+            }).await?.entity;
+            pages.push((book.entity, page));
+        }
+        let [(visible_book, visible), (hidden_book, hidden)] = pages.as_slice() else {
+            return Err("missing fixture pages".into());
+        };
+        let draft = f.repo.create_draft_page(&admin, visible_book.key.id, None).await?;
+        let entities = f.table("entities");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=? WHERE id=?")))
+            .bind(reader.id()).bind(draft.entity.key.id).execute(&f.pool).await?;
+
+        let png = Image::create(32, 24)?.to_png()?.into_bytes();
+        let gallery = images.create(&admin, PageImageKind::Gallery, visible.key.id, "Visible image.png", png.clone()).await?;
+        let hidden_gallery = images.create(&admin, PageImageKind::Gallery, hidden.key.id, "Hidden image.png", png.clone()).await?;
+        let drawing = images.create(&admin, PageImageKind::Drawio, hidden.key.id, "Hidden drawing.png", png.clone()).await?;
+        let draft_drawing = images.create(&admin, PageImageKind::Drawio, draft.entity.key.id, "Draft drawing.png", png.clone()).await?;
+        let link = attachments.link(&admin, hidden.key.id, "Hidden link", "https://example.test/").await?;
+        let draft_link = attachments.link(&admin, draft.entity.key.id, "Draft link", "https://example.test/").await?;
+        PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, hidden_book.key,
+            &[EntityPermissionRule {role_id: role.id, ..Default::default()}], None).await?;
+        PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, hidden.key,
+            &[EntityPermissionRule {role_id: role.id, view: true, update: true, ..Default::default()}], None).await?;
+        assert!(f.repo.visible_entity(&reader, hidden.key).await?.is_some());
+        assert!(f.repo.visible_entity(&reader, hidden_book.key).await?.is_none());
+        assert!(f.repo.visible_entity(&reader, draft.entity.key).await?.is_some());
+        assert!(f.repo.visible_entity(&admin, draft.entity.key).await?.is_none());
+
+        let data = f.table("entity_page_data");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {data} SET html=? WHERE page_id IN (?,?)")))
+            .bind(&gallery.url).bind(visible.key.id).bind(hidden.key.id).execute(&f.pool).await?;
+        let usage = images.usage(&reader, &gallery).await?;
+        assert_eq!(usage.iter().map(|page| page.key).collect::<Vec<_>>(), [visible.key]);
+
+        let list = || GalleryFilter {page: 1, uploaded_to: None, filter_type: None, search: None};
+        let (found, _) = images.list(&reader, PageImageKind::Gallery, list()).await?;
+        assert_eq!(found.iter().map(|row| row.id).collect::<Vec<_>>(), [gallery.id]);
+        assert!(images.list(&reader, PageImageKind::Drawio, list()).await?.0.is_empty());
+        assert_eq!(images.list(&admin, PageImageKind::Drawio, list()).await?.0.len(), 2);
+        for row in [&hidden_gallery, &drawing, &draft_drawing] {
+            let (parent, name) = row.path.rsplit_once('/').ok_or("image path")?;
+            for path in [row.path.clone(), format!("{parent}/thumbs-150-150/{name}")] {
+                assert!(matches!(images.serve(Some(&reader), &path).await, Err(DomainError::NotFound)));
+                assert!(images.serve(Some(&admin), &path).await.is_ok());
+            }
+        }
+        for row in [&drawing, &draft_drawing] {
+            assert!(matches!(images.drawing(&reader, row.id).await, Err(DomainError::NotFound)));
+            assert_eq!(images.drawing(&admin, row.id).await?, png);
+        }
+        for row in [&link, &draft_link] {
+            assert!(matches!(attachments.download(&reader, row.id).await, Err(DomainError::NotFound)));
+            assert!(matches!(attachments.list(&reader, row.uploaded_to).await, Err(DomainError::NotFound)));
+            assert!(matches!(attachments.editable(&reader, row.id).await, Err(DomainError::NotFound)));
+            assert!(attachments.download(&admin, row.id).await.is_ok());
+            assert_eq!(attachments.list(&admin, row.uploaded_to).await?.len(), 1);
+            assert!(attachments.editable(&admin, row.id).await.is_ok());
+        }
+
+        let (parent, name) = gallery.path.rsplit_once('/').ok_or("image path")?;
+        let exact = format!("{parent}/thumbs-150-150/{name}");
+        let invalid = format!("{parent}/thumbs-other/{name}");
+        let invalid_file = root.path().join("storage").join(invalid.trim_start_matches('/'));
+        std::fs::create_dir_all(invalid_file.parent().ok_or("rendition parent")?)?;
+        std::fs::write(invalid_file, &png)?;
+        assert!(matches!(images.serve(Some(&reader), &invalid).await, Err(DomainError::NotFound)));
+        assert!(images.serve(Some(&reader), &exact).await.is_ok());
+        let table = f.table("images");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (path,type,uploaded_to,name,url) VALUES (?,'gallery',?,'Independent original',?)"
+        ))).bind(exact.trim_start_matches('/')).bind(hidden.key.id).bind(&exact).execute(&f.pool).await?;
+        assert!(matches!(images.serve(Some(&reader), &exact).await, Err(DomainError::NotFound)));
+        assert!(images.serve(Some(&admin), &exact).await.is_ok());
+        images.delete(&admin, gallery.id).await?;
+        assert!(images.serve(Some(&admin), &exact).await.is_ok());
+        Ok(())
+    }).await
 }

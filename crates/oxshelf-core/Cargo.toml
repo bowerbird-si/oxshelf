@@ -24,6 +24,7 @@ httpdate = "1"
 infer = { version = "0.19", default-features = false }
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 rustix = { version = "1", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
