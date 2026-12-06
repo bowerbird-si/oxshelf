@@ -83,7 +83,37 @@ This document describes the security boundaries, threats, and mitigations for `o
   - `oxshelf-views` uses descriptor-relative `O_NOFOLLOW` confined file opens on Unix for static public assets (`public/dist/` and root images), SVG icons (via `oxblade-icons`), and migrated `.blade.html` templates (for both `compile_all()` and runtime `render()`), with explicit `oxblade` depth, output, iteration, expansion, and work budgets. Non-Unix platforms rely on the documented read-only application-owned deployment tree.
   - Maintain `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and `cargo-deny` across all workspace crates.
 
-## 4. Residual risks and non-goals (M1 scope)
+### T9. Unauthorized media/attachment access, path traversal, and active-content upload XSS (M2)
 
-- M1 covers core wiki entities, `joint_permissions`, drafts/revisions, standard `$2y$` auth, roles, users, settings, recycle bin, `oxblade` views with `oxblade-icons`, and stock BookStack `public/dist/` assets. M2–M6 will extend this threat model for full editor/upload storage modes (`local_secure_restricted`), attachments, REST API, PDF/ZIP exports (SSRF/decompression bounds), enterprise SSO/MFA (SAML/OIDC/LDAP/legacy `mfa_values`), and OAuth 2.1 MCP authorization, adding dedicated fuzz targets for each new parser boundary.
-- Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, and filesystem permissions on the host.
+- **Risk:** Uploaded images, draw.io diagrams, or attachments could escape `uploads/` via crafted filenames or symlinks; in `local_secure_restricted` mode, guessing an image path could expose private wiki diagrams/screenshots; uploading disguised HTML/SVG files as images or attachments could execute stored XSS when served inline; malformed HTTP `Range` headers or multi-gigabyte uploads could exhaust memory or disk.
+- **Mitigation:**
+  - All local image and attachment paths pass through strict path normalization and Unix `O_NOFOLLOW` descriptor-relative confinement under configured `public/uploads/` or `storage/uploads/` roots; filenames are sanitized/generated server-side and never trusted for directory traversal.
+  - `local_secure` requires an authenticated session (`app-public` guest rules honored consistently); `local_secure_restricted` resolves the `images` record by path and enforces `PermissionApplicator` `View` permission on the owning page/entity, returning `404` when unauthorized.
+  - `AttachmentService` enforces `PermissionApplicator` visibility on the owning page for `GET /attachments/{id}` and rejects unsafe external link schemes (`javascript:`, `vbscript:`, `data:`, `file:`).
+  - `WebSafeMimeSniffer` sniffs magic bytes against BookStack's explicit safe-MIME allowlist: HTML, SVG, XML, and unknown binary types are downgraded to `text/plain` or `application/octet-stream`, served with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` by default (`?open=true` only renders safe allowlisted types inline). Image uploads are decoded/validated via `laravel-rust-image` within bounded pixel dimensions and `FILE_UPLOAD_SIZE_LIMIT`.
+  - HTTP `Range` parsing enforces single-range bounds validation (`416 Range Not Satisfiable` on invalid/unsatisfiable ranges) and streams slices without loading arbitrarily large files into memory.
+
+### T10. Transclusion IDOR, cycle DoS, and stored XSS in `PageIncludeParser`, comments, and Markdown (M2)
+
+- **Risk:** Crafted `{{@pageId}}` or `{{@pageId#section}}` include tags could exfiltrate restricted pages or cause exponential expansion via recursive cycles (`A -> B -> A`); comment HTML or `@mention` payloads could inject scripts or leak private user accounts; Markdown or WYSIWYG-to-Markdown conversion could bypass HTML sanitization.
+- **Mitigation:**
+  - `PageIncludeParser` checks `PermissionApplicator` `View` permission for every referenced target page (never including drafts or unauthorized pages) and tracks `(visited_page_ids, depth <= 5)` plus output-size bounds to stop cycles and amplification bombs.
+  - Comments sanitize submitted HTML through `laravel-rust-purifier`, enforce page visibility and `comment-*` role permissions on create/update/archive/delete, and scope `/search/users/mention` to permitted actors without exposing user emails or private metadata.
+  - Markdown rendering uses published `laravel-rust-markdown` followed by `laravel-rust-purifier` HTML sanitization on write and display; HTML-to-Markdown uses published `laravel-rust-html-to-markdown` with bounded depth (`max_depth`) and escaped attributes in BookStack's custom converters.
+
+### T11. Search index / query parser SQL injection, permission leakage, and query DoS (M2)
+
+- **Risk:** User-supplied search strings (`"exact"`, `[tag=val]`, `{filter:val}`) could inject SQL, reveal restricted entities via search suggestions/tag autocomplete/references, or cause expensive unbounded joins.
+- **Mitigation:**
+  - Every `SearchRunner`, `/search/suggest`, `/search/entity-selector`, `/ajax/tags/suggest/*`, `/templates`, and `/*/references` query uses bound `sqlx` parameters exclusively (escaping `LIKE` wildcards where literal matching is intended), enforces `SearchOptions` term/filter count caps, and passes through `PermissionApplicator::restrict_entity_query` (excluding drafts of other users and guests).
+
+### T12. Unauthorized book re-parenting and cross-entity privilege escalation in sorting & AJAX routes (M2)
+
+- **Risk:** `PUT /books/{bookSlug}/sort` accepts a client-supplied hierarchy map that could attempt to move chapters or pages from books the caller cannot delete/edit into a book they control, or leave stale `joint_permissions`.
+- **Mitigation:**
+  - `BookSorter` validates `View` + `Update` on every moved item (plus source `Delete` and destination `Create` when `book_id` changes), rejects unknown/unauthorized IDs atomically inside the transaction, and triggers `JointPermissionBuilder::rebuild_for_entity` for affected books/chapters/pages.
+
+## 4. Residual risks and non-goals (M2 scope)
+
+- M2 covers core wiki entities, permissions, auth, views, all 3 editors + draw.io, published `laravel-rust-markdown` & `laravel-rust-html-to-markdown`, search indexing, `PageIncludeParser`/`CrossLinkParser`, media storage modes (`local`, `local_secure`, `local_secure_restricted`, `s3` backend interface), attachments, comments/`@mentions`, tags, templates, sort rules, and BookStack's vanilla TS AJAX routes. M3–M6 will extend this threat model for REST API bearer tokens, webhooks (SSRF), PDF/ZIP exports (SSRF/decompression bounds), visual themes, enterprise SSO/MFA, and OAuth 2.1 MCP authorization.
+- Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, and filesystem permissions on the host.
