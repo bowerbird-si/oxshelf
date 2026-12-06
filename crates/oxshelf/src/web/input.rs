@@ -845,7 +845,10 @@ mod tests {
             (format!("version=1&pad={encoded_2000_val}").into_bytes(), true),
             (format!("version=1&pad={invalid_utf8_1500}").into_bytes(), false),
             (format!("version=1&b={boundary_multibyte}").into_bytes(), true),
-            (format!("version=1&b={trailing_incomplete_256}").into_bytes(), true),
+            (
+                format!("version=1&b={trailing_incomplete_256}").into_bytes(),
+                true,
+            ),
             (format!("version=1&{max_valid_key}=1").into_bytes(), true),
             (format!("version=1&{over_key}=1").into_bytes(), false),
             (format!("version=1&{too_many_pairs}").into_bytes(), false),
