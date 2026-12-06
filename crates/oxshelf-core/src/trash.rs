@@ -430,3 +430,29 @@ impl<'a> TrashCan<'a> {
         Ok(())
     }
 }
+
+impl TrashCan<'_> {
+    /// Resolves an entity recorded in the recycle bin for a settings manager.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, record: &oxshelf_core::trash::Deletion) -> oxshelf_core::DomainResult<()> {
+    /// let entity = oxshelf_core::trash::TrashCan::new(repo).deleted_entity(actor, record).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn deleted_entity(
+        &self,
+        actor: &UserContext,
+        record: &Deletion,
+    ) -> DomainResult<Option<Entity>> {
+        actor.require(Permission::SettingsManage)?;
+        let entities = self.0.prefix.table("entities");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE id=? AND type=? AND deleted_at IS NOT NULL"
+        )))
+        .bind(record.deletable_id)
+        .bind(record.deletable_type.as_str())
+        .fetch_optional(&self.0.pool)
+        .await?)
+    }
+}

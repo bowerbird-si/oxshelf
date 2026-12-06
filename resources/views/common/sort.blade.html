@@ -4,14 +4,14 @@
     <div class="list-sort-label">{{ php::echo(trans('common.sort')) }}</div>
     <form refs="list-sort-control@form"
           @if(php::boolval(use_query ?? false))
-              action="{{ php::echo(url(context('app_url'), context('current_url'))) }}"
+              action="{{ php::echo(context('current_url')) }}"
               method="get"
           @else
               action="{{ php::echo(url(context('app_url'), format('/preferences/change-sort/{}', php::strval(type)))) }}"
               method="post"
           @endif
     >
-        <input type="hidden" name="_return" value="{{ php::echo(url(context('app_url'), context('current_url'))) }}">
+        <input type="hidden" name="_return" value="{{ php::echo(context('current_url')) }}">
 
         @if(php::boolval(use_query ?? false))
             @foreach((key, value) in context('query'))

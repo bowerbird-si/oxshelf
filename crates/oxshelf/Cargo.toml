@@ -16,14 +16,26 @@ authors.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64 = "0.22"
+multer = "=4.0.0-rc.1"
+percent-encoding = "2"
+rand = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+subtle = "2"
+url.workspace = true
 laravel-rust.workspace = true
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }
 oxshelf-cache = { path = "../oxshelf-cache", version = "0.1.0" }
 oxshelf-mail = { path = "../oxshelf-mail", version = "0.1.0" }
+oxshelf-views = { path = "../oxshelf-views", version = "0.1.0" }
 tokio.workspace = true
 
 [dev-dependencies]
+bcrypt = "0.19"
+tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

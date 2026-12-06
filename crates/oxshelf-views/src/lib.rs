@@ -177,6 +177,7 @@ pub struct ViewEngine {
     environment: Environment<ConfinedLoader>,
     roots: Vec<PathBuf>,
     editor_strings: Json,
+    language_options: Json,
 }
 
 fn values(fields: &Map<String, Json>) -> ValueMap<'_> {
@@ -214,6 +215,12 @@ impl ViewEngine {
         let icons = IconRegistry::new(root.join("resources/icons"), theme_dir("icons").as_deref())?;
         let editor_strings =
             serde_json::from_slice(&fs::read(root.join("lang/en/editor.json"))?).map_err(io::Error::other)?;
+        let language_settings: Json = serde_json::from_slice(&fs::read(root.join("lang/en/settings.json"))?)
+            .map_err(io::Error::other)?;
+        let language_options = language_settings
+            .get("language_select")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"en":"English"}));
         let catalogs = Catalogs::load(root.join("lang"), theme_dir("lang").as_deref(), "en")?;
         let builder = Environment::builder(loader)
             .options(Options {
@@ -231,6 +238,7 @@ impl ViewEngine {
             environment: helpers::register(builder, icons)?.build(),
             roots,
             editor_strings,
+            language_options,
         })
     }
 
@@ -316,6 +324,7 @@ impl ViewEngine {
         metadata.insert("csp_nonce".into(), Value::string(req.csp_nonce.as_str()));
         metadata.insert("locale".into(), Value::Json(&locale_data));
         metadata.insert("editor_strings".into(), Value::Json(&self.editor_strings));
+        metadata.insert("language_options".into(), Value::Json(&self.language_options));
         Ok(self
             .environment
             .render_layers(view, [values(data), metadata], &request, None)?)

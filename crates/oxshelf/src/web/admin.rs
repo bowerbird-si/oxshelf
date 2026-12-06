@@ -1,0 +1,696 @@
+use super::wiki::{checked, list_sort, number};
+use super::*;
+use oxshelf_core::{
+    models::{Role, User},
+    permissions::Permission,
+    roles::RoleInput,
+    trash::{Deletion, TrashCan},
+    users::UserInput,
+};
+
+pub(super) fn user_view(user: &User, roles: &[Value]) -> Value {
+    let slug = super::wiki::part(&user.slug);
+    json!({"id":user.id,"name":user.name,"email":user.email,"slug":user.slug,
+        "edit_url":format!("/settings/users/{}",user.id),"profile_url":format!("/user/{slug}"),
+        "avatar_url":"/user_avatar.png","system_name":user.system_name,"external_auth_id":user.external_auth_id,
+        "email_confirmed":user.email_confirmed,"created_at_relative":"","image_id":0,"locale":"","social_accounts":{},"roles":roles,"is_guest":user.system_name.as_deref()==Some("public")})
+}
+
+pub(super) fn role_view(role: &Role, grants: &[String]) -> Value {
+    json!({"id":role.id,"display_name":role.display_name,"description":role.description,
+        "system_name":role.system_name,"external_auth_id":role.external_auth_id,"mfa_enforced":role.mfa_enforced,
+        "permissions":grants,"permission_names":grants,"permissions_count":grants.len(),"users_count":0,"users":[]})
+}
+
+fn get(req: &WebRequest<'_>) -> bool {
+    matches!(req.method, Method::GET | Method::HEAD)
+}
+
+fn require<'a>(req: &'a WebRequest<'_>, permission: Permission) -> Result<&'a UserContext> {
+    let member = req.member()?;
+    if member.has(permission) {
+        Ok(member)
+    } else {
+        Err(forbidden())
+    }
+}
+
+async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    let actor = require(req, Permission::UserRolesManage)?;
+    let repo = &req.app.repo;
+    match path {
+        [] if get(req) => {
+            let mut list = Vec::new();
+            for role in repo.list_roles(actor).await? {
+                list.push(role_view(&role, &repo.role_grants(actor, role.id).await?));
+            }
+            req.render(
+                "settings.roles.index",
+                json!({"roles":list,"list_options":list_sort("roles")}),
+            )
+        }
+        ["new"] if get(req) => {
+            let source = if let Some(id) = req.query.get("copy_from").and_then(|v| v.parse().ok()) {
+                match repo.role(id).await? {
+                    Some(role) => role_view(&role, &repo.role_grants(actor, id).await?),
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            req.render("settings.roles.create", json!({"role":source}))
+        }
+        ["delete", id] => {
+            let id = number(id)?;
+            let role = repo.role(id).await?.ok_or_else(missing)?;
+            if req.method == Method::DELETE {
+                let replacement = req
+                    .form
+                    .text("migrate_role_id")
+                    .parse()
+                    .ok()
+                    .filter(|id| *id != 0);
+                if let Err(error) = repo.delete_role_migrating(actor, id, replacement).await {
+                    return match error {
+                        DomainError::Invalid(message) => Ok(req.validation(
+                            &format!("/settings/roles/delete/{id}"),
+                            "migrate_role_id",
+                            message,
+                            &[],
+                        )),
+                        _ => Err(error.into()),
+                    };
+                }
+                req.flash("success", "Role deleted.");
+                return Ok(req.redirect("/settings/roles"));
+            }
+            if !get(req) {
+                return Err(method_not_allowed());
+            }
+            let options: Vec<_> = repo
+                .list_roles(actor)
+                .await?
+                .iter()
+                .filter(|option| {
+                    option.id != id
+                        && option.system_name != "public"
+                        && (option.system_name != "admin" || actor.is_admin())
+                })
+                .map(|role| role_view(role, &[]))
+                .collect();
+            req.render(
+                "settings.roles.delete",
+                json!({"role":role_view(&role,&[]),"roles":options}),
+            )
+        }
+        ["new"] | [_] => {
+            let id = if path[0] == "new" {
+                None
+            } else {
+                Some(number(path[0])?)
+            };
+            if get(req)
+                && let Some(id) = id
+            {
+                let role = repo.role(id).await?.ok_or_else(missing)?;
+                return req.render(
+                    "settings.roles.edit",
+                    json!({"role":role_view(&role,&repo.role_grants(actor,id).await?)}),
+                );
+            }
+            if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
+                return Err(method_not_allowed());
+            }
+            let grants: Vec<Permission> = req
+                .form
+                .0
+                .iter()
+                .filter_map(|(key, value)| {
+                    checked(value)
+                        .then(|| key.strip_prefix("permissions[")?.strip_suffix(']')?.parse().ok())
+                        .flatten()
+                })
+                .collect();
+            let name = req.form.text("display_name").trim();
+            let destination = id.map_or_else(
+                || "/settings/roles/new".to_owned(),
+                |id| format!("/settings/roles/{id}"),
+            );
+            if name.is_empty() || name.chars().count() > 191 {
+                return Ok(req.validation(
+                    &destination,
+                    "display_name",
+                    "Enter a role name of up to 191 characters.",
+                    &["display_name", "description"],
+                ));
+            }
+            let input = RoleInput {
+                name,
+                description: req.form.text("description"),
+                external_auth_id: req.form.text("external_auth_id"),
+                mfa_enforced: checked(req.form.text("mfa_enforced")),
+                permissions: &grants,
+            };
+            let result = if let Some(id) = id {
+                repo.update_role(actor, id, &input).await
+            } else {
+                repo.create_role(actor, &input).await
+            };
+            match result {
+                Ok(_) => {
+                    req.flash("success", "Role saved.");
+                    Ok(req.redirect("/settings/roles"))
+                }
+                Err(DomainError::Invalid(message)) => Ok(req.validation(
+                    &destination,
+                    "display_name",
+                    message,
+                    &["display_name", "description"],
+                )),
+                Err(error) => Err(error.into()),
+            }
+        }
+        _ => Err(missing()),
+    }
+}
+
+async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    let actor = require(req, Permission::UsersManage)?;
+    let repo = &req.app.repo;
+    let standard = req.app.config.get("AUTH_METHOD").unwrap_or("standard");
+    let roles = repo.roles_for_forms(actor).await?;
+    let options: Vec<_> = roles.iter().map(|role| role_view(role, &[])).collect();
+    match path {
+        [] if get(req) => {
+            let mut list = Vec::new();
+            let search = req.query.text("search").to_lowercase();
+            for user in repo.list_users(actor).await? {
+                if !search.is_empty()
+                    && !user.name.to_lowercase().contains(&search)
+                    && !user.email.to_lowercase().contains(&search)
+                {
+                    continue;
+                }
+                let context = repo.user_context(user.id).await?;
+                let roles: Vec<_> = roles
+                    .iter()
+                    .filter(|role| context.role_ids().contains(&role.id))
+                    .map(|role| role_view(role, &[]))
+                    .collect();
+                list.push(user_view(&user, &roles));
+            }
+            req.render(
+                "settings.users.index",
+                json!({"users":list,"list_options":{"search":search,"sort_control":list_sort("users")["sort_control"]}}),
+            )
+        }
+        ["create"] if get(req) => req.render("users.create", json!({"roles":options,"auth_method":standard})),
+        [id, "delete"] if get(req) => {
+            let user = repo.user(number(id)?).await?.ok_or_else(missing)?;
+            req.render("users.delete", json!({"user":user_view(&user,&[])}))
+        }
+        [id] if req.method == Method::DELETE && *id != "create" => {
+            let id = number(id)?;
+            repo.delete_user(actor, id, req.form.text("new_owner_id").parse().ok())
+                .await?;
+            if req.session.user_id == Some(id) {
+                req.session = Session::default();
+                req.sign_in(None);
+                return Ok(req.redirect("/login"));
+            }
+            req.flash("success", "User deleted.");
+            Ok(req.redirect("/settings/users"))
+        }
+        ["create"] | [_] => {
+            let id = if path[0] == "create" {
+                None
+            } else {
+                Some(number(path[0])?)
+            };
+            if get(req)
+                && let Some(id) = id
+            {
+                let target = repo.user_context(id).await?;
+                let assigned: Vec<_> = roles
+                    .iter()
+                    .filter(|role| target.role_ids().contains(&role.id))
+                    .map(|role| role_view(role, &[]))
+                    .collect();
+                let mut user = user_view(target.user(), &assigned);
+                user["role_ids"] = json!(target.role_ids());
+                return req.render("users.edit",json!({"user":user,"model":user,"roles":options,
+                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":{},"tokens":[]}));
+            }
+            if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
+                return Err(method_not_allowed());
+            }
+            let invite = id.is_none() && standard == "standard" && checked(req.form.text("send_invite"));
+            let password = req
+                .form
+                .get("password")
+                .filter(|p| !p.is_empty() && !invite && standard == "standard");
+            let destination = id.map_or_else(
+                || "/settings/users/create".to_owned(),
+                |id| format!("/settings/users/{id}"),
+            );
+            let keep = &["name", "email", "send_invite"];
+            if let Some(password) = password
+                && Some(password)
+                    != req
+                        .form
+                        .get("password-confirm")
+                        .or(req.form.get("password_confirmation"))
+            {
+                return Ok(req.validation(&destination, "password", "Passwords do not match.", keep));
+            }
+            if id.is_none() && standard == "standard" && !invite && password.is_none() {
+                return Ok(req.validation(&destination, "password", "A password is required.", keep));
+            }
+            let role_ids: Vec<u32> = req
+                .form
+                .all("roles[]")
+                .chain(req.form.all("roles"))
+                .chain(req.form.0.iter().filter_map(|(key, value)| {
+                    key.strip_prefix("roles[")?
+                        .strip_suffix(']')
+                        .filter(|item| !item.is_empty())
+                        .map(|_| value.as_str())
+                }))
+                .filter_map(|s| s.parse().ok())
+                .filter(|id| *id != 0)
+                .collect();
+            let input = UserInput {
+                name: req.form.text("name"),
+                email: req.form.text("email"),
+                password,
+                role_ids: &role_ids,
+            };
+            let result = if let Some(id) = id {
+                repo.update_user(actor, id, &input).await
+            } else {
+                repo.create_user(actor, &input).await
+            };
+            match result {
+                Ok(user) => {
+                    if invite {
+                        let token = repo.create_invite(actor, user.id).await?;
+                        auth::notify(
+                            req.app,
+                            &user.email,
+                            "Your OxShelf invitation",
+                            &["register", "invite", &token],
+                        )
+                        .await?;
+                    }
+                    if let Some(language) = req.form.get("language").filter(|lang| valid_language(lang)) {
+                        SettingsRepo::new(repo)
+                            .set_user(user.id, "language", language)
+                            .await?;
+                    }
+                    if req.session.user_id == Some(user.id) && password.is_some() {
+                        req.sign_in(Some(user.id));
+                    }
+                    req.flash("success", "User saved.");
+                    Ok(req.redirect("/settings/users"))
+                }
+                Err(DomainError::Invalid(message)) => {
+                    Ok(req.validation(&destination, "email", message, keep))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        _ => Err(missing()),
+    }
+}
+
+fn valid_language(value: &str) -> bool {
+    value.len() <= 15
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    let member = req.member()?;
+    let id = member.id();
+    let repo = &req.app.repo;
+    let settings = SettingsRepo::new(repo);
+    let auth_method = req.app.config.get("AUTH_METHOD").unwrap_or("standard");
+    match path {
+        [] if get(req) => Ok(req.redirect("/my-account/profile")),
+        ["profile"] if get(req) => req.render(
+            "users.account.profile",
+            json!({"model":user_view(member.user(),&[]),"category":"profile"}),
+        ),
+        ["interface"] if get(req) => req.render(
+            "users.account.interface",
+            json!({"category":"interface","named_locations":{}}),
+        ),
+        ["auth"] if get(req) => req.render(
+            "users.account.auth",
+            json!({"category":"auth","mfa_methods":{},"auth_method":auth_method,"active_social_drivers":{}}),
+        ),
+        ["profile" | "interface"] if req.method == Method::PUT => {
+            let destination = format!("/my-account/{}", path[0]);
+            if let Some(language) = req.form.get("language") {
+                if !valid_language(language) {
+                    return Ok(req.validation(&destination, "language", "Invalid language.", &[]));
+                }
+                settings.set_user(id, "language", language).await?;
+            }
+            if path[0] == "profile" {
+                let name = req.form.get("name").unwrap_or(&member.user().name);
+                if let Err(error) = repo.update_profile(member, name, req.form.get("email")).await {
+                    return match error {
+                        DomainError::Invalid(message) => {
+                            Ok(req.validation(&destination, "name", message, &["name", "email"]))
+                        }
+                        _ => Err(error.into()),
+                    };
+                }
+            } else if let Some(mode @ ("light" | "dark")) = req.form.get("display_mode") {
+                settings
+                    .set_user(
+                        id,
+                        "dark-mode-enabled",
+                        if mode == "dark" { "true" } else { "false" },
+                    )
+                    .await?;
+            }
+            Ok(req.redirect(&destination))
+        }
+        ["auth", "password"] if req.method == Method::PUT => {
+            let password = req.form.text("password");
+            if Some(password)
+                != req
+                    .form
+                    .get("password-confirm")
+                    .or(req.form.get("password_confirmation"))
+            {
+                return Ok(req.validation("/my-account/auth", "password", "Passwords do not match.", &[]));
+            }
+            let current = req
+                .form
+                .get("password-current")
+                .or(req.form.get("current_password"))
+                .unwrap_or_default();
+            match repo.change_password(member, current, password).await {
+                Ok(()) => {
+                    req.sign_in(Some(id));
+                    req.flash("success", "Password updated.");
+                    Ok(req.redirect("/my-account/auth"))
+                }
+                Err(DomainError::Invalid(message)) => {
+                    Ok(req.validation("/my-account/auth", "password", message, &[]))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        _ => Err(method_not_allowed()),
+    }
+}
+
+async fn preferences(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    if req.method != Method::PATCH {
+        return Err(method_not_allowed());
+    }
+    let actor = req.actor()?;
+    let id = actor.id();
+    let public = actor.is_guest();
+    let settings = SettingsRepo::new(&req.app.repo);
+    let mut changes = Vec::<(String, String)>::new();
+    match path {
+        ["change-view", ty @ ("books" | "bookshelves" | "bookshelf")] => {
+            let view = if req.form.text("view") == "grid" {
+                "grid"
+            } else {
+                "list"
+            };
+            changes.push((format!("{ty}_view_type"), view.into()));
+        }
+        [
+            "change-sort",
+            ty @ ("books" | "bookshelves" | "shelf_books" | "users" | "roles" | "page_revisions" | "webhooks"
+            | "tags"),
+        ] => {
+            let sort: String = req.form.get("sort").unwrap_or("name").chars().take(50).collect();
+            let order = if req.form.text("order") == "desc" {
+                "desc"
+            } else {
+                "asc"
+            };
+            changes.extend([
+                (format!("{ty}_sort"), sort),
+                (format!("{ty}_sort_order"), order.into()),
+            ]);
+        }
+        ["change-expansion", "home-details"] => changes.push((
+            "section_expansion#home-details".into(),
+            checked(req.form.text("expand")).to_string(),
+        )),
+        ["toggle-dark-mode"] => {
+            let old = req
+                .ctx
+                .preferences
+                .get("dark-mode-enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_default();
+            changes.push(("dark-mode-enabled".into(), (!old).to_string()));
+        }
+        _ => return Err(missing()),
+    }
+    for (key, value) in changes {
+        if public {
+            req.session
+                .preferences
+                .insert(key, coerce(&value, "string", Value::Null));
+        } else {
+            settings.set_user(id, &key, &value).await?;
+        }
+    }
+    if path.first() == Some(&"change-expansion") {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Ok(req
+        .form
+        .get("_return")
+        .and_then(|url| intended(req.app.mount(), url))
+        .map_or_else(|| req.redirect("/"), |url| redirect(&url)))
+}
+
+async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    require(req, Permission::SettingsManage)?;
+    if path.is_empty() && get(req) {
+        return Ok(req.redirect("/settings/features"));
+    }
+    let [category] = path else {
+        return Err(missing());
+    };
+    let allowed: &[&str] = match *category {
+        "features" => &["app-public", "app-secure-images", "app-disable-comments"],
+        "customization" => &[
+            "app-name",
+            "app-name-header",
+            "app-editor",
+            "app-homepage",
+            "app-homepage-type",
+            "app-logo",
+            "app-icon",
+            "app-color",
+            "app-color-dark",
+            "link-color",
+            "link-color-dark",
+            "bookshelf-color",
+            "bookshelf-color-dark",
+            "book-color",
+            "book-color-dark",
+            "chapter-color",
+            "chapter-color-dark",
+            "page-color",
+            "page-color-dark",
+            "page-draft-color",
+            "page-draft-color-dark",
+        ],
+        "registration" => &[
+            "registration-enabled",
+            "registration-role",
+            "registration-restrict",
+            "registration-confirmation",
+        ],
+        _ => return Err(missing()),
+    };
+    req.ctx.route_name = "settings.category".into();
+    let repo = &req.app.repo;
+    if get(req) {
+        let guest = repo.public_user().await?;
+        let roles: Vec<_> = if *category == "registration" {
+            repo.roles_for_forms(req.actor()?)
+                .await?
+                .iter()
+                .filter(|role| role.system_name != "admin" && role.system_name != "public")
+                .map(|role| role_view(role, &[]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return req.render(&format!("settings.categories.{category}"),json!({"category":category,"version":crate::version(),"guest_user":user_view(guest.user(),&[]),"roles":roles}));
+    }
+    if req.method != Method::POST {
+        return Err(method_not_allowed());
+    }
+    let settings = SettingsRepo::new(repo);
+    let mut changes = Vec::new();
+    for &key in allowed {
+        let field = format!("setting-{key}");
+        let Some(value) = req.form.get(&field).or_else(|| req.form.get(key)) else {
+            continue;
+        };
+        let value = match key {
+            "app-public"
+            | "app-secure-images"
+            | "app-disable-comments"
+            | "app-name-header"
+            | "registration-enabled"
+            | "registration-confirmation" => json!(checked(value)),
+            "app-homepage-type" if !matches!(value, "default" | "books" | "bookshelves" | "page") => {
+                return Err(Failure::Invalid("Invalid homepage type."));
+            }
+            "app-homepage" => {
+                let id = value
+                    .split(':')
+                    .next()
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .unwrap_or_default();
+                if id != 0
+                    && !repo
+                        .visible_page(req.actor()?, id)
+                        .await?
+                        .is_some_and(|page| !page.draft)
+                {
+                    return Err(Failure::Invalid("Choose a published, visible homepage."));
+                }
+                json!(id)
+            }
+            "registration-role" => {
+                let id = number::<u32>(value)?;
+                let role = repo
+                    .role(id)
+                    .await?
+                    .filter(|role| !matches!(role.system_name.as_str(), "admin" | "public"))
+                    .ok_or_else(forbidden)?;
+                json!(role.id)
+            }
+            "app-logo" | "app-icon" if !matches!(value, "" | "none") => {
+                return Err(Failure::Invalid("Image uploads are not supported here."));
+            }
+            _ if key.ends_with("-color") || key.ends_with("-dark") => {
+                if value.len() != 7
+                    || !value.starts_with('#')
+                    || !value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+                {
+                    return Err(Failure::Invalid("Invalid theme color."));
+                }
+                json!(value)
+            }
+            _ if value.len() > 4096 => return Err(Failure::Invalid("Setting is too long.")),
+            _ => json!(value),
+        };
+        changes.push((key, value));
+    }
+    for (key, value) in changes {
+        settings.set(key, &value).await?;
+    }
+    req.flash("success", "Settings saved.");
+    Ok(req.redirect(&format!("/settings/{category}")))
+}
+
+async fn deletion_view(req: &WebRequest<'_>, trash: &TrashCan<'_>, row: &Deletion) -> Result<Value> {
+    let repo = &req.app.repo;
+    let entity = trash.deleted_entity(req.actor()?, row).await?;
+    let deleter = match row.deleted_by {
+        Some(id) => repo.user(id).await?,
+        None => None,
+    };
+    Ok(
+        json!({"id":row.id,"url":format!("/settings/recycle-bin/{}",row.id),
+        "deletable":entity.map(|entity| json!({"id":entity.key.id,"type":entity.key.kind.as_str(),"name":entity.name,"children":[],"chapters":[],"pages":[],"parent":null,"draft":false})),
+        "deleted_by":row.deleted_by,"deleter":deleter.map(|user|user_view(&user,&[])),"created_at":row.created_at.map(|time|time.to_string())}),
+    )
+}
+
+async fn recycle(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    let actor = require(req, Permission::SettingsManage)?;
+    let trash = TrashCan::new(&req.app.repo);
+    match path {
+        [] if get(req) => {
+            let records = trash.list_deletions(actor).await?;
+            let mut deletions = Vec::new();
+            for record in &records {
+                deletions.push(deletion_view(req, &trash, record).await?);
+            }
+            req.render("settings.recycle-bin.index", json!({"deletions":deletions}))
+        }
+        ["empty"] if req.method == Method::POST => {
+            trash.empty_recycle_bin(actor).await?;
+            req.flash("success", "Recycle bin emptied.");
+            Ok(req.redirect("/settings/recycle-bin"))
+        }
+        [id, action @ ("restore" | "destroy")] if get(req) => {
+            let id = number::<u32>(id)?;
+            let record = trash
+                .list_deletions(actor)
+                .await?
+                .into_iter()
+                .find(|row| row.id == id)
+                .ok_or_else(missing)?;
+            req.render(
+                &format!("settings.recycle-bin.{action}"),
+                json!({"deletion":deletion_view(req,&trash,&record).await?,"parent_deletion":null}),
+            )
+        }
+        [id, "restore"] if req.method == Method::POST => {
+            trash.restore_from_deletion(actor, number(id)?).await?;
+            req.flash("success", "Restored successfully.");
+            Ok(req.redirect("/settings/recycle-bin"))
+        }
+        [id] if req.method == Method::DELETE => {
+            trash.destroy_from_deletion(actor, number(id)?).await?;
+            req.flash("success", "Permanently deleted.");
+            Ok(req.redirect("/settings/recycle-bin"))
+        }
+        _ => Err(missing()),
+    }
+}
+
+pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    match path {
+        ["settings", "roles", tail @ ..] => roles(req, tail).await,
+        ["settings", "users", tail @ ..] => users(req, tail).await,
+        ["settings", "recycle-bin", tail @ ..] => recycle(req, tail).await,
+        ["settings", tail @ ..] => settings(req, tail).await,
+        ["my-account", tail @ ..] => account(req, tail).await,
+        ["preferences", tail @ ..] => preferences(req, tail).await,
+        ["user", slug] if get(req) => {
+            let user = req.app.repo.user_by_slug(slug).await?.ok_or_else(missing)?;
+            req.render(
+                "users.profile",
+                json!({"user":user_view(&user,&[]),"activity":[],
+                "asset_counts":{"books":0,"chapters":0,"pages":0,"shelves":0},
+                "recently_created":{"books":[],"chapters":[],"pages":[],"shelves":[]}}),
+            )
+        }
+        _ => Err(missing()),
+    }
+}
+
+pub(super) async fn select_users(req: &WebRequest<'_>) -> Result<Response> {
+    let users: Vec<_> = req
+        .app
+        .repo
+        .users_for_picker(req.member()?, req.query.text("search"))
+        .await?
+        .iter()
+        .map(|user| user_view(user, &[]))
+        .collect();
+    req.render("form.user-select-list", json!({"users":users}))
+}

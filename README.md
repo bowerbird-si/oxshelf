@@ -29,8 +29,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 CI builds and runs the [example](crates/oxshelf/examples/quickstart.rs).
-The M0 binary installs or recognizes the database baseline and serves a status route.
-Wiki editing, login, and API routes are not implemented yet.
+From a checkout with the database configured, run `cargo run -p oxshelf -- serve` to install or
+recognize the baseline and serve the wiki under the path in `APP_URL`. The web app includes
+standard account login, content editing, permissions, and administration. The REST API is not
+implemented yet.
 
 ## Installation and configuration
 
@@ -50,7 +52,7 @@ See the [guide](docs/index.md).
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-72 tests (counted by `kit readme`)
+80 tests (counted by `kit readme`)
 <!-- /kit:counts -->
 
 ## Contributing

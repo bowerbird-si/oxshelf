@@ -20,15 +20,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let _database = oxshelf::boot_database(&config).await?;
-    let _services = oxshelf::Services::load(&config, Path::new("."))?;
-    let app = oxshelf::application(&config)?;
-    app.boot()
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let (database, _) = oxshelf::boot_database(&config).await?;
+    let root = Path::new(".");
+    let services = oxshelf::Services::load(&config, root)?;
     let address = config.get("OXSHELF_LISTEN").unwrap_or("127.0.0.1:8080");
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let address = address.to_owned();
+    let app = oxshelf::WebApp::new(config, database, services, root)?;
+    let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("OxShelf listening on {}", listener.local_addr()?);
-    axum::serve(listener, app.into_router()).await?;
+    axum::serve(listener, oxshelf::web_router(app)).await?;
     Ok(())
 }

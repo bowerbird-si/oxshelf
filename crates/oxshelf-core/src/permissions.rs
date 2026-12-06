@@ -21,6 +21,16 @@ macro_rules! permission_names {
         pub enum Permission {
             $(#[doc = concat!("The `", $value, "` permission.")] $name,)+
         }
+        impl std::str::FromStr for Permission {
+            type Err = DomainError;
+
+            fn from_str(name: &str) -> DomainResult<Self> {
+                match name {
+                    $($value => Ok(Self::$name),)+
+                    _ => Err(DomainError::Invalid("unknown permission")),
+                }
+            }
+        }
         impl Permission {
             /// Returns the BookStack permission name.
             pub const fn as_str(self) -> &'static str {
@@ -853,6 +863,39 @@ impl<'a> PermissionsUpdater<'a> {
         }
         tx.commit().await?;
         Ok(count)
+    }
+}
+
+impl PermissionsUpdater<'_> {
+    /// Reads the explicit overrides used to populate an authorized editing form.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let rules = oxshelf_core::permissions::PermissionsUpdater::new(repo).entity_rules(actor, key).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn entity_rules(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+    ) -> DomainResult<Vec<EntityPermissionRule>> {
+        let entity = self
+            .0
+            .visible_entity(actor, key)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        if !PermissionApplicator::new(self.0, actor)
+            .check_ownable_user_access(&entity, Permission::RestrictionsManage)
+            .await?
+        {
+            return Err(DomainError::Forbidden);
+        }
+        let table = self.0.prefix.table("entity_permissions");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT role_id, `view`, `create`, `update`, `delete` FROM {table} WHERE entity_id=? AND entity_type=? ORDER BY role_id"
+        )))
+        .bind(key.id).bind(key.kind.as_str()).fetch_all(&self.0.pool).await?)
     }
 }
 

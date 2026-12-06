@@ -10,7 +10,7 @@ OxShelf is a self-hosted knowledge base on Laravel for Rust, porting [BookStack 
 | `oxshelf-lang` | Resolve JSON translation catalogs with theme and locale fallbacks | `Catalogs::load("lang", None, "en")` |
 | `oxshelf-cache` | Store opaque cache and session bytes with Laravel file naming and expiry | `FileCache::new("storage/framework/cache/data")` |
 | `oxshelf-mail` | Construct messages and hand them to SMTP, array or logging transports | `MailConfig::from_env` |
-| `oxshelf` | Assemble the adapters, migrate the database and serve liveness on Laravel for Rust 0.2 | `oxshelf migrate`, `oxshelf serve` |
+| `oxshelf` | Assemble the adapters, migrate the database and serve the mounted wiki | `oxshelf migrate`, `oxshelf serve` |
 
 Rust edition 2024 and Rust 1.99 are the workspace baseline. The kit still classifies the repository as `original` because its pinned version does not support `app-port`. The external oracle is pinned in the conformance directory.
 
@@ -72,7 +72,9 @@ SMTP requires TLS even when the relay does not require credentials. By default, 
 ### Views, icons, assets, and HTTP routes
 
 - Core BookStack views migrate via `oxblade` (`oxblade-cli`) to `.blade.html`, rendered with `oxblade` / `oxblade-laravel`, `oxshelf-lang` catalogs, and `oxblade-icons` over BookStack's SVGs.
-- Front-end assets serve BookStack's unmodified vanilla TypeScript/JS and Sass build (`public/dist/`) with per-request CSP nonces and `HttpOnly`, `SameSite=Lax` sessions plus constant-time CSRF checks before `_method` overrides.
+- `WebApp` and `web_router` mount BookStack's wiki, auth and administration routes at the `APP_URL` path. The lightweight `application(&config)` builder remains available for liveness-only embedding.
+- Front-end assets serve BookStack's unmodified vanilla TypeScript/JS and Sass build (`public/dist/`) through the confined deployment loader. The dynamic surface emits a per-request CSP nonce and uses `HttpOnly`, `SameSite=Lax` sessions with constant-time CSRF checks before `_method` overrides.
+- File sessions are scoped to one server process and refreshed on use. Credential changes rotate the browser's session and delete the previous file. Use HTTPS in deployment so the cookie is secure. Setting `SESSION_SECURE_COOKIE=true` also forces a secure cookie.
 
 ## Deferred work
 

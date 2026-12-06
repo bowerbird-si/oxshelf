@@ -399,7 +399,7 @@ impl Repository {
         if let Some(editor) = input.editor.filter(|_| actor.has(Permission::EditorChange)) {
             if !matches!(
                 editor,
-                "markdown" | "wysiwyg" | "wysiwyg-tinymce" | "wysiwyg-lexical"
+                "markdown" | "wysiwyg" | "wysiwyg-tinymce" | "wysiwyg-lexical" | "wysiwyg2024"
             ) {
                 return Err(DomainError::Invalid("unknown page editor"));
             }
@@ -689,5 +689,33 @@ impl Repository {
         .execute(db)
         .await?;
         Ok(())
+    }
+}
+
+impl Repository {
+    /// Loads a visible page's autosave for the current member only.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let draft = repo.user_draft(actor, 42).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn user_draft(&self, actor: &UserContext, page: u64) -> DomainResult<Option<Revision>> {
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
+        let mut tx = self.pool.begin().await?;
+        self.editable_page(&mut tx, actor, page, Permission::Update)
+            .await?;
+        let table = self.prefix.table("page_revisions");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY id DESC LIMIT 1"
+        )))
+        .bind(page)
+        .bind(actor.id())
+        .bind("update_draft")
+        .fetch_optional(&mut *tx)
+        .await?)
     }
 }

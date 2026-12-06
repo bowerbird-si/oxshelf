@@ -19,7 +19,7 @@
         <div class="entity-meta-item">
             @icon('user')
             <div>
-                {!! trusted_html(trans('entities.meta_owned_name', { user: format('<a href=\'{}\'>', e(url(context('app_url'), entity.owned_by.profile_url))) + e(entity.owned_by.name) + "</a>" })) !!}
+                {!! trusted_html(trans('entities.meta_owned_name', { user: format('<a href=\'{}\'>{}</a>', e(url(context('app_url'), entity.owned_by.profile_url)), e(entity.owned_by.name)) })) !!}
             </div>
         </div>
     @endif
@@ -28,7 +28,7 @@
         <div class="entity-meta-item">
             @icon('star')
             <div>
-                {!! trusted_html(trans('entities.meta_created_name', { timeLength: format('<span title="{}">{}</span>', e(entity.created_at_absolute), e(entity.created_at_relative)), user: format('<a href=\'{}\'>', e(url(context('app_url'), entity.created_by.profile_url))) + e(entity.created_by.name) + "</a>" })) !!}
+                {!! trusted_html(trans('entities.meta_created_name', { timeLength: format('<span title="{}">{}</span>', e(entity.created_at_absolute), e(entity.created_at_relative)), user: format('<a href=\'{}\'>{}</a>', e(url(context('app_url'), entity.created_by.profile_url)), e(entity.created_by.name)) })) !!}
             </div>
         </div>
     @else
@@ -42,7 +42,7 @@
         <div class="entity-meta-item">
             @icon('edit')
             <div>
-                {!! trusted_html(trans('entities.meta_updated_name', { timeLength: format('<span title="{}">{}</span>', e(entity.updated_at_absolute), e(entity.updated_at_relative)), user: format('<a href=\'{}\'>', e(url(context('app_url'), entity.updated_by.profile_url))) + e(entity.updated_by.name) + "</a>" })) !!}
+                {!! trusted_html(trans('entities.meta_updated_name', { timeLength: format('<span title="{}">{}</span>', e(entity.updated_at_absolute), e(entity.updated_at_relative)), user: format('<a href=\'{}\'>{}</a>', e(url(context('app_url'), entity.updated_by.profile_url)), e(entity.updated_by.name)) })) !!}
             </div>
         </div>
     @elseif (!php::boolval([entity.type].contains_strict('revision')))

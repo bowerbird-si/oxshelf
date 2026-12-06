@@ -4,17 +4,17 @@
         <div class="text-right pt-xs">
             @if(php::boolval(user_can(context('permissions'), permission('AccessApi'))))
                 <a href="{{ php::echo(url(context('app_url'), '/api/docs')) }}" class="button outline">{{ php::echo(trans('settings.users_api_tokens_docs')) }}</a>
-                <a href="{{ php::echo(url(context('app_url'), format('/api-tokens/{}/create?context={}', php::strval(user.id), php::strval(context)))) }}" class="button outline">{{ php::echo(trans('settings.users_api_tokens_create')) }}</a>
+                <a href="{{ php::echo(url(context('app_url'), format('/api-tokens/{}/create?context={}', php::strval(user.id), php::strval(token_context)))) }}" class="button outline">{{ php::echo(trans('settings.users_api_tokens_create')) }}</a>
             @endif
         </div>
     </div>
     <p class="text-small text-muted">{{ php::echo(trans('settings.users_api_tokens_desc')) }}</p>
-    @if (user.api_tokens.len() > 0)
+    @if ((user.api_tokens ?? []).len() > 0)
         <div class="item-list my-m">
             @foreach(token in user.api_tokens)
                 <div class="item-list-row flex-container-row items-center wrap py-xs gap-x-m">
                     <div class="flex px-m py-xs min-width-m">
-                        <a href="{{ php::echo(entity_url(context('app_url'), token, format('?context={}', php::strval(context)))) }}">{{ php::echo(token.name) }}</a> <br>
+                        <a href="{{ php::echo(entity_url(context('app_url'), token, format('?context={}', php::strval(token_context)))) }}">{{ php::echo(token.name) }}</a> <br>
                         <span class="small text-muted italic">{{ php::echo(token.token_id) }}</span>
                     </div>
                     <div class="flex flex-container-row items-center min-width-m">
@@ -23,7 +23,7 @@
                             {{ date(token.expires_at).format('Y-m-d') ?? '' }}
                         </div>
                         <div class="flex px-m py-xs text-right">
-                            <a class="button outline small" href="{{ php::echo(entity_url(context('app_url'), token, format('?context={}', php::strval(context)))) }}">{{ php::echo(trans('common.edit')) }}</a>
+                            <a class="button outline small" href="{{ php::echo(entity_url(context('app_url'), token, format('?context={}', php::strval(token_context)))) }}">{{ php::echo(trans('common.edit')) }}</a>
                         </div>
                     </div>
                 </div>

@@ -630,6 +630,95 @@ impl Repository {
     }
 }
 
+impl Repository {
+    /// Issues a new confirmation link for the still-unconfirmed account in a registration session.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let token = repo.resend_confirmation("sam@example.test").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn resend_confirmation(&self, email: &str) -> DomainResult<Option<String>> {
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let users = self.prefix.table("users");
+        let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {users} WHERE email=? AND NOT email_confirmed AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
+        )))
+        .bind(email)
+        .bind("public")
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let token = self
+            .issue_account_token(&mut tx, id, AccountToken::EmailConfirmation)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(token))
+    }
+
+    /// Changes a member's own password after verifying the current hash.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let actor = repo.user_context(1).await?;
+    /// repo.change_password(&actor, "old-password", "new-password").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn change_password(
+        &self,
+        actor: &UserContext,
+        current: &str,
+        password: &str,
+    ) -> DomainResult<()> {
+        if actor.is_guest() || self.auth.method != "standard" {
+            return Err(DomainError::Forbidden);
+        }
+        let users = self.prefix.table("users");
+        let stored: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+                .bind(actor.id())
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(DomainError::NotFound)?;
+        let current = current.to_owned();
+        let cost = self.auth.cost;
+        let (stored, valid) = tokio::task::spawn_blocking(move || {
+            let valid = verify_with_cost(&current, Some(&stored), cost);
+            (stored, valid)
+        })
+        .await
+        .map_err(|_| DomainError::Password)?;
+        if !valid {
+            return Err(DomainError::Invalid("The current password is incorrect."));
+        }
+        let hash = self.hash_in_background(password).await?;
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=NOW() WHERE id=? AND BINARY password=?"
+        )))
+        .bind(hash).bind(actor.id()).bind(stored).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Err(DomainError::Invalid("The current password is incorrect."));
+        }
+        let resets = self.prefix.table("password_resets");
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {resets} WHERE email=(SELECT email FROM {users} WHERE id=?)"
+        )))
+        .bind(actor.id())
+        .execute(&mut *tx)
+        .await?;
+        self.clear_invites(&mut tx, actor.id()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

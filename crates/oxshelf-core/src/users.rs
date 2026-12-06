@@ -332,3 +332,130 @@ impl Repository {
         Ok(())
     }
 }
+
+impl Repository {
+    /// Finds a profile by its public slug, excluding system accounts.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let profile = repo.user_by_slug("sam").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn user_by_slug(&self, slug: &str) -> DomainResult<Option<User>> {
+        let users = self.prefix.table("users");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM {users} WHERE slug=? AND (system_name IS NULL OR system_name='')"
+        )))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Updates the member's own profile without writing role membership.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.update_profile(actor, "Sam", None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_profile(
+        &self,
+        actor: &UserContext,
+        name: &str,
+        email: Option<&str>,
+    ) -> DomainResult<()> {
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let user = self.lock_account(&mut tx, actor.id()).await?;
+        let email = email
+            .filter(|_| actor.has(Permission::UsersManage))
+            .unwrap_or(&user.email)
+            .trim();
+        validate(&UserInput {
+            name,
+            email,
+            password: None,
+            role_ids: &[],
+        })?;
+        let slug = if name.trim() != user.name {
+            SlugGenerator(self)
+                .user_slug(&mut tx, name, Some(user.id))
+                .await?
+        } else {
+            user.slug
+        };
+        let users = self.prefix.table("users");
+        let taken: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {users} WHERE email=? AND id<>?)"
+        )))
+        .bind(email)
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Err(DomainError::Invalid("email address already in use"));
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET name=?,slug=?,email=?,updated_at=NOW() WHERE id=?"
+        )))
+        .bind(name.trim())
+        .bind(slug)
+        .bind(email)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+        if email != user.email {
+            let resets = self.prefix.table("password_resets");
+            let confirmations = self.prefix.table("email_confirmations");
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
+                .bind(&user.email)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM {confirmations} WHERE user_id=?"
+            )))
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+            self.clear_invites(&mut tx, user.id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl Repository {
+    /// Finds at most 20 accounts for the user picker of an authorized member.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let matches = repo.users_for_picker(actor, "Sam").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn users_for_picker(&self, actor: &UserContext, search: &str) -> DomainResult<Vec<User>> {
+        if actor.is_guest()
+            || ![
+                Permission::UsersManage,
+                Permission::RestrictionsManageOwn,
+                Permission::RestrictionsManageAll,
+            ]
+            .into_iter()
+            .any(|permission| actor.has(permission))
+        {
+            return Err(DomainError::Forbidden);
+        }
+        let users = self.prefix.table("users");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM {users} WHERE LOCATE(?,name)>0 ORDER BY name,id LIMIT 20"
+        )))
+        .bind(search)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}

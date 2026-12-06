@@ -1,6 +1,9 @@
-//! OxShelf's application foundation on Laravel for Rust.
+//! OxShelf's database boot, Laravel facade and mounted wiki web application.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+mod web;
+pub use web::{WebApp, web_router};
 
 use laravel::{Application, config::Env, foundation::StartupError};
 use oxshelf_cache::{CacheStore, FileCache, FileSessions, MemoryCache, SessionStore};
@@ -23,7 +26,7 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Interim application dependencies. This skeleton does not yet expose wiki routes.
+/// Configured application services.
 pub struct Services {
     /// Loaded translations for the application and its active theme.
     pub translations: Catalogs,

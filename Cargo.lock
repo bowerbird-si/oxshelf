@@ -2697,13 +2697,25 @@ name = "oxshelf"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
+ "bcrypt",
  "laravel-rust",
+ "multer",
  "oxshelf-cache",
  "oxshelf-core",
  "oxshelf-lang",
  "oxshelf-mail",
+ "oxshelf-views",
+ "percent-encoding",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "subtle",
+ "tempfile",
  "tokio",
  "tower",
+ "url",
 ]
 
 [[package]]

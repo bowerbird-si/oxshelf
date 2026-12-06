@@ -65,7 +65,7 @@
                     <ul refs="dropdown@menu" class="dropdown-menu" role="menu">
                         <li class="px-m py-s"><small class="text-muted">{{php::echo(trans('entities.revision_delete_confirm'))}}</small></li>
                         <li>
-                            <form action="{{ php::echo(entity_url(context('app_url'), revision, '/delete/')) }}" method="POST">
+                            <form action="{{ php::echo(entity_url(context('app_url'), revision, '/delete')) }}" method="POST">
                                 {!! csrf_field() !!}
                                 <input type="hidden" name="_method" value="DELETE">
                                 <button type="submit" class="text-neg icon-item">

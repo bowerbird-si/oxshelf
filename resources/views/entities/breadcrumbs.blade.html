@@ -2,7 +2,7 @@
     @let(first_type = php::offset_get(crumbs, 0)?.type)
 
     {{-- Show top level books item --}}
-    @if (first_type == 'book')
+    @if (['book'].contains_strict(first_type))
         <a href="{{  php::echo(url(context('app_url'), '/books'))  }}" class="text-book icon-list-item outline-hover">
             <span>@icon('books')</span>
             <span>{{ php::echo(trans('entities.books')) }}</span>
@@ -10,7 +10,7 @@
     @endif
 
     {{-- Show top level shelves item --}}
-    @if (first_type == 'bookshelf')
+    @if (['bookshelf'].contains_strict(first_type))
         <a href="{{  php::echo(url(context('app_url'), '/shelves'))  }}" class="text-bookshelf icon-list-item outline-hover">
             <span>@icon('bookshelf')</span>
             <span>{{ php::echo(trans('entities.shelves')) }}</span>
@@ -18,7 +18,7 @@
     @endif
 
     @foreach((key, crumb) in crumbs)
-        @let(is_entity = isset(crumb.type))
+        @let(is_entity = !php::is_null(crumb) && !php::is_string(crumb) && isset(crumb.type))
 
         @continue(php::is_null(crumb))
         @if ((!loop.first || ['book', 'bookshelf'].contains_strict(first_type)) && !php::boolval(is_entity))

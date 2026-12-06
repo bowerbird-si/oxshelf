@@ -115,6 +115,23 @@ impl Repository {
 
     /// Removes a custom role, its overrides, and its indexed permissions.
     pub async fn delete_role(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
+        self.delete_role_migrating(actor, id, None).await
+    }
+
+    /// Deletes a role, optionally transferring its memberships to another role in the same transaction.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.delete_role_migrating(actor, 7, Some(8)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_role_migrating(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        replacement: Option<u32>,
+    ) -> DomainResult<()> {
         actor.require(Permission::UserRolesManage)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
@@ -135,6 +152,25 @@ impl Repository {
             .references(id)
         {
             return Err(DomainError::Invalid("cannot delete the registration role"));
+        }
+        if let Some(replacement) = replacement {
+            if replacement == id {
+                return Err(DomainError::Invalid("choose a different replacement role"));
+            }
+            let target: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT system_name FROM {roles} WHERE id=? FOR UPDATE"
+            )))
+            .bind(replacement)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+            if target == "public" || target == "admin" && !actor.is_admin() {
+                return Err(DomainError::Forbidden);
+            }
+            let members = self.prefix.table("role_user");
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {members} (role_id,user_id) SELECT ?,m.user_id FROM {members} m WHERE m.role_id=? AND NOT EXISTS (SELECT 1 FROM {members} n WHERE n.role_id=? AND n.user_id=m.user_id)"
+            ))).bind(replacement).bind(id).bind(replacement).execute(&mut *tx).await?;
         }
         for table in ["entity_permissions", "joint_permissions"] {
             let table = self.prefix.table(table);
@@ -176,5 +212,54 @@ impl Repository {
             }
         }
         Ok(())
+    }
+}
+
+impl Repository {
+    /// Lists role labels for administration and authorized permissions forms.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let roles = repo.roles_for_forms(actor).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn roles_for_forms(&self, actor: &UserContext) -> DomainResult<Vec<Role>> {
+        if actor.is_guest()
+            || ![
+                Permission::UserRolesManage,
+                Permission::UsersManage,
+                Permission::RestrictionsManageAll,
+                Permission::RestrictionsManageOwn,
+                Permission::SettingsManage,
+            ]
+            .into_iter()
+            .any(|permission| actor.has(permission))
+        {
+            return Err(DomainError::Forbidden);
+        }
+        let table = self.prefix.table("roles");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id,display_name,description,system_name,external_auth_id,mfa_enforced FROM {table} ORDER BY display_name,id"
+        )))
+        .fetch_all(&self.pool).await?)
+    }
+
+    /// Lists the exact grants currently assigned to an administrable role.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let grants = repo.role_grants(actor, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn role_grants(&self, actor: &UserContext, id: u32) -> DomainResult<Vec<String>> {
+        actor.require(Permission::UserRolesManage)?;
+        let perms = self.prefix.table("role_permissions");
+        let pivot = self.prefix.table("permission_role");
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT p.name FROM {perms} p JOIN {pivot} r ON r.permission_id=p.id WHERE r.role_id=? ORDER BY p.name"
+        )))
+        .bind(id).fetch_all(&self.pool).await?)
     }
 }

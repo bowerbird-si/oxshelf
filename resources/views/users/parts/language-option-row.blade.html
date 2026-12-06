@@ -10,7 +10,7 @@ $value - Currently selected lanuage value
     </div>
     <div>
         <select name="language" id="user-language">
-            @foreach((lang, label) in trans('settings.language_select'))
+            @foreach((lang, label) in language_options)
                 <option @if([value].contains_strict(lang)) selected @endif value="{{ php::echo(lang) }}">{{ php::echo(label) }}</option>
             @endforeach
         </select>
