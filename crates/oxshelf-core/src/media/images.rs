@@ -91,6 +91,12 @@ pub struct ServedImage {
     pub mime: &'static str,
 }
 
+enum PathOwner {
+    None,
+    Unique(Box<ImageRecord>),
+    Ambiguous,
+}
+
 /// Page-image operations and authorization for serving existing images.
 ///
 /// ```
@@ -120,7 +126,7 @@ impl<'a> ImageService<'a> {
         .ok_or(DomainError::NotFound)
     }
 
-    async fn by_path(&self, path: &str) -> DomainResult<Option<ImageRecord>> {
+    async fn path_owner(&self, path: &str) -> DomainResult<PathOwner> {
         let bare = path.strip_prefix('/').unwrap_or(path);
         let rooted = format!("/{bare}");
         let table = self.repo.prefix.table("images");
@@ -135,10 +141,13 @@ impl<'a> ImageService<'a> {
         .bind(bare)
         .fetch_all(&self.repo.pool)
         .await?;
-        if rows.len() > 1 {
-            return Err(DomainError::NotFound);
-        }
-        Ok(rows.pop())
+        Ok(match rows.len() {
+            0 => PathOwner::None,
+            1 => rows
+                .pop()
+                .map_or(PathOwner::None, |row| PathOwner::Unique(Box::new(row))),
+            _ => PathOwner::Ambiguous,
+        })
     }
 
     /// Enforces the secure-image matrix, then opens the requested original or thumbnail.
@@ -157,11 +166,15 @@ impl<'a> ImageService<'a> {
                 return Err(DomainError::Forbidden);
             }
             // A direct row owns these exact bytes, even when its path looks like a rendition.
-            let image = match self.by_path(image_key).await? {
-                Some(image) => image,
-                None => {
+            let image = match self.path_owner(image_key).await? {
+                PathOwner::Unique(image) => image,
+                PathOwner::Ambiguous => return Err(DomainError::NotFound),
+                PathOwner::None => {
                     let original = original_path(image_key).ok_or(DomainError::NotFound)?;
-                    self.by_path(&original).await?.ok_or(DomainError::NotFound)?
+                    match self.path_owner(&original).await? {
+                        PathOwner::Unique(image) => image,
+                        PathOwner::None | PathOwner::Ambiguous => return Err(DomainError::NotFound),
+                    }
                 }
             };
             match image.kind.as_str() {
@@ -351,7 +364,9 @@ impl<'a> ImageService<'a> {
         let mut urls = [row.url.clone(), row.url.clone()];
         for (dir, url) in VARIANTS.into_iter().zip(&mut urls) {
             let path = variant(&row.path, dir)?;
-            if self.by_path(&path).await?.is_none() && self.disks.open(Disk::Image, &path).await.is_ok() {
+            if matches!(self.path_owner(&path).await?, PathOwner::None)
+                && self.disks.open(Disk::Image, &path).await.is_ok()
+            {
                 *url = self.disks.url(Disk::Image, &path)?;
             }
         }
@@ -413,6 +428,9 @@ impl<'a> ImageService<'a> {
                 "replacement image must use the original extension",
             ));
         }
+        if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
+            return Err(DomainError::NotFound);
+        }
         let processed = raster::process(data, &ext, self.image_limit(&row.kind)).await?;
         self.write_image(&row.path, processed).await?;
         let table = self.repo.prefix.table("images");
@@ -434,7 +452,8 @@ impl<'a> ImageService<'a> {
             return Err(DomainError::Forbidden);
         }
         let bytes = self.image_data(&row).await?;
-        let processed = raster::process(bytes, &extension(&row.path), self.image_limit(&row.kind)).await?;
+        let processed =
+            raster::process(bytes, &extension(&row.path), self.stored_image_limit(&row.kind)).await?;
         self.write_variants(&row.path, processed.kind, processed.thumbnail, processed.scaled)
             .await
     }
@@ -460,10 +479,17 @@ impl<'a> ImageService<'a> {
         }
     }
 
+    fn stored_image_limit(&self, _kind: &str) -> u64 {
+        self.disks.stored_image_limit
+    }
+
     async fn image_data(&self, row: &ImageRecord) -> DomainResult<Vec<u8>> {
+        if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
+            return Err(DomainError::NotFound);
+        }
         let mut object = self.disks.open(Disk::Image, &row.path).await?;
         let len = object.metadata().len;
-        if len > self.image_limit(&row.kind) {
+        if len > self.stored_image_limit(&row.kind) {
             return Err(DomainError::Invalid("image file exceeds the raster limit"));
         }
         object.prefix(len).await
@@ -490,7 +516,7 @@ impl<'a> ImageService<'a> {
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        self.remove_files(&row.path).await?;
+        self.remove_files(&row).await?;
         let table = self.repo.prefix.table("images");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
@@ -514,7 +540,7 @@ impl<'a> ImageService<'a> {
         ] {
             let Some(bytes) = bytes else { continue };
             let len = bytes.len() as u64;
-            if self.by_path(path).await?.is_some()
+            if !matches!(self.path_owner(path).await?, PathOwner::None)
                 || !self
                     .disks
                     .write(Disk::Image, path, Cursor::new(bytes), len, data.kind.mime(), true)
@@ -554,11 +580,11 @@ impl<'a> ImageService<'a> {
         scaled: Option<Vec<u8>>,
     ) -> DomainResult<()> {
         let thumb = variant(path, VARIANTS[0])?;
-        if self.by_path(&thumb).await?.is_none() {
+        if matches!(self.path_owner(&thumb).await?, PathOwner::None) {
             self.put(&thumb, kind, thumbnail).await?;
         }
         let scaled_key = variant(path, VARIANTS[1])?;
-        if self.by_path(&scaled_key).await?.is_none() {
+        if matches!(self.path_owner(&scaled_key).await?, PathOwner::None) {
             if let Some(scaled) = scaled {
                 self.put(&scaled_key, kind, scaled).await?;
             } else {
@@ -568,14 +594,17 @@ impl<'a> ImageService<'a> {
         Ok(())
     }
 
-    async fn remove_files(&self, path: &str) -> DomainResult<()> {
-        for rendition in self.disks.image_rendition_paths(path).await? {
-            // A rendition-looking path can itself be another image's original.
-            if self.by_path(&rendition).await?.is_none() {
+    async fn remove_files(&self, row: &ImageRecord) -> DomainResult<()> {
+        if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
+            return Ok(());
+        }
+        for rendition in self.disks.image_rendition_paths(&row.path).await? {
+            // Preserve any rendition-looking path that has direct or ambiguous row ownership.
+            if matches!(self.path_owner(&rendition).await?, PathOwner::None) {
                 self.disks.delete(Disk::Image, &rendition).await?;
             }
         }
-        self.disks.delete(Disk::Image, path).await
+        self.disks.delete(Disk::Image, &row.path).await
     }
 }
 

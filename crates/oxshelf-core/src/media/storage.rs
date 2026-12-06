@@ -36,6 +36,7 @@ pub struct MediaStorage {
     app_base: String,
     image_base: String,
     pub(super) drawing_limit: u64,
+    pub(super) stored_image_limit: u64,
     remote: Option<Arc<S3>>,
 }
 
@@ -76,6 +77,7 @@ impl MediaStorage {
             app_base,
             image_base,
             drawing_limit: config.file_upload_limit_bytes(),
+            stored_image_limit: config.upload_spool_limit_bytes().max(super::raster::MAX_BYTES),
             remote,
         })
     }

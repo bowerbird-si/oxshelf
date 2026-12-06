@@ -384,7 +384,7 @@ pub(super) async fn parse_body(
             ..Default::default()
         }),
         "application/json" if !bytes.is_empty() => {
-            let json_body = parse_bounded_json(&bytes)?;
+            let json_body = parse_bounded_json(&bytes, drawing_limit)?;
             let form = match &json_body {
                 Value::Object(object) => scalar_fields(object, drawing_limit)?,
                 Value::Array(_) => Fields::default(),
@@ -401,11 +401,13 @@ pub(super) async fn parse_body(
     }
 }
 
-fn parse_bounded_json(bytes: &[u8]) -> Result<Value> {
-    let mut remaining = MAX_JSON_NODES;
+fn parse_bounded_json(bytes: &[u8], drawing_limit: Option<usize>) -> Result<Value> {
+    let mut budget = JsonBudget::new();
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = BoundedValueSeed {
-        remaining: &mut remaining,
+        budget: &mut budget,
+        root_drawing_limit: drawing_limit,
+        value_string_limit: None,
     }
     .deserialize(&mut deserializer)
     .map_err(|err| {
@@ -419,18 +421,102 @@ fn parse_bounded_json(bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-struct BoundedValueSeed<'a> {
-    remaining: &'a mut usize,
+struct JsonBudget {
+    remaining_nodes: usize,
+    ordinary_bytes: usize,
+    drawing_seen: bool,
 }
 
-impl BoundedValueSeed<'_> {
-    fn charge<E: de::Error>(&mut self) -> std::result::Result<(), E> {
-        if *self.remaining == 0 {
+impl JsonBudget {
+    fn new() -> Self {
+        Self {
+            remaining_nodes: MAX_JSON_NODES,
+            ordinary_bytes: MAX_BODY,
+            drawing_seen: false,
+        }
+    }
+
+    fn charge_node<E: de::Error>(&mut self) -> std::result::Result<(), E> {
+        if self.remaining_nodes == 0 {
             return Err(E::custom(JSON_BUDGET_SENTINEL));
         }
-        *self.remaining -= 1;
+        self.remaining_nodes -= 1;
         Ok(())
     }
+
+    fn charge_ordinary_bytes<E: de::Error>(&mut self, len: usize) -> std::result::Result<(), E> {
+        self.ordinary_bytes = self
+            .ordinary_bytes
+            .checked_sub(len)
+            .ok_or_else(|| E::custom(JSON_BUDGET_SENTINEL))?;
+        Ok(())
+    }
+
+    fn charge_key<E: de::Error>(&mut self, len: usize) -> std::result::Result<(), E> {
+        self.charge_node()?;
+        if len > MAX_KEY {
+            return Err(E::custom(JSON_BUDGET_SENTINEL));
+        }
+        self.charge_ordinary_bytes(len)
+    }
+
+    fn charge_string<E: de::Error>(
+        &mut self,
+        len: usize,
+        value_string_limit: Option<usize>,
+    ) -> std::result::Result<(), E> {
+        self.charge_node()?;
+        if let Some(limit) = value_string_limit {
+            if len > limit {
+                return Err(E::custom(JSON_BUDGET_SENTINEL));
+            }
+            return Ok(());
+        }
+        if len > MAX_VALUE {
+            return Err(E::custom(JSON_BUDGET_SENTINEL));
+        }
+        self.charge_ordinary_bytes(len)
+    }
+}
+
+struct BoundedKeySeed<'a> {
+    budget: &'a mut JsonBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedKeySeed<'_> {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<String, D::Error> {
+        deserializer.deserialize_string(BoundedKeyVisitor { budget: self.budget })
+    }
+}
+
+struct BoundedKeyVisitor<'a> {
+    budget: &'a mut JsonBudget,
+}
+
+impl Visitor<'_> for BoundedKeyVisitor<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object key")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<String, E> {
+        self.budget.charge_key(v.len())?;
+        Ok(v.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<String, E> {
+        self.budget.charge_key(v.len())?;
+        Ok(v)
+    }
+}
+
+struct BoundedValueSeed<'a> {
+    budget: &'a mut JsonBudget,
+    root_drawing_limit: Option<usize>,
+    value_string_limit: Option<usize>,
 }
 
 impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
@@ -438,23 +524,17 @@ impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Value, D::Error> {
         deserializer.deserialize_any(BoundedValueVisitor {
-            remaining: self.remaining,
+            budget: self.budget,
+            root_drawing_limit: self.root_drawing_limit,
+            value_string_limit: self.value_string_limit,
         })
     }
 }
 
 struct BoundedValueVisitor<'a> {
-    remaining: &'a mut usize,
-}
-
-impl BoundedValueVisitor<'_> {
-    fn charge<E: de::Error>(&mut self) -> std::result::Result<(), E> {
-        if *self.remaining == 0 {
-            return Err(E::custom(JSON_BUDGET_SENTINEL));
-        }
-        *self.remaining -= 1;
-        Ok(())
-    }
+    budget: &'a mut JsonBudget,
+    root_drawing_limit: Option<usize>,
+    value_string_limit: Option<usize>,
 }
 
 impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
@@ -464,68 +544,78 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
         formatter.write_str("any valid JSON value")
     }
 
-    fn visit_bool<E: de::Error>(mut self, v: bool) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Value, E> {
+        self.budget.charge_node()?;
         Ok(Value::Bool(v))
     }
 
-    fn visit_i64<E: de::Error>(mut self, v: i64) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Value, E> {
+        self.budget.charge_node()?;
         Ok(Value::Number(Number::from(v)))
     }
 
-    fn visit_u64<E: de::Error>(mut self, v: u64) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Value, E> {
+        self.budget.charge_node()?;
         Ok(Value::Number(Number::from(v)))
     }
 
-    fn visit_f64<E: de::Error>(mut self, v: f64) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Value, E> {
+        self.budget.charge_node()?;
         Number::from_f64(v)
             .map(Value::Number)
             .ok_or_else(|| E::custom("invalid JSON number"))
     }
 
-    fn visit_str<E: de::Error>(mut self, v: &str) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Value, E> {
+        self.budget.charge_string(v.len(), self.value_string_limit)?;
         Ok(Value::String(v.to_owned()))
     }
 
-    fn visit_string<E: de::Error>(mut self, v: String) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Value, E> {
+        self.budget.charge_string(v.len(), self.value_string_limit)?;
         Ok(Value::String(v))
     }
 
-    fn visit_none<E: de::Error>(mut self) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Value, E> {
+        self.budget.charge_node()?;
         Ok(Value::Null)
     }
 
-    fn visit_unit<E: de::Error>(mut self) -> std::result::Result<Value, E> {
-        self.charge()?;
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
+        self.budget.charge_node()?;
         Ok(Value::Null)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<Value, A::Error> {
-        self.charge()?;
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
+        self.budget.charge_node()?;
         let mut out = Vec::new();
         while let Some(value) = seq.next_element_seed(BoundedValueSeed {
-            remaining: self.remaining,
+            budget: self.budget,
+            root_drawing_limit: None,
+            value_string_limit: None,
         })? {
             out.push(value);
         }
         Ok(Value::Array(out))
     }
 
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Value, A::Error> {
-        self.charge()?;
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        self.budget.charge_node()?;
         let mut out = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let mut seed = BoundedValueSeed {
-                remaining: self.remaining,
+        while let Some(key) = map.next_key_seed(BoundedKeySeed { budget: self.budget })? {
+            let value_string_limit = if let Some(limit) = self.root_drawing_limit.filter(|_| key == "image") {
+                if std::mem::replace(&mut self.budget.drawing_seen, true) {
+                    return Err(de::Error::custom("duplicate image field"));
+                }
+                Some(limit)
+            } else {
+                None
             };
-            seed.charge()?;
-            let value = map.next_value_seed(seed)?;
+            let value = map.next_value_seed(BoundedValueSeed {
+                budget: self.budget,
+                root_drawing_limit: None,
+                value_string_limit,
+            })?;
             out.insert(key, value);
         }
         Ok(Value::Object(out))
@@ -894,6 +984,43 @@ mod tests {
             Err(Failure::Status(StatusCode::REQUEST_TIMEOUT))
         ));
         assert!(parse_body(&headers, body(), limit, &limiter, true).await.is_ok());
+
+        // Enlarged draw.io JSON body limit only applies to the single top-level `image` string.
+        let large_value = "a".repeat(MAX_VALUE + 1);
+        let valid_drawing = format!(r#"{{"image":"{DRAWIO_PREFIX}{large_value}"}}"#);
+        let parsed = parse_body(&headers, Body::from(valid_drawing), limit, &limiter, true)
+            .await
+            .map_err(|_| "top-level drawing exceeding 1 MiB should pass when under upload limit")?;
+        assert_eq!(
+            parsed.form.text("image").len(),
+            DRAWIO_PREFIX.len() + MAX_VALUE + 1
+        );
+        drop(parsed);
+
+        for oversized in [
+            format!(r#"{{"nested":["{large_value}"]}}"#),
+            format!(r#"{{"nested":{{"image":"{large_value}"}}}}"#),
+            format!(r#"{{"image":["{large_value}"]}}"#),
+            format!(r#"{{"other":"{large_value}"}}"#),
+            format!(r#"{{"{}":"ok"}}"#, "k".repeat(MAX_KEY + 1)),
+            format!(
+                r#"{{"a":"{s}","b":"{s}","c":"{s}","d":"{s}","e":"x"}}"#,
+                s = "a".repeat(MAX_VALUE)
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_body(&headers, Body::from(oversized), limit, &limiter, true).await,
+                    Err(Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))
+                ),
+                "oversized non-image JSON string must be rejected with 413"
+            );
+        }
+        let duplicate_image = format!(r#"{{"image":"a","image":"{large_value}"}}"#);
+        assert!(matches!(
+            parse_body(&headers, Body::from(duplicate_image), limit, &limiter, true).await,
+            Err(Failure::Status(StatusCode::BAD_REQUEST))
+        ));
         Ok(())
     }
 

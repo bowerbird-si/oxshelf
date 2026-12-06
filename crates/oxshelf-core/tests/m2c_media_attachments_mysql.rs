@@ -533,3 +533,201 @@ async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Resu
         Ok(())
     }).await
 }
+
+fn png_with_text_padding(min_bytes: usize) -> Result<Vec<u8>> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let base = Image::create(32, 24)?.to_png()?.into_bytes();
+    let iend_offset = base.len().checked_sub(12).ok_or("png too short")?;
+    let pad_len = min_bytes.saturating_sub(base.len());
+    let mut chunk_data = Vec::with_capacity(6 + pad_len);
+    chunk_data.extend_from_slice(b"pad\0");
+    chunk_data.resize(4 + pad_len, b'A');
+    let mut crc_input = Vec::with_capacity(4 + chunk_data.len());
+    crc_input.extend_from_slice(b"tEXt");
+    crc_input.extend_from_slice(&chunk_data);
+    let mut out = Vec::with_capacity(base.len() + 12 + chunk_data.len());
+    out.extend_from_slice(&base[..iend_offset]);
+    out.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&crc_input);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    out.extend_from_slice(&base[iend_offset..]);
+    Ok(out)
+}
+
+#[tokio::test]
+async fn ambiguous_metadata_and_lowered_drawio_limit_behave_safely() -> Result {
+    live(|f| async move {
+        let high_limit = OxShelfConfig::from_pairs([
+            ("STORAGE_TYPE", "local_secure_restricted"),
+            ("FILE_UPLOAD_SIZE_LIMIT", "2"),
+        ])?;
+        let low_limit = OxShelfConfig::from_pairs([
+            ("STORAGE_TYPE", "local_secure_restricted"),
+            ("FILE_UPLOAD_SIZE_LIMIT", "1"),
+        ])?;
+        let root = tempfile::tempdir()?;
+        let high_disks = MediaStorage::new(&high_limit, root.path())?;
+        let low_disks = MediaStorage::new(&low_limit, root.path())?;
+        let high_images = ImageService::new(&f.repo, &high_disks);
+        let low_images = ImageService::new(&f.repo, &low_disks);
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Media Book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page = f
+            .repo
+            .create_page(
+                &admin,
+                book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("Media Page"),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        let small_png = Image::create(2000, 1200)?.to_png()?.into_bytes();
+        let big_drawing_png = png_with_text_padding(1_200_000)?;
+        assert!(big_drawing_png.len() > 1024 * 1024);
+
+        // Upload a >1 MiB drawing while limit=2 MiB, then verify base64 read & rebuild still work when limit drops to 1 MiB.
+        let big_drawing = high_images
+            .create(
+                &admin,
+                PageImageKind::Drawio,
+                page.key.id,
+                "Big drawing.png",
+                big_drawing_png.clone(),
+            )
+            .await?;
+        assert!(
+            low_images
+                .create(
+                    &admin,
+                    PageImageKind::Drawio,
+                    page.key.id,
+                    "Rejected drawing.png",
+                    big_drawing_png.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(low_images.drawing(&admin, big_drawing.id).await?, big_drawing_png);
+        low_images.rebuild(&admin, big_drawing.id).await?;
+
+        // Duplicate DB rows for a draw.io path block drawing read, replace, and original file deletion.
+        let table = f.table("images");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (path,type,uploaded_to,name,url) VALUES (?,'drawio',?,'Duplicate drawing',?)"
+        )))
+        .bind(&big_drawing.path)
+        .bind(page.key.id)
+        .bind(&big_drawing.url)
+        .execute(&f.pool)
+        .await?;
+        assert!(matches!(
+            low_images.drawing(&admin, big_drawing.id).await,
+            Err(DomainError::NotFound)
+        ));
+        assert!(matches!(
+            low_images
+                .replace(&admin, big_drawing.id, "Big drawing.png", small_png.clone())
+                .await,
+            Err(DomainError::NotFound)
+        ));
+        let drawing_file = root
+            .path()
+            .join("storage")
+            .join(big_drawing.path.trim_start_matches('/'));
+        low_images.delete(&admin, big_drawing.id).await?;
+        assert!(
+            drawing_file.exists(),
+            "shared original file must remain when another row owns it"
+        );
+
+        // Duplicate DB rows on a thumbnail path do not fail gallery listing and are preserved during deletion
+        // while unambiguous siblings and the original are still removed.
+        let gallery = high_images
+            .create(
+                &admin,
+                PageImageKind::Gallery,
+                page.key.id,
+                "Gallery.png",
+                small_png,
+            )
+            .await?;
+        let (parent, name) = gallery.path.rsplit_once('/').ok_or("gallery path")?;
+        let thumb_rel = format!("{parent}/thumbs-150-150/{name}");
+        let scaled_rel = format!("{parent}/scaled-1680-/{name}");
+        let orig_file = root
+            .path()
+            .join("storage")
+            .join(gallery.path.trim_start_matches('/'));
+        let thumb_file = root
+            .path()
+            .join("storage")
+            .join(thumb_rel.trim_start_matches('/'));
+        let scaled_file = root
+            .path()
+            .join("storage")
+            .join(scaled_rel.trim_start_matches('/'));
+        assert!(orig_file.exists() && thumb_file.exists() && scaled_file.exists());
+        for label in ["Ambiguous A", "Ambiguous B"] {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (path,type,uploaded_to,name,url) VALUES (?,'gallery',?,?,?)"
+            )))
+            .bind(&thumb_rel)
+            .bind(page.key.id)
+            .bind(label)
+            .bind(&thumb_rel)
+            .execute(&f.pool)
+            .await?;
+        }
+        let (listed, _) = high_images
+            .list(
+                &admin,
+                PageImageKind::Gallery,
+                GalleryFilter {
+                    page: 1,
+                    uploaded_to: None,
+                    filter_type: None,
+                    search: None,
+                },
+            )
+            .await?;
+        assert!(listed.iter().any(|row| row.id == gallery.id));
+        high_images.delete(&admin, gallery.id).await?;
+        assert!(
+            thumb_file.exists(),
+            "ambiguous sibling rendition must be preserved"
+        );
+        assert!(
+            !scaled_file.exists(),
+            "unambiguous rendition must still be removed"
+        );
+        assert!(!orig_file.exists(), "unambiguous original must still be removed");
+        Ok(())
+    })
+    .await
+}
