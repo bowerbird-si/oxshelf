@@ -1607,6 +1607,30 @@ async fn shelf_editor_preserves_order_metadata_and_rolls_back_invalid_membership
         .await?;
         assert_eq!(template, None);
 
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {data} SET default_template_id=123 WHERE entity_id=? AND entity_type='book'"
+        )))
+        .bind(alpha.entity.key.id)
+        .execute(&f.pool)
+        .await?;
+        let edit = browser.get("/kb/books/renamed-alpha/edit").await?;
+        browser
+            .form(
+                "/kb/books/renamed-alpha",
+                &edit,
+                Some("PUT"),
+                &[("name", "Renamed Alpha"), ("default_template_id", "0")],
+            )
+            .await?
+            .status(302);
+        let template: Option<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT default_template_id FROM {data} WHERE entity_id=? AND entity_type='book'"
+        )))
+        .bind(alpha.entity.key.id)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(template, None);
+
         let books = f
             .repo
             .visible_entities_page(&admin, EntityType::Book, (ListingSort::Name, false), 1, 1)
