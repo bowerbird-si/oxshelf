@@ -279,14 +279,15 @@ pub(super) fn content_security_policy(config: &OxShelfConfig, nonce: &str) -> (S
     };
     let ancestors = csp_sources(tokens("ALLOWED_IFRAME_HOSTS").unwrap_or_default(), &[]);
     let allow_external_frames = !ancestors.is_empty();
-    let mut frames = config.iframe_sources().to_vec();
+    let mut frames = Vec::new();
     if let Some(drawio) = config.drawio() {
         frames.push(drawio.origin().ascii_serialization());
     }
+    frames.extend_from_slice(config.iframe_sources());
     let style_tokens = tokens("ALLOWED_STYLE_SOURCES");
     let mut styles = csp_sources(
         style_tokens.unwrap_or("unsafe-inline http: https:"),
-        &["unsafe-inline", "'unsafe-inline'"],
+        &["*", "unsafe-inline", "'unsafe-inline'"],
     );
     for style in &mut styles {
         if style == "unsafe-inline" {
@@ -298,7 +299,7 @@ pub(super) fn content_security_policy(config: &OxShelfConfig, nonce: &str) -> (S
     }
     let images = csp_sources(
         tokens("ALLOWED_IMAGE_SOURCES").unwrap_or("http: https:"),
-        &["blob:", "data:"],
+        &["*", "blob:", "data:"],
     );
     let mut rules = vec![
         directive("frame-ancestors", &["'self'"], ancestors),

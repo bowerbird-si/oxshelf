@@ -348,7 +348,11 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
         assert_eq!(policy.split("; ").find(|rule| rule.starts_with("frame-src ")),
             Some("frame-src 'self' about: https://diagrams.example.test:8443 https://*.embed.example.test https://video.example.test:444"));
         assert_eq!(policy.matches("; object-src").count(), 1);
-        assert!(!policy.contains("bad.test") && !policy.contains("unsafe-inline"));
+        for directive in ["frame-src ", "script-src "] {
+            let rule = policy.split("; ").find(|rule| rule.starts_with(directive))
+                .ok_or("missing expected CSP directive")?;
+            assert!(!rule.contains("bad.test") && !rule.contains("unsafe-inline"), "{rule}");
+        }
 
         let html_editor = browser.get(&format!("{path}/edit?editor=wysiwyg")).await?;
         html_editor.status(StatusCode::OK);

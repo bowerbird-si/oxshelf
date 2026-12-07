@@ -177,7 +177,7 @@ theme-auth
         if restricted {
             settings.extend([
                 ("ALLOWED_STYLE_SOURCES", "https://styles.example.test"),
-                ("ALLOWED_IMAGE_SOURCES", "https://images.example.test"),
+                ("ALLOWED_IMAGE_SOURCES", "* data:"),
                 ("ALLOWED_DEFAULT_SOURCES", "'self' https://assets.example.test"),
                 ("ALLOWED_IFRAME_HOSTS", "https://portal.example.test"),
                 ("ALLOWED_IFRAME_SOURCES", "https://player.example.test forbidden;"),
@@ -603,7 +603,7 @@ async fn csp_sources_and_settings_categories() -> Result {
             assert!(policy.contains(&format!(
                 "script-src http: https: 'nonce-{nonce}' 'strict-dynamic'"
             )));
-            assert!(policy.contains("img-src 'self' data: blob: https://images.example.test"));
+            assert!(policy.contains("img-src 'self' data: blob: *"));
             assert!(policy.contains("default-src 'self' https://assets.example.test"));
             assert!(policy.contains("frame-ancestors 'self' https://portal.example.test"));
             assert!(policy.contains("frame-src 'self' about: https://player.example.test;"));

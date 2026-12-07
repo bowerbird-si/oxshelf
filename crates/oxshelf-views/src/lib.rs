@@ -174,7 +174,7 @@ impl From<oxblade::error::Error> for ViewError {
 
 /// Compiles a migrated template using the same template directives as the runtime.
 pub fn check_theme_template(source: &str) -> Result<(), ViewError> {
-    if source.contains("RUST-BLADE-TODO") || source.contains("todo(") {
+    if source.contains("RUST-BLADE-TODO") {
         return Err(helpers::fault("unresolved migration placeholder").into());
     }
     let mut directives = DirectiveTable::new();
@@ -245,6 +245,46 @@ impl oxblade::check::Resolver for PreflightHelpers {
                 | "flash_html"
         )
     }
+}
+
+fn theme_loader(
+    base: PathBuf,
+    theme: Option<&Path>,
+    modules: &[PathBuf],
+    adjacent: ThemeViews,
+) -> Result<ConfinedLoader, ViewError> {
+    let mut loader = ConfinedLoader {
+        roots: Vec::new(),
+        adjacent,
+    };
+    loader.prepend_location(base)?;
+    for module in modules {
+        loader.prepend_location(module.join("views"))?;
+    }
+    if let Some(theme) = theme {
+        loader.prepend_location(theme.join("views"))?;
+        loader.prepend_location(theme.to_path_buf())?;
+    }
+    loader.adjacent.validate(|name| {
+        ConfinedLoader::find_in_roots(&loader.roots, name)
+            .map_err(io::Error::other)?
+            .map(|_| ())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("registered template {name:?} not found"),
+                )
+            })
+    })?;
+    Ok(loader)
+}
+
+/// Validates the merged theme registry and its template references without loading an app.
+/// The deployment root supplies the same built-in fallback views used by the renderer.
+pub fn validate_theme_registry(root: &Path, theme: &Path, modules: &[PathBuf]) -> Result<(), ViewError> {
+    let adjacent = ThemeViews::load(modules.iter().map(PathBuf::as_path).chain([theme]))?;
+    theme_loader(root.join("resources/views"), Some(theme), modules, adjacent)?;
+    Ok(())
 }
 
 /// A reusable renderer for BookStack layouts, partials and pages.
@@ -363,24 +403,7 @@ impl ViewEngine {
         let root = root.as_ref();
         let base = root.join("resources/views");
         loader::validate_root(&base)?;
-        let mut loader = ConfinedLoader {
-            roots: vec![base],
-            adjacent,
-        };
-        for module in modules {
-            loader.prepend_location(module.join("views"))?;
-        }
-        if let Some(theme) = theme {
-            loader.prepend_location(theme.join("views"))?;
-            loader.prepend_location(theme.to_path_buf())?;
-        }
-        loader.adjacent.validate(|name| {
-            use oxblade::loader::Loader;
-            loader
-                .load(&format!("{}{name}", theme_views::UNWRAPPED))
-                .map(|_| ())
-                .map_err(io::Error::other)
-        })?;
+        let loader = theme_loader(base, theme, modules, adjacent)?;
         let roots = loader.roots.clone();
         let icon_roots: Vec<_> = theme
             .into_iter()
@@ -629,7 +652,7 @@ impl ViewEngine {
                     EntryKind::File if name.ends_with(".blade.html") => {
                         let result = (|| -> Result<(), ViewError> {
                             let source = ConfinedLoader::read(root, &relative)?;
-                            if source.text.contains("RUST-BLADE-TODO") || source.text.contains("todo(") {
+                            if source.text.contains("RUST-BLADE-TODO") {
                                 return Err(helpers::fault("unresolved migration placeholder").into());
                             }
                             let mut directives = DirectiveTable::new();

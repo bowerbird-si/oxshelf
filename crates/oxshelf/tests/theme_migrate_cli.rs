@@ -13,8 +13,11 @@ fn ready_and_skipped_modules_are_informational_and_active_theme_needs_no_db() ->
     let dir = tempfile::tempdir()?;
     let theme = dir.path().join("themes/example");
     fs::create_dir_all(theme.join("modules/skipped"))?;
-    fs::write(theme.join("one.blade.html"), "ready")?;
+    fs::write(theme.join("one.blade.html"), "<code>todo()</code>")?;
     fs::write(theme.join("modules/skipped/functions.php"), "<?php not loaded")?;
+    fs::write(theme.join("modules/skipped/bad.blade.html"), [0xff])?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("bad.blade.html", theme.join("modules/skipped/linked.blade.html"))?;
     let result = command()
         .current_dir(dir.path())
         .env("APP_THEME", "example")
@@ -31,6 +34,9 @@ fn ready_and_skipped_modules_are_informational_and_active_theme_needs_no_db() ->
         "skipped_module",
         "ready_blade",
         "info [php_hooks] modules/skipped/functions.php",
+        "info [read_error] modules/skipped/bad.blade.html",
+        #[cfg(unix)]
+        "info [symlink] modules/skipped/linked.blade.html",
     ] {
         assert!(output.contains(message), "{output}");
     }
@@ -124,5 +130,69 @@ fn invalid_logical_manifest_and_unported_php_expressions_are_blockers() -> Resul
             "{report}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn merged_registry_rejects_duplicate_ids_and_missing_templates() -> Result {
+    let dir = tempfile::tempdir()?;
+    let theme = dir.path();
+    let module = theme.join("modules/extra");
+    fs::create_dir_all(module.join("views"))?;
+    fs::write(
+        module.join("bookstack-module.json"),
+        r#"{"name":"Fixture","description":"","version":"1.0.0"}"#,
+    )?;
+    fs::write(module.join("views/example.blade.html"), "<code>todo()</code>")?;
+    let manifest = |id, template| {
+        serde_json::json!({"view_blocks":[{
+            "id":id, "location":"home-default", "default_position":"left", "label":"Example", "template":template,
+        }]})
+    };
+    fs::write(
+        module.join("oxshelf-theme.json"),
+        manifest("example", "example").to_string(),
+    )?;
+    for (id, template, message) in [
+        ("example", "example", "duplicate view block"),
+        ("second", "absent", "absent"),
+    ] {
+        fs::write(
+            theme.join("oxshelf-theme.json"),
+            manifest(id, template).to_string(),
+        )?;
+        let output = command()
+            .args(["theme-migrate", "--preflight", "--json"])
+            .arg(theme)
+            .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["blockers"], 1);
+        assert!(
+            report["diagnostics"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["code"] == "invalid_theme_registry"
+                    && row["message"].as_str().is_some_and(|text| text.contains(message)))),
+            "{report}"
+        );
+    }
+    let deployment = tempfile::tempdir()?;
+    let built_in = deployment.path().join("resources/views/common");
+    fs::create_dir_all(&built_in)?;
+    fs::write(built_in.join("fallback.blade.html"), "Built-in fallback")?;
+    fs::write(
+        theme.join("oxshelf-theme.json"),
+        manifest("second", "common.fallback").to_string(),
+    )?;
+    let output = command()
+        .current_dir(deployment.path())
+        .args(["theme-migrate", "--preflight"])
+        .arg(theme)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     Ok(())
 }

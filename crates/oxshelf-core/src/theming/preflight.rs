@@ -51,6 +51,15 @@ impl ThemePreflight {
 
     /// Scans with the application's validation of registered manifests and migrated templates.
     pub fn scan_with(root: &Path, inspect: &Inspect<'_>) -> Self {
+        Self::scan_with_registry(root, inspect, |_| Ok(()))
+    }
+
+    /// Scans files and validates the merged registry with the runtime's active modules in folder order.
+    pub fn scan_with_registry(
+        root: &Path,
+        inspect: &Inspect<'_>,
+        registry: impl FnOnce(&[PathBuf]) -> Result<(), String>,
+    ) -> Self {
         let mut report = Self {
             theme: root.to_owned(),
             blockers: 0,
@@ -86,6 +95,24 @@ impl ThemePreflight {
                 if let Err(error) = report.walk(&dir, Path::new(""), 0, &active, inspect) {
                     report.add(Path::new("."), "error", "read_error", error.to_string());
                 }
+                if !report
+                    .diagnostics
+                    .iter()
+                    .any(|entry| entry.code == "invalid_theme_manifest" && entry.severity != "info")
+                {
+                    let modules: Vec<_> = active
+                        .iter()
+                        .map(|name| root.join("modules").join(name))
+                        .collect();
+                    if let Err(message) = registry(&modules) {
+                        report.add(
+                            Path::new("oxshelf-theme.json"),
+                            "error",
+                            "invalid_theme_registry",
+                            message,
+                        );
+                    }
+                }
             }
             Err(error) => report.add(
                 Path::new("."),
@@ -115,6 +142,20 @@ impl ThemePreflight {
         });
     }
 
+    fn enabled(path: &Path, active: &BTreeSet<OsString>) -> bool {
+        let mut parts = path.iter();
+        parts.next() != Some(OsStr::new("modules"))
+            || parts.next().is_none_or(|folder| active.contains(folder))
+    }
+
+    fn severity(path: &Path, active: &BTreeSet<OsString>) -> &'static str {
+        if Self::enabled(path, active) {
+            "error"
+        } else {
+            "info"
+        }
+    }
+
     fn walk(
         &mut self,
         dir: &rustix::fd::OwnedFd,
@@ -126,7 +167,7 @@ impl ThemePreflight {
         if depth >= 128 {
             self.add(
                 prefix,
-                "error",
+                Self::severity(prefix, active),
                 "too_deep",
                 "Theme paths nested more than 128 levels cannot be inspected.",
             );
@@ -149,16 +190,24 @@ impl ThemePreflight {
                         active,
                         inspect,
                     )?,
-                    FileType::Symlink => {
-                        self.add(&path, "error", "symlink", "Symlinks are not allowed in themes.")
-                    }
+                    FileType::Symlink => self.add(
+                        &path,
+                        Self::severity(&path, active),
+                        "symlink",
+                        "Symlinks are not allowed in active themes.",
+                    ),
                     FileType::RegularFile => self.check_file(dir, &name, &path, active, inspect)?,
                     _ => {}
                 }
                 Ok(())
             })();
             if let Err(error) = result {
-                self.add(&path, "error", "read_error", error.to_string());
+                self.add(
+                    &path,
+                    Self::severity(&path, active),
+                    "read_error",
+                    error.to_string(),
+                );
             }
         }
         Ok(())
@@ -177,7 +226,7 @@ impl ThemePreflight {
         let module = (parts.first() == Some(&OsStr::new("modules")))
             .then(|| parts.get(1))
             .flatten();
-        let enabled = module.is_none_or(|folder| active.contains(*folder));
+        let enabled = Self::enabled(path, active);
         let action = if enabled { "action" } else { "info" };
         let report_error = if enabled { "error" } else { "info" };
         let root_file = parts.len() == 1 || (parts.len() == 3 && module.is_some());
