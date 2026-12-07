@@ -118,6 +118,25 @@ pub struct UserContext {
 pub type AuthUser = UserContext;
 
 impl UserContext {
+    #[cfg(test)]
+    pub(crate) fn guest_fixture() -> Self {
+        Self {
+            user: User {
+                id: 0,
+                name: "Guest".into(),
+                email: String::new(),
+                slug: "guest".into(),
+                external_auth_id: String::new(),
+                system_name: Some("public".into()),
+                email_confirmed: false,
+            },
+            roles: Vec::new(),
+            grants: HashSet::new(),
+            admin: false,
+            credential: None,
+        }
+    }
+
     /// Returns a credential binding keyed to a session's random CSRF secret.
     /// A context loaded only for authorization has no authenticated credential.
     ///

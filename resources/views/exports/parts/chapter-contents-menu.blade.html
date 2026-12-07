@@ -1,0 +1,7 @@
+@if(php::boolval(pages))
+    <ul class="contents">
+        @foreach(item in pages)
+            <li><a href="#page-{{ item.id }}">{{ php::echo(item.name) }}</a></li>
+        @endforeach
+    </ul>
+@endif

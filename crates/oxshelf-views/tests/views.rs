@@ -8,7 +8,7 @@ fn root() -> &'static Path {
 
 #[test]
 fn all_views_compile() -> Result<(), oxshelf_views::ViewError> {
-    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 298);
+    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 306);
     Ok(())
 }
 
@@ -282,7 +282,7 @@ fn theme_overrides_base_view_icon_and_catalog() -> Result<(), Box<dyn std::error
     )?;
     fs::write(theme.path().join("lang/en/common.json"), r#"{"save":"Keep"}"#)?;
     let engine = ViewEngine::new(root(), Some(theme.path()))?;
-    assert_eq!(engine.compile_all()?, 299);
+    assert_eq!(engine.compile_all()?, 307);
     let html = engine.render("errors.404", json!({}), &RenderRequestContext::default())?;
     assert!(html.contains("Keep"));
     assert!(html.contains("viewBox=\"0 0 42 42\""));

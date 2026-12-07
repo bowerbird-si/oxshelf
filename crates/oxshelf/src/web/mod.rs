@@ -6,6 +6,7 @@ mod auth;
 mod input;
 mod m2;
 mod m3c;
+mod m4a_exports;
 mod m4c_themes;
 mod wiki;
 
@@ -70,6 +71,7 @@ pub struct WebApp {
     views: ViewEngine,
     public: PathBuf,
     theme: m4c_themes::ActiveTheme,
+    root: PathBuf,
     media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
     locks: [tokio::sync::Mutex<()>; 64],
@@ -147,6 +149,7 @@ impl WebApp {
             views,
             theme,
             public: root.join("public"),
+            root: root.to_path_buf(),
             secure,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             session_io: Default::default(),
@@ -1069,6 +1072,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     }
     if m3c::allowed(segments).is_some() {
         return m3c::dispatch(req, segments).await;
+    }
+    if let Some(result) = m4a_exports::dispatch(req, segments).await {
+        return result;
     }
     if let Some(result) = m2::dispatch(req, segments).await {
         return result;

@@ -2,6 +2,7 @@
 
 mod admin;
 mod content;
+mod exports;
 
 use super::{
     Failure, Session, WebApp,
@@ -332,6 +333,9 @@ async fn dispatch(
         query,
         body,
     };
+    if let Some(response) = exports::dispatch(&request).await? {
+        return Ok(response);
+    }
     if let Some(response) = content::dispatch(&mut request).await? {
         return Ok(response);
     }

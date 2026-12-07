@@ -22,6 +22,10 @@ laravel-rust-purifier = "0.1"
 laravel-rust-markdown = "0.1"
 laravel-rust-html-to-markdown = "0.1"
 laravel-rust-image = "0.1"
+laravel-rust-pdf-core = "0.1"
+base64 = "0.22"
+cssparser = "0.38"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 httpdate = "1"
 jiff = "1"
 log = "0.4"
@@ -41,7 +45,7 @@ hmac = "0.13"
 sha2 = "0.11"
 subtle = "2"
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "sync"] }
 serde.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

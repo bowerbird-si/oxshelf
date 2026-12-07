@@ -92,7 +92,7 @@ impl MediaStorage {
         Ok(format!("{base}/{}", s3::path_encode(key)))
     }
 
-    pub(super) fn image_url_path(&self, url: &url::Url) -> DomainResult<String> {
+    pub(crate) fn image_url_path(&self, url: &url::Url) -> DomainResult<String> {
         if !url.username().is_empty() || url.password().is_some() {
             return Err(DomainError::NotFound);
         }

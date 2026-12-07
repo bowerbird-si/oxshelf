@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 // BookStack v26.09.3 routes, controller doc blocks, validation rules and dev/api examples.
-// Exports and imports are outside M3. All three docs responses use this same catalog.
+// All three documentation responses use the same catalog.
 static DOCS: LazyLock<Value> =
     LazyLock::new(
         || match serde_json::from_str(include_str!("api/admin/docs-v26.09.3.json")) {

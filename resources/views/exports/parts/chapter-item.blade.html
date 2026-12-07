@@ -1,0 +1,6 @@
+<div class="page-break"></div>
+<h1 id="chapter-{{ chapter.id }}">{{ php::echo(chapter.name) }}</h1>
+<div>{!! trusted_html(chapter.description) !!}</div>
+@foreach(page in chapter.pages)
+    @include('exports.parts.page-item', { page, chapter_hint: chapter.name })
+@endforeach

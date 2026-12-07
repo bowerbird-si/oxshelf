@@ -1013,6 +1013,21 @@ impl ImageService<'_> {
         )
     }
 
+    pub(crate) async fn export_image_record(&self, url: &url::Url) -> DomainResult<ImageRecord> {
+        let path = self.disks.image_url_path(url)?;
+        let owner = match self.path_owner(&path).await? {
+            PathOwner::None => {
+                let original = original_path(&path).ok_or(DomainError::NotFound)?;
+                self.path_owner(&original).await?
+            }
+            owner => owner,
+        };
+        match owner {
+            PathOwner::Unique(row) if matches!(row.kind.as_str(), "gallery" | "drawio") => Ok(*row),
+            _ => Err(DomainError::NotFound),
+        }
+    }
+
     /// Serves a configured image URL without making a request to the supplied host.
     ///
     /// For example, an app under `/wiki` accepts its own `/wiki/uploads/images/gallery/example.png` URL.

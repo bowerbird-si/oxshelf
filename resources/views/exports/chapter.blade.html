@@ -1,0 +1,12 @@
+@extends('layouts.export')
+
+@section('title', chapter.name)
+
+@section('content')
+    <h1 style="font-size: 4.8em">{{ php::echo(chapter.name) }}</h1>
+    <div>{!! trusted_html(chapter.description) !!}</div>
+    @include('exports.parts.chapter-contents-menu', { pages: chapter.pages })
+    @foreach(page in chapter.pages)
+        @include('exports.parts.page-item', { page, chapter_hint: '' })
+    @endforeach
+@endsection

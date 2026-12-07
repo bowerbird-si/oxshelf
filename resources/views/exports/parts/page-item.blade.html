@@ -1,0 +1,6 @@
+<div class="page-break"></div>
+@if(php::boolval(chapter_hint))
+    <div class="chapter-hint">{{ php::echo(chapter_hint) }}</div>
+@endif
+<h1 id="page-{{ page.id }}">{{ php::echo(page.name) }}</h1>
+{!! trusted_html(page.rendered_html) !!}

@@ -1,0 +1,16 @@
+@extends('layouts.export')
+
+@section('title', book.name)
+
+@section('content')
+    <h1 style="font-size: 4.8em">{{ php::echo(book.name) }}</h1>
+    <div>{!! trusted_html(book.description) !!}</div>
+    @include('exports.parts.book-contents-menu', { children })
+    @foreach(child in children)
+        @if([child.kind].contains_strict('chapter'))
+            @include('exports.parts.chapter-item', { chapter: child })
+        @else
+            @include('exports.parts.page-item', { page: child, chapter_hint: '' })
+        @endif
+    @endforeach
+@endsection

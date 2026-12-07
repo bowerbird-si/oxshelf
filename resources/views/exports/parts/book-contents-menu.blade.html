@@ -1,0 +1,12 @@
+@if(php::boolval(children))
+    <ul class="contents">
+        @foreach(child in children)
+            <li>
+                <a href="#{{ child.kind }}-{{ child.id }}">{{ php::echo(child.name) }}</a>
+                @if([child.kind].contains_strict('chapter'))
+                    @include('exports.parts.chapter-contents-menu', { pages: child.pages })
+                @endif
+            </li>
+        @endforeach
+    </ul>
+@endif

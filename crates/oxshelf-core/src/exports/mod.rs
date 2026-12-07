@@ -1,9 +1,14 @@
-//! Shared BookStack portable ZIP wire types and content references.
+//! BookStack document exports and shared portable ZIP wire types.
 
+mod formatter;
 mod models;
+mod pdf;
 mod references;
+mod zip_export;
 
+pub use formatter::{ExportDocument, ExportFormat, ExportFormatter};
 pub use models::*;
+pub use pdf::{PdfExportError, PdfGenerator};
 pub use references::*;
 
 /// Whether a string is truthy under PHP's string-to-bool conversion.
