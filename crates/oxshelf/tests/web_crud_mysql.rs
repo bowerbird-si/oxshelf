@@ -282,7 +282,9 @@ async fn authentication_rotation_csrf_and_intended_url() -> Result {
             .ok_or("missing nonce")?
             .0;
         assert!(login.text.contains(&format!("nonce=\"{nonce}\"")));
-        assert!(csp.contains("'strict-dynamic' 'self'"));
+        assert!(csp.contains(&format!(
+            "script-src http: https: 'nonce-{nonce}' 'strict-dynamic'"
+        )));
         assert_eq!(login.headers[header::CACHE_CONTROL], "private, no-store");
         let no_token = browser
             .request(
