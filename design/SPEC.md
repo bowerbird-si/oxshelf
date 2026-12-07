@@ -199,7 +199,7 @@ Before M2a/M2b/M2c branch in parallel, a shared foundation lands in `oxshelf` an
   - `/api/system` (`GET`) — `version`, `instance_id`, `app_name`, `app_logo`, `base_url`.
   - `/api/audit-log` (`GET`) — `ListingResponseBuilder` over `activities` (requiring `settings-manage` and `users-manage`).
   - `/api/docs.json` (`GET`), plus web `GET /api/docs` and `GET /api/docs/download` (`?format=html|json`, backed by migrated `resources/views/api-docs/` templates).
-  - Web API token CRUD: `GET/POST /api-tokens/{userId}/create`, `GET/PUT /api-tokens/{userId}/{tokenId}`, `GET/DELETE /api-tokens/{userId}/{tokenId}/delete` (flashing the raw secret once on creation; preventing non-admins from managing administrator or system-user tokens).
+  - Web API token CRUD: `GET/POST /api-tokens/{userId}/create`, `GET/PUT/DELETE /api-tokens/{userId}/{tokenId}`, and `GET /api-tokens/{userId}/{tokenId}/delete` (flashing the raw secret once on creation; preventing non-admins from managing administrator or system-user tokens).
 
 ### Audit log, webhooks, watches, and queued notifications (`M3c`)
 

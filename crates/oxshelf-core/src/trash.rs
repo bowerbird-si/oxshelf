@@ -381,7 +381,8 @@ impl<'a> TrashCan<'a> {
         for id in ids {
             // Destroying a parent can also clear a child's deletion record.
             if let Some(deletion) = self.deletion_on(&mut tx, id).await? {
-                self.destroy(&mut tx, &deletion).await?;
+                let mut tree = self.tree(&mut tx, deletion.key()).await?;
+                self.destroy(&mut tx, &deletion, &mut tree).await?;
             }
         }
         tx.commit().await?;
