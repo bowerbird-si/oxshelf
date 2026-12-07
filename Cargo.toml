@@ -13,7 +13,9 @@ authors = ["Bowerbird SI"]
 
 [workspace.dependencies]
 laravel-rust-htmldiff = "0.1"
+laravel-rust-ldap-core = "0.1"
 laravel-rust-oidc-core = "0.1"
+laravel-rust-saml2-core = "0.1"
 laravel-rust-socialite-providers-core = "0.1"
 axum = "0.8"
 dotenvy = "0.15"

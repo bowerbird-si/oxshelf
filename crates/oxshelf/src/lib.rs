@@ -132,6 +132,24 @@ pub fn startup_dump_warnings(config: &OxShelfConfig) -> Vec<String> {
                 .to_owned(),
         );
     }
+    if config.ldap().tls_insecure {
+        warnings.push(
+            "Warning: LDAP_TLS_INSECURE is enabled; LDAP TLS certificate verification is disabled. Disable in production."
+                .to_owned(),
+        );
+    }
+    if config
+        .saml2()
+        .overrides
+        .security
+        .as_ref()
+        .is_some_and(|sec| sec.reject_deprecated_algorithm == Some(false))
+    {
+        warnings.push(
+            "Warning: SAML2_ONELOGIN_OVERRIDES sets security.rejectDeprecatedAlgorithm=false; deprecated SHA-1 algorithms remain rejected by OxShelf's SAML2 verifier."
+                .to_owned(),
+        );
+    }
     warnings
 }
 

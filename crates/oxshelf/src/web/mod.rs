@@ -4,6 +4,7 @@ mod api_docs;
 mod api_tokens_web;
 mod auth;
 mod input;
+mod ldap;
 mod m2;
 mod m3c;
 mod m4a_exports;
@@ -11,6 +12,7 @@ mod m4b_imports;
 mod m4c_themes;
 mod mfa;
 mod oidc;
+mod saml2;
 mod social;
 mod wiki;
 
@@ -92,7 +94,10 @@ pub struct WebApp {
     ssr_validator: oxshelf_core::ssr::SsrUrlValidator,
     oidc_transport: Option<Arc<dyn laravel_rust_oidc_core::HttpTransport>>,
     social_transport: Option<Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>>,
+    ldap_transport: Option<Arc<dyn laravel_rust_ldap_core::LdapTransport>>,
+    saml2_metadata_fetcher: Option<Arc<dyn oxshelf_core::access::saml2::Saml2MetadataFetcher>>,
     oidc_discovery_lock: tokio::sync::Mutex<()>,
+    saml2_metadata_lock: tokio::sync::Mutex<()>,
 }
 
 impl WebApp {
@@ -171,7 +176,10 @@ impl WebApp {
             upload_limiter,
             oidc_transport: None,
             social_transport: None,
+            ldap_transport: None,
+            saml2_metadata_fetcher: None,
             oidc_discovery_lock: tokio::sync::Mutex::new(()),
+            saml2_metadata_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -188,6 +196,22 @@ impl WebApp {
         transport: Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>,
     ) -> Self {
         self.social_transport = Some(transport);
+        self
+    }
+
+    /// Replaces the outbound LDAP transport (code-level test injection only; never from config).
+    pub fn with_ldap_transport(mut self, transport: Arc<dyn laravel_rust_ldap_core::LdapTransport>) -> Self {
+        self.ldap_transport = Some(transport);
+        self
+    }
+
+    /// Replaces the outbound SAML2 IdP metadata fetcher used when `SAML2_AUTOLOAD_METADATA=true`
+    /// (code-level test injection only; production always uses DNS-pinned `SsrUrlValidator`).
+    pub fn with_saml2_metadata_fetcher(
+        mut self,
+        fetcher: Arc<dyn oxshelf_core::access::saml2::Saml2MetadataFetcher>,
+    ) -> Self {
+        self.saml2_metadata_fetcher = Some(fetcher);
         self
     }
 
@@ -291,6 +315,16 @@ struct Session {
     #[serde(default)]
     oidc_id_token: Option<String>,
     #[serde(default)]
+    saml2_request_id: Option<String>,
+    #[serde(default)]
+    saml2_logout_request_id: Option<String>,
+    #[serde(default)]
+    saml2_session_index: Option<String>,
+    #[serde(default)]
+    saml2_name_id: Option<String>,
+    #[serde(default)]
+    saml2_name_id_format: Option<String>,
+    #[serde(default)]
     social_callback: Option<String>,
     #[serde(default)]
     social_driver: Option<String>,
@@ -323,6 +357,10 @@ impl Session {
             || self.oidc_pkce_code.is_some()
             || self.oidc_nonce.is_some()
             || self.oidc_id_token.is_some()
+            || self.saml2_request_id.is_some()
+            || self.saml2_logout_request_id.is_some()
+            || self.saml2_session_index.is_some()
+            || self.saml2_name_id.is_some()
             || self.social_callback.is_some()
             || self.social_oauth2_state.is_some()
             || self.social_oauth1_token.is_some()
@@ -490,6 +528,7 @@ struct WebRequest<'a> {
     _upload_permit: Option<UploadPermit>,
     headers: &'a HeaderMap,
     query: QueryParams,
+    raw_query: String,
     method: Method,
 }
 
@@ -931,7 +970,8 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         }
         return response;
     }
-    let raw_query = parts.uri.query().unwrap_or_default().as_bytes();
+    let raw_query_str = parts.uri.query().unwrap_or_default().to_owned();
+    let raw_query = raw_query_str.as_bytes();
     let mut response = if let Some(asset_path) = path.strip_prefix("/theme/") {
         let mut response = m4c_themes::public_asset(&app.theme, asset_path, &parts.method).await;
         headers(&mut response, &nonce, false, &app.config);
@@ -942,20 +982,26 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         headers(&mut response, &nonce, false, &app.config);
         response
     } else {
-        let query = match QueryParams::parse(raw_query) {
-            Ok(query) => query,
-            Err(Failure::Status(status)) => {
-                let mut response = status.into_response();
-                headers(&mut response, &nonce, true, &app.config);
-                return response;
-            }
-            Err(_) => {
-                let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                headers(&mut response, &nonce, true, &app.config);
-                return response;
+        // `/saml2/sls` validates the raw unmodified HTTP-Redirect query string directly under
+        // SAML2 bounds (preserving ADFS lowercase percent-encoding and allowing payloads > 4 KiB).
+        let query = if path.trim_end_matches('/') == "/saml2/sls" {
+            QueryParams::default()
+        } else {
+            match QueryParams::parse(raw_query) {
+                Ok(query) => query,
+                Err(Failure::Status(status)) => {
+                    let mut response = status.into_response();
+                    headers(&mut response, &nonce, true, &app.config);
+                    return response;
+                }
+                Err(_) => {
+                    let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    headers(&mut response, &nonce, true, &app.config);
+                    return response;
+                }
             }
         };
-        let mut response = dynamic(&app, &path, parts, body, nonce.clone(), query).await;
+        let mut response = dynamic(&app, &path, parts, body, nonce.clone(), query, raw_query_str).await;
         headers(&mut response, &nonce, true, &app.config);
         response
     };
@@ -972,6 +1018,7 @@ async fn dynamic(
     body: Body,
     nonce: String,
     query: QueryParams,
+    raw_query: String,
 ) -> Response {
     let ajax = path.starts_with("/ajax/");
     let changing = matches!(
@@ -995,6 +1042,11 @@ async fn dynamic(
     } else {
         ParsedBody::default()
     };
+    // `POST /saml2/acs` runs WITHOUT session, error-sharing, or CSRF middleware (ADR 0009 §8 /
+    // BookStack `routes/web.php:362-366`), before `_method` overrides or session cookie reads.
+    if parts.method == Method::POST && path.trim_end_matches('/') == "/saml2/acs" {
+        return saml2::start_acs(app, &parsed.form);
+    }
     let method = parsed.effective_method(parts.method);
     // Match route methods before session and CSRF middleware, including form overrides.
     let segments: Vec<_> = path.trim_matches('/').split('/').collect();
@@ -1007,6 +1059,7 @@ async fn dynamic(
             .or_else(|| m3c::disallowed_method(&segments, &method))
             .or_else(|| mfa::disallowed_method(&segments, &method))
             .or_else(|| oidc::disallowed_method(&segments, &method))
+            .or_else(|| saml2::disallowed_method(&segments, &method))
             .or_else(|| social::disallowed_method(&segments, &method))
     };
     if let Some(allow) = allow {
@@ -1115,6 +1168,7 @@ async fn dynamic(
         _upload_permit: parsed.upload_permit,
         headers: &parts.headers,
         query,
+        raw_query,
         method,
     };
     let result = match req.load_context().await {
@@ -1182,6 +1236,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     let segments = if segments == [""] { &[][..] } else { &segments[..] };
     if segments.first() == Some(&"oidc") {
         return oidc::dispatch(req, segments).await;
+    }
+    if segments.first() == Some(&"saml2") {
+        return saml2::dispatch(req, segments).await;
     }
     if matches!(segments, ["login" | "register", "service", ..]) {
         return social::dispatch(req, segments).await;

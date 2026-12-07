@@ -193,6 +193,9 @@ pub(super) fn finish_login_outcome_with_confirmation(
     confirmation_just_sent: bool,
 ) -> Result<Response> {
     let preserved_oidc_id_token = req.session.oidc_id_token.take();
+    let preserved_saml2_session_index = req.session.saml2_session_index.take();
+    let preserved_saml2_name_id = req.session.saml2_name_id.take();
+    let preserved_saml2_name_id_format = req.session.saml2_name_id_format.take();
     match outcome {
         LoginOutcome::Authenticated {
             user,
@@ -222,6 +225,11 @@ pub(super) fn finish_login_outcome_with_confirmation(
             if method == "oidc" {
                 req.session.oidc_id_token = preserved_oidc_id_token;
             }
+            if method == "saml2" {
+                req.session.saml2_session_index = preserved_saml2_session_index;
+                req.session.saml2_name_id = preserved_saml2_name_id;
+                req.session.saml2_name_id_format = preserved_saml2_name_id_format;
+            }
             if let Some((kind, message)) = extra_flash {
                 req.flash(kind, &message);
             }
@@ -249,6 +257,11 @@ pub(super) fn finish_login_outcome_with_confirmation(
             req.session.intended = preserved_intended;
             if pending.method == "oidc" {
                 req.session.oidc_id_token = preserved_oidc_id_token;
+            }
+            if pending.method == "saml2" {
+                req.session.saml2_session_index = preserved_saml2_session_index;
+                req.session.saml2_name_id = preserved_saml2_name_id;
+                req.session.saml2_name_id_format = preserved_saml2_name_id_format;
             }
             match reason {
                 StoppedAuthReason::AwaitingEmailConfirmation => {

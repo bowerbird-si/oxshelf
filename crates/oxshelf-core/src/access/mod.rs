@@ -1,8 +1,10 @@
 //! Enterprise SSO, Socialite, MFA, group sync, and shared login gate foundation (`M5-base`).
 
 pub mod group_sync;
+pub mod ldap;
 pub mod mfa;
 pub mod oidc;
+pub mod saml2;
 pub mod social;
 
 use rand::distr::{Alphanumeric, SampleString};

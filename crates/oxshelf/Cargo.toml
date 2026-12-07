@@ -34,7 +34,9 @@ unicode-normalization = "0.1"
 laravel-rust.workspace = true
 laravel-rust-format-core = { version = "0.1.7", features = ["carbon-locale-all"] }
 laravel-rust-qrcode = { version = "0.1", default-features = false }
+laravel-rust-ldap-core.workspace = true
 laravel-rust-oidc-core.workspace = true
+laravel-rust-saml2-core.workspace = true
 laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }

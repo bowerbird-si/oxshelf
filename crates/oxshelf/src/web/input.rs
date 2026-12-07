@@ -123,6 +123,7 @@ impl Fields {
 }
 
 /// Query keys are literal (including brackets). Repeated values keep wire order.
+#[derive(Default)]
 pub(super) struct QueryParams(Vec<(String, String)>);
 
 impl QueryParams {

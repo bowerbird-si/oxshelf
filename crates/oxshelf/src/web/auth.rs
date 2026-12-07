@@ -117,15 +117,18 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         _ => None,
     };
     if let Some(scope) = throttle {
-        let email = req
-            .form
-            .get("email")
-            .or(req.session.pending_email.as_deref())
-            .unwrap_or_default();
+        let account = if auth_method == AuthMethod::Ldap && scope == "login" {
+            req.form.get("username").unwrap_or_default()
+        } else {
+            req.form
+                .get("email")
+                .or(req.session.pending_email.as_deref())
+                .unwrap_or_default()
+        };
         if !req.app.auth_limits.lock().map_err(|_| Failure::Internal)?.allow(
             req.client_ip,
             scope,
-            email,
+            account,
             Instant::now(),
         ) {
             return Err(limited());
@@ -164,6 +167,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             req.flash("error", &msg);
             Ok(req.redirect("/"))
         }
+        ["login"] if post && auth_method == AuthMethod::Ldap => ldap::login(req).await,
         ["login"] if post && standard => {
             if req.session.user_id.is_some() {
                 return Ok(req.redirect("/"));

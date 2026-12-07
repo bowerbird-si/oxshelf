@@ -11,9 +11,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FOREVER: u64 = 9_999_999_999;
+static PULL_CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The application cache boundary. Expired entries behave as misses.
 ///
@@ -27,6 +29,13 @@ const FOREVER: u64 = 9_999_999_999;
 pub trait CacheStore: Send + Sync {
     /// Reads an unexpired payload.
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
+    /// Atomically reads and removes an unexpired payload (single-use consumption).
+    fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
+    /// Atomically inserts bytes for `ttl` only if no unexpired entry exists for `key`.
+    ///
+    /// Returns `Ok(true)` when inserted, `Ok(false)` when an unexpired entry already existed
+    /// (or `ttl` is zero).
+    fn add(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<bool>;
     /// Stores bytes for a duration. A zero TTL forgets the key.
     fn put(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<()>;
     /// Stores bytes without expiry.
@@ -61,12 +70,16 @@ pub trait CacheStore: Send + Sync {
 /// sharded and files start with a 10-digit Unix expiry, followed by the value.
 pub struct FileCache {
     root: PathBuf,
+    io_lock: Mutex<()>,
 }
 
 impl FileCache {
     /// Uses an application-controlled directory, creating shards on write.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            io_lock: Mutex::new(()),
+        }
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -79,28 +92,105 @@ impl FileCache {
     }
 }
 
+fn parse_unexpired_payload(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let expiry = bytes
+        .get(..10)
+        .filter(|header| header.iter().all(u8::is_ascii_digit))
+        .and_then(|header| std::str::from_utf8(header).ok())
+        .and_then(|header| header.parse::<u64>().ok());
+    if expiry.is_none_or(|expiry| expiry != FOREVER && expiry <= unix_seconds()) {
+        return None;
+    }
+    Some(bytes.split_off(10))
+}
+
+fn read_unexpired_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    reject_symlink(path)?;
+    let Some(bytes) = optional(fs::read(path))? else {
+        return Ok(None);
+    };
+    Ok(parse_unexpired_payload(bytes))
+}
+
 impl CacheStore for FileCache {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        read_unexpired_file(&self.path(key))
+    }
+
+    fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
         let path = self.path(key);
         reject_symlink(&path)?;
-        let Some(mut bytes) = optional(fs::read(path))? else {
+        let Some(parent) = path.parent() else {
             return Ok(None);
         };
-        let expiry = bytes
-            .get(..10)
-            .filter(|header| header.iter().all(u8::is_ascii_digit))
-            .and_then(|header| std::str::from_utf8(header).ok())
-            .and_then(|header| header.parse::<u64>().ok());
-        if expiry.is_none_or(|expiry| expiry != FOREVER && expiry <= unix_seconds()) {
-            return Ok(None);
+        let seq = PULL_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let claimed = parent.join(format!(".pull-{}-{seq}.tmp", std::process::id()));
+        match fs::rename(&path, &claimed) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
         }
-        Ok(Some(bytes.split_off(10)))
+        let read_result = fs::read(&claimed);
+        let _ = fs::remove_file(&claimed);
+        let bytes = read_result?;
+        Ok(parse_unexpired_payload(bytes))
+    }
+
+    fn add(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<bool> {
+        if ttl.is_zero() {
+            return Ok(false);
+        }
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let path = self.path(key);
+        reject_symlink(&path)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent directory"))?;
+        fs::create_dir_all(dir)?;
+
+        let expiry = unix_seconds().saturating_add(ttl.as_secs().max(1)).min(FOREVER);
+        let header = format!("{expiry:010}");
+        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+        temporary.write_all(header.as_bytes())?;
+        temporary.write_all(value)?;
+
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                if read_unexpired_file(&path)?.is_some() {
+                    return Ok(false);
+                }
+                reject_symlink(&path)?;
+                let _ = optional(fs::remove_file(&path))?;
+                match err.file.persist_noclobber(&path) {
+                    Ok(_) => Ok(true),
+                    Err(err2) if err2.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(err2) => Err(err2.error),
+                }
+            }
+            Err(err) => Err(err.error),
+        }
     }
 
     fn put(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<()> {
         if ttl.is_zero() {
             return self.forget(key);
         }
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
         self.write(
             key,
             value,
@@ -109,14 +199,26 @@ impl CacheStore for FileCache {
     }
 
     fn forever(&self, key: &str, value: &[u8]) -> io::Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
         self.write(key, value, FOREVER)
     }
 
     fn forget(&self, key: &str) -> io::Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
         optional(fs::remove_file(self.path(key))).map(|_| ())
     }
 
     fn flush(&self) -> io::Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
         for entry in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
             let entry = entry?;
             let name = entry.file_name();
@@ -173,6 +275,48 @@ impl CacheStore for MemoryCache {
             return Ok(None);
         }
         Ok(Some(entry.payload.clone()))
+    }
+
+    fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let Some(entry) = entries.remove(key) else {
+            return Ok(None);
+        };
+        if entry.expiry.is_some_and(|expiry| expiry <= SystemTime::now()) {
+            return Ok(None);
+        }
+        Ok(Some(entry.payload))
+    }
+
+    fn add(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<bool> {
+        if ttl.is_zero() {
+            return Ok(false);
+        }
+        let now = SystemTime::now();
+        let expiry = now
+            .checked_add(ttl)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache TTL out of range"))?;
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        if entries
+            .get(key)
+            .is_some_and(|entry| entry.expiry.is_none_or(|exp| exp > now))
+        {
+            return Ok(false);
+        }
+        entries.insert(
+            key.to_owned(),
+            Entry {
+                payload: value.to_vec(),
+                expiry: Some(expiry),
+            },
+        );
+        Ok(true)
     }
 
     fn put(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<()> {
@@ -484,6 +628,8 @@ mod tests {
         symlink(&target, &session_path)?;
         for error in [
             cache.get("key").unwrap_err(),
+            cache.pull("key").unwrap_err(),
+            cache.add("key", b"cache", Duration::from_secs(10)).unwrap_err(),
             cache.forever("key", b"cache").unwrap_err(),
             sessions.read(&id).unwrap_err(),
             sessions.write(&id, b"session").unwrap_err(),
@@ -493,6 +639,71 @@ mod tests {
         assert!(fs::symlink_metadata(cache_path)?.is_symlink());
         assert!(fs::symlink_metadata(session_path)?.is_symlink());
         assert_eq!(fs::read(target)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_pull_and_add_semantics_and_concurrency() -> io::Result<()> {
+        use std::sync::Arc;
+
+        // MemoryCache single-use pull and insert-if-absent add.
+        let mem = Arc::new(MemoryCache::default());
+        assert!(mem.add("replay:1", b"v1", Duration::from_secs(60))?);
+        assert!(!mem.add("replay:1", b"v2", Duration::from_secs(60))?);
+        assert_eq!(mem.pull("replay:1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(mem.pull("replay:1")?, None);
+        assert!(mem.add("replay:1", b"v3", Duration::from_secs(60))?);
+        assert!(!mem.add("zero", b"v", Duration::ZERO)?);
+
+        // FileCache single-use pull, expired replacement, and concurrent race.
+        let dir = tempfile::tempdir()?;
+        let file = Arc::new(FileCache::new(dir.path()));
+        assert!(file.add("replay:f1", b"v1", Duration::from_secs(60))?);
+        assert!(!file.add("replay:f1", b"v2", Duration::from_secs(60))?);
+        assert_eq!(file.pull("replay:f1")?.as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(file.pull("replay:f1")?, None);
+
+        // Expired FileCache entry can be atomically replaced by add().
+        let exp_path = file.path("replay:expired");
+        fs::create_dir_all(exp_path.parent().ok_or_else(|| io::Error::other("no parent"))?)?;
+        fs::write(&exp_path, b"0000000001old")?;
+        assert!(file.add("replay:expired", b"fresh", Duration::from_secs(60))?);
+        assert_eq!(file.get("replay:expired")?.as_deref(), Some(b"fresh".as_slice()));
+
+        // Concurrent add() race: exactly one winner.
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let cache = Arc::clone(&file);
+                std::thread::spawn(move || cache.add("race:add", b"1", Duration::from_secs(60)))
+            })
+            .collect();
+        let mut wins = 0usize;
+        for h in handles {
+            if h.join().map_err(|_| io::Error::other("thread panic"))?? {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1);
+
+        // Concurrent pull() race: exactly one winner.
+        file.put("race:pull", b"secret", Duration::from_secs(60))?;
+        let pull_handles: Vec<_> = (0..12)
+            .map(|_| {
+                let cache = Arc::clone(&file);
+                std::thread::spawn(move || cache.pull("race:pull"))
+            })
+            .collect();
+        let mut pull_wins = 0usize;
+        for h in pull_handles {
+            if h.join()
+                .map_err(|_| io::Error::other("thread panic"))??
+                .as_deref()
+                == Some(b"secret".as_slice())
+            {
+                pull_wins += 1;
+            }
+        }
+        assert_eq!(pull_wins, 1);
         Ok(())
     }
 }

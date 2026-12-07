@@ -191,9 +191,9 @@ pub struct LdapConfig {
 }
 
 impl LdapConfig {
-    /// Returns `true` when the system bind should be anonymous.
+    /// Returns `true` when the system bind should be anonymous (both `LDAP_DN` and `LDAP_PASS` unset).
     pub fn is_anonymous_bind(&self) -> bool {
-        self.dn.is_none() || self.pass.is_none()
+        self.dn.is_none() && self.pass.is_none()
     }
 
     pub(crate) fn parse<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Self, ConfigError> {
