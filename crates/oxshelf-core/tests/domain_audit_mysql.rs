@@ -860,29 +860,30 @@ async fn markdown_is_authoritative_and_revision_actions_are_audited() -> Result 
         assert_eq!(restored.html.trim(), "<h2>Published source</h2>");
         assert_eq!(restored.markdown, "## Published source");
         repo.delete_revision(&admin, id, original.id).await?;
+        type AuditRow = (String, Option<String>, Option<u64>, String, i32);
         let activities = f.table("activities");
-        let audit: Vec<(String, String, u64, i32)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT type,loggable_type,loggable_id,user_id FROM {activities}
+        let audit: Vec<AuditRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT type,loggable_type,loggable_id,detail,user_id FROM {activities}
              WHERE type IN ('page_restore','revision_restore','revision_delete') ORDER BY id"
         )))
         .fetch_all(&f.pool)
         .await?;
+        let rev_detail = format!(
+            "Revision #{} (ID: {}) for page ID {id}",
+            original.revision_number, original.id
+        );
         assert_eq!(
             audit,
             [
-                ("page_restore".into(), "page".into(), id, 1),
                 (
-                    "revision_restore".into(),
-                    "revision".into(),
-                    u64::from(original.id),
+                    "page_restore".into(),
+                    Some("page".into()),
+                    Some(id),
+                    format!("({id}) New Page"),
                     1
                 ),
-                (
-                    "revision_delete".into(),
-                    "revision".into(),
-                    u64::from(original.id),
-                    1
-                ),
+                ("revision_restore".into(), None, None, rev_detail.clone(), 1),
+                ("revision_delete".into(), None, None, rev_detail, 1),
             ]
         );
         Ok(())
