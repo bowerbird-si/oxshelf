@@ -1055,7 +1055,7 @@ async fn public_guest_session_api_import_denial_flashes_error() -> Result {
             .find_map(|raw| {
                 raw.split(';')
                     .next()
-                    .filter(|pair| pair.starts_with("bookstack_session="))
+                    .filter(|pair| pair.starts_with("oxshelf_session="))
             })
             .ok_or("missing guest session cookie")?
             .to_owned();
