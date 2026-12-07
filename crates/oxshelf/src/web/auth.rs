@@ -136,7 +136,11 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             if req.session.user_id.is_some() {
                 return Ok(req.redirect("/"));
             }
-            let prevent_auto_init = req.query.get("prevent_auto_init") == Some("true");
+            // Hardening: a flashed error (for example a failed OIDC or SAML2 callback) suppresses
+            // auto-initiation so a persistent IdP failure cannot loop `/login` -> IdP -> `/login`
+            // forever and the user can read the error.
+            let prevent_auto_init =
+                req.query.get("prevent_auto_init") == Some("true") || req.ctx.session.contains_key("error");
             if !prevent_auto_init && LoginService::should_auto_initiate(&req.app.config) {
                 return req.render(
                     "auth.login-initiate",

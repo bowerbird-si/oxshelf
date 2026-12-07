@@ -1383,6 +1383,20 @@ async fn oidc_guard_login_views_auto_initiate_and_methods() -> Result<()> {
         assert!(!prevented.text.contains("document.forms['login-form'].submit()"));
         assert!(prevented.text.contains("Corp SSO"));
 
+        // A failed callback flashes an error; the next /login must show it instead of
+        // auto-submitting to the IdP again (no /login -> IdP -> /login loop).
+        let failed = ac.get("/oidc/callback?state=bogus&code=bogus").await?;
+        failed.status(302);
+        assert_eq!(failed.location()?, "/login");
+        let after_error = ac.get("/login").await?;
+        after_error.status(200);
+        assert!(!after_error.text.contains("document.forms['login-form'].submit()"));
+        assert!(after_error.text.contains("Corp SSO"));
+        // The error is consumed once; a later visit auto-initiates again.
+        let again = ac.get("/login").await?;
+        again.status(200);
+        assert!(again.text.contains("document.forms['login-form'].submit()"));
+
         // Active Socialite driver disables auto-initiate.
         let auto_with_social = Server::start(
             &fixture,
