@@ -136,6 +136,24 @@ impl<'a> IpFormatter<'a> {
     }
 }
 
+tokio::task_local! {
+    static AUDIT_IP: String;
+}
+
+/// Runs a request with its masked IP attached to activity writes in that future.
+///
+/// Outside this scope activity writes keep their existing empty-IP default.
+pub async fn with_request_ip<T>(
+    ip: Option<std::net::IpAddr>,
+    precision: u8,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    let masked = ip.map_or_else(String::new, |ip| {
+        IpFormatter::new(&ip.to_string(), precision).format()
+    });
+    AUDIT_IP.scope(masked, future).await
+}
+
 /// Detail attached to an activity event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActivityDetail {
@@ -157,6 +175,9 @@ pub struct ActivityEvent {
     pub record: ActivityRecord,
     /// Content entity reference or plain text.
     pub detail: ActivityDetail,
+    pub(crate) related_item: Option<serde_json::Value>,
+    pub(crate) related_path: Vec<String>,
+    pub(crate) new_mentions: Vec<u32>,
 }
 
 /// Post-commit side effects such as queueing a webhook.
@@ -200,6 +221,19 @@ impl Repository {
             ActivityDetail::Text(text) => (text, None),
             ActivityDetail::Entity { key, detail } => (detail, Some((key.id, key.kind.as_str()))),
         };
+        self.write_activity(db, actor, event, target, text, masked_ip)
+            .await
+    }
+
+    pub(crate) async fn write_activity(
+        &self,
+        db: &mut MySqlConnection,
+        actor: u32,
+        event: &'static str,
+        target: Option<(u64, &str)>,
+        text: &str,
+        masked_ip: Option<&str>,
+    ) -> sqlx::Result<ActivityEvent> {
         let id = self
             .insert_activity(db, actor, event, target, text, masked_ip)
             .await?;
@@ -208,7 +242,23 @@ impl Repository {
             .bind(id)
             .fetch_one(db)
             .await?;
-        Ok(ActivityEvent { record, detail })
+        let detail = target
+            .and_then(|(id, kind)| {
+                crate::models::EntityType::try_from(kind.to_owned())
+                    .ok()
+                    .map(|kind| ActivityDetail::Entity {
+                        key: EntityKey::new(id, kind),
+                        detail: text.to_owned(),
+                    })
+            })
+            .unwrap_or_else(|| ActivityDetail::Text(text.to_owned()));
+        Ok(ActivityEvent {
+            record,
+            detail,
+            related_item: None,
+            related_path: Vec::new(),
+            new_mentions: Vec::new(),
+        })
     }
 
     pub(crate) async fn insert_activity(
@@ -221,10 +271,146 @@ impl Repository {
         masked_ip: Option<&str>,
     ) -> sqlx::Result<u64> {
         let table = self.prefix.table("activities");
+        let ip = masked_ip
+            .map(str::to_owned)
+            .or_else(|| AUDIT_IP.try_with(Clone::clone).ok())
+            .unwrap_or_default();
         Ok(sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())")))
-            .bind(event).bind(detail).bind(actor).bind(masked_ip.unwrap_or_default())
+            .bind(event).bind(detail).bind(actor).bind(ip)
             .bind(target.map(|target| target.0)).bind(target.map(|target| target.1))
             .execute(db).await?.last_insert_id())
+    }
+}
+
+impl Repository {
+    /// Looks up an audit target, including items pending in the recycle bin.
+    pub async fn audit_entity(&self, key: EntityKey) -> sqlx::Result<Option<crate::models::Entity>> {
+        let table = self.prefix.table("entities");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id=? AND type=?"
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .fetch_optional(&self.pool)
+        .await
+    }
+}
+
+/// Optional filters for the settings audit log.
+#[derive(Default)]
+pub struct AuditFilters<'a> {
+    /// Event key.
+    pub event: &'a str,
+    /// Actor ID. Zero means no filter.
+    pub user: u32,
+    /// Lower bound on the activity timestamp.
+    pub date_from: &'a str,
+    /// Inclusive date or timestamp upper bound.
+    pub date_to: &'a str,
+    /// Literal prefix of the stored IP.
+    pub ip: &'a str,
+    /// Sort by event type instead of timestamp.
+    pub by_type: bool,
+    /// Sort in ascending order.
+    pub ascending: bool,
+    /// One-based page number. Pages contain a maximum of 100 rows.
+    pub page: u32,
+}
+
+impl Repository {
+    /// Reads one authorized audit page and indicates whether there are more rows.
+    pub async fn audit_page(
+        &self,
+        actor: &crate::auth::UserContext,
+        filters: AuditFilters<'_>,
+    ) -> crate::DomainResult<(Vec<ActivityRecord>, bool)> {
+        use crate::permissions::Permission;
+        actor.require(Permission::SettingsManage)?;
+        actor.require(Permission::UsersManage)?;
+        let table = self.prefix.table("activities");
+        let mut query = sqlx::QueryBuilder::new(format!("SELECT * FROM {table} WHERE 1=1"));
+        if !filters.event.is_empty() {
+            query.push(" AND type=").push_bind(filters.event);
+        }
+        if filters.user != 0 {
+            query.push(" AND user_id=").push_bind(filters.user);
+        }
+        if !filters.date_from.is_empty() {
+            query
+                .push(" AND created_at>=CAST(")
+                .push_bind(filters.date_from)
+                .push(" AS DATETIME)");
+        }
+        if !filters.date_to.is_empty() {
+            if filters.date_to.len() == 10 {
+                query
+                    .push(" AND created_at<DATE_ADD(CAST(")
+                    .push_bind(filters.date_to)
+                    .push(" AS DATE), INTERVAL 1 DAY)");
+            } else {
+                query
+                    .push(" AND created_at<=CAST(")
+                    .push_bind(filters.date_to)
+                    .push(" AS DATETIME)");
+            }
+        }
+        if !filters.ip.is_empty() {
+            let prefix = format!(
+                "{}%",
+                filters
+                    .ip
+                    .replace('!', "!!")
+                    .replace('%', "!%")
+                    .replace('_', "!_")
+            );
+            query.push(" AND ip LIKE ").push_bind(prefix).push(" ESCAPE '!'");
+        }
+        query
+            .push(if filters.by_type {
+                " ORDER BY type"
+            } else {
+                " ORDER BY created_at"
+            })
+            .push(if filters.ascending {
+                " ASC,id ASC"
+            } else {
+                " DESC,id DESC"
+            })
+            .push(" LIMIT 101 OFFSET ")
+            .push_bind(u64::from(filters.page.saturating_sub(1)) * 100);
+        let mut rows = query.build_query_as().fetch_all(&self.pool).await?;
+        let more = rows.len() > 100;
+        rows.truncate(100);
+        Ok((rows, more))
+    }
+
+    /// Records a successful HTTP authentication without including credentials.
+    pub async fn audit_login(&self, user: &crate::models::User) -> sqlx::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                user.id,
+                ActivityType::AUTH_LOGIN,
+                ActivityDetail::Text(format!("standard; ({}) {}", user.id, user.name)),
+                None,
+            )
+            .await?;
+        tx.commit().await?;
+        self.notify_activity(&event).await;
+        Ok(())
+    }
+
+    /// Looks up the current creation time of an account referenced by the audit log.
+    pub async fn audit_user_created_at(&self, id: u32) -> sqlx::Result<Option<time::OffsetDateTime>> {
+        let table = self.prefix.table("users");
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT created_at FROM {table} WHERE id=?"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
     }
 }
 

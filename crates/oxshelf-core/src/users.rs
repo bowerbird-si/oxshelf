@@ -231,7 +231,7 @@ impl Repository {
             None
         };
         let user = self.lock_account(&mut tx, id).await?;
-        let event = self
+        let mut event = self
             .record_activity_with_ip(
                 &mut tx,
                 actor.id(),
@@ -246,6 +246,7 @@ impl Repository {
             tx.rollback().await?;
             return Err(error);
         }
+        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
         tx.commit().await?;
         self.notify_activity(&event).await;
         Ok((user, token))
@@ -355,7 +356,7 @@ impl Repository {
         }
         self.save_user_metadata(&mut tx, id, input.external_auth_id, input.language)
             .await?;
-        let event = self
+        let mut event = self
             .record_activity_with_ip(
                 &mut tx,
                 actor.id(),
@@ -364,6 +365,7 @@ impl Repository {
                 None,
             )
             .await?;
+        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
         tx.commit().await?;
         self.notify_activity(&event).await;
         self.user(id).await?.ok_or(DomainError::NotFound)
@@ -494,6 +496,7 @@ impl Repository {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+        let snapshot = crate::webhooks::user_snapshot(self, &mut tx, id).await?;
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {users} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
@@ -505,7 +508,7 @@ impl Repository {
             self.emit_entity_event(&mut tx, EntityEvent::Updated(previous))
                 .await?;
         }
-        let event = self
+        let mut event = self
             .record_activity_with_ip(
                 &mut tx,
                 actor.id(),
@@ -514,6 +517,7 @@ impl Repository {
                 None,
             )
             .await?;
+        event.related_item = Some(snapshot);
         tx.commit().await?;
         self.notify_activity(&event).await;
         Ok(())
@@ -689,7 +693,18 @@ impl Repository {
             .await?;
             self.clear_invites(&mut tx, user.id).await?;
         }
+        let mut event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::USER_UPDATE,
+                ActivityDetail::Text(format!("({}) {}", user.id, name.trim())),
+                None,
+            )
+            .await?;
+        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, user.id).await?);
         tx.commit().await?;
+        self.notify_activity(&event).await;
         Ok(())
     }
 }

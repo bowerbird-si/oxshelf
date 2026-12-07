@@ -5,6 +5,7 @@ mod api_tokens_web;
 mod auth;
 mod input;
 mod m2;
+mod m3c;
 mod wiki;
 
 use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
@@ -61,7 +62,7 @@ use subtle::ConstantTimeEq;
 /// # }
 /// ```
 pub struct WebApp {
-    config: OxShelfConfig,
+    config: Arc<OxShelfConfig>,
     repo: Repository,
     services: Services,
     views: ViewEngine,
@@ -75,6 +76,8 @@ pub struct WebApp {
     api_limits: std::sync::Mutex<api::Limits>,
     reset_jobs: Arc<tokio::sync::Semaphore>,
     upload_limiter: UploadLimiter,
+    job_pump: tokio::sync::Mutex<()>,
+    ssr_validator: oxshelf_core::ssr::SsrUrlValidator,
 }
 
 impl WebApp {
@@ -117,9 +120,27 @@ impl WebApp {
         })?;
         let media_storage = oxshelf_core::media::MediaStorage::new(&config, root)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let config = Arc::new(config);
+        let theme_lang = theme
+            .as_ref()
+            .map(|theme| theme.join("lang"))
+            .filter(|lang| lang.is_dir());
+        let listener = m3c::ActivityQueue {
+            repo: repo.clone(),
+            config: config.clone(),
+            lang: oxshelf_lang::Catalogs::load(
+                root.join("lang"),
+                theme_lang.as_deref(),
+                config.get("APP_LANG").unwrap_or("en"),
+            )?,
+            mail: oxshelf_mail::MailConfig::from_env(|key| config.get(key)).ok(),
+        };
         Ok(Self {
             media_storage,
+            ssr_validator: oxshelf_core::ssr::SsrUrlValidator::from_config(&config),
+            job_pump: Default::default(),
             repo: repo
+                .with_activity_listener(listener)
                 .with_auth_options(&config)
                 .with_content_options(ContentOptions::from_config(&config))
                 .with_domain_hook(SearchIndex)
@@ -137,6 +158,23 @@ impl WebApp {
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
         })
+    }
+
+    /// Runs one bounded batch of ready jobs, sharing the background pump's lock.
+    ///
+    /// The count does not include jobs already processed by the background pump.
+    pub async fn drain_jobs(&self) -> sqlx::Result<usize> {
+        let _hold = self.job_pump.lock().await;
+        oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref())
+            .drain(64)
+            .await
+    }
+
+    /// Builds a router with manually managed queue processing.
+    ///
+    /// Call [Self::drain_jobs] to run jobs, or use [web_router] to start a background worker.
+    pub fn manual_queue_router(self: &Arc<Self>) -> Router {
+        Router::new().fallback(serve).with_state(self.clone())
     }
 
     fn cookie_name(&self) -> &str {
@@ -169,7 +207,22 @@ impl WebApp {
 /// # }
 /// ```
 pub fn web_router(state: WebApp) -> Router {
-    Router::new().fallback(serve).with_state(Arc::new(state))
+    let state = Arc::new(state);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let app = Arc::downgrade(&state);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Some(app) = app.upgrade() else {
+                    break;
+                };
+                if app.drain_jobs().await.is_err() {
+                    eprintln!("OxShelf job queue could not be processed");
+                }
+            }
+        });
+    }
+    state.manual_queue_router()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -679,6 +732,15 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
             .await;
         });
     }
+    let ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip());
+    let precision = app.config.ip_address_precision();
+    oxshelf_core::activity::with_request_ip(ip, precision, serve_request(app, request)).await
+}
+
+async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let head = parts.method == Method::HEAD;
     let nonce = STANDARD_NO_PAD.encode(rand::rng().random::<[u8; 24]>());
@@ -772,7 +834,7 @@ async fn dynamic(
     } else if let ["api-tokens", route @ ..] = segments.as_slice() {
         api_tokens_web::disallowed_method(route, &method)
     } else {
-        None
+        m3c::disallowed_method(&segments, &method)
     };
     if let Some(allow) = allow {
         return (
@@ -969,6 +1031,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     }
     if let ["api-tokens", path @ ..] = segments {
         return api_tokens_web::dispatch(req, path).await;
+    }
+    if m3c::allowed(segments).is_some() {
+        return m3c::dispatch(req, segments).await;
     }
     if let Some(result) = m2::dispatch(req, segments).await {
         return result;

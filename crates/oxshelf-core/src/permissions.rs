@@ -890,7 +890,8 @@ impl<'a> PermissionsUpdater<'a> {
         JointPermissionBuilder(repo)
             .rebuild(&mut tx, Some(key), None)
             .await?;
-        repo.record_activity(&mut tx, actor.id(), "permissions_update", key, "")
+        let activity = repo
+            .record_activity(&mut tx, actor.id(), "permissions_update", key, "")
             .await?;
         if owner_changed {
             repo.emit_entity_event(&mut tx, EntityEvent::Updated(&entity))
@@ -905,6 +906,7 @@ impl<'a> PermissionsUpdater<'a> {
             serde_json::Value::Null
         };
         tx.commit().await?;
+        repo.notify_activity(&activity).await;
         Ok(response)
     }
 
@@ -960,7 +962,7 @@ impl<'a> PermissionsUpdater<'a> {
         let membership = repo.prefix.table("bookshelves_books");
         let books: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!("SELECT e.* FROM {entities} e JOIN {membership} b ON b.book_id=e.id WHERE e.type=? AND e.deleted_at IS NULL AND b.bookshelf_id=? ORDER BY e.id FOR UPDATE")))
             .bind("book").bind(shelf_id).fetch_all(&mut *tx).await?;
-        let mut count = 0;
+        let mut activities = Vec::new();
         for book in books {
             if access
                 .check_on(&mut tx, &book, Permission::RestrictionsManage)
@@ -968,11 +970,17 @@ impl<'a> PermissionsUpdater<'a> {
             {
                 self.replace(&mut tx, book.key, &rules).await?;
                 builder.rebuild(&mut tx, Some(book.key), None).await?;
-                count += 1;
+                activities.push(
+                    repo.record_activity(&mut tx, actor.id(), "permissions_update", book.key, "")
+                        .await?,
+                );
             }
         }
         tx.commit().await?;
-        Ok(count)
+        for activity in &activities {
+            repo.notify_activity(activity).await;
+        }
+        Ok(activities.len())
     }
 }
 

@@ -609,9 +609,9 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         };
         changes.push((key, value));
     }
-    for (key, value) in changes {
-        settings.set(key, &value).await?;
-    }
+    settings
+        .update_application_settings(req.actor()?, category, &changes)
+        .await?;
     req.flash("success", "Settings saved.");
     Ok(req.redirect(&format!("/settings/{category}")))
 }

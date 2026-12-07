@@ -1,5 +1,6 @@
 //! Wiki hierarchy, scoped slugs, canonical links and visible entity queries.
 
+use crate::activity::ActivityEvent;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -1064,10 +1065,11 @@ impl Repository {
     ) -> DomainResult<u64> {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let id = self
+        let (id, activity) = self
             .create_container_on(&mut tx, actor, kind, book, input, (books, priority))
             .await?;
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(id)
     }
 
@@ -1079,7 +1081,7 @@ impl Repository {
         book: Option<u64>,
         input: ContainerWrite<'_>,
         (books, priority): (Option<&[u64]>, Option<u32>),
-    ) -> DomainResult<u64> {
+    ) -> DomainResult<(u64, ActivityEvent)> {
         let name = input.name().unwrap_or_default();
         validate_name(name)?;
         let priority = match (kind, book) {
@@ -1120,7 +1122,8 @@ impl Repository {
                 .await?;
         }
         JointPermissionBuilder(self).rebuild(db, Some(key), None).await?;
-        self.record_activity(db, actor.id(), event(kind, true), key, "")
+        let activity = self
+            .record_activity(db, actor.id(), event(kind, true), key, "")
             .await?;
         if let Some(books) = books {
             self.edit_memberships_on(db, actor, id, books, false).await?;
@@ -1130,7 +1133,7 @@ impl Repository {
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(db, book, &[key])
             .await?;
-        Ok(id)
+        Ok((id, activity))
     }
 
     /// Replaces editable shelf, book or chapter fields and records previous URLs on rename.
@@ -1182,10 +1185,13 @@ impl Repository {
     ) -> DomainResult<Entity> {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let row = self
+        let (row, activities) = self
             .update_container_on(&mut tx, actor, key, input, books, (destination, priority))
             .await?;
         tx.commit().await?;
+        for activity in activities {
+            self.notify_activity(&activity).await;
+        }
         Ok(row)
     }
 
@@ -1197,11 +1203,12 @@ impl Repository {
         input: ContainerWrite<'_>,
         books: Option<&[u64]>,
         (destination, priority): (Option<u64>, Option<u32>),
-    ) -> DomainResult<Entity> {
+    ) -> DomainResult<(Entity, Vec<ActivityEvent>)> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
         }
         let previous = self.lock_entity(db, key).await?;
+        let mut activities = Vec::new();
         let mut row = previous.clone();
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &row, Permission::View).await?;
@@ -1218,16 +1225,18 @@ impl Repository {
             if !access.check_on(db, &destination, Permission::View).await? {
                 return Err(DomainError::Invalid("The selected book was not found"));
             }
-            row = self
-                .move_entity_on(db, actor, key, book, None)
-                .await
-                .map_err(|error| {
-                    if matches!(error, DomainError::NotFound) {
-                        DomainError::Invalid("The selected book was not found")
-                    } else {
-                        error
-                    }
-                })?;
+            let (moved, activity) =
+                self.move_entity_on(db, actor, key, book, None)
+                    .await
+                    .map_err(|error| {
+                        if matches!(error, DomainError::NotFound) {
+                            DomainError::Invalid("The selected book was not found")
+                        } else {
+                            error
+                        }
+                    })?;
+            row = moved;
+            activities.extend(activity);
         }
         if let Some(name) = input.name() {
             self.rename(db, &mut row, name).await?;
@@ -1245,8 +1254,10 @@ impl Repository {
         .bind(key.kind.as_str())
         .execute(&mut *db)
         .await?;
-        self.record_activity(db, actor.id(), event(key.kind, false), key, "")
-            .await?;
+        activities.push(
+            self.record_activity(db, actor.id(), event(key.kind, false), key, "")
+                .await?,
+        );
         if let Some(books) = books {
             self.edit_memberships_on(db, actor, key.id, books, false).await?;
         }
@@ -1258,7 +1269,7 @@ impl Repository {
             .run_assigned_on(db, row.book_id, &[key])
             .await?;
         let row = self.lock_entity(db, key).await?;
-        Ok(row)
+        Ok((row, activities))
     }
 
     async fn store_container(
@@ -1404,8 +1415,11 @@ impl Repository {
         }
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let result = self.move_entity_on(&mut tx, actor, key, book, chapter).await?;
+        let (result, activity) = self.move_entity_on(&mut tx, actor, key, book, chapter).await?;
         tx.commit().await?;
+        if let Some(activity) = activity {
+            self.notify_activity(&activity).await;
+        }
         Ok(result)
     }
 
@@ -1416,7 +1430,7 @@ impl Repository {
         key: EntityKey,
         book: u64,
         chapter: Option<u64>,
-    ) -> DomainResult<Entity> {
+    ) -> DomainResult<(Entity, Option<ActivityEvent>)> {
         let source = self.lock_entity(db, key).await?;
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &source, Permission::View).await?;
@@ -1439,7 +1453,7 @@ impl Repository {
             )
             .await?;
         if (source.book_id, source.chapter_id.filter(|id| *id != 0)) == (Some(book), chapter) {
-            return Ok(source);
+            return Ok((source, None));
         }
         let moved_children = if key.kind == EntityType::Chapter && source.book_id != Some(book) {
             self.authorized_chapter_move_pages(db, actor, key.id, &parent)
@@ -1455,18 +1469,19 @@ impl Repository {
                 .await?;
         }
         JointPermissionBuilder(self).rebuild(db, Some(key), None).await?;
-        self.record_activity(
-            db,
-            actor.id(),
-            if key.kind == EntityType::Page {
-                "page_move"
-            } else {
-                "chapter_move"
-            },
-            key,
-            "",
-        )
-        .await?;
+        let activity = self
+            .record_activity(
+                db,
+                actor.id(),
+                if key.kind == EntityType::Page {
+                    "page_move"
+                } else {
+                    "chapter_move"
+                },
+                key,
+                "",
+            )
+            .await?;
         self.emit_entity_event(db, EntityEvent::Moved(&source)).await?;
         for page in &moved_children {
             self.emit_entity_event(db, EntityEvent::Moved(page)).await?;
@@ -1477,7 +1492,7 @@ impl Repository {
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(db, Some(book), &moved_keys)
             .await?;
-        self.lock_entity(db, key).await
+        Ok((self.lock_entity(db, key).await?, Some(activity)))
     }
 
     pub(crate) async fn authorized_chapter_move_pages(
@@ -1693,7 +1708,8 @@ impl Repository {
                 }
             }
         }
-        self.record_activity(db, actor.id(), event(key.kind, true), root, "")
+        let activity = self
+            .record_activity(db, actor.id(), event(key.kind, true), root, "")
             .await?;
         references.remap_copy(&mut tx, &copies).await?;
         for (_, copy) in copies {
@@ -1701,6 +1717,7 @@ impl Repository {
                 .await?;
         }
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(root_row)
     }
 
@@ -2095,8 +2112,9 @@ impl Repository {
             .await?;
         self.require_conversion(db, actor, &chapter).await?;
         let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
-        let book = self.convert_chapter_on(db, actor, &chapter, &pages, None).await?;
+        let (book, activity) = self.convert_chapter_on(db, actor, &chapter, &pages, None).await?;
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(book)
     }
 
@@ -2145,11 +2163,13 @@ impl Repository {
                 .insert_conversion_container(db, actor, &book, EntityType::Shelf)
                 .await?;
             self.copy_conversion_permissions(db, book.key, shelf.key).await?;
+            let mut activities = Vec::new();
             let mut order = 0u32;
             for (chapter, pages) in plans {
-                let child = self
+                let (child, activity) = self
                     .convert_chapter_on(db, actor, &chapter, &pages, Some(shelf.key))
                     .await?;
+                activities.push(activity);
                 sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
                 )))
@@ -2206,11 +2226,16 @@ impl Repository {
             JointPermissionBuilder(self)
                 .rebuild(db, Some(shelf.key), None)
                 .await?;
-            self.record_activity(db, actor.id(), "bookshelf_create_from_book", shelf.key, "")
-                .await?;
+            activities.push(
+                self.record_activity(db, actor.id(), "bookshelf_create_from_book", shelf.key, "")
+                    .await?,
+            );
             self.emit_entity_event(db, EntityEvent::Created(shelf.key))
                 .await?;
             tx.commit().await?;
+            for activity in activities {
+                self.notify_activity(&activity).await;
+            }
             Ok(shelf)
         }
         .await;
@@ -2302,7 +2327,7 @@ impl Repository {
         chapter: &Entity,
         pages: &[Entity],
         shelf: Option<EntityKey>,
-    ) -> DomainResult<Entity> {
+    ) -> DomainResult<(Entity, ActivityEvent)> {
         let book = self
             .insert_conversion_container(db, actor, chapter, EntityType::Book)
             .await?;
@@ -2333,7 +2358,8 @@ impl Repository {
         JointPermissionBuilder(self)
             .rebuild(db, Some(book.key), None)
             .await?;
-        self.record_activity(db, actor.id(), "book_create_from_chapter", book.key, "")
+        let activity = self
+            .record_activity(db, actor.id(), "book_create_from_chapter", book.key, "")
             .await?;
         // Rewrite while the old book is still present, so the hook can resolve the old path.
         for page in pages {
@@ -2341,7 +2367,7 @@ impl Repository {
         }
         self.remove_converted_source(db, chapter).await?;
         self.emit_entity_event(db, EntityEvent::Created(book.key)).await?;
-        Ok(book)
+        Ok((book, activity))
     }
 
     async fn insert_conversion_container(

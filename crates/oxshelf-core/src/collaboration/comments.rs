@@ -3,6 +3,7 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     models::{Entity, EntityKey, EntityType},
+    notifications::EntityWatchers,
     permissions::{Permission, PermissionApplicator},
     repository::Repository,
     settings::{SettingsRepo, truthy},
@@ -216,13 +217,20 @@ impl<'a> CommentRepo<'a> {
         )))
         .bind(page).bind(&html).bind(parent.filter(|_| parent_exists != 0)).bind(local)
         .bind(actor.id()).bind(actor.id()).bind(content_ref(reference)).execute(tx.conn()).await?.last_insert_id();
-        self.mentions(tx.conn(), actor, &row, id, &html).await?;
-        repo.record_activity_on(tx.conn(), actor.id(), "comment_create", (id, "comment"), "")
-            .await?;
-        repo.record_activity(tx.conn(), actor.id(), "commented_on", row.key, "")
-            .await?;
+        let mentions = self.mentions(tx.conn(), actor, &row, id, &html).await?;
         let comment = self.read_on(tx.conn(), id).await?;
+        let detail = comment_descriptor(&comment);
+        let mut activity = repo
+            .record_activity_on(tx.conn(), actor.id(), "comment_create", (id, "comment"), &detail)
+            .await?;
+        let commented_on = repo
+            .record_activity(tx.conn(), actor.id(), "commented_on", row.key, "")
+            .await?;
+        activity.related_item = Some(comment_projection(&comment));
+        activity.new_mentions = mentions;
         tx.commit().await?;
+        repo.notify_activity(&activity).await;
+        repo.notify_activity(&commented_on).await;
         Ok(comment)
     }
 
@@ -264,6 +272,8 @@ impl<'a> CommentRepo<'a> {
             Permission::CommentDeleteOwn,
             Permission::CommentDeleteAll,
         );
+        let mut mentions = Vec::new();
+        let before = self.read_on(tx.conn(), u64::from(id)).await?;
         let result = match change {
             CommentChange::Edit(body) if update => {
                 let html = comment_body(body)?;
@@ -275,7 +285,8 @@ impl<'a> CommentRepo<'a> {
                 .bind(id)
                 .execute(tx.conn())
                 .await?;
-                self.mentions(tx.conn(), actor, &row, u64::from(id), &html)
+                mentions = self
+                    .mentions(tx.conn(), actor, &row, u64::from(id), &html)
                     .await?;
                 vec![self.read_on(tx.conn(), u64::from(id)).await?]
             }
@@ -311,7 +322,8 @@ impl<'a> CommentRepo<'a> {
                     .execute(tx.conn()).await?;
                 }
                 if let Some(html) = html {
-                    self.mentions(tx.conn(), actor, &row, u64::from(id), &html)
+                    mentions = self
+                        .mentions(tx.conn(), actor, &row, u64::from(id), &html)
                         .await?;
                 }
                 vec![self.read_on(tx.conn(), u64::from(id)).await?]
@@ -342,9 +354,15 @@ impl<'a> CommentRepo<'a> {
         } else {
             "comment_update"
         };
-        repo.record_activity_on(tx.conn(), actor.id(), event, (u64::from(id), "comment"), "")
+        let current = result.iter().find(|comment| comment.id == id).unwrap_or(&before);
+        let detail = comment_descriptor(current);
+        let mut activity = repo
+            .record_activity_on(tx.conn(), actor.id(), event, (u64::from(id), "comment"), &detail)
             .await?;
+        activity.related_item = Some(comment_projection(current));
+        activity.new_mentions = mentions;
         tx.commit().await?;
+        repo.notify_activity(&activity).await;
         Ok(result)
     }
 
@@ -461,11 +479,11 @@ impl<'a> CommentRepo<'a> {
         page: &Entity,
         id: u64,
         html: &str,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<Vec<u32>> {
         let history = self.0.prefix.table("mention_history");
         let candidates = MentionParser::from_clean(html);
         if candidates.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let previous: HashSet<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT to_user_id FROM {history} WHERE mentionable_type='comment' AND mentionable_id=?"
@@ -476,8 +494,10 @@ impl<'a> CommentRepo<'a> {
         .into_iter()
         .collect();
         let settings = SettingsRepo::new(self.0);
+        let watchers = EntityWatchers::load_on(self.0, db, page, true).await?;
+        let mut added = Vec::new();
         for recipient in candidates {
-            if recipient == actor.id() || previous.contains(&recipient) {
+            if recipient == actor.id() || previous.contains(&recipient) || watchers.is_ignoring(recipient) {
                 continue;
             }
             let user = match self.0.user_context_on(db, recipient).await {
@@ -487,11 +507,9 @@ impl<'a> CommentRepo<'a> {
             };
             if user.is_guest()
                 || !user.has(Permission::ReceiveNotifications)
-                || !truthy(
-                    &settings
-                        .get_user_on(db, recipient, "notifications#comment-mentions")
-                        .await?,
-                )
+                || !settings
+                    .notification_preference_on(db, recipient, "comment-mentions")
+                    .await?
                 || !PermissionApplicator::new(self.0, &user)
                     .check_on(db, page, Permission::View)
                     .await?
@@ -502,9 +520,27 @@ impl<'a> CommentRepo<'a> {
                 "INSERT INTO {history} (mentionable_type,mentionable_id,from_user_id,to_user_id,created_at,updated_at) VALUES ('comment',?,?,?,NOW(),NOW())"
             )))
             .bind(id).bind(actor.id()).bind(recipient).execute(&mut *db).await?;
+            added.push(recipient);
         }
-        Ok(())
+        Ok(added)
     }
+}
+
+fn comment_descriptor(comment: &Comment) -> String {
+    format!(
+        "Comment #{} (ID: {}) for page (ID: {})",
+        comment.local_id, comment.id, comment.commentable_id
+    )
+}
+
+fn comment_projection(comment: &Comment) -> serde_json::Value {
+    json!({
+        "id": comment.id, "commentable_type": "page", "commentable_id": comment.commentable_id,
+        "local_id": comment.local_id, "parent_id": comment.parent_id, "html": comment.safe_html,
+        "content_ref": comment.content_ref, "archived": comment.archived,
+        "created_by": comment.author_id, "updated_by": comment.updated_by,
+        "created_at": crate::webhooks::stamp(comment.created_at), "updated_at": crate::webhooks::stamp(comment.updated_at)
+    })
 }
 
 fn owns_or_all(actor: &UserContext, owner: Option<u32>, own: Permission, all: Permission) -> bool {

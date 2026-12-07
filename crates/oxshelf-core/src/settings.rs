@@ -314,6 +314,80 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
+impl SettingsRepo<'_> {
+    /// Updates application settings atomically and emits one settings activity.
+    pub async fn update_application_settings(
+        &self,
+        actor: &crate::auth::UserContext,
+        category: &str,
+        changes: &[(&str, Value)],
+    ) -> crate::DomainResult<()> {
+        use crate::{
+            activity::{ActivityDetail, ActivityType},
+            permissions::Permission,
+        };
+        actor.require(Permission::SettingsManage)?;
+        let mut tx = self.0.pool.begin().await?;
+        for (key, value) in changes {
+            self.set_on(&mut tx, key, value).await?;
+        }
+        let event = self
+            .0
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::SETTINGS_UPDATE,
+                ActivityDetail::Text(category.to_owned()),
+                None,
+            )
+            .await?;
+        tx.commit().await?;
+        self.0.notify_activity(&event).await;
+        Ok(())
+    }
+
+    pub(crate) async fn notification_preference_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+        key: &str,
+    ) -> sqlx::Result<bool> {
+        let canonical = format!("notifications#{key}");
+        let mut fallback = default_value(&canonical);
+        let canonical = format!("user:{id}:{canonical}");
+        let alias = format!("user:{id}:notifications_{}", key.replace('-', "_"));
+        for key in [&canonical, &alias] {
+            if let Some(row) = self.read_on(db, key, false).await? {
+                fallback = coerce(&row.value, &row.value_type, fallback);
+                break;
+            }
+        }
+        Ok(truthy(&fallback))
+    }
+
+    /// Updates notification preferences as a single transaction.
+    pub async fn update_notification_preferences(
+        &self,
+        actor: &crate::auth::UserContext,
+        changes: &[(&str, bool)],
+    ) -> crate::DomainResult<()> {
+        actor.require(crate::permissions::Permission::ReceiveNotifications)?;
+        let mut tx = self.0.pool.begin().await?;
+        for (key, enabled) in changes {
+            if crate::notifications::PREFERENCES.contains(key) {
+                self.set_on(
+                    &mut tx,
+                    &format!("user:{}:notifications#{key}", actor.id()),
+                    &json!(enabled),
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

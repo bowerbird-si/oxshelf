@@ -118,17 +118,23 @@ impl<'a> BookSorter<'a> {
                     .await?;
             }
         }
+        let mut activities = Vec::new();
         for &id in &books {
-            repo.record_activity(
-                tx.conn(),
-                actor.id(),
-                "book_sort",
-                EntityKey::new(id, EntityType::Book),
-                "",
-            )
-            .await?;
+            activities.push(
+                repo.record_activity(
+                    tx.conn(),
+                    actor.id(),
+                    "book_sort",
+                    EntityKey::new(id, EntityType::Book),
+                    "",
+                )
+                .await?,
+            );
         }
         tx.commit().await?;
+        for activity in activities {
+            repo.notify_activity(&activity).await;
+        }
         Ok(books.into_iter().collect())
     }
 

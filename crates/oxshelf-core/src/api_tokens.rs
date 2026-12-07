@@ -175,7 +175,7 @@ impl<'a> ApiTokenRepo<'a> {
         }
         let id = inserted.ok_or(DomainError::Invalid("Could not allocate an API token ID"))?;
         let token = self.find_on(&mut tx, user_id, id).await?;
-        let event = self
+        let mut event = self
             .0
             .record_activity_with_ip(
                 &mut tx,
@@ -185,6 +185,7 @@ impl<'a> ApiTokenRepo<'a> {
                 None,
             )
             .await?;
+        token_snapshot(&mut event, &token);
         tx.commit().await?;
         self.0.notify_activity(&event).await;
         Ok(CreatedApiToken { token, secret })
@@ -257,7 +258,7 @@ impl<'a> ApiTokenRepo<'a> {
         .execute(&mut *tx)
         .await?;
         let token = self.find_on(&mut tx, user_id, id).await?;
-        let event = self
+        let mut event = self
             .0
             .record_activity_with_ip(
                 &mut tx,
@@ -267,6 +268,7 @@ impl<'a> ApiTokenRepo<'a> {
                 None,
             )
             .await?;
+        token_snapshot(&mut event, &token);
         tx.commit().await?;
         self.0.notify_activity(&event).await;
         Ok(token)
@@ -286,7 +288,7 @@ impl<'a> ApiTokenRepo<'a> {
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-        let event = self
+        let mut event = self
             .0
             .record_activity_with_ip(
                 &mut tx,
@@ -296,6 +298,7 @@ impl<'a> ApiTokenRepo<'a> {
                 None,
             )
             .await?;
+        token_snapshot(&mut event, &token);
         tx.commit().await?;
         self.0.notify_activity(&event).await;
         Ok(())
@@ -486,6 +489,20 @@ fn descriptor(token: &ApiToken, user: &UserContext) -> ActivityDetail {
         user.id(),
         user.user().name
     ))
+}
+
+fn token_snapshot(event: &mut crate::activity::ActivityEvent, token: &ApiToken) {
+    use crate::webhooks::stamp;
+    // The verifier and plaintext credentials never leave the token authentication boundary.
+    event.related_item = Some(serde_json::json!({
+        "id":token.id,"user_id":token.user_id,"name":token.name,"expires_at":token.expires_at.to_string(),
+        "created_at":stamp(token.created_at),"updated_at":stamp(token.updated_at)
+    }));
+    event.related_path = vec![
+        "api-tokens".into(),
+        token.user_id.to_string(),
+        token.id.to_string(),
+    ];
 }
 
 #[cfg(test)]

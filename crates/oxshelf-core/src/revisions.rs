@@ -1,5 +1,6 @@
 //! Draft page workflow, autosaves, and published page revisions.
 
+use crate::activity::ActivityEvent;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -226,7 +227,7 @@ impl Repository {
         self.lock_domain(&mut tx).await?;
         let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
         let initial = self.page_on(&mut tx, id).await?;
-        let page = self.publish_on(&mut tx, actor, initial, input, priority).await?;
+        let (page, activity) = self.publish_on(&mut tx, actor, initial, input, priority).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
             .await?;
         self.save_entity_tags(&mut tx, key(id), input.tags.as_deref())
@@ -236,6 +237,7 @@ impl Repository {
             .await?;
         let page = self.page_on(&mut tx, id).await?;
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(page)
     }
 
@@ -460,7 +462,7 @@ impl Repository {
         PermissionApplicator::new(self, actor)
             .require(&mut tx, &parent, Permission::PageCreate)
             .await?;
-        let page = self.publish_on(&mut tx, actor, page, input, None).await?;
+        let (page, activity) = self.publish_on(&mut tx, actor, page, input, None).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
             .await?;
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
@@ -470,6 +472,7 @@ impl Repository {
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(page)
     }
 
@@ -480,7 +483,7 @@ impl Repository {
         mut page: Page,
         input: &PageInput<'_>,
         priority: Option<u32>,
-    ) -> DomainResult<Page> {
+    ) -> DomainResult<(Page, ActivityEvent)> {
         let page_id = page.entity.key.id;
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
         let chapter = page.entity.chapter_id.filter(|id| *id != 0);
@@ -504,9 +507,10 @@ impl Repository {
             .unwrap_or("Initial publish");
         self.insert_revision(db, actor.id(), &page, "version", Some(summary))
             .await?;
-        self.record_activity(db, actor.id(), "page_create", key(page_id), "")
+        let activity = self
+            .record_activity(db, actor.id(), "page_create", key(page_id), "")
             .await?;
-        self.page_on(db, page_id).await
+        Ok((self.page_on(db, page_id).await?, activity))
     }
 
     /// Updates a published page, creating a version snapshot when content or changelog changes.
@@ -526,6 +530,7 @@ impl Repository {
         input: &PageInput<'_>,
         api: Option<(Option<EntityKey>, Option<u32>)>,
     ) -> DomainResult<Page> {
+        let mut movement = None;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let mut page = self
@@ -559,7 +564,7 @@ impl Repository {
                 } else {
                     (parent.id, None)
                 };
-                page.entity = self
+                (page.entity, movement) = self
                     .move_entity_on(&mut tx, actor, key(page_id), book, chapter)
                     .await?;
             }
@@ -574,7 +579,7 @@ impl Repository {
             editor,
             ..input.clone()
         };
-        let page = self.update_version(&mut tx, actor, page, &input, false).await?;
+        let (page, activity) = self.update_version(&mut tx, actor, page, &input, false).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
@@ -584,6 +589,10 @@ impl Repository {
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
         tx.commit().await?;
+        if let Some(movement) = movement {
+            self.notify_activity(&movement).await;
+        }
+        self.notify_activity(&activity).await;
         Ok(page)
     }
 
@@ -594,7 +603,7 @@ impl Repository {
         mut page: Page,
         input: &PageInput<'_>,
         restore: bool,
-    ) -> DomainResult<Page> {
+    ) -> DomainResult<(Page, ActivityEvent)> {
         if page.draft && restore {
             return Err(DomainError::Invalid("page is not published"));
         }
@@ -621,8 +630,8 @@ impl Repository {
                 .await?;
         }
         let event = if restore { "page_restore" } else { "page_update" };
-        self.record_activity(db, actor.id(), event, key(id), "").await?;
-        self.page_on(db, id).await
+        let activity = self.record_activity(db, actor.id(), event, key(id), "").await?;
+        Ok((self.page_on(db, id).await?, activity))
     }
 
     fn apply_page_input(
@@ -955,16 +964,19 @@ impl Repository {
             ..Default::default()
         };
         let previous = current.entity.clone();
-        let mut out = self.update_version(&mut tx, actor, current, &input, true).await?;
+        let (mut out, restored) = self.update_version(&mut tx, actor, current, &input, true).await?;
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(&mut tx, out.entity.book_id, &[out.entity.key])
             .await?;
         out.entity = self.lock_entity(&mut tx, out.entity.key).await?;
-        self.record_revision_activity(&mut tx, actor, "revision_restore", &old)
+        let activity = self
+            .record_revision_activity(&mut tx, actor, "revision_restore", &old)
             .await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
         tx.commit().await?;
+        self.notify_activity(&restored).await;
+        self.notify_activity(&activity).await;
         Ok(out)
     }
 
@@ -995,9 +1007,11 @@ impl Repository {
         .bind("version")
         .execute(&mut *tx)
         .await?;
-        self.record_revision_activity(&mut tx, actor, "revision_delete", &old)
+        let activity = self
+            .record_revision_activity(&mut tx, actor, "revision_delete", &old)
             .await?;
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(())
     }
 
@@ -1007,20 +1021,36 @@ impl Repository {
         actor: &UserContext,
         event: &'static str,
         revision: &Revision,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<ActivityEvent> {
         let detail = format!(
             "Revision #{} (ID: {}) for page ID {}",
             revision.revision_number, revision.id, revision.page_id
         );
-        self.record_activity_on(
-            db,
-            actor.id(),
-            event,
-            (u64::from(revision.id), "revision"),
-            &detail,
-        )
-        .await?;
-        Ok(())
+        let mut activity = self
+            .record_activity_on(
+                db,
+                actor.id(),
+                event,
+                (u64::from(revision.id), "revision"),
+                &detail,
+            )
+            .await?;
+        activity.related_item = Some(crate::webhooks::revision_snapshot(revision));
+        let current = self.page_on(db, revision.page_id).await?;
+        if let Some(book) = current.entity.book_id {
+            let book = self
+                .lock_entity(db, EntityKey::new(book, EntityType::Book))
+                .await?;
+            activity.related_path = vec![
+                "books".into(),
+                book.slug,
+                "page".into(),
+                current.entity.slug,
+                "revisions".into(),
+                revision.id.to_string(),
+            ];
+        }
+        Ok(activity)
     }
 
     /// Removes the actor's autosave for a visible page.

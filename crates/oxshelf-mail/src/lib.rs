@@ -32,7 +32,7 @@ pub enum MailError {
 pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MailError>> + Send + 'a>>;
 
 /// An email address with an optional display name.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmailAddress {
     /// The mailbox address, without its display name.
     pub address: String,
@@ -43,7 +43,7 @@ pub struct EmailAddress {
 /// A message independent of the delivery library.
 ///
 /// Start with [MailConfig::message] for a plain text message with the configured sender.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmailMessage {
     /// Sender shown in the From header.
     pub from: EmailAddress,

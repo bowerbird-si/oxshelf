@@ -7,9 +7,11 @@ pub mod api_admin;
 pub mod api_content;
 pub mod api_tokens;
 pub mod config;
+pub mod jobs;
 pub mod listing;
 pub mod media;
 pub mod models;
+pub mod notifications;
 pub mod repository;
 pub mod schema;
 
@@ -27,8 +29,10 @@ pub mod roles;
 pub mod search;
 pub mod settings;
 pub mod sorting;
+pub mod ssr;
 pub mod trash;
 pub mod users;
+pub mod webhooks;
 
 mod domain;
 pub use domain::{DomainError, DomainResult};

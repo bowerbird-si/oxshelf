@@ -114,9 +114,13 @@ impl<'a> SortRules<'a> {
                 "sort_rule_create",
             )
         };
-        repo.record_activity_on(tx.conn(), actor.id(), event, (u64::from(id), "sort-rule"), name)
+        let mut activity = repo
+            .record_activity_on(tx.conn(), actor.id(), event, (u64::from(id), "sort-rule"), name)
             .await?;
+        activity.related_item = Some(serde_json::json!({"id":id,"name":name,"sequence":sequence}));
+        activity.related_path = sort_rule_path(id);
         tx.commit().await?;
+        repo.notify_activity(&activity).await;
         Ok(id)
     }
 
@@ -203,15 +207,19 @@ impl<'a> SortRules<'a> {
             .bind(id)
             .execute(tx.conn())
             .await?;
-        repo.record_activity_on(
-            tx.conn(),
-            actor.id(),
-            "sort_rule_delete",
-            (u64::from(id), "sort-rule"),
-            &rule.name,
-        )
-        .await?;
+        let mut activity = repo
+            .record_activity_on(
+                tx.conn(),
+                actor.id(),
+                "sort_rule_delete",
+                (u64::from(id), "sort-rule"),
+                &rule.name,
+            )
+            .await?;
+        activity.related_item = Some(serde_json::json!({"id":id,"name":rule.name,"sequence":rule.sequence}));
+        activity.related_path = sort_rule_path(id);
         tx.commit().await?;
+        repo.notify_activity(&activity).await;
         Ok(true)
     }
 }
@@ -236,4 +244,13 @@ pub(super) async fn rule_on(
         .bind(id)
         .fetch_optional(db)
         .await?)
+}
+
+fn sort_rule_path(id: u32) -> Vec<String> {
+    vec![
+        "settings".into(),
+        "sorting".into(),
+        "rules".into(),
+        id.to_string(),
+    ]
 }

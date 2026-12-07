@@ -129,7 +129,8 @@ impl<'a> ReferenceStore<'a> {
         prune_orphans(self.0, &table, "from_id", "from_type").await?;
         prune_orphans(self.0, &table, "to_id", "to_type").await?;
         let mut tx = self.0.begin_domain_transaction().await?;
-        self.0
+        let activity = self
+            .0
             .record_activity_on(
                 tx.conn(),
                 viewer.id(),
@@ -138,7 +139,9 @@ impl<'a> ReferenceStore<'a> {
                 "regenerate-references",
             )
             .await?;
-        tx.commit().await
+        tx.commit().await?;
+        self.0.notify_activity(&activity).await;
+        Ok(())
     }
 }
 

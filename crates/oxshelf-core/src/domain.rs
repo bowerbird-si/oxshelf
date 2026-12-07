@@ -62,7 +62,24 @@ impl Repository {
         event: &'static str,
         key: EntityKey,
         detail: &str,
-    ) -> sqlx::Result<()> {
+    ) -> sqlx::Result<crate::activity::ActivityEvent> {
+        let descriptor;
+        let detail = if detail.is_empty() {
+            let table = self.prefix.table("entities");
+            let name: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT name FROM {table} WHERE id=? AND type=?"
+            )))
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .fetch_optional(&mut *db)
+            .await?;
+            descriptor = name
+                .map(|name| format!("({}) {name}", key.id))
+                .unwrap_or_default();
+            &descriptor
+        } else {
+            detail
+        };
         self.record_activity_on(db, actor, event, (key.id, key.kind.as_str()), detail)
             .await
     }
@@ -74,10 +91,9 @@ impl Repository {
         event: &'static str,
         target: (u64, &str),
         detail: &str,
-    ) -> sqlx::Result<()> {
-        self.insert_activity(db, actor, event, Some(target), detail, None)
-            .await?;
-        Ok(())
+    ) -> sqlx::Result<crate::activity::ActivityEvent> {
+        self.write_activity(db, actor, event, Some(target), detail, None)
+            .await
     }
 }
 

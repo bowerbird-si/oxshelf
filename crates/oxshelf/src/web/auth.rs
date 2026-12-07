@@ -139,6 +139,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             let email = req.form.text("email");
             let password = req.form.text("password");
             if let Some(user) = repo.authenticate(email, password).await? {
+                repo.audit_login(user.user()).await?;
                 let target = req
                     .session
                     .intended
@@ -256,9 +257,17 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 .try_acquire_owned()
                 .map_err(|_| limited())?;
             let app = req.app.clone();
+            let ip = req.client_ip;
             tokio::spawn(async move {
                 let _permit = permit;
-                if deliver_reset(&app, &email).await.is_err() {
+                if oxshelf_core::activity::with_request_ip(
+                    ip,
+                    app.config.ip_address_precision(),
+                    deliver_reset(&app, &email),
+                )
+                .await
+                .is_err()
+                {
                     eprintln!("OxShelf password reset delivery failed");
                 }
             });

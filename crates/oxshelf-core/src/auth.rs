@@ -2,6 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
+    activity::{ActivityDetail, ActivityType},
     config::OxShelfConfig,
     models::User,
     permissions::Permission,
@@ -434,7 +435,18 @@ impl Repository {
         } else {
             None
         };
+        let mut activity = self
+            .record_activity_with_ip(
+                &mut tx,
+                id,
+                ActivityType::AUTH_REGISTER,
+                ActivityDetail::Text(String::new()),
+                None,
+            )
+            .await?;
+        activity.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         let user = self.user(id).await?.ok_or(DomainError::NotFound)?;
         Ok(Registration {
             user,
@@ -642,14 +654,14 @@ impl Repository {
         let users = self.prefix.table("users");
         let table = self.prefix.table("password_resets");
         let mut tx = self.pool.begin().await?;
-        let email: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT email FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
+        let account: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id,email FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
         )))
         .bind(email.trim())
         .bind("public")
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(email) = email else {
+        let Some((id, email)) = account else {
             return Ok(None);
         };
         let token = token();
@@ -664,7 +676,17 @@ impl Repository {
         .bind(digest(&token))
         .execute(&mut *tx)
         .await?;
+        let activity = self
+            .record_activity_with_ip(
+                &mut tx,
+                id,
+                ActivityType::AUTH_PASSWORD_RESET,
+                ActivityDetail::Text(String::new()),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(Some((email, token)))
     }
 
@@ -729,7 +751,18 @@ impl Repository {
             .bind(email)
             .execute(&mut *tx)
             .await?;
+        let mut activity = self
+            .record_activity_with_ip(
+                &mut tx,
+                id,
+                ActivityType::AUTH_PASSWORD_RESET_UPDATE,
+                ActivityDetail::Text(String::new()),
+                None,
+            )
+            .await?;
+        activity.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
         tx.commit().await?;
+        self.notify_activity(&activity).await;
         Ok(true)
     }
 }

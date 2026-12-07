@@ -1,0 +1,242 @@
+//! Constrained, DNS-pinned server-side webhook requests.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use regex::Regex;
+use reqwest::{Client, Method, StatusCode, header};
+use url::{Host, Url};
+
+use crate::config::OxShelfConfig;
+
+/// A server-side request failure, with no endpoint or response contents in its display text.
+#[derive(Debug, thiserror::Error)]
+pub enum SsrError {
+    /// The URL is not usable as an HTTP destination.
+    #[error("Invalid HTTP destination")]
+    Url,
+    /// No configured pattern matches the destination.
+    #[error("Destination does not match allowed server-side request hosts")]
+    Pattern,
+    /// The destination resolved to a non-public address without explicit opt-in.
+    #[error("Destination resolved to a blocked IP address")]
+    Address,
+    /// DNS did not yield any usable addresses.
+    #[error("Destination name resolution failed")]
+    Dns,
+    /// A redirect was malformed or exceeded the hop limit.
+    #[error("Invalid or excessive webhook redirects")]
+    Redirect,
+    /// The HTTP exchange failed.
+    #[error("Webhook HTTP request failed")]
+    Request,
+    /// The total timeout expired.
+    #[error("Webhook request timed out")]
+    Timeout,
+    /// The endpoint returned an error status.
+    #[error("Response status from endpoint was {0}")]
+    Status(u16),
+}
+
+/// Validates webhook destinations and pins the resulting DNS answers for delivery.
+///
+/// ```
+/// use oxshelf_core::ssr::SsrUrlValidator;
+/// let validator = SsrUrlValidator::new("https://*.example.com", false);
+/// # let _ = validator;
+/// ```
+pub struct SsrUrlValidator {
+    patterns: Vec<(Regex, Option<String>)>,
+    allow_internal: bool,
+}
+
+impl SsrUrlValidator {
+    /// Compiles BookStack URL-prefix rules and sets the explicit internal-network opt-in.
+    pub fn new(patterns: &str, allow_internal: bool) -> Self {
+        let patterns = patterns
+            .split_ascii_whitespace()
+            .map(|pattern| pattern.trim_end_matches('/'))
+            .filter(|pattern| !pattern.is_empty())
+            .filter_map(|pattern| {
+                let (pattern, literal) = if let Some((scheme, rest)) = pattern.split_once("://") {
+                    let end = rest.find('/').unwrap_or(rest.len());
+                    let (authority, path) = rest.split_at(end);
+                    let host_end = if authority.starts_with('[') {
+                        authority.find(']').map_or(authority.len(), |at| at + 1)
+                    } else {
+                        authority.find(':').unwrap_or(authority.len())
+                    };
+                    let (host, port) = authority.split_at(host_end);
+                    let literal = if scheme.contains('*') || host.contains(['*', '@', '?', '#', '\\', '%']) {
+                        None
+                    } else {
+                        Url::parse(&format!("{scheme}://{host}"))
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_owned))
+                    };
+                    // The URL parser canonicalizes explicit default ports away.
+                    let default_port = (scheme.eq_ignore_ascii_case("http") && port == ":80")
+                        || (scheme.eq_ignore_ascii_case("https") && port == ":443");
+                    let pattern = if default_port {
+                        format!("{scheme}://{host}{path}")
+                    } else {
+                        pattern.to_owned()
+                    };
+                    (pattern, literal)
+                } else {
+                    (pattern.to_owned(), None)
+                };
+                let body = regex::escape(&pattern).replace(r"\*", "[^/]*");
+                let regex = Regex::new(&format!(r"(?i)\A{body}(?:/.*)?\z")).ok()?;
+                Some((regex, literal))
+            })
+            .collect();
+        Self {
+            patterns,
+            allow_internal,
+        }
+    }
+
+    /// Uses the app's allowed-host and internal-address policy.
+    pub fn from_config(config: &OxShelfConfig) -> Self {
+        Self::new(config.allowed_ssr_hosts(), config.allow_internal_ssr())
+    }
+
+    /// Resolves once and returns the canonical URL and the exact vetted sockets.
+    pub async fn validate(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+        let url = Url::parse(input.trim()).map_err(|_| SsrError::Url)?;
+        let host = url.host().ok_or(SsrError::Url)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(SsrError::Url);
+        }
+        let port = url.port_or_known_default().ok_or(SsrError::Url)?;
+        let mut matched_url = url.clone();
+        let _ = matched_url.set_password(None);
+        let _ = matched_url.set_username("");
+        matched_url.set_query(None);
+        matched_url.set_fragment(None);
+        let mut allowed = false;
+        let mut explicit = false;
+        for (regex, literal) in &self.patterns {
+            if regex.is_match(matched_url.as_str()) {
+                allowed = true;
+                explicit |= literal.as_deref() == url.host_str();
+            }
+        }
+        if !allowed {
+            return Err(SsrError::Pattern);
+        }
+        let sockets: Vec<_> = match host {
+            Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
+            Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
+            Host::Domain(host) => {
+                tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
+                    .await
+                    .map_err(|_| SsrError::Dns)?
+                    .map_err(|_| SsrError::Dns)?
+                    .collect()
+            }
+        };
+        if sockets.is_empty() {
+            return Err(SsrError::Dns);
+        }
+        if !self.allow_internal && !explicit && sockets.iter().any(|socket| !is_public(socket.ip())) {
+            return Err(SsrError::Address);
+        }
+        Ok((url, sockets))
+    }
+
+    /// Posts JSON without proxies, revalidating and pinning each redirect destination.
+    ///
+    /// The timeout bounds the entire exchange, including DNS and response discard.
+    pub async fn post_json(&self, endpoint: &str, json: Vec<u8>, seconds: u32) -> Result<(), SsrError> {
+        tokio::time::timeout(Duration::from_secs(u64::from(seconds.clamp(1, 600))), async {
+            let mut location = endpoint.to_owned();
+            let mut method = Method::POST;
+            for hop in 0..=5 {
+                let (url, sockets) = self.validate(&location).await?;
+                let mut builder = Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .connect_timeout(Duration::from_secs(10));
+                if let Some(Host::Domain(host)) = url.host() {
+                    builder = builder.resolve_to_addrs(host, &sockets);
+                }
+                let client = builder.build().map_err(|_| SsrError::Request)?;
+                let mut request = client.request(method.clone(), url.clone());
+                if method == Method::POST {
+                    request = request
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(json.clone());
+                }
+                let response = request.send().await.map_err(|_| SsrError::Request)?;
+                let status = response.status();
+                if matches!(
+                    status,
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                ) && let Some(next) = response.headers().get(header::LOCATION)
+                {
+                    if hop == 5 {
+                        return Err(SsrError::Redirect);
+                    }
+                    let mut next = url
+                        .join(next.to_str().map_err(|_| SsrError::Redirect)?)
+                        .map_err(|_| SsrError::Redirect)?;
+                    if url.origin() != next.origin() {
+                        let _ = next.set_password(None);
+                        let _ = next.set_username("");
+                    }
+                    location = next.into();
+                    if status == StatusCode::SEE_OTHER {
+                        method = Method::GET;
+                    }
+                    continue;
+                }
+                if status.as_u16() >= 400 {
+                    return Err(SsrError::Status(status.as_u16()));
+                }
+                // Dropping the body keeps discard bounded, even for an infinite stream.
+                return Ok(());
+            }
+            Err(SsrError::Redirect)
+        })
+        .await
+        .map_err(|_| SsrError::Timeout)?
+    }
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 168, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(ip) => {
+            if let Some(ip) = ip.to_ipv4() {
+                return is_public(ip.into());
+            }
+            // Only globally scoped unicast, minus documentation and transition ranges.
+            let parts = ip.segments();
+            matches!(parts[0], 0x2000..=0x3fff)
+                && !matches!(
+                    parts,
+                    [0x2001, 0x0db8 | 0x0000 | 0x0002, ..] | [0x2002 | 0x3fff, ..]
+                )
+        }
+    }
+}

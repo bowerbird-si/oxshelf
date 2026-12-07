@@ -143,7 +143,7 @@ impl Repository {
             .rebuild(&mut tx, None, Some(id))
             .await?;
         let name = input.name.unwrap_or_default().trim();
-        let event = self
+        let mut event = self
             .record_activity_with_ip(
                 &mut tx,
                 actor.id(),
@@ -152,6 +152,7 @@ impl Repository {
                 None,
             )
             .await?;
+        event.related_item = Some(role_snapshot(&self.lock_role(&mut tx, id).await?));
         tx.commit().await?;
         self.notify_activity(&event).await;
         self.role(id).await?.ok_or(DomainError::NotFound)
@@ -266,7 +267,7 @@ impl Repository {
             .map(str::trim)
             .or(role.display_name.as_deref())
             .unwrap_or_default();
-        let event = self
+        let mut event = self
             .record_activity_with_ip(
                 &mut tx,
                 actor.id(),
@@ -275,6 +276,7 @@ impl Repository {
                 None,
             )
             .await?;
+        event.related_item = Some(role_snapshot(&self.lock_role(&mut tx, id).await?));
         tx.commit().await?;
         self.notify_activity(&event).await;
         self.role(id).await?.ok_or(DomainError::NotFound)
@@ -351,7 +353,7 @@ impl Repository {
             .execute(&mut *tx)
             .await?;
         let name = role.display_name.as_deref().unwrap_or_default();
-        let event = self
+        let mut event = self
             .record_activity_with_ip(
                 &mut tx,
                 actor.id(),
@@ -360,9 +362,21 @@ impl Repository {
                 None,
             )
             .await?;
+        event.related_item = Some(role_snapshot(&role));
         tx.commit().await?;
         self.notify_activity(&event).await;
         Ok(())
+    }
+
+    async fn lock_role(&self, db: &mut MySqlConnection, id: u32) -> DomainResult<Role> {
+        let roles = self.prefix.table("roles");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {roles} WHERE id=? FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(DomainError::NotFound)
     }
 
     async fn sync_permissions(
@@ -441,4 +455,11 @@ impl Repository {
         )))
         .bind(id).fetch_all(&self.pool).await?)
     }
+}
+
+fn role_snapshot(role: &Role) -> serde_json::Value {
+    serde_json::json!({
+        "id":role.id,"display_name":role.display_name,"description":role.description,
+        "system_name":role.system_name,"external_auth_id":role.external_auth_id,"mfa_enforced":role.mfa_enforced
+    })
 }

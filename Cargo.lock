@@ -635,23 +635,6 @@ dependencies = [
 
 [[package]]
 name = "comrak"
-version = "0.57.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5ef59c72b988dfc7c73ec58ec0dc50f95dd87d7f1f39f428902bc379cea8507"
-dependencies = [
- "caseless",
- "entities",
- "finl_unicode",
- "memchr-n",
- "phf",
- "phf_codegen",
- "rustc-hash",
- "smallvec",
- "typed-arena",
-]
-
-[[package]]
-name = "comrak"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac4aefd153647d94f9092ad84c36c0551355375d37ae16f9c1d744aa8b1c6972"
@@ -2242,11 +2225,11 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-format-core"
-version = "0.1.1"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18a0acd4dabde6015e80a9539bc63971f553b1eed744146b27fdb01fccb6ca4"
+checksum = "b0815423ff059b8956efcb2b2e37161a060790b80d575f68206bf80c329dcbdf"
 dependencies = [
- "comrak 0.57.0",
+ "comrak",
  "getrandom 0.4.3",
  "jiff 1.1.0",
  "pcre2",
@@ -2413,7 +2396,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ab673e547d7fd4d6599ba1587059d66bf96dcc209a1c074f9db7e985154d552"
 dependencies = [
- "comrak 1.3.0",
+ "comrak",
  "regex",
  "serde",
  "thiserror",
@@ -3096,6 +3079,7 @@ dependencies = [
  "laravel-rust-markdown",
  "laravel-rust-purifier",
  "log",
+ "oxshelf-mail",
  "percent-encoding",
  "pulldown-cmark",
  "quick-xml",
@@ -3130,6 +3114,7 @@ version = "0.1.0"
 dependencies = [
  "lettre",
  "log",
+ "serde",
  "tempfile",
  "thiserror",
  "tokio",
@@ -4333,7 +4318,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

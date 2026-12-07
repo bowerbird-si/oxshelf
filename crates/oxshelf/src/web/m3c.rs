@@ -1,0 +1,365 @@
+use super::{Failure, Result, WebRequest, admin, forbidden, json, method_not_allowed, missing, wiki};
+use axum::{http::Method, response::Response};
+use oxshelf_core::{
+    activity::{ActivityEvent, ActivityFuture, ActivityListener, ActivityType, AuditFilters},
+    config::OxShelfConfig,
+    models::{Entity, EntityKey, EntityType},
+    notifications::{self, NotificationManager},
+    permissions::Permission,
+    repository::Repository,
+    settings::SettingsRepo,
+    webhooks::{Webhook, WebhookFormatter, WebhookInput, WebhookRepo},
+};
+use oxshelf_lang::{Catalogs, Translator};
+use oxshelf_mail::MailConfig;
+use serde_json::Value;
+
+pub(super) struct ActivityQueue {
+    pub repo: Repository,
+    pub config: std::sync::Arc<OxShelfConfig>,
+    pub lang: Catalogs,
+    pub mail: Option<MailConfig>,
+}
+
+impl ActivityListener for ActivityQueue {
+    fn on_activity<'a>(&'a self, event: &'a ActivityEvent) -> ActivityFuture<'a> {
+        Box::pin(async move {
+            let text = self
+                .lang
+                .translate(&format!("activities.{}", event.record.event), &[], None);
+            if WebhookFormatter::new(&self.repo, &self.config)
+                .enqueue(event, &text)
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "OxShelf could not enqueue webhooks for activity {}",
+                    event.record.id
+                );
+            }
+            if let Some(mail) = &self.mail
+                && NotificationManager::new(&self.repo, &self.config, mail)
+                    .enqueue(event, |locale, key| {
+                        self.lang
+                            .translate(&format!("notifications.{key}"), &[], Some(locale))
+                    })
+                    .await
+                    .is_err()
+            {
+                eprintln!(
+                    "OxShelf could not enqueue notifications for activity {}",
+                    event.record.id
+                );
+            }
+        })
+    }
+}
+
+pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
+    match path {
+        ["settings", "audit" | "webhooks"] => Some("GET, HEAD"),
+        ["settings", "webhooks", "create"] => Some("GET, HEAD, POST"),
+        ["settings", "webhooks", id] if id.parse::<u32>().is_ok() => Some("GET, HEAD, PUT, DELETE"),
+        ["settings", "webhooks", id, "delete"] if id.parse::<u32>().is_ok() => Some("GET, HEAD"),
+        ["my-account", "notifications"] => Some("GET, HEAD, PUT"),
+        _ => None,
+    }
+}
+
+pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'static str> {
+    allowed(path).filter(|allowed| !allowed.split(", ").any(|entry| entry == method.as_str()))
+}
+
+pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    match path {
+        ["settings", "audit"] => audit(req).await,
+        ["settings", "webhooks", rest @ ..] => webhooks(req, rest).await,
+        ["my-account", "notifications"] => account(req).await,
+        _ => Err(missing()),
+    }
+}
+
+fn page(req: &WebRequest<'_>) -> u32 {
+    req.query
+        .text("page")
+        .parse::<u32>()
+        .unwrap_or(1)
+        .clamp(1, 1_000_000)
+}
+
+fn link(req: &WebRequest<'_>, path: &str, set: (&str, &str)) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (field, value) in req.query.iter() {
+        if field != "page" && field != set.0 {
+            query.append_pair(field, value);
+        }
+    }
+    if !set.1.is_empty() {
+        query.append_pair(set.0, set.1);
+    }
+    let query = query.finish();
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+fn pagination(req: &WebRequest<'_>, path: &str, more: bool) -> Value {
+    let page = page(req);
+    if page == 1 && !more {
+        return json!({});
+    }
+    json!({
+        "links":[{"label":page,"active":true}],
+        "previous": (page>1).then(||link(req,path,("page",&(page-1).to_string()))),
+        "next": more.then(||link(req,path,("page",&(page+1).to_string())))
+    })
+}
+
+async fn entity_view(repo: &Repository, row: &Entity) -> Result<Value> {
+    let parent = if let Some(id) = row.book_id {
+        repo.audit_entity(EntityKey::new(id, EntityType::Book)).await?
+    } else {
+        None
+    };
+    Ok(wiki::entity_view(
+        row,
+        parent.as_ref().map_or("", |row| &row.slug),
+        false,
+    ))
+}
+
+async fn audit(req: &WebRequest<'_>) -> Result<Response> {
+    let actor = req.member()?;
+    let repo = &req.app.repo;
+    let path = "/settings/audit";
+    let query = |key| req.query.text(key);
+    let user = query("user").parse().unwrap_or_default();
+    let filters = AuditFilters {
+        event: query("event"),
+        user,
+        date_from: query("date_from"),
+        date_to: query("date_to"),
+        ip: query("ip"),
+        by_type: query("sort") == "type",
+        ascending: query("order") == "asc",
+        page: page(req),
+    };
+    let sort = if filters.by_type { "type" } else { "created_at" };
+    let order = if filters.ascending { "asc" } else { "desc" };
+    let (rows, more) = repo.audit_page(actor, filters).await?;
+    let filtered_user = repo.user(user).await?.map(|user| admin::user_view(&user, &[]));
+    let mut activity = Vec::with_capacity(rows.len());
+    for row in rows {
+        let loggable = if let (Some(id), Some(kind)) = (
+            row.loggable_id,
+            row.loggable_type
+                .as_ref()
+                .and_then(|kind| EntityType::try_from(kind.clone()).ok()),
+        ) {
+            match repo.audit_entity(EntityKey::new(id, kind)).await? {
+                Some(entity) => entity_view(repo, &entity).await?,
+                None => Value::Null,
+            }
+        } else {
+            Value::Null
+        };
+        let user = if let Ok(id) = u32::try_from(row.user_id)
+            && repo.audit_user_created_at(id).await? <= row.created_at
+        {
+            repo.user(id).await?.map(|user| admin::user_view(&user, &[]))
+        } else {
+            None
+        };
+        let when = row.created_at.map(|time| time.to_string());
+        activity.push(json!({
+            "id":row.id, "type":row.event, "ip":row.ip, "detail":row.detail,"user_id":row.user_id,
+            "created_at":when,"created_at_absolute":when,"user":user.map(|mut user|{user["created_at"]=json!(when);user}),
+            "loggable":loggable,"is_for_entity": row.event.starts_with("page_") || row.event.starts_with("chapter_")
+              || row.event.starts_with("book_") || row.event.starts_with("bookshelf_") || row.event=="commented_on" || row.event=="permissions_update"
+        }));
+    }
+    let types = ActivityType::all();
+    let urls: serde_json::Map<_, _> = types
+        .iter()
+        .map(|event| ((*event).to_owned(), json!(link(req, path, ("event", event)))))
+        .collect();
+    req.render("settings.audit", json!({
+        "activities":activity,"activities_pagination":pagination(req,path,more),
+        "filters":{"event":query("event"),"user":query("user"),"date_from":query("date_from"),"date_to":query("date_to"),"ip":query("ip")},
+        "filtered_user":filtered_user,"activity_types":types,"audit_filter_all_url":link(req,path,("event","")),"audit_filter_urls":urls,
+        "list_options":{"sort_control":{"type":"audit","sort":sort,"order":order,"use_query":true,"options":{"created_at":"Date","type":"Event"}}}
+    }))
+}
+
+fn webhook_view(hook: &Webhook, events: Vec<String>) -> Value {
+    let called = hook.last_called_at.map(|time| time.to_string());
+    let errored = hook.last_errored_at.map(|time| time.to_string());
+    json!({
+        "id":hook.id,"name":hook.name,"active":hook.active,"endpoint":hook.endpoint,
+        "url":format!("/settings/webhooks/{}",hook.id),"timeout":hook.timeout,"last_error":hook.last_error,
+        "last_called_at":called,"last_called_at_absolute":called,"last_called_at_relative":called,
+        "last_errored_at":errored,"last_errored_at_absolute":errored,"last_errored_at_relative":errored,
+        "tracked_events_count":events.len(),"events":events
+    })
+}
+
+async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
+    if !req.member()?.has(Permission::SettingsManage) {
+        return Err(forbidden());
+    }
+    let actor = req.member()?;
+    let repo = WebhookRepo::new(&req.app.repo);
+    let get = matches!(req.method, Method::GET | Method::HEAD);
+    let path = "/settings/webhooks";
+    let types = ActivityType::all();
+    match rest {
+        [] if get => {
+            let search = req.query.text("search").trim().to_lowercase();
+            let sort = match req.query.text("sort") {
+                "endpoint" => "endpoint",
+                "created_at" => "created_at",
+                "updated_at" => "updated_at",
+                "active" => "active",
+                _ => "name",
+            };
+            let descending = req.query.text("order") == "desc";
+            let mut rows = repo.list(actor).await?;
+            rows.retain(|row| {
+                row.name.to_lowercase().contains(&search) || row.endpoint.to_lowercase().contains(&search)
+            });
+            match sort {
+                "endpoint" => rows.sort_by(|a, b| a.endpoint.cmp(&b.endpoint)),
+                "created_at" => rows.sort_by_key(|row| row.created_at),
+                "updated_at" => rows.sort_by_key(|row| row.updated_at),
+                "active" => rows.sort_by_key(|row| row.active),
+                _ => {}
+            }
+            if descending {
+                rows.reverse();
+            }
+            let mut rows = rows.into_iter().skip((page(req) as usize - 1) * 20);
+            let mut hooks = Vec::new();
+            for hook in rows.by_ref().take(20) {
+                hooks.push(webhook_view(&hook, repo.events(actor, hook.id).await?));
+            }
+            req.render("settings.webhooks.index", json!({
+                "webhooks":hooks,"webhooks_pagination":pagination(req,path,rows.next().is_some()),
+                "list_options":{"search":search,"sort_control":{"type":"webhooks","sort":sort,"order":if descending {"desc"} else {"asc"},"use_query":true,
+                "options":{"name":"Name","endpoint":"Endpoint","created_at":"Created","updated_at":"Updated","active":"Status"}}}
+            }))
+        }
+        ["create"] if get => req.render(
+            "settings.webhooks.create",
+            json!({"activity_types":types,"model":{"timeout":3,"active":true}}),
+        ),
+        ["create"] if req.method == Method::POST => save_webhook(req, None).await,
+        [id] | [id, "delete"] => {
+            let id = id.parse().map_err(|_| missing())?;
+            if !get && rest.len() == 1 {
+                if req.method == Method::PUT {
+                    return save_webhook(req, Some(id)).await;
+                }
+                if req.method == Method::DELETE {
+                    repo.delete(actor, id).await?;
+                    return Ok(req.redirect(path));
+                }
+                return Err(method_not_allowed());
+            }
+            let webhook = repo.get(actor, id).await?;
+            let webhook = webhook_view(&webhook, repo.events(actor, id).await?);
+            let view = if rest.len() == 1 {
+                "settings.webhooks.edit"
+            } else {
+                "settings.webhooks.delete"
+            };
+            req.render(view, json!({"webhook":webhook,"activity_types":types}))
+        }
+        _ => Err(missing()),
+    }
+}
+
+async fn save_webhook(req: &mut WebRequest<'_>, id: Option<u32>) -> Result<Response> {
+    let repo = WebhookRepo::new(&req.app.repo);
+    let events: Vec<_> = req
+        .form
+        .0
+        .iter()
+        .filter_map(|(key, value)| {
+            (key.starts_with("events[") && key.ends_with(']')).then_some(value.as_str())
+        })
+        .collect();
+    let active = match req.form.get("active") {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => return Err(Failure::Invalid("Webhook active status is required")),
+    };
+    let timeout = req
+        .form
+        .text("timeout")
+        .parse()
+        .map_err(|_| Failure::Invalid("Webhook timeout must be between 1 and 600 seconds"))?;
+    let input = WebhookInput {
+        name: req.form.text("name"),
+        endpoint: req.form.text("endpoint"),
+        events: &events,
+        active,
+        timeout,
+    };
+    repo.save(req.member()?, id, input).await?;
+    Ok(req.redirect("/settings/webhooks"))
+}
+
+async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
+    let actor = req.member()?;
+    if !actor.has(Permission::ReceiveNotifications) {
+        return Err(forbidden());
+    }
+    let repo = &req.app.repo;
+    let path = "/my-account/notifications";
+    if req.method == Method::PUT {
+        let changes: Vec<_> = notifications::PREFERENCES
+            .iter()
+            .filter_map(|&pref| {
+                let field = format!("preferences[{pref}]");
+                req.form
+                    .get(&field)
+                    .is_some()
+                    .then(|| (pref, matches!(req.form.text(&field), "true" | "1")))
+            })
+            .collect();
+        SettingsRepo::new(repo)
+            .update_notification_preferences(actor, &changes)
+            .await?;
+        req.flash("success", "Notification preferences have been updated!");
+        return Ok(req.redirect(path));
+    }
+    let mut preferences = json!({});
+    for pref in notifications::PREFERENCES {
+        preferences[format!("notify_on_{}", pref.replace('-', "_"))] =
+            json!(notifications::preference(repo, actor.id(), pref).await?);
+    }
+    let mut watches = notifications::visible_watches(repo, actor)
+        .await?
+        .into_iter()
+        .skip((page(req) as usize - 1) * 20);
+    let mut projected = Vec::new();
+    for (row, level) in watches.by_ref().take(20) {
+        let name = match level {
+            0 => "ignore",
+            1 => "new",
+            2 => "updates",
+            _ => "comments",
+        };
+        projected
+            .push(json!({"watchable":entity_view(repo,&row).await?,"ignoring":level==0,"level_name":name}));
+    }
+    req.render(
+        "users.account.notifications",
+        json!({
+            "category":"notifications","preferences":preferences,"watches":projected,
+            "watches_pagination":pagination(req,path,watches.next().is_some())
+        }),
+    )
+}

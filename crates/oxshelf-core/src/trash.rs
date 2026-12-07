@@ -111,12 +111,13 @@ impl<'a> TrashCan<'a> {
             EntityType::Book => "book_delete",
             EntityType::Shelf => "bookshelf_delete",
         };
-        repo.record_activity(&mut tx, actor.id(), event, key, "").await?;
+        let activity = repo.record_activity(&mut tx, actor.id(), event, key, "").await?;
         for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
             repo.emit_entity_event(&mut tx, EntityEvent::SoftDeleted(entity.key))
                 .await?;
         }
         tx.commit().await?;
+        repo.notify_activity(&activity).await;
         u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))
     }
 
@@ -278,18 +279,19 @@ impl<'a> TrashCan<'a> {
         JointPermissionBuilder(repo)
             .rebuild(&mut tx, Some(key), None)
             .await?;
-        if event.is_none() {
-            repo.record_activity(&mut tx, actor.id(), ActivityType::RECYCLE_BIN_RESTORE, key, "")
-                .await?;
-        }
+        let event = match event {
+            Some(event) => event,
+            None => {
+                repo.record_activity(&mut tx, actor.id(), ActivityType::RECYCLE_BIN_RESTORE, key, "")
+                    .await?
+            }
+        };
         for entity in tree.iter().filter(|row| row.deleted_at.is_some()) {
             repo.emit_entity_event(&mut tx, EntityEvent::Restored(entity.key))
                 .await?;
         }
         tx.commit().await?;
-        if let Some(event) = event {
-            repo.notify_activity(&event).await;
-        }
+        repo.notify_activity(&event).await;
         Ok(tree.len())
     }
 
@@ -358,7 +360,18 @@ impl<'a> TrashCan<'a> {
             let mut tree = self.tree(&mut tx, deletion.key()).await?;
             count += self.destroy(&mut tx, &deletion, &mut tree).await?;
         }
+        let activity = self
+            .0
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::RECYCLE_BIN_EMPTY,
+                ActivityDetail::Text(String::new()),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.0.notify_activity(&activity).await;
         Ok(count)
     }
 

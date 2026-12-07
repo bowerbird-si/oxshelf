@@ -565,14 +565,14 @@ impl Repository {
                 None
             };
             let books = filtered.as_deref();
-            let key = match target {
+            let (key, activities) = match target {
                 CoveredContainer::CreateShelf | CoveredContainer::CreateBook => {
                     let kind = if matches!(target, CoveredContainer::CreateShelf) {
                         EntityType::Shelf
                     } else {
                         EntityType::Book
                     };
-                    let id = self
+                    let (id, activity) = self
                         .create_container_on(
                             &mut tx,
                             actor,
@@ -582,19 +582,20 @@ impl Repository {
                             (books, None),
                         )
                         .await?;
-                    EntityKey::new(id, kind)
+                    (EntityKey::new(id, kind), vec![activity])
                 }
                 CoveredContainer::Update(key) if matches!(key.kind, EntityType::Shelf | EntityType::Book) => {
-                    self.update_container_on(
-                        &mut tx,
-                        actor,
-                        key,
-                        ContainerWrite::Api(input),
-                        books,
-                        (None, None),
-                    )
-                    .await?;
-                    key
+                    let (_, activities) = self
+                        .update_container_on(
+                            &mut tx,
+                            actor,
+                            key,
+                            ContainerWrite::Api(input),
+                            books,
+                            (None, None),
+                        )
+                        .await?;
+                    (key, activities)
                 }
                 _ => return Err(DomainError::Invalid("expected a book or shelf")),
             };
@@ -607,6 +608,9 @@ impl Repository {
                 }
             };
             tx.commit().await?;
+            for activity in activities {
+                self.notify_activity(&activity).await;
+            }
             Ok((key, old))
         }
         .await;
