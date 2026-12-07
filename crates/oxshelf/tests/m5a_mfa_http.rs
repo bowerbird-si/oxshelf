@@ -1074,3 +1074,225 @@ async fn missing_app_key_fails_closed_on_mfa_routes_and_triggers_startup_warning
     })
     .await
 }
+
+/// Regression test for Finding #3: if an admin MFA reset invalidates a target user's pending
+/// session while a concurrent `/mfa/totp/verify` request is rotating that session, the rotated
+/// successor MUST NOT be persisted to disk and NO authenticated session cookie may be issued.
+#[tokio::test]
+async fn admin_mfa_reset_blocks_concurrent_rotating_session_persistence() -> Result {
+    use oxshelf_cache::SessionStore;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct InterceptingSessions {
+        inner: Arc<FileSessions>,
+        invalidate_on_rotate: Arc<Mutex<Option<String>>>,
+        did_invalidate: Arc<AtomicBool>,
+    }
+
+    impl SessionStore for InterceptingSessions {
+        fn read(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.inner.read(id)
+        }
+        fn write(&self, id: &str, payload: &[u8]) -> std::io::Result<()> {
+            self.inner.write(id, payload)
+        }
+        fn refresh(&self, id: &str) -> std::io::Result<bool> {
+            self.inner.refresh(id)
+        }
+        fn rotate(&self, old_id: &str, new_id: &str, payload: &[u8]) -> std::io::Result<bool> {
+            let should_invalidate = self
+                .invalidate_on_rotate
+                .lock()
+                .ok()
+                .and_then(|mut slot| {
+                    if slot.as_deref() == Some(old_id) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                })
+                .is_some();
+            if should_invalidate {
+                // Simulate admin `DELETE /settings/users/{id}/mfa` invalidating the target's
+                // predecessor session immediately before this rotating request commits.
+                let removed = self.inner.destroy_where(&|id, _| id == old_id)?;
+                assert_eq!(removed, 1);
+                self.did_invalidate.store(true, Ordering::SeqCst);
+            }
+            self.inner.rotate(old_id, new_id, payload)
+        }
+        fn destroy(&self, id: &str) -> std::io::Result<()> {
+            self.inner.destroy(id)
+        }
+        fn destroy_where(&self, predicate: &(dyn Fn(&str, &[u8]) -> bool + Sync)) -> std::io::Result<usize> {
+            self.inner.destroy_where(predicate)
+        }
+        fn gc(&self) -> std::io::Result<usize> {
+            self.inner.gc()
+        }
+    }
+
+    live(|f| async move {
+        let storage = tempfile::tempdir()?;
+        let inner_sessions = Arc::new(FileSessions::new(storage.path(), Duration::from_secs(3600)));
+        let invalidate_on_rotate: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let did_invalidate = Arc::new(AtomicBool::new(false));
+
+        let config = OxShelfConfig::from_pairs([
+            ("APP_URL", "https://wiki.example.test"),
+            ("APP_KEY", FIXTURE_KEY),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+            ("BCRYPT_ROUNDS", "4"),
+        ])?;
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        services.sessions = Box::new(InterceptingSessions {
+            inner: Arc::clone(&inner_sessions),
+            invalidate_on_rotate: Arc::clone(&invalidate_on_rotate),
+            did_invalidate: Arc::clone(&did_invalidate),
+        });
+
+        let users = f.table("users");
+        let hash = bcrypt::hash(ADMIN_PASS, 4)?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET email=?,password=?,email_confirmed=1 WHERE id=1"
+        )))
+        .bind(ADMIN_EMAIL)
+        .bind(hash)
+        .execute(&f.pool)
+        .await?;
+
+        let server = Server {
+            router: web_router(WebApp::new(config, f.repo.clone(), services, root)?),
+            storage,
+        };
+
+        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&cfg);
+        let admin_ctx = repo.user_context(1).await?;
+        let role = repo
+            .create_role(
+                &admin_ctx,
+                &RoleInput {
+                    name: "Readers",
+                    permissions: &[Permission::BookViewAll],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let victim = repo
+            .create_user(
+                &admin_ctx,
+                &UserInput {
+                    name: "Victim User",
+                    email: "victim@example.invalid",
+                    password: Some("victim-password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        MfaValueRepo::new(&f.repo)
+            .upsert_totp(Some(&key), victim.id, secret, None)
+            .await?;
+
+        // 1. Deterministic test: victim reaches `/mfa/verify` with pending session `pending_sid`.
+        let mut victim_client = server.client();
+        let (step1, _, _) = victim_client
+            .login_step1("victim@example.invalid", "victim-password")
+            .await?;
+        step1.status(302);
+        assert_eq!(step1.location()?, "/mfa/verify");
+        let pending_sid = victim_client.session_id()?.to_owned();
+        let v_page = victim_client.get("/mfa/verify").await?;
+        let v_csrf = v_page.token()?.to_owned();
+
+        // Arm invalidation so `pending_sid` is deleted just before `rotate()` commits the successor.
+        if let Ok(mut slot) = invalidate_on_rotate.lock() {
+            *slot = Some(pending_sid.clone());
+        }
+        let step_now = current_totp_step()?;
+        let valid_code = Google2Fa::new().oath_totp(secret, step_now)?;
+        let raced = victim_client
+            .post_form("/mfa/totp/verify", &v_csrf, None, &[("code", &valid_code)])
+            .await?;
+        assert!(did_invalidate.load(Ordering::SeqCst));
+        raced.status(302);
+        assert_eq!(
+            raced.location()?,
+            "/login",
+            "aborted rotation must redirect to /login, never /"
+        );
+
+        let set_cookie = raced
+            .headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("expected cookie-clearing Set-Cookie header")?;
+        assert!(
+            set_cookie.starts_with("oxshelf_session=;") && set_cookie.contains("Max-Age=0"),
+            "aborted rotation must clear cookie instead of issuing an authenticated ID: {set_cookie}"
+        );
+
+        // Zero session files remain on disk (neither `pending_sid` nor any rotated successor).
+        let session_files: Vec<_> = std::fs::read_dir(server.storage.path())?
+            .filter_map(std::result::Result::ok)
+            .filter(|e| {
+                let name = e.file_name();
+                name.to_str()
+                    .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            })
+            .collect();
+        assert!(
+            session_files.is_empty(),
+            "rotated successor session must NOT be persisted after predecessor invalidation"
+        );
+
+        let blocked = victim_client.get("/books").await?;
+        blocked.status(302);
+        assert_eq!(blocked.location()?, "/login");
+
+        // 2. Real concurrent HTTP race: `DELETE /settings/users/{id}/mfa` vs `POST /mfa/totp/verify`.
+        let mut admin_client = server.client();
+        admin_client
+            .login_step1(ADMIN_EMAIL, ADMIN_PASS)
+            .await?
+            .0
+            .status(302);
+        let admin_csrf = admin_client
+            .get(&format!("/settings/users/{}", victim.id))
+            .await?
+            .token()?
+            .to_owned();
+
+        let mut victim2 = server.client();
+        let (s1, _, _) = victim2
+            .login_step1("victim@example.invalid", "victim-password")
+            .await?;
+        s1.status(302);
+        let v2_csrf = victim2.get("/mfa/verify").await?.token()?.to_owned();
+        let next_code = Google2Fa::new().oath_totp(secret, step_now + 1)?;
+        let mfa_path = format!("/settings/users/{}/mfa", victim.id);
+
+        let verify_fields = [("code", next_code.as_str())];
+        let (verify_res, reset_res) = tokio::join!(
+            victim2.post_form("/mfa/totp/verify", &v2_csrf, None, &verify_fields),
+            admin_client.post_form(&mfa_path, &admin_csrf, Some("DELETE"), &[])
+        );
+        verify_res?.status(302);
+        reset_res?.status(302);
+
+        // Regardless of interleaving, victim2 MUST NOT have an authenticated session after reset.
+        let after = victim2.get("/books").await?;
+        after.status(302);
+        assert_eq!(after.location()?, "/login");
+        Ok(())
+    })
+    .await
+}

@@ -83,10 +83,12 @@ pub struct WebApp {
     locks: [tokio::sync::Mutex<()>; 64],
     session_io: Arc<tokio::sync::RwLock<()>>,
     next_gc: std::sync::Mutex<Instant>,
+    next_cache_gc: std::sync::Mutex<Instant>,
     auth_limits: std::sync::Mutex<auth::Limits>,
     mfa_limits: std::sync::Mutex<oxshelf_core::access::mfa::MfaVerificationLimiter>,
     api_limits: std::sync::Mutex<api::Limits>,
     export_limits: std::sync::Mutex<m4a_exports::WebLimits>,
+    saml2_acs_limiter: std::sync::Mutex<saml2::Saml2AcsLimiter>,
     reset_jobs: Arc<tokio::sync::Semaphore>,
     upload_limiter: UploadLimiter,
     job_pump: tokio::sync::Mutex<()>,
@@ -168,10 +170,12 @@ impl WebApp {
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             session_io: Default::default(),
             next_gc: std::sync::Mutex::new(Instant::now()),
+            next_cache_gc: std::sync::Mutex::new(Instant::now()),
             auth_limits: Default::default(),
             mfa_limits: Default::default(),
             api_limits: Default::default(),
             export_limits: Default::default(),
+            saml2_acs_limiter: std::sync::Mutex::new(saml2::Saml2AcsLimiter::default()),
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
             oidc_transport: None,
@@ -213,6 +217,18 @@ impl WebApp {
     ) -> Self {
         self.saml2_metadata_fetcher = Some(fetcher);
         self
+    }
+
+    /// Configures maximum concurrent outstanding SAML2 ACS handoff entry count and cumulative
+    /// byte budget (defaults to `SAML2_ACS_MAX_ENTRIES` and `SAML2_ACS_MAX_TOTAL_BYTES`).
+    pub fn with_saml2_acs_limits(mut self, max_entries: usize, max_bytes: usize) -> Self {
+        self.saml2_acs_limiter = std::sync::Mutex::new(saml2::Saml2AcsLimiter::new(max_entries, max_bytes));
+        self
+    }
+
+    /// Sweeps expired entries from the application cache without removing any live entry.
+    pub fn prune_expired_cache(&self) -> std::io::Result<usize> {
+        self.services.cache.prune_expired()
     }
 
     /// Runs one bounded batch of ready jobs, sharing the background pump's lock.
@@ -288,10 +304,33 @@ pub fn web_router(state: WebApp) -> Router {
                 if app.drain_jobs().await.is_err() {
                     eprintln!("OxShelf job queue could not be processed");
                 }
+                maybe_spawn_cache_gc(&app);
             }
         });
     }
     state.manual_queue_router()
+}
+
+fn maybe_spawn_cache_gc(app: &Arc<WebApp>) {
+    let cache_gc_due = app.next_cache_gc.lock().is_ok_and(|mut next| {
+        let now = Instant::now();
+        if now < *next {
+            return false;
+        }
+        *next = now + Duration::from_secs(60);
+        true
+    });
+    if cache_gc_due {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if app.services.cache.prune_expired().is_err() {
+                    eprintln!("OxShelf cache expiry cleanup failed");
+                }
+            })
+            .await;
+        });
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -936,6 +975,7 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
             .await;
         });
     }
+    maybe_spawn_cache_gc(&app);
     let ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1195,36 +1235,80 @@ async fn dynamic(
     } else {
         old_id.unwrap_or_default().to_owned()
     };
-    if req.rotate
-        && let Some(previous) = old_id
-        && app.services.sessions.destroy(previous).is_err()
-    {
+    let Ok(serialized) = serde_json::to_vec(&req.session) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    // A session destroyed while this request was in flight (for example by an admin MFA
-    // reset invalidating the target's sessions, or by GC) must not be written back.
-    // `session_io` serializes this check and write against `destroy_where` and GC.
-    if !replace {
+    };
+    // Rotating an existing session must verify under `session_io` (and `SessionStore::rotate`'s
+    // own lock) that the predecessor session is still live before persisting the successor. If an
+    // admin MFA reset or GC invalidated the predecessor concurrently, discard the successor and
+    // never issue an authenticated cookie.
+    if !fresh && req.rotate {
+        let Some(previous) = old_id else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match app.services.sessions.rotate(previous, &id, &serialized) {
+            Ok(true) => {}
+            Ok(false) => {
+                let mut aborted = if req.session.user_id.is_some() || req.session.mfa.pending_login.is_some()
+                {
+                    if ajax {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"message": "Unauthenticated"})),
+                        )
+                            .into_response()
+                    } else {
+                        redirect(&app.location("/login"))
+                    }
+                } else {
+                    response
+                };
+                clear_session_cookie(&mut aborted, app);
+                return aborted;
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else if !replace {
+        // A session destroyed while this request was in flight (for example by an admin MFA
+        // reset invalidating the target's sessions, or by GC) must not be written back.
+        // `session_io` serializes this check and write against `destroy_where` and GC.
         match app.services.sessions.refresh(&id) {
             Ok(true) => {}
             Ok(false) => return response,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
-    }
-    if serde_json::to_vec(&req.session).map_or(true, |s| app.services.sessions.write(&id, &s).is_err()) {
+        if app.services.sessions.write(&id, &serialized).is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    } else if app.services.sessions.write(&id, &serialized).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     if replace {
-        let scope = if app.mount().is_empty() { "/" } else { app.mount() };
-        let secure = if app.secure { "; Secure" } else { "" };
-        if let Ok(value) = HeaderValue::from_str(&format!(
-            "{}={id}; Path={scope}; HttpOnly; SameSite=Lax{secure}",
-            app.cookie_name()
-        )) {
-            response.headers_mut().insert(header::SET_COOKIE, value);
-        }
+        set_session_cookie(&mut response, app, &id);
     }
     response
+}
+
+fn set_session_cookie(response: &mut Response, app: &WebApp, id: &str) {
+    let scope = if app.mount().is_empty() { "/" } else { app.mount() };
+    let secure = if app.secure { "; Secure" } else { "" };
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "{}={id}; Path={scope}; HttpOnly; SameSite=Lax{secure}",
+        app.cookie_name()
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+}
+
+fn clear_session_cookie(response: &mut Response, app: &WebApp) {
+    let scope = if app.mount().is_empty() { "/" } else { app.mount() };
+    let secure = if app.secure { "; Secure" } else { "" };
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "{}=; Path={scope}; HttpOnly; SameSite=Lax{secure}; Max-Age=0",
+        app.cookie_name()
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
 }
 
 async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Response> {

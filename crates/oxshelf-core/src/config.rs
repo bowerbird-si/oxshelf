@@ -370,6 +370,14 @@ impl OxShelfConfig {
             None => None,
         };
         let ldap = LdapConfig::parse(get)?;
+        if auth_method == AuthMethod::Ldap
+            && let Some(ref server) = ldap.server
+        {
+            let is_ldaps = server.starts_with("ldaps://");
+            if (!is_ldaps && !ldap.start_tls) || (is_ldaps && ldap.start_tls) {
+                return Err(ConfigError::Invalid("LDAP_START_TLS"));
+            }
+        }
         let saml2 = Saml2Config::parse(get)?;
         let oidc = OidcConfig::parse(get)?;
         let social = SocialConfig::parse(get, &app_url)?;
@@ -1054,7 +1062,7 @@ mod m5_tests {
         assert_eq!(cfg.ldap().group_attribute, "memberOf");
         assert!(!cfg.ldap().user_to_groups);
         assert!(!cfg.ldap().remove_from_groups);
-        assert!(!cfg.ldap().start_tls);
+        assert!(cfg.ldap().start_tls);
 
         assert_eq!(cfg.saml2().name, "SSO");
         assert_eq!(cfg.saml2().email_attribute, "email");
@@ -1380,13 +1388,55 @@ mod m5_tests {
                 "expected ConfigError::Invalid({key:?}) for value {value:?}, got {result:?}"
             );
         }
-        // SAML2_AUTOLOAD_METADATA requires SAML2_IDP_ENTITYID to be an HTTP(S) URL if set.
-        assert!(matches!(
-            OxShelfConfig::from_pairs([
-                ("SAML2_AUTOLOAD_METADATA", "true"),
-                ("SAML2_IDP_ENTITYID", "urn:not-a-url"),
-            ]),
-            Err(ConfigError::Invalid("SAML2_IDP_ENTITYID"))
-        ));
+        // SAML2_AUTOLOAD_METADATA requires SAML2_IDP_ENTITYID to be an https:// URL if set.
+        for bad_metadata_url in [
+            "urn:not-a-url",
+            "http://idp.example.test/metadata.xml",
+            "http://127.0.0.1:8080/metadata.xml",
+        ] {
+            assert!(
+                matches!(
+                    OxShelfConfig::from_pairs([
+                        ("SAML2_AUTOLOAD_METADATA", "true"),
+                        ("SAML2_IDP_ENTITYID", bad_metadata_url),
+                    ]),
+                    Err(ConfigError::Invalid("SAML2_IDP_ENTITYID"))
+                ),
+                "expected SAML2_IDP_ENTITYID rejection for {bad_metadata_url}"
+            );
+        }
+
+        // AUTH_METHOD=ldap rejects plaintext ldap:// with LDAP_START_TLS=false and conflicting ldaps:// + StartTLS.
+        for pairs in [
+            [
+                ("AUTH_METHOD", "ldap"),
+                ("LDAP_SERVER", "ldap://dir.example.test:389"),
+                ("LDAP_START_TLS", "false"),
+            ],
+            [
+                ("AUTH_METHOD", "ldap"),
+                ("LDAP_SERVER", "dir.example.test"),
+                ("LDAP_START_TLS", "false"),
+            ],
+            [
+                ("AUTH_METHOD", "ldap"),
+                ("LDAP_SERVER", "ldaps://dir.example.test:636"),
+                ("LDAP_START_TLS", "true"),
+            ],
+        ] {
+            assert!(
+                matches!(
+                    OxShelfConfig::from_pairs(pairs),
+                    Err(ConfigError::Invalid("LDAP_START_TLS"))
+                ),
+                "expected LDAP_START_TLS rejection for {pairs:?}"
+            );
+        }
+        // ldaps:// without explicit LDAP_START_TLS works seamlessly with implicit LDAPS.
+        let ldaps_default = OxShelfConfig::from_pairs([
+            ("AUTH_METHOD", "ldap"),
+            ("LDAP_SERVER", "ldaps://dir.example.test:636"),
+        ]);
+        assert!(matches!(ldaps_default, Ok(ref cfg) if !cfg.ldap().start_tls));
     }
 }

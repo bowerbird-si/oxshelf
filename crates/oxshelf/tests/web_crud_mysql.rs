@@ -2071,3 +2071,257 @@ async fn revision_metadata_paginates_and_delete_requires_delete_grant() -> Resul
     })
     .await
 }
+
+/// Regression test for Finding #8: admin user create and update forms wire `external_auth_id`
+/// end-to-end (create, edit, exact-byte duplicate rejection, blank rejection, deliberate clear,
+/// and admin-guard enforcement).
+#[tokio::test]
+async fn admin_user_form_wires_external_auth_id_create_update_clear_and_uniqueness() -> Result {
+    live(|f| async move {
+        let mut admin = Browser::new(&f, "").await?;
+        admin.login("").await?;
+
+        // 1. Create user A with external_auth_id via POST /settings/users/create.
+        let create_form = admin.get("/settings/users/create").await?;
+        create_form.status(200);
+        let created_a = admin
+            .form(
+                "/settings/users/create",
+                &create_form,
+                None,
+                &[
+                    ("name", "External Alpha"),
+                    ("email", "alpha@example.test"),
+                    ("external_auth_id", "sso-alpha"),
+                    ("password", "alpha-password"),
+                    ("password-confirm", "alpha-password"),
+                    ("send_invite", "false"),
+                ],
+            )
+            .await?;
+        created_a.status(302);
+        assert_eq!(created_a.location()?, "/settings/users");
+        let user_a = f
+            .repo
+            .user_by_slug("external-alpha")
+            .await?
+            .ok_or("missing user A")?;
+        assert_eq!(user_a.external_auth_id, "sso-alpha");
+
+        // Edit page displays persisted external_auth_id.
+        let path_a = format!("/settings/users/{}", user_a.id);
+        let edit_a = admin.get(&path_a).await?;
+        edit_a.status(200);
+        assert!(
+            edit_a.text.contains("value=\"sso-alpha\""),
+            "edit form must render persisted external_auth_id"
+        );
+
+        // 2. Update user A's external_auth_id via PUT /settings/users/{id}.
+        let updated_a = admin
+            .form(
+                &path_a,
+                &edit_a,
+                Some("PUT"),
+                &[
+                    ("name", "External Alpha"),
+                    ("email", "alpha@example.test"),
+                    ("external_auth_id", "sso-beta"),
+                ],
+            )
+            .await?;
+        updated_a.status(302);
+        assert_eq!(updated_a.location()?, "/settings/users");
+        let user_a = f.repo.user(user_a.id).await?.ok_or("missing user A")?;
+        assert_eq!(user_a.external_auth_id, "sso-beta");
+
+        // 3. Creating user B with duplicate external_auth_id fails with validation error back on form.
+        let create_dup_form = admin.get("/settings/users/create").await?;
+        let dup_create = admin
+            .form(
+                "/settings/users/create",
+                &create_dup_form,
+                None,
+                &[
+                    ("name", "External Beta"),
+                    ("email", "beta@example.test"),
+                    ("external_auth_id", "sso-beta"),
+                    ("password", "beta-password"),
+                    ("password-confirm", "beta-password"),
+                    ("send_invite", "false"),
+                ],
+            )
+            .await?;
+        dup_create.status(302);
+        assert_eq!(dup_create.location()?, "/settings/users/create");
+        let dup_page = admin.get("/settings/users/create").await?;
+        assert!(dup_page.text.contains("external_auth_id is already in use"));
+        assert!(f.repo.user_by_slug("external-beta").await?.is_none());
+
+        // 4. Trailing-space external_auth_id ("sso-beta ") is distinct from "sso-beta".
+        let created_b = admin
+            .form(
+                "/settings/users/create",
+                &dup_page,
+                None,
+                &[
+                    ("name", "External Beta"),
+                    ("email", "beta@example.test"),
+                    ("external_auth_id", "sso-beta "),
+                    ("password", "beta-password"),
+                    ("password-confirm", "beta-password"),
+                    ("send_invite", "false"),
+                ],
+            )
+            .await?;
+        created_b.status(302);
+        assert_eq!(created_b.location()?, "/settings/users");
+        let user_b = f
+            .repo
+            .user_by_slug("external-beta")
+            .await?
+            .ok_or("missing user B")?;
+        assert_eq!(user_b.external_auth_id, "sso-beta ");
+
+        // 5. Updating user B to duplicate "sso-beta" or whitespace-only "   " is rejected.
+        let path_b = format!("/settings/users/{}", user_b.id);
+        let edit_b = admin.get(&path_b).await?;
+        let dup_update = admin
+            .form(
+                &path_b,
+                &edit_b,
+                Some("PUT"),
+                &[
+                    ("name", "External Beta"),
+                    ("email", "beta@example.test"),
+                    ("external_auth_id", "sso-beta"),
+                ],
+            )
+            .await?;
+        dup_update.status(302);
+        assert_eq!(dup_update.location()?, path_b);
+        let err_b = admin.get(&path_b).await?;
+        assert!(err_b.text.contains("external_auth_id is already in use"));
+        assert_eq!(
+            f.repo
+                .user(user_b.id)
+                .await?
+                .ok_or("missing user B")?
+                .external_auth_id,
+            "sso-beta "
+        );
+
+        let ws_update = admin
+            .form(
+                &path_b,
+                &err_b,
+                Some("PUT"),
+                &[
+                    ("name", "External Beta"),
+                    ("email", "beta@example.test"),
+                    ("external_auth_id", "   "),
+                ],
+            )
+            .await?;
+        ws_update.status(302);
+        assert_eq!(ws_update.location()?, path_b);
+        let ws_page = admin.get(&path_b).await?;
+        assert!(ws_page.text.contains("external_auth_id cannot be blank"));
+
+        // 6. Deliberately clearing user A's external_auth_id to "" removes the binding cleanly,
+        //    freeing "sso-beta" to be assigned to user B.
+        let edit_a2 = admin.get(&path_a).await?;
+        let cleared_a = admin
+            .form(
+                &path_a,
+                &edit_a2,
+                Some("PUT"),
+                &[
+                    ("name", "External Alpha"),
+                    ("email", "alpha@example.test"),
+                    ("external_auth_id", ""),
+                ],
+            )
+            .await?;
+        cleared_a.status(302);
+        assert_eq!(cleared_a.location()?, "/settings/users");
+        assert_eq!(
+            f.repo
+                .user(user_a.id)
+                .await?
+                .ok_or("missing user A")?
+                .external_auth_id,
+            ""
+        );
+
+        let edit_b2 = admin.get(&path_b).await?;
+        let reassigned_b = admin
+            .form(
+                &path_b,
+                &edit_b2,
+                Some("PUT"),
+                &[
+                    ("name", "External Beta"),
+                    ("email", "beta@example.test"),
+                    ("external_auth_id", "sso-beta"),
+                ],
+            )
+            .await?;
+        reassigned_b.status(302);
+        assert_eq!(reassigned_b.location()?, "/settings/users");
+        assert_eq!(
+            f.repo
+                .user(user_b.id)
+                .await?
+                .ok_or("missing user B")?
+                .external_auth_id,
+            "sso-beta"
+        );
+
+        // 7. Admin guard preserved: non-admin with users-manage cannot modify system admin's external_auth_id.
+        let admin_ctx = f.repo.user_context(1).await?;
+        let mgr_role = f
+            .repo
+            .create_role(
+                &admin_ctx,
+                &RoleInput {
+                    name: "User Managers",
+                    permissions: &[Permission::UsersManage],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let mgr_user = f
+            .repo
+            .create_user(
+                &admin_ctx,
+                &oxshelf_core::users::UserInput {
+                    name: "Manager One",
+                    email: "mgr1@example.test",
+                    password: Some(PASSWORD),
+                    role_ids: &[mgr_role.id],
+                },
+            )
+            .await?;
+        let _ = mgr_user;
+        let mut manager = Browser::new(&f, "").await?;
+        manager.login_as("", "mgr1@example.test", PASSWORD).await?;
+        let mgr_edit = manager.get("/settings/users/1").await?;
+        let forbidden = manager
+            .form(
+                "/settings/users/1",
+                &mgr_edit,
+                Some("PUT"),
+                &[
+                    ("name", "Admin"),
+                    ("email", EMAIL),
+                    ("external_auth_id", "hijacked-admin-id"),
+                ],
+            )
+            .await?;
+        forbidden.status(403);
+        assert_eq!(f.repo.user(1).await?.ok_or("missing admin")?.external_auth_id, "");
+        Ok(())
+    })
+    .await
+}

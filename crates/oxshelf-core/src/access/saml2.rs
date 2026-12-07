@@ -39,6 +39,12 @@ pub const SAML2_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum byte size accepted for a Base64-encoded `SAMLResponse` form parameter (256 KiB).
 pub const SAML2_MAX_ACS_PAYLOAD_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
 
+/// Maximum number of concurrent unconsumed `saml2_acs:` handoff entries allowed in cache.
+pub const SAML2_ACS_MAX_ENTRIES: usize = 1024;
+
+/// Maximum cumulative byte size across all outstanding `saml2_acs:` handoff entries (16 MiB).
+pub const SAML2_ACS_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 /// Length of the CSPRNG ACS handoff identifier (`[A-Za-z0-9]{16}`).
 pub const SAML2_ACS_ID_LEN: usize = 16;
 
@@ -48,7 +54,7 @@ const SAML2_ACS_HKDF_INFO: &[u8] = b"oxshelf saml2_acs v1";
 pub type Saml2MetadataFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, SsrError>> + Send + 'a>>;
 
 /// Pluggable metadata fetcher for `SAML2_AUTOLOAD_METADATA` (code-level test injection only;
-/// production always uses DNS-pinned [`SsrUrlValidator::get_bytes`]).
+/// production always uses DNS-pinned HTTPS-only [`SsrUrlValidator::get_bytes_https_only`]).
 pub trait Saml2MetadataFetcher: Send + Sync {
     /// Fetches raw IdP metadata XML bytes from `url`.
     fn fetch<'a>(&'a self, url: &'a str) -> Saml2MetadataFuture<'a>;
@@ -145,20 +151,30 @@ pub fn parse_idp_metadata_bytes(bytes: &[u8]) -> Result<IdpMetadata, Saml2Error>
     parse_idp_metadata_with_options(xml, &options)
 }
 
-/// Fetches raw SAML2 IdP metadata XML bytes via DNS-pinned [`SsrUrlValidator::get_bytes`]
-/// (1 MiB cap, 5 s timeout, at most 2 validated redirects) or an injected test fetcher.
+/// Fetches raw SAML2 IdP metadata XML bytes via DNS-pinned HTTPS-only
+/// [`SsrUrlValidator::get_bytes_https_only`] (1 MiB cap, 5 s timeout, at most 2 validated
+/// `https://` redirects) or an injected test fetcher.
+///
+/// Always rejects non-`https://` initial URLs before any network or fetcher call.
 pub async fn fetch_idp_metadata_bytes(
     url: &str,
     validator: &SsrUrlValidator,
     custom_fetcher: Option<&dyn Saml2MetadataFetcher>,
 ) -> Result<Vec<u8>, Saml2Error> {
+    let parsed = Url::parse(url.trim())
+        .map_err(|_| Saml2Error::InvalidMetadata("SAML2 metadata URL is invalid".to_owned()))?;
+    if parsed.scheme() != "https" || parsed.host().is_none() {
+        return Err(Saml2Error::InvalidMetadata(
+            "SAML2_AUTOLOAD_METADATA requires an https:// URL".to_owned(),
+        ));
+    }
     let bytes = match custom_fetcher {
         Some(fetcher) => fetcher
             .fetch(url)
             .await
             .map_err(|err| Saml2Error::InvalidMetadata(format!("metadata fetch failed: {err}")))?,
         None => validator
-            .get_bytes(url, SAML2_METADATA_MAX_BYTES as u64, SAML2_METADATA_TIMEOUT, 2)
+            .get_bytes_https_only(url, SAML2_METADATA_MAX_BYTES as u64, SAML2_METADATA_TIMEOUT, 2)
             .await
             .map_err(|err| Saml2Error::InvalidMetadata(format!("metadata fetch failed: {err}")))?,
     };
@@ -869,6 +885,74 @@ mod tests {
         assert!(validate_sls_relay_state("//evil.example/kb", &cfg).is_err());
         assert!(validate_sls_relay_state("javascript:alert(1)", &cfg).is_err());
         assert!(validate_sls_relay_state("/outside", &cfg).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_idp_metadata_bytes_rejects_http_before_network_or_fetcher()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+
+        struct CountingFetcher(Arc<AtomicUsize>);
+        impl Saml2MetadataFetcher for CountingFetcher {
+            fn fetch<'a>(&'a self, _url: &'a str) -> Saml2MetadataFuture<'a> {
+                let hits = Arc::clone(&self.0);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Ok(b"<EntityDescriptor/>".to_vec())
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let tcp_hits = Arc::new(AtomicUsize::new(0));
+        let tcp_hits_task = Arc::clone(&tcp_hits);
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tcp_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let validator = SsrUrlValidator::new("*", true);
+        let http_url = format!("http://127.0.0.1:{port}/metadata.xml");
+        assert!(matches!(
+            fetch_idp_metadata_bytes(&http_url, &validator, None).await,
+            Err(Saml2Error::InvalidMetadata(_))
+        ));
+        assert_eq!(
+            tcp_hits.load(Ordering::SeqCst),
+            0,
+            "http:// metadata URL must fail before any TCP connect"
+        );
+
+        let fetcher_hits = Arc::new(AtomicUsize::new(0));
+        let fetcher = CountingFetcher(Arc::clone(&fetcher_hits));
+        assert!(matches!(
+            fetch_idp_metadata_bytes(&http_url, &validator, Some(&fetcher)).await,
+            Err(Saml2Error::InvalidMetadata(_))
+        ));
+        assert_eq!(
+            fetcher_hits.load(Ordering::SeqCst),
+            0,
+            "http:// metadata URL must fail before invoking custom fetcher"
+        );
+
+        // https:// still works through the injected test fetcher.
+        let ok = fetch_idp_metadata_bytes(
+            "https://idp.example.test/metadata.xml",
+            &validator,
+            Some(&fetcher),
+        )
+        .await?;
+        assert_eq!(ok, b"<EntityDescriptor/>");
+        assert_eq!(fetcher_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
         Ok(())
     }
 }

@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     net::IpAddr,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use aes_gcm::{
@@ -388,17 +388,19 @@ impl<'a> AppKeyEncrypter<'a> {
         Ok(format!("{OXSHELF_MFA_V1_PREFIX}{encoded}"))
     }
 
-    /// Encrypts backup codes in OxShelf's forward-only v1 AES-256-GCM envelope.
+    /// Encrypts backup codes in OxShelf's forward-only v1 AES-256-GCM envelope, deduplicating
+    /// entries so newly written v1 payloads never retain duplicate backup codes.
     pub fn encrypt_backup_codes_v1(
         &self,
         user_id: u32,
         record: &BackupCodesRecord,
     ) -> Result<String, MfaError> {
         validate_backup_codes(record.codes())?;
+        let deduped = BackupCodesRecord::new(BackupCodeService::deduplicate(record.codes()))?;
         let json = Zeroizing::new(
             serde_json::to_vec(&OxShelfBackupCodesV1Ref {
                 v: 1,
-                codes: record.codes(),
+                codes: deduped.codes(),
             })
             .map_err(|_| MfaError::InvalidEnvelope)?,
         );
@@ -785,11 +787,47 @@ impl BackupCodeService {
         Self::find_matching_index(input_code, codes).is_some()
     }
 
-    /// Removes the matching code from `codes`, returning the updated set if found.
+    /// Deduplicates a slice of backup codes preserving first-occurrence order using constant-time
+    /// equality checks.
+    pub fn deduplicate(codes: &[String]) -> Vec<String> {
+        let mut unique: Vec<String> = Vec::with_capacity(codes.len());
+        for candidate in codes {
+            let mut seen = Choice::from(0);
+            for existing in &unique {
+                seen |= candidate.as_bytes().ct_eq(existing.as_bytes());
+            }
+            if !bool::from(seen) {
+                unique.push(candidate.clone());
+            }
+        }
+        unique
+    }
+
+    /// Removes EVERY copy of the matching code from `codes` after comparing against all entries
+    /// in constant time without short-circuiting, returning the updated set if at least one entry
+    /// matched.
+    ///
+    /// Removing all matching copies ensures legacy BookStack backup-code lists containing
+    /// duplicate strings cannot be spent more than once.
     pub fn remove_input_code(input_code: &str, codes: &[String]) -> Option<Vec<String>> {
-        let idx = Self::find_matching_index(input_code, codes)?;
-        let mut remaining = codes.to_vec();
-        remaining.remove(idx).zeroize();
+        let clean = Zeroizing::new(Self::clean_input_code(input_code));
+        let clean_bytes = clean.as_bytes();
+        let mut matches = Vec::with_capacity(codes.len());
+        let mut found = Choice::from(0);
+        for candidate in codes {
+            let is_match = clean_bytes.ct_eq(candidate.as_bytes());
+            found |= is_match;
+            matches.push(bool::from(is_match));
+        }
+        if !bool::from(found) {
+            return None;
+        }
+        let mut remaining = Vec::with_capacity(codes.len());
+        for (candidate, is_match) in codes.iter().zip(matches) {
+            if !is_match {
+                remaining.push(candidate.clone());
+            }
+        }
         Some(remaining)
     }
 
@@ -823,7 +861,7 @@ impl<'a> MfaValueRepo<'a> {
         self.upsert_raw(user_id, MfaMethod::Totp, &ciphertext).await
     }
 
-    /// Upserts a user's backup-code set in OxShelf v1 format.
+    /// Upserts a user's backup-code set in OxShelf v1 format, deduplicating any repeated entries.
     pub async fn upsert_backup_codes(
         &self,
         app_key: Option<&AppKey>,
@@ -831,7 +869,8 @@ impl<'a> MfaValueRepo<'a> {
         codes: &[String],
     ) -> Result<(), MfaError> {
         let key = app_key.ok_or(MfaError::EncryptionUnavailable)?;
-        let record = BackupCodesRecord::new(codes.to_vec())?;
+        validate_backup_codes(codes)?;
+        let record = BackupCodesRecord::new(BackupCodeService::deduplicate(codes))?;
         let ciphertext = AppKeyEncrypter::new(key).encrypt_backup_codes_v1(user_id, &record)?;
         self.upsert_raw(user_id, MfaMethod::BackupCodes, &ciphertext)
             .await
@@ -918,16 +957,34 @@ impl<'a> MfaValueRepo<'a> {
         .await?)
     }
 
-    /// Atomically advances the TOTP replay counter (`last_step`) inside a `FOR UPDATE`
-    /// transaction with compare-and-swap, upgrading legacy BookStack rows to OxShelf v1.
+    /// Atomically verifies `code` against the user's `FOR UPDATE`-locked TOTP enrollment and
+    /// advances its replay counter (`last_step`) inside the same transaction, upgrading legacy
+    /// BookStack rows to OxShelf v1.
     ///
-    /// Returns `Ok(true)` when `new_step` is strictly greater than any recorded `last_step`
-    /// and the row was updated; `Ok(false)` when no TOTP row exists or `new_step` is a replay.
-    pub async fn advance_totp_step(
+    /// Verifying inside the locked transaction eliminates TOCTOU races where a concurrent TOTP
+    /// secret replacement could otherwise accept a code generated for the previous secret.
+    pub async fn verify_and_consume_totp(
         &self,
         app_key: Option<&AppKey>,
         user_id: u32,
-        new_step: u64,
+        code: &str,
+    ) -> Result<bool, MfaError> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.verify_and_consume_totp_at(app_key, user_id, code, now_secs)
+            .await
+    }
+
+    /// Deterministic version of [`Self::verify_and_consume_totp`] evaluated at an explicit Unix
+    /// timestamp `unix_secs`.
+    pub async fn verify_and_consume_totp_at(
+        &self,
+        app_key: Option<&AppKey>,
+        user_id: u32,
+        code: &str,
+        unix_secs: u64,
     ) -> Result<bool, MfaError> {
         let key = app_key.ok_or(MfaError::EncryptionUnavailable)?;
         let encrypter = AppKeyEncrypter::new(key);
@@ -944,10 +1001,12 @@ impl<'a> MfaValueRepo<'a> {
             return Ok(false);
         };
         let (record, _format) = encrypter.decrypt_totp(user_id, &original)?;
-        if record.last_step.is_some_and(|prev| new_step <= prev) {
+        let Some(matched_step) =
+            TotpService::verify_code_newer_at(record.secret(), code, record.last_step, unix_secs)?
+        else {
             return Ok(false);
-        }
-        let updated_record = TotpRecord::new(record.secret(), Some(new_step))?;
+        };
+        let updated_record = TotpRecord::new(record.secret(), Some(matched_step))?;
         let updated_value = encrypter.encrypt_totp_v1(user_id, &updated_record)?;
         let res = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET value=?, updated_at=NOW() WHERE id=? AND value=?"
@@ -964,8 +1023,9 @@ impl<'a> MfaValueRepo<'a> {
         Ok(true)
     }
 
-    /// Atomically verifies and removes a single-use backup code inside a `SELECT ... FOR UPDATE`
-    /// transaction with compare-and-swap, upgrading legacy BookStack rows to OxShelf v1.
+    /// Atomically verifies and removes ALL matching copies of a single-use backup code inside a
+    /// `SELECT ... FOR UPDATE` transaction with compare-and-swap, deduplicating any remaining
+    /// legacy duplicates and upgrading legacy BookStack rows to OxShelf v1.
     ///
     /// Returns `Ok(Some(remaining_count))` on a valid spend, or `Ok(None)` when the code
     /// does not match or no backup-codes row exists.
@@ -990,11 +1050,13 @@ impl<'a> MfaValueRepo<'a> {
             return Ok(None);
         };
         let (record, _format) = encrypter.decrypt_backup_codes(user_id, &original)?;
-        let Some(remaining) = BackupCodeService::remove_input_code(input_code, record.codes()) else {
+        let Some(mut remaining) = BackupCodeService::remove_input_code(input_code, record.codes()) else {
             return Ok(None);
         };
-        let remaining_count = remaining.len();
-        let updated_record = BackupCodesRecord::new(remaining)?;
+        let deduped = BackupCodeService::deduplicate(&remaining);
+        zeroize_codes(&mut remaining);
+        let remaining_count = deduped.len();
+        let updated_record = BackupCodesRecord::new(deduped)?;
         let updated_value = encrypter.encrypt_backup_codes_v1(user_id, &updated_record)?;
         let res = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET value=?, updated_at=NOW() WHERE id=? AND value=?"
@@ -1678,20 +1740,35 @@ mod tests {
         assert_eq!(reduced.as_ref().map(Vec::len), Some(15));
 
         // Legacy BookStack sets can hold duplicates (uniqueness was checked before lowercasing):
-        // the first match is selected and only one copy is spent, like `array_search`.
-        let dupes: Vec<String> = ["aaaaa-11111", "bbbbb-22222", "bbbbb-22222"]
-            .map(String::from)
-            .to_vec();
+        // spending a duplicated code removes EVERY matching copy atomically so it cannot be
+        // spent more than once.
+        let dupes: Vec<String> = [
+            "aaaaa-11111",
+            "bbbbb-22222",
+            "ccccc-33333",
+            "bbbbb-22222",
+            "bbbbb-22222",
+        ]
+        .map(String::from)
+        .to_vec();
         assert_eq!(
             BackupCodeService::find_matching_index("BBBBB 22222", &dupes),
             Some(1)
         );
         assert_eq!(
-            BackupCodeService::remove_input_code("bbbbb-22222", &dupes),
-            Some(vec!["aaaaa-11111".to_owned(), "bbbbb-22222".to_owned()])
+            BackupCodeService::remove_input_code("BBBBB 22222", &dupes),
+            Some(vec!["aaaaa-11111".to_owned(), "ccccc-33333".to_owned()])
         );
         assert_eq!(
-            BackupCodeService::find_matching_index("ccccc-33333", &dupes),
+            BackupCodeService::deduplicate(&dupes),
+            vec![
+                "aaaaa-11111".to_owned(),
+                "bbbbb-22222".to_owned(),
+                "ccccc-33333".to_owned(),
+            ]
+        );
+        assert_eq!(
+            BackupCodeService::find_matching_index("ddddd-44444", &dupes),
             None
         );
         assert!(!BackupCodeService::should_warn_low_codes(5));

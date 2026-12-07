@@ -2,7 +2,7 @@ use super::*;
 use laravel_rust_ldap_core::LdapError;
 use oxshelf_core::{
     access::{
-        AccessError, ExternalRegistrationInput, LoginService, RegistrationService,
+        AccessError, LoginService, RegistrationService,
         group_sync::GroupSyncService,
         ldap::{
             LDAP_MAX_THUMBNAIL_BYTES, LdapService, build_ldap_client, build_user_details_dump,
@@ -115,89 +115,111 @@ pub(super) async fn login(req: &mut WebRequest<'_>) -> Result<Response> {
             .into_response());
     }
 
-    // Match strictly on `external_auth_id = uid` (`utf8mb4_bin`); never auto-link by email.
+    // Match strictly on exact-byte `external_auth_id = uid`; never auto-link by email.
     let reg_service = RegistrationService::new(&req.app.repo);
-    let (user, confirmation_sent) =
-        if let Some(existing) = reg_service.find_by_external_auth_id(&details.uid).await? {
-            (existing, false)
-        } else {
-            let email = details
-                .email
-                .as_deref()
-                .filter(|e| !e.is_empty())
-                .or_else(|| (!form_email.is_empty()).then_some(form_email.as_str()));
+    let existing = match reg_service.find_by_external_auth_id(&details.uid).await {
+        Ok(existing) => existing,
+        Err(AccessError::AmbiguousExternalAuthId | AccessError::ExternalAuthIdInUse) => {
+            log::warn!("LDAP login rejected due to ambiguous or conflicting external_auth_id");
+            return Ok(flash_ldap_error(
+                req,
+                &LdapError::Configuration("ambiguous external_auth_id".to_owned()),
+                anonymous,
+            ));
+        }
+        Err(AccessError::GuestLoginNotAllowed) => return Err(forbidden()),
+        Err(AccessError::Domain(DomainError::Invalid(message))) => {
+            req.flash("error", message);
+            return Ok(req.redirect("/login"));
+        }
+        Err(AccessError::Domain(domain)) => return Err(domain.into()),
+        Err(_) => return Err(Failure::Internal),
+    };
+    let (user, confirmation_sent) = if let Some(existing) = existing {
+        (existing, false)
+    } else {
+        let email = details
+            .email
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .or_else(|| (!form_email.is_empty()).then_some(form_email.as_str()));
 
-            let Some(email) = email else {
-                // BookStack LoginAttemptEmailNeededException: preserve username (never password!)
-                // and flash `request-email = true` so `login-form-ldap.blade.html` prompts for email.
-                req.session.old.clear();
-                if username.len() <= 2048 {
-                    req.session.old.insert("username".into(), json!(username));
-                }
-                req.session.flash.insert("request-email".into(), json!(true));
-                return Ok(req.redirect("/login"));
-            };
-
-            if !is_valid_email(email) {
-                let msg = translate(req, "validation.email", &[("attribute", "email")]);
-                let response = req.validation("/login", "email", &msg, &["username", "email"]);
-                req.session.flash.insert("request-email".into(), json!(true));
-                return Ok(response);
+        let Some(email) = email else {
+            // BookStack LoginAttemptEmailNeededException: preserve username (never password!)
+            // and flash `request-email = true` so `login-form-ldap.blade.html` prompts for email.
+            req.session.old.clear();
+            if username.len() <= 2048 {
+                req.session.old.insert("username".into(), json!(username));
             }
-
-            let registration = match reg_service
-                .register_external(ExternalRegistrationInput {
-                    name: &details.name,
-                    email,
-                    external_auth_id: Some(&details.uid),
-                    social: None,
-                    email_confirmed: false,
-                })
-                .await
-            {
-                Ok(reg) => reg,
-                Err(AccessError::UserExistsDifferentCreds) => {
-                    let msg = translate(
-                        req,
-                        "errors.error_user_exists_different_creds",
-                        &[("email", email)],
-                    );
-                    req.flash("error", &msg);
-                    return Ok(req.redirect("/login"));
-                }
-                Err(AccessError::RegistrationEmailDomainInvalid) => {
-                    let msg = translate(req, "auth.registration_email_domain_invalid", &[]);
-                    req.flash("error", &msg);
-                    return Ok(req.redirect("/login"));
-                }
-                Err(AccessError::Domain(DomainError::Invalid(message))) => {
-                    req.flash("error", message);
-                    return Ok(req.redirect("/login"));
-                }
-                Err(AccessError::Domain(domain)) => return Err(domain.into()),
-                Err(_) => return Err(Failure::Internal),
-            };
-
-            let sent = if let Some(token) = registration.confirmation_token.as_deref() {
-                if auth::notify(
-                    req.app,
-                    &registration.user.email,
-                    "Confirm your OxShelf account",
-                    &["register", "confirm", token],
-                )
-                .await
-                .is_err()
-                {
-                    let msg = translate(req, "auth.email_confirm_send_error", &[]);
-                    req.flash("error", &msg);
-                    return Ok(req.redirect("/register/confirm"));
-                }
-                true
-            } else {
-                false
-            };
-            (registration.user, sent)
+            req.session.flash.insert("request-email".into(), json!(true));
+            return Ok(req.redirect("/login"));
         };
+
+        if !is_valid_email(email) {
+            let msg = translate(req, "validation.email", &[("attribute", "email")]);
+            let response = req.validation("/login", "email", &msg, &["username", "email"]);
+            req.session.flash.insert("request-email".into(), json!(true));
+            return Ok(response);
+        }
+
+        // Use `find_or_register` so concurrent first LDAP sign-ins for the same `uid` serialize
+        // under `lock_domain` and converge on one account instead of duplicating or racing.
+        let registration = match reg_service
+            .find_or_register(&details.name, email, &details.uid)
+            .await
+        {
+            Ok(reg) => reg,
+            Err(AccessError::UserExistsDifferentCreds) => {
+                let msg = translate(
+                    req,
+                    "errors.error_user_exists_different_creds",
+                    &[("email", email)],
+                );
+                req.flash("error", &msg);
+                return Ok(req.redirect("/login"));
+            }
+            Err(AccessError::RegistrationEmailDomainInvalid) => {
+                let msg = translate(req, "auth.registration_email_domain_invalid", &[]);
+                req.flash("error", &msg);
+                return Ok(req.redirect("/login"));
+            }
+            Err(AccessError::AmbiguousExternalAuthId | AccessError::ExternalAuthIdInUse) => {
+                log::warn!("LDAP login rejected due to ambiguous or conflicting external_auth_id");
+                return Ok(flash_ldap_error(
+                    req,
+                    &LdapError::Configuration("ambiguous external_auth_id".to_owned()),
+                    anonymous,
+                ));
+            }
+            Err(AccessError::GuestLoginNotAllowed) => return Err(forbidden()),
+            Err(AccessError::Domain(DomainError::Invalid(message))) => {
+                req.flash("error", message);
+                return Ok(req.redirect("/login"));
+            }
+            Err(AccessError::Domain(domain)) => return Err(domain.into()),
+            Err(_) => return Err(Failure::Internal),
+        };
+
+        let sent = if let Some(token) = registration.confirmation_token.as_deref() {
+            if auth::notify(
+                req.app,
+                &registration.user.email,
+                "Confirm your OxShelf account",
+                &["register", "confirm", token],
+            )
+            .await
+            .is_err()
+            {
+                let msg = translate(req, "auth.email_confirm_send_error", &[]);
+                req.flash("error", &msg);
+                return Ok(req.redirect("/register/confirm"));
+            }
+            true
+        } else {
+            false
+        };
+        (registration.user, sent)
+    };
 
     if ldap_cfg.user_to_groups
         && let Some(ref trace) = group_trace

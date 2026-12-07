@@ -109,9 +109,28 @@ impl SsrUrlValidator {
 
     /// Resolves once and returns the canonical URL and the exact vetted sockets.
     pub async fn validate(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+        self.validate_with_scheme(input, false).await
+    }
+
+    /// Resolves once, requiring strictly the `https` scheme, and returns the canonical URL and
+    /// the exact vetted sockets.
+    pub async fn validate_https(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+        self.validate_with_scheme(input, true).await
+    }
+
+    async fn validate_with_scheme(
+        &self,
+        input: &str,
+        https_only: bool,
+    ) -> Result<(Url, Vec<SocketAddr>), SsrError> {
         let url = Url::parse(input.trim()).map_err(|_| SsrError::Url)?;
         let host = url.host().ok_or(SsrError::Url)?;
-        if !matches!(url.scheme(), "http" | "https") {
+        let scheme_ok = if https_only {
+            url.scheme() == "https"
+        } else {
+            matches!(url.scheme(), "http" | "https")
+        };
+        if !scheme_ok {
             return Err(SsrError::Url);
         }
         let port = url.port_or_known_default().ok_or(SsrError::Url)?;
@@ -222,45 +241,53 @@ impl SsrUrlValidator {
         timeout: Duration,
         max_redirects: u8,
     ) -> Result<Vec<u8>, SsrError> {
-        tokio::time::timeout(timeout, async {
-            let mut location = endpoint.to_owned();
-            for hop in 0..=max_redirects {
-                let (url, sockets) = self.validate(&location).await?;
+        self.get_bytes_inner(endpoint, max_bytes, timeout, max_redirects, false)
+            .await
+    }
+
+    /// Fetches bounded response bytes via GET requiring `https://` on the initial URL AND every
+    /// redirect hop before issuing any network request, with per-hop DNS pinning.
+    pub async fn get_bytes_https_only(
+        &self,
+        endpoint: &str,
+        max_bytes: u64,
+        timeout: Duration,
+        max_redirects: u8,
+    ) -> Result<Vec<u8>, SsrError> {
+        self.get_bytes_inner(endpoint, max_bytes, timeout, max_redirects, true)
+            .await
+    }
+
+    async fn get_bytes_inner(
+        &self,
+        endpoint: &str,
+        max_bytes: u64,
+        timeout: Duration,
+        max_redirects: u8,
+        https_only: bool,
+    ) -> Result<Vec<u8>, SsrError> {
+        self.get_bytes_with_transport(
+            endpoint,
+            max_bytes,
+            timeout,
+            max_redirects,
+            https_only,
+            |url, sockets, connect_timeout| async move {
                 let mut builder = Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .no_proxy()
-                    .connect_timeout(timeout.min(Duration::from_secs(5)));
+                    .connect_timeout(connect_timeout);
                 if let Some(Host::Domain(host)) = url.host() {
                     builder = builder.resolve_to_addrs(host, &sockets);
                 }
                 let client = builder.build().map_err(|_| SsrError::Request)?;
-                let mut response = client
-                    .get(url.clone())
-                    .send()
-                    .await
-                    .map_err(|_| SsrError::Request)?;
+                let mut response = client.get(url).send().await.map_err(|_| SsrError::Request)?;
                 let status = response.status();
-                if matches!(
-                    status,
-                    StatusCode::MOVED_PERMANENTLY
-                        | StatusCode::FOUND
-                        | StatusCode::SEE_OTHER
-                        | StatusCode::TEMPORARY_REDIRECT
-                        | StatusCode::PERMANENT_REDIRECT
-                ) && let Some(next) = response.headers().get(header::LOCATION)
+                if is_redirect_status(status)
+                    && let Some(next) = response.headers().get(header::LOCATION)
                 {
-                    if hop == max_redirects {
-                        return Err(SsrError::Redirect);
-                    }
-                    let mut next = url
-                        .join(next.to_str().map_err(|_| SsrError::Redirect)?)
-                        .map_err(|_| SsrError::Redirect)?;
-                    if url.origin() != next.origin() {
-                        let _ = next.set_password(None);
-                        let _ = next.set_username("");
-                    }
-                    location = next.into();
-                    continue;
+                    let location = next.to_str().map_err(|_| SsrError::Redirect)?.to_owned();
+                    return Ok(HopOutcome::Redirect(location));
                 }
                 if !status.is_success() {
                     return Err(SsrError::Status(status.as_u16()));
@@ -275,13 +302,79 @@ impl SsrUrlValidator {
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                return Ok(bytes);
+                Ok(HopOutcome::Body(bytes))
+            },
+        )
+        .await
+    }
+
+    async fn get_bytes_with_transport<F, Fut>(
+        &self,
+        endpoint: &str,
+        max_bytes: u64,
+        timeout: Duration,
+        max_redirects: u8,
+        https_only: bool,
+        mut send_hop: F,
+    ) -> Result<Vec<u8>, SsrError>
+    where
+        F: FnMut(Url, Vec<SocketAddr>, Duration) -> Fut,
+        Fut: std::future::Future<Output = Result<HopOutcome, SsrError>>,
+    {
+        let connect_timeout = timeout.min(Duration::from_secs(5));
+        tokio::time::timeout(timeout, async {
+            let mut location = endpoint.to_owned();
+            for hop in 0..=max_redirects {
+                let (url, sockets) = self.validate_with_scheme(&location, https_only).await?;
+                match send_hop(url.clone(), sockets, connect_timeout).await? {
+                    HopOutcome::Redirect(next_raw) => {
+                        if hop == max_redirects {
+                            return Err(SsrError::Redirect);
+                        }
+                        let next = resolve_redirect_url(&url, &next_raw, https_only)?;
+                        location = next.into();
+                    }
+                    HopOutcome::Body(bytes) => {
+                        if bytes.len() as u64 > max_bytes {
+                            return Err(SsrError::TooLarge);
+                        }
+                        return Ok(bytes);
+                    }
+                }
             }
             Err(SsrError::Redirect)
         })
         .await
         .map_err(|_| SsrError::Timeout)?
     }
+}
+
+enum HopOutcome {
+    Redirect(String),
+    Body(Vec<u8>),
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn resolve_redirect_url(current: &Url, location: &str, https_only: bool) -> Result<Url, SsrError> {
+    let mut next = current.join(location).map_err(|_| SsrError::Redirect)?;
+    if https_only && next.scheme() != "https" {
+        return Err(SsrError::Redirect);
+    }
+    if current.origin() != next.origin() {
+        let _ = next.set_password(None);
+        let _ = next.set_username("");
+    }
+    Ok(next)
 }
 
 pub(crate) fn is_public(ip: IpAddr) -> bool {
@@ -378,6 +471,130 @@ mod tests {
         for addr in ["1fff:ffff::", "4000::", "::93.184.216.34", "::ffff:93.184.216.34"] {
             assert!(!is_public(addr.parse()?), "{addr}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_only_rejects_plaintext_initial_url_before_connecting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // Even with wildcard allowlist and internal SSR enabled, `get_bytes_https_only` MUST
+        // reject an `http://` URL before making any TCP connection.
+        let validator = SsrUrlValidator::new("*", true);
+        let err = validator
+            .get_bytes_https_only(
+                &format!("http://127.0.0.1:{port}/metadata.xml"),
+                1024 * 1024,
+                Duration::from_secs(5),
+                2,
+            )
+            .await
+            .err()
+            .ok_or("expected http:// URL to be rejected")?;
+        assert!(
+            matches!(err, SsrError::Url),
+            "expected SsrError::Url, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "https_only must reject http:// before connecting"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_only_rejects_downgrade_redirect_to_http_before_following()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let validator = SsrUrlValidator::new("*", true);
+        let hops = Arc::new(AtomicUsize::new(0));
+        let hops_ref = Arc::clone(&hops);
+
+        // Hop 0 is https://127.0.0.1:8443/metadata.xml returning 302 to http://127.0.0.1:8080/evil.xml.
+        let err = validator
+            .get_bytes_with_transport(
+                "https://127.0.0.1:8443/metadata.xml",
+                1024 * 1024,
+                Duration::from_secs(5),
+                2,
+                true,
+                move |url, _sockets, _timeout| {
+                    let hops_inner = Arc::clone(&hops_ref);
+                    async move {
+                        let hop_no = hops_inner.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(
+                            url.scheme(),
+                            "https",
+                            "transport must never be invoked for non-https"
+                        );
+                        if hop_no == 0 {
+                            Ok(HopOutcome::Redirect("http://127.0.0.1:8080/evil.xml".to_owned()))
+                        } else {
+                            Ok(HopOutcome::Body(b"should never be reached".to_vec()))
+                        }
+                    }
+                },
+            )
+            .await
+            .err()
+            .ok_or("expected https -> http redirect to fail")?;
+        assert!(
+            matches!(err, SsrError::Redirect),
+            "expected SsrError::Redirect, got {err:?}"
+        );
+        assert_eq!(
+            hops.load(Ordering::SeqCst),
+            1,
+            "downgrade redirect to http:// must be rejected before issuing hop 1"
+        );
+
+        // An https -> https redirect still succeeds cleanly through the same loop.
+        let ok_hops = Arc::new(AtomicUsize::new(0));
+        let ok_hops_ref = Arc::clone(&ok_hops);
+        let body = validator
+            .get_bytes_with_transport(
+                "https://127.0.0.1:8443/metadata.xml",
+                1024 * 1024,
+                Duration::from_secs(5),
+                2,
+                true,
+                move |_url, _sockets, _timeout| {
+                    let hops_inner = Arc::clone(&ok_hops_ref);
+                    async move {
+                        if hops_inner.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(HopOutcome::Redirect(
+                                "https://127.0.0.1:8444/final-metadata.xml".to_owned(),
+                            ))
+                        } else {
+                            Ok(HopOutcome::Body(b"<EntityDescriptor/>".to_vec()))
+                        }
+                    }
+                },
+            )
+            .await?;
+        assert_eq!(body, b"<EntityDescriptor/>");
+        assert_eq!(ok_hops.load(Ordering::SeqCst), 2);
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use rand::distr::{Alphanumeric, SampleString};
 use sqlx::AssertSqlSafe;
 
 use crate::{
-    DomainError, DomainResult,
+    DomainError,
     access::{
         mfa::{MfaSession, MfaSessionState, PendingLogin, SessionRotation},
         social::SocialAccountRepo,
@@ -22,7 +22,7 @@ use crate::{
     models::User,
     repository::Repository,
     settings::{SettingsRepo, truthy},
-    users::{USER_COLUMNS, UserInput},
+    users::{UserInput, validate_external_auth_id},
 };
 
 /// Trims leading and trailing characters matching PHP's default `trim()` mask (`" \t\n\r\0\x0B"`).
@@ -46,6 +46,12 @@ pub enum AccessError {
     /// Social account `(driver, driver_id)` is already attached to an account.
     #[error("social account is already in use")]
     SocialAccountInUse,
+    /// Multiple user rows share the same exact `external_auth_id` (ambiguous binding).
+    #[error("multiple users share the same external authentication ID")]
+    AmbiguousExternalAuthId,
+    /// Attempted to register an account with an `external_auth_id` already bound to another user.
+    #[error("external authentication ID is already in use")]
+    ExternalAuthIdInUse,
     /// Reattempt login user does not match the active, unexpired partial login in the session.
     #[error("login reattempt user does not match current session state")]
     PendingLoginMismatch,
@@ -101,30 +107,60 @@ impl std::fmt::Debug for ExternalRegistration {
 /// External and Socialite user lookup and registration (`RegistrationService.php`).
 pub struct RegistrationService<'a>(pub(crate) &'a Repository);
 
+fn resolve_external_auth_id_matches(mut matches: Vec<User>) -> Result<Option<User>, AccessError> {
+    match matches.len() {
+        0 => Ok(None),
+        1 => {
+            let user = matches.remove(0);
+            if user.system_name.as_deref() == Some("public") {
+                return Err(AccessError::GuestLoginNotAllowed);
+            }
+            Ok(Some(user))
+        }
+        _ => Err(AccessError::AmbiguousExternalAuthId),
+    }
+}
+
 impl<'a> RegistrationService<'a> {
     /// Creates a registration service bound to `repo`.
     pub const fn new(repo: &'a Repository) -> Self {
         Self(repo)
     }
 
-    /// Looks up a non-public user strictly by `external_auth_id` under `utf8mb4_bin` collation.
-    pub async fn find_by_external_auth_id(&self, external_auth_id: &str) -> DomainResult<Option<User>> {
-        if external_auth_id.is_empty() {
-            return Ok(None);
-        }
-        let users = self.0.prefix.table("users");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {USER_COLUMNS} FROM {users} \
-             WHERE external_auth_id COLLATE utf8mb4_bin = ? \
-             AND (system_name IS NULL OR system_name <> 'public') \
-             ORDER BY id LIMIT 1"
-        )))
-        .bind(external_auth_id)
-        .fetch_optional(&self.0.pool)
-        .await?)
+    /// Looks up a non-public user strictly by exact-byte `external_auth_id`.
+    ///
+    /// Rejects empty or whitespace-only IDs and fails closed with
+    /// [`AccessError::AmbiguousExternalAuthId`] when legacy duplicate bindings exist.
+    pub async fn find_by_external_auth_id(
+        &self,
+        external_auth_id: &str,
+    ) -> Result<Option<User>, AccessError> {
+        validate_external_auth_id(external_auth_id, false)?;
+        let mut conn = self.0.pool.acquire().await?;
+        let matches = self
+            .0
+            .find_exact_external_auth_id_rows_on(&mut conn, external_auth_id, false)
+            .await?;
+        resolve_external_auth_id_matches(matches)
     }
 
-    /// Looks up a user by `external_auth_id` only (no email auto-linking), or registers them.
+    async fn find_by_external_auth_id_on(
+        &self,
+        db: &mut sqlx::MySqlConnection,
+        external_auth_id: &str,
+        for_update: bool,
+    ) -> Result<Option<User>, AccessError> {
+        validate_external_auth_id(external_auth_id, false)?;
+        let matches = self
+            .0
+            .find_exact_external_auth_id_rows_on(db, external_auth_id, for_update)
+            .await?;
+        resolve_external_auth_id_matches(matches)
+    }
+
+    /// Looks up a user by exact-byte `external_auth_id` only (no email auto-linking), or registers
+    /// them atomically under the repository's serialized transaction lock so concurrent first
+    /// sign-ins never create duplicate accounts.
     ///
     /// Existing users' name and email are NOT overwritten on subsequent logins (BookStack parity).
     pub async fn find_or_register(
@@ -133,32 +169,95 @@ impl<'a> RegistrationService<'a> {
         email: &str,
         external_auth_id: &str,
     ) -> Result<ExternalRegistration, AccessError> {
-        if external_auth_id.is_empty() {
-            return Err(DomainError::Invalid("external_auth_id cannot be empty").into());
+        validate_external_auth_id(external_auth_id, false)?;
+
+        // Serialized lookup first: returning logins avoid bcrypt hashing while reading
+        // under `lock_domain` + `FOR UPDATE`.
+        {
+            let mut tx = self.0.pool.begin().await?;
+            self.0.lock_domain(&mut tx).await?;
+            if let Some(user) = self
+                .find_by_external_auth_id_on(&mut tx, external_auth_id, true)
+                .await?
+            {
+                tx.rollback().await?;
+                return Ok(ExternalRegistration {
+                    user,
+                    created: false,
+                    confirmation_token: None,
+                });
+            }
+            tx.rollback().await?;
         }
-        if let Some(user) = self.find_by_external_auth_id(external_auth_id).await? {
+
+        // Hash the random password outside the DB lock, then re-acquire the lock and re-check
+        // exact-byte bindings before inserting so concurrent first sign-ins converge on one row.
+        let random_password = Alphanumeric.sample_string(&mut rand::rng(), 32);
+        let hash = self.0.hash_in_background(&random_password).await?;
+
+        let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
+        if let Some(user) = self
+            .find_by_external_auth_id_on(&mut tx, external_auth_id, true)
+            .await?
+        {
+            tx.rollback().await?;
             return Ok(ExternalRegistration {
                 user,
                 created: false,
                 confirmation_token: None,
             });
         }
-        self.register_external(ExternalRegistrationInput {
-            name,
-            email,
-            external_auth_id: Some(external_auth_id),
-            social: None,
-            email_confirmed: false,
-        })
+
+        self.register_external_locked(
+            tx,
+            ExternalRegistrationInput {
+                name,
+                email,
+                external_auth_id: Some(external_auth_id),
+                social: None,
+                email_confirmed: false,
+            },
+            &hash,
+        )
         .await
     }
 
     /// Registers a new external or Socialite user with a random 32-character password,
-    /// `registration-restrict` domain enforcement, existing-email rejection, default role,
-    /// optional `social_accounts` row (`avatar = ''`), and `auth_register` activity.
+    /// `registration-restrict` domain enforcement, existing-email rejection, exact-byte
+    /// `external_auth_id` uniqueness, default role, optional `social_accounts` row (`avatar = ''`),
+    /// and `auth_register` activity.
     pub async fn register_external(
         &self,
         input: ExternalRegistrationInput<'_>,
+    ) -> Result<ExternalRegistration, AccessError> {
+        if let Some(ext_id) = input.external_auth_id {
+            validate_external_auth_id(ext_id, false)?;
+        }
+
+        let random_password = Alphanumeric.sample_string(&mut rand::rng(), 32);
+        let hash = self.0.hash_in_background(&random_password).await?;
+
+        let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
+
+        if let Some(ext_id) = input.external_auth_id
+            && self
+                .find_by_external_auth_id_on(&mut tx, ext_id, true)
+                .await?
+                .is_some()
+        {
+            return Err(AccessError::ExternalAuthIdInUse);
+        }
+
+        self.register_external_locked(tx, input, &hash).await
+    }
+
+    async fn register_external_locked(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::MySql>,
+        input: ExternalRegistrationInput<'_>,
+        hash: &str,
     ) -> Result<ExternalRegistration, AccessError> {
         let email = input.email.trim();
         let name = {
@@ -169,12 +268,6 @@ impl<'a> RegistrationService<'a> {
                 trimmed
             }
         };
-
-        let random_password = Alphanumeric.sample_string(&mut rand::rng(), 32);
-        let hash = self.0.hash_in_background(&random_password).await?;
-
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
 
         let settings = SettingsRepo::new(self.0);
         let restriction = settings.get_on(&mut tx, "registration-restrict").await?;
@@ -230,7 +323,7 @@ impl<'a> RegistrationService<'a> {
         };
         let user_id = self
             .0
-            .insert_user(&mut tx, &user_input, &hash, input.email_confirmed)
+            .insert_user(&mut tx, &user_input, hash, input.email_confirmed)
             .await?;
 
         if let Some(ext_id) = input.external_auth_id {

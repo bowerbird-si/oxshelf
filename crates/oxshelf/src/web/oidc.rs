@@ -216,7 +216,7 @@ async fn callback(req: &mut WebRequest<'_>) -> Result<Response> {
         return Ok(req.redirect("/login"));
     };
 
-    let Some(external_id) = details.external_id.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(external_id) = details.external_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(fail_oidc(req));
     };
 
@@ -251,6 +251,11 @@ async fn callback(req: &mut WebRequest<'_>) -> Result<Response> {
             req.flash("error", &msg);
             return Ok(req.redirect("/login"));
         }
+        Err(AccessError::AmbiguousExternalAuthId | AccessError::ExternalAuthIdInUse) => {
+            log::warn!("OIDC login rejected due to ambiguous or conflicting external_auth_id");
+            return Ok(fail_oidc(req));
+        }
+        Err(AccessError::GuestLoginNotAllowed) => return Err(forbidden()),
         Err(AccessError::Domain(DomainError::Invalid(message))) => {
             req.flash("error", message);
             return Ok(req.redirect("/login"));

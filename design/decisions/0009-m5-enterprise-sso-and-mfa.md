@@ -62,7 +62,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
   - `LDAP_USER_FILTER`: default `(&(uid={user}))`. Both `{user}` and `${user}` placeholders are accepted.
   - `LDAP_VERSION`, `LDAP_ID_ATTRIBUTE` (default `uid`, `BIN;` prefix supported), `LDAP_EMAIL_ATTRIBUTE` (default `mail`), `LDAP_DISPLAY_NAME_ATTRIBUTE` (default `cn`, `|`-separated), `LDAP_FOLLOW_REFERRALS`.
   - `LDAP_USER_TO_GROUPS`, `LDAP_GROUP_ATTRIBUTE` (default `memberOf`), `LDAP_REMOVE_FROM_GROUPS`.
-  - `LDAP_TLS_INSECURE`, `LDAP_TLS_CA_CERT` (a file or a directory), `LDAP_START_TLS`, `LDAP_THUMBNAIL_ATTRIBUTE`.
+  - `LDAP_TLS_INSECURE`, `LDAP_TLS_CA_CERT` (a file or a directory), `LDAP_START_TLS` (defaults to `true` for `ldap://`, `false` for `ldaps://`; plaintext `ldap://` with `LDAP_START_TLS=false` is rejected), `LDAP_THUMBNAIL_ATTRIBUTE`.
 - **SAML2:**
   - `SAML2_NAME` (default `SSO`), `SAML2_DUMP_USER_DETAILS`.
   - `SAML2_EMAIL_ATTRIBUTE` (default `email`), `SAML2_DISPLAY_NAME_ATTRIBUTES` (`|`-separated, default `username`), `SAML2_EXTERNAL_ID_ATTRIBUTE` (default: the NameID).
@@ -114,7 +114,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
   - It generates 16 distinct codes from a CSPRNG in the form `[a-z0-9]{5}-[a-z0-9]{5}`. Uniqueness is checked **after** lowercasing. BookStack checks before `strtolower` (`BackupCodeService.php:16-18`).
   - Input is cleaned as `lowercase(replace(' ', '-', php_trim(input)))`, matching `BackupCodeService.php:60`. `php_trim` strips `" \t\n\r\0\x0B"`.
   - Matching compares against **every** stored code in constant time with no early exit. BookStack uses a loose `in_array`.
-  - A matched code is removed inside a transaction with a compare-and-swap on `mfa_values.value`, so two concurrent requests can't both spend the same code.
+  - A matched code removes **every** matching copy (preventing duplicate legacy BookStack codes from being spent more than once) inside a transaction with a compare-and-swap on `mfa_values.value`, deduplicating remaining entries on v1 write so two concurrent requests can't both spend the same code.
   - Fewer than 5 remaining codes triggers the `auth.mfa_backup_codes_usage_limit_warning` flash.
 - **`MfaVerificationLimiter`** follows `MfaVerificationLimiter.php`:
   - Keys are `mfa-attempt::user::<id>` and `mfa-attempt::request::<ip>`, each with a 60 s decay.
@@ -148,7 +148,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
   - The setup secret lives in the server-side session under `mfa-setup-totp-secret` and is reused across reloads until confirmation.
   - **Hardening:**
     - New secrets are 32 Base32 characters (160 bits, following RFC 4226 §4) instead of google2fa's 16-character default. Legacy 16-character secrets still verify.
-    - **Replay protection.** A code is accepted only when its matched time step is greater than the stored `last_step`. The step is updated with a compare-and-swap, so a code can't be used twice, even within its validity window or across concurrent requests. BookStack has no replay protection: it calls `verifyKey`, not `verifyKeyNewer`.
+    - **Replay protection.** Verification runs directly against the `FOR UPDATE`-locked `mfa_values` row inside the transaction: a code is accepted only when it verifies against the locked secret at a time step strictly greater than the stored `last_step`, and the step is updated with a compare-and-swap. A code can't be used twice or cross a concurrent secret replacement. BookStack has no replay protection: it calls `verifyKey`, not `verifyKeyNewer`.
     - Codes are compared in constant time.
   - Input validation: TOTP `code` must be 4 to 12 characters and backup `code` 8 to 12 characters (`required|min|max`). Anything else is a `422`-style validation error back on the form.
 - **Enrollment completion:**
@@ -163,7 +163,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
 - **Removal and reset:**
   - `DELETE /mfa/{method}/remove` ignores unknown methods. Otherwise it deletes the user's own row, records `mfa_remove_method`, and redirects to `/mfa/setup`.
   - `DELETE /settings/users/{id}/mfa` deletes all of the target's rows, records `user_mfa_reset` and redirects to `/settings/users/{id}`.
-  - **Hardening:** the reset also applies M1's administrator guard, so a non-admin `users-manage` actor can't reset an administrator's MFA. BookStack checks only `users-manage` (`UserController.php:216-227`). The reset also invalidates the target's other sessions.
+  - **Hardening:** the reset also applies M1's administrator guard, so a non-admin `users-manage` actor can't reset an administrator's MFA. BookStack checks only `users-manage` (`UserController.php:216-227`). The reset also invalidates the target's other sessions, and session rotation verifies under the session store lock that the predecessor session is still live before persisting a rotated successor.
 - **Views:** BookStack's `resources/views/mfa/{setup,totp-generate,backup-codes-generate,verify}.blade.php` and `mfa/parts/{setup-method-row,verify-totp,verify-backup_codes}.blade.php` are migrated to `.blade.html` through `oxblade`. The backup-code download link stays `data:application/octet-stream;base64,<codes joined by "\n\n">`. The `users/edit` and `my-account/auth` MFA sections are filled from `mfa_methods`.
 
 ### 5. OIDC (`M5b`, needs published `laravel-rust-oidc 0.1`)
@@ -201,7 +201,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
   - OxShelf calls userinfo only when the ID token lacks a value (external ID, email, name, or groups while sync is on). A JSON userinfo response must have `sub` equal to the ID token's `sub`. An `application/jwt` response is validated as a signed JWT.
   - A missing email gives `errors.oidc_no_email_address`.
   - An already signed-in session gives `errors.oidc_already_logged_in`.
-- **Account matching (exact BookStack parity):** `RegistrationService::findOrRegister` looks up **`users.external_auth_id` only**, using the `utf8mb4_bin` collation.
+- **Account matching (exact BookStack parity + exact-byte uniqueness):** `RegistrationService::find_or_register` looks up **`users.external_auth_id` only**, using `utf8mb4_bin` plus `OCTET_LENGTH` and exact Rust byte equality (distinguishing trailing spaces despite MariaDB PAD SPACE collation), rejecting blank/whitespace-only IDs and failing closed if legacy duplicates exist. First-login registration and admin user writes serialize under `lock_domain` + `FOR UPDATE` so concurrent first sign-ins never create duplicate rows.
   - There is **no email-based linking**.
   - If no user has that external ID and the email already belongs to another account, registration fails with `errors.error_user_exists_different_creds`.
   - A new user gets a random 32-character password (unusable for standard login), `external_auth_id`, `email_confirmed = 0`, the default registration role, the `registration-restrict` domain check, and `auth_register`.
@@ -277,7 +277,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
   - Each group DN becomes its first RDN value, exactly as `ldap_explode_dn($dn, 1)[0]` returns it, and the names are deduplicated.
   - **Hardening:** recursion stops at 32 levels and 1024 groups.
 - **Transport:**
-  - `ldaps://` URLs use implicit TLS. `LDAP_START_TLS=true` runs StartTLS and **fails the login** if it fails. There is no silent cleartext fallback.
+  - Encrypted transport is **mandatory**: `ldaps://` uses implicit TLS, and `ldap://` defaults to `LDAP_START_TLS=true`, which runs StartTLS and **fails the login** if it fails. Plaintext `ldap://` with `LDAP_START_TLS=false` is rejected as a configuration error; there is no cleartext mode or fallback.
   - `LDAP_TLS_CA_CERT` accepts a file or a directory (canonicalized).
   - `LDAP_TLS_INSECURE` disables certificate checks only by explicit opt-in, with a startup warning.
   - `LDAP_FOLLOW_REFERRALS` defaults to off. `LDAP_VERSION` is honored.
@@ -293,7 +293,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
   - `POST /saml2/acs` runs **without** session, error-sharing or CSRF middleware (`routes/web.php:362-366`). It needs a non-empty `SAMLResponse`. It stores `encrypt(SAMLResponse)` in the cache under `saml2_acs:<16 random chars>` with a **10 s** TTL and redirects to `GET /saml2/acs?id=<id>`.
   - `GET /saml2/acs` pulls the cache entry (single use) and the flashed `saml2_request_id`, then processes the response.
 
-  The handoff lets the browser carry the `SameSite=Lax` session cookie on the top-level `GET`, which it would drop on the IdP's cross-site `POST`. OxShelf uses its file cache with an `APP_KEY` AEAD envelope, and an id from a CSPRNG over `[A-Za-z0-9]{16}`.
+  The handoff lets the browser carry the `SameSite=Lax` session cookie on the top-level `GET`, which it would drop on the IdP's cross-site `POST`. OxShelf uses its cache with an `APP_KEY` AEAD envelope, an id from a CSPRNG over `[A-Za-z0-9]{16}`, bounded outstanding handoff caps (1024 entries / 16 MiB total, returning `503` when full), and periodic plus opportunistic expiry reclamation that leaves live `saml2_replay:` markers untouched.
 - **AuthnRequest:** HTTP-Redirect binding to `SAML2_IDP_SSO`.
   - SP `entityId` is `<APP_URL>/saml2/metadata`, the ACS is `<APP_URL>/saml2/acs` (HTTP-POST), and SLS is `<APP_URL>/saml2/sls` (HTTP-Redirect).
   - NameID format is `emailAddress`.
@@ -323,7 +323,7 @@ The work goes through upstream source in `/tmp/bookstack-v26.09.3` rather than u
 - **Logout:**
   - `POST /saml2/logout` redirects a guest to `/login`. Otherwise it builds a LogoutRequest to `SAML2_IDP_SLO` with the user's email NameID and session index. If the IdP has no SLO, it falls back to the local logout URL.
   - `GET /saml2/sls` validates the Redirect-binding signature over the **raw** query string, to keep ADFS lowercase percent-encoding working. It pulls `saml2_logout_request_id`, logs out locally, and redirects to the IdP-provided URL or the default.
-- **`SAML2_AUTOLOAD_METADATA`:** fetches `SAML2_IDP_ENTITYID` as a metadata URL through DNS-pinned `SsrUrlValidator`, under the hardened XML parser, a 1 MiB cap and a 5 s timeout. The result is cached and merged in BookStack's order: base, then SP details, then metadata, then overrides.
+- **`SAML2_AUTOLOAD_METADATA`:** fetches `SAML2_IDP_ENTITYID` as an `https://`-only metadata URL through DNS-pinned `SsrUrlValidator::get_bytes_https_only` (rejecting non-HTTPS initial URLs and any downgrade redirect to `http://` before connecting), under the hardened XML parser, a 1 MiB cap and a 5 s timeout. The result is cached and merged in BookStack's order: base, then SP details, then metadata, then overrides.
 - **`SAML2_ONELOGIN_OVERRIDES`:** parsed into a **typed allowlist** of the php-saml settings OxShelf implements. Unknown keys, `strict: false`, `wantXMLValidation: false` and certificate-fingerprint validation (`certFingerprint`) are config errors.
 
 ### 9. `GroupSyncService` (`M5-base`, used by LDAP, OIDC and SAML2)

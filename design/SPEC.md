@@ -293,7 +293,7 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
 - **`AUTH_AUTO_INITIATE`:** `GET /login` renders `auth/login-initiate`, which auto-submits the CSRF-protected `POST /oidc/login` or `POST /saml2/login` form from a CSP-nonce script. This happens only when `AUTH_AUTO_INITIATE=true`, no Socialite driver is active, `AUTH_METHOD` is `oidc` or `saml2`, and the request lacks `?prevent_auto_init=true`. Logout returns `/login?prevent_auto_init=true` when auto-initiation is active, and `/` otherwise.
 - **Configuration.** All secrets are redacted in `Debug`, and errors name keys only.
   - **Core:** `AUTH_METHOD` (`standard` by default, or `ldap`, `saml2`, `oidc`), `AUTH_AUTO_INITIATE` (`false`), and `APP_KEY` (`base64:` or raw 32 bytes; required for MFA and the SAML2 ACS handoff).
-  - **LDAP:** `LDAP_SERVER`, `LDAP_DUMP_USER_DETAILS`, `LDAP_DUMP_USER_GROUPS`, `LDAP_DN`, `LDAP_PASS`, `LDAP_BASE_DN`, `LDAP_USER_FILTER` (`(&(uid={user}))`), `LDAP_VERSION`, `LDAP_ID_ATTRIBUTE` (`uid`), `LDAP_EMAIL_ATTRIBUTE` (`mail`), `LDAP_DISPLAY_NAME_ATTRIBUTE` (`cn`, `|`-separated), `LDAP_FOLLOW_REFERRALS`, `LDAP_USER_TO_GROUPS`, `LDAP_GROUP_ATTRIBUTE` (`memberOf`), `LDAP_REMOVE_FROM_GROUPS`, `LDAP_TLS_INSECURE`, `LDAP_TLS_CA_CERT`, `LDAP_START_TLS`, `LDAP_THUMBNAIL_ATTRIBUTE`.
+  - **LDAP:** `LDAP_SERVER`, `LDAP_DUMP_USER_DETAILS`, `LDAP_DUMP_USER_GROUPS`, `LDAP_DN`, `LDAP_PASS`, `LDAP_BASE_DN`, `LDAP_USER_FILTER` (`(&(uid={user}))`), `LDAP_VERSION`, `LDAP_ID_ATTRIBUTE` (`uid`), `LDAP_EMAIL_ATTRIBUTE` (`mail`), `LDAP_DISPLAY_NAME_ATTRIBUTE` (`cn`, `|`-separated), `LDAP_FOLLOW_REFERRALS`, `LDAP_USER_TO_GROUPS`, `LDAP_GROUP_ATTRIBUTE` (`memberOf`), `LDAP_REMOVE_FROM_GROUPS`, `LDAP_TLS_INSECURE`, `LDAP_TLS_CA_CERT`, `LDAP_START_TLS` (default `true` on `ldap://`; plaintext `ldap://` rejected), `LDAP_THUMBNAIL_ATTRIBUTE`.
   - **SAML2:** `SAML2_NAME` (`SSO`), `SAML2_DUMP_USER_DETAILS`, `SAML2_EMAIL_ATTRIBUTE` (`email`), `SAML2_DISPLAY_NAME_ATTRIBUTES` (`username`, `|`-separated), `SAML2_EXTERNAL_ID_ATTRIBUTE`, `SAML2_USER_TO_GROUPS`, `SAML2_GROUP_ATTRIBUTE` (`group`), `SAML2_REMOVE_FROM_GROUPS`, `SAML2_AUTOLOAD_METADATA`, `SAML2_ONELOGIN_OVERRIDES` (typed allowlist), `SAML2_IDP_ENTITYID`, `SAML2_IDP_SSO`, `SAML2_IDP_SLO`, `SAML2_IDP_x509`, `SAML2_IDP_AUTHNCONTEXT` (`true`), `SAML2_SP_x509`, `SAML2_SP_x509_KEY`.
   - **OIDC:** `OIDC_NAME` (`SSO`), `OIDC_DUMP_USER_DETAILS`, `OIDC_DISPLAY_NAME_CLAIMS` (`name`), `OIDC_EXTERNAL_ID_CLAIM` (`sub`), `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ISSUER` (`https://` only), `OIDC_ISSUER_DISCOVER`, `OIDC_PUBLIC_KEY` (`file://` path), `OIDC_AUTH_ENDPOINT`, `OIDC_TOKEN_ENDPOINT`, `OIDC_USERINFO_ENDPOINT`, `OIDC_END_SESSION_ENDPOINT` (`false`), `OIDC_ADDITIONAL_SCOPES`, `OIDC_FETCH_AVATAR`, `OIDC_USER_TO_GROUPS`, `OIDC_GROUPS_CLAIM` (`groups`, dot-path), `OIDC_REMOVE_FROM_GROUPS`.
   - **OxShelf addition:** `OIDC_ALLOWED_ALGS` (default `RS256`; opt-in `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`; `none` and `HS*` are rejected).
@@ -314,7 +314,7 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
   - It generates 16 CSPRNG codes of the form `xxxxx-xxxxx` (`[a-z0-9]`), unique after lowercasing.
   - Input is cleaned as `lowercase(replace(' ', '-', php_trim(code)))`.
   - Matching is constant time across the whole set.
-  - A used code is removed by transactional compare-and-swap.
+  - A used code removes every matching copy (closing legacy duplicates) by transactional compare-and-swap and deduplicates v1 writes.
   - Fewer than 5 remaining codes shows a warning.
 - **`MfaVerificationLimiter`:** keys `mfa-attempt::user::<id>` and `mfa-attempt::request::<ip>`, decaying after 60 s. Each attempt increments both keys before the check. The 6th attempt per user or the 61st per IP within a minute clears the partial login and returns `429` with a redirect to `/login`. Success decrements both keys.
 
@@ -328,7 +328,7 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
 | `GET /mfa/backup_codes/generate` | `mfa-setup` | Generates a new set each visit and offers it as a `data:application/octet-stream;base64,…` download |
 | `POST /mfa/backup_codes/confirm` | `mfa-setup` | Saves the set and records `mfa_setup_method` (`backup-codes`). Without a set in the session, returns `500` with `No generated codes found in the session` |
 | `GET /mfa/verify` | `guest` | Uses `?method` when the user has it; otherwise `totp` before `backup_codes` |
-| `POST /mfa/totp/verify` | `guest` | Rate-limited. SHA-1, 6 digits, 30 s, window ±1. Accepts only a time step greater than the stored `last_step`, with a compare-and-swap |
+| `POST /mfa/totp/verify` | `guest` | Rate-limited. SHA-1, 6 digits, 30 s, window ±1. Verifies directly against the `FOR UPDATE`-locked enrollment and accepts only a time step greater than the stored `last_step`, with a compare-and-swap |
 | `POST /mfa/backup_codes/verify` | `guest` | Rate-limited. Requires a `code` of 8 to 12 characters and spends it once |
 | `DELETE /mfa/{method}/remove` | `auth` | Ignores unknown methods and records `mfa_remove_method` |
 | `DELETE /settings/users/{id}/mfa` | `auth` + `users-manage` | Non-admins can't reset administrators. Records `user_mfa_reset` and invalidates the target's other sessions |
@@ -341,7 +341,7 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
 
 ### External account linking and `GroupSyncService` (`M5-base`)
 
-- **OIDC, SAML2 and LDAP** match **only** on `users.external_auth_id` (`utf8mb4_bin`). There is no email-based linking.
+- **OIDC, SAML2 and LDAP** match **only** on exact-byte `users.external_auth_id` (`utf8mb4_bin` + `OCTET_LENGTH` + byte comparison), rejecting blank IDs and failing closed on legacy duplicates, serialized under `lock_domain` + `FOR UPDATE`. There is no email-based linking.
   - If no user has the external ID and the email belongs to another account, the login fails with `errors.error_user_exists_different_creds`.
   - A new account gets a random 32-character password, `email_confirmed = 0`, the default registration role, the `registration-restrict` domain check and an `auth_register` activity.
   - An existing account's name and email aren't updated on later logins.
@@ -401,14 +401,14 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
   - `external_auth_id` is the ID attribute (`BIN;` gives hex), falling back to the DN.
   - The email comes from the LDAP attribute, or from the login form after a `request-email` prompt.
   - Groups come from `LDAP_GROUP_ATTRIBUTE` DNs, resolved recursively (at most 32 levels and 1024 groups) and reduced to their first RDN value as `ldap_explode_dn($dn, 1)[0]` gives it.
-  - `LDAP_START_TLS` fails closed. `ldaps://` uses implicit TLS. `LDAP_TLS_CA_CERT` accepts a file or a directory.
+  - Encrypted LDAP transport is mandatory: `ldap://` defaults to `LDAP_START_TLS=true` and fails closed; plaintext `ldap://` with `LDAP_START_TLS=false` is rejected. `ldaps://` uses implicit TLS. `LDAP_TLS_CA_CERT` accepts a file or a directory.
   - `LDAP_THUMBNAIL_ATTRIBUTE` is capped at 1 MiB and decoded as an image.
 - **SAML2 routes:**
   - `POST /saml2/login` sends an HTTP-Redirect AuthnRequest and flashes `saml2_request_id`.
   - `POST /saml2/logout` sends an SLO request with the email NameID and `saml2_session_index`.
   - `GET /saml2/metadata` returns `text/xml`, with SP entity ID `<APP_URL>/saml2/metadata`.
   - `GET /saml2/sls` validates the signature over the raw query string.
-  - `POST /saml2/acs` runs without session or CSRF middleware. It stores the AEAD-encrypted `SAMLResponse` in the cache under `saml2_acs:<16 chars>` for 10 s and redirects to `GET /saml2/acs?id=…`.
+  - `POST /saml2/acs` runs without session or CSRF middleware. It stores the AEAD-encrypted `SAMLResponse` in the cache under `saml2_acs:<16 chars>` for 10 s (bounded to 1024 entries / 16 MiB total, with periodic and opportunistic expiry cleanup) and redirects to `GET /saml2/acs?id=…`.
   - `GET /saml2/acs` takes the cache entry (single use) and processes the response.
 - **Validation:**
   - DTDs and external entities are off.
@@ -422,7 +422,7 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
   - The display name joins the `SAML2_DISPLAY_NAME_ATTRIBUTES` values and falls back to the external ID.
   - Groups come from an array-valued `SAML2_GROUP_ATTRIBUTE`.
 - **Dumps:** `SAML2_DUMP_USER_DETAILS` returns `{id_from_idp, attrs_from_idp, attrs_after_parsing}`, and only after validation.
-- **Metadata autoload:** `SAML2_AUTOLOAD_METADATA` fetches `SAML2_IDP_ENTITYID` through `SsrUrlValidator`.
+- **Metadata autoload:** `SAML2_AUTOLOAD_METADATA` requires `https://` on `SAML2_IDP_ENTITYID` and every redirect hop through `SsrUrlValidator::get_bytes_https_only`.
 - **Views:** `auth/login`, `auth/login-initiate` and `auth/parts/login-form-{standard,ldap,oidc,saml2}` render the active method and the social buttons.
 
 ### Companion crates

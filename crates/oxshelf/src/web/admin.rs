@@ -2,11 +2,12 @@ use super::wiki::{checked, number, preferred_list_options, preferred_sort};
 use super::*;
 use oxshelf_core::{
     access::{mfa::MfaValueRepo, social::SocialAccountRepo},
+    api_admin::UserPatch,
     models::{Role, User},
     permissions::Permission,
     roles::RoleInput,
     trash::{Deletion, TrashCan},
-    users::{UpdateUserInput, UserInput},
+    users::UserInput,
 };
 
 pub(super) fn user_view(user: &User, roles: &[Value]) -> Value {
@@ -341,7 +342,7 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 || "/settings/users/create".to_owned(),
                 |id| format!("/settings/users/{id}"),
             );
-            let keep = &["name", "email", "send_invite", "roles"];
+            let keep = &["name", "email", "external_auth_id", "send_invite", "roles"];
             if let Some(password) = password
                 && Some(password)
                     != req
@@ -357,14 +358,19 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             let role_ids = submitted_roles(&req.form);
             let name = req.form.text("name");
             let email = req.form.text("email");
+            let external_auth_id = req.form.get("external_auth_id");
             let result = if let Some(id) = id {
-                let input = UpdateUserInput {
-                    name,
-                    email,
+                let patch = UserPatch {
+                    name: Some(name),
+                    email: Some(email),
                     password,
-                    roles: actor.has(Permission::UserRolesManage).then_some(role_ids),
+                    roles: actor
+                        .has(Permission::UserRolesManage)
+                        .then_some(role_ids.as_slice()),
+                    external_auth_id,
+                    language: None,
                 };
-                repo.update_user(actor, id, &input).await.map(|user| (user, None))
+                repo.patch_user(actor, id, &patch).await.map(|user| (user, None))
             } else {
                 let input = UserInput {
                     name,
@@ -372,13 +378,8 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     password,
                     role_ids: &role_ids,
                 };
-                if invite {
-                    repo.create_invited_user(actor, &input)
-                        .await
-                        .map(|(user, token)| (user, Some(token)))
-                } else {
-                    repo.create_user(actor, &input).await.map(|user| (user, None))
-                }
+                repo.create_user_with_metadata(actor, &input, invite, external_auth_id, None)
+                    .await
             };
             match result {
                 Ok((user, token)) => {
@@ -408,7 +409,14 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     Ok(req.redirect("/settings/users"))
                 }
                 Err(DomainError::Invalid(message)) => {
-                    Ok(req.validation(&destination, "email", message, keep))
+                    let field = if message.contains("external_auth_id") {
+                        "external_auth_id"
+                    } else if message.contains("name") {
+                        "name"
+                    } else {
+                        "email"
+                    };
+                    Ok(req.validation(&destination, field, message, keep))
                 }
                 Err(error) => Err(error.into()),
             }

@@ -7,15 +7,17 @@
 
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FOREVER: u64 = 9_999_999_999;
-static PULL_CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(unix))]
+const CACHE_LOCK_FILE: &str = ".cache.lock";
+#[cfg(not(unix))]
+const SESSIONS_LOCK_FILE: &str = ".sessions.lock";
 
 /// The application cache boundary. Expired entries behave as misses.
 ///
@@ -42,6 +44,9 @@ pub trait CacheStore: Send + Sync {
     fn forever(&self, key: &str, value: &[u8]) -> io::Result<()>;
     /// Removes a cached key, if present.
     fn forget(&self, key: &str) -> io::Result<()>;
+    /// Removes ONLY expired entries without touching any live or `forever` entry,
+    /// returning how many expired entries were deleted.
+    fn prune_expired(&self) -> io::Result<usize>;
     /// Removes all entries in this store.
     fn flush(&self) -> io::Result<()>;
 
@@ -64,10 +69,78 @@ pub trait CacheStore: Send + Sync {
     }
 }
 
+/// Holds both the in-process mutex and the OS advisory lock on a store directory.
+///
+/// Field declaration order drops `_file` (releasing the OS lock) before `_mem`.
+struct StoreLock<'a> {
+    _file: File,
+    _mem: MutexGuard<'a, ()>,
+}
+
+#[cfg(unix)]
+fn open_lock_handle(root: &Path, _lock_name: &str, create_root: bool) -> io::Result<Option<File>> {
+    if !root.exists() {
+        if !create_root {
+            return Ok(None);
+        }
+        fs::create_dir_all(root)?;
+    }
+    // Lock the store directory inode directly via flock(2) so zero extra dotfiles are
+    // created inside Laravel/BookStack's cache or session directories.
+    optional(File::open(root))
+}
+
+#[cfg(not(unix))]
+fn open_lock_handle(root: &Path, lock_name: &str, create_root: bool) -> io::Result<Option<File>> {
+    if !root.exists() {
+        if !create_root {
+            return Ok(None);
+        }
+        fs::create_dir_all(root)?;
+    }
+    let lock_path = root.join(lock_name);
+    if !create_root && !lock_path.exists() {
+        let mut entries = optional(fs::read_dir(root))?;
+        let has_entries = entries.as_mut().and_then(Iterator::next).transpose()?.is_some();
+        if !has_entries {
+            return Ok(None);
+        }
+    }
+    reject_symlink(&lock_path)?;
+    Ok(Some(
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?,
+    ))
+}
+
+fn acquire_store_lock<'a>(
+    root: &Path,
+    lock_name: &str,
+    io_lock: &'a Mutex<()>,
+    create_root: bool,
+) -> io::Result<Option<StoreLock<'a>>> {
+    let mem = io_lock
+        .lock()
+        .map_err(|_| io::Error::other("store lock poisoned"))?;
+    let Some(file) = open_lock_handle(root, lock_name, create_root)? else {
+        return Ok(None);
+    };
+    file.lock()?;
+    Ok(Some(StoreLock {
+        _file: file,
+        _mem: mem,
+    }))
+}
+
 /// Cache using Laravel's `storage/framework/cache/data` wire layout.
 ///
 /// The configured directory is owned by the application. Keys are SHA-1
 /// sharded and files start with a 10-digit Unix expiry, followed by the value.
+/// Operations serialize across threads and processes via an OS file lock.
 pub struct FileCache {
     root: PathBuf,
     io_lock: Mutex<()>,
@@ -82,6 +155,14 @@ impl FileCache {
         }
     }
 
+    fn lock(&self, create_root: bool) -> io::Result<Option<StoreLock<'_>>> {
+        #[cfg(not(unix))]
+        let lock_name = CACHE_LOCK_FILE;
+        #[cfg(unix)]
+        let lock_name = "";
+        acquire_store_lock(&self.root, lock_name, &self.io_lock, create_root)
+    }
+
     fn path(&self, key: &str) -> PathBuf {
         let hash = hex::encode(Sha1::digest(key.as_bytes()));
         self.root.join(&hash[..2]).join(&hash[2..4]).join(hash)
@@ -92,96 +173,85 @@ impl FileCache {
     }
 }
 
+fn parse_expiry_header(header: &[u8]) -> Option<u64> {
+    (header.len() == 10 && header.iter().all(u8::is_ascii_digit))
+        .then(|| std::str::from_utf8(header).ok())
+        .flatten()
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+fn is_expiry_live(expiry: Option<u64>, now: u64) -> bool {
+    expiry.is_some_and(|exp| exp == FOREVER || exp > now)
+}
+
 fn parse_unexpired_payload(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
-    let expiry = bytes
-        .get(..10)
-        .filter(|header| header.iter().all(u8::is_ascii_digit))
-        .and_then(|header| std::str::from_utf8(header).ok())
-        .and_then(|header| header.parse::<u64>().ok());
-    if expiry.is_none_or(|expiry| expiry != FOREVER && expiry <= unix_seconds()) {
+    let expiry = bytes.get(..10).and_then(parse_expiry_header);
+    if !is_expiry_live(expiry, unix_seconds()) {
         return None;
     }
     Some(bytes.split_off(10))
 }
 
-/// Atomically moves `path` to a unique claim file in the same directory, reads it and removes it.
-///
-/// Only one caller (across threads and processes) can rename a given directory entry, so the
-/// claimant owns the bytes exclusively. A symlink planted at `path` is refused, never followed.
-fn claim_and_read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+fn read_regular_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     reject_symlink(path)?;
-    let Some(parent) = path.parent() else {
+    let Some(meta) = optional(fs::symlink_metadata(path))? else {
         return Ok(None);
     };
-    let seq = PULL_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let claimed = parent.join(format!(".pull-{}-{seq}.tmp", std::process::id()));
-    match fs::rename(path, &claimed) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    let read_result = match fs::symlink_metadata(&claimed) {
-        Ok(meta) if meta.file_type().is_file() => fs::read(&claimed),
-        Ok(_) => Err(io::Error::new(
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing non-regular cache entry",
-        )),
-        Err(err) => Err(err),
-    };
-    let _ = fs::remove_file(&claimed);
-    read_result.map(Some)
+        ));
+    }
+    optional(fs::read(path))
 }
 
-/// Replaces an entry already observed as expired with `ours`, without ever deleting a fresh entry.
-///
-/// The expired entry is claimed by renaming it away rather than unlinking `path` blindly: another
-/// process may have replaced it with a fresh entry after the expiry check. When the claimed bytes
-/// turn out to be unexpired, they are restored and this caller loses the race.
-fn replace_expired_entry(path: &Path, dir: &Path, ours: tempfile::NamedTempFile) -> io::Result<bool> {
-    if let Some(claimed) = claim_and_read(path)?
-        && parse_unexpired_payload(claimed.clone()).is_some()
-    {
-        let mut restore = tempfile::NamedTempFile::new_in(dir)?;
-        restore.write_all(&claimed)?;
-        return match restore.persist_noclobber(path) {
-            Ok(_) => Ok(false),
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err.error),
-        };
-    }
-    match ours.persist_noclobber(path) {
-        Ok(_) => Ok(true),
-        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(err.error),
-    }
+fn is_two_hex(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn read_unexpired_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    reject_symlink(path)?;
-    let Some(bytes) = optional(fs::read(path))? else {
-        return Ok(None);
-    };
-    Ok(parse_unexpired_payload(bytes))
+fn is_sha1_hex(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn ttl_expiry(ttl: Duration) -> u64 {
+    // Round sub-second TTLs up so the entry lives at least `ttl` (replay caches rely on it).
+    let ttl_secs = ttl
+        .as_secs()
+        .saturating_add(u64::from(ttl.subsec_nanos() > 0))
+        .max(1);
+    unix_seconds().saturating_add(ttl_secs).min(FOREVER)
 }
 
 impl CacheStore for FileCache {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        read_unexpired_file(&self.path(key))
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(None);
+        };
+        let path = self.path(key);
+        let Some(bytes) = read_regular_file(&path)? else {
+            return Ok(None);
+        };
+        match parse_unexpired_payload(bytes) {
+            Some(payload) => Ok(Some(payload)),
+            None => {
+                let _ = optional(fs::remove_file(&path))?;
+                Ok(None)
+            }
+        }
     }
 
     fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        let path = self.path(key);
-        let Some(bytes) = claim_and_read(&path)? else {
+        let Some(_guard) = self.lock(false)? else {
             return Ok(None);
         };
+        let path = self.path(key);
+        let Some(bytes) = read_regular_file(&path)? else {
+            return Ok(None);
+        };
+        let _ = optional(fs::remove_file(&path))?;
         Ok(parse_unexpired_payload(bytes))
     }
 
@@ -189,84 +259,109 @@ impl CacheStore for FileCache {
         if ttl.is_zero() {
             return Ok(false);
         }
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let Some(_guard) = self.lock(true)? else {
+            return Err(io::Error::other("failed to acquire cache lock"));
+        };
         let path = self.path(key);
-        reject_symlink(&path)?;
-        let dir = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing parent directory"))?;
-        fs::create_dir_all(dir)?;
-
-        // Round sub-second TTLs up so the entry lives at least `ttl` (replay caches rely on it).
-        let ttl_secs = ttl
-            .as_secs()
-            .saturating_add(u64::from(ttl.subsec_nanos() > 0))
-            .max(1);
-        let expiry = unix_seconds().saturating_add(ttl_secs).min(FOREVER);
-        let header = format!("{expiry:010}");
-        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-        temporary.write_all(header.as_bytes())?;
-        temporary.write_all(value)?;
-
-        match temporary.persist_noclobber(&path) {
-            Ok(_) => Ok(true),
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
-                if read_unexpired_file(&path)?.is_some() {
-                    return Ok(false);
-                }
-                replace_expired_entry(&path, dir, err.file)
-            }
-            Err(err) => Err(err.error),
+        // Under the cross-process lock, inspect any existing entry and atomically rename a fresh
+        // temp file directly over an expired entry so no concurrent process ever sees a gap.
+        if let Some(bytes) = read_regular_file(&path)?
+            && parse_unexpired_payload(bytes).is_some()
+        {
+            return Ok(false);
         }
+        self.write(key, value, ttl_expiry(ttl))?;
+        Ok(true)
     }
 
     fn put(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<()> {
         if ttl.is_zero() {
             return self.forget(key);
         }
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        self.write(
-            key,
-            value,
-            unix_seconds().saturating_add(ttl.as_secs().max(1)).min(FOREVER),
-        )
+        let Some(_guard) = self.lock(true)? else {
+            return Err(io::Error::other("failed to acquire cache lock"));
+        };
+        self.write(key, value, ttl_expiry(ttl))
     }
 
     fn forever(&self, key: &str, value: &[u8]) -> io::Result<()> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let Some(_guard) = self.lock(true)? else {
+            return Err(io::Error::other("failed to acquire cache lock"));
+        };
         self.write(key, value, FOREVER)
     }
 
     fn forget(&self, key: &str) -> io::Result<()> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        optional(fs::remove_file(self.path(key))).map(|_| ())
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(());
+        };
+        let path = self.path(key);
+        reject_symlink(&path)?;
+        optional(fs::remove_file(path)).map(|_| ())
+    }
+
+    fn prune_expired(&self) -> io::Result<usize> {
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(0);
+        };
+        let now = unix_seconds();
+        let mut removed = 0usize;
+        for level1 in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
+            let level1 = level1?;
+            if !is_two_hex(&level1.file_name()) || !level1.file_type()?.is_dir() {
+                continue;
+            }
+            for level2 in optional(fs::read_dir(level1.path()))?.into_iter().flatten() {
+                let level2 = level2?;
+                if !is_two_hex(&level2.file_name()) || !level2.file_type()?.is_dir() {
+                    continue;
+                }
+                let mut has_remaining = false;
+                for item in optional(fs::read_dir(level2.path()))?.into_iter().flatten() {
+                    let item = item?;
+                    let path = item.path();
+                    if !is_sha1_hex(&item.file_name()) {
+                        has_remaining = true;
+                        continue;
+                    }
+                    let Some(meta) = optional(fs::symlink_metadata(&path))? else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        has_remaining = true;
+                        continue;
+                    }
+                    let mut header = [0u8; 10];
+                    let live = match optional(File::open(&path))? {
+                        Some(mut file) => match file.read_exact(&mut header) {
+                            Ok(()) => is_expiry_live(parse_expiry_header(&header), now),
+                            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => false,
+                            Err(err) => return Err(err),
+                        },
+                        None => continue,
+                    };
+                    if live {
+                        has_remaining = true;
+                    } else if optional(fs::remove_file(&path))?.is_some() {
+                        removed += 1;
+                    }
+                }
+                if !has_remaining {
+                    let _ = fs::remove_dir(level2.path());
+                }
+            }
+            let _ = fs::remove_dir(level1.path());
+        }
+        Ok(removed)
     }
 
     fn flush(&self) -> io::Result<()> {
-        let _guard = self
-            .io_lock
-            .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(());
+        };
         for entry in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
             let entry = entry?;
-            let name = entry.file_name();
-            if name
-                .to_str()
-                .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                && entry.file_type()?.is_dir()
-            {
+            if is_two_hex(&entry.file_name()) && entry.file_type()?.is_dir() {
                 optional(fs::remove_dir_all(entry.path()))?;
             }
         }
@@ -381,6 +476,17 @@ impl CacheStore for MemoryCache {
         Ok(())
     }
 
+    fn prune_expired(&self) -> io::Result<usize> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let now = SystemTime::now();
+        let before = entries.len();
+        entries.retain(|_, entry| entry.expiry.is_none_or(|exp| exp > now));
+        Ok(before.saturating_sub(entries.len()))
+    }
+
     fn flush(&self) -> io::Result<()> {
         self.entries
             .lock()
@@ -406,6 +512,21 @@ pub trait SessionStore: Send + Sync {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     fn refresh(&self, id: &str) -> io::Result<bool>;
+    /// Atomically rotates a live session `old_id` to `new_id` with `payload`.
+    ///
+    /// Returns `Ok(true)` when `old_id` was still live (present and unexpired), `new_id` was
+    /// written, and `old_id` was removed. Returns `Ok(false)` when `old_id` was already
+    /// invalidated, missing, or expired, leaving `new_id` unwritten.
+    fn rotate(&self, old_id: &str, new_id: &str, payload: &[u8]) -> io::Result<bool> {
+        if !self.refresh(old_id)? {
+            return Ok(false);
+        }
+        self.write(new_id, payload)?;
+        if old_id != new_id {
+            self.destroy(old_id)?;
+        }
+        Ok(true)
+    }
     /// Destroys a session, if present.
     fn destroy(&self, id: &str) -> io::Result<()>;
     /// Destroys live sessions accepted by `predicate` (given session ID and raw bytes)
@@ -420,11 +541,13 @@ pub trait SessionStore: Send + Sync {
 
 /// Laravel-style session files named by 40-character alphanumeric IDs.
 ///
-/// Use a dedicated application-controlled directory. Run GC outside concurrent
-/// session writes if a strict no-lost-refresh guarantee is needed.
+/// Use a dedicated application-controlled directory. Operations synchronize across
+/// threads and processes via an OS advisory file lock so session rotation cannot
+/// resurrect a session invalidated concurrently.
 pub struct FileSessions {
     root: PathBuf,
     lifetime: Duration,
+    io_lock: Mutex<()>,
 }
 
 impl FileSessions {
@@ -433,7 +556,16 @@ impl FileSessions {
         Self {
             root: root.into(),
             lifetime,
+            io_lock: Mutex::new(()),
         }
+    }
+
+    fn lock(&self, create_root: bool) -> io::Result<Option<StoreLock<'_>>> {
+        #[cfg(not(unix))]
+        let lock_name = SESSIONS_LOCK_FILE;
+        #[cfg(unix)]
+        let lock_name = "";
+        acquire_store_lock(&self.root, lock_name, &self.io_lock, create_root)
     }
 
     fn path(&self, id: &str) -> io::Result<PathBuf> {
@@ -454,8 +586,11 @@ impl FileSessions {
 impl SessionStore for FileSessions {
     fn read(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         let path = self.path(id)?;
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(None);
+        };
         reject_symlink(&path)?;
-        let Some(mut file) = optional(fs::File::open(path))? else {
+        let Some(mut file) = optional(File::open(path))? else {
             return Ok(None);
         };
         if self.expired(&file.metadata()?)? {
@@ -467,11 +602,18 @@ impl SessionStore for FileSessions {
     }
 
     fn write(&self, id: &str, payload: &[u8]) -> io::Result<()> {
-        atomic_write(&self.path(id)?, &[payload])
+        let path = self.path(id)?;
+        let Some(_guard) = self.lock(true)? else {
+            return Err(io::Error::other("failed to acquire session lock"));
+        };
+        atomic_write(&path, &[payload])
     }
 
     fn refresh(&self, id: &str) -> io::Result<bool> {
         let path = self.path(id)?;
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(false);
+        };
         reject_symlink(&path)?;
         let Some(file) = optional(fs::OpenOptions::new().write(true).open(path))? else {
             return Ok(false);
@@ -484,11 +626,46 @@ impl SessionStore for FileSessions {
         Ok(true)
     }
 
+    fn rotate(&self, old_id: &str, new_id: &str, payload: &[u8]) -> io::Result<bool> {
+        let old_path = self.path(old_id)?;
+        let new_path = self.path(new_id)?;
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(false);
+        };
+        reject_symlink(&old_path)?;
+        reject_symlink(&new_path)?;
+        let Some(meta) = optional(fs::symlink_metadata(&old_path))? else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing non-regular session file",
+            ));
+        }
+        if self.expired(&meta)? {
+            return Ok(false);
+        }
+        atomic_write(&new_path, &[payload])?;
+        if old_id != new_id {
+            let _ = optional(fs::remove_file(&old_path))?;
+        }
+        Ok(true)
+    }
+
     fn destroy(&self, id: &str) -> io::Result<()> {
-        optional(fs::remove_file(self.path(id)?)).map(|_| ())
+        let path = self.path(id)?;
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(());
+        };
+        reject_symlink(&path)?;
+        optional(fs::remove_file(path)).map(|_| ())
     }
 
     fn destroy_where(&self, predicate: &(dyn Fn(&str, &[u8]) -> bool + Sync)) -> io::Result<usize> {
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(0);
+        };
         let mut count = 0;
         for entry in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
             let entry = entry?;
@@ -514,6 +691,9 @@ impl SessionStore for FileSessions {
     }
 
     fn gc(&self) -> io::Result<usize> {
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(0);
+        };
         let mut count = 0;
         for entry in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
             let entry = entry?;
@@ -748,34 +928,187 @@ mod tests {
     }
 
     #[test]
-    fn add_never_deletes_a_fresh_entry_written_after_the_expiry_check() -> io::Result<()> {
+    fn independent_file_cache_instances_race_expired_add_with_single_winner() -> io::Result<()> {
+        use std::sync::{Arc, Barrier};
+
         let dir = tempfile::tempdir()?;
-        let cache = FileCache::new(dir.path());
-        let path = cache.path("replay:raced");
-        let parent = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
-        fs::create_dir_all(parent)?;
+        let root = dir.path().to_path_buf();
 
-        // Another process won the race after we saw an expired entry: its fresh entry must survive.
-        let fresh = format!("{:010}winner", unix_seconds() + 600);
-        fs::write(&path, &fresh)?;
-        let mut ours = tempfile::NamedTempFile::new_in(parent)?;
-        ours.write_all(format!("{:010}loser", unix_seconds() + 600).as_bytes())?;
-        assert!(!replace_expired_entry(&path, parent, ours)?);
-        assert_eq!(fs::read(&path)?, fresh.as_bytes());
+        // Repeatedly seed an expired entry and race 12 independent `FileCache` instances
+        // (each with its own in-process Mutex, relying on the OS file lock for mutual exclusion).
+        for round in 0..8 {
+            let key = format!("replay:expired-race-{round}");
+            let seeder = FileCache::new(&root);
+            let path = seeder.path(&key);
+            let parent = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+            fs::create_dir_all(parent)?;
+            fs::write(&path, b"0000000001expired")?;
 
-        // A genuinely expired entry is replaced, and exactly once.
-        fs::write(&path, b"0000000001old")?;
-        let mut ours = tempfile::NamedTempFile::new_in(parent)?;
-        ours.write_all(format!("{:010}new", unix_seconds() + 600).as_bytes())?;
-        assert!(replace_expired_entry(&path, parent, ours)?);
-        assert_eq!(cache.get("replay:raced")?.as_deref(), Some(b"new".as_slice()));
+            let workers = 12usize;
+            let barrier = Arc::new(Barrier::new(workers));
+            let handles: Vec<_> = (0..workers)
+                .map(|worker_idx| {
+                    let root = root.clone();
+                    let key = key.clone();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        // Separate `FileCache` instance per thread: Mutex is NOT shared;
+                        // only the OS advisory file lock serializes expired-entry replacement.
+                        let cache = FileCache::new(root);
+                        let payload = format!("winner-{worker_idx}");
+                        barrier.wait();
+                        cache.add(&key, payload.as_bytes(), Duration::from_secs(600))
+                    })
+                })
+                .collect();
 
-        // No claim files are left behind.
-        let leftovers = fs::read_dir(parent)?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".pull-"))
-            .count();
-        assert_eq!(leftovers, 0);
+            let mut wins = 0usize;
+            for handle in handles {
+                if handle.join().map_err(|_| io::Error::other("thread panic"))?? {
+                    wins += 1;
+                }
+            }
+            assert_eq!(
+                wins, 1,
+                "round {round}: strictly one independent instance must win expired-key add()"
+            );
+            assert!(
+                seeder.get(&key)?.is_some(),
+                "round {round}: winning entry must remain live"
+            );
+
+            // No temporary files may remain in the shard directory.
+            let leftovers = fs::read_dir(parent)?
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+                .count();
+            assert_eq!(leftovers, 0, "round {round}: temporary file leaked");
+        }
+
+        // Verify the OS lock genuinely blocks concurrent open file descriptions without
+        // leaving extra dotfiles in the cache root.
+        let held = FileCache::new(&root);
+        let guard = held
+            .lock(true)?
+            .ok_or_else(|| io::Error::other("expected lock guard"))?;
+        #[cfg(unix)]
+        let probe = File::open(&root)?;
+        #[cfg(not(unix))]
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join(CACHE_LOCK_FILE))?;
+        assert!(
+            matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "OS directory/file lock must exclude independent open file descriptions"
+        );
+        drop(guard);
+        probe
+            .try_lock()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        #[cfg(unix)]
+        {
+            let hidden = fs::read_dir(&root)?
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+                .count();
+            assert_eq!(
+                hidden, 0,
+                "directory lock must not create hidden files in cache root"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_expired_reclaims_abandoned_entries_without_touching_live_replay_markers() -> io::Result<()> {
+        // FileCache: expired saml2_acs entries removed, live saml2_replay & forever entries survive.
+        let dir = tempfile::tempdir()?;
+        let file = FileCache::new(dir.path());
+        file.add(
+            "saml2_replay:https://idp.example:_assert1",
+            b"1999999999",
+            Duration::from_secs(600),
+        )?;
+        file.forever("forever:key", b"stay")?;
+
+        let expired_key = "saml2_acs:0123456789abcdef";
+        let exp_path = file.path(expired_key);
+        let exp_parent = exp_path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+        fs::create_dir_all(exp_parent)?;
+        fs::write(&exp_path, b"0000000001abandoned-acs")?;
+        assert!(exp_path.exists());
+
+        assert_eq!(file.prune_expired()?, 1);
+        assert!(!exp_path.exists(), "expired ACS file must be deleted from disk");
+        assert_eq!(
+            file.get("saml2_replay:https://idp.example:_assert1")?.as_deref(),
+            Some(b"1999999999".as_slice())
+        );
+        assert_eq!(file.get("forever:key")?.as_deref(), Some(b"stay".as_slice()));
+        assert_eq!(file.prune_expired()?, 0);
+
+        // MemoryCache: expired entries removed, live replay markers & forever entries survive.
+        let mem = MemoryCache::default();
+        mem.add(
+            "saml2_replay:https://idp.example:_assert2",
+            b"live",
+            Duration::from_secs(600),
+        )?;
+        mem.forever("forever:mem", b"stay")?;
+        mem.put(
+            "saml2_acs:fedcba9876543210",
+            b"abandoned",
+            Duration::from_millis(1),
+        )?;
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(mem.prune_expired()?, 1);
+        assert_eq!(
+            mem.get("saml2_replay:https://idp.example:_assert2")?.as_deref(),
+            Some(b"live".as_slice())
+        );
+        assert_eq!(mem.get("forever:mem")?.as_deref(), Some(b"stay".as_slice()));
+        assert_eq!(mem.prune_expired()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn file_sessions_rotate_refuses_predecessor_destroyed_by_invalidation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = FileSessions::new(dir.path(), Duration::from_secs(60));
+        let old_id = "a".repeat(40);
+        let new_id = "b".repeat(40);
+        let survivor_id = "c".repeat(40);
+
+        store.write(&old_id, b"victim-pending")?;
+        store.write(&survivor_id, b"other-user")?;
+
+        // Normal rotation of a live session succeeds and removes the predecessor.
+        let rotated_id = "d".repeat(40);
+        assert!(store.rotate(&survivor_id, &rotated_id, b"other-user-rotated")?);
+        assert_eq!(store.read(&survivor_id)?, None);
+        assert_eq!(
+            store.read(&rotated_id)?.as_deref(),
+            Some(b"other-user-rotated".as_slice())
+        );
+
+        // Admin invalidation deletes `old_id` before a concurrent rotation commits.
+        assert_eq!(store.destroy_where(&|_id, bytes| bytes == b"victim-pending")?, 1);
+        assert!(
+            !store.rotate(&old_id, &new_id, b"victim-authenticated")?,
+            "rotating an already-invalidated predecessor must return false"
+        );
+        assert_eq!(
+            store.read(&new_id)?,
+            None,
+            "rejected rotated successor must never be persisted to disk"
+        );
+        assert!(!dir.path().join(&new_id).exists());
+        // GC on an empty session directory leaves zero files (no lockfile clutter).
+        let empty = tempfile::tempdir()?;
+        let empty_store = FileSessions::new(empty.path(), Duration::from_secs(60));
+        assert_eq!(empty_store.gc()?, 0);
+        assert_eq!(fs::read_dir(empty.path())?.count(), 0);
         Ok(())
     }
 

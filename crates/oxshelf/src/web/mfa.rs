@@ -535,17 +535,10 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             {
                 return Ok(req.validation("/mfa/verify?method=totp", "code", &msg, &[]));
             }
-            let repo = MfaValueRepo::new(&req.app.repo);
-            let Some((record, _format)) = repo.get_totp(Some(key), user.id()).await? else {
-                let msg = translate(req, "validation.totp", &[]);
-                return Ok(req.validation("/mfa/verify?method=totp", "code", &msg, &[]));
-            };
-            let Some(matched_step) = TotpService::verify_code_newer(record.secret(), code, record.last_step)?
-            else {
-                let msg = translate(req, "validation.totp", &[]);
-                return Ok(req.validation("/mfa/verify?method=totp", "code", &msg, &[]));
-            };
-            match repo.advance_totp_step(Some(key), user.id(), matched_step).await {
+            match MfaValueRepo::new(&req.app.repo)
+                .verify_and_consume_totp(Some(key), user.id(), code)
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) | Err(MfaError::ConcurrentModification) => {
                     let msg = translate(req, "validation.totp", &[]);

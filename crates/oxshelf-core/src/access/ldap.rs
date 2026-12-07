@@ -159,7 +159,10 @@ pub fn build_ldap_connection_config(ldap: &LdapConfig) -> Result<LdapConnectionC
     } else if ldap.start_tls {
         TlsMode::StartTls
     } else {
-        TlsMode::Plain
+        return Err(LdapError::Configuration(
+            "plaintext ldap:// connections are not allowed; use ldaps:// or enable LDAP_START_TLS=true"
+                .to_owned(),
+        ));
     };
 
     let mut conn = LdapConnectionConfig::new(server)
@@ -527,16 +530,27 @@ mod tests {
     #[test]
     fn connection_config_enforces_tls_bind_and_version_invariants() -> Result<(), Box<dyn std::error::Error>>
     {
-        // Anonymous bind allowed only when both LDAP_DN and LDAP_PASS are unset.
+        // Anonymous bind allowed only when both LDAP_DN and LDAP_PASS are unset;
+        // bare ldap:// defaults to mandatory StartTLS.
         let anon = OxShelfConfig::from_pairs([
             ("LDAP_SERVER", "ldap.example.test:389"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
-            ("LDAP_START_TLS", "true"),
         ])?;
         let conn = build_ldap_connection_config(anon.ldap())?;
         assert_eq!(conn.tls_mode, TlsMode::StartTls);
         assert!(conn.bind_dn.is_none() && conn.bind_password.is_none());
         assert!(!conn.follow_referrals);
+
+        // Plaintext ldap:// with LDAP_START_TLS=false is rejected (no cleartext binds).
+        let plaintext = OxShelfConfig::from_pairs([
+            ("LDAP_SERVER", "ldap://ldap.example.test:389"),
+            ("LDAP_BASE_DN", "dc=example,dc=test"),
+            ("LDAP_START_TLS", "false"),
+        ])?;
+        assert!(matches!(
+            build_ldap_connection_config(plaintext.ldap()),
+            Err(LdapError::Configuration(_))
+        ));
 
         // Orphan password fails closed.
         let orphan_pass = OxShelfConfig::from_pairs([

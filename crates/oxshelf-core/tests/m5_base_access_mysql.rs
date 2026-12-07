@@ -6,18 +6,21 @@
 mod common;
 
 use common::{Result, live};
+use laravel_rust_google2fa_core::Google2Fa;
 use oxshelf_core::{
+    DomainError,
     access::{
         AccessError, ExternalRegistrationInput, LoginOutcome, LoginService, RegistrationService,
         StoppedAuthReason,
         group_sync::GroupSyncService,
         mfa::{
-            BackupCodeService, MfaError, MfaMethod, MfaRowFormat, MfaSession, MfaSessionState, MfaValueRepo,
-            OXSHELF_MFA_V1_PREFIX, SessionRotation,
+            AppKeyEncrypter, BackupCodeService, MfaError, MfaMethod, MfaRowFormat, MfaSession,
+            MfaSessionState, MfaValueRepo, OXSHELF_MFA_V1_PREFIX, SessionRotation, TotpRecord,
         },
         social::SocialAccountRepo,
     },
     activity::ActivityType,
+    api_admin::UserPatch,
     config::{AppKey, OxShelfConfig},
     roles::RoleInput,
     settings::SettingsRepo,
@@ -336,8 +339,16 @@ async fn mfa_legacy_bookstack_fixtures_upgrade_and_replay_protection() -> Result
         assert_eq!(codes_fmt, MfaRowFormat::LegacyLaravel);
         assert_eq!(codes.codes().len(), 6);
 
-        // First TOTP step advances replay counter and upgrades row one-way to oxshelf-mfa:v1:.
-        assert!(mfa_repo.advance_totp_step(Some(&key), 1, 500).await?);
+        // First TOTP verify consumes step 500 and upgrades row one-way to oxshelf-mfa:v1:.
+        let g2fa = Google2Fa::new();
+        let code_500 = g2fa.oath_totp("JBSWY3DPEHPK3PXP", 500)?;
+        let code_499 = g2fa.oath_totp("JBSWY3DPEHPK3PXP", 499)?;
+        let code_501 = g2fa.oath_totp("JBSWY3DPEHPK3PXP", 501)?;
+        assert!(
+            mfa_repo
+                .verify_and_consume_totp_at(Some(&key), 1, &code_500, 500 * 30)
+                .await?
+        );
         let raw_totp: String = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT value FROM {table} WHERE user_id=1 AND method='totp'"
         )))
@@ -354,9 +365,21 @@ async fn mfa_legacy_bookstack_fixtures_upgrade_and_replay_protection() -> Result
         assert_eq!(upgraded_totp.last_step, Some(500));
 
         // Replay at same or earlier step is rejected; strictly newer step succeeds.
-        assert!(!mfa_repo.advance_totp_step(Some(&key), 1, 500).await?);
-        assert!(!mfa_repo.advance_totp_step(Some(&key), 1, 499).await?);
-        assert!(mfa_repo.advance_totp_step(Some(&key), 1, 501).await?);
+        assert!(
+            !mfa_repo
+                .verify_and_consume_totp_at(Some(&key), 1, &code_500, 500 * 30)
+                .await?
+        );
+        assert!(
+            !mfa_repo
+                .verify_and_consume_totp_at(Some(&key), 1, &code_499, 500 * 30)
+                .await?
+        );
+        assert!(
+            mfa_repo
+                .verify_and_consume_totp_at(Some(&key), 1, &code_501, 500 * 30)
+                .await?
+        );
 
         // Consuming a legacy backup code succeeds once, upgrades to oxshelf-mfa:v1:, and rejects replay.
         let remaining = mfa_repo
@@ -638,6 +661,346 @@ async fn external_registration_login_gate_and_mfa_session_restore() -> Result {
         .fetch_one(&f.pool)
         .await?;
         assert_eq!(login_detail, format!("oidc; ({}) Dana SSO", first.user.id));
+        Ok(())
+    })
+    .await
+}
+
+/// Regression test for Finding #1: exact-byte `external_auth_id` lookup (trailing-space
+/// distinction despite MariaDB PAD SPACE collation), fail-closed legacy duplicate detection,
+/// blank/whitespace rejection, and serialized concurrent first sign-in deduplication.
+#[tokio::test]
+async fn external_auth_id_exact_bytes_ambiguity_blank_and_concurrent_registration() -> Result {
+    live(|f| async move {
+        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&cfg);
+        let admin = repo.user_context(1).await?;
+        let reg = RegistrationService::new(&repo);
+
+        // 1. Blank and whitespace-only external IDs are rejected across lookup, registration, and admin writes.
+        for blank in ["", " ", "   ", "\t\n"] {
+            assert!(
+                matches!(
+                    reg.find_by_external_auth_id(blank).await,
+                    Err(AccessError::Domain(DomainError::Invalid(_)))
+                ),
+                "lookup must reject blank external_auth_id {blank:?}"
+            );
+            assert!(
+                matches!(
+                    reg.find_or_register("Blank", "blank@example.test", blank).await,
+                    Err(AccessError::Domain(DomainError::Invalid(_)))
+                ),
+                "find_or_register must reject blank external_auth_id {blank:?}"
+            );
+            assert!(
+                matches!(
+                    reg.register_external(ExternalRegistrationInput {
+                        name: "Blank",
+                        email: "blank@example.test",
+                        external_auth_id: Some(blank),
+                        social: None,
+                        email_confirmed: true,
+                    })
+                    .await,
+                    Err(AccessError::Domain(DomainError::Invalid(_)))
+                ),
+                "register_external must reject blank external_auth_id {blank:?}"
+            );
+        }
+        // Admin metadata writes reject whitespace-only values (while allowing "" to clear).
+        assert!(matches!(
+            repo.create_user_with_metadata(
+                &admin,
+                &UserInput {
+                    name: "Ws User",
+                    email: "ws@example.test",
+                    password: Some("pw-123456"),
+                    role_ids: &[],
+                },
+                false,
+                Some("   "),
+                None,
+            )
+            .await,
+            Err(DomainError::Invalid(_))
+        ));
+
+        // 2. Trailing-space distinction: "alice" and "alice " NEVER cross-match on MariaDB utf8mb4_bin.
+        let alice = reg
+            .find_or_register("Alice Plain", "alice.plain@example.test", "alice")
+            .await?;
+        assert!(alice.created);
+        assert_eq!(alice.user.external_auth_id, "alice");
+        assert!(
+            reg.find_by_external_auth_id("alice ").await?.is_none(),
+            "trailing-space ID must NOT match 'alice'"
+        );
+
+        let alice_sp = reg
+            .find_or_register("Alice Space", "alice.space@example.test", "alice ")
+            .await?;
+        assert!(alice_sp.created);
+        assert_ne!(alice_sp.user.id, alice.user.id);
+        assert_eq!(alice_sp.user.external_auth_id, "alice ");
+
+        assert_eq!(
+            reg.find_by_external_auth_id("alice").await?.map(|u| u.id),
+            Some(alice.user.id)
+        );
+        assert_eq!(
+            reg.find_by_external_auth_id("alice ").await?.map(|u| u.id),
+            Some(alice_sp.user.id)
+        );
+        // Direct register_external and admin patch both reject duplicate exact-byte bindings.
+        assert!(matches!(
+            reg.register_external(ExternalRegistrationInput {
+                name: "Dup Alice",
+                email: "dup.alice@example.test",
+                external_auth_id: Some("alice"),
+                social: None,
+                email_confirmed: true,
+            })
+            .await,
+            Err(AccessError::ExternalAuthIdInUse)
+        ));
+        assert!(matches!(
+            repo.patch_user(
+                &admin,
+                alice_sp.user.id,
+                &UserPatch {
+                    external_auth_id: Some("alice"),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(DomainError::Invalid("external_auth_id is already in use"))
+        ));
+
+        // 3. Legacy duplicate external_auth_id rows fail closed (never silently pick lowest ID).
+        let users_tbl = f.table("users");
+        let legacy_a = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Legacy A",
+                    email: "legacy.a@example.test",
+                    password: Some("legacy-pw-a"),
+                    role_ids: &[],
+                },
+            )
+            .await?;
+        let legacy_b = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Legacy B",
+                    email: "legacy.b@example.test",
+                    password: Some("legacy-pw-b"),
+                    role_ids: &[],
+                },
+            )
+            .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users_tbl} SET external_auth_id='legacy-dup' WHERE id IN (?, ?)"
+        )))
+        .bind(legacy_a.id)
+        .bind(legacy_b.id)
+        .execute(&f.pool)
+        .await?;
+
+        assert!(matches!(
+            reg.find_by_external_auth_id("legacy-dup").await,
+            Err(AccessError::AmbiguousExternalAuthId)
+        ));
+        assert!(matches!(
+            reg.find_or_register("Legacy Login", "legacy.c@example.test", "legacy-dup")
+                .await,
+            Err(AccessError::AmbiguousExternalAuthId)
+        ));
+
+        // 4. Concurrent first sign-ins for the same external_auth_id never create duplicate users.
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let r = repo.clone();
+            handles.push(tokio::spawn(async move {
+                let email = format!("concurrent.{idx}@example.test");
+                RegistrationService::new(&r)
+                    .find_or_register("Race User", &email, "concurrent-ext-42")
+                    .await
+            }));
+        }
+        let mut created_count = 0usize;
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for h in handles {
+            let outcome = h.await.map_err(|e| e.to_string())??;
+            if outcome.created {
+                created_count += 1;
+            }
+            seen_ids.insert(outcome.user.id);
+        }
+        assert_eq!(created_count, 1, "exactly one concurrent caller may create the user");
+        assert_eq!(seen_ids.len(), 1, "all concurrent callers must converge on one user ID");
+        let row_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {users_tbl} WHERE external_auth_id COLLATE utf8mb4_bin = 'concurrent-ext-42' AND OCTET_LENGTH(external_auth_id) = OCTET_LENGTH('concurrent-ext-42')"
+        )))
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(row_count, 1);
+        Ok(())
+    })
+    .await
+}
+
+/// Regression test for Finding #6: TOTP verification runs directly against the `FOR UPDATE`-locked
+/// enrollment so replacing a user's TOTP secret concurrently cannot accept a code from the old
+/// secret or advance the new enrollment's `last_step`.
+#[tokio::test]
+async fn totp_verify_rejects_code_from_replaced_secret_under_for_update_lock() -> Result {
+    live(|f| async move {
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let mfa_repo = MfaValueRepo::new(&f.repo);
+        let secret_old = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let secret_new = "MFRGGZDFMZTWQ2LKNNSWG4TFOQ2C43TN";
+        mfa_repo.upsert_totp(Some(&key), 1, secret_old, None).await?;
+
+        let g2fa = Google2Fa::new();
+        let ts = 1_700_000_100u64;
+        let step = g2fa.get_timestamp(ts);
+        let code_old = g2fa.oath_totp(secret_old, step)?;
+        let code_new = g2fa.oath_totp(secret_new, step)?;
+
+        // Hold an exclusive FOR UPDATE lock on the user's mfa_values row while replacing
+        // secret_old -> secret_new (last_step = None), start verify_and_consume_totp_at with
+        // code_old concurrently, then commit the replacement so the verifier wakes on the new row.
+        let table = f.table("mfa_values");
+        let mut tx = f.pool.begin().await?;
+        let row_id: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE user_id=1 AND method='totp' ORDER BY id LIMIT 1 FOR UPDATE"
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+        let new_ct = AppKeyEncrypter::new(&key).encrypt_totp_v1(1, &TotpRecord::new(secret_new, None)?)?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET value=?, updated_at=NOW() WHERE id=?"
+        )))
+        .bind(&new_ct)
+        .bind(row_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let verify_repo = f.repo.clone();
+        let verify_key = key.clone();
+        let verify_code = code_old.clone();
+        let verify_task = tokio::spawn(async move {
+            MfaValueRepo::new(&verify_repo)
+                .verify_and_consume_totp_at(Some(&verify_key), 1, &verify_code, ts)
+                .await
+        });
+        // Give the verifier task a moment to queue on the InnoDB row lock, then commit secret_new.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tx.commit().await?;
+
+        let old_accepted = verify_task.await.map_err(|e| e.to_string())??;
+        assert!(
+            !old_accepted,
+            "code generated from replaced TOTP secret MUST be rejected under FOR UPDATE"
+        );
+        let (stored, _) = mfa_repo
+            .get_totp(Some(&key), 1)
+            .await?
+            .ok_or("missing totp row")?;
+        assert_eq!(stored.secret(), secret_new);
+        assert_eq!(
+            stored.last_step, None,
+            "rejected old-secret code MUST NOT advance the new enrollment's last_step"
+        );
+
+        // Code from the active secret_new succeeds and advances last_step.
+        assert!(
+            mfa_repo
+                .verify_and_consume_totp_at(Some(&key), 1, &code_new, ts)
+                .await?
+        );
+        let (after, _) = mfa_repo
+            .get_totp(Some(&key), 1)
+            .await?
+            .ok_or("missing totp row after verify")?;
+        assert_eq!(after.last_step, Some(step));
+        Ok(())
+    })
+    .await
+}
+
+/// Regression test for Finding #9: spending a duplicated code in a legacy BookStack backup-codes
+/// payload atomically removes EVERY matching copy so it cannot be spent twice.
+#[tokio::test]
+async fn legacy_duplicate_backup_codes_consume_all_copies_atomically() -> Result {
+    use base64::Engine as _;
+    use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    live(|f| async move {
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let mfa_repo = MfaValueRepo::new(&f.repo);
+        let table = f.table("mfa_values");
+
+        // Construct a genuine legacy BookStack Laravel AES-256-CBC + HMAC-SHA256 + PHP-serialized
+        // backup-codes payload containing duplicate entries.
+        let json_list = r#"["aaaaa-11111","bbbbb-22222","bbbbb-22222","ccccc-33333","ccccc-33333"]"#;
+        let php_serialized = format!("s:{}:\"{json_list}\";", json_list.len());
+        let iv = *b"0123456789abcdef";
+        let encryptor = cbc::Encryptor::<aes::Aes256>::new(key.as_bytes().into(), &iv.into());
+        let ciphertext = encryptor.encrypt_padded_vec::<Pkcs7>(php_serialized.as_bytes());
+        let iv_b64 = base64::engine::general_purpose::STANDARD.encode(iv);
+        let value_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key.as_bytes())?;
+        mac.update(iv_b64.as_bytes());
+        mac.update(value_b64.as_bytes());
+        let mac_hex = hex::encode(mac.finalize().into_bytes());
+        let envelope_json = serde_json::json!({
+            "iv": iv_b64,
+            "value": value_b64,
+            "mac": mac_hex,
+            "tag": "",
+        })
+        .to_string();
+        let legacy_payload = base64::engine::general_purpose::STANDARD.encode(envelope_json);
+
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (user_id, method, value, created_at, updated_at) VALUES (1, 'backup_codes', ?, NOW(), NOW())"
+        )))
+        .bind(&legacy_payload)
+        .execute(&f.pool)
+        .await?;
+
+        let (initial, fmt) = mfa_repo
+            .get_backup_codes(Some(&key), 1)
+            .await?
+            .ok_or("missing legacy backup codes")?;
+        assert_eq!(fmt, MfaRowFormat::LegacyLaravel);
+        assert_eq!(initial.codes().len(), 5);
+
+        // Spending "bbbbb-22222" once consumes BOTH copies AND deduplicates remaining codes on v1 write.
+        let remaining = mfa_repo
+            .consume_backup_code(Some(&key), 1, "  BBBBB 22222 ")
+            .await?;
+        assert_eq!(remaining, Some(2));
+        // A second attempt to spend "bbbbb-22222" MUST be rejected.
+        assert_eq!(
+            mfa_repo
+                .consume_backup_code(Some(&key), 1, "bbbbb-22222")
+                .await?,
+            None
+        );
+
+        let (after, after_fmt) = mfa_repo
+            .get_backup_codes(Some(&key), 1)
+            .await?
+            .ok_or("missing upgraded backup codes")?;
+        assert_eq!(after_fmt, MfaRowFormat::OxShelfV1);
+        assert_eq!(after.codes(), &["aaaaa-11111", "ccccc-33333"]);
         Ok(())
     })
     .await

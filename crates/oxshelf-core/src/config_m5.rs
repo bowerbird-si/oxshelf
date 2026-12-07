@@ -254,6 +254,11 @@ impl LdapConfig {
         let thumbnail_attribute =
             enabled_setting(get("LDAP_THUMBNAIL_ATTRIBUTE").map(str::trim)).map(str::to_owned);
 
+        // Default `LDAP_START_TLS` to `true` for `ldap://` (and unset) servers so credentials are
+        // never sent in cleartext by default. When `LDAP_SERVER` uses implicit `ldaps://` and
+        // `LDAP_START_TLS` is unset, default to `false` so `ldaps://` works without conflict.
+        let default_start_tls = !server.as_deref().is_some_and(|s| s.starts_with("ldaps://"));
+
         Ok(Self {
             server,
             dump_user_details: bool_setting(get("LDAP_DUMP_USER_DETAILS"), "LDAP_DUMP_USER_DETAILS", false)?,
@@ -276,7 +281,7 @@ impl LdapConfig {
             )?,
             tls_insecure: bool_setting(get("LDAP_TLS_INSECURE"), "LDAP_TLS_INSECURE", false)?,
             tls_ca_cert,
-            start_tls: bool_setting(get("LDAP_START_TLS"), "LDAP_START_TLS", false)?,
+            start_tls: bool_setting(get("LDAP_START_TLS"), "LDAP_START_TLS", default_start_tls)?,
             thumbnail_attribute,
         })
     }
@@ -515,7 +520,7 @@ impl Saml2Config {
             bool_setting(get("SAML2_AUTOLOAD_METADATA"), "SAML2_AUTOLOAD_METADATA", false)?;
         let idp_entity_id = enabled_setting(get("SAML2_IDP_ENTITYID").map(str::trim)).map(str::to_owned);
         if autoload_metadata && let Some(ref entity_id) = idp_entity_id {
-            parse_http_url(entity_id, "SAML2_IDP_ENTITYID", false)?;
+            parse_http_url(entity_id, "SAML2_IDP_ENTITYID", true)?;
         }
         let idp_sso = match enabled_setting(get("SAML2_IDP_SSO").map(str::trim)) {
             Some(raw) => Some(parse_http_url(raw, "SAML2_IDP_SSO", false)?),

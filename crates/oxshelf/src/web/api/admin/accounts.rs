@@ -260,6 +260,15 @@ fn user_write_error(error: DomainError) -> ApiError {
         DomainError::Database(sqlx::Error::Database(error)) if error.is_foreign_key_violation() => {
             ApiError::validation(json!({"roles":["The selected roles are invalid."]}))
         }
+        DomainError::Invalid("external_auth_id is already in use") => {
+            ApiError::validation(json!({"external_auth_id":["The external auth id has already been taken."]}))
+        }
+        DomainError::Invalid("external_auth_id cannot be blank") => {
+            ApiError::validation(json!({"external_auth_id":["The external auth id cannot be blank."]}))
+        }
+        DomainError::Invalid("external_auth_id is too long") => ApiError::validation(
+            json!({"external_auth_id":["The external auth id may not be greater than 191 characters."]}),
+        ),
         DomainError::Invalid("cannot remove the last admin") => {
             business("You cannot change the role of the only admin")
         }

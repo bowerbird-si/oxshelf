@@ -943,7 +943,20 @@ async fn ldap_empty_password_ambiguous_partial_and_starttls_fail_closed() -> Res
         assert_eq!(partial.location()?, "/login");
         assert!(mock.recorded_binds().iter().all(|b| b.anonymous));
 
-        // Mandatory StartTLS against a plain TCP socket that closes on StartTLS fails closed (no plaintext fallback).
+        // Plaintext ldap:// with LDAP_START_TLS=false is rejected at config load when AUTH_METHOD=ldap.
+        assert!(
+            OxShelfConfig::from_pairs([
+                ("AUTH_METHOD", "ldap"),
+                ("LDAP_SERVER", "ldap://127.0.0.1:389"),
+                ("LDAP_BASE_DN", "ou=Users,dc=example,dc=test"),
+                ("LDAP_START_TLS", "false"),
+            ])
+            .is_err(),
+            "plaintext ldap:// with LDAP_START_TLS=false must be rejected"
+        );
+
+        // Mandatory StartTLS is the default for ldap:// (even without setting LDAP_START_TLS):
+        // against a plain TCP socket that closes on StartTLS it fails closed (no plaintext fallback).
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let stopper = tokio::spawn(async move {
@@ -957,7 +970,6 @@ async fn ldap_empty_password_ambiguous_partial_and_starttls_fail_closed() -> Res
                 ("AUTH_METHOD", "ldap".to_owned()),
                 ("LDAP_SERVER", format!("ldap://127.0.0.1:{port}")),
                 ("LDAP_BASE_DN", "ou=Users,dc=example,dc=test".to_owned()),
-                ("LDAP_START_TLS", "true".to_owned()),
             ],
             None,
             None,
@@ -2202,7 +2214,9 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
         );
         assert_eq!(dumped["attrs_after_parsing"]["groups"], json!(["Writers"]));
 
-        // 8b. SAML2_AUTOLOAD_METADATA SSRF block: real local loopback HTTP server is BLOCKED by SsrUrlValidator!
+        // 8b. SAML2_AUTOLOAD_METADATA HTTPS-only + SSRF block:
+        // (1) Plaintext http:// metadata URL is rejected at config validation before any network request.
+        // (2) https:// loopback URL is still blocked by SsrUrlValidator before connecting!
         let meta_hits = Arc::new(AtomicUsize::new(0));
         let meta_hits_clone = Arc::clone(&meta_hits);
         let meta_xml = build_idp_metadata_xml(IDP_ENTITY_ID, IDP_SSO_URL, Some(IDP_SLO_URL), IDP_CERT_PEM)?;
@@ -2221,6 +2235,20 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
             let _ = axum::serve(listener, meta_app).await;
         });
 
+        assert!(
+            OxShelfConfig::from_pairs([
+                ("AUTH_METHOD", "saml2"),
+                ("SAML2_AUTOLOAD_METADATA", "true"),
+                (
+                    "SAML2_IDP_ENTITYID",
+                    &format!("http://127.0.0.1:{port}/idp-metadata.xml")
+                ),
+            ])
+            .is_err(),
+            "SAML2_AUTOLOAD_METADATA must reject http:// metadata URLs at config load"
+        );
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 0);
+
         let ssrf_srv = Server::start(
             &fixture,
             vec![
@@ -2228,7 +2256,7 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
                 ("SAML2_AUTOLOAD_METADATA", "true".to_owned()),
                 (
                     "SAML2_IDP_ENTITYID",
-                    format!("http://127.0.0.1:{port}/idp-metadata.xml"),
+                    format!("https://127.0.0.1:{port}/idp-metadata.xml"),
                 ),
             ],
             None,
@@ -2244,7 +2272,7 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
         assert_eq!(
             meta_hits.load(Ordering::SeqCst),
             0,
-            "SsrUrlValidator must block loopback metadata fetch before connecting"
+            "SsrUrlValidator must block loopback https:// metadata fetch before connecting"
         );
         server_task.abort();
 
@@ -2450,6 +2478,187 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
         let (_, _, dom_resp) = post_acs_and_follow(&mut c_dom, &dom_xml).await?;
         dom_resp.status(302);
         assert_eq!(dom_resp.location()?, "/login");
+        Ok(())
+    })
+    .await
+}
+
+/// Regression test for Finding #4: abandoned expired `saml2_acs:` entries are reclaimed
+/// independently of SAML2 callback traffic while live `saml2_replay:` entries survive, AND
+/// filling the SAML2 ACS entry-count or byte cap rejects subsequent `POST /saml2/acs` requests
+/// with `503 Service Unavailable` without growing cache storage.
+#[tokio::test]
+async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> {
+    fn count_cache_files(dir: &Path) -> usize {
+        let mut total = 0;
+        let Ok(l1) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        for d1 in l1.flatten() {
+            if !d1.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if let Ok(l2) = std::fs::read_dir(d1.path()) {
+                for d2 in l2.flatten() {
+                    if !d2.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    if let Ok(files) = std::fs::read_dir(d2.path()) {
+                        total += files
+                            .flatten()
+                            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+                            .count();
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    live(|fixture| async move {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let sessions_dir = tempfile::tempdir()?;
+        let cache_dir = tempfile::tempdir()?;
+
+        let config = OxShelfConfig::from_pairs([
+            ("APP_URL", APP_URL),
+            ("APP_KEY", FIXTURE_KEY),
+            ("AUTH_METHOD", "saml2"),
+            ("MAIL_DRIVER", "log"),
+            ("CACHE_DRIVER", "file"),
+            ("SAML2_IDP_ENTITYID", IDP_ENTITY_ID),
+            ("SAML2_IDP_SSO", IDP_SSO_URL),
+            ("SAML2_IDP_x509", IDP_CERT_PEM),
+        ])?;
+        let mut services = Services::load(&config, &root).map_err(|e| e.to_string())?;
+        services.sessions = Box::new(FileSessions::new(sessions_dir.path(), Duration::from_secs(3600)));
+        services.cache = Box::new(FileCache::new(cache_dir.path()));
+
+        // Seed an expired abandoned `saml2_acs:` file AND a live `saml2_replay:` file directly
+        // into the FileCache before starting the app.
+        let direct_cache = FileCache::new(cache_dir.path());
+        direct_cache.put(
+            "saml2_acs:0123456789abcdef",
+            b"abandoned-payload",
+            Duration::from_secs(60),
+        )?;
+        let mut abandoned_path = None;
+        for d1 in std::fs::read_dir(cache_dir.path())?.flatten() {
+            if !d1.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            for d2 in std::fs::read_dir(d1.path())?.flatten() {
+                if !d2.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                for f in std::fs::read_dir(d2.path())?.flatten() {
+                    if f.file_type().is_ok_and(|t| t.is_file()) {
+                        abandoned_path = Some(f.path());
+                    }
+                }
+            }
+        }
+        let abandoned_path = abandoned_path.ok_or("missing seeded saml2_acs cache file")?;
+        std::fs::write(&abandoned_path, b"0000000001abandoned-payload")?;
+
+        let replay_key = "saml2_replay:https://idp.example.test:_live_assertion_99";
+        assert!(direct_cache.add(replay_key, b"1999999999", Duration::from_secs(600))?);
+        assert_eq!(count_cache_files(cache_dir.path()), 2);
+
+        // Configure tight cap: max 2 outstanding handoffs, 8 KiB total.
+        let app = WebApp::new(config, fixture.repo.clone(), services, &root)?.with_saml2_acs_limits(2, 8192);
+        let srv = Server {
+            router: web_router(app),
+            cache_dir,
+            _sessions_dir: sessions_dir,
+            _media_dir: tempfile::tempdir()?,
+        };
+
+        // 1. An unrelated non-SAML request triggers periodic cache expiry reclamation:
+        //    the expired `saml2_acs:` file is deleted while the live `saml2_replay:` survives!
+        let mut client = srv.client();
+        client.get("/status").await?.status(200);
+        for _ in 0..30 {
+            if !abandoned_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !abandoned_path.exists(),
+            "expired abandoned saml2_acs file must be reclaimed independently of callback traffic"
+        );
+        assert_eq!(
+            FileCache::new(srv.cache_dir.path()).get(replay_key)?.as_deref(),
+            Some(b"1999999999".as_slice()),
+            "live saml2_replay entry MUST survive cache expiry reclamation"
+        );
+        assert_eq!(count_cache_files(srv.cache_dir.path()), 1);
+
+        // 2. Fill the entry-count cap (2 entries): 1st and 2nd POST /saml2/acs succeed (302);
+        //    3rd POST /saml2/acs is rejected with 503 without growing disk storage!
+        let r1 = client
+            .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
+            .await?;
+        r1.status(302);
+        let loc1 = r1.location()?.to_owned();
+        let r2 = client
+            .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
+            .await?;
+        r2.status(302);
+        assert_eq!(count_cache_files(srv.cache_dir.path()), 3);
+
+        let r3 = client
+            .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
+            .await?;
+        r3.status(503);
+        assert_eq!(
+            r3.headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("10")
+        );
+        assert_eq!(
+            count_cache_files(srv.cache_dir.path()),
+            3,
+            "rejected POST /saml2/acs must NOT grow cache storage"
+        );
+
+        // Consuming one handoff via GET /saml2/acs?id=... frees capacity for a new POST.
+        client.get(&loc1).await?.status(302);
+        let r4 = client
+            .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
+            .await?;
+        r4.status(302);
+
+        // 3. MemoryCache (`CACHE_DRIVER=array`) enforces the cumulative byte cap too.
+        let mem_cfg = OxShelfConfig::from_pairs([
+            ("APP_URL", APP_URL),
+            ("APP_KEY", FIXTURE_KEY),
+            ("AUTH_METHOD", "saml2"),
+            ("MAIL_DRIVER", "log"),
+            ("CACHE_DRIVER", "array"),
+            ("SAML2_IDP_ENTITYID", IDP_ENTITY_ID),
+            ("SAML2_IDP_SSO", IDP_SSO_URL),
+            ("SAML2_IDP_x509", IDP_CERT_PEM),
+        ])?;
+        let mut mem_services = Services::load(&mem_cfg, &root).map_err(|e| e.to_string())?;
+        let mem_sessions = tempfile::tempdir()?;
+        mem_services.sessions = Box::new(FileSessions::new(mem_sessions.path(), Duration::from_secs(3600)));
+        let mem_app =
+            WebApp::new(mem_cfg, fixture.repo.clone(), mem_services, &root)?.with_saml2_acs_limits(16, 256);
+        let mem_srv = Server {
+            router: web_router(mem_app),
+            cache_dir: tempfile::tempdir()?,
+            _sessions_dir: mem_sessions,
+            _media_dir: tempfile::tempdir()?,
+        };
+        let mut mem_client = mem_srv.client();
+        let big_payload = "A".repeat(400);
+        let over_bytes = mem_client
+            .post_form("/saml2/acs", &[("SAMLResponse", &big_payload)])
+            .await?;
+        over_bytes.status(503);
         Ok(())
     })
     .await

@@ -70,6 +70,28 @@ fn validate(name: &str, email: &str) -> DomainResult<()> {
     Ok(())
 }
 
+/// Validates a `users.external_auth_id` value.
+///
+/// Rejects whitespace-only values and values exceeding 191 characters while preserving exact
+/// bytes (including trailing spaces) on non-blank identifiers. When `allow_empty` is `true`,
+/// the exact empty string `""` is accepted to represent an unset/cleared binding.
+pub(crate) fn validate_external_auth_id(value: &str, allow_empty: bool) -> DomainResult<()> {
+    if value.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(DomainError::Invalid("external_auth_id cannot be blank"))
+        };
+    }
+    if value.trim().is_empty() {
+        return Err(DomainError::Invalid("external_auth_id cannot be blank"));
+    }
+    if value.chars().count() > 191 {
+        return Err(DomainError::Invalid("external_auth_id is too long"));
+    }
+    Ok(())
+}
+
 impl Repository {
     /// Lists accounts without returning secret fields.
     pub async fn list_users(&self, actor: &UserContext) -> DomainResult<Vec<User>> {
@@ -210,6 +232,9 @@ impl Repository {
         if invite && input.password.is_some() {
             return Err(DomainError::Invalid("invited accounts cannot have a password"));
         }
+        if let Some(ext) = external_auth_id {
+            validate_external_auth_id(ext, true)?;
+        }
         self.authorize_roles(actor, input.role_ids).await?;
         let hash = match input.password {
             Some(password) => self.hash_in_background(password).await?,
@@ -306,6 +331,9 @@ impl Repository {
         input: &UserPatch<'_>,
     ) -> DomainResult<User> {
         actor.require(Permission::UsersManage)?;
+        if let Some(ext) = input.external_auth_id {
+            validate_external_auth_id(ext, true)?;
+        }
         let roles = input.roles;
         if let Some(roles) = roles {
             actor.require(Permission::UserRolesManage)?;
@@ -369,6 +397,56 @@ impl Repository {
         self.user(id).await?.ok_or(DomainError::NotFound)
     }
 
+    /// Returns all users whose `external_auth_id` matches `external_auth_id` byte-for-byte.
+    ///
+    /// MariaDB's `utf8mb4_bin` uses PAD SPACE semantics (`'alice' = 'alice '`), so this query
+    /// checks `OCTET_LENGTH` in SQL AND re-filters exact bytes in Rust.
+    pub(crate) async fn find_exact_external_auth_id_rows_on(
+        &self,
+        db: &mut MySqlConnection,
+        external_auth_id: &str,
+        for_update: bool,
+    ) -> DomainResult<Vec<User>> {
+        let users = self.prefix.table("users");
+        let lock_clause = if for_update { " FOR UPDATE" } else { "" };
+        let rows: Vec<User> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM {users} \
+             WHERE external_auth_id COLLATE utf8mb4_bin = ? \
+             AND OCTET_LENGTH(external_auth_id) = OCTET_LENGTH(?) \
+             ORDER BY id{lock_clause}"
+        )))
+        .bind(external_auth_id)
+        .bind(external_auth_id)
+        .fetch_all(&mut *db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|user| user.external_auth_id.as_bytes() == external_auth_id.as_bytes())
+            .collect())
+    }
+
+    /// Validates `external_auth_id` and enforces exact-byte uniqueness across all users.
+    ///
+    /// Caller MUST hold `self.lock_domain(db)` in the active transaction.
+    pub(crate) async fn ensure_external_auth_id_unique_on(
+        &self,
+        db: &mut MySqlConnection,
+        external_auth_id: &str,
+        exclude_user_id: Option<u32>,
+    ) -> DomainResult<()> {
+        validate_external_auth_id(external_auth_id, true)?;
+        if external_auth_id.is_empty() {
+            return Ok(());
+        }
+        let matches = self
+            .find_exact_external_auth_id_rows_on(db, external_auth_id, true)
+            .await?;
+        if matches.iter().any(|user| Some(user.id) != exclude_user_id) {
+            return Err(DomainError::Invalid("external_auth_id is already in use"));
+        }
+        Ok(())
+    }
+
     async fn save_user_metadata(
         &self,
         db: &mut MySqlConnection,
@@ -377,6 +455,8 @@ impl Repository {
         language: Option<&str>,
     ) -> DomainResult<()> {
         if let Some(external_auth_id) = external_auth_id {
+            self.ensure_external_auth_id_unique_on(db, external_auth_id, Some(id))
+                .await?;
             let table = self.prefix.table("users");
             sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {table} SET external_auth_id=? WHERE id=?"
