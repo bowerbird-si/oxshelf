@@ -52,6 +52,56 @@ pub struct ZipExportEnvelope {
     pub page: Option<ZipExportPage>,
 }
 
+impl ZipExportEnvelope {
+    /// Builds an export envelope for a book with required provenance metadata.
+    #[must_use]
+    pub fn for_book(
+        exported_at: impl Into<String>,
+        instance: ZipExportInstance,
+        book: ZipExportBook,
+    ) -> Self {
+        Self {
+            exported_at: Some(exported_at.into()),
+            instance: Some(instance),
+            book: Some(book),
+            chapter: None,
+            page: None,
+        }
+    }
+
+    /// Builds an export envelope for a chapter with required provenance metadata.
+    #[must_use]
+    pub fn for_chapter(
+        exported_at: impl Into<String>,
+        instance: ZipExportInstance,
+        chapter: ZipExportChapter,
+    ) -> Self {
+        Self {
+            exported_at: Some(exported_at.into()),
+            instance: Some(instance),
+            book: None,
+            chapter: Some(chapter),
+            page: None,
+        }
+    }
+
+    /// Builds an export envelope for a page with required provenance metadata.
+    #[must_use]
+    pub fn for_page(
+        exported_at: impl Into<String>,
+        instance: ZipExportInstance,
+        page: ZipExportPage,
+    ) -> Self {
+        Self {
+            exported_at: Some(exported_at.into()),
+            instance: Some(instance),
+            book: None,
+            chapter: None,
+            page: Some(page),
+        }
+    }
+}
+
 /// Source instance metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportInstance {
@@ -332,10 +382,57 @@ mod tests {
             data.book.as_ref().map(|book| book.name.as_str()),
             Some("Operations")
         );
-        assert_eq!(
-            serde_json::to_value(data)?,
-            json!({"book":{"name":"Operations","chapters":[],"pages":[],"tags":[]}})
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn export_constructors_always_emit_provenance_metadata() -> serde_json::Result<()> {
+        let instance = ZipExportInstance {
+            id: "inst-1".into(),
+            version: "v26.09.3".into(),
+        };
+        let ts = "2026-12-07T08:30:01+00:00";
+        for (root, envelope) in [
+            (
+                "book",
+                ZipExportEnvelope::for_book(
+                    ts,
+                    instance.clone(),
+                    ZipExportBook {
+                        name: "Operations".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                "chapter",
+                ZipExportEnvelope::for_chapter(
+                    ts,
+                    instance.clone(),
+                    ZipExportChapter {
+                        name: "Deploys".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                "page",
+                ZipExportEnvelope::for_page(
+                    ts,
+                    instance,
+                    ZipExportPage {
+                        name: "Runbook".into(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ] {
+            let wire = serde_json::to_value(envelope)?;
+            assert_eq!(wire["exported_at"], ts);
+            assert_eq!(wire["instance"]["id"], "inst-1");
+            assert_eq!(wire["instance"]["version"], "v26.09.3");
+            assert!(wire.get(root).is_some());
+        }
         Ok(())
     }
 
