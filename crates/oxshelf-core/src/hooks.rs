@@ -148,6 +148,13 @@ impl DomainTransaction<'_> {
         Ok(())
     }
 
+    pub(crate) async fn commit_with_activities<'a>(
+        self,
+        events: impl IntoIterator<Item = &'a crate::activity::ActivityEvent>,
+    ) -> DomainResult<()> {
+        self.repo.commit_with_activities(self.tx, events).await
+    }
+
     /// Rolls back the transaction.
     pub async fn rollback(self) -> DomainResult<()> {
         self.tx.rollback().await?;

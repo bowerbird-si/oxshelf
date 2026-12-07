@@ -54,24 +54,6 @@ pub struct Webhook {
     pub updated_at: Option<OffsetDateTime>,
 }
 
-impl Webhook {
-    fn related(&self) -> Value {
-        let endpoint = Url::parse(&self.endpoint).ok().map(|mut url| {
-            let _ = url.set_password(None);
-            let _ = url.set_username("");
-            url.set_query(None);
-            url.set_fragment(None);
-            url.to_string()
-        });
-        json!({
-            "id":self.id,"name":self.name,"endpoint":endpoint,"active":self.active,
-            "timeout":self.timeout,"last_error":self.last_error,
-            "created_at":stamp(self.created_at),"updated_at":stamp(self.updated_at),
-            "last_called_at":stamp(self.last_called_at),"last_errored_at":stamp(self.last_errored_at)
-        })
-    }
-}
-
 /// Manages stored webhook settings and event selections.
 pub struct WebhookRepo<'a>(&'a Repository);
 
@@ -202,8 +184,7 @@ impl<'a> WebhookRepo<'a> {
         }
         let webhook = self.get_on(&mut tx, id, false).await?;
         let event = self.activity(&mut tx, actor, kind, &webhook).await?;
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(id)
     }
 
@@ -225,8 +206,7 @@ impl<'a> WebhookRepo<'a> {
         let event = self
             .activity(&mut tx, actor, ActivityType::WEBHOOK_DELETE, &webhook)
             .await?;
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 
@@ -247,13 +227,12 @@ impl<'a> WebhookRepo<'a> {
                 None,
             )
             .await?;
-        event.related_item = Some(webhook.related());
         event.related_path = vec!["settings".into(), "webhooks".into(), webhook.id.to_string()];
         Ok(event)
     }
 }
 
-/// Formats and queues matching webhook subscriptions after an activity commits.
+/// Snapshots and queues matching webhook subscriptions within the activity transaction.
 pub struct WebhookFormatter<'a> {
     repo: &'a Repository,
     config: &'a OxShelfConfig,
@@ -266,22 +245,27 @@ impl<'a> WebhookFormatter<'a> {
     }
 
     /// Snapshots the payload and enqueues it for every active matching webhook.
-    pub async fn enqueue(&self, event: &ActivityEvent, event_text: &str) -> sqlx::Result<()> {
+    pub async fn enqueue_on(
+        &self,
+        db: &mut MySqlConnection,
+        event: &ActivityEvent,
+        event_text: &str,
+    ) -> sqlx::Result<()> {
         let hooks = self.repo.prefix.table("webhooks");
         let tracked = self.repo.prefix.table("webhook_tracked_events");
         let targets: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT w.id,w.name FROM {hooks} w WHERE w.active=1 AND EXISTS (SELECT 1 FROM {tracked} t WHERE t.webhook_id=w.id AND t.event IN ('all',?)) ORDER BY w.id"
-        ))).bind(&event.record.event).fetch_all(&self.repo.pool).await?;
+        ))).bind(&event.record.event).fetch_all(&mut *db).await?;
         if targets.is_empty() {
             return Ok(());
         }
-        let user = self.user(u32::try_from(event.record.user_id).ok()).await?;
+        let user = self.user(db, u32::try_from(event.record.user_id).ok()).await?;
         let profile = user["slug"]
             .as_str()
             .and_then(|slug| self.config.url(&["user", slug]).ok());
         let name = user["name"].as_str().unwrap_or_default();
         let entity = if let ActivityDetail::Entity { key, .. } = event.detail {
-            self.repo.audit_entity(key).await?
+            self.repo.audit_entity_on(db, key).await?
         } else {
             None
         };
@@ -294,12 +278,14 @@ impl<'a> WebhookFormatter<'a> {
             "triggered_by":user,"triggered_by_profile_url":profile.map(|url| url.to_string())
         });
         if let Some(row) = entity {
-            if let Some(url) = entity_link(self.repo, self.config, &row).await? {
+            if let Some(url) = entity_link_on(self.repo, db, self.config, &row).await? {
                 payload["url"] = json!(url.as_str());
             }
-            payload["related_item"] = self.entity(&row, &event.record.event).await?;
-        } else if let Some(item) = &event.related_item {
-            payload["related_item"] = item.clone();
+            payload["related_item"] = self.entity(db, &row, &event.record.event).await?;
+        } else {
+            if let Some(item) = &event.related_item {
+                payload["related_item"] = item.clone();
+            }
             if !event.related_path.is_empty() {
                 let segments: Vec<_> = event.related_path.iter().map(String::as_str).collect();
                 if let Ok(url) = self.config.url(&segments) {
@@ -311,48 +297,49 @@ impl<'a> WebhookFormatter<'a> {
         for (id, name) in targets {
             payload["webhook_id"] = json!(id);
             payload["webhook_name"] = json!(name);
-            queue.enqueue_webhook(id, payload.clone()).await?;
+            queue.enqueue_webhook_on(db, id, payload.clone()).await?;
         }
         Ok(())
     }
 
-    async fn user(&self, id: Option<u32>) -> sqlx::Result<Value> {
+    async fn user(&self, db: &mut MySqlConnection, id: Option<u32>) -> sqlx::Result<Value> {
         let Some(id) = id else {
             return Ok(Value::Null);
         };
-        user_snapshot(self.repo, &mut *self.repo.pool.acquire().await?, id).await
+        user_snapshot(self.repo, db, id).await
     }
 
-    async fn entity(&self, row: &Entity, event: &str) -> sqlx::Result<Value> {
+    async fn entity(&self, db: &mut MySqlConnection, row: &Entity, event: &str) -> sqlx::Result<Value> {
         let mut item = json!({
             "id":row.key.id,"type":row.key.kind.as_str(),"name":row.name,"slug":row.slug,
             "book_id":row.book_id,"chapter_id":row.chapter_id,"priority":row.priority,
             "created_at":stamp(row.created_at),"updated_at":stamp(row.updated_at),"deleted_at":stamp(row.deleted_at),
-            "owned_by":self.user(row.owned_by).await?,
-            "created_by":self.user(row.created_by).await?,
-            "updated_by":self.user(row.updated_by).await?
+            "owned_by":self.user(db, row.owned_by).await?,
+            "created_by":self.user(db, row.created_by).await?,
+            "updated_by":self.user(db, row.updated_by).await?
         });
         if row.key.kind == EntityType::Page {
             let pages = self.repo.prefix.table("entity_page_data");
-            let page: Option<crate::models::Page> = {
-                let entities = self.repo.prefix.table("entities");
-                sqlx::query_as(AssertSqlSafe(format!("SELECT e.*,p.* FROM {entities} e JOIN {pages} p ON p.page_id=e.id WHERE e.type='page' AND e.id=?")))
-                    .bind(row.key.id).fetch_optional(&self.repo.pool).await?
-            };
-            if let Some(page) = page {
-                item["html"] = json!(page.html);
-                item["text"] = json!(page.text);
-                item["markdown"] = json!(page.markdown);
-                item["draft"] = json!(page.draft);
-                item["template"] = json!(page.template);
-                item["revision_count"] = json!(page.revision_count);
-                item["editor"] = json!(page.editor);
+            let page: Option<(bool, bool, u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT draft,template,revision_count,editor FROM {pages} WHERE page_id=?"
+            )))
+            .bind(row.key.id)
+            .fetch_optional(&mut *db)
+            .await?;
+            if let Some((draft, template, revision_count, editor)) = page {
+                item["draft"] = json!(draft);
+                item["template"] = json!(template);
+                item["revision_count"] = json!(revision_count);
+                item["editor"] = json!(editor);
+            }
+            if let Some(object) = item.as_object_mut() {
+                object.remove("deleted_at");
             }
             if matches!(event, ActivityType::PAGE_CREATE | ActivityType::PAGE_UPDATE) {
                 let revisions = self.repo.prefix.table("page_revisions");
                 let revision: Option<crate::revisions::Revision> = sqlx::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {revisions} WHERE page_id=? AND type='version' ORDER BY created_at DESC,id DESC LIMIT 1"
-                ))).bind(row.key.id).fetch_optional(&self.repo.pool).await?;
+                ))).bind(row.key.id).fetch_optional(&mut *db).await?;
                 item["current_revision"] = revision.as_ref().map_or(Value::Null, revision_snapshot);
             }
         } else {
@@ -362,7 +349,7 @@ impl<'a> WebhookFormatter<'a> {
             )))
             .bind(row.key.id)
             .bind(row.key.kind.as_str())
-            .fetch_optional(&self.repo.pool)
+            .fetch_optional(&mut *db)
             .await?;
             if let Some(data) = data {
                 item["description"] = json!(data.description);
@@ -382,35 +369,22 @@ pub(crate) async fn user_snapshot(
     id: u32,
 ) -> sqlx::Result<Value> {
     let table = repo.prefix.table("users");
-    let row: Option<UserAttributes> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT name,email,slug,external_auth_id,system_name,email_confirmed,image_id,created_at,updated_at FROM {table} WHERE id=?"
-        ))).bind(id).fetch_optional(db).await?;
-    Ok(row.map_or(Value::Null, |row| {
-        json!({
-            "id":id,"name":row.name,"email":row.email,"slug":row.slug,"external_auth_id":row.external_auth_id,
-            "system_name":row.system_name,"email_confirmed":row.email_confirmed,"image_id":row.image_id,
-            "created_at":stamp(row.created_at),"updated_at":stamp(row.updated_at)
-        })
-    }))
-}
-#[derive(sqlx::FromRow)]
-struct UserAttributes {
-    name: String,
-    email: String,
-    slug: String,
-    external_auth_id: String,
-    system_name: Option<String>,
-    email_confirmed: bool,
-    image_id: i32,
-    created_at: Option<OffsetDateTime>,
-    updated_at: Option<OffsetDateTime>,
+    let row: Option<(String, String)> =
+        sqlx::query_as(AssertSqlSafe(format!("SELECT name,slug FROM {table} WHERE id=?")))
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map_or(
+        Value::Null,
+        |(name, slug)| json!({"id":id,"name":name,"slug":slug}),
+    ))
 }
 
 pub(crate) fn revision_snapshot(rev: &crate::revisions::Revision) -> Value {
     json!({
-        "id":rev.id,"page_id":rev.page_id,"name":rev.name,"html":rev.html,"text":rev.text,
+        "id":rev.id,"page_id":rev.page_id,"name":rev.name,
         "created_by":rev.created_by,"created_at":stamp(rev.created_at),"updated_at":stamp(rev.updated_at),
-        "slug":rev.slug,"book_slug":rev.book_slug,"type":rev.kind,"markdown":rev.markdown,
+        "slug":rev.slug,"book_slug":rev.book_slug,"type":rev.kind,
         "summary":rev.summary,"revision_number":rev.revision_number
     })
 }
@@ -429,8 +403,9 @@ pub(crate) fn stamp(time: Option<OffsetDateTime>) -> Option<String> {
     ))
 }
 
-pub(crate) async fn entity_link(
+async fn entity_link_on(
     repo: &Repository,
+    db: &mut MySqlConnection,
     config: &OxShelfConfig,
     entity: &Entity,
 ) -> sqlx::Result<Option<Url>> {
@@ -441,7 +416,10 @@ pub(crate) async fn entity_link(
             let Some(book) = entity.book_id else {
                 return Ok(None);
             };
-            let Some(book) = repo.audit_entity(EntityKey::new(book, EntityType::Book)).await? else {
+            let Some(book) = repo
+                .audit_entity_on(db, EntityKey::new(book, EntityType::Book))
+                .await?
+            else {
                 return Ok(None);
             };
             config

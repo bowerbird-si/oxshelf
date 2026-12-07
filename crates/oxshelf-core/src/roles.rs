@@ -153,8 +153,7 @@ impl Repository {
             )
             .await?;
         event.related_item = Some(role_snapshot(&self.lock_role(&mut tx, id).await?));
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         self.role(id).await?.ok_or(DomainError::NotFound)
     }
 
@@ -277,8 +276,7 @@ impl Repository {
             )
             .await?;
         event.related_item = Some(role_snapshot(&self.lock_role(&mut tx, id).await?));
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         self.role(id).await?.ok_or(DomainError::NotFound)
     }
 
@@ -363,8 +361,7 @@ impl Repository {
             )
             .await?;
         event.related_item = Some(role_snapshot(&role));
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 

@@ -77,6 +77,7 @@ pub struct WebApp {
     reset_jobs: Arc<tokio::sync::Semaphore>,
     upload_limiter: UploadLimiter,
     job_pump: tokio::sync::Mutex<()>,
+    activity_queue: m3c::ActivityQueue,
     ssr_validator: oxshelf_core::ssr::SsrUrlValidator,
 }
 
@@ -125,27 +126,31 @@ impl WebApp {
             .as_ref()
             .map(|theme| theme.join("lang"))
             .filter(|lang| lang.is_dir());
-        let listener = m3c::ActivityQueue {
-            repo: repo.clone(),
+        let activity_queue = m3c::ActivityQueue {
+            wake: Default::default(),
             config: config.clone(),
             lang: oxshelf_lang::Catalogs::load(
                 root.join("lang"),
                 theme_lang.as_deref(),
                 config.get("APP_LANG").unwrap_or("en"),
             )?,
-            mail: oxshelf_mail::MailConfig::from_env(|key| config.get(key)).ok(),
+            mail: oxshelf_mail::MailConfig::from_env(|key| config.get(key))
+                .ok()
+                .map(Arc::new),
         };
         Ok(Self {
             media_storage,
             ssr_validator: oxshelf_core::ssr::SsrUrlValidator::from_config(&config),
             job_pump: Default::default(),
             repo: repo
-                .with_activity_listener(listener)
+                .with_activity_dispatcher(activity_queue.clone())
+                .with_activity_listener(activity_queue.clone())
                 .with_auth_options(&config)
                 .with_content_options(ContentOptions::from_config(&config))
                 .with_domain_hook(SearchIndex)
                 .with_domain_hook(ReferenceUpdater::from_config(&config)),
             config,
+            activity_queue,
             services,
             views: ViewEngine::new(root, theme.as_deref())?,
             public: root.join("public"),
@@ -165,9 +170,18 @@ impl WebApp {
     /// The count does not include jobs already processed by the background pump.
     pub async fn drain_jobs(&self) -> sqlx::Result<usize> {
         let _hold = self.job_pump.lock().await;
-        oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref())
-            .drain(64)
-            .await
+        let worker =
+            oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref());
+        let translate = |locale: &str, key: &str| self.activity_queue.translate_notification(locale, key);
+        let worker = if let Some(mail) = &self.activity_queue.mail {
+            worker.with_notifications(
+                oxshelf_core::notifications::NotificationManager::new(&self.repo, &self.config, mail),
+                &translate,
+            )
+        } else {
+            worker
+        };
+        worker.drain(64).await
     }
 
     /// Builds a router with manually managed queue processing.
@@ -210,9 +224,13 @@ pub fn web_router(state: WebApp) -> Router {
     let state = Arc::new(state);
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let app = Arc::downgrade(&state);
+        let wake = state.activity_queue.wake.clone();
         runtime.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    () = wake.notified() => {}
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 let Some(app) = app.upgrade() else {
                     break;
                 };

@@ -607,10 +607,7 @@ impl Repository {
                         .await?
                 }
             };
-            tx.commit().await?;
-            for activity in activities {
-                self.notify_activity(&activity).await;
-            }
+            self.commit_with_activities(tx, &activities).await?;
             Ok((key, old))
         }
         .await;

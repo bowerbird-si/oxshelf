@@ -1,7 +1,8 @@
 //! BookStack activity taxonomy, IP masking, and post-commit listeners.
 
+use crate::DomainResult;
 use crate::{models::EntityKey, repository::Repository};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, Transaction};
 use std::sync::Arc;
 
 pub use crate::models::Activity as ActivityRecord;
@@ -168,7 +169,7 @@ pub enum ActivityDetail {
     },
 }
 
-/// A committed audit record and the typed details available to listeners.
+/// An audit record and its dispatch details.
 #[derive(Clone)]
 pub struct ActivityEvent {
     /// The persisted audit record.
@@ -177,10 +178,11 @@ pub struct ActivityEvent {
     pub detail: ActivityDetail,
     pub(crate) related_item: Option<serde_json::Value>,
     pub(crate) related_path: Vec<String>,
+    pub(crate) comment_id: Option<u32>,
     pub(crate) new_mentions: Vec<u32>,
 }
 
-/// Post-commit side effects such as queueing a webhook.
+/// Post-commit observation, such as waking a worker for already queued jobs.
 ///
 /// Listeners must handle their own failures. The activity and mutation have
 /// already committed, and listeners cannot roll them back.
@@ -192,7 +194,49 @@ pub trait ActivityListener: Send + Sync {
 /// An object-safe listener future.
 pub type ActivityFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
 
+/// Adds durable side effects to the same transaction as an activity.
+pub trait ActivityDispatcher: Send + Sync {
+    /// Formats and inserts jobs using the originating transaction, without sending anything.
+    fn enqueue<'a>(
+        &'a self,
+        repo: &'a Repository,
+        db: &'a mut MySqlConnection,
+        event: &'a ActivityEvent,
+    ) -> DispatchFuture<'a>;
+}
+
+/// An object-safe future for transactional dispatch.
+pub type DispatchFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = DomainResult<()>> + Send + 'a>>;
+
 impl Repository {
+    /// Sets the dispatcher used when committing an activity transaction.
+    pub fn with_activity_dispatcher(mut self, dispatcher: impl ActivityDispatcher + 'static) -> Self {
+        self.activity_dispatcher = Some(Arc::new(dispatcher));
+        self
+    }
+
+    /// Enqueues side effects and commits before notifying listeners.
+    ///
+    /// An enqueue failure rolls back the transaction, including all activity and job writes.
+    pub async fn commit_with_activities<'a>(
+        &self,
+        mut tx: Transaction<'_, MySql>,
+        events: impl IntoIterator<Item = &'a ActivityEvent>,
+    ) -> DomainResult<()> {
+        let events: Vec<_> = events.into_iter().collect();
+        if let Some(dispatcher) = &self.activity_dispatcher {
+            for event in &events {
+                dispatcher.enqueue(self, &mut tx, event).await?;
+            }
+        }
+        tx.commit().await?;
+        for event in events {
+            self.notify_activity(event).await;
+        }
+        Ok(())
+    }
+
     /// Adds a post-commit listener to this repository handle.
     pub fn with_activity_listener(mut self, listener: impl ActivityListener + 'static) -> Self {
         Arc::make_mut(&mut self.activity_listeners).push(Arc::new(listener));
@@ -208,7 +252,7 @@ impl Repository {
 
     /// Writes an activity in the supplied transaction with an already masked IP, if available.
     ///
-    /// Call [Self::notify_activity] with the returned event only after the transaction commits.
+    /// Use [Self::commit_with_activities] to commit the record and its jobs together.
     pub async fn record_activity_with_ip(
         &self,
         db: &mut MySqlConnection,
@@ -257,6 +301,7 @@ impl Repository {
             detail,
             related_item: None,
             related_path: Vec::new(),
+            comment_id: None,
             new_mentions: Vec::new(),
         })
     }
@@ -270,6 +315,7 @@ impl Repository {
         detail: &str,
         masked_ip: Option<&str>,
     ) -> sqlx::Result<u64> {
+        let target = target.filter(|(_, kind)| matches!(*kind, "bookshelf" | "book" | "chapter" | "page"));
         let table = self.prefix.table("activities");
         let ip = masked_ip
             .map(str::to_owned)
@@ -285,13 +331,21 @@ impl Repository {
 impl Repository {
     /// Looks up an audit target, including items pending in the recycle bin.
     pub async fn audit_entity(&self, key: EntityKey) -> sqlx::Result<Option<crate::models::Entity>> {
+        self.audit_entity_on(&mut *self.pool.acquire().await?, key).await
+    }
+
+    pub(crate) async fn audit_entity_on(
+        &self,
+        db: &mut MySqlConnection,
+        key: EntityKey,
+    ) -> sqlx::Result<Option<crate::models::Entity>> {
         let table = self.prefix.table("entities");
         sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND type=?"
         )))
         .bind(key.id)
         .bind(key.kind.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await
     }
 }
@@ -301,8 +355,8 @@ impl Repository {
 pub struct AuditFilters<'a> {
     /// Event key.
     pub event: &'a str,
-    /// Actor ID. Zero means no filter.
-    pub user: u32,
+    /// Actor ID as supplied in the query. An empty string means no filter.
+    pub user: &'a str,
     /// Lower bound on the activity timestamp.
     pub date_from: &'a str,
     /// Inclusive date or timestamp upper bound.
@@ -332,8 +386,12 @@ impl Repository {
         if !filters.event.is_empty() {
             query.push(" AND type=").push_bind(filters.event);
         }
-        if filters.user != 0 {
-            query.push(" AND user_id=").push_bind(filters.user);
+        if !filters.user.is_empty() {
+            if let Ok(id @ 1..) = filters.user.parse::<i32>() {
+                query.push(" AND user_id=").push_bind(id);
+            } else {
+                query.push(" AND 1=0");
+            }
         }
         if !filters.date_from.is_empty() {
             query
@@ -342,17 +400,10 @@ impl Repository {
                 .push(" AS DATETIME)");
         }
         if !filters.date_to.is_empty() {
-            if filters.date_to.len() == 10 {
-                query
-                    .push(" AND created_at<DATE_ADD(CAST(")
-                    .push_bind(filters.date_to)
-                    .push(" AS DATE), INTERVAL 1 DAY)");
-            } else {
-                query
-                    .push(" AND created_at<=CAST(")
-                    .push_bind(filters.date_to)
-                    .push(" AS DATETIME)");
-            }
+            query
+                .push(" AND created_at<=CAST(")
+                .push_bind(filters.date_to)
+                .push(" AS DATETIME)");
         }
         if !filters.ip.is_empty() {
             let prefix = format!(
@@ -385,7 +436,7 @@ impl Repository {
     }
 
     /// Records a successful HTTP authentication without including credentials.
-    pub async fn audit_login(&self, user: &crate::models::User) -> sqlx::Result<()> {
+    pub async fn audit_login(&self, user: &crate::models::User) -> DomainResult<()> {
         let mut tx = self.pool.begin().await?;
         let event = self
             .record_activity_with_ip(
@@ -396,8 +447,7 @@ impl Repository {
                 None,
             )
             .await?;
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 

@@ -119,8 +119,7 @@ impl<'a> SortRules<'a> {
             .await?;
         activity.related_item = Some(serde_json::json!({"id":id,"name":name,"sequence":sequence}));
         activity.related_path = sort_rule_path(id);
-        tx.commit().await?;
-        repo.notify_activity(&activity).await;
+        tx.commit_with_activities([&activity]).await?;
         Ok(id)
     }
 
@@ -218,8 +217,7 @@ impl<'a> SortRules<'a> {
             .await?;
         activity.related_item = Some(serde_json::json!({"id":id,"name":rule.name,"sequence":rule.sequence}));
         activity.related_path = sort_rule_path(id);
-        tx.commit().await?;
-        repo.notify_activity(&activity).await;
+        tx.commit_with_activities([&activity]).await?;
         Ok(true)
     }
 }

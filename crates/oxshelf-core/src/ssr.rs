@@ -227,7 +227,7 @@ fn is_public(ip: IpAddr) -> bool {
                 | [203, 0, 113, _]
         ),
         IpAddr::V6(ip) => {
-            if let Some(ip) = ip.to_ipv4() {
+            if let Some(ip) = ip.to_ipv4_mapped() {
                 return is_public(ip.into());
             }
             // Only globally scoped unicast, minus documentation and transition ranges.
@@ -235,8 +235,79 @@ fn is_public(ip: IpAddr) -> bool {
             matches!(parts[0], 0x2000..=0x3fff)
                 && !matches!(
                     parts,
-                    [0x2001, 0x0db8 | 0x0000 | 0x0002, ..] | [0x2002 | 0x3fff, ..]
+                    [0x2001, 0x0000..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0x0000..=0x0fff, ..]
                 )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::AddrParseError;
+
+    #[test]
+    fn public_address_boundaries() -> Result<(), AddrParseError> {
+        for (first, last) in [
+            ("0.0.0.0", "0.255.255.255"),
+            ("10.0.0.0", "10.255.255.255"),
+            ("100.64.0.0", "100.127.255.255"),
+            ("127.0.0.0", "127.255.255.255"),
+            ("169.254.0.0", "169.254.255.255"),
+            ("172.16.0.0", "172.31.255.255"),
+            ("192.0.0.0", "192.0.0.255"),
+            ("192.0.2.0", "192.0.2.255"),
+            ("192.88.99.0", "192.88.99.255"),
+            ("192.168.0.0", "192.168.255.255"),
+            ("198.18.0.0", "198.19.255.255"),
+            ("198.51.100.0", "198.51.100.255"),
+            ("203.0.113.0", "203.0.113.255"),
+            ("224.0.0.0", "239.255.255.255"),
+            ("240.0.0.0", "255.255.255.255"),
+            ("::", "::ffff:ffff"),
+            ("::ffff:0.0.0.0", "::ffff:255.255.255.255"),
+            ("::ffff:0:0:0", "::ffff:0:ffff:ffff"),
+            ("64:ff9b::", "64:ff9b::ffff:ffff"),
+            ("64:ff9b:1::", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff"),
+            ("100::", "100::ffff:ffff:ffff:ffff"),
+            ("2001::", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("2001::", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("2001:2::", "2001:2:0:ffff:ffff:ffff:ffff:ffff"),
+            ("2001:10::", "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("2001:20::", "2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("2002::", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("fec0::", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ] {
+            for addr in [first, last] {
+                assert!(!is_public(addr.parse()?), "{addr}");
+            }
+        }
+        for addr in [
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.1.0",
+            "198.20.0.0",
+            "223.255.255.255",
+            "2606:4700:4700::1111",
+            "2001:200::",
+            "2001:db9::",
+            "2003::",
+            "3fff:1000::",
+            "::ffff:93.184.216.34",
+        ] {
+            assert!(is_public(addr.parse()?), "{addr}");
+        }
+        for addr in ["1fff:ffff::", "4000::", "::93.184.216.34"] {
+            assert!(!is_public(addr.parse()?), "{addr}");
+        }
+        Ok(())
     }
 }

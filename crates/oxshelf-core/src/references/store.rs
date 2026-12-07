@@ -139,8 +139,7 @@ impl<'a> ReferenceStore<'a> {
                 "regenerate-references",
             )
             .await?;
-        tx.commit().await?;
-        self.0.notify_activity(&activity).await;
+        tx.commit_with_activities([&activity]).await?;
         Ok(())
     }
 }

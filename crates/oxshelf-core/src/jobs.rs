@@ -1,9 +1,13 @@
 //! JSON jobs stored in the existing BookStack database queue tables.
 
-use crate::{repository::Repository, ssr::SsrUrlValidator};
-use oxshelf_mail::{EmailMessage, MailTransport};
+use crate::{
+    notifications::{NotificationJob, NotificationManager},
+    repository::Repository,
+    ssr::SsrUrlValidator,
+};
+use oxshelf_mail::MailTransport;
 use serde::{Deserialize, Serialize};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, MySqlConnection};
 
 const QUEUE: &str = "oxshelf";
 const MAX_ATTEMPTS: u8 = 3;
@@ -14,7 +18,7 @@ const LEASE_SECONDS: u32 = 1200;
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Job {
     Webhook { id: u32, body: serde_json::Value },
-    Mail { message: Box<EmailMessage> },
+    Notification { notification: NotificationJob },
 }
 
 /// Enqueues OxShelf jobs in the repository's table namespace.
@@ -28,32 +32,45 @@ impl<'a> JobQueue<'a> {
 
     /// Enqueues a webhook ID and a snapshot of its formatted event.
     pub async fn enqueue_webhook(&self, id: u32, body: serde_json::Value) -> sqlx::Result<u64> {
-        self.enqueue(Job::Webhook { id, body }).await
+        self.enqueue_webhook_on(&mut *self.0.pool.acquire().await?, id, body)
+            .await
     }
 
-    /// Enqueues an assembled email without storing any transport credentials.
-    pub async fn enqueue_mail(&self, message: EmailMessage) -> sqlx::Result<u64> {
-        self.enqueue(Job::Mail {
-            message: Box::new(message),
-        })
-        .await
+    pub(crate) async fn enqueue_webhook_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+        body: serde_json::Value,
+    ) -> sqlx::Result<u64> {
+        self.enqueue_on(db, Job::Webhook { id, body }).await
     }
 
-    async fn enqueue(&self, job: Job) -> sqlx::Result<u64> {
+    pub(crate) async fn enqueue_notification_on(
+        &self,
+        db: &mut MySqlConnection,
+        notification: NotificationJob,
+    ) -> sqlx::Result<u64> {
+        self.enqueue_on(db, Job::Notification { notification }).await
+    }
+
+    async fn enqueue_on(&self, db: &mut MySqlConnection, job: Job) -> sqlx::Result<u64> {
         let table = self.0.prefix.table("jobs");
         let payload = serde_json::to_string(&job).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
         Ok(sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (queue,payload,attempts,available_at,created_at) VALUES (?,?,0,UNIX_TIMESTAMP(),UNIX_TIMESTAMP())"
         )))
-        .bind(QUEUE).bind(payload).execute(&self.0.pool).await?.last_insert_id())
+        .bind(QUEUE).bind(payload).execute(db).await?.last_insert_id())
     }
 }
+
+type Translate<'a> = &'a (dyn Fn(&str, &str) -> String + Sync);
 
 /// Executes one job at a time and makes each reservation visible before delivery.
 pub struct JobWorker<'a> {
     repo: &'a Repository,
     validator: &'a SsrUrlValidator,
     mail: &'a dyn MailTransport,
+    notifications: Option<(NotificationManager<'a>, Translate<'a>)>,
 }
 
 impl<'a> JobWorker<'a> {
@@ -67,7 +84,14 @@ impl<'a> JobWorker<'a> {
             repo,
             validator,
             mail,
+            notifications: None,
         }
+    }
+
+    /// Enables rendering of queued notifications with fresh recipient and permission data.
+    pub fn with_notifications(mut self, manager: NotificationManager<'a>, translate: Translate<'a>) -> Self {
+        self.notifications = Some((manager, translate));
+        self
     }
 
     /// Runs at most one available job. A failed delivery is retried with backoff.
@@ -75,15 +99,8 @@ impl<'a> JobWorker<'a> {
         let jobs = self.repo.prefix.table("jobs");
         let mut tx = self.repo.pool.begin().await?;
         let row: Option<(u64, String, u8)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT id,payload,attempts FROM {jobs} WHERE queue=? AND reserved_at IS NULL AND available_at<=UNIX_TIMESTAMP() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
-        ))).bind(QUEUE).fetch_optional(&mut *tx).await?;
-        let row = if row.is_some() {
-            row
-        } else {
-            sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT id,payload,attempts FROM {jobs} WHERE queue=? AND reserved_at<UNIX_TIMESTAMP()-? ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
-            ))).bind(QUEUE).bind(LEASE_SECONDS).fetch_optional(&mut *tx).await?
-        };
+            "SELECT id,payload,attempts FROM {jobs} WHERE queue=? AND ((reserved_at IS NULL AND available_at<=UNIX_TIMESTAMP()) OR (reserved_at IS NOT NULL AND reserved_at<=UNIX_TIMESTAMP()-?)) ORDER BY COALESCE(reserved_at,available_at),id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        ))).bind(QUEUE).bind(LEASE_SECONDS).fetch_optional(&mut *tx).await?;
         let Some((id, payload, prior)) = row else {
             return Ok(false);
         };
@@ -110,17 +127,8 @@ impl<'a> JobWorker<'a> {
                         .await,
                     false,
                 ),
-                Ok(Job::Mail { message }) => {
-                    let sent =
-                        tokio::time::timeout(std::time::Duration::from_secs(60), self.mail.send(*message))
-                            .await;
-                    (
-                        match sent {
-                            Ok(Ok(())) => Ok(()),
-                            _ => Err("Notification mail delivery failed".to_owned()),
-                        },
-                        false,
-                    )
+                Ok(Job::Notification { notification }) => {
+                    (self.deliver_notification(notification).await, false)
                 }
                 Err(_) => (Err("Malformed OxShelf queue payload".into()), true),
             }
@@ -161,6 +169,23 @@ impl<'a> JobWorker<'a> {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn deliver_notification(&self, notification: NotificationJob) -> Result<(), String> {
+        let Some((manager, translate)) = &self.notifications else {
+            return Ok(());
+        };
+        let Some(message) = manager
+            .render(notification, *translate)
+            .await
+            .map_err(|_| "Notification preparation failed".to_owned())?
+        else {
+            return Ok(());
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(60), self.mail.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("Notification mail delivery failed".to_owned()),
+        }
     }
 
     /// Processes at most `limit` available jobs, without waiting for delayed retries.

@@ -116,8 +116,7 @@ impl<'a> TrashCan<'a> {
             repo.emit_entity_event(&mut tx, EntityEvent::SoftDeleted(entity.key))
                 .await?;
         }
-        tx.commit().await?;
-        repo.notify_activity(&activity).await;
+        repo.commit_with_activities(tx, [&activity]).await?;
         u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))
     }
 
@@ -239,8 +238,7 @@ impl<'a> TrashCan<'a> {
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
-                tx.commit().await?;
-                repo.notify_activity(&event).await;
+                repo.commit_with_activities(tx, [&event]).await?;
                 return Ok(0);
             }
             Some(event)
@@ -290,8 +288,7 @@ impl<'a> TrashCan<'a> {
             repo.emit_entity_event(&mut tx, EntityEvent::Restored(entity.key))
                 .await?;
         }
-        tx.commit().await?;
-        repo.notify_activity(&event).await;
+        repo.commit_with_activities(tx, [&event]).await?;
         Ok(tree.len())
     }
 
@@ -339,8 +336,7 @@ impl<'a> TrashCan<'a> {
             )
             .await?;
         let count = self.destroy(&mut tx, &deletion, &mut tree).await?;
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(count)
     }
 
@@ -370,8 +366,7 @@ impl<'a> TrashCan<'a> {
                 None,
             )
             .await?;
-        tx.commit().await?;
-        self.0.notify_activity(&activity).await;
+        self.0.commit_with_activities(tx, [&activity]).await?;
         Ok(count)
     }
 

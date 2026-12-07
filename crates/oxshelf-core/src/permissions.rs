@@ -905,8 +905,7 @@ impl<'a> PermissionsUpdater<'a> {
         } else {
             serde_json::Value::Null
         };
-        tx.commit().await?;
-        repo.notify_activity(&activity).await;
+        repo.commit_with_activities(tx, [&activity]).await?;
         Ok(response)
     }
 
@@ -976,10 +975,7 @@ impl<'a> PermissionsUpdater<'a> {
                 );
             }
         }
-        tx.commit().await?;
-        for activity in &activities {
-            repo.notify_activity(activity).await;
-        }
+        repo.commit_with_activities(tx, &activities).await?;
         Ok(activities.len())
     }
 }

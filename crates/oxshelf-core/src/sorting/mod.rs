@@ -131,10 +131,7 @@ impl<'a> BookSorter<'a> {
                 .await?,
             );
         }
-        tx.commit().await?;
-        for activity in activities {
-            repo.notify_activity(&activity).await;
-        }
+        tx.commit_with_activities(&activities).await?;
         Ok(books.into_iter().collect())
     }
 

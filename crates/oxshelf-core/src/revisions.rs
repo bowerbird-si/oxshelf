@@ -236,8 +236,7 @@ impl Repository {
             .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
             .await?;
         let page = self.page_on(&mut tx, id).await?;
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         Ok(page)
     }
 
@@ -471,8 +470,7 @@ impl Repository {
             .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         Ok(page)
     }
 
@@ -588,11 +586,8 @@ impl Repository {
             .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
-        tx.commit().await?;
-        if let Some(movement) = movement {
-            self.notify_activity(&movement).await;
-        }
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, movement.iter().chain([&activity]))
+            .await?;
         Ok(page)
     }
 
@@ -974,9 +969,7 @@ impl Repository {
             .await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
-        tx.commit().await?;
-        self.notify_activity(&restored).await;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&restored, &activity]).await?;
         Ok(out)
     }
 
@@ -1010,8 +1003,7 @@ impl Repository {
         let activity = self
             .record_revision_activity(&mut tx, actor, "revision_delete", &old)
             .await?;
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         Ok(())
     }
 

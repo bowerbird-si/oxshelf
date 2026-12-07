@@ -341,8 +341,7 @@ impl SettingsRepo<'_> {
                 None,
             )
             .await?;
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 

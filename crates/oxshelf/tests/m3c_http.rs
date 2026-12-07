@@ -18,11 +18,10 @@ use oxshelf_core::{
     api_tokens::ApiTokenRepo,
     config::OxShelfConfig,
     entities::ContainerInput,
-    jobs::{JobQueue, JobWorker},
     models::{EntityKey, EntityType},
     permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
     roles::RoleInput,
-    ssr::SsrUrlValidator,
+    settings::SettingsRepo,
     users::UserInput,
     webhooks::WebhookRepo,
 };
@@ -55,11 +54,19 @@ struct Harness {
     auth: String,
     cookie: String,
     mail: Mail,
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
 }
 
 impl Harness {
     async fn new(f: &Fixture, hosts: &str) -> Result<Self> {
+        Self::with_transport(f, hosts, None).await
+    }
+
+    async fn with_transport(
+        f: &Fixture,
+        hosts: &str,
+        transport: Option<Box<dyn MailTransport>>,
+    ) -> Result<Self> {
         let config = OxShelfConfig::from_pairs([
             ("APP_URL", "https://example.test/wiki"),
             ("MAIL_DRIVER", "array"),
@@ -83,7 +90,7 @@ impl Harness {
         }))?)?;
         services.sessions = Box::new(store);
         let mail = Mail::default();
-        services.mail = Box::new(mail.clone());
+        services.mail = transport.unwrap_or_else(|| Box::new(mail.clone()));
         let repo = f.repo.clone().with_auth_options(&config);
         let token = ApiTokenRepo::new(&repo)
             .create(&admin, 1, "M3c test", None)
@@ -97,7 +104,7 @@ impl Harness {
             auth: format!("Token {}:{}", token.token.token_id, token.secret),
             cookie,
             mail,
-            _tmp: tmp,
+            tmp,
         })
     }
 
@@ -139,6 +146,35 @@ impl Harness {
             body,
         )
         .await
+    }
+
+    async fn sign_in_as(&self, f: &Fixture, id: u32) -> Result {
+        let user = f.repo.session_user(id).await?.ok_or("missing session user")?;
+        FileSessions::new(self.tmp.path(), Duration::from_secs(3600)).write(
+            SESSION,
+            &serde_json::to_vec(&json!({
+                "csrf":CSRF,"user_id":id,"fingerprint":user.session_fingerprint(CSRF.as_bytes()),
+                "flash":{},"old":{},"errors":{}
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    async fn hook(&self, name: &str, endpoint: &str, events: &[&str], active: bool) -> Result {
+        let mut form = vec![
+            ("name", name),
+            ("endpoint", endpoint),
+            ("timeout", "4"),
+            ("active", if active { "true" } else { "false" }),
+        ];
+        form.extend(events.iter().map(|&event| ("events[]", event)));
+        assert_eq!(
+            self.web(Method::POST, "/settings/webhooks/create", &form)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        Ok(())
     }
 
     async fn html(&self, path: &str) -> Result<String> {
@@ -184,6 +220,63 @@ async fn collect(State(captures): State<Captures>, body: Bytes) -> impl IntoResp
     }
 }
 
+async fn grant_notifications(f: &Fixture) -> Result {
+    let table = f.table("permission_role");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {table} (permission_id,role_id) VALUES (78,2)"
+    )))
+    .execute(&f.pool)
+    .await?;
+    Ok(())
+}
+
+async fn editor(f: &Fixture, name: &str, email: &str) -> Result<u32> {
+    let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+    let repo = f.repo.clone().with_auth_options(&config);
+    let admin = repo.user_context(1).await?;
+    Ok(repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name,
+                email,
+                password: Some("fixture-only password"),
+                role_ids: &[2],
+            },
+        )
+        .await?
+        .id)
+}
+
+async fn watch(f: &Fixture, user: u32, key: EntityKey, level: u8) -> Result {
+    let table = f.table("watches");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {table} (user_id,watchable_id,watchable_type,level) VALUES (?,?,?,?)"
+    )))
+    .bind(user)
+    .bind(key.id)
+    .bind(key.kind.as_str())
+    .bind(level)
+    .execute(&f.pool)
+    .await?;
+    Ok(())
+}
+
+fn assert_no_bodies(value: &Value) -> Result {
+    let fields = value.as_object().ok_or("expected webhook object")?;
+    for field in ["html", "text", "markdown"] {
+        assert!(!fields.contains_key(field), "unexpected {field}");
+    }
+    Ok(())
+}
+
+fn assert_public_user(value: &Value) -> Result {
+    let fields = value.as_object().ok_or("expected public user")?;
+    let keys: std::collections::BTreeSet<_> = fields.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["id", "name", "slug"].into_iter().collect());
+    Ok(())
+}
+
 #[tokio::test]
 async fn api_activity_audit_hook_and_notification_share_the_committed_event() -> Result {
     live(|f| async move {
@@ -203,9 +296,7 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
         let admin = repo.user_context(1).await?;
         let book = repo.create_book(&admin,&ContainerInput {name:"Hidden Parent",..Default::default()}).await?;
         let book_id = book.entity.key.id;
-        let role_grants = f.table("permission_role");
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {role_grants} (permission_id,role_id) VALUES (78,2)")))
-            .execute(&f.pool).await?;
+        grant_notifications(&f).await?;
         let unreadable = repo.create_role(&admin, &RoleInput {
             name: "Notifications without page access", permissions: &[Permission::ReceiveNotifications],
             ..Default::default()
@@ -226,6 +317,7 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
         for (name, endpoint, event) in [
             ("Only pages",format!("{origin}/same"),"page_create"),
             ("Fail",format!("{origin}/error"),"page_update"),
+            ("Comments",format!("{origin}/capture"),"comment_create"),
             ("Blocked redirect",format!("{origin}/redirect"),"comment_create"),
         ] {
             let response = h.web(Method::POST,"/settings/webhooks/create",&[
@@ -254,21 +346,47 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
         assert_eq!(audit["data"][0]["ip"],"203.0.x.x");
         let page = h.html("/settings/audit?event=page_create&user=1&ip=203.0.&sort=type").await?;
         assert!(page.contains("Delivery Test") && page.contains("203.0.x.x"));
-        let empty = h.html("/settings/audit?event=page_create&ip=%25").await?;
-        assert!(!empty.contains("Delivery Test"));
+        for path in [
+            "/settings/audit?event=page_create&ip=%25",
+            "/settings/audit?event=page_create&user=invalid",
+            "/settings/audit?event=page_create&user=0",
+        ] {
+            assert!(!h.html(path).await?.contains("Delivery Test"));
+        }
+        let activities = f.table("activities");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {activities} SET created_at='2025-11-02 12:00:00' WHERE type='page_create'"
+        ))).execute(&f.pool).await?;
+        assert!(!h.html("/settings/audit?event=page_create&date_to=2025-11-02").await?.contains("Delivery Test"));
+        assert!(h.html("/settings/audit?event=page_create&date_to=2025-11-02%2012:00:00").await?.contains("Delivery Test"));
+        assert_eq!(h.web(Method::POST,"/settings/maintenance/regenerate-references",&[]).await?.status(),StatusCode::FOUND);
+        for event in ["comment_create","maintenance_action_run"] {
+            let item = h.api(Method::GET,&format!("/api/audit-log?filter[type]={event}"),Value::Null).await?;
+            assert_eq!(item["total"],1);
+            let row = item["data"][0].as_object().ok_or("audit object")?;
+            assert_eq!(row.get("loggable_id"),Some(&Value::Null));
+            assert_eq!(row.get("loggable_type"),Some(&Value::Null));
+        }
         assert!(h.app.drain_jobs().await? >= 3);
         {
             let payloads = captures.0.lock().map_err(|_|"capture lock")?;
-            assert_eq!(payloads.len(),1);
-            let payload = &payloads[0];
+            assert_eq!(payloads.len(),2);
+            let payload = payloads.iter().find(|p| p["event"] == "page_create").ok_or("page event")?;
+            let comment_payload = payloads.iter().find(|p| p["event"] == "comment_create").ok_or("comment event")?;
+            assert_no_bodies(&comment_payload["related_item"])?;
+            assert_eq!(comment_payload["related_item"]["id"],comment_id);
             assert_eq!(payload["event"],"page_create");
             assert_eq!(payload["url"],"https://example.test/wiki/books/hidden-parent/page/delivery-test");
             assert!(payload["text"].as_str().is_some_and(|text|text.ends_with("created page \"Delivery Test\"")));
             assert!(payload["triggered_at"].as_str().is_some_and(|time|time.ends_with('Z')));
             assert_eq!(payload["triggered_by"]["id"],1);
-            assert!(payload["triggered_by"].get("password").is_none());
-            assert_eq!(payload["related_item"]["owned_by"]["id"],1);
-            assert_eq!(payload["related_item"]["current_revision"]["html"],"<p>First</p>");
+            assert_public_user(&payload["triggered_by"])?;
+            for field in ["owned_by", "created_by", "updated_by"] {
+                assert_public_user(&payload["related_item"][field])?;
+                assert_eq!(payload["related_item"][field]["id"],1);
+            }
+            assert_no_bodies(&payload["related_item"])?;
+            assert_no_bodies(&payload["related_item"]["current_revision"])?;
         }
         let hooks = WebhookRepo::new(&f.repo).list(&admin).await?;
         assert!(hooks.iter().all(|hook|hook.last_called_at.is_some()));
@@ -282,7 +400,7 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
         assert!(!mentions[0].text_body.contains("hidden-parent"));
         assert!(mentions[0].text_body.contains("/wiki/my-account/notifications"));
         assert!(messages.iter().any(|email|email.to[0].address=="watcher@example.test" && email.subject.contains("New comment")));
-        assert!(messages.iter().all(|email|email.to[0].address != "ignored@example.test" || email.subject.contains("New page")));
+        assert!(messages.iter().all(|email|email.to[0].address != "ignored@example.test"));
         for excluded in ["nogrant@example.test", "unreadable@example.test", admin.user().email.as_str()] {
             assert!(messages.iter().all(|email| email.to[0].address != excluded));
         }
@@ -387,6 +505,12 @@ async fn web_forms_enforce_methods_csrf_preferences_and_views() -> Result {
             .status(),
             StatusCode::FOUND
         );
+        let _ = h.html("/my-account/notifications").await?;
+        let missing = h.web(Method::PUT, "/my-account/notifications", &[]).await?;
+        assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let empty = h.web(Method::PUT, "/my-account/notifications", &[("preferences[comment-mentions]", "")]).await?;
+        assert_eq!(empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!h.html("/my-account/notifications").await?.contains("Notification preferences have been updated"));
         assert!(!oxshelf_core::notifications::preference(&f.repo, 1, "comment-mentions").await?);
         let trash = oxshelf_core::trash::TrashCan::new(&f.repo);
         let id = trash.soft_destroy_page(&admin,page.entity.key.id).await?;
@@ -416,23 +540,461 @@ async fn queued_mail_can_be_delivered_by_sendmail() -> Result {
             "MAIL_SENDMAIL_COMMAND" => Some(command),
             _ => None,
         })?;
-        let mail = config.transport()?;
-        JobQueue::new(&f.repo)
-            .enqueue_mail(config.message(
-                "reader@example.test",
-                "Queued delivery",
-                "Fixture body".to_owned(),
-            )?)
+        let h = Harness::with_transport(&f, "*", Some(config.transport()?)).await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Sendmail Book",
+                    ..Default::default()
+                },
+            )
             .await?;
-        let validator = SsrUrlValidator::new("*", false);
-        assert_eq!(
-            JobWorker::new(&f.repo, &validator, mail.as_ref())
-                .drain(8)
-                .await?,
-            1
-        );
+        grant_notifications(&f).await?;
+        let reader = editor(&f, "Reader", "reader@example.test").await?;
+        watch(&f, reader, book.entity.key, 1).await?;
+        h.api(
+            Method::POST,
+            "/api/pages",
+            json!({
+                "book_id": book.entity.key.id, "name":"Sendmail Page","html":"<p>Text</p>"
+            }),
+        )
+        .await?;
+        assert_eq!(h.app.drain_jobs().await?, 1);
         let raw = std::fs::read_to_string(capture)?;
-        assert!(raw.contains("Subject: Queued delivery") && raw.contains("Fixture body"));
+        assert!(raw.contains("Subject: New page: Sendmail Page") && raw.contains("reader@example.test"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn webhook_snapshots_keep_each_edit_and_omit_non_model_details() -> Result {
+    live(|f| async move {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://localhost:{}", socket.local_addr()?.port());
+        let captures = Captures(Default::default());
+        let routes = Router::new()
+            .route("/capture", post(collect))
+            .with_state(captures.clone());
+        let server = tokio::spawn(async move { axum::serve(socket, routes).await });
+        let h = Harness::new(&f, &origin).await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Snapshot book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page = h
+            .api(
+                Method::POST,
+                "/api/pages",
+                json!({
+                    "book_id":book.entity.key.id, "name":"Initial Page","html":"<p>First</p>"
+                }),
+            )
+            .await?;
+        let endpoint = format!("{origin}/capture");
+        h.hook(
+            "Collector",
+            &endpoint,
+            &["page_update", "webhook_create", "api_token_create", "user_update"],
+            true,
+        )
+        .await?;
+        // Creating the collector can legitimately trigger its own webhook_create.
+        h.app.drain_jobs().await?;
+        captures.0.lock().map_err(|_| "capture lock")?.clear();
+
+        let other_endpoint = "https://private.example.test/other-destination";
+        h.hook("Other webhook", other_endpoint, &["page_update"], false)
+            .await?;
+        let response = h
+            .web(
+                Method::POST,
+                "/api-tokens/1/create",
+                &[("name", "Private token label"), ("expires_at", "2099-12-31")],
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(
+            response.headers()[header::LOCATION]
+                .to_str()?
+                .starts_with("/wiki/api-tokens/1/")
+        );
+        let reader = editor(&f, "Profile reader", "profile@example.test").await?;
+        h.api(
+            Method::PUT,
+            &format!("/api/users/{reader}"),
+            json!({"name":"Public profile"}),
+        )
+        .await?;
+
+        let page_id = page["id"].as_u64().ok_or("page ID")?;
+        for name in ["First Edit", "Second Edit"] {
+            h.api(
+                Method::PUT,
+                &format!("/api/pages/{page_id}"),
+                json!({"name":name,"html":format!("<p>{name}</p>")}),
+            )
+            .await?;
+        }
+        assert_eq!(h.app.drain_jobs().await?, 5);
+        let payloads = captures.0.lock().map_err(|_| "capture lock")?;
+        let event = |name| {
+            payloads
+                .iter()
+                .find(|p| p["event"] == name)
+                .ok_or("expected event")
+        };
+        for (name, path) in [
+            ("webhook_create", "/wiki/settings/webhooks/"),
+            ("api_token_create", "/wiki/api-tokens/1/"),
+        ] {
+            let item = event(name)?;
+            assert!(item.get("related_item").is_none());
+            assert!(item["url"].as_str().is_some_and(|url| url.contains(path)));
+            assert!(!item.to_string().contains(other_endpoint));
+            assert!(!item.to_string().contains("Private token label"));
+        }
+        assert_public_user(&event("user_update")?["related_item"])?;
+        let updates: Vec<_> = payloads.iter().filter(|p| p["event"] == "page_update").collect();
+        assert_eq!(updates.len(), 2);
+        for (index, label) in ["First Edit", "Second Edit"].into_iter().enumerate() {
+            let item = &updates[index]["related_item"];
+            assert_eq!(item["name"], label);
+            assert_eq!(item["current_revision"]["name"], label);
+            assert_no_bodies(item)?;
+            assert_no_bodies(&item["current_revision"])?;
+        }
+        assert_ne!(
+            updates[0]["related_item"]["current_revision"]["id"],
+            updates[1]["related_item"]["current_revision"]["id"]
+        );
+        server.abort();
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn queued_notifications_recheck_access_parents_address_and_ignore() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "*").await?;
+        grant_notifications(&f).await?;
+        let recipient = editor(&f, "Initial Reader", "old@example.test").await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Secret Parent",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let book_id = book.entity.key.id;
+        let chapter = f
+            .repo
+            .create_chapter(
+                &admin,
+                book_id,
+                &ContainerInput {
+                    name: "Visible Chapter",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        watch(&f, recipient, book.entity.key, 3).await?;
+        let make_page =
+            |name| {
+                h.api(Method::POST,"/api/pages",json!({
+            "book_id":book_id, "chapter_id":chapter.entity.key.id, "name":name, "html":"<p>Text</p>"
+        }))
+            };
+        let hidden = make_page("Hidden While Queued").await?["id"]
+            .as_u64()
+            .ok_or("page ID")?;
+        let kept = make_page("Visible While Queued").await?["id"]
+            .as_u64()
+            .ok_or("page ID")?;
+        let ignored = make_page("Ignored While Queued").await?["id"]
+            .as_u64()
+            .ok_or("page ID")?;
+        let key = |id| EntityKey::new(id, EntityType::Page);
+        let perms = PermissionsUpdater::new(&f.repo);
+        let deny = EntityPermissionRule {
+            role_id: 2,
+            ..Default::default()
+        };
+        let allow = EntityPermissionRule {
+            role_id: 2,
+            view: true,
+            ..Default::default()
+        };
+        perms
+            .update_entity_permissions(&admin, key(hidden), &[deny], None)
+            .await?;
+        perms
+            .update_entity_permissions(&admin, key(kept), &[allow], None)
+            .await?;
+        perms
+            .update_entity_permissions(&admin, key(ignored), &[allow], None)
+            .await?;
+        perms
+            .update_entity_permissions(&admin, chapter.entity.key, &[allow], None)
+            .await?;
+        perms
+            .update_entity_permissions(&admin, book.entity.key, &[deny], None)
+            .await?;
+        watch(&f, recipient, key(kept), 2).await?;
+        watch(&f, recipient, key(ignored), 0).await?;
+        let users = f.table("users");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET email='new@example.test' WHERE id=?"
+        )))
+        .bind(recipient)
+        .execute(&f.pool)
+        .await?;
+        let jobs = f.table("jobs");
+        let payloads: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT payload FROM {jobs}")))
+            .fetch_all(&f.pool)
+            .await?;
+        assert_eq!(payloads.len(), 3);
+        for payload in payloads {
+            assert!(!payload.contains("old@example.test") && !payload.contains("Secret Parent"));
+        }
+        assert_eq!(h.app.drain_jobs().await?, 3);
+        let messages = h.mail.0.take()?;
+        assert_eq!(messages.len(), 1);
+        let mail = &messages[0];
+        assert_eq!(mail.to[0].address, "new@example.test");
+        assert!(mail.subject.contains("Visible While Queued"));
+        for body in [&mail.text_body, mail.html_body.as_ref().ok_or("HTML email body")?] {
+            assert!(!body.contains("Secret Parent") && !body.contains("secret-parent"));
+            assert!(body.contains("Visible Chapter"));
+            assert!(body.contains(&format!("/wiki/link/{kept}")));
+        }
+        watch(&f, recipient, chapter.entity.key, 2).await?;
+        h.sign_in_as(&f, recipient).await?;
+        let account = h.html("/my-account/notifications").await?;
+        assert!(account.contains("Visible Chapter") && account.contains(&format!("/wiki/link/{kept}")));
+        assert!(!account.contains("secret-parent") && !account.contains("Secret Parent"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn publishing_draft_notifies_level_one_but_honors_direct_ignore() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "*").await?;
+        grant_notifications(&f).await?;
+        let reader = editor(&f, "New Content Reader", "reader@example.test").await?;
+        let ignored = editor(&f, "Ignoring Reader", "ignore@example.test").await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Draft Book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let draft = f.repo.create_draft_page(&admin, book.entity.key.id, None).await?;
+        watch(&f, reader, book.entity.key, 1).await?;
+        watch(&f, ignored, book.entity.key, 3).await?;
+        watch(&f, ignored, draft.entity.key, 0).await?;
+        let response = h
+            .web(
+                Method::POST,
+                &format!("/books/draft-book/draft/{}", draft.entity.key.id),
+                &[("name", "Published Draft"), ("html", "<p>Published</p>")],
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(h.app.drain_jobs().await?, 1);
+        let messages = h.mail.0.take()?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to[0].address, "reader@example.test");
+        assert!(messages[0].subject.contains("New page"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn owner_preferences_follow_transfer_and_mention_history_is_not_retroactive() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "*").await?;
+        grant_notifications(&f).await?;
+        let creator = editor(&f, "Original Creator", "creator@example.test").await?;
+        let owner = editor(&f, "New Owner", "owner@example.test").await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Owner Book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for id in [creator, owner] {
+            let actor = f.repo.user_context(id).await?;
+            SettingsRepo::new(&f.repo)
+                .update_notification_preferences(
+                    &actor,
+                    &[
+                        ("own-page-changes", true),
+                        ("own-page-comments", true),
+                        ("comment-mentions", false),
+                    ],
+                )
+                .await?;
+        }
+        let creator_actor = f.repo.user_context(creator).await?;
+        let page = f
+            .repo
+            .create_page(
+                &creator_actor,
+                book.entity.key.id,
+                None,
+                &oxshelf_core::revisions::PageInput {
+                    name: Some("Transferred Page"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page_id = page.entity.key.id;
+        PermissionsUpdater::new(&f.repo)
+            .update_entity_permissions(&admin, page.entity.key, &[], Some(owner))
+            .await?;
+        h.api(
+            Method::PUT,
+            &format!("/api/pages/{page_id}"),
+            json!({"html":"<p>Update</p>"}),
+        )
+        .await?;
+        let mention = format!("<p><a data-mention-user-id=\"{creator}\">@Creator</a></p>");
+        let comment = h
+            .api(
+                Method::POST,
+                "/api/comments",
+                json!({"page_id":page_id,"html":mention}),
+            )
+            .await?;
+        let comment_id = comment["id"].as_u64().ok_or("comment ID")?;
+        assert_eq!(h.app.drain_jobs().await?, 2);
+        let emails = h.mail.0.take()?;
+        assert_eq!(emails.len(), 2);
+        assert!(
+            emails
+                .iter()
+                .all(|mail| mail.to[0].address == "owner@example.test")
+        );
+        let update = emails
+            .iter()
+            .find(|mail| mail.subject.contains("Updated page"))
+            .ok_or("update email")?;
+        let note = "notifications for further edits to this page by the same editor";
+        assert!(update.text_body.contains(note));
+        assert!(update.html_body.as_ref().is_some_and(|html| html.contains(note)));
+        assert!(
+            emails
+                .iter()
+                .any(|mail| mail.subject.contains("New comment") && mail.text_body.contains("@Creator"))
+        );
+        let history = f.table("mention_history");
+        let mentions: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT to_user_id FROM {history} WHERE mentionable_type='comment' AND mentionable_id=?"
+        )))
+        .bind(comment_id)
+        .fetch_all(&f.pool)
+        .await?;
+        assert_eq!(mentions, [creator]);
+        SettingsRepo::new(&f.repo)
+            .update_notification_preferences(&creator_actor, &[("comment-mentions", true)])
+            .await?;
+        h.api(
+            Method::PUT,
+            &format!("/api/comments/{comment_id}"),
+            json!({"html":format!("{mention}<p>Unrelated edit</p>")}),
+        )
+        .await?;
+        assert_eq!(h.app.drain_jobs().await?, 0);
+        assert!(h.mail.0.take()?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rejected_notification_insert_rolls_back_activity_mutation_and_webhook_job() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "*").await?;
+        grant_notifications(&f).await?;
+        let reader = editor(&f, "Reader", "reader@example.test").await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Atomic Book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        watch(&f, reader, book.entity.key, 1).await?;
+        h.hook(
+            "Would have queued",
+            "https://example.test/hook",
+            &["page_create"],
+            true,
+        )
+        .await?;
+        let jobs = f.table("jobs");
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE {jobs} ADD CHECK (JSON_VALUE(payload,'$.kind') <> 'notification')"
+        )))
+        .execute(&f.pool)
+        .await?;
+        let response = h
+            .send(
+                Method::POST,
+                "/api/pages",
+                &[("authorization", &h.auth), ("content-type", "application/json")],
+                json!({"book_id":book.entity.key.id,"name":"Must Roll Back","html":"<p>Text</p>"})
+                    .to_string(),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        for (table, filter) in [
+            ("jobs", "1=1"),
+            ("activities", "type='page_create'"),
+            ("entities", "type='page'"),
+        ] {
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {} WHERE {filter}",
+                f.table(table)
+            )))
+            .fetch_one(&f.pool)
+            .await?;
+            assert_eq!(count, 0, "{table}");
+        }
         Ok(())
     })
     .await

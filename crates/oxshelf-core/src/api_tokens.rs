@@ -185,9 +185,8 @@ impl<'a> ApiTokenRepo<'a> {
                 None,
             )
             .await?;
-        token_snapshot(&mut event, &token);
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        token_path(&mut event, &token);
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(CreatedApiToken { token, secret })
     }
 
@@ -268,9 +267,8 @@ impl<'a> ApiTokenRepo<'a> {
                 None,
             )
             .await?;
-        token_snapshot(&mut event, &token);
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        token_path(&mut event, &token);
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(token)
     }
 
@@ -298,9 +296,8 @@ impl<'a> ApiTokenRepo<'a> {
                 None,
             )
             .await?;
-        token_snapshot(&mut event, &token);
-        tx.commit().await?;
-        self.0.notify_activity(&event).await;
+        token_path(&mut event, &token);
+        self.0.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 
@@ -491,13 +488,7 @@ fn descriptor(token: &ApiToken, user: &UserContext) -> ActivityDetail {
     ))
 }
 
-fn token_snapshot(event: &mut crate::activity::ActivityEvent, token: &ApiToken) {
-    use crate::webhooks::stamp;
-    // The verifier and plaintext credentials never leave the token authentication boundary.
-    event.related_item = Some(serde_json::json!({
-        "id":token.id,"user_id":token.user_id,"name":token.name,"expires_at":token.expires_at.to_string(),
-        "created_at":stamp(token.created_at),"updated_at":stamp(token.updated_at)
-    }));
+fn token_path(event: &mut crate::activity::ActivityEvent, token: &ApiToken) {
     event.related_path = vec![
         "api-tokens".into(),
         token.user_id.to_string(),

@@ -247,8 +247,7 @@ impl Repository {
             return Err(error);
         }
         event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         Ok((user, token))
     }
 
@@ -366,8 +365,7 @@ impl Repository {
             )
             .await?;
         event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         self.user(id).await?.ok_or(DomainError::NotFound)
     }
 
@@ -518,8 +516,7 @@ impl Repository {
             )
             .await?;
         event.related_item = Some(snapshot);
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 
@@ -703,8 +700,7 @@ impl Repository {
             )
             .await?;
         event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, user.id).await?);
-        tx.commit().await?;
-        self.notify_activity(&event).await;
+        self.commit_with_activities(tx, [&event]).await?;
         Ok(())
     }
 }

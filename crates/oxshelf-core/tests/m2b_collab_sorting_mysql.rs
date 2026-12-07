@@ -510,7 +510,7 @@ async fn sort_rule_roundtrip_runs_each_stable_pass_and_handles_assignments() -> 
 }
 
 #[tokio::test]
-async fn comments_serialize_local_ids_and_filter_mentions_in_same_transaction() -> Result {
+async fn comments_serialize_local_ids_and_record_real_mentions_in_same_transaction() -> Result {
     live(|f| async move {
         let repo = &f.repo;
         let admin = repo.user_context(1).await?;
@@ -589,13 +589,14 @@ async fn comments_serialize_local_ids_and_filter_mentions_in_same_transaction() 
         assert_eq!(thread.len(), 4);
         let history = f.table("mention_history");
         let recipients: Vec<(String, u64, u32, u32)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT mentionable_type,mentionable_id,from_user_id,to_user_id FROM {history}"
+            "SELECT mentionable_type,mentionable_id,from_user_id,to_user_id FROM {history} ORDER BY id"
         )))
         .fetch_all(&f.pool)
         .await?;
         assert_eq!(
             recipients,
-            [("comment".into(), u64::from(root.id), admin.id(), notify.id())]
+            [notify.id(), opted_out.id(), hidden.id()]
+                .map(|recipient| ("comment".into(), u64::from(root.id), admin.id(), recipient))
         );
         Ok(())
     })

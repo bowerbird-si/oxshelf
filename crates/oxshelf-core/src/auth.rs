@@ -445,8 +445,7 @@ impl Repository {
             )
             .await?;
         activity.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         let user = self.user(id).await?.ok_or(DomainError::NotFound)?;
         Ok(Registration {
             user,
@@ -685,8 +684,7 @@ impl Repository {
                 None,
             )
             .await?;
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         Ok(Some((email, token)))
     }
 
@@ -761,8 +759,7 @@ impl Repository {
             )
             .await?;
         activity.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         Ok(true)
     }
 }

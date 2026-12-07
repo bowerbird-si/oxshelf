@@ -4,10 +4,12 @@ mod common;
 
 use common::{Result, live};
 use oxshelf_core::{
+    config::OxShelfConfig,
     entities::ContainerInput,
     jobs::{JobQueue, JobWorker},
     models::{EntityKey, EntityType},
-    notifications::EntityWatchers,
+    notifications::{EntityWatchers, NotificationManager},
+    revisions::PageInput,
     ssr::{SsrError, SsrUrlValidator},
 };
 use oxshelf_mail::{
@@ -170,21 +172,37 @@ impl MailTransport for Reject {
 async fn queue_reserves_once_and_retries_until_terminal_failure() -> Result {
     live(|f| async move {
         let config = MailConfig::from_env(|key| (key == "MAIL_DRIVER").then_some("array"))?;
-        let message = config.message("reader@example.test", "Test subject", "Test body".to_owned())?;
-        let queue = JobQueue::new(&f.repo);
-        queue.enqueue_mail(message.clone()).await?;
+        let app = OxShelfConfig::from_pairs([("APP_URL", "https://example.test")])?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f.repo.create_book(&admin, &ContainerInput { name: "Book", ..Default::default() }).await?;
+        let page = f.repo.create_page(&admin, book.entity.key.id, None, &PageInput {
+            name: Some("Queue Test"), ..Default::default()
+        }).await?;
         let dest = ArrayTransport::default();
         let validator = SsrUrlValidator::new("*", false);
-        let worker = JobWorker::new(&f.repo, &validator, &dest);
-        let (one, two) = tokio::join!(worker.run_next(), worker.run_next());
-        assert_ne!(one?, two?);
-        assert!(dest.take()? == [message.clone()]);
-        assert_eq!(worker.drain(10).await?, 0);
-
-        let bad = JobWorker::new(&f.repo, &validator, &Reject);
+        let translate = |_: &str, key: &str| key.to_owned();
+        let worker = JobWorker::new(&f.repo, &validator, &dest)
+            .with_notifications(NotificationManager::new(&f.repo, &app, &config), &translate);
         let jobs = f.table("jobs");
         let failed = f.table("failed_jobs");
-        let id = queue.enqueue_mail(message).await?;
+        let payload = serde_json::json!({"kind":"notification","notification":{
+            "kind":"page_creation","page_id":page.entity.key.id,"initiator_user_id":42,
+            "recipient_user_id":1,"comment_id":null
+        }}).to_string();
+        let insert = |payload: String| sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {jobs} (queue,payload,attempts,available_at,created_at) VALUES ('oxshelf',?,0,UNIX_TIMESTAMP(),UNIX_TIMESTAMP())"
+        ))).bind(payload);
+        insert(payload.clone()).execute(&f.pool).await?;
+        let (one, two) = tokio::join!(worker.run_next(), worker.run_next());
+        assert_ne!(one?, two?);
+        let messages = dest.take()?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to[0].address, admin.user().email);
+        assert_eq!(worker.drain(10).await?, 0);
+
+        let bad = JobWorker::new(&f.repo, &validator, &Reject)
+            .with_notifications(NotificationManager::new(&f.repo, &app, &config), &translate);
+        let id = insert(payload).execute(&f.pool).await?.last_insert_id();
         for attempt in 1..=3u8 {
             assert!(bad.run_next().await?);
             assert!(!bad.run_next().await?);
@@ -210,7 +228,7 @@ async fn queue_reserves_once_and_retries_until_terminal_failure() -> Result {
                 .await?;
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&record.0)?["kind"],
-            "mail"
+            "notification"
         );
         assert_eq!(record.1, "Notification mail delivery failed");
         let queue = JobQueue::new(&f.repo);
@@ -223,6 +241,33 @@ async fn queue_reserves_once_and_retries_until_terminal_failure() -> Result {
                 .await?,
             1
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn expired_lease_is_reclaimed_before_fresh_ready_jobs() -> Result {
+    live(|f| async move {
+        let queue = JobQueue::new(&f.repo);
+        let fresh = queue.enqueue_webhook(u32::MAX, serde_json::json!({})).await?;
+        let expired = queue.enqueue_webhook(u32::MAX, serde_json::json!({})).await?;
+        let later = queue.enqueue_webhook(u32::MAX, serde_json::json!({})).await?;
+        let jobs = f.table("jobs");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {jobs} SET reserved_at=UNIX_TIMESTAMP()-1200,attempts=1 WHERE id=?"
+        )))
+        .bind(expired)
+        .execute(&f.pool)
+        .await?;
+        let validator = SsrUrlValidator::new("*", false);
+        let worker = JobWorker::new(&f.repo, &validator, &LogTransport);
+        assert!(worker.run_next().await?);
+        let remaining: Vec<u64> =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT id FROM {jobs} ORDER BY id")))
+                .fetch_all(&f.pool)
+                .await?;
+        assert_eq!(remaining, [fresh, later]);
         Ok(())
     })
     .await

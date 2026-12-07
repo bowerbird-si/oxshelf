@@ -25,6 +25,7 @@ use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 #[derive(Clone)]
 pub struct Repository {
     pub(crate) pool: MySqlPool,
+    pub(crate) activity_dispatcher: Option<std::sync::Arc<dyn crate::activity::ActivityDispatcher>>,
     pub(crate) activity_listeners: std::sync::Arc<Vec<std::sync::Arc<dyn crate::activity::ActivityListener>>>,
     pub(crate) domain_hooks: std::sync::Arc<Vec<std::sync::Arc<dyn crate::hooks::DomainHook>>>,
     pub(crate) prefix: TablePrefix,
@@ -65,6 +66,7 @@ impl Repository {
         Self {
             pool,
             prefix,
+            activity_dispatcher: None,
             activity_listeners: Default::default(),
             domain_hooks: Default::default(),
             auth: Default::default(),

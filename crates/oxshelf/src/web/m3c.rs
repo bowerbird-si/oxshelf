@@ -1,11 +1,14 @@
 use super::{Failure, Result, WebRequest, admin, forbidden, json, method_not_allowed, missing, wiki};
 use axum::{http::Method, response::Response};
 use oxshelf_core::{
-    activity::{ActivityEvent, ActivityFuture, ActivityListener, ActivityType, AuditFilters},
+    activity::{
+        ActivityDispatcher, ActivityEvent, ActivityFuture, ActivityListener, ActivityType, AuditFilters,
+        DispatchFuture,
+    },
     config::OxShelfConfig,
     models::{Entity, EntityKey, EntityType},
     notifications::{self, NotificationManager},
-    permissions::Permission,
+    permissions::{Permission, PermissionApplicator},
     repository::Repository,
     settings::SettingsRepo,
     webhooks::{Webhook, WebhookFormatter, WebhookInput, WebhookRepo},
@@ -14,44 +17,48 @@ use oxshelf_lang::{Catalogs, Translator};
 use oxshelf_mail::MailConfig;
 use serde_json::Value;
 
+#[derive(Clone)]
 pub(super) struct ActivityQueue {
-    pub repo: Repository,
     pub config: std::sync::Arc<OxShelfConfig>,
     pub lang: Catalogs,
-    pub mail: Option<MailConfig>,
+    pub mail: Option<std::sync::Arc<MailConfig>>,
+    pub wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
-impl ActivityListener for ActivityQueue {
-    fn on_activity<'a>(&'a self, event: &'a ActivityEvent) -> ActivityFuture<'a> {
+impl ActivityDispatcher for ActivityQueue {
+    fn enqueue<'a>(
+        &'a self,
+        repo: &'a Repository,
+        db: &'a mut sqlx::MySqlConnection,
+        event: &'a ActivityEvent,
+    ) -> DispatchFuture<'a> {
         Box::pin(async move {
             let text = self
                 .lang
                 .translate(&format!("activities.{}", event.record.event), &[], None);
-            if WebhookFormatter::new(&self.repo, &self.config)
-                .enqueue(event, &text)
-                .await
-                .is_err()
-            {
-                eprintln!(
-                    "OxShelf could not enqueue webhooks for activity {}",
-                    event.record.id
-                );
+            WebhookFormatter::new(repo, &self.config)
+                .enqueue_on(db, event, &text)
+                .await?;
+            if let Some(mail) = &self.mail {
+                NotificationManager::new(repo, &self.config, mail)
+                    .enqueue_on(db, event)
+                    .await?;
             }
-            if let Some(mail) = &self.mail
-                && NotificationManager::new(&self.repo, &self.config, mail)
-                    .enqueue(event, |locale, key| {
-                        self.lang
-                            .translate(&format!("notifications.{key}"), &[], Some(locale))
-                    })
-                    .await
-                    .is_err()
-            {
-                eprintln!(
-                    "OxShelf could not enqueue notifications for activity {}",
-                    event.record.id
-                );
-            }
+            Ok(())
         })
+    }
+}
+
+impl ActivityListener for ActivityQueue {
+    fn on_activity<'a>(&'a self, _: &'a ActivityEvent) -> ActivityFuture<'a> {
+        Box::pin(async move { self.wake.notify_one() })
+    }
+}
+
+impl ActivityQueue {
+    pub fn translate_notification(&self, locale: &str, key: &str) -> String {
+        self.lang
+            .translate(&format!("notifications.{key}"), &[], Some(locale))
     }
 }
 
@@ -135,10 +142,9 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
     let repo = &req.app.repo;
     let path = "/settings/audit";
     let query = |key| req.query.text(key);
-    let user = query("user").parse().unwrap_or_default();
     let filters = AuditFilters {
         event: query("event"),
-        user,
+        user: query("user"),
         date_from: query("date_from"),
         date_to: query("date_to"),
         ip: query("ip"),
@@ -149,7 +155,10 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
     let sort = if filters.by_type { "type" } else { "created_at" };
     let order = if filters.ascending { "asc" } else { "desc" };
     let (rows, more) = repo.audit_page(actor, filters).await?;
-    let filtered_user = repo.user(user).await?.map(|user| admin::user_view(&user, &[]));
+    let filtered_user = match query("user").parse() {
+        Ok(id) => repo.user(id).await?.map(|user| admin::user_view(&user, &[])),
+        Err(_) => None,
+    };
     let mut activity = Vec::with_capacity(rows.len());
     for row in rows {
         let loggable = if let (Some(id), Some(kind)) = (
@@ -325,10 +334,17 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
                 let field = format!("preferences[{pref}]");
                 req.form
                     .get(&field)
-                    .is_some()
-                    .then(|| (pref, matches!(req.form.text(&field), "true" | "1")))
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (pref, matches!(value, "true" | "1")))
             })
             .collect();
+        if changes.is_empty()
+            || notifications::PREFERENCES
+                .iter()
+                .any(|pref| req.form.get(&format!("preferences[{pref}]")) == Some(""))
+        {
+            return Err(Failure::Invalid("Notification preferences are required"));
+        }
         SettingsRepo::new(repo)
             .update_notification_preferences(actor, &changes)
             .await?;
@@ -352,8 +368,24 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
             2 => "updates",
             _ => "comments",
         };
-        projected
-            .push(json!({"watchable":entity_view(repo,&row).await?,"ignoring":level==0,"level_name":name}));
+        let mut book_slug = None;
+        if let Some(id) = row.book_id
+            && let Some(book) = repo.entity(EntityKey::new(id, EntityType::Book)).await?
+            && PermissionApplicator::new(repo, actor)
+                .check_ownable_user_access(&book, Permission::View)
+                .await?
+        {
+            book_slug = Some(book.slug);
+        }
+        let mut view = wiki::entity_view(&row, book_slug.as_deref().unwrap_or_default(), false);
+        if book_slug.is_none() {
+            match row.key.kind {
+                EntityType::Page => view["url"] = json!(format!("/link/{}", row.key.id)),
+                EntityType::Chapter => view["url"] = Value::Null,
+                _ => {}
+            }
+        }
+        projected.push(json!({"watchable":view,"ignoring":level==0,"level_name":name}));
     }
     req.render(
         "users.account.notifications",

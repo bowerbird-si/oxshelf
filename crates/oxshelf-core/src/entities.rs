@@ -1068,8 +1068,7 @@ impl Repository {
         let (id, activity) = self
             .create_container_on(&mut tx, actor, kind, book, input, (books, priority))
             .await?;
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        self.commit_with_activities(tx, [&activity]).await?;
         Ok(id)
     }
 
@@ -1188,10 +1187,7 @@ impl Repository {
         let (row, activities) = self
             .update_container_on(&mut tx, actor, key, input, books, (destination, priority))
             .await?;
-        tx.commit().await?;
-        for activity in activities {
-            self.notify_activity(&activity).await;
-        }
+        self.commit_with_activities(tx, &activities).await?;
         Ok(row)
     }
 
@@ -1416,10 +1412,7 @@ impl Repository {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let (result, activity) = self.move_entity_on(&mut tx, actor, key, book, chapter).await?;
-        tx.commit().await?;
-        if let Some(activity) = activity {
-            self.notify_activity(&activity).await;
-        }
+        self.commit_with_activities(tx, activity.iter()).await?;
         Ok(result)
     }
 
@@ -1716,8 +1709,7 @@ impl Repository {
             self.emit_entity_event(tx.conn(), EntityEvent::Created(copy))
                 .await?;
         }
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        tx.commit_with_activities([&activity]).await?;
         Ok(root_row)
     }
 
@@ -2113,8 +2105,7 @@ impl Repository {
         self.require_conversion(db, actor, &chapter).await?;
         let pages = self.lock_conversion_pages(db, actor, &chapter).await?;
         let (book, activity) = self.convert_chapter_on(db, actor, &chapter, &pages, None).await?;
-        tx.commit().await?;
-        self.notify_activity(&activity).await;
+        tx.commit_with_activities([&activity]).await?;
         Ok(book)
     }
 
@@ -2232,10 +2223,7 @@ impl Repository {
             );
             self.emit_entity_event(db, EntityEvent::Created(shelf.key))
                 .await?;
-            tx.commit().await?;
-            for activity in activities {
-                self.notify_activity(&activity).await;
-            }
+            tx.commit_with_activities(&activities).await?;
             Ok(shelf)
         }
         .await;
