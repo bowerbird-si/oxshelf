@@ -11,7 +11,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use sqlx::{MySql, QueryBuilder, Row, mysql::MySqlRow};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 
 /// Resource families supported by the content listing query.
 ///
@@ -23,12 +23,30 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub enum ContentList {
     /// Shelf, book, chapter or page.
     Entity(EntityType),
-    /// Attachments on published pages.
+    /// Attachments on visible published pages or the actor’s own drafts.
     Attachment,
-    /// Gallery images.
+    /// Gallery images and drawings.
     Image,
     /// Comments on published pages.
     Comment,
+}
+
+/// Formats a BookStack API timestamp with six fractional digits in UTC.
+///
+/// ```
+/// use oxshelf_core::api_content::api_timestamp;
+/// assert_eq!(api_timestamp(time::OffsetDateTime::UNIX_EPOCH), "1970-01-01T00:00:00.000000Z");
+/// ```
+pub fn api_timestamp(date: OffsetDateTime) -> String {
+    let date = date.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{}T{:02}:{:02}:{:02}.{:06}Z",
+        date.date(),
+        date.hour(),
+        date.minute(),
+        date.second(),
+        date.microsecond()
+    )
 }
 
 type Fields = &'static [(&'static str, &'static str)];
@@ -66,7 +84,7 @@ const CHAPTERS: Fields = fields![
 const PAGES: Fields = &[
     ("id", "e.id"),
     ("book_id", "e.book_id"),
-    ("chapter_id", "CAST(COALESCE(e.chapter_id,0) AS UNSIGNED)"),
+    ("chapter_id", "NULLIF(e.chapter_id,0)"),
     ("name", "e.name"),
     ("slug", "e.slug"),
     ("priority", "e.priority"),
@@ -78,6 +96,7 @@ const PAGES: Fields = &[
     ("updated_by", "e.updated_by"),
     ("owned_by", "e.owned_by"),
 ];
+const CHAPTER_EXTRA: Fields = &[("book_slug", "b.slug")];
 const PAGE_EXTRA: Fields = &[
     ("book_slug", "b.slug"),
     ("revision_count", "p.revision_count"),
@@ -108,7 +127,6 @@ const COMMENTS: Fields = fields![
     r.created_at,
     r.updated_at
 ];
-const COMMENT_EXTRA: Fields = fields![r.archived];
 const COVERS: Fields = &[
     ("cover_id", "i.id"),
     ("cover_name", "i.name"),
@@ -135,10 +153,9 @@ fn project(
     let mut out = Map::new();
     for &(name, _) in fields {
         let value = match name {
-            "created_at" | "updated_at" => json!(
-                row.try_get::<Option<OffsetDateTime>, _>(name)?
-                    .and_then(|date| date.format(&Rfc3339).ok())
-            ),
+            "created_at" | "updated_at" => {
+                json!(row.try_get::<Option<OffsetDateTime>, _>(name)?.map(api_timestamp))
+            }
             "draft" | "template" | "external" | "archived" => json!(row.try_get::<bool, _>(name)?),
             "id" | "book_id" | "chapter_id" | "uploaded_to" | "commentable_id" | "entity_id" => {
                 json!(row.try_get::<Option<u64>, _>(name)?)
@@ -166,7 +183,7 @@ impl ContentList {
         let p = repo.prefix.table("entity_page_data");
         let c = repo.prefix.table("entity_container_data");
         let i = repo.prefix.table("images");
-        let book = format!("LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL");
+        let book = format!("JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL");
         let container = format!("FROM {e} e JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type");
         let page_join = format!("JOIN {e} e ON e.type='page' AND e.deleted_at IS NULL AND e.id=");
         let page_data = format!("JOIN {p} p ON p.page_id=e.id {book}");
@@ -182,7 +199,7 @@ impl ContentList {
             ),
             Self::Entity(EntityType::Chapter) => (
                 CHAPTERS,
-                &[][..],
+                CHAPTER_EXTRA,
                 false,
                 format!("{container} {book} WHERE e.deleted_at IS NULL AND e.type='chapter'"),
             ),
@@ -198,20 +215,22 @@ impl ContentList {
                     ATTACHMENTS,
                     &[][..],
                     false,
-                    format!("FROM {table} r {page_join}r.uploaded_to {page_data} WHERE p.draft=0"),
+                    format!("FROM {table} r {page_join}r.uploaded_to {page_data} WHERE 1=1"),
                 )
             }
             Self::Image => (
                 IMAGES,
                 &[][..],
                 false,
-                format!("FROM {i} r {page_join}r.uploaded_to {page_data} WHERE r.type='gallery'"),
+                format!(
+                    "FROM {i} r {page_join}r.uploaded_to {page_data} WHERE r.type IN ('gallery','drawio')"
+                ),
             ),
             Self::Comment => {
                 let table = repo.prefix.table("comments");
                 (
                     COMMENTS,
-                    COMMENT_EXTRA,
+                    &[][..],
                     false,
                     format!(
                         "FROM {table} r {page_join}r.commentable_id {page_data} WHERE p.draft=0 AND r.commentable_type='page'"
@@ -231,10 +250,11 @@ impl ContentList {
         match self {
             Self::Entity(EntityType::Shelf | EntityType::Book) => access.restrict_entity_sql(query),
             Self::Entity(EntityType::Page) => {
-                access.restrict_navigation_sql(query);
+                access.restrict_entity_sql(query);
                 access.restrict_drafts_sql(query);
             }
-            Self::Image => access.restrict_media_page_sql(query),
+            Self::Entity(EntityType::Chapter) => access.restrict_entity_sql(query),
+            Self::Attachment | Self::Image => access.restrict_media_page_sql(query),
             _ => access.restrict_navigation_sql(query),
         }
     }
@@ -345,6 +365,22 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Returns the parent slug for a child whose visibility was already checked.
+    ///
+    /// For example, a visible chapter in a hidden book still has a parent slug.
+    pub async fn api_parent_book_slug(&self, key: EntityKey) -> DomainResult<String> {
+        let e = self.prefix.table("entities");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT b.slug FROM {e} e JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+             WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL"
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DomainError::NotFound)
+    }
+
     /// Returns visible book tree metadata without loading any page bodies.
     pub async fn api_book_tree(&self, actor: &UserContext, book: u64) -> DomainResult<Vec<BookNode>> {
         let e = self.prefix.table("entities");
@@ -358,7 +394,7 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.restrict_navigation_sql(&mut q);
         access.restrict_drafts_sql(&mut q);
-        q.push(" ORDER BY e.priority,e.type,e.id");
+        q.push(" ORDER BY IF(p.draft=1,-100,COALESCE(e.priority,0)),e.type,e.id");
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -409,11 +445,18 @@ impl Repository {
         &self,
         actor: &UserContext,
         book: u64,
-        input: &crate::entities::ContainerInput<'_>,
+        input: &ContainerPatch<'_>,
         priority: Option<u32>,
     ) -> DomainResult<u64> {
-        self.create_container(actor, EntityType::Chapter, Some(book), input, None, priority)
-            .await
+        self.create_container(
+            actor,
+            EntityType::Chapter,
+            Some(book),
+            ContainerWrite::Api(input),
+            None,
+            priority,
+        )
+        .await
     }
 
     /// Updates chapter metadata, location and priority in the same transaction.
@@ -421,14 +464,14 @@ impl Repository {
         &self,
         actor: &UserContext,
         id: u64,
-        input: &crate::entities::ContainerInput<'_>,
+        input: &ContainerPatch<'_>,
         destination: Option<u64>,
         priority: Option<u32>,
     ) -> DomainResult<Entity> {
         self.update_container_inner(
             actor,
             EntityKey::new(id, EntityType::Chapter),
-            input,
+            ContainerWrite::Api(input),
             None,
             destination,
             priority,
@@ -454,17 +497,17 @@ impl Repository {
         actor: &UserContext,
         id: u64,
         input: &crate::revisions::PageInput<'_>,
-        parent: Option<(u64, Option<u64>)>,
+        parent: Option<EntityKey>,
         priority: Option<u32>,
     ) -> DomainResult<crate::models::Page> {
-        self.update_page_with_location(actor, id, input, parent, priority)
+        self.update_page_with_location(actor, id, input, Some((parent, priority)))
             .await
     }
 }
 
 use crate::{
     DomainError,
-    entities::{ContainerInput, FieldUpdate},
+    entities::{ContainerPatch, ContainerWrite, FieldUpdate},
     media::{ImageService, MediaStorage, PreparedCover},
 };
 
@@ -485,7 +528,7 @@ impl Repository {
         actor: &UserContext,
         disks: &MediaStorage,
         target: CoveredContainer,
-        input: &ContainerInput<'_>,
+        input: &ContainerPatch<'_>,
         books: Option<&[u64]>,
         cover: FieldUpdate<Option<PreparedCover>>,
     ) -> DomainResult<EntityKey> {
@@ -530,13 +573,27 @@ impl Repository {
                         EntityType::Book
                     };
                     let id = self
-                        .create_container_on(&mut tx, actor, kind, None, input, (books, None))
+                        .create_container_on(
+                            &mut tx,
+                            actor,
+                            kind,
+                            None,
+                            ContainerWrite::Api(input),
+                            (books, None),
+                        )
                         .await?;
                     EntityKey::new(id, kind)
                 }
                 CoveredContainer::Update(key) if matches!(key.kind, EntityType::Shelf | EntityType::Book) => {
-                    self.update_container_on(&mut tx, actor, key, input, books, (None, None))
-                        .await?;
+                    self.update_container_on(
+                        &mut tx,
+                        actor,
+                        key,
+                        ContainerWrite::Api(input),
+                        books,
+                        (None, None),
+                    )
+                    .await?;
                     key
                 }
                 _ => return Err(DomainError::Invalid("expected a book or shelf")),
@@ -557,7 +614,9 @@ impl Repository {
             Ok((key, old)) => {
                 if let Some(old) = old {
                     // Cleanup is post-commit, and a shared or ambiguous path is not unlinked.
-                    let _ = images.cleanup_replaced_cover(key, old).await;
+                    if let Err(error) = images.cleanup_replaced_cover(key, old).await {
+                        log::warn!("Failed to clean up replaced cover {old}: {error}");
+                    }
                 }
                 Ok(key)
             }

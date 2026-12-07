@@ -92,6 +92,26 @@ impl MediaStorage {
         Ok(format!("{base}/{}", s3::path_encode(key)))
     }
 
+    pub(super) fn image_url_path(&self, url: &url::Url) -> DomainResult<String> {
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(DomainError::NotFound);
+        }
+        for base in [&self.app_base, &self.image_base] {
+            if let Ok(base) = url::Url::parse(base)
+                && base.origin() == url.origin()
+                && let Some(path) = url.path().strip_prefix(base.path().trim_end_matches('/'))
+                && path.starts_with("/uploads/images/")
+            {
+                let path = percent_encoding::percent_decode_str(path)
+                    .decode_utf8()
+                    .map_err(|_| DomainError::NotFound)?;
+                key(Disk::Image, &path)?;
+                return Ok(path.into_owned());
+            }
+        }
+        Err(DomainError::NotFound)
+    }
+
     pub(super) fn mode(&self, disk: Disk) -> StorageMode {
         match disk {
             Disk::Attachment => self.attachment,

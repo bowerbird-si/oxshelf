@@ -1,5 +1,6 @@
 use crate::{
-    DomainResult, auth::UserContext, entities::ContentOptions, models::Page, repository::Repository,
+    DomainError, DomainResult, auth::UserContext, entities::ContentOptions, models::Page,
+    repository::Repository,
 };
 use dom_query::{Document, NodeRef, SerializableNodeRef};
 use html5ever::serialize::{SerializeOpts, TraversalScope, serialize};
@@ -47,15 +48,27 @@ impl<'a> PageIncludeParser<'a> {
         blank_include_tags(text)
     }
 
+    /// Renders a page for the REST API, including oversized imported pages.
+    ///
+    /// For example, an imported page over the purifier limit renders in purified fragments.
+    pub async fn render_api(&self, page: &Page) -> DomainResult<String> {
+        match self.render(page).await {
+            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
+                purify_large_source(&page.html)
+            }
+            result => result,
+        }
+    }
+
     /// Expands up to three levels, then sanitizes the assembled page.
     /// Missing, forbidden, draft and cyclic targets are indistinguishable.
     /// If expansion exceeds the byte limit, returns the sanitized source without expansion.
-    /// A source already over the limit produces an empty fragment.
+    /// An oversized source is returned purified, without attempting expansion.
     pub async fn render(&self, page: &Page) -> DomainResult<String> {
         let options = ContentOptions::default();
         let (_, html) = options.prepare(&page.html)?;
         if html.len() > MAX_INCLUDED_BYTES {
-            return Ok(String::new());
+            return Ok(html);
         }
         if !html.contains("{{@") {
             return Ok(html);
@@ -104,13 +117,57 @@ impl<'a> PageIncludeParser<'a> {
         let Ok(repaired) = repair_ids(&rendered, MAX_INCLUDED_BYTES) else {
             return Ok(bounded_fallback(&html));
         };
-        let (_, clean) = options.prepare(&repaired)?;
-        Ok(if clean.len() <= MAX_INCLUDED_BYTES {
-            clean
-        } else {
-            bounded_fallback(&html)
-        })
+        match options.prepare(&repaired) {
+            Ok((_, clean)) if clean.len() <= MAX_INCLUDED_BYTES => Ok(clean),
+            Ok(_) | Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
+                Ok(bounded_fallback(&html))
+            }
+            Err(error) => Err(error),
+        }
     }
+}
+
+// The upstream purifier limits each fragment. Split an oversized imported
+// source at nearby block endings where possible, and only concatenate purified,
+// balanced fragments. A fragment that still cannot be purified is inert text.
+fn purify_large_source(source: &str) -> DomainResult<String> {
+    let source = blank_include_tags(source);
+    let mut pending = vec![source.as_ref()];
+    let mut html = String::new();
+    while let Some(fragment) = pending.pop() {
+        match ContentOptions::default().prepare(fragment) {
+            Ok((_, clean)) => html.push_str(&clean),
+            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit))
+                if fragment.len() > 8192 =>
+            {
+                let mut split = fragment.len() / 2;
+                while !fragment.is_char_boundary(split) {
+                    split -= 1;
+                }
+                if let Some((offset, _)) = fragment[..split].rmatch_indices("</").next()
+                    && split - offset <= 4096
+                    && let Some(end) = fragment[offset..split].find('>')
+                {
+                    split = offset + end + 1;
+                }
+                let (left, right) = fragment.split_at(split);
+                pending.push(right);
+                pending.push(left);
+            }
+            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
+                for ch in fragment.chars() {
+                    match ch {
+                        '&' => html.push_str("&amp;"),
+                        '<' => html.push_str("&lt;"),
+                        '>' => html.push_str("&gt;"),
+                        _ => html.push(ch),
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(html)
 }
 
 pub(crate) fn blank_include_tags(text: &str) -> Cow<'_, str> {

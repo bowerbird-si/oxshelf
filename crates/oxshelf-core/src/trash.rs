@@ -267,6 +267,32 @@ impl<'a> TrashCan<'a> {
         Ok(count)
     }
 
+    /// Runs configured expiration after an already-authorized entity delete.
+    ///
+    /// For example, pass zero to remove entries immediately or a negative value to disable expiration.
+    pub async fn auto_clear_old(&self, lifetime_days: i32) -> DomainResult<()> {
+        if lifetime_days < 0 {
+            return Ok(());
+        }
+        let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
+        let table = self.0.prefix.table("deletions");
+        let ids: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE created_at < TIMESTAMPADD(DAY, ?, TIMESTAMPADD(SECOND, 10, NOW())) ORDER BY id FOR UPDATE"
+        )))
+        .bind(-lifetime_days)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in ids {
+            // Destroying a parent can also clear a child's deletion record.
+            if let Some(deletion) = self.deletion_on(&mut tx, id).await? {
+                self.destroy(&mut tx, &deletion).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn deletion_on(&self, db: &mut MySqlConnection, id: u32) -> sqlx::Result<Option<Deletion>> {
         let table = self.0.prefix.table("deletions");
         sqlx::query_as(AssertSqlSafe(format!(

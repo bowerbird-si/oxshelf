@@ -146,6 +146,14 @@ pub(super) struct Processed {
 }
 
 pub(super) async fn process(bytes: Vec<u8>, ext: &str, max_bytes: u64) -> DomainResult<Processed> {
+    process_image(bytes, ext, max_bytes, false).await
+}
+
+pub(super) async fn process_cover(bytes: Vec<u8>, ext: &str) -> DomainResult<Processed> {
+    process_image(bytes, ext, MAX_BYTES, true).await
+}
+
+async fn process_image(bytes: Vec<u8>, ext: &str, max_bytes: u64, cover: bool) -> DomainResult<Processed> {
     if bytes.len() as u64 > max_bytes {
         return Err(INVALID);
     }
@@ -193,13 +201,16 @@ pub(super) async fn process(bytes: Vec<u8>, ext: &str, max_bytes: u64) -> Domain
         options.decode_animation = false;
         options.strip = true;
         let mut image = ImageManager::new(options).read(&bytes).map_err(|_| INVALID)?;
+        if cover {
+            image.scale_down(Some(512), Some(512)).map_err(|_| INVALID)?;
+        }
         let mut thumb = image.clone();
         let thumbnail = thumb
             .cover(150, 150, Alignment::Center)
             .and_then(|thumb| thumb.encode(format, None))
             .map_err(|_| INVALID)?
             .into_bytes();
-        let scaled = if animated {
+        let scaled = if animated || cover {
             None
         } else {
             let mut scaled = image
@@ -213,7 +224,11 @@ pub(super) async fn process(bytes: Vec<u8>, ext: &str, max_bytes: u64) -> Domain
             Some(scaled)
         };
         Ok(Processed {
-            original: bytes,
+            original: if cover {
+                image.encode(format, None).map_err(|_| INVALID)?.into_bytes()
+            } else {
+                bytes
+            },
             thumbnail,
             scaled,
             kind,

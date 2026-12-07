@@ -23,6 +23,7 @@ laravel-rust-html-to-markdown = "0.1"
 laravel-rust-image = "0.1"
 httpdate = "1"
 jiff = "1"
+log = "0.4"
 infer = { version = "0.19", default-features = false }
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
@@ -47,7 +48,6 @@ time.workspace = true
 url.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

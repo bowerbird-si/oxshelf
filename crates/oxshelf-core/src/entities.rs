@@ -407,6 +407,48 @@ pub struct ContainerInput<'a> {
     pub tags: Option<Vec<crate::collaboration::Tag>>,
 }
 
+/// Fields supplied in a partial API container write.
+///
+/// ```
+/// use oxshelf_core::entities::ContainerPatch;
+/// let rename = ContainerPatch { name: Some("New title"), ..Default::default() };
+/// assert!(rename.description_html.is_none());
+/// ```
+#[derive(Default)]
+pub struct ContainerPatch<'a> {
+    /// New name, or keep the locked entity's name.
+    pub name: Option<&'a str>,
+    /// Plain-text description when the caller supplied plain text instead of HTML.
+    pub description: Option<&'a str>,
+    /// New rich description, or keep both stored description fields when both inputs are omitted.
+    pub description_html: Option<&'a str>,
+    /// Template assignment, including an explicit clear.
+    pub default_template_id: FieldUpdate<Option<u64>>,
+    /// New tags, or keep existing tags.
+    pub tags: Option<&'a [crate::collaboration::Tag]>,
+}
+
+pub(crate) enum ContainerWrite<'a> {
+    Full(&'a ContainerInput<'a>),
+    Api(&'a ContainerPatch<'a>),
+}
+
+impl<'a> ContainerWrite<'a> {
+    fn name(&self) -> Option<&'a str> {
+        match self {
+            Self::Full(input) => Some(input.name),
+            Self::Api(input) => input.name,
+        }
+    }
+
+    fn tags(&self) -> Option<&'a [crate::collaboration::Tag]> {
+        match self {
+            Self::Full(input) => input.tags.as_deref(),
+            Self::Api(input) => input.tags,
+        }
+    }
+}
+
 /// Destination and display name for a new copy.
 ///
 /// ```
@@ -626,6 +668,16 @@ impl Repository {
     }
 
     pub(crate) async fn visible_media_page(&self, actor: &UserContext, id: u64) -> DomainResult<Entity> {
+        self.visible_media_page_on(&mut *self.pool.acquire().await?, actor, id)
+            .await
+    }
+
+    pub(crate) async fn visible_media_page_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        id: u64,
+    ) -> DomainResult<Entity> {
         let entities = self.prefix.table("entities");
         let pages = self.prefix.table("entity_page_data");
         let mut query = QueryBuilder::<MySql>::new(format!(
@@ -637,7 +689,7 @@ impl Repository {
         PermissionApplicator::new(self, actor).restrict_media_page_sql(&mut query);
         query
             .build_query_as()
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?
             .ok_or(DomainError::NotFound)
     }
@@ -905,7 +957,14 @@ impl Repository {
     /// Creates a shelf owned by the actor.
     pub async fn create_shelf(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Shelf> {
         let id = self
-            .create_container(actor, EntityType::Shelf, None, input, None, None)
+            .create_container(
+                actor,
+                EntityType::Shelf,
+                None,
+                ContainerWrite::Full(input),
+                None,
+                None,
+            )
             .await?;
         self.shelf(id).await?.ok_or(DomainError::NotFound)
     }
@@ -926,7 +985,14 @@ impl Repository {
         books: &[u64],
     ) -> DomainResult<Shelf> {
         let id = self
-            .create_container(actor, EntityType::Shelf, None, input, Some(books), None)
+            .create_container(
+                actor,
+                EntityType::Shelf,
+                None,
+                ContainerWrite::Full(input),
+                Some(books),
+                None,
+            )
             .await?;
         self.shelf(id).await?.ok_or(DomainError::NotFound)
     }
@@ -934,7 +1000,14 @@ impl Repository {
     /// Creates a book owned by the actor.
     pub async fn create_book(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Book> {
         let id = self
-            .create_container(actor, EntityType::Book, None, input, None, None)
+            .create_container(
+                actor,
+                EntityType::Book,
+                None,
+                ContainerWrite::Full(input),
+                None,
+                None,
+            )
             .await?;
         self.book(id).await?.ok_or(DomainError::NotFound)
     }
@@ -947,7 +1020,14 @@ impl Repository {
         input: &ContainerInput<'_>,
     ) -> DomainResult<Chapter> {
         let id = self
-            .create_container(actor, EntityType::Chapter, Some(book), input, None, None)
+            .create_container(
+                actor,
+                EntityType::Chapter,
+                Some(book),
+                ContainerWrite::Full(input),
+                None,
+                None,
+            )
             .await?;
         self.chapter(id).await?.ok_or(DomainError::NotFound)
     }
@@ -957,7 +1037,7 @@ impl Repository {
         actor: &UserContext,
         kind: EntityType,
         book: Option<u64>,
-        input: &ContainerInput<'_>,
+        input: ContainerWrite<'_>,
         books: Option<&[u64]>,
         priority: Option<u32>,
     ) -> DomainResult<u64> {
@@ -976,10 +1056,11 @@ impl Repository {
         actor: &UserContext,
         kind: EntityType,
         book: Option<u64>,
-        input: &ContainerInput<'_>,
+        input: ContainerWrite<'_>,
         (books, priority): (Option<&[u64]>, Option<u32>),
     ) -> DomainResult<u64> {
-        validate_name(input.name)?;
+        let name = input.name().unwrap_or_default();
+        validate_name(name)?;
         let priority = match (kind, book) {
             (EntityType::Shelf, _) => {
                 actor.require(Permission::BookshelfCreateAll)?;
@@ -1002,15 +1083,17 @@ impl Repository {
             _ => return Err(DomainError::Invalid("invalid container parent")),
         };
         let slug = SlugGenerator(self)
-            .entity_slug(db, kind, book, input.name, None)
+            .entity_slug(db, kind, book, name, None)
             .await?;
         let table = self.prefix.table("entities");
         let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type,name,slug,book_id,priority,created_by,updated_by,owned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())")))
-            .bind(kind.as_str()).bind(input.name.trim()).bind(slug).bind(book).bind(priority)
+            .bind(kind.as_str()).bind(name.trim()).bind(slug).bind(book).bind(priority)
             .bind(actor.id()).bind(actor.id()).bind(actor.id()).execute(&mut *db).await?.last_insert_id();
         let key = EntityKey::new(id, kind);
-        self.store_container(db, actor, key, input).await?;
-        if kind == EntityType::Book && input.sort_rule_id.is_none() {
+        self.store_container(db, actor, key, &input, false).await?;
+        if kind == EntityType::Book
+            && !matches!(&input, ContainerWrite::Full(input) if input.sort_rule_id.is_some())
+        {
             crate::sorting::SortRules::new(self)
                 .assign_default_on(db, id)
                 .await?;
@@ -1022,7 +1105,7 @@ impl Repository {
             self.edit_memberships_on(db, actor, id, books, false).await?;
         }
         self.emit_entity_event(db, EntityEvent::Created(key)).await?;
-        self.save_entity_tags(db, key, input.tags.as_deref()).await?;
+        self.save_entity_tags(db, key, input.tags()).await?;
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(db, book, &[key])
             .await?;
@@ -1036,7 +1119,7 @@ impl Repository {
         key: EntityKey,
         input: &ContainerInput<'_>,
     ) -> DomainResult<Entity> {
-        self.update_container_inner(actor, key, input, None, None, None)
+        self.update_container_inner(actor, key, ContainerWrite::Full(input), None, None, None)
             .await
     }
 
@@ -1059,7 +1142,7 @@ impl Repository {
         self.update_container_inner(
             actor,
             EntityKey::new(id, EntityType::Shelf),
-            input,
+            ContainerWrite::Full(input),
             books,
             None,
             None,
@@ -1071,7 +1154,7 @@ impl Repository {
         &self,
         actor: &UserContext,
         key: EntityKey,
-        input: &ContainerInput<'_>,
+        input: ContainerWrite<'_>,
         books: Option<&[u64]>,
         destination: Option<u64>,
         priority: Option<u32>,
@@ -1090,24 +1173,45 @@ impl Repository {
         db: &mut MySqlConnection,
         actor: &UserContext,
         key: EntityKey,
-        input: &ContainerInput<'_>,
+        input: ContainerWrite<'_>,
         books: Option<&[u64]>,
         (destination, priority): (Option<u64>, Option<u32>),
     ) -> DomainResult<Entity> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
         }
-        validate_name(input.name)?;
         let previous = self.lock_entity(db, key).await?;
         let mut row = previous.clone();
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &row, Permission::View).await?;
         access.require(db, &row, Permission::Update).await?;
         if let Some(book) = destination.filter(|book| row.book_id != Some(*book)) {
-            row = self.move_entity_on(db, actor, key, book, None).await?;
+            access.require(db, &row, Permission::Delete).await?;
+            let destination = self
+                .lock_entity(db, EntityKey::new(book, EntityType::Book))
+                .await
+                .map_err(|error| match error {
+                    DomainError::NotFound => DomainError::Invalid("The selected book was not found"),
+                    _ => error,
+                })?;
+            if !access.check_on(db, &destination, Permission::View).await? {
+                return Err(DomainError::Invalid("The selected book was not found"));
+            }
+            row = self
+                .move_entity_on(db, actor, key, book, None)
+                .await
+                .map_err(|error| {
+                    if matches!(error, DomainError::NotFound) {
+                        DomainError::Invalid("The selected book was not found")
+                    } else {
+                        error
+                    }
+                })?;
         }
-        self.rename(db, &mut row, input.name).await?;
-        self.store_container(db, actor, key, input).await?;
+        if let Some(name) = input.name() {
+            self.rename(db, &mut row, name).await?;
+        }
+        self.store_container(db, actor, key, &input, true).await?;
         let table = self.prefix.table("entities");
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET name=?,slug=?,priority=COALESCE(?,priority),updated_by=?,updated_at=NOW() WHERE id=? AND type=?"
@@ -1128,7 +1232,7 @@ impl Repository {
         let row = self.lock_entity(db, key).await?;
         self.emit_entity_event(db, EntityEvent::Updated(&previous))
             .await?;
-        self.save_entity_tags(db, key, input.tags.as_deref()).await?;
+        self.save_entity_tags(db, key, input.tags()).await?;
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(db, row.book_id, &[key])
             .await?;
@@ -1141,23 +1245,67 @@ impl Repository {
         db: &mut MySqlConnection,
         actor: &UserContext,
         key: EntityKey,
-        input: &ContainerInput<'_>,
+        input: &ContainerWrite<'_>,
+        update: bool,
     ) -> DomainResult<()> {
         let data = self.prefix.table("entity_container_data");
-        let (text, html) = self.content.prepare(input.description_html)?;
-        let (template, replace_template) = match input.default_template_id {
-            FieldUpdate::Keep => (None, false),
-            FieldUpdate::Set(id) => (id, true),
+        let (description, template, image, sort, api) = match input {
+            ContainerWrite::Full(input) => (
+                Some(input.description_html),
+                &input.default_template_id,
+                input.image_id,
+                input.sort_rule_id,
+                false,
+            ),
+            ContainerWrite::Api(input) => (
+                input.description_html,
+                &input.default_template_id,
+                None,
+                None,
+                true,
+            ),
         };
-        if let Some(template) = template
-            && self.visible_template_id(db, actor, template).await?.is_none()
+        let stored: Option<crate::models::ContainerData> = if update && api {
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT * FROM {data} WHERE entity_id=? AND entity_type=? FOR UPDATE"
+            )))
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .fetch_optional(&mut *db)
+            .await?
+        } else {
+            None
+        };
+        let (mut text, html) = match description {
+            Some(html) => self.content.prepare(html)?,
+            None => stored
+                .as_ref()
+                .map(|row| (row.description.clone(), row.description_html.clone()))
+                .unwrap_or_default(),
+        };
+        if let ContainerWrite::Api(input) = input
+            && let Some(description) = input.description
         {
-            return Err(DomainError::Invalid(
-                "default template must be a published template",
-            ));
+            text = description.to_owned();
         }
+        let (template, replace_template) = match *template {
+            FieldUpdate::Keep => (None, false),
+            FieldUpdate::Set(id) if api && id == stored.as_ref().and_then(|row| row.default_template_id) => {
+                (None, false)
+            }
+            FieldUpdate::Set(Some(id)) => {
+                let visible = self.visible_template_id(db, actor, id).await?;
+                if !api && visible.is_none() {
+                    return Err(DomainError::Invalid(
+                        "default template must be a published template",
+                    ));
+                }
+                (visible, true)
+            }
+            FieldUpdate::Set(None) => (None, true),
+        };
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=IF(?,VALUES(default_template_id),default_template_id),image_id=COALESCE(VALUES(image_id),image_id),sort_rule_id=COALESCE(VALUES(sort_rule_id),sort_rule_id)")))
-            .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(template).bind(input.image_id).bind(input.sort_rule_id).bind(replace_template)
+            .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(template).bind(image).bind(sort).bind(replace_template)
             .execute(db).await?;
         Ok(())
     }
@@ -1279,8 +1427,7 @@ impl Repository {
         } else {
             Vec::new()
         };
-        let priority = self.next_priority(db, book, chapter).await?;
-        self.move_row(db, actor, &source, book, chapter, Some(priority))
+        self.move_row(db, actor, &source, book, chapter, source.priority)
             .await?;
         for page in &moved_children {
             self.move_row(db, actor, page, book, Some(key.id), page.priority)
@@ -1734,9 +1881,6 @@ impl Repository {
         let visible: Vec<u64> = q.build_query_scalar().fetch_all(&mut *db).await?;
         let mut seen = HashSet::new();
         let books: Vec<_> = books.iter().copied().filter(|id| seen.insert(*id)).collect();
-        if !append && visible == books {
-            return Ok(());
-        }
         if !append {
             for id in visible {
                 sqlx::query(AssertSqlSafe(format!(
@@ -1748,18 +1892,40 @@ impl Repository {
                 .await?;
             }
         }
-        let max: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT MAX(`order`) FROM {membership} WHERE bookshelf_id=?"
-        )))
-        .bind(shelf)
-        .fetch_one(&mut *db)
-        .await?;
-        let mut order = max.map_or(0, |n| n.saturating_add(1));
+        let mut order = 0u32;
+        let hidden: Vec<u64> = if append {
+            let max: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT MAX(`order`) FROM {membership} WHERE bookshelf_id=?"
+            )))
+            .bind(shelf)
+            .fetch_one(&mut *db)
+            .await?;
+            order = max.map_or(0, |n| n.saturating_add(1));
+            Vec::new()
+        } else {
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT book_id FROM {membership} WHERE bookshelf_id=? ORDER BY `order`,book_id"
+            )))
+            .bind(shelf)
+            .fetch_all(&mut *db)
+            .await?
+        };
         for id in books {
             let book = self.lock_entity(db, EntityKey::new(id, EntityType::Book)).await?;
             access.require(db, &book, Permission::View).await?;
             sqlx::query(AssertSqlSafe(format!("INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?) ON DUPLICATE KEY UPDATE book_id=VALUES(book_id)")))
                 .bind(shelf).bind(id).bind(order).execute(&mut *db).await?;
+            order = order.saturating_add(1);
+        }
+        for id in hidden {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {membership} SET `order`=? WHERE bookshelf_id=? AND book_id=?"
+            )))
+            .bind(order)
+            .bind(shelf)
+            .bind(id)
+            .execute(&mut *db)
+            .await?;
             order = order.saturating_add(1);
         }
         Ok(())

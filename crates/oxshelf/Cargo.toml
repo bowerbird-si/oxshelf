@@ -23,7 +23,8 @@ multer = "=4.0.0-rc.1"
 percent-encoding = "2"
 rand = "0.10"
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+futures-util = "0.3"
 sqlx.workspace = true
 subtle = "2"
 url.workspace = true
@@ -45,7 +46,6 @@ hex = "0.4"
 hmac = "0.13"
 sha2 = "0.11"
 laravel-rust-image = "0.1"
-futures-util = "0.3"
 bcrypt = "0.19"
 tower = { version = "0.5", features = ["util"] }
 

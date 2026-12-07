@@ -45,13 +45,15 @@ pub struct Attachment {
 
 impl Attachment {
     /// Returns a sanitized external link for editing, or `None` for files or unsafe old data.
-    pub fn external_url(&self) -> Option<Url> {
+    pub fn external_url(&self) -> Option<String> {
         self.external.then(|| safe_link(&self.path).ok()).flatten()
     }
 
     /// Returns the original URL text only if it passes the safe-link policy.
     pub fn api_link_content(&self) -> Option<&str> {
-        self.external_url().map(|_| self.path.as_str())
+        self.external
+            .then(|| safe_link(&self.path).ok().map(|_| self.path.trim()))
+            .flatten()
     }
 
     /// Download name, retaining the original extension after an extensionless rename.
@@ -77,7 +79,7 @@ pub struct AttachmentUpload {
 /// Resolved result for GET or HEAD of a visible attachment.
 pub enum AttachmentDownload {
     /// Redirect to a validated URL. No external fetch is made.
-    Link(Url),
+    Link(String),
     /// Send a file from private storage.
     File {
         /// Download filename.
@@ -216,7 +218,7 @@ impl<'a> AttachmentService<'a> {
         match self.insert(actor, page, &name, &path, &ext, false).await {
             Ok(record) => Ok(record),
             Err(error) => {
-                let _ = self.disks.delete(Disk::Attachment, &path).await;
+                self.cleanup_file(&path).await;
                 Err(error)
             }
         }
@@ -247,6 +249,7 @@ impl<'a> AttachmentService<'a> {
         external: bool,
     ) -> DomainResult<Attachment> {
         let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
             .await?;
@@ -261,6 +264,7 @@ impl<'a> AttachmentService<'a> {
         let order = order
             .checked_add(1)
             .ok_or(DomainError::Invalid("too many attachments on this page"))?;
+        self.page_on(&mut tx, actor, page, true).await?;
         let result = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,`order`,created_at,updated_at)
              VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
@@ -442,14 +446,14 @@ impl<'a> AttachmentService<'a> {
         let name = name_field(name)?;
         if let Some(link) = link {
             safe_link(link)?;
-            return self.insert(actor, page, name, link, "", true).await;
+            return self.insert(actor, page, name, link.trim(), "", true).await;
         }
         let upload = upload.ok_or(DomainError::Invalid("attachment file is required"))?;
         let (_, ext, path) = self.store(upload).await?;
         match self.insert(actor, page, name, &path, &ext, false).await {
             Ok(row) => Ok(row),
             Err(error) => {
-                let _ = self.disks.delete(Disk::Attachment, &path).await;
+                self.cleanup_file(&path).await;
                 Err(error)
             }
         }
@@ -469,6 +473,7 @@ impl<'a> AttachmentService<'a> {
         if let Some(link) = link {
             safe_link(link)?;
         }
+        let link = link.map(str::trim);
         let mut tx = self.repo.pool.begin().await?;
         self.repo.lock_domain(&mut tx).await?;
         let row = self.row(&mut tx, id, true).await?;
@@ -490,8 +495,10 @@ impl<'a> AttachmentService<'a> {
                 .map(|(_, ext, path)| (path.as_str(), ext.as_str(), false))
         });
         let result = async {
-            self.update_row(&mut tx, &row, actor, name.unwrap_or(&row.name), replacement)
-                .await?;
+            let name = name
+                .or_else(|| stored.as_ref().map(|(name, _, _)| name.as_str()))
+                .unwrap_or(&row.name);
+            self.update_row(&mut tx, &row, actor, name, replacement).await?;
             if page != row.uploaded_to {
                 let table = self.repo.prefix.table("attachments");
                 sqlx::query(AssertSqlSafe(format!(
@@ -509,12 +516,18 @@ impl<'a> AttachmentService<'a> {
         .await;
         if result.is_err() {
             if let Some((_, _, path)) = stored {
-                let _ = self.disks.delete(Disk::Attachment, &path).await;
+                self.cleanup_file(&path).await;
             }
         } else if replacement.is_some() && !row.external {
-            let _ = self.disks.delete(Disk::Attachment, &row.path).await;
+            self.cleanup_file(&row.path).await;
         }
         result
+    }
+
+    async fn cleanup_file(&self, path: &str) {
+        if let Err(error) = self.disks.delete(Disk::Attachment, path).await {
+            log::warn!("Failed to clean up attachment object: {error}");
+        }
     }
 
     async fn page_on(
@@ -524,19 +537,8 @@ impl<'a> AttachmentService<'a> {
         id: u64,
         update: bool,
     ) -> DomainResult<()> {
-        let e = self.repo.prefix.table("entities");
-        let p = self.repo.prefix.table("entity_page_data");
+        let page = self.repo.visible_media_page_on(db, actor, id).await?;
         let access = PermissionApplicator::new(self.repo, actor);
-        let mut query = sqlx::QueryBuilder::new(format!(
-            "SELECT e.* FROM {e} e JOIN {p} p ON p.page_id=e.id LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
-        ));
-        query.push_bind(id);
-        access.restrict_media_page_sql(&mut query);
-        let page = query
-            .build_query_as::<Entity>()
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or(DomainError::NotFound)?;
         if update {
             access.require(db, &page, Permission::Update).await?;
         }
@@ -592,20 +594,33 @@ fn name_field(value: &str) -> DomainResult<&str> {
     Ok(value)
 }
 
-fn safe_link(value: &str) -> DomainResult<Url> {
-    let invalid = DomainError::Invalid("attachment link must use http or https");
-    if value.len() > 2000 || value.contains('\\') || value.chars().any(char::is_control) {
+fn safe_link(value: &str) -> DomainResult<String> {
+    let invalid = DomainError::Invalid("invalid attachment link");
+    let clean = value.trim();
+    if clean.is_empty()
+        || value.len() > 2000
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+        || clean.starts_with("//")
+    {
         return Err(invalid);
     }
-    let url = Url::parse(value.trim()).map_err(|_| DomainError::Invalid("invalid attachment link"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
+    let Some((scheme, _)) = clean.split_once(':') else {
+        return Ok(clean.to_owned());
+    };
+    if !scheme.bytes().all(|c| c.is_ascii_alphabetic()) {
+        return Err(invalid);
+    }
+    let url = Url::parse(clean).map_err(|_| DomainError::Invalid("invalid attachment link"))?;
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "mailto" | "tel" | "sftp" | "ftp" | "nntp" | "news"
+    ) || !url.username().is_empty()
         || url.password().is_some()
     {
         return Err(invalid);
     }
-    Ok(url)
+    Ok(url.into())
 }
 
 #[cfg(test)]

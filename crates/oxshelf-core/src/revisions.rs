@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 /// Inputs to a page edit. Omitted fields keep their current values.
 ///
 /// Non-empty Markdown takes precedence over HTML. Rendered HTML is always purified.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PageInput<'a> {
     /// New title, if supplied.
     pub name: Option<&'a str>,
@@ -516,8 +516,7 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<Page> {
-        self.update_page_with_location(actor, page_id, input, None, None)
-            .await
+        self.update_page_with_location(actor, page_id, input, None).await
     }
 
     pub(crate) async fn update_page_with_location(
@@ -525,8 +524,7 @@ impl Repository {
         actor: &UserContext,
         page_id: u64,
         input: &PageInput<'_>,
-        parent: Option<(u64, Option<u64>)>,
-        priority: Option<u32>,
+        api: Option<(Option<EntityKey>, Option<u32>)>,
     ) -> DomainResult<Page> {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
@@ -534,17 +532,49 @@ impl Repository {
             .editable_page(&mut tx, actor, page_id, Permission::Update)
             .await?;
         let previous = page.entity.clone();
-        if let Some((book, chapter)) = parent
-            && (Some(book), chapter) != (page.entity.book_id, page.entity.chapter_id.filter(|id| *id != 0))
-        {
-            page.entity = self
-                .move_entity_on(&mut tx, actor, key(page_id), book, chapter)
-                .await?;
+        if page.draft && api.is_none() {
+            return Err(DomainError::Invalid("page is not published"));
         }
-        if let Some(priority) = priority {
-            page.entity.priority = Some(priority);
+        let mut editor = input.editor;
+        if let Some((parent, priority)) = api {
+            let current = page
+                .entity
+                .chapter_id
+                .filter(|id| *id != 0)
+                .map(|id| EntityKey::new(id, EntityType::Chapter))
+                .or_else(|| page.entity.book_id.map(|id| EntityKey::new(id, EntityType::Book)));
+            if let Some(parent) = parent.filter(|parent| Some(*parent) != current) {
+                PermissionApplicator::new(self, actor)
+                    .require(&mut tx, &page.entity, Permission::Delete)
+                    .await?;
+                let destination = self.lock_entity(&mut tx, parent).await?;
+                if !PermissionApplicator::new(self, actor)
+                    .check_on(&mut tx, &destination, Permission::View)
+                    .await?
+                {
+                    return Err(DomainError::NotFound);
+                }
+                let (book, chapter) = if parent.kind == EntityType::Chapter {
+                    (destination.book_id.ok_or(DomainError::NotFound)?, Some(parent.id))
+                } else {
+                    (parent.id, None)
+                };
+                page.entity = self
+                    .move_entity_on(&mut tx, actor, key(page_id), book, chapter)
+                    .await?;
+            }
+            if let Some(priority) = priority {
+                page.entity.priority = Some(priority);
+            }
+            if editor == Some("wysiwyg") && page.editor == "wysiwyg2024" {
+                editor = Some("wysiwyg2024");
+            }
         }
-        let page = self.update_version(&mut tx, actor, page, input, false).await?;
+        let input = PageInput {
+            editor,
+            ..input.clone()
+        };
+        let page = self.update_version(&mut tx, actor, page, &input, false).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
@@ -565,7 +595,7 @@ impl Repository {
         input: &PageInput<'_>,
         restore: bool,
     ) -> DomainResult<Page> {
-        if page.draft {
+        if page.draft && restore {
             return Err(DomainError::Invalid("page is not published"));
         }
         let id = page.entity.key.id;

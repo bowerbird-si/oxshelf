@@ -136,7 +136,7 @@ fn field<'a>(req: &'a WebRequest<'_>, bookstack: &str, alias: &str) -> &'a str {
 
 fn render_edit(req: &WebRequest<'_>, row: Attachment) -> Result<Response> {
     let mut data = json!(row);
-    data["path"] = json!(row.external_url().map(|url| url.to_string()));
+    data["path"] = json!(row.external_url());
     req.render("attachments.manager-edit-form", json!({"attachment": data}))
 }
 

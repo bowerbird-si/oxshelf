@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use tokio::io::AsyncSeekExt;
 
 use serde::Serialize;
 use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
@@ -91,6 +92,12 @@ pub struct ServedImage {
     pub mime: &'static str,
 }
 
+struct ImageBackup {
+    file: tokio::fs::File,
+    len: u64,
+    mime: &'static str,
+}
+
 enum PathOwner {
     None,
     Unique(Box<ImageRecord>),
@@ -116,12 +123,18 @@ impl<'a> ImageService<'a> {
     }
 
     async fn row(&self, id: u32) -> DomainResult<ImageRecord> {
+        self.row_on(&mut *self.repo.pool.acquire().await?, id, false)
+            .await
+    }
+
+    async fn row_on(&self, db: &mut MySqlConnection, id: u32, lock: bool) -> DomainResult<ImageRecord> {
         let table = self.repo.prefix.table("images");
+        let lock = if lock { " FOR UPDATE" } else { "" };
         sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {SELECT} FROM {table} r WHERE id=?"
+            "SELECT {SELECT} FROM {table} r WHERE id=?{lock}"
         )))
         .bind(id)
-        .fetch_optional(&self.repo.pool)
+        .fetch_optional(db)
         .await?
         .ok_or(DomainError::NotFound)
     }
@@ -323,20 +336,10 @@ impl<'a> ImageService<'a> {
         self.create_named(actor, kind, page, name, data, None).await
     }
 
-    /// Creates a gallery upload with an optional display name distinct from its filename.
-    pub async fn create_gallery(
-        &self,
-        actor: &UserContext,
-        page: u64,
-        filename: &str,
-        data: Vec<u8>,
-        name: Option<&str>,
-    ) -> DomainResult<ImageRecord> {
-        self.create_named(actor, PageImageKind::Gallery, page, filename, data, name)
-            .await
-    }
-
-    async fn create_named(
+    /// Creates a page image with an optional display name distinct from its filename.
+    ///
+    /// For example, use `PageImageKind::Drawio`, filename `chart.png`, and name `Some("Chart")`.
+    pub async fn create_named(
         &self,
         actor: &UserContext,
         kind: PageImageKind,
@@ -369,27 +372,62 @@ impl<'a> ImageService<'a> {
                 "image URL is too long for the BookStack schema",
             ));
         }
-        let mut db = self.repo.pool.acquire().await?;
         let mut created = Vec::new();
-        if let Err(error) = self.create_files(&mut db, &path, processed, &mut created).await {
-            self.clean_created(&created).await;
-            return Err(error);
-        }
-        let table = self.repo.prefix.table("images");
-        let insert = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
-        )))
-        .bind(display).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
-        .execute(&mut *db).await;
-        drop(db);
-        let id = match insert {
-            Ok(done) => done.last_insert_id() as u32,
+        let result = async {
+            let mut tx = self.repo.pool.begin().await?;
+            self.repo.lock_domain(&mut tx).await?;
+            self.create_files(&mut tx, &path, processed, &mut created).await?;
+            self.check_page_on(&mut tx, actor, page, true).await?;
+            let table = self.repo.prefix.table("images");
+            let inserted = sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+            )))
+            .bind(display).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
+            .execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(inserted.last_insert_id() as u32)
+        }.await;
+        match result {
+            Ok(id) => self.details(actor, id).await,
             Err(error) => {
                 self.clean_created(&created).await;
-                return Err(error.into());
+                Err(error)
             }
-        };
-        self.details(actor, id).await
+        }
+    }
+
+    async fn check_page_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        page: u64,
+        update: bool,
+    ) -> DomainResult<()> {
+        self.repo
+            .lock_entity(db, EntityKey::new(page, EntityType::Page))
+            .await?;
+        let target = self.repo.visible_media_page_on(db, actor, page).await?;
+        if update {
+            PermissionApplicator::new(self.repo, actor)
+                .require(db, &target, Permission::Update)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn visible_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        id: u32,
+    ) -> DomainResult<ImageRecord> {
+        let row = self.row_on(db, id, true).await?;
+        if !matches!(row.kind.as_str(), "gallery" | "drawio") {
+            return Err(DomainError::NotFound);
+        }
+        self.check_page_on(db, actor, row.uploaded_to.ok_or(DomainError::NotFound)?, false)
+            .await?;
+        Ok(row)
     }
 
     pub(crate) async fn copy_conversion_cover(
@@ -566,7 +604,7 @@ impl<'a> ImageService<'a> {
         Ok(())
     }
 
-    /// Updates a gallery image's name and optional replacement in one mutation.
+    /// Updates a page image's name and optional replacement in one mutation.
     pub async fn api_update_gallery(
         &self,
         actor: &UserContext,
@@ -575,37 +613,104 @@ impl<'a> ImageService<'a> {
         file: Option<(&str, Vec<u8>)>,
     ) -> DomainResult<ImageRecord> {
         let _mutation = self.disks.image_mutation.lock().await;
-        let row = self.visible(actor, id).await?;
-        if row.kind != "gallery" {
-            return Err(DomainError::NotFound);
-        }
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let row = self.visible_on(&mut tx, actor, id).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
         let name = name.map(|value| display_name(value, 1)).transpose()?;
-        if let Some((filename, data)) = file {
-            let ext = extension(filename);
-            if ext != extension(&row.path) {
-                return Err(DomainError::Invalid(
-                    "replacement image must use the original extension",
-                ));
+        let mut backups = Vec::new();
+        let result = async {
+            if let Some((filename, data)) = file {
+                let ext = extension(filename);
+                if ext != extension(&row.path) || (row.kind == "drawio" && ext != "png") {
+                    return Err(DomainError::Invalid("replacement image must use the original extension"));
+                }
+                if !matches!(self.path_owner_on(&mut *tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id) {
+                    return Err(DomainError::NotFound);
+                }
+                let processed = raster::process(data, &ext, self.image_limit(&row.kind)).await?;
+                let thumb = variant(&row.path, VARIANTS[0])?;
+                let scaled = variant(&row.path, VARIANTS[1])?;
+                // Keep the original URL stable. Journal every overwritten/deleted
+                // artifact before changing it, including a previously absent variant.
+                for (path, data) in [
+                    (row.path.as_str(), Some(processed.original)),
+                    (&thumb, Some(processed.thumbnail)),
+                    (&scaled, processed.scaled),
+                ] {
+                    if path != row.path && !matches!(self.path_owner_on(&mut *tx, path).await?, PathOwner::None) {
+                        continue;
+                    }
+                    backups.push((path.to_owned(), self.backup(path).await?));
+                    if let Some(data) = data {
+                        self.put(path, processed.kind, data).await?;
+                    } else {
+                        self.disks.delete(Disk::Image, path).await?;
+                    }
+                }
             }
-            if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
-                return Err(DomainError::NotFound);
-            }
-            let processed = raster::process(data, &ext, self.image_limit(&row.kind)).await?;
-            self.write_image(&row.path, processed).await?;
+            let table = self.repo.prefix.table("images");
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET name=COALESCE(?,name),updated_at=NOW(),updated_by=? WHERE id=?"
+            )))
+            .bind(name).bind(actor.id()).bind(id).execute(&mut *tx).await?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            self.restore_backups(backups).await;
+            return Err(error);
         }
-        let table = self.repo.prefix.table("images");
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=COALESCE(?,name),updated_at=NOW(),updated_by=? WHERE id=?"
-        )))
-        .bind(name)
-        .bind(actor.id())
-        .bind(id)
-        .execute(&self.repo.pool)
-        .await?;
+        if let Err(error) = tx.commit().await {
+            self.restore_backups(backups).await;
+            return Err(error.into());
+        }
+        if !backups.is_empty()
+            && let Err(error) = self.remove_renditions(&row.path, true).await
+        {
+            log::warn!("Failed to clean up old renditions for image {id}: {error}");
+        }
         self.details(actor, id).await
+    }
+
+    async fn backup(&self, path: &str) -> DomainResult<Option<ImageBackup>> {
+        let mut object = match self.disks.open(Disk::Image, path).await {
+            Ok(object) => object,
+            Err(DomainError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let len = object.metadata().len;
+        if len > self.disks.stored_image_limit {
+            return Err(DomainError::Invalid("image file exceeds the raster limit"));
+        }
+        let mime = Raster::sniff(&object.prefix(32).await?).map_or("application/octet-stream", Raster::mime);
+        let mut reader = object.reader(None).await?;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| DomainError::Storage)?);
+        if tokio::io::copy(&mut reader, &mut file)
+            .await
+            .map_err(|_| DomainError::Storage)?
+            != len
+        {
+            return Err(DomainError::Storage);
+        }
+        file.rewind().await.map_err(|_| DomainError::Storage)?;
+        Ok(Some(ImageBackup { file, len, mime }))
+    }
+
+    async fn restore_backups(&self, backups: Vec<(String, Option<ImageBackup>)>) {
+        for (path, backup) in backups.into_iter().rev() {
+            let result = if let Some(backup) = backup {
+                self.disks
+                    .put(Disk::Image, &path, backup.file, backup.len, backup.mime)
+                    .await
+            } else {
+                self.disks.delete(Disk::Image, &path).await
+            };
+            if let Err(error) = result {
+                log::warn!("Failed to restore image representation after replacement failed: {error}");
+            }
+        }
     }
 
     /// Rebuilds the canonical thumbnail renditions for an existing image.
@@ -680,16 +785,31 @@ impl<'a> ImageService<'a> {
     /// Removes an image and its generated artifacts.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
-        let row = self.visible(actor, id).await?;
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let row = self.visible_on(&mut tx, actor, id).await?;
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        self.remove_files(&row).await?;
+        let owned = matches!(self.path_owner_on(&mut *tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id);
         let table = self.repo.prefix.table("images");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
-            .execute(&self.repo.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        if owned && let Err(error) = self.cleanup_deleted(&row.path).await {
+            log::warn!("Failed to clean up files for deleted image {id}: {error}");
+        }
+        Ok(())
+    }
+
+    async fn cleanup_deleted(&self, path: &str) -> DomainResult<()> {
+        if matches!(self.path_owner(path).await?, PathOwner::None) {
+            let renditions = self.remove_renditions(path, false).await;
+            self.disks.delete(Disk::Image, path).await?;
+            renditions?;
+        }
         Ok(())
     }
 
@@ -724,7 +844,9 @@ impl<'a> ImageService<'a> {
 
     pub(crate) async fn clean_created(&self, created: &[String]) {
         for path in created {
-            let _ = self.disks.delete(Disk::Image, path).await;
+            if let Err(error) = self.disks.delete(Disk::Image, path).await {
+                log::warn!("Failed to clean up newly created image object: {error}");
+            }
         }
     }
 
@@ -767,13 +889,24 @@ impl<'a> ImageService<'a> {
         if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
             return Ok(());
         }
-        for rendition in self.disks.image_rendition_paths(&row.path).await? {
+        self.remove_renditions(&row.path, false).await?;
+        self.disks.delete(Disk::Image, &row.path).await
+    }
+
+    async fn remove_renditions(&self, path: &str, keep_canonical: bool) -> DomainResult<()> {
+        for rendition in self.disks.image_rendition_paths(path).await? {
+            let folder = rendition
+                .rsplit_once('/')
+                .and_then(|(path, _)| path.rsplit('/').next());
+            if keep_canonical && folder.is_some_and(|folder| VARIANTS.contains(&folder)) {
+                continue;
+            }
             // Preserve any rendition-looking path that has direct or ambiguous row ownership.
             if matches!(self.path_owner(&rendition).await?, PathOwner::None) {
                 self.disks.delete(Disk::Image, &rendition).await?;
             }
         }
-        self.disks.delete(Disk::Image, &row.path).await
+        Ok(())
     }
 }
 
@@ -859,7 +992,7 @@ impl ImageService<'_> {
     pub async fn prepare_cover(&self, name: &str, data: Vec<u8>) -> DomainResult<PreparedCover> {
         let name = display_name(name, 1)?.to_owned();
         let extension = extension(&name);
-        let processed = raster::process(data, &extension, self.image_limit("cover_book")).await?;
+        let processed = raster::process_cover(data, &extension).await?;
         Ok(PreparedCover {
             name,
             extension,
@@ -880,23 +1013,18 @@ impl ImageService<'_> {
         )
     }
 
-    /// Resolves a gallery URL from the database, without fetching a user-supplied URL.
-    pub async fn api_gallery_by_url(&self, actor: &UserContext, url: &str) -> DomainResult<ImageRecord> {
-        let table = self.repo.prefix.table("images");
-        let matches: Vec<ImageRecord> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {SELECT} FROM {table} r WHERE type='gallery' AND url=? AND CAST(url AS BINARY)=CAST(? AS BINARY) LIMIT 2"
-        ))).bind(url).bind(url).fetch_all(&self.repo.pool).await?;
-        let [row]: [ImageRecord; 1] = matches.try_into().map_err(|_| DomainError::NotFound)?;
-        self.owning_page(actor, &row).await?;
-        Ok(row)
+    /// Serves a configured image URL without making a request to the supplied host.
+    ///
+    /// For example, an app under `/wiki` accepts its own `/wiki/uploads/images/gallery/example.png` URL.
+    pub async fn api_image_for_url(&self, actor: &UserContext, url: &url::Url) -> DomainResult<ServedImage> {
+        let path = self.disks.image_url_path(url)?;
+        self.serve(Some(actor), &path).await
     }
 
     /// Opens a visible gallery image from local or configured object storage.
     pub async fn api_gallery_data(&self, actor: &UserContext, id: u32) -> DomainResult<ServedImage> {
         let row = self.visible(actor, id).await?;
-        if row.kind != "gallery"
-            || !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == id)
-        {
+        if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == id) {
             return Err(DomainError::NotFound);
         }
         let mut object = self.disks.open(Disk::Image, &row.path).await?;

@@ -12,9 +12,13 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     response::IntoResponse,
 };
-use oxshelf_core::{DomainError, api_content::ContentList, models::EntityType};
+use oxshelf_core::{
+    DomainError,
+    api_content::{ContentList, api_timestamp},
+    models::EntityType,
+};
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 
 #[derive(Clone, Copy)]
 enum Route {
@@ -81,9 +85,6 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
         return Ok(Some(response));
     }
     let head = req.method == Method::HEAD;
-    if head {
-        req.method = Method::GET;
-    }
     let mut response = execute(req, route).await.map_err(|mut error| {
         if error.status == StatusCode::FORBIDDEN {
             error.message = "You do not have permission to perform the requested action.";
@@ -99,7 +100,7 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
 
 async fn execute(req: &mut ApiRequest<'_>, route: Route) -> ApiResult<Response> {
     Ok(match route {
-        Route::Collection(resource) if req.method == Method::GET => Json(
+        Route::Collection(resource) if matches!(req.method, Method::GET | Method::HEAD) => Json(
             req.app
                 .repo
                 .api_content_list(&req.actor, &req.app.config, resource, req.query.iter())
@@ -132,13 +133,13 @@ fn narrow_id(id: u64) -> ApiResult<u32> {
 }
 
 fn timestamp(value: Option<OffsetDateTime>) -> Option<String> {
-    value.and_then(|date| date.format(&Rfc3339).ok())
+    value.map(api_timestamp)
 }
 
 fn normalize_media_dates(value: &mut Value) {
     for key in ["created_at", "updated_at"] {
         if let Some(date) = value[key].as_str() {
-            value[key] = json!(format!("{}Z", date.replace(' ', "T")));
+            value[key] = json!(format!("{}.000000Z", date.replace(' ', "T")));
         }
     }
 }

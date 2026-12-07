@@ -78,6 +78,24 @@ impl App {
         Ok(self.router.clone().oneshot(req.body(body)?).await?)
     }
 
+    async fn image_request(&self, method: Method, path: &str, range: &str) -> Result<Response<Body>> {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/wiki/api/{path}"))
+            .header(header::AUTHORIZATION, &self.token)
+            .header(header::RANGE, range)
+            .body(Body::empty())?;
+        Ok(self.router.clone().oneshot(request).await?)
+    }
+
+    fn image_path(&self, item: &Value) -> Result<std::path::PathBuf> {
+        Ok(self
+            ._root
+            .path()
+            .join("storage")
+            .join(item["path"].as_str().ok_or("image path")?.trim_start_matches('/')))
+    }
+
     async fn json(&self, method: Method, path: &str, value: Value, status: StatusCode) -> Result<Value> {
         self.as_json(&self.token, method, path, value, status).await
     }
@@ -102,6 +120,16 @@ impl App {
     }
 
     async fn upload(&self, path: &str, fields: &[(&str, &str)], part: (&str, &str, &[u8])) -> Result<Value> {
+        self.upload_status(path, fields, part, OK).await
+    }
+
+    async fn upload_status(
+        &self,
+        path: &str,
+        fields: &[(&str, &str)],
+        part: (&str, &str, &[u8]),
+        status: StatusCode,
+    ) -> Result<Value> {
         let mut data = Vec::new();
         for (name, value) in fields {
             data.extend(
@@ -123,7 +151,7 @@ impl App {
                 Some(("multipart/form-data; boundary=test-boundary", data)),
             )
             .await?,
-            StatusCode::OK,
+            status,
             path,
         )
         .await
@@ -156,6 +184,13 @@ async fn token(f: &Fixture, user: u32) -> Result<String> {
     Ok(format!("Token {}:{}", token.token.token_id, token.secret))
 }
 
+fn image_url_path(url: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", url)
+        .finish();
+    format!("image-gallery/url/data?{query}")
+}
+
 async fn parse(reply: Response<Body>, status: StatusCode, path: &str) -> Result<Value> {
     let actual = reply.status();
     let body = to_bytes(reply.into_body(), 1024 * 1024).await?;
@@ -184,7 +219,7 @@ const UNPROCESSABLE_ENTITY: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 async fn shelf_book_chapter_and_page_routes() -> Result {
     live(|f| async move {
         let app = App::new(&f).await?;
-        let png = Image::create(32, 16)?.to_png()?.into_bytes();
+        let png = Image::create(1024, 512)?.to_png()?.into_bytes();
         let book = app
             .json(
                 Method::POST,
@@ -291,10 +326,18 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
                 .await?;
             assert_eq!(paged, json!({"data":[],"total":1}));
         }
+        let stored_cover = std::fs::read(app.image_path(&shelf["cover"])?)?;
+        assert_eq!(u32::from_be_bytes(stored_cover[16..20].try_into()?), 512);
+        assert_eq!(u32::from_be_bytes(stored_cover[20..24].try_into()?), 256);
         let shelf = app.json(Method::GET, &shelf_path, Value::Null, OK).await?;
+        let original_book = &shelf["books"][0];
         assert_eq!(
-            shelf["books"],
-            json!([{"id":book_id,"name":"API book","slug":"api-book"}])
+            original_book,
+            &json!({
+                "id":book_id,"name":"API book","slug":"api-book","description":"An API description",
+                "created_at":book["created_at"],"updated_at":book["updated_at"],
+                "created_by":1,"updated_by":1,"owned_by":1
+            })
         );
         assert_eq!(shelf["tags"][0]["name"], "Topic");
         let chapter = app.json(Method::GET, &chapter_path, Value::Null, OK).await?;
@@ -302,6 +345,19 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
         assert_eq!(chapter["created_by"]["id"], 1);
         let book = app.json(Method::GET, &book_path, Value::Null, OK).await?;
         assert_eq!(book["contents"][0]["id"], id(&direct)?);
+        assert_eq!(book["contents"][0].get("chapter_id"), Some(&Value::Null));
+        let direct_path = format!("pages/{}", id(&direct)?);
+        let direct_read = app.json(Method::GET, &direct_path, Value::Null, OK).await?;
+        assert_eq!(direct_read.get("chapter_id"), Some(&Value::Null));
+        let direct_list = app
+            .json(
+                Method::GET,
+                &format!("pages?filter%5Bid%5D={}", id(&direct)?),
+                Value::Null,
+                OK,
+            )
+            .await?;
+        assert_eq!(direct_list["data"][0].get("chapter_id"), Some(&Value::Null));
         assert_eq!(book["contents"][1]["pages"][0]["id"], page_id);
         assert_eq!(book["shelves"][0]["name"], "An API shelf");
         let page = app.json(Method::GET, &page_path, Value::Null, OK).await?;
@@ -335,6 +391,21 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
             .await?;
         assert_eq!(templated["default_template_id"], direct_id);
 
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {pages} SET template=0 WHERE page_id=?"
+        )))
+        .bind(direct_id)
+        .execute(&f.pool)
+        .await?;
+        let unchanged = app
+            .json(
+                Method::PUT,
+                &book_path,
+                json!({"default_template_id":direct_id}),
+                OK,
+            )
+            .await?;
+        assert_eq!(unchanged["default_template_id"], direct_id);
         let updated = app
             .upload(
                 &book_path,
@@ -351,11 +422,12 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
             .json(
                 Method::PUT,
                 &book_path,
-                json!({"default_template_id":page_id}),
-                UNPROCESSABLE_ENTITY,
+                json!({"default_template_id":page_id,"description":"Still saved"}),
+                OK,
             )
             .await?;
-        assert!(invalid["error"]["validation"]["default_template_id"].is_array());
+        assert!(invalid["default_template_id"].is_null());
+        assert_eq!(invalid["description"], "Still saved");
         let shelf = app
             .json(Method::PUT, &shelf_path, json!({"books":[],"image":null}), OK)
             .await?;
@@ -365,15 +437,10 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
             json!([])
         );
         let chapter = app
-            .json(
-                Method::PUT,
-                &chapter_path,
-                json!({"book_id":other_id,"priority":3}),
-                OK,
-            )
+            .json(Method::PUT, &chapter_path, json!({"book_id":other_id}), OK)
             .await?;
         assert_eq!(chapter["book_id"], other_id);
-        assert_eq!(chapter["priority"], 3);
+        assert_eq!(chapter["priority"], 8);
         let page = app
             .json(
                 Method::PUT,
@@ -383,7 +450,7 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
             )
             .await?;
         assert_eq!(page["book_id"], book_id);
-        assert_eq!(page["chapter_id"], 0);
+        assert_eq!(page.get("chapter_id"), Some(&Value::Null));
         assert_eq!(page["editor"], "wysiwyg");
         assert_eq!(page["priority"], 30);
         assert_eq!(page["markdown"], "");
@@ -445,12 +512,19 @@ async fn media_and_comment_routes() -> Result {
             )
             .await?;
         assert_eq!(updated["uploaded_to"], other);
-        assert_eq!(updated["name"], "API Link");
+        assert_eq!(updated["name"], "new.txt");
         let read = app.json(Method::GET, &path, Value::Null, OK).await?;
         assert_eq!(
             STANDARD.decode(read["content"].as_str().ok_or("file data")?)?,
             file
         );
+        let attachments = f.table("attachments");
+        let stored_path: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT path FROM {attachments} WHERE id=?")))
+            .bind(attach_id).fetch_one(&f.pool).await?;
+        let streaming = app.request(&app.token, Method::GET, &path, None).await?;
+        let disk_path = app._root.path().join("storage").join(stored_path);
+        std::fs::OpenOptions::new().write(true).open(disk_path)?.set_len(13_000)?;
+        assert!(to_bytes(streaming.into_body(), 1024 * 1024).await.is_err());
         let rows = app
             .json(
                 Method::GET,
@@ -464,55 +538,122 @@ async fn media_and_comment_routes() -> Result {
         app.json(Method::DELETE, &path, Value::Null, NO_CONTENT).await?;
 
         let png = Image::create(30, 18)?.to_png()?.into_bytes();
-        let uploaded = app
-            .upload(
-                "image-gallery",
-                &[
-                    ("type", "gallery"),
-                    ("uploaded_to", &page.to_string()),
-                    ("name", "Diagram"),
-                ],
-                ("image", "diagram.png", &png),
-            )
-            .await?;
-        let image = id(&uploaded)?;
-        let path = format!("image-gallery/{image}");
-        let read = app.json(Method::GET, &path, Value::Null, OK).await?;
-        assert_eq!(read["name"], "Diagram");
-        assert!(read["thumbs"]["display"].is_string());
-        assert_eq!(
-            STANDARD.decode(read["content"].as_str().ok_or("gallery data")?)?,
-            png
-        );
-        let raw = app
-            .request(&app.token, Method::GET, &format!("{path}/data"), None)
-            .await?;
-        assert_eq!(raw.status(), OK);
-        assert_eq!(raw.headers()[header::CONTENT_TYPE], "image/png");
-        assert_eq!(raw.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(to_bytes(raw.into_body(), 1024 * 1024).await?.as_ref(), png);
-        let url = read["url"].as_str().ok_or("image URL")?;
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("url", url)
-            .finish();
-        let url_path = format!("image-gallery/url/data?{query}");
-        let read_by_url = app.json(Method::GET, &url_path, Value::Null, OK).await?;
-        assert_eq!(read_by_url["content"], read["content"]);
-        let list = app
-            .json(
-                Method::GET,
-                "image-gallery?filter%5Bname%3Alike%5D=Diag%25",
-                Value::Null,
-                OK,
-            )
-            .await?;
-        assert_eq!(list["total"], 1);
-        let edited = app
-            .json(Method::PUT, &path, json!({"name":"Renamed diagram"}), OK)
-            .await?;
-        assert_eq!(edited["name"], "Renamed diagram");
-        app.json(Method::DELETE, &path, Value::Null, NO_CONTENT).await?;
-        app.json(Method::GET, &url_path, Value::Null, NOT_FOUND).await?;
+        let gallery = app.upload("image-gallery", &[
+            ("type", "gallery"), ("uploaded_to", &page.to_string()), ("name", "Diag[ram] & print"),
+        ], ("image", "diagram.png", &png)).await?;
+        let drawio = app.upload("image-gallery", &[
+            ("type", "drawio"), ("uploaded_to", &page.to_string()),
+        ], ("image", "diagram.png", &png)).await?;
+        app.upload_status(
+            "image-gallery",
+            &[("type", "drawio"), ("uploaded_to", &page.to_string())],
+            ("image", "drawing.jpg", &png),
+            UNPROCESSABLE_ENTITY,
+        ).await?;
+        for (uploaded, kind) in [(&gallery, "gallery"), (&drawio, "drawio")] {
+            let image = id(uploaded)?;
+            let path = format!("image-gallery/{image}");
+            let read = app.json(Method::GET, &path, Value::Null, OK).await?;
+            assert_eq!(uploaded, &read);
+            assert_eq!(read["type"], kind);
+            assert_eq!(read["created_by"]["id"], 1);
+            let timestamp = read["created_at"].as_str().ok_or("timestamp")?;
+            assert_eq!(timestamp.len(), 27);
+            assert!(timestamp.ends_with(".000000Z"));
+            let url = read["url"].as_str().ok_or("image URL")?;
+            let display = read["thumbs"]["display"].as_str().ok_or("display thumbnail URL")?;
+            let thumb = read["thumbs"]["gallery"].as_str().ok_or("gallery thumbnail URL")?;
+            assert!(display.contains("/scaled-1680-/"));
+            assert!(thumb.contains("/thumbs-150-150/"));
+            let content = if kind == "drawio" {
+                assert_eq!(read["name"], "diagram.png");
+                let html = format!(r#"<div drawio-diagram="{image}"><img src="{url}"></div>"#);
+                json!({"html":html,"markdown":html})
+            } else {
+                json!({
+                    "html":format!(r#"<a href="{url}" target="_blank"><img src="{display}" alt="Diag[ram] &amp; print"></a>"#),
+                    "markdown":format!("![Diagram & print]({display})")
+                })
+            };
+            assert_eq!(read["content"], content);
+
+            let raw_path = format!("{path}/data");
+            let url_path = image_url_path(url);
+            for route in [&raw_path, &url_path] {
+                let raw = app.request(&app.token, Method::GET, route, None).await?;
+                assert_eq!(raw.status(), OK);
+                assert_eq!(raw.headers()[header::CONTENT_TYPE], "image/png");
+                assert_eq!(raw.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(raw.headers()[header::ACCEPT_RANGES], "bytes");
+                assert_eq!(to_bytes(raw.into_body(), 1024 * 1024).await?.as_ref(), png);
+
+                let raw = app.image_request(Method::GET, route, "bytes=1-7").await?;
+                assert_eq!(raw.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(raw.headers()[header::CONTENT_RANGE], format!("bytes 1-7/{}", png.len()));
+                assert_eq!(to_bytes(raw.into_body(), 1024).await?.as_ref(), &png[1..8]);
+
+                let raw = app.image_request(Method::GET, route, "bytes=999999-").await?;
+                assert_eq!(raw.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+                assert_eq!(raw.headers()[header::CONTENT_RANGE], format!("bytes */{}", png.len()));
+                assert!(to_bytes(raw.into_body(), 1024).await?.is_empty());
+
+                let raw = app.image_request(Method::HEAD, route, "bytes=1-7").await?;
+                assert_eq!(raw.status(), OK);
+                assert_eq!(raw.headers()[header::CONTENT_LENGTH], png.len().to_string());
+                assert!(to_bytes(raw.into_body(), 1024).await?.is_empty());
+            }
+            let thumb_route = image_url_path(thumb);
+            let raw = app.image_request(Method::GET, &thumb_route, "bytes=-8").await?;
+            assert_eq!(raw.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(raw.headers()[header::CONTENT_LENGTH], "8");
+
+            // Reading metadata must still work when the original is gone.
+            let file = app.image_path(&read)?;
+            std::fs::remove_file(&file)?;
+            assert_eq!(app.json(Method::GET, &path, Value::Null, OK).await?, read);
+            std::fs::write(&file, b"not an image")?;
+            let error = app.json(Method::GET, &raw_path, Value::Null, StatusCode::UNSUPPORTED_MEDIA_TYPE).await?;
+            assert_eq!(error["error"]["message"], "Invalid non-image file type when streaming from storage.");
+            let changed = Image::create(21, 16)?.to_png()?.into_bytes();
+            let edited = app.upload(&path, &[("_method", "PUT"), ("name", "Renamed diagram")],
+                ("image", "replacement.png", &changed)).await?;
+            assert_eq!(edited["name"], "Renamed diagram");
+            assert_eq!(edited["url"], url);
+            assert_eq!(edited["thumbs"], read["thumbs"]);
+            assert!(edited["content"]["html"].is_string());
+            assert!(edited["content"]["markdown"].is_string());
+            assert_eq!(std::fs::read(&file)?, changed);
+        }
+        // A failed PUT on a later rendition must roll earlier representations back.
+        let original = app.image_path(&gallery)?;
+        let folder = original.parent().ok_or("image directory")?;
+        let filename = original.file_name().ok_or("image filename")?;
+        let thumb = folder.join("thumbs-150-150").join(filename);
+        let scaled = folder.join("scaled-1680-").join(filename);
+        let original_bytes = std::fs::read(&original)?;
+        let thumbnail_bytes = std::fs::read(&thumb)?;
+        let scaled_bytes = std::fs::read(&scaled)?;
+        std::fs::remove_file(&scaled)?;
+        std::fs::create_dir(&scaled)?;
+        let path = format!("image-gallery/{}", id(&gallery)?);
+        app.upload_status(&path, &[("_method", "PUT"), ("name", "Must roll back")], ("image", "new.png", &png), NOT_FOUND).await?;
+        assert_eq!(std::fs::read(&original)?, original_bytes);
+        assert_eq!(std::fs::read(&thumb)?, thumbnail_bytes);
+        assert_eq!(app.json(Method::GET, &path, Value::Null, OK).await?["name"], "Renamed diagram");
+        std::fs::remove_dir(&scaled)?;
+        std::fs::write(&scaled, scaled_bytes)?;
+
+        let list = app.json(Method::GET, &format!("image-gallery?filter%5Buploaded_to%5D={page}"), Value::Null, OK).await?;
+        assert_eq!(list["total"], 2);
+        assert_eq!(list["data"][0]["type"], "gallery");
+        assert_eq!(list["data"][1]["type"], "drawio");
+        assert!(list["data"][0].get("thumbs").is_none());
+        for item in [&gallery, &drawio] {
+            let path = format!("image-gallery/{}", id(item)?);
+            app.json(Method::DELETE, &path, Value::Null, NO_CONTENT).await?;
+            let url_path = image_url_path(item["url"].as_str().ok_or("image URL")?);
+            app.json(Method::GET, &url_path, Value::Null, NOT_FOUND).await?;
+        }
 
         let root = app
             .json(
@@ -541,6 +682,7 @@ async fn media_and_comment_routes() -> Result {
             )
             .await?;
         assert_eq!(list["total"], 2);
+        assert!(list["data"][0].get("archived").is_none());
         let data = app.json(Method::GET, &root_path, Value::Null, OK).await?;
         assert_eq!(data["replies"][0]["html"], "<p>Reply</p>");
         assert_eq!(data["created_by"]["id"], 1);
@@ -571,10 +713,15 @@ async fn media_and_comment_routes() -> Result {
             read["comments"]["archived"][0]["children"][0]["comment"]["html"],
             "<p>Reply</p>"
         );
-        app.json(Method::DELETE, &reply_path, Value::Null, NO_CONTENT)
-            .await?;
-        app.json(Method::DELETE, &root_path, Value::Null, NO_CONTENT)
-            .await?;
+        let unarchive = app.json(Method::PUT, &reply_path, json!({"archived":false}), BAD_REQUEST).await?;
+        assert_eq!(unarchive["error"]["message"], "Only top-level comments can be un-archived.");
+        SettingsRepo::new(&f.repo).set("app-disable-comments", &json!(true)).await?;
+        let new = app.json(Method::POST, "comments", json!({"page_id":page,"html":"Still allowed"}), OK).await?;
+        app.json(Method::PUT, &format!("comments/{}", id(&new)?), json!({"html":"Edited"}), OK).await?;
+        app.json(Method::DELETE, &root_path, Value::Null, NO_CONTENT).await?;
+        let reply = app.json(Method::GET, &reply_path, Value::Null, OK).await?;
+        assert_eq!(reply["parent_id"], root["local_id"]);
+        app.json(Method::DELETE, &reply_path, Value::Null, NO_CONTENT).await?;
         Ok(())
     })
     .await
@@ -712,4 +859,276 @@ async fn permissions_validation_wrong_methods_and_drafts() -> Result {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn child_access_without_book_access_and_move_prechecks() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let role = f
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Explicit child editor",
+                    permissions: &[
+                        Permission::AccessApi,
+                        Permission::BookViewAll,
+                        Permission::BookshelfViewAll,
+                        Permission::BookshelfUpdateAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = f
+            .repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Child editor",
+                    email: "child-editor@example.test",
+                    password: Some("test password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        let editor = token(&f, user.id).await?;
+        let book = id(&app
+            .json(Method::POST, "books", json!({"name":"Hidden parent"}), OK)
+            .await?)?;
+        let chapter = id(&app
+            .json(
+                Method::POST,
+                "chapters",
+                json!({"name":"Visible chapter","book_id":book}),
+                OK,
+            )
+            .await?)?;
+        let page = id(&app
+            .json(
+                Method::POST,
+                "pages",
+                json!({"name":"Visible page","chapter_id":chapter,"html":"<p>Text</p>"}),
+                OK,
+            )
+            .await?)?;
+        let other = id(&app
+            .json(Method::POST, "books", json!({"name":"Other book"}), OK)
+            .await?)?;
+        let shelf = id(&app
+            .json(
+                Method::POST,
+                "shelves",
+                json!({"name":"Mixed shelf","books":[book,other]}),
+                OK,
+            )
+            .await?)?;
+        let perms = PermissionsUpdater::new(&f.repo);
+        perms
+            .update_entity_permissions(
+                &admin,
+                EntityKey::new(book, EntityType::Book),
+                &[EntityPermissionRule {
+                    role_id: role.id,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        for (kind, id) in [(EntityType::Chapter, chapter), (EntityType::Page, page)] {
+            perms
+                .update_entity_permissions(
+                    &admin,
+                    EntityKey::new(id, kind),
+                    &[EntityPermissionRule {
+                        role_id: role.id,
+                        view: true,
+                        update: true,
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .await?;
+        }
+        app.as_json(
+            &editor,
+            Method::GET,
+            &format!("books/{book}"),
+            Value::Null,
+            NOT_FOUND,
+        )
+        .await?;
+        app.as_json(
+            &editor,
+            Method::PUT,
+            &format!("shelves/{shelf}"),
+            json!({"books":[other]}),
+            OK,
+        )
+        .await?;
+        let shelf = app
+            .json(Method::GET, &format!("shelves/{shelf}"), Value::Null, OK)
+            .await?;
+        assert_eq!(shelf["books"][0]["id"], other);
+        assert_eq!(shelf["books"][1]["id"], book);
+        for (resource, id) in [("chapters", chapter), ("pages", page)] {
+            let list = app
+                .as_json(
+                    &editor,
+                    Method::GET,
+                    &format!("{resource}?filter%5Bid%5D={id}"),
+                    Value::Null,
+                    OK,
+                )
+                .await?;
+            assert_eq!(list["total"], 1);
+            assert_eq!(list["data"][0]["book_slug"], "hidden-parent");
+            let path = format!("{resource}/{id}");
+            let read = app.as_json(&editor, Method::GET, &path, Value::Null, OK).await?;
+            assert_eq!(read["book_slug"], "hidden-parent");
+            let update = app
+                .as_json(&editor, Method::PUT, &path, json!({"name":"Renamed child"}), OK)
+                .await?;
+            assert_eq!(update["name"], "Renamed child");
+            assert_eq!(update["book_slug"], "hidden-parent");
+            app.as_json(&editor, Method::PUT, &path, json!({"book_id":9999999}), FORBIDDEN)
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn draft_editor_attachment_and_immediate_retention() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = id(&app
+            .json(Method::POST, "books", json!({"name":"Drafts"}), OK)
+            .await?)?;
+        let draft = f.repo.create_draft_page(&admin, book, None).await?.entity.key.id;
+        let pages = f.table("entity_page_data");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {pages} SET editor='wysiwyg2024' WHERE page_id=?"
+        )))
+        .bind(draft)
+        .execute(&f.pool)
+        .await?;
+        let content = app
+            .json(Method::GET, &format!("books/{book}"), Value::Null, OK)
+            .await?;
+        assert_eq!(content["contents"][0]["id"], draft);
+        assert_eq!(content["contents"][0]["draft"], true);
+        let path = format!("pages/{draft}");
+        let updated = app
+            .json(
+                Method::PUT,
+                &path,
+                json!({"name":"Editable draft","html":"<p>Draft content</p>"}),
+                OK,
+            )
+            .await?;
+        assert_eq!(updated["editor"], "wysiwyg2024");
+        assert_eq!(updated["draft"], true);
+        assert_eq!(updated["html"], "<p>Draft content</p>");
+        for link in [
+            "/books/drafts",
+            "mailto:docs@example.test",
+            "sftp://example.test/a",
+        ] {
+            let attach = app
+                .json(
+                    Method::POST,
+                    "attachments",
+                    json!({"name":"Draft link","uploaded_to":draft,"link":link}),
+                    OK,
+                )
+                .await?;
+            let read = app
+                .json(
+                    Method::GET,
+                    &format!("attachments/{}", id(&attach)?),
+                    Value::Null,
+                    OK,
+                )
+                .await?;
+            assert_eq!(read["content"], link);
+        }
+        for link in [
+            "javascript:alert(1)",
+            "vbscript:bad",
+            "file:///etc/hosts",
+            "data:text/html,test",
+        ] {
+            app.json(
+                Method::POST,
+                "attachments",
+                json!({"name":"Invalid link","uploaded_to":draft,"link":link}),
+                UNPROCESSABLE_ENTITY,
+            )
+            .await?;
+        }
+        let list = app
+            .json(
+                Method::GET,
+                &format!("attachments?filter%5Buploaded_to%5D={draft}"),
+                Value::Null,
+                OK,
+            )
+            .await?;
+        assert_eq!(list["total"], 3);
+
+        SettingsRepo::new(&f.repo)
+            .set("recycle-bin-lifetime", &json!(0))
+            .await?;
+        app.json(Method::DELETE, &path, Value::Null, NO_CONTENT).await?;
+        let entities = f.table("entities");
+        let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {entities} WHERE type='page' AND id=?"
+        )))
+        .bind(draft)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn large_page_read_and_deep_comment_tree() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let book = id(&app.json(Method::POST, "books", json!({"name":"Import"}), OK).await?)?;
+        let page = id(&app.json(Method::POST, "pages", json!({"name":"Imported page","book_id":book,"html":"<p>Initial</p>"}), OK).await?)?;
+        let pages = f.table("entity_page_data");
+        let large = format!("<p>Start</p><p>{}</p><script>forbidden()</script><p>End</p>", "a".repeat(1_100_000));
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {pages} SET html=? WHERE page_id=?")))
+            .bind(&large).bind(page).execute(&f.pool).await?;
+        let path = format!("pages/{page}");
+        let read = app.request(&app.token, Method::GET, &path, None).await?;
+        assert_eq!(read.status(), OK);
+        let read: Value = serde_json::from_slice(&to_bytes(read.into_body(), 4 * 1024 * 1024).await?)?;
+        assert_eq!(read["raw_html"], large);
+        let rendered = read["html"].as_str().ok_or("rendered HTML")?;
+        assert!(rendered.starts_with("<p>Start</p>"));
+        assert!(rendered.ends_with("<p>End</p>"));
+        assert!(!rendered.contains("<script>"));
+
+        let comments = f.table("comments");
+        for local in 1_u32..=80 {
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {comments} (commentable_type,commentable_id,html,parent_id,local_id,created_by,updated_by,content_ref,archived,created_at,updated_at) VALUES ('page',?,'<p>Reply</p>',?,?,1,1,'',0,NOW(),NOW())")))
+                .bind(page).bind((local > 1).then_some(local - 1)).bind(local).execute(&f.pool).await?;
+        }
+        let read = app.request(&app.token, Method::GET, &path, None).await?;
+        assert_eq!(read.status(), OK);
+        let bytes = to_bytes(read.into_body(), 4 * 1024 * 1024).await?;
+        let text = std::str::from_utf8(&bytes)?;
+        assert_eq!(text.matches("\"depth\":").count(), 80);
+        assert!(text.contains("\"depth\":79"));
+        Ok(())
+    }).await
 }

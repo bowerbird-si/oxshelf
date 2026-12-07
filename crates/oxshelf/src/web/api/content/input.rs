@@ -269,15 +269,22 @@ pub(super) fn take_file(body: &mut ParsedBody, key: &str) -> Option<UploadedFile
     Some(body.files.swap_remove(index))
 }
 
-pub(super) async fn image_file(body: &mut ParsedBody) -> ApiResult<Option<(String, Vec<u8>)>> {
+pub(super) async fn image_file(body: &mut ParsedBody, limit: u64) -> ApiResult<Option<(String, Vec<u8>)>> {
     use tokio::io::AsyncReadExt;
-    let Some(mut file) = take_file(body, "image") else {
+    let Some(file) = take_file(body, "image") else {
         return Ok(None);
     };
+    if file.len > limit {
+        return Err(invalid("image", "The image exceeds the raster upload limit."));
+    }
     let mut bytes = Vec::new();
     file.file
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .await
         .map_err(|_| invalid("image", "The image must be provided as a valid file."))?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid("image", "The image exceeds the raster upload limit."));
+    }
     Ok(Some((file.file_name, bytes)))
 }

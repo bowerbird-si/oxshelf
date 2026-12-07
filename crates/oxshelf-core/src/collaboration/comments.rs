@@ -141,6 +141,8 @@ pub enum CommentChange<'a> {
     },
     /// Remove the comment without deleting its replies.
     Delete,
+    /// Delete through the REST API, retaining the original reply relationships.
+    ApiDelete,
 }
 
 /// Permission-checked storage for published-page discussions.
@@ -161,6 +163,32 @@ impl<'a> CommentRepo<'a> {
         parent: Option<i64>,
         reference: &str,
     ) -> DomainResult<Comment> {
+        self.create_inner(actor, page, (html, parent, reference), false)
+            .await
+    }
+
+    /// Creates a REST comment irrespective of the page UI's discussion setting.
+    ///
+    /// For example, pass `Some(1)` as the parent to reply to local comment ID 1.
+    pub async fn api_create(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        html: &str,
+        parent: Option<i64>,
+        reference: &str,
+    ) -> DomainResult<Comment> {
+        self.create_inner(actor, page, (html, parent, reference), true)
+            .await
+    }
+
+    async fn create_inner(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        (html, parent, reference): (&str, Option<i64>, &str),
+        api: bool,
+    ) -> DomainResult<Comment> {
         require_member(actor)?;
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
@@ -169,7 +197,9 @@ impl<'a> CommentRepo<'a> {
         if repo.page_on(tx.conn(), page).await?.draft {
             return Err(DomainError::Invalid("Cannot add a comment to a draft page"));
         }
-        self.require_enabled(tx.conn()).await?;
+        if !api {
+            self.require_enabled(tx.conn()).await?;
+        }
         let html = comment_body(html)?;
         let table = repo.prefix.table("comments");
         // Both the allocator and the parent lookup see committed rows after the domain lock.
@@ -219,7 +249,9 @@ impl<'a> CommentRepo<'a> {
         if repo.page_on(tx.conn(), page).await?.draft {
             return Err(DomainError::NotFound);
         }
-        self.require_enabled(tx.conn()).await?;
+        if !matches!(change, CommentChange::ApiUpdate { .. } | CommentChange::ApiDelete) {
+            self.require_enabled(tx.conn()).await?;
+        }
         let update = owns_or_all(
             actor,
             author,
@@ -263,8 +295,12 @@ impl<'a> CommentRepo<'a> {
                 self.list_on(tx.conn(), page).await?
             }
             CommentChange::ApiUpdate { html, archived } if update => {
-                if parent.is_some() && archived.is_some() {
-                    return Err(DomainError::Invalid("Only top-level comments can be archived."));
+                if let (Some(_), Some(archived)) = (parent, archived) {
+                    return Err(DomainError::Invalid(if archived {
+                        "Only top-level comments can be archived."
+                    } else {
+                        "Only top-level comments can be un-archived."
+                    }));
                 }
                 let html = html.map(comment_body).transpose()?;
                 if html.is_some() || archived.is_some() {
@@ -280,10 +316,12 @@ impl<'a> CommentRepo<'a> {
                 }
                 vec![self.read_on(tx.conn(), u64::from(id)).await?]
             }
-            CommentChange::Delete if delete => {
-                // Leave replies visible as roots and avoid linking them to a future reused local ID.
-                sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET parent_id=NULL WHERE commentable_type='page' AND commentable_id=? AND parent_id=?")))
-                    .bind(page).bind(local).execute(tx.conn()).await?;
+            CommentChange::Delete | CommentChange::ApiDelete if delete => {
+                if matches!(change, CommentChange::Delete) {
+                    // Preserve the UI's existing cleanup of missing parent references.
+                    sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET parent_id=NULL WHERE commentable_type='page' AND commentable_id=? AND parent_id=?")))
+                        .bind(page).bind(local).execute(tx.conn()).await?;
+                }
                 sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
                     .bind(id)
                     .execute(tx.conn())
@@ -299,7 +337,7 @@ impl<'a> CommentRepo<'a> {
             }
             _ => return Err(DomainError::Forbidden),
         };
-        let event = if matches!(change, CommentChange::Delete) {
+        let event = if matches!(change, CommentChange::Delete | CommentChange::ApiDelete) {
             "comment_delete"
         } else {
             "comment_update"

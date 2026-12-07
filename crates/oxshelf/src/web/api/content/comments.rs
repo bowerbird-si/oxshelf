@@ -8,14 +8,14 @@ use oxshelf_core::{
     models::Page,
     permissions::Permission,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 const USERS: &[&str] = &["created_by", "updated_by"];
 
 pub(super) async fn route(req: &ApiRequest<'_>, id: Option<u32>) -> ApiResult<Response> {
     let repo = CommentRepo::new(&req.app.repo);
     let item = match (req.method.clone(), id) {
-        (Method::GET, Some(id)) => {
+        (Method::GET | Method::HEAD, Some(id)) => {
             let (item, replies) = repo.api_read(&req.actor, id, true).await?;
             let mut data = comment(&item, true);
             expand_users(req, &mut data, USERS).await?;
@@ -23,7 +23,7 @@ pub(super) async fn route(req: &ApiRequest<'_>, id: Option<u32>) -> ApiResult<Re
             return Ok(response(data));
         }
         (Method::DELETE, Some(id)) => {
-            repo.change(&req.actor, id, CommentChange::Delete).await?;
+            repo.change(&req.actor, id, CommentChange::ApiDelete).await?;
             return Ok(no_content());
         }
         (Method::PUT, Some(id)) => {
@@ -50,7 +50,10 @@ pub(super) async fn route(req: &ApiRequest<'_>, id: Option<u32>) -> ApiResult<Re
                 )
                 .await
                 .map_err(|error| match error {
-                    DomainError::Invalid(message @ "Only top-level comments can be archived.") => ApiError {
+                    DomainError::Invalid(
+                        message @ ("Only top-level comments can be archived."
+                        | "Only top-level comments can be un-archived."),
+                    ) => ApiError {
                         status: StatusCode::BAD_REQUEST,
                         message,
                         validation: None,
@@ -74,7 +77,7 @@ pub(super) async fn route(req: &ApiRequest<'_>, id: Option<u32>) -> ApiResult<Re
             let parent = input.integer("reply_to", true);
             let reference = input.string("content_ref", 0, usize::MAX);
             input.finish()?;
-            repo.create(
+            repo.api_create(
                 &req.actor,
                 page.ok_or(DomainError::NotFound)?,
                 html.as_deref().unwrap_or_default(),
@@ -108,41 +111,74 @@ fn comment(row: &Comment, html: bool) -> Value {
     data
 }
 
-pub(super) async fn for_page(req: &ApiRequest<'_>, page: &Page) -> ApiResult<Value> {
-    use oxshelf_core::collaboration::CommentBranch;
-
-    fn branch(node: &CommentBranch<'_>, depth: u8) -> Value {
-        let mut item = comment(node.comment, true);
-        item["created_by"] = match (&node.comment.author_name, &node.comment.author_slug) {
-            (Some(name), Some(slug)) => json!({"id":node.comment.author_id,"name":name,"slug":slug}),
-            _ => Value::Null,
-        };
-        // Keep serialized nesting bounded for imported or adversarial discussions.
-        let children = if depth < 60 {
-            node.children
-                .iter()
-                .map(|child| branch(child, depth + 1))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        json!({"depth":depth,"comment":item,"children":children})
-    }
-
-    let mut active = Vec::new();
-    let mut archived = Vec::new();
-    if !page.draft
-        && let Some(rows) = CommentRepo::new(&req.app.repo)
+pub(super) async fn for_page(req: &ApiRequest<'_>, page: &Page) -> ApiResult<Box<RawValue>> {
+    let rows = if page.draft {
+        Vec::new()
+    } else {
+        CommentRepo::new(&req.app.repo)
             .list(&req.actor, page.entity.key.id)
             .await?
-    {
-        for root in &CommentTree::new(&rows).roots {
-            if root.comment.archived {
-                archived.push(branch(root, 0));
-            } else {
-                active.push(branch(root, 0));
+            .unwrap_or_default()
+    };
+    thread_json(&rows).map_err(|_| ApiError::status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn thread_json(rows: &[Comment]) -> serde_json::Result<Box<RawValue>> {
+    use oxshelf_core::collaboration::CommentBranch;
+
+    // Emit tree structure iteratively. Building a nested Value would still
+    // recurse in serde_json's serializer and when dropping the Value.
+    enum Frame<'a> {
+        Node(&'a CommentBranch<'a>, usize),
+        Comma,
+        End,
+    }
+    let tree = CommentTree::new(rows);
+    let mut out = String::from("{\"active\":[");
+    for archived in [false, true] {
+        if archived {
+            out.push_str("],\"archived\":[");
+        }
+        let mut pending = Vec::new();
+        for root in tree
+            .roots
+            .iter()
+            .rev()
+            .filter(|root| root.comment.archived == archived)
+        {
+            if !pending.is_empty() {
+                pending.push(Frame::Comma);
+            }
+            pending.push(Frame::Node(root, 0));
+        }
+        while let Some(frame) = pending.pop() {
+            match frame {
+                Frame::Comma => out.push(','),
+                Frame::End => out.push_str("]}"),
+                Frame::Node(node, depth) => {
+                    let mut item = comment(node.comment, true);
+                    item["created_by"] = match (&node.comment.author_name, &node.comment.author_slug) {
+                        (Some(name), Some(slug)) => {
+                            json!({"id":node.comment.author_id,"name":name,"slug":slug})
+                        }
+                        _ => Value::Null,
+                    };
+                    out.push_str("{\"depth\":");
+                    out.push_str(&depth.to_string());
+                    out.push_str(",\"comment\":");
+                    out.push_str(&serde_json::to_string(&item)?);
+                    out.push_str(",\"children\":[");
+                    pending.push(Frame::End);
+                    for (index, child) in node.children.iter().enumerate().rev() {
+                        pending.push(Frame::Node(child, depth + 1));
+                        if index != 0 {
+                            pending.push(Frame::Comma);
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(json!({"active":active,"archived":archived}))
+    out.push_str("]}");
+    RawValue::from_string(out)
 }

@@ -3095,6 +3095,7 @@ dependencies = [
  "laravel-rust-image",
  "laravel-rust-markdown",
  "laravel-rust-purifier",
+ "log",
  "percent-encoding",
  "pulldown-cmark",
  "quick-xml",

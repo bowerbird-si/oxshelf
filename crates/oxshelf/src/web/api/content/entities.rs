@@ -3,12 +3,16 @@ use super::{
     input::{Input, image_file},
     no_content, response, timestamp,
 };
-use axum::http::{Method, StatusCode};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+    response::IntoResponse,
+};
 use oxshelf_core::{
     DomainError,
     api_content::{BookNode, CoveredContainer},
-    entities::{ContainerInput, ContentOptions, FieldUpdate},
-    media::ImageService,
+    entities::{ContainerPatch, ContentOptions, FieldUpdate},
+    media::{ImageService, RASTER_UPLOAD_LIMIT},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{Permission, PermissionApplicator},
     references::PageIncludeParser,
@@ -29,7 +33,8 @@ pub(super) async fn route(
     if req.method == Method::DELETE {
         let key = key.ok_or(DomainError::NotFound)?;
         visible(req, key).await?;
-        TrashCan::new(repo)
+        let trash = TrashCan::new(repo);
+        trash
             .soft_destroy(&req.actor, key)
             .await
             .map_err(|err| match err {
@@ -44,20 +49,37 @@ pub(super) async fn route(
                 },
                 _ => err.into(),
             })?;
+        let lifetime = repo
+            .setting("recycle-bin-lifetime")
+            .await?
+            .and_then(|setting| setting.value.parse::<i32>().ok())
+            .or_else(|| req.app.config.get("RECYCLE_BIN_LIFETIME")?.parse().ok())
+            .unwrap_or(30);
+        trash.auto_clear_old(lifetime).await?;
         return Ok(no_content());
     }
     let display = match (req.method.clone(), kind, key) {
-        (Method::GET, EntityType::Page, Some(key)) => {
+        (Method::GET | Method::HEAD, EntityType::Page, Some(key)) => {
             let page = repo
                 .visible_page(&req.actor, key.id)
                 .await?
                 .ok_or(DomainError::NotFound)?;
-            page_json(req, &page, true).await?
+            #[derive(serde::Serialize)]
+            struct WithComments {
+                #[serde(flatten)]
+                page: Value,
+                comments: Box<serde_json::value::RawValue>,
+            }
+            return Ok(Json(WithComments {
+                page: page_json(req, &page).await?,
+                comments: comments::for_page(req, &page).await?,
+            })
+            .into_response());
         }
-        (Method::GET, _, Some(key)) => container_json(req, key, true).await?,
+        (Method::GET | Method::HEAD, _, Some(key)) => container_json(req, key, true).await?,
         (_, EntityType::Page, _) => {
             let page = save_page(req, id).await?;
-            page_json(req, &page, false).await?
+            page_json(req, &page).await?
         }
         _ => {
             let key = save_container(req, kind, key).await?;
@@ -125,11 +147,8 @@ async fn save_container(
         }
     }
     // Shelf and book controllers check permissions before validating the request.
-    let mut existing = None;
     if let Some(key) = key.filter(|_| !chapter) {
-        let row = container(req, key).await?;
-        can_update(req, &row.0).await?;
-        existing = Some(row);
+        can_update(req, &visible(req, key).await?).await?;
     }
     let mut data = Input::new(req);
     if key.is_none() {
@@ -164,48 +183,30 @@ async fn save_container(
     }
     data.finish()?;
     if let Some(key) = key.filter(|_| chapter) {
-        let row = container(req, key).await?;
-        can_update(req, &row.0).await?;
-        existing = Some(row);
+        can_update(req, &visible(req, key).await?).await?;
     }
-    let description = html
-        .or_else(|| plain.map(|value| paragraph(&value)))
-        .unwrap_or_else(|| {
-            existing.as_ref().map_or_else(String::new, |(_, data)| {
-                if data.description_html.is_empty() {
-                    paragraph(&data.description)
-                } else {
-                    data.description_html.clone()
-                }
-            })
-        });
-    let input = ContainerInput {
-        name: name
-            .as_deref()
-            .or_else(|| existing.as_ref().map(|(row, _)| row.name.as_str()))
-            .unwrap_or_default(),
-        description_html: &description,
+    let plain = plain.as_deref().filter(|_| html.is_none());
+    let description = html.or_else(|| plain.map(paragraph));
+    let input = ContainerPatch {
+        name: name.as_deref(),
+        description: plain,
+        description_html: description.as_deref(),
         default_template_id: template,
-        tags,
-        ..Default::default()
+        tags: tags.as_deref(),
     };
     let name_error = |error| match error {
-        DomainError::Invalid("default template must be a published template") => {
-            domain_field(error, "default_template_id")
-        }
+        DomainError::Invalid(message @ "The selected book was not found") => ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+            validation: None,
+        },
         _ => domain_field(error, "name"),
     };
     if chapter {
-        if let Some(book) = book
+        if key.is_none()
+            && let Some(book) = book
             && repo.visible_book(actor, book).await?.is_none()
         {
-            if key.is_some() {
-                return Err(ApiError {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "The selected book was not found",
-                    validation: None,
-                });
-            }
             return Err(DomainError::NotFound.into());
         }
         let id = match key {
@@ -224,7 +225,7 @@ async fn save_container(
         return Ok(EntityKey::new(id, kind));
     }
     let cover = if cover_change {
-        let upload = image_file(&mut req.body).await?;
+        let upload = image_file(&mut req.body, RASTER_UPLOAD_LIMIT).await?;
         let images = ImageService::new(repo, &req.app.media_storage);
         FieldUpdate::Set(match upload {
             Some((name, bytes)) => Some(
@@ -278,20 +279,12 @@ async fn save_page(req: &ApiRequest<'_>, id: Option<u64>) -> ApiResult<Page> {
     if let Some(id) = id {
         can_update(req, &visible(req, EntityKey::new(id, EntityType::Page)).await?).await?;
     }
-    let parent = match (chapter, book) {
-        (Some(chapter), _) => {
-            let entity = visible(req, EntityKey::new(chapter, EntityType::Chapter)).await?;
-            Some((entity.book_id.ok_or(DomainError::NotFound)?, Some(chapter)))
-        }
-        (None, Some(book)) => {
-            visible(req, EntityKey::new(book, EntityType::Book)).await?;
-            Some((book, None))
-        }
-        _ => None,
-    };
+    let parent = chapter
+        .map(|id| EntityKey::new(id, EntityType::Chapter))
+        .or_else(|| book.map(|id| EntityKey::new(id, EntityType::Book)));
     let editor = if markdown.as_ref().is_some_and(|value| !value.is_empty()) {
         Some("markdown")
-    } else if html.is_some() {
+    } else if html.as_ref().is_some_and(|value| !value.is_empty()) {
         Some("wysiwyg")
     } else {
         None
@@ -314,8 +307,14 @@ async fn save_page(req: &ApiRequest<'_>, id: Option<u64>) -> ApiResult<Page> {
                 .await
         }
         None => {
-            repo.api_create_page(&req.actor, parent.ok_or(DomainError::NotFound)?, &input, priority)
-                .await
+            let parent = parent.ok_or(DomainError::NotFound)?;
+            let target = visible(req, parent).await?;
+            let location = if parent.kind == EntityType::Chapter {
+                (target.book_id.ok_or(DomainError::NotFound)?, Some(parent.id))
+            } else {
+                (parent.id, None)
+            };
+            repo.api_create_page(&req.actor, location, &input, priority).await
         }
     };
     Ok(result?)
@@ -331,16 +330,6 @@ fn common(entity: &Entity) -> Value {
 
 fn compact(entity: &Entity) -> Value {
     json!({"id":entity.key.id,"name":entity.name,"slug":entity.slug})
-}
-
-async fn book_slug(req: &ApiRequest<'_>, entity: &Entity) -> ApiResult<String> {
-    let book = req
-        .app
-        .repo
-        .visible_book(&req.actor, entity.book_id.ok_or(DomainError::NotFound)?)
-        .await?
-        .ok_or(DomainError::NotFound)?;
-    Ok(book.entity.slug)
 }
 
 async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> ApiResult<Value> {
@@ -362,7 +351,7 @@ async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> Api
     if key.kind == EntityType::Chapter {
         output["priority"] = json!(entity.priority);
         output["book_id"] = json!(entity.book_id);
-        output["book_slug"] = json!(book_slug(req, &entity).await?);
+        output["book_slug"] = json!(repo.api_parent_book_slug(entity.key).await?);
     } else {
         let images = ImageService::new(repo, &req.app.media_storage);
         output["cover"] = if let Some(id) = data.image_id {
@@ -390,7 +379,14 @@ async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> Api
                     repo.shelf_books(actor, key.id)
                         .await?
                         .iter()
-                        .map(|row| compact(&row.entity))
+                        .map(|row| {
+                            let mut summary = common(&row.entity);
+                            if let Some(fields) = summary.as_object_mut() {
+                                fields.remove("type");
+                            }
+                            summary["description"] = json!(row.data.description);
+                            summary
+                        })
                         .collect::<Vec<_>>()
                 );
             }
@@ -426,7 +422,7 @@ fn contents_entity(req: &ApiRequest<'_>, node: &BookNode, slug: &str, root: bool
     data["url"] = json!(url.as_str());
     for (name, value) in [
         ("book_id", json!(entity.book_id)),
-        ("chapter_id", json!(entity.chapter_id)),
+        ("chapter_id", json!(entity.chapter_id.filter(|id| *id != 0))),
         ("priority", json!(entity.priority)),
         ("created_at", json!(timestamp(entity.created_at))),
         ("updated_at", json!(timestamp(entity.updated_at))),
@@ -437,8 +433,8 @@ fn contents_entity(req: &ApiRequest<'_>, node: &BookNode, slug: &str, root: bool
             data[name] = value;
         }
     }
-    if entity.key.kind == EntityType::Page && entity.chapter_id.is_none() {
-        data["chapter_id"] = json!(0);
+    if entity.key.kind == EntityType::Page && data.get("chapter_id").is_none() {
+        data["chapter_id"] = Value::Null;
     }
     if root {
         data["type"] = json!(kind);
@@ -461,8 +457,7 @@ async fn contents(req: &ApiRequest<'_>, book: &Entity) -> ApiResult<Vec<Value>> 
             Some(chapter) if node.entity.key.kind == EntityType::Page => {
                 children.entry(chapter).or_default().push(node)
             }
-            _ if node.draft != Some(true) => roots.push(node),
-            _ => {}
+            _ => roots.push(node),
         }
     }
     let mut items = Vec::new();
@@ -482,24 +477,21 @@ async fn contents(req: &ApiRequest<'_>, book: &Entity) -> ApiResult<Vec<Value>> 
     Ok(items)
 }
 
-async fn page_json(req: &ApiRequest<'_>, page: &Page, read: bool) -> ApiResult<Value> {
+async fn page_json(req: &ApiRequest<'_>, page: &Page) -> ApiResult<Value> {
     let repo = &req.app.repo;
     let mut data = common(&page.entity);
     data["book_id"] = json!(page.entity.book_id);
-    data["chapter_id"] = json!(page.entity.chapter_id.unwrap_or(0));
-    data["book_slug"] = json!(book_slug(req, &page.entity).await?);
+    data["chapter_id"] = json!(page.entity.chapter_id.filter(|id| *id != 0));
+    data["book_slug"] = json!(repo.api_parent_book_slug(page.entity.key).await?);
     data["priority"] = json!(page.entity.priority);
     data["draft"] = json!(page.draft);
     data["template"] = json!(page.template);
     data["editor"] = json!(page.editor);
     data["revision_count"] = json!(page.revision_count);
     data["raw_html"] = json!(page.html);
-    data["html"] = json!(PageIncludeParser::new(repo, &req.actor).render(page).await?);
+    data["html"] = json!(PageIncludeParser::new(repo, &req.actor).render_api(page).await?);
     data["markdown"] = json!(page.markdown);
     data["tags"] = json!(repo.api_entity_tags(&req.actor, page.entity.key).await?);
     expand_users(req, &mut data, USERS).await?;
-    if read {
-        data["comments"] = comments::for_page(req, page).await?;
-    }
     Ok(data)
 }
