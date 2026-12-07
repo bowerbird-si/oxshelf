@@ -4,7 +4,7 @@ mod admin;
 mod content;
 
 use super::{
-    Failure, Session, WebApp, cookie,
+    Failure, Session, WebApp,
     input::{self, ParsedBody, QueryParams},
     session_actor, session_cookies, valid_token,
 };
@@ -198,9 +198,34 @@ fn api_headers(mut response: Response) -> Response {
 }
 
 pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) -> Response {
-    let actor = match authenticate(app, &parts).await {
-        Ok(actor) => actor,
-        Err(error) => return api_headers(error.into_response()),
+    // Presence selects the session guard even if the cookie is empty or invalid.
+    let mut cookies = session_cookies(&parts.headers, app.cookie_name());
+    let session_cookie = cookies.next();
+    if cookies.next().is_some() {
+        return api_headers(ApiError::from(ApiAuthError::NoPermission).into_response());
+    }
+    let id = session_cookie.filter(|id| valid_token(id));
+    // Match web session lock ordering: bucket first, then session_io when writing.
+    let _session_guard = if let Some(id) = id {
+        Some(app.lock_session(id).await)
+    } else {
+        None
+    };
+    let authentication = match session_cookie {
+        Some(_) => authenticate_session(app, &parts.method, id).await,
+        None => authenticate_token(app, &parts).await.map(|actor| (actor, false)),
+    };
+    let (actor, refresh) = match authentication {
+        Ok(authenticated) => authenticated,
+        Err(error) => {
+            let mut response = error.into_response();
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            return api_headers(response);
+        }
     };
     let quota = app
         .api_limits
@@ -213,33 +238,47 @@ pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) ->
     let mut response = if quota.retry_after.is_some() {
         ApiError::status(StatusCode::TOO_MANY_REQUESTS).into_response()
     } else {
-        dispatch(app, path, parts, body, actor)
+        dispatch(app, path, &parts, body, actor)
             .await
             .unwrap_or_else(IntoResponse::into_response)
     };
+    if response.status().is_success()
+        && refresh
+        && let Some(id) = id
+    {
+        let _io_guard = app.session_io.read().await;
+        if app.services.sessions.refresh(id).is_err() {
+            response = ApiError::from(ApiAuthError::Internal).into_response();
+        }
+    }
     quota.add_headers(&mut response);
     api_headers(response)
 }
 
-async fn authenticate(app: &WebApp, parts: &Parts) -> ApiResult<UserContext> {
-    // Presence selects the session guard even if the cookie is empty, expired or invalid.
-    if session_cookies(&parts.headers).next().is_none() {
-        let authorization = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .map(|value| value.to_str().map_err(|_| ApiAuthError::BadFormat))
-            .transpose()?;
-        return Ok(ApiTokenRepo::new(&app.repo)
-            .authenticate_header(authorization)
-            .await?);
-    }
-    let existing = cookie(&parts.headers)
+async fn authenticate_token(app: &WebApp, parts: &Parts) -> ApiResult<UserContext> {
+    let authorization = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .map(|value| value.to_str().map_err(|_| ApiAuthError::BadFormat))
+        .transpose()?;
+    Ok(ApiTokenRepo::new(&app.repo)
+        .authenticate_header(authorization)
+        .await?)
+}
+
+async fn authenticate_session(
+    app: &WebApp,
+    method: &Method,
+    id: Option<&str>,
+) -> ApiResult<(UserContext, bool)> {
+    let existing = id
         .map(|id| app.services.sessions.read(id))
         .transpose()
         .map_err(|_| ApiAuthError::Internal)?
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
         .filter(|session| valid_token(&session.csrf));
+    let refresh = existing.is_some();
     let actor = match existing {
         Some(session) => session_actor(&app.repo, &session).await?,
         None => None,
@@ -254,16 +293,16 @@ async fn authenticate(app: &WebApp, parts: &Parts) -> ApiResult<UserContext> {
     if !actor.has(Permission::AccessApi) {
         return Err(ApiAuthError::NoPermission.into());
     }
-    if parts.method != Method::GET {
+    if *method != Method::GET {
         return Err(ApiAuthError::CookieGetOnly.into());
     }
-    Ok(actor)
+    Ok((actor, refresh))
 }
 
 async fn dispatch(
     app: &WebApp,
     path: &str,
-    parts: Parts,
+    parts: &Parts,
     body: Body,
     actor: UserContext,
 ) -> ApiResult<Response> {
@@ -286,7 +325,7 @@ async fn dispatch(
     let mut request = ApiRequest {
         app,
         path,
-        method: parts.method,
+        method: body.effective_method(parts.method.clone()),
         actor,
         query,
         body,

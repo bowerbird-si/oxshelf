@@ -1,7 +1,7 @@
 use super::{Failure, Result};
 use axum::{
     body::{Body, to_bytes},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
 };
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -318,6 +318,24 @@ pub(super) struct ParsedBody {
     // Declared before `upload_permit` so Rust drops open temp files before releasing the permit.
     pub files: Vec<UploadedFile>,
     pub upload_permit: Option<UploadPermit>,
+}
+
+impl ParsedBody {
+    pub(super) fn effective_method(&self, original: Method) -> Method {
+        if original != Method::POST || !self.is_form {
+            return original;
+        }
+        let value = self.form.text("_method");
+        if value.eq_ignore_ascii_case("PUT") {
+            Method::PUT
+        } else if value.eq_ignore_ascii_case("PATCH") {
+            Method::PATCH
+        } else if value.eq_ignore_ascii_case("DELETE") {
+            Method::DELETE
+        } else {
+            original
+        }
+    }
 }
 
 fn too_large() -> Failure {
@@ -764,6 +782,26 @@ mod tests {
             permits_per_upload: 1,
             body_timeout: DEFAULT_BODY_TIMEOUT,
         })
+    }
+
+    #[test]
+    fn only_form_posts_can_override_to_supported_methods() {
+        for (value, expected) in [
+            ("pUt", Method::PUT),
+            ("PATCH", Method::PATCH),
+            ("delete", Method::DELETE),
+            ("GET", Method::POST),
+        ] {
+            let mut parsed = ParsedBody {
+                form: Fields(vec![("_method".into(), value.into())]),
+                is_form: true,
+                ..Default::default()
+            };
+            assert_eq!(parsed.effective_method(Method::POST), expected);
+            assert_eq!(parsed.effective_method(Method::GET), Method::GET);
+            parsed.is_form = false;
+            assert_eq!(parsed.effective_method(Method::POST), Method::POST);
+        }
     }
 
     #[test]

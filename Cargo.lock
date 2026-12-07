@@ -3090,6 +3090,7 @@ dependencies = [
  "html5ever",
  "httpdate",
  "infer",
+ "jiff 1.1.0",
  "laravel-rust-html-to-markdown",
  "laravel-rust-image",
  "laravel-rust-markdown",

@@ -115,13 +115,22 @@ impl ListingQuery {
         for (key, value) in query {
             match key {
                 "count" => {
+                    let value = value.trim();
                     count = value
-                        .trim()
-                        .parse()
-                        .unwrap_or(i64::from(config.api_default_item_count()))
+                        .parse::<i64>()
+                        .ok()
+                        .or_else(|| finite_number(value).map(|value| value as i64))
+                        .unwrap_or(i64::from(config.api_default_item_count()));
                 }
-                "offset" => offset = value.trim().parse::<u64>().unwrap_or_default(),
-                "sort" => sort = value,
+                "offset" => {
+                    let value = value.trim();
+                    offset = value
+                        .parse::<u64>()
+                        .ok()
+                        .or_else(|| finite_number(value).map(|value| value as u64))
+                        .unwrap_or_default();
+                }
+                "sort" => sort = value.trim(),
                 "filter" => {
                     // Assigning a scalar to the parent key replaces a preceding PHP array.
                     filters.clear();
@@ -145,7 +154,7 @@ impl ListingQuery {
                     let filter = ListingFilter {
                         column,
                         operator,
-                        value: value.to_owned(),
+                        value: value.trim().to_owned(),
                     };
                     if let Some(&index) = filter_indices.get(key) {
                         filters[index] = filter;
@@ -161,15 +170,10 @@ impl ListingQuery {
             .fields
             .iter()
             .find(|(field, _)| *field == name)
+            .or_else(|| spec.fields.first())
             .map(|(_, column)| ListingSort {
                 column,
                 descending: sort.starts_with('-'),
-            })
-            .or_else(|| {
-                spec.fields.first().map(|(_, column)| ListingSort {
-                    column,
-                    descending: false,
-                })
             });
         Self {
             count: count.clamp(1, i64::from(config.api_max_item_count())) as u32,
@@ -208,6 +212,10 @@ impl ListingQuery {
     }
 }
 
+fn finite_number(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
 /// API response containing the page and the total matching rows before paging.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct ListingPage<T> {
@@ -233,16 +241,24 @@ mod tests {
             ("", 50, "e.id", false),
             ("+name", 50, "e.name", false),
             (" name", 50, "e.name", false),
-            ("-name", 50, "e.name", true),
-            ("-invalid", 50, "e.id", false),
+            ("  -name  ", 50, "e.name", true),
+            (" -unknown  ", 50, "e.id", true),
         ] {
             let listing = ListingQuery::parse(&config, &SPEC, [("sort", key), ("offset", "-4")]);
             assert_eq!(listing.count, expected);
             assert_eq!(listing.offset, 0);
             assert_eq!(listing.sort, Some(ListingSort { column, descending }));
         }
-        let listing = ListingQuery::parse(&config, &SPEC, [("count", "-2"), ("offset", "123")]);
-        assert_eq!((listing.count, listing.offset), (1, 123));
+        for (count, offset, expected) in [
+            ("-2", "123", (1, 123)),
+            ("2.5", "3.5", (2, 3)),
+            ("-1", "-1", (1, 0)),
+            ("NaN", "inf", (50, 0)),
+            ("bogus", "bogus", (50, 0)),
+        ] {
+            let listing = ListingQuery::parse(&config, &SPEC, [("count", count), ("offset", offset)]);
+            assert_eq!((listing.count, listing.offset), expected);
+        }
         Ok(())
     }
 
@@ -263,7 +279,7 @@ mod tests {
                 ("filter[id:unknown]", "' OR 1=1"),
                 ("filter[name]", "not filterable"),
                 ("filter[bogus]", "unrecognized"),
-                ("filter[ID:eq]", "9"),
+                ("filter[ID:eq]", " 	9  "),
             ],
         );
         assert_eq!(listing.filters.len(), 8);

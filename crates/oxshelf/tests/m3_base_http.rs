@@ -168,10 +168,7 @@ async fn session_precedence_and_exact_token_failures() -> Result {
         let admin = repo.user_context(1).await?;
         let tokens = ApiTokenRepo::new(&repo);
         let valid = tokens.create(&admin, 1, "Valid", None).await?;
-        let today: String = sqlx::query_scalar("SELECT CAST(CURRENT_DATE() AS CHAR)")
-            .fetch_one(&f.pool)
-            .await?;
-        let expired = tokens.create(&admin, 1, "Expired", Some(&today)).await?;
+        let expired = tokens.create(&admin, 1, "Expired", Some("2000-01-01")).await?;
         let forbidden = tokens.create(&admin, no_permission, "Forbidden", None).await?;
         let unconfirmed_token = tokens.create(&admin, unconfirmed, "Pending", None).await?;
         sqlx::query(AssertSqlSafe(format!(
@@ -195,6 +192,7 @@ async fn session_precedence_and_exact_token_failures() -> Result {
             (None, ApiAuthError::MissingHeader),
             (Some("Bearer abc:123"), ApiAuthError::BadFormat),
             (Some("Token abc123"), ApiAuthError::BadFormat),
+            (Some("Token abc:123:456"), ApiAuthError::BadFormat),
             (Some("Token abc:123"), ApiAuthError::UnknownToken),
             (Some(&wrong_secret), ApiAuthError::IncorrectSecret),
             (Some(&expired), ApiAuthError::Expired),
@@ -233,6 +231,40 @@ async fn session_precedence_and_exact_token_failures() -> Result {
             )
             .await?;
         }
+        for override_method in ["GET", "PUT"] {
+            auth_failure(
+                send(
+                    &app,
+                    Method::POST,
+                    path,
+                    Some(&good),
+                    Some(&admin_cookie),
+                    Some((
+                        "application/x-www-form-urlencoded",
+                        Body::from(format!("_method={override_method}")),
+                    )),
+                )
+                .await?,
+                ApiAuthError::CookieGetOnly,
+            )
+            .await?;
+        }
+        // An invalid multipart body would be rejected by parsing if the
+        // cookie guard let a POST through.
+        auth_failure(
+            send(
+                &app,
+                Method::POST,
+                path,
+                Some(&good),
+                Some(&admin_cookie),
+                Some(("multipart/form-data", Body::empty())),
+            )
+            .await?,
+            ApiAuthError::CookieGetOnly,
+        )
+        .await?;
+
         let head = request(&app, Method::HEAD, path, Some(&good), Some(&admin_cookie)).await?;
         assert_eq!(head.status(), StatusCode::FORBIDDEN);
         assert!(to_bytes(head.into_body(), 64).await?.is_empty());
@@ -319,6 +351,15 @@ async fn rooted_system_body_limits_and_rate_limits() -> Result {
             assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
             assert_eq!(response_json(response, StatusCode::METHOD_NOT_ALLOWED).await?["error"]["code"], 405);
         }
+        for method in ["pUt", "DELETE"] {
+            let form = format!("_method={method}");
+            let multipart_form = format!("--example\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\n{method}\r\n--example--\r\n");
+            for (mime, body) in [("application/x-www-form-urlencoded", form), (multipart, multipart_form)] {
+                let response = send(&app, Method::POST, path, Some(&admin_token), None, Some((mime, Body::from(body)))).await?;
+                assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
+                response_json(response, StatusCode::METHOD_NOT_ALLOWED).await?;
+            }
+        }
         let oversized = format!("--example\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.txt\"\r\n\r\n{}\r\n--example--\r\n", "a".repeat(1024 * 1024 + 1));
         let response = send(&app, Method::POST, path, Some(&admin_token), None, Some((multipart, Body::from(oversized)))).await?;
         assert_eq!(response_json(response, StatusCode::PAYLOAD_TOO_LARGE).await?["error"]["code"], 413);
@@ -331,4 +372,108 @@ async fn rooted_system_body_limits_and_rate_limits() -> Result {
         }));
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn configured_cookie_refreshes_live_session_but_never_restores_logout() -> Result {
+    live(|f| async move {
+        let cfg = OxShelfConfig::from_pairs([
+            ("APP_URL", "https://example.test/wiki"),
+            ("SESSION_COOKIE_NAME", "wiki_session"),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+            ("BCRYPT_ROUNDS", "4"),
+        ])?;
+        let repo = f.repo.clone().with_auth_options(&cfg);
+        let users = f.table("users");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET password=? WHERE id=1")))
+            .bind(bcrypt::hash("fixture-only password", 4)?)
+            .execute(&f.pool)
+            .await?;
+        let dir = tempfile::tempdir()?;
+        session(&repo, dir.path(), ADMIN, 1).await?;
+        let app = router(repo.clone(), dir.path(), cfg)?;
+        let system = "/wiki/api/system";
+        let custom = format!("wiki_session={ADMIN}");
+        let legacy = format!("oxshelf_session={ADMIN}");
+        let admin = repo.user_context(1).await?;
+        let token = authorization(&ApiTokenRepo::new(&repo).create(&admin, 1, "Admin", None).await?);
+
+        // Only the configured name selects the cookie guard. Ambiguous
+        // matches may not select either cookie or fall back to token auth.
+        auth_failure(
+            request(&app, Method::GET, system, None, Some(&legacy)).await?,
+            ApiAuthError::MissingHeader,
+        )
+        .await?;
+        for duplicate in [
+            format!("wiki_session=malformed; {custom}"),
+            format!("{custom}; wiki_session=malformed"),
+        ] {
+            auth_failure(
+                request(&app, Method::GET, system, Some(&token), Some(&duplicate)).await?,
+                ApiAuthError::NoPermission,
+            )
+            .await?;
+        }
+        let split_headers = Request::builder()
+            .uri(system)
+            .header(header::COOKIE, &custom)
+            .header(header::COOKIE, "wiki_session=malformed")
+            .header(header::AUTHORIZATION, &token)
+            .body(Body::empty())?;
+        auth_failure(
+            app.clone().oneshot(split_headers).await?,
+            ApiAuthError::NoPermission,
+        )
+        .await?;
+
+        let file = dir.path().join(ADMIN);
+        let aged = std::time::SystemTime::now() - Duration::from_secs(30);
+        let contents = std::fs::read(&file)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)?
+            .set_modified(aged)?;
+        let before = std::fs::metadata(&file)?.modified()?;
+        let authenticated = request(&app, Method::GET, system, None, Some(&custom)).await?;
+        assert_eq!(authenticated.status(), StatusCode::OK);
+        assert!(!authenticated.headers().contains_key(header::SET_COOKIE));
+        assert!(std::fs::metadata(&file)?.modified()? > before);
+        assert_eq!(std::fs::read(&file)?, contents);
+
+        let form = format!("_token={CSRF}");
+        let (logged_out, racing) = tokio::join!(
+            send(
+                &app,
+                Method::POST,
+                "/wiki/logout",
+                None,
+                Some(&custom),
+                Some(("application/x-www-form-urlencoded", Body::from(form)))
+            ),
+            request(&app, Method::GET, system, None, Some(&custom)),
+        );
+        let logged_out = logged_out?;
+        assert!(logged_out.status().is_redirection());
+        let replacement = logged_out.headers()[header::SET_COOKIE].to_str()?;
+        assert!(replacement.starts_with("wiki_session="));
+        assert!(replacement.contains("; Path=/wiki; HttpOnly; SameSite=Lax; Secure"));
+        assert!([StatusCode::OK, StatusCode::FORBIDDEN].contains(&racing?.status()));
+        assert!(!file.exists());
+
+        // Even when a stale ID is permitted to fall back to a public actor,
+        // a successful GET must not recreate its deleted session.
+        grant_api(&f, 4).await?;
+        SettingsRepo::new(&repo).set("app-public", &json!(true)).await?;
+        assert_eq!(
+            request(&app, Method::GET, system, None, Some(&custom))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!file.exists());
+        Ok(())
+    })
+    .await
 }

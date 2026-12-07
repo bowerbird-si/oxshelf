@@ -53,6 +53,8 @@ impl StorageMode {
     }
 }
 
+const DEFAULT_SESSION_COOKIE_NAME: &str = "oxshelf_session";
+
 /// Parsed OxShelf configuration. Debug output redacts environment settings.
 ///
 /// ```
@@ -74,6 +76,7 @@ pub struct OxShelfConfig {
     attachment_storage: StorageMode,
     drawio: Option<Url>,
     iframe_sources: Vec<String>,
+    app_timezone: jiff::tz::TimeZone,
     api_default_item_count: u32,
     api_max_item_count: u32,
     api_requests_per_min: u32,
@@ -163,6 +166,16 @@ impl OxShelfConfig {
                 value.trim().parse::<u32>().map_err(|_| ConfigError::Invalid(key))
             })
         };
+        let app_timezone = jiff::tz::TimeZone::get(get("APP_TIMEZONE").unwrap_or("UTC"))
+            .map_err(|_| ConfigError::Invalid("APP_TIMEZONE"))?;
+        if let Some(name) = get("SESSION_COOKIE_NAME")
+            && (name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte)))
+        {
+            return Err(ConfigError::Invalid("SESSION_COOKIE_NAME"));
+        }
         let api_default_item_count = number("API_DEFAULT_ITEM_COUNT", 100)?.max(1);
         let api_max_item_count = number("API_MAX_ITEM_COUNT", 500)?.max(1);
         let api_requests_per_min = number("API_REQUESTS_PER_MIN", 180)?;
@@ -186,6 +199,7 @@ impl OxShelfConfig {
         }
         Ok(Self {
             drawio,
+            app_timezone,
             api_default_item_count,
             api_max_item_count,
             api_requests_per_min,
@@ -203,6 +217,29 @@ impl OxShelfConfig {
             image_storage,
             attachment_storage,
         })
+    }
+
+    /// Validated application time zone for calendar dates, UTC by default.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_TIMEZONE", "Pacific/Niue")])?;
+    /// assert_eq!(config.app_timezone().iana_name(), Some("Pacific/Niue"));
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn app_timezone(&self) -> &jiff::tz::TimeZone {
+        &self.app_timezone
+    }
+
+    /// Validated session cookie name, defaulting to `oxshelf_session`.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("SESSION_COOKIE_NAME", "wiki")])?;
+    /// assert_eq!(config.session_cookie_name(), "wiki");
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn session_cookie_name(&self) -> &str {
+        self.get("SESSION_COOKIE_NAME")
+            .unwrap_or(DEFAULT_SESSION_COOKIE_NAME)
     }
 
     /// Default listing page size, at least one.
@@ -588,6 +625,12 @@ mod m3_tests {
             4
         );
         for (key, value) in [
+            ("APP_TIMEZONE", "Not/AZone"),
+            ("SESSION_COOKIE_NAME", ""),
+            ("SESSION_COOKIE_NAME", "invalid name"),
+            ("SESSION_COOKIE_NAME", "invalid;name"),
+            ("SESSION_COOKIE_NAME", "name=value"),
+            ("SESSION_COOKIE_NAME", "café"),
             ("API_DEFAULT_ITEM_COUNT", "bad"),
             ("API_MAX_ITEM_COUNT", "-1"),
             ("API_REQUESTS_PER_MIN", "4.5"),

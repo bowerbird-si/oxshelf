@@ -212,6 +212,16 @@ pub trait SessionStore: Send + Sync {
     fn read(&self, id: &str) -> io::Result<Option<Vec<u8>>>;
     /// Writes a session and refreshes its lifetime.
     fn write(&self, id: &str, payload: &[u8]) -> io::Result<()>;
+    /// Refreshes a live session's lifetime without creating or replacing its contents.
+    ///
+    /// ```
+    /// use oxshelf_cache::{FileSessions, SessionStore};
+    /// let dir = tempfile::tempdir()?;
+    /// let sessions = FileSessions::new(dir.path(), std::time::Duration::from_secs(60));
+    /// assert!(!sessions.refresh("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?);
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    fn refresh(&self, id: &str) -> io::Result<bool>;
     /// Destroys a session, if present.
     fn destroy(&self, id: &str) -> io::Result<()>;
     /// Deletes expired sessions and returns a count.
@@ -268,6 +278,20 @@ impl SessionStore for FileSessions {
 
     fn write(&self, id: &str, payload: &[u8]) -> io::Result<()> {
         atomic_write(&self.path(id)?, &[payload])
+    }
+
+    fn refresh(&self, id: &str) -> io::Result<bool> {
+        let path = self.path(id)?;
+        reject_symlink(&path)?;
+        let Some(file) = optional(fs::OpenOptions::new().write(true).open(path))? else {
+            return Ok(false);
+        };
+        if self.expired(&file.metadata()?)? {
+            return Ok(false);
+        }
+        // Touch the opened inode. This cannot recreate the path after removal.
+        file.set_modified(SystemTime::now())?;
+        Ok(true)
     }
 
     fn destroy(&self, id: &str) -> io::Result<()> {

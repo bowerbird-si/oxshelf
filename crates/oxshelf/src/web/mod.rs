@@ -45,8 +45,6 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
-const COOKIE: &str = "oxshelf_session";
-
 /// Application state for the mounted wiki, including the session and mail adapters.
 ///
 /// ```no_run
@@ -139,6 +137,19 @@ impl WebApp {
         })
     }
 
+    fn cookie_name(&self) -> &str {
+        self.config.session_cookie_name()
+    }
+
+    async fn lock_session(&self, id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        self.locks[(h.finish() % self.locks.len() as u64) as usize]
+            .lock()
+            .await
+    }
+
     fn mount(&self) -> &str {
         self.config.mount_path()
     }
@@ -186,20 +197,23 @@ fn valid_token(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn session_cookies(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+fn session_cookies<'a>(headers: &'a HeaderMap, cookie_name: &str) -> impl Iterator<Item = &'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|line| line.split(';'))
-        .filter_map(|part| part.trim().split_once('='))
-        .filter_map(|(name, value)| (name == COOKIE).then_some(value))
+        .flat_map(|line| line.as_bytes().split(|&byte| byte == b';'))
+        .filter_map(move |part| {
+            let part = part.trim_ascii();
+            let equals = part.iter().position(|&byte| byte == b'=');
+            let (name, value) = equals.map_or((part, &[][..]), |at| (&part[..at], &part[at + 1..]));
+            (name == cookie_name.as_bytes()).then(|| std::str::from_utf8(value).unwrap_or_default())
+        })
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut ids = session_cookies(headers).filter(|id| valid_token(id));
+fn cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    let mut ids = session_cookies(headers, cookie_name);
     let first = ids.next()?;
-    ids.next().is_none().then_some(first)
+    (ids.next().is_none() && valid_token(first)).then_some(first)
 }
 
 async fn session_actor(repo: &Repository, session: &Session) -> Result<Option<UserContext>> {
@@ -742,16 +756,9 @@ async fn dynamic(
     };
     // Serialization per incoming cookie prevents a racing refresh from recreating
     // an authenticated file after logout or ID rotation in this server process.
-    let old_id = cookie(&parts.headers);
+    let old_id = cookie(&parts.headers, app.cookie_name());
     let _guard = if let Some(id) = old_id {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        id.hash(&mut h);
-        Some(
-            app.locks[(h.finish() % app.locks.len() as u64) as usize]
-                .lock()
-                .await,
-        )
+        Some(app.lock_session(id).await)
     } else {
         None
     };
@@ -786,16 +793,7 @@ async fn dynamic(
             };
         }
     }
-    let method = if parts.method == Method::POST && parsed.is_form {
-        match parsed.form.text("_method").to_ascii_uppercase().as_str() {
-            "PUT" => Method::PUT,
-            "PATCH" => Method::PATCH,
-            "DELETE" => Method::DELETE,
-            _ => Method::POST,
-        }
-    } else {
-        parts.method
-    };
+    let method = parsed.effective_method(parts.method);
     let keep_flash = ajax
         || method != Method::GET
         || path.starts_with("/search/")
@@ -885,7 +883,8 @@ async fn dynamic(
         let scope = if app.mount().is_empty() { "/" } else { app.mount() };
         let secure = if app.secure { "; Secure" } else { "" };
         if let Ok(value) = HeaderValue::from_str(&format!(
-            "{COOKIE}={id}; Path={scope}; HttpOnly; SameSite=Lax{secure}"
+            "{}={id}; Path={scope}; HttpOnly; SameSite=Lax{secure}",
+            app.cookie_name()
         )) {
             response.headers_mut().insert(header::SET_COOKIE, value);
         }

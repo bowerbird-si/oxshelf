@@ -10,12 +10,12 @@ use oxshelf_core::{
     config::OxShelfConfig,
     listing::{ListingQuery, ListingSpec},
     models::{EntityKey, EntityType},
+    permissions::Permission,
     repository::Repository,
     users::UserInput,
 };
 use sqlx::{AssertSqlSafe, QueryBuilder};
 use std::sync::{Arc, Mutex};
-use time::Date;
 
 #[derive(Clone)]
 struct AuditProbe {
@@ -104,9 +104,7 @@ async fn api_token_crud_masks_secrets_and_notifies_after_commit() -> Result {
 
         let created = tokens.create(&admin, 1, &"é".repeat(191), None).await?;
         let id = created.token.id;
-        let today: Date = sqlx::query_scalar("SELECT CURRENT_DATE()")
-            .fetch_one(&f.pool)
-            .await?;
+        let today = time::OffsetDateTime::now_utc().date();
         assert_eq!(created.token.expires_at.year(), today.year() + 100);
         for value in [&created.token.token_id, &created.secret] {
             assert_eq!(value.len(), 32);
@@ -222,6 +220,101 @@ async fn api_token_crud_masks_secrets_and_notifies_after_commit() -> Result {
             tokens.create(&admin, 1, &(long_name + "é"), None).await,
             Err(DomainError::Invalid(_))
         ));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn migrated_public_token_cannot_authenticate() -> Result {
+    live(|f| async move {
+        let permissions = f.table("permission_role");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {permissions} (permission_id,role_id) VALUES (75,4)"
+        )))
+        .execute(&f.pool)
+        .await?;
+        let public = f.repo.public_user().await?;
+        assert!(public.is_guest());
+        assert!(public.has(Permission::AccessApi));
+
+        let tokens = f.table("api_tokens");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {tokens} (name,token_id,secret,user_id,expires_at) VALUES (?,?,?,?,?)"
+        )))
+        .bind("Migrated")
+        .bind("migratedPublicToken")
+        .bind(bcrypt::hash("fixtureSecret", 4)?)
+        .bind(public.id())
+        .bind("2099-01-01")
+        .execute(&f.pool)
+        .await?;
+
+        let result = ApiTokenRepo::new(&f.repo)
+            .authenticate_header(Some("Token migratedPublicToken:fixtureSecret"))
+            .await;
+        let Err(error) = result else {
+            return Err("public token was authenticated".into());
+        };
+        assert!(matches!(error, ApiAuthError::NoPermission));
+        assert_eq!(error.status_code(), 403);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn token_expiry_uses_app_timezone_not_mysql_session_timezone() -> Result {
+    live(|f| async move {
+        // Set the time zone on both connections available to this fixture.
+        let mut first = f.pool.acquire().await?;
+        let mut second = f.pool.acquire().await?;
+        for connection in [&mut first, &mut second] {
+            sqlx::query("SET SESSION time_zone='-11:00'")
+                .execute(&mut **connection)
+                .await?;
+        }
+        drop((first, second));
+
+        let east =
+            OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4"), ("APP_TIMEZONE", "Pacific/Kiritimati")])?;
+        let west = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4"), ("APP_TIMEZONE", "Pacific/Niue")])?;
+        let east_repo = f.repo.clone().with_auth_options(&east);
+        let west_repo = f.repo.clone().with_auth_options(&west);
+        let east_tokens = ApiTokenRepo::new(&east_repo);
+        let west_tokens = ApiTokenRepo::new(&west_repo);
+        let admin = f.repo.user_context(1).await?;
+        let now = jiff::Timestamp::now();
+        let east_today = now.to_zoned_datetime(east.app_timezone().clone()).date();
+        let db_today: String = sqlx::query_scalar("SELECT CAST(CURRENT_DATE() AS CHAR)")
+            .fetch_one(&f.pool)
+            .await?;
+        assert_ne!(east_today.to_string(), db_today);
+
+        let default_east = east_tokens.create(&admin, 1, "Default east", None).await?;
+        let default_west = west_tokens.create(&admin, 1, "Default west", None).await?;
+        let east_century = east_today.checked_add(jiff::Span::new().years(100))?;
+        let west_century = db_today
+            .parse::<jiff::civil::Date>()?
+            .checked_add(jiff::Span::new().years(100))?;
+        assert_eq!(
+            default_east.token.expires_at.to_string(),
+            east_century.to_string()
+        );
+        assert_eq!(
+            default_west.token.expires_at.to_string(),
+            west_century.to_string()
+        );
+
+        let boundary = east_tokens
+            .create(&admin, 1, "Boundary", Some(&east_today.to_string()))
+            .await?;
+        let header = format!("Token {}:{}", boundary.token.token_id, boundary.secret);
+        assert!(matches!(
+            east_tokens.authenticate_header(Some(&header)).await,
+            Err(ApiAuthError::Expired)
+        ));
+        assert_eq!(west_tokens.authenticate_header(Some(&header)).await?.id(), 1);
         Ok(())
     })
     .await

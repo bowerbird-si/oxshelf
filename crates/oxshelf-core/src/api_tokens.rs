@@ -7,6 +7,7 @@ use crate::{
     permissions::Permission,
     repository::Repository,
 };
+use jiff::{Span, Timestamp, civil, tz::TimeZone};
 use rand::distr::{Alphanumeric, SampleString};
 use sqlx::{AssertSqlSafe, FromRow, MySqlConnection, mysql::MySqlQueryResult};
 use time::{Date, Month, OffsetDateTime};
@@ -68,6 +69,8 @@ pub enum ApiAuthError {
     CookieGetOnly,
     /// The account must confirm its email first.
     AwaitingConfirmation,
+    /// All API token bcrypt verification slots are in use.
+    TooManyRequests,
     /// An internal error occurred while verifying authorization.
     Internal,
 }
@@ -85,6 +88,7 @@ impl ApiAuthError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::Expired | Self::NoPermission | Self::CookieGetOnly => 403,
+            Self::TooManyRequests => 429,
             Self::Internal => 500,
             _ => 401,
         }
@@ -107,6 +111,7 @@ impl ApiAuthError {
                 "Only GET requests are allowed when using the API with cookie-based authentication"
             }
             Self::AwaitingConfirmation => "The email address for the account in use needs to be confirmed",
+            Self::TooManyRequests => "Too many API token verification requests",
             Self::Internal => "An error occurred",
         }
     }
@@ -360,28 +365,21 @@ impl<'a> ApiTokenRepo<'a> {
         let expires_at = if let Some(value) = expires_at.map(str::trim).filter(|value| !value.is_empty()) {
             parse_date(value).ok_or(DomainError::Invalid("API token expiry must use YYYY-MM-DD"))?
         } else {
-            sqlx::query_scalar("SELECT DATE_ADD(CURRENT_DATE(), INTERVAL 100 YEAR)")
-                .fetch_one(db)
-                .await?
+            local_date(Timestamp::now(), &self.0.app_timezone)
+                .checked_add(Span::new().years(100))
+                .ok()
+                .and_then(sql_date)
+                .ok_or(DomainError::Invalid("Invalid default API token expiry"))?
         };
         Ok((name, expires_at))
     }
 
     /// Resolves `Authorization: Token id:secret` to an authorized current principal.
     pub async fn authenticate_header(&self, header: Option<&str>) -> Result<UserContext, ApiAuthError> {
-        let header = header
-            .unwrap_or_default()
-            .trim_matches([' ', '\t', '\r', '\n', '\0', '\x0b']);
-        if header.is_empty() || header == "0" {
-            return Err(ApiAuthError::MissingHeader);
-        }
-        let (id, secret) = header
-            .strip_prefix("Token ")
-            .and_then(|value| value.split_once(':'))
-            .ok_or(ApiAuthError::BadFormat)?;
+        let (id, secret) = parse_header(header)?;
         let table = self.0.prefix.table("api_tokens");
-        let (user_id, hash, expired): (u32, String, bool) = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT user_id,secret,(expires_at <= CURRENT_DATE()) FROM {table} WHERE token_id=?"
+        let (user_id, hash, expires_at): (u32, String, Date) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT user_id,secret,expires_at FROM {table} WHERE token_id=?"
         )))
         .bind(id)
         .fetch_optional(&self.0.pool)
@@ -392,7 +390,7 @@ impl<'a> ApiTokenRepo<'a> {
             return Err(ApiAuthError::IncorrectSecret);
         }
         let secret = secret.to_owned();
-        let permit = VERIFY_SLOTS.acquire().await.map_err(|_| ApiAuthError::Internal)?;
+        let permit = admit_verification(&VERIFY_SLOTS)?;
         let valid = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             bcrypt::verify(&secret, &hash).unwrap_or(false)
@@ -402,14 +400,16 @@ impl<'a> ApiTokenRepo<'a> {
         if !valid {
             return Err(ApiAuthError::IncorrectSecret);
         }
-        if expired {
+        let today =
+            sql_date(local_date(Timestamp::now(), &self.0.app_timezone)).ok_or(ApiAuthError::Internal)?;
+        if expires_at <= today {
             return Err(ApiAuthError::Expired);
         }
         let user = self.0.user_context(user_id).await.map_err(|error| match error {
             DomainError::NotFound => ApiAuthError::UnknownToken,
             _ => ApiAuthError::Internal,
         })?;
-        if !user.has(Permission::AccessApi) {
+        if user.is_guest() || !user.has(Permission::AccessApi) {
             return Err(ApiAuthError::NoPermission);
         }
         if !user.user().email_confirmed
@@ -423,6 +423,43 @@ impl<'a> ApiTokenRepo<'a> {
         }
         Ok(user)
     }
+}
+
+fn parse_header(header: Option<&str>) -> Result<(&str, &str), ApiAuthError> {
+    let header = header
+        .unwrap_or_default()
+        .trim_matches([' ', '\t', '\r', '\n', '\0', '\x0b']);
+    if header.is_empty() || header == "0" {
+        return Err(ApiAuthError::MissingHeader);
+    }
+    header
+        .strip_prefix("Token ")
+        .and_then(|value| value.split_once(':'))
+        .filter(|(_, secret)| !secret.contains(':'))
+        .ok_or(ApiAuthError::BadFormat)
+}
+
+fn admit_verification(
+    slots: &tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'_>, ApiAuthError> {
+    // No waiting queue. Keep the permit inside the blocking job even if its caller disconnects.
+    slots.try_acquire().map_err(|error| match error {
+        tokio::sync::TryAcquireError::NoPermits => ApiAuthError::TooManyRequests,
+        tokio::sync::TryAcquireError::Closed => ApiAuthError::Internal,
+    })
+}
+
+fn local_date(now: Timestamp, timezone: &TimeZone) -> civil::Date {
+    now.to_zoned_datetime(timezone.clone()).date()
+}
+
+fn sql_date(date: civil::Date) -> Option<Date> {
+    Date::from_calendar_date(
+        i32::from(date.year()),
+        Month::try_from(date.month() as u8).ok()?,
+        date.day() as u8,
+    )
+    .ok()
 }
 
 fn random_token() -> String {
@@ -449,4 +486,43 @@ fn descriptor(token: &ApiToken, user: &UserContext) -> ActivityDetail {
         user.id(),
         user.user().name
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::OxShelfConfig;
+
+    #[test]
+    fn header_rejects_extra_colons() -> Result<(), ApiAuthError> {
+        assert_eq!(parse_header(Some("Token id:secret"))?, ("id", "secret"));
+        assert!(matches!(
+            parse_header(Some("Token id:secret:extra")),
+            Err(error @ ApiAuthError::BadFormat) if error.status_code() == 401
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verification_admission_has_no_waiting_queue() -> Result<(), ApiAuthError> {
+        let slots = tokio::sync::Semaphore::new(1);
+        let permit = admit_verification(&slots)?;
+        assert!(matches!(
+            admit_verification(&slots),
+            Err(ApiAuthError::TooManyRequests)
+        ));
+        drop(permit);
+        assert!(admit_verification(&slots).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn local_date_crosses_midnight_in_the_configured_zone() -> Result<(), Box<dyn std::error::Error>> {
+        let instant: Timestamp = "2024-02-28T12:00:00Z".parse()?;
+        let east = OxShelfConfig::from_pairs([("APP_TIMEZONE", "Pacific/Kiritimati")])?;
+        let west = OxShelfConfig::from_pairs([("APP_TIMEZONE", "Pacific/Niue")])?;
+        assert_eq!(local_date(instant, east.app_timezone()).to_string(), "2024-02-29");
+        assert_eq!(local_date(instant, west.app_timezone()).to_string(), "2024-02-28");
+        Ok(())
+    }
 }
