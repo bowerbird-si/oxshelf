@@ -764,6 +764,23 @@ async fn dynamic(
     } else {
         ParsedBody::default()
     };
+    let method = parsed.effective_method(parts.method);
+    // Match route methods before session and CSRF middleware, including form overrides.
+    let segments: Vec<_> = path.trim_matches('/').split('/').collect();
+    let allow = if api_docs::matches_route(&segments) && !matches!(method, Method::GET | Method::HEAD) {
+        Some("GET, HEAD")
+    } else if let ["api-tokens", route @ ..] = segments.as_slice() {
+        api_tokens_web::disallowed_method(route, &method)
+    } else {
+        None
+    };
+    if let Some(allow) = allow {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, HeaderValue::from_static(allow))],
+        )
+            .into_response();
+    }
     // Serialization per incoming cookie prevents a racing refresh from recreating
     // an authenticated file after logout or ID rotation in this server process.
     let old_id = cookie(&parts.headers, app.cookie_name());
@@ -803,7 +820,6 @@ async fn dynamic(
             };
         }
     }
-    let method = parsed.effective_method(parts.method);
     let keep_flash = ajax
         || method != Method::GET
         || path.starts_with("/search/")

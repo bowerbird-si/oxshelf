@@ -1,6 +1,6 @@
-use super::{Failure, Response, Result, WebRequest, forbidden, method_not_allowed};
+use super::{Failure, Response, Result, WebRequest, forbidden};
 use axum::{
-    http::{HeaderValue, Method, header},
+    http::{HeaderValue, header},
     response::IntoResponse,
 };
 use oxshelf_core::{entities::SlugGenerator, permissions::Permission};
@@ -21,17 +21,18 @@ pub(super) fn docs() -> &'static Value {
     &DOCS
 }
 
+pub(super) fn matches_route(path: &[&str]) -> bool {
+    matches!(path, ["api"] | ["api", "docs"] | ["api", "docs", "download"])
+}
+
 pub(super) fn dispatch(req: &WebRequest<'_>, path: &[&str]) -> Option<Result<Response>> {
-    if !matches!(path, ["api"] | ["api", "docs"] | ["api", "docs", "download"]) {
+    if !matches_route(path) {
         return None;
     }
     Some(serve(req, path))
 }
 
 fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
-    if !matches!(req.method, Method::GET | Method::HEAD) {
-        return Err(method_not_allowed());
-    }
     let actor = req.member()?;
     if !actor.has(Permission::AccessApi) {
         return Err(forbidden());
@@ -79,7 +80,7 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         (render("api-docs.download", data)?, "html")
     };
     let stem = SlugGenerator::slugify(&format!("{app_name}-api-docs"));
-    let disposition = format!("attachment; filename={stem}.{ext}; filename*=UTF-8''{stem}.{ext}");
+    let disposition = format!("attachment; filename*=UTF-8''{stem}.{ext}");
     let mut response = body.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

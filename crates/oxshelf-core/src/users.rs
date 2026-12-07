@@ -2,6 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
+    activity::{ActivityDetail, ActivityType},
     api_admin::UserPatch,
     auth::{AccountToken, UserContext},
     entities::SlugGenerator,
@@ -162,6 +163,49 @@ impl Repository {
         external_auth_id: Option<&str>,
         language: Option<&str>,
     ) -> DomainResult<(User, Option<String>)> {
+        self.create_user_transaction(actor, input, invite, external_auth_id, language, async |_, _| {
+            Ok(())
+        })
+        .await
+    }
+
+    /// Creates an invited account and commits it only after the supplied delivery succeeds.
+    ///
+    /// The callback receives the stored email and invite token while the transaction is open.
+    /// It must not depend on reading the uncommitted account through another connection.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, input: &oxshelf_core::users::UserInput<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let result = repo.create_user_with_invitation(actor, input, None, None, async |_email, _token| {
+    ///     Err(oxshelf_core::DomainError::InviteDelivery)
+    /// }).await;
+    /// assert!(result.is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_user_with_invitation(
+        &self,
+        actor: &UserContext,
+        input: &UserInput<'_>,
+        external_auth_id: Option<&str>,
+        language: Option<&str>,
+        deliver: impl AsyncFnOnce(&str, &str) -> DomainResult<()>,
+    ) -> DomainResult<User> {
+        Ok(self
+            .create_user_transaction(actor, input, true, external_auth_id, language, deliver)
+            .await?
+            .0)
+    }
+
+    async fn create_user_transaction(
+        &self,
+        actor: &UserContext,
+        input: &UserInput<'_>,
+        invite: bool,
+        external_auth_id: Option<&str>,
+        language: Option<&str>,
+        deliver: impl AsyncFnOnce(&str, &str) -> DomainResult<()>,
+    ) -> DomainResult<(User, Option<String>)> {
         actor.require(Permission::UsersManage)?;
         if invite && input.password.is_some() {
             return Err(DomainError::Invalid("invited accounts cannot have a password"));
@@ -187,7 +231,23 @@ impl Repository {
             None
         };
         let user = self.lock_account(&mut tx, id).await?;
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::USER_CREATE,
+                ActivityDetail::Text(format!("({id}) {}", user.name)),
+                None,
+            )
+            .await?;
+        if let Some(token) = &token
+            && let Err(error) = deliver(&user.email, token).await
+        {
+            tx.rollback().await?;
+            return Err(error);
+        }
         tx.commit().await?;
+        self.notify_activity(&event).await;
         Ok((user, token))
     }
 
@@ -295,7 +355,17 @@ impl Repository {
         }
         self.save_user_metadata(&mut tx, id, input.external_auth_id, input.language)
             .await?;
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::USER_UPDATE,
+                ActivityDetail::Text(format!("({id}) {name}")),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.notify_activity(&event).await;
         self.user(id).await?.ok_or(DomainError::NotFound)
     }
 
@@ -435,7 +505,17 @@ impl Repository {
             self.emit_entity_event(&mut tx, EntityEvent::Updated(previous))
                 .await?;
         }
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::USER_DELETE,
+                ActivityDetail::Text(format!("({id}) {}", user.name)),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.notify_activity(&event).await;
         Ok(())
     }
 

@@ -215,19 +215,25 @@ async fn save_user(request: &ApiRequest<'_>, target: Option<u32>) -> ApiResult<u
         password: (!invite).then_some(password).flatten(),
         role_ids: &roles,
     };
-    let (user, token) = repo
-        .create_user_with_metadata(actor, &input, invite, external_auth_id, language)
+    let user = if invite {
+        repo.create_user_with_invitation(actor, &input, external_auth_id, language, async |email, token| {
+            crate::web::auth::notify(
+                request.app,
+                email,
+                "Your OxShelf invitation",
+                &["register", "invite", token],
+            )
+            .await
+            .map_err(|_| DomainError::InviteDelivery)
+        })
         .await
-        .map_err(user_write_error)?;
-    if let Some(token) = token {
-        crate::web::auth::notify(
-            request.app,
-            &user.email,
-            "Your OxShelf invitation",
-            &["register", "invite", &token],
-        )
-        .await?;
-    }
+        .map_err(user_write_error)?
+    } else {
+        repo.create_user_with_metadata(actor, &input, false, external_auth_id, language)
+            .await
+            .map_err(user_write_error)?
+            .0
+    };
     Ok(user.id)
 }
 

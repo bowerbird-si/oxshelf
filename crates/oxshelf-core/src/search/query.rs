@@ -107,6 +107,7 @@ pub struct SearchPage {
 pub struct SearchRunner<'a> {
     repo: &'a Repository,
     viewer: &'a UserContext,
+    api_visibility: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +120,29 @@ enum Preview {
 impl<'a> SearchRunner<'a> {
     /// Associates the search runner with a repository and its current viewer.
     pub fn new(repo: &'a Repository, viewer: &'a UserContext) -> Self {
-        Self { repo, viewer }
+        Self {
+            repo,
+            viewer,
+            api_visibility: false,
+        }
+    }
+
+    /// Uses an entity's own visibility for API search, independent of parent book visibility.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::search::{SearchOptions, SearchRunner, SearchScope};
+    /// let options = SearchOptions::parse("wiki", !viewer.is_guest());
+    /// let matches = SearchRunner::for_api(repo, viewer).run(&options, SearchScope::All, 1, 20).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn for_api(repo: &'a Repository, viewer: &'a UserContext) -> Self {
+        Self {
+            repo,
+            viewer,
+            api_visibility: true,
+        }
     }
 
     /// Fetches a count and a single page of visible matches.
@@ -373,10 +396,21 @@ impl<'a> SearchRunner<'a> {
         let ns = &self.repo.prefix;
         let terms_table = ns.table("search_terms");
         let chapter = ns.table("entities");
-        let mut q = QueryBuilder::new(format!(
-            "SELECT e.*,b.slug AS book_slug,b.name AS book_name, (SELECT visible_ch.name FROM (SELECT e.id,e.name,e.book_id FROM {chapter} e WHERE e.type='chapter' AND e.deleted_at IS NULL"
+        let access = PermissionApplicator::new(self.repo, self.viewer);
+        let mut q = QueryBuilder::new("SELECT e.*,b.slug AS book_slug,");
+        if self.api_visibility {
+            // The canonical child URL needs the book slug even for a hidden book.
+            // Expose the book summary only if the viewer can see the book itself.
+            q.push("CASE WHEN b.id IS NOT NULL");
+            access.restrict_book_sql(&mut q);
+            q.push(" THEN b.name END AS book_name,");
+        } else {
+            q.push("b.name AS book_name,");
+        }
+        q.push(format!(
+            " (SELECT visible_ch.name FROM (SELECT e.id,e.name,e.book_id FROM {chapter} e WHERE e.type='chapter' AND e.deleted_at IS NULL"
         ));
-        PermissionApplicator::new(self.repo, self.viewer).restrict_entity_sql(&mut q);
+        access.restrict_entity_sql(&mut q);
         q.push(") visible_ch WHERE visible_ch.id=e.chapter_id AND visible_ch.book_id=e.book_id) AS chapter_name,");
         q.push(match preview {
             Preview::Context => "COALESCE(p.text,c.description,'') AS body",
@@ -477,7 +511,11 @@ impl<'a> SearchRunner<'a> {
               WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
         ));
         let permissions = PermissionApplicator::new(self.repo, self.viewer);
-        permissions.restrict_navigation_sql(q);
+        if self.api_visibility {
+            permissions.restrict_entity_sql(q);
+        } else {
+            permissions.restrict_navigation_sql(q);
+        }
         permissions.restrict_drafts_sql(q);
     }
 

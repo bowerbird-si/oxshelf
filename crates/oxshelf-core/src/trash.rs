@@ -2,6 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
+    activity::{ActivityDetail, ActivityType},
     auth::UserContext,
     hooks::EntityEvent,
     models::{Entity, EntityKey, EntityType},
@@ -179,6 +180,22 @@ impl<'a> TrashCan<'a> {
 
     /// Restores a deletion and its descendants. Refuses when its parent is still trashed.
     pub async fn restore_from_deletion(&self, actor: &UserContext, id: u32) -> DomainResult<usize> {
+        self.restore(actor, id, false).await
+    }
+
+    /// Restores an API deletion, consuming its record even when the parent is still trashed.
+    ///
+    /// ```no_run
+    /// # async fn example(trash: oxshelf_core::trash::TrashCan<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let restored = trash.restore_api_deletion(actor, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn restore_api_deletion(&self, actor: &UserContext, id: u32) -> DomainResult<usize> {
+        self.restore(actor, id, true).await
+    }
+
+    async fn restore(&self, actor: &UserContext, id: u32, api: bool) -> DomainResult<usize> {
         actor.require(Permission::SettingsManage)?;
         let repo = self.0;
         let mut tx = repo.pool.begin().await?;
@@ -189,27 +206,64 @@ impl<'a> TrashCan<'a> {
             .ok_or(DomainError::NotFound)?;
         let key = deletion.key();
         let tree = self.tree(&mut tx, key).await?;
-        let root = tree
-            .iter()
-            .find(|row| row.key == key)
-            .ok_or(DomainError::NotFound)?;
-        if let Some(book) = root.book_id
-            && matches!(key.kind, EntityType::Page | EntityType::Chapter)
-        {
-            match repo
-                .lock_parent(&mut tx, book, root.chapter_id.filter(|id| *id != 0))
-                .await
-            {
-                Err(DomainError::NotFound) => {
-                    return Err(DomainError::Invalid(
-                        "restore the parent before restoring this entity",
-                    ));
+        let root = tree.iter().find(|row| row.key == key);
+        let event = if api {
+            let detail = Self::deletion_descriptor(&deletion, root);
+            let event = repo
+                .record_activity_with_ip(
+                    &mut tx,
+                    actor.id(),
+                    ActivityType::RECYCLE_BIN_RESTORE,
+                    ActivityDetail::Text(detail),
+                    None,
+                )
+                .await?;
+            let parent_trashed = match root.and_then(Self::parent_key) {
+                Some(parent) => {
+                    let entities = repo.prefix.table("entities");
+                    sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!(
+                        "SELECT deleted_at IS NOT NULL FROM {entities} WHERE id=? AND type=? FOR UPDATE"
+                    )))
+                    .bind(parent.id)
+                    .bind(parent.kind.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .unwrap_or(false)
                 }
-                other => {
-                    other?;
+                None => false,
+            };
+            if root.is_none() || parent_trashed {
+                let deletions = repo.prefix.table("deletions");
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {deletions} WHERE id=?")))
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                repo.notify_activity(&event).await;
+                return Ok(0);
+            }
+            Some(event)
+        } else {
+            let root = root.ok_or(DomainError::NotFound)?;
+            if let Some(book) = root.book_id
+                && matches!(key.kind, EntityType::Page | EntityType::Chapter)
+            {
+                match repo
+                    .lock_parent(&mut tx, book, root.chapter_id.filter(|id| *id != 0))
+                    .await
+                {
+                    Err(DomainError::NotFound) => {
+                        return Err(DomainError::Invalid(
+                            "restore the parent before restoring this entity",
+                        ));
+                    }
+                    other => {
+                        other?;
+                    }
                 }
             }
-        }
+            None
+        };
         let entities = repo.prefix.table("entities");
         for row in &tree {
             sqlx::query(AssertSqlSafe(format!(
@@ -224,14 +278,41 @@ impl<'a> TrashCan<'a> {
         JointPermissionBuilder(repo)
             .rebuild(&mut tx, Some(key), None)
             .await?;
-        repo.record_activity(&mut tx, actor.id(), "recycle_bin_restore", key, "")
-            .await?;
+        if event.is_none() {
+            repo.record_activity(&mut tx, actor.id(), ActivityType::RECYCLE_BIN_RESTORE, key, "")
+                .await?;
+        }
         for entity in tree.iter().filter(|row| row.deleted_at.is_some()) {
             repo.emit_entity_event(&mut tx, EntityEvent::Restored(entity.key))
                 .await?;
         }
         tx.commit().await?;
+        if let Some(event) = event {
+            repo.notify_activity(&event).await;
+        }
         Ok(tree.len())
+    }
+
+    fn parent_key(entity: &Entity) -> Option<EntityKey> {
+        if entity.key.kind == EntityType::Page
+            && let Some(chapter) = entity.chapter_id.filter(|id| *id != 0)
+        {
+            return Some(EntityKey::new(chapter, EntityType::Chapter));
+        }
+        entity.book_id.map(|book| EntityKey::new(book, EntityType::Book))
+    }
+
+    fn deletion_descriptor(deletion: &Deletion, entity: Option<&Entity>) -> String {
+        match entity {
+            Some(entity) => format!(
+                "Deletion ({}) for {} ({}) {}",
+                deletion.id,
+                entity.key.kind.as_str(),
+                entity.key.id,
+                entity.name,
+            ),
+            None => format!("Deletion ({})", deletion.id),
+        }
     }
 
     /// Permanently destroys one deletion and its dependent database rows.
@@ -243,8 +324,21 @@ impl<'a> TrashCan<'a> {
             .deletion_on(&mut tx, id)
             .await?
             .ok_or(DomainError::NotFound)?;
-        let count = self.destroy(&mut tx, &deletion).await?;
+        let mut tree = self.tree(&mut tx, deletion.key()).await?;
+        let root = tree.iter().find(|row| row.key == deletion.key());
+        let event = self
+            .0
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::RECYCLE_BIN_DESTROY,
+                ActivityDetail::Text(Self::deletion_descriptor(&deletion, root)),
+                None,
+            )
+            .await?;
+        let count = self.destroy(&mut tx, &deletion, &mut tree).await?;
         tx.commit().await?;
+        self.0.notify_activity(&event).await;
         Ok(count)
     }
 
@@ -261,7 +355,8 @@ impl<'a> TrashCan<'a> {
         .await?;
         let mut count = 0;
         for deletion in deletions {
-            count += self.destroy(&mut tx, &deletion).await?;
+            let mut tree = self.tree(&mut tx, deletion.key()).await?;
+            count += self.destroy(&mut tx, &deletion, &mut tree).await?;
         }
         tx.commit().await?;
         Ok(count)
@@ -329,9 +424,13 @@ impl<'a> TrashCan<'a> {
         q.build_query_as().fetch_all(db).await
     }
 
-    async fn destroy(&self, db: &mut MySqlConnection, deletion: &Deletion) -> DomainResult<usize> {
+    async fn destroy(
+        &self,
+        db: &mut MySqlConnection,
+        deletion: &Deletion,
+        tree: &mut Vec<Entity>,
+    ) -> DomainResult<usize> {
         let key = deletion.key();
-        let mut tree = self.tree(db, key).await?;
         if let Some(root) = tree.iter().find(|row| row.key == key) {
             if root.deleted_at.is_none() {
                 return Err(DomainError::Invalid("cannot permanently delete an active entity"));
@@ -344,11 +443,11 @@ impl<'a> TrashCan<'a> {
             EntityType::Chapter => 1,
             _ => 2,
         });
-        for row in &tree {
+        for row in tree.iter() {
             self.delete_rows(db, row).await?;
         }
         self.remove_deletions(db, key).await?;
-        for row in &tree {
+        for row in tree.iter() {
             self.0
                 .emit_entity_event(db, EntityEvent::PermanentlyDeleted(row.key))
                 .await?;

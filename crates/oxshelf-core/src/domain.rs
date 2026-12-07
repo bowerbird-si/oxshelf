@@ -31,6 +31,9 @@ pub enum DomainError {
     /// Rejected or unprocessable HTML.
     #[error("HTML purification failed")]
     Html(#[from] laravel_rust_purifier::PurifierError),
+    /// The initial account invitation could not be delivered.
+    #[error("invitation delivery failed")]
+    InviteDelivery,
     /// Password hashing could not be completed.
     #[error("password hashing failed")]
     Password,

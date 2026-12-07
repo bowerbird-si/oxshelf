@@ -90,10 +90,8 @@ pub(super) async fn dispatch(request: &mut ApiRequest<'_>) -> ApiResult<Option<R
                 let trash = TrashCan::new(repo);
                 let id = id(value)?;
                 if request.method == Method::PUT {
-                    Json(
-                        json!({"restore_count":trash.restore_from_deletion(actor,id).await.map_err(domain)?}),
-                    )
-                    .into_response()
+                    Json(json!({"restore_count":trash.restore_api_deletion(actor,id).await.map_err(domain)?}))
+                        .into_response()
                 } else {
                     Json(json!({"delete_count":trash.destroy_from_deletion(actor,id).await.map_err(domain)?}))
                         .into_response()
@@ -189,7 +187,6 @@ async fn search(request: &ApiRequest<'_>, container: Option<EntityKey>) -> ApiRe
     let repo = &request.app.repo;
     let actor = &request.actor;
     let scope = if let Some(key) = container {
-        repo.visible_entity(actor, key).await?.ok_or_else(not_found)?;
         match key.kind {
             EntityType::Book => SearchScope::Book(key.id),
             _ => SearchScope::Chapter(key.id),
@@ -198,7 +195,7 @@ async fn search(request: &ApiRequest<'_>, container: Option<EntityKey>) -> ApiRe
         SearchScope::All
     };
     let options = SearchOptions::parse(term.unwrap_or_default(), !actor.is_guest());
-    let runner = SearchRunner::new(repo, actor);
+    let runner = SearchRunner::for_api(repo, actor);
     let page = runner
         .run(
             &options,

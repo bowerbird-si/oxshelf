@@ -37,13 +37,13 @@ const VALUES: &[(&str, &str)] = fields![
     "shelf_count"
 ];
 const ROLES: &[(&str, &str)] = fields![
-    "id",
     "display_name",
     "description",
     "mfa_enforced",
     "external_auth_id",
     "created_at",
     "updated_at",
+    "id",
     "permissions_count",
     "users_count"
 ];
@@ -301,7 +301,7 @@ impl Repository {
         format!(
             "SELECT u.id,u.name,u.slug,u.email,u.external_auth_id,u.created_at,u.updated_at,
             (SELECT MAX(a.created_at) FROM {activities} a WHERE a.user_id=u.id) AS last_activity_at,
-            i.url AS avatar
+            i.path AS avatar_path
             FROM {users} u LEFT JOIN {images} i ON i.id=u.image_id AND i.type='user'"
         )
     }
@@ -547,7 +547,6 @@ impl Repository {
             "SELECT e.id,e.type,p.draft,p.template,t.name,t.value,t.`order` AS tag_order,
                 chapter.id AS visible_chapter_id,chapter.name AS chapter_name,chapter.slug AS chapter_slug
              FROM {entities} e LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
-             LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
              LEFT JOIN {tags} t ON t.entity_id=e.id AND t.entity_type=e.type
              LEFT JOIN (SELECT e.id,e.name,e.slug,e.book_id FROM {entities} e
                         WHERE e.type='chapter' AND e.deleted_at IS NULL"
@@ -557,7 +556,7 @@ impl Repository {
             ") chapter ON chapter.id=e.chapter_id AND chapter.book_id=e.book_id
             WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)",
         );
-        access.restrict_navigation_sql(&mut query);
+        access.restrict_entity_sql(&mut query);
         query.push(" AND (e.id,e.type) IN (");
         let mut pairs = query.separated(",");
         for key in keys {
@@ -630,10 +629,20 @@ fn tag(row: &MySqlRow, listing: AdminListing<'_>) -> sqlx::Result<Value> {
 fn user(row: &MySqlRow, config: &OxShelfConfig) -> sqlx::Result<Value> {
     let id: u32 = row.try_get("id")?;
     let slug: String = row.try_get("slug")?;
-    let avatar: Option<String> = row.try_get("avatar")?;
+    let avatar_path: Option<String> = row.try_get("avatar_path")?;
     let url = |segments: &[&str]| config.url(segments).ok().map(|url| url.to_string());
-    let avatar = avatar
-        .filter(|value| url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
+    let avatar = avatar_path
+        .as_deref()
+        .and_then(|path| {
+            let path = path.trim_start_matches('/');
+            let (directory, filename) = path.rsplit_once('/')?;
+            if !directory.starts_with("uploads/images/") || filename.is_empty() {
+                return None;
+            }
+            let mut segments: Vec<_> = directory.split('/').collect();
+            segments.extend(["thumbs-50-50", filename]);
+            url(&segments)
+        })
         .or_else(|| url(&["user_avatar.png"]));
     Ok(json!({
         "id":id,"name":row.try_get::<String,_>("name")?,"slug":slug,

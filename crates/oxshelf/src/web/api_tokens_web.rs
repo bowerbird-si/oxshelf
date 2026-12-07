@@ -9,6 +9,22 @@ use serde_json::{Value, json};
 
 pub(super) const SECRET_PREFIX: &str = "api-token-secret:";
 
+pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'static str> {
+    let allowed = match path {
+        [_, "create"] => matches!(*method, Method::GET | Method::HEAD | Method::POST)
+            .then_some(())
+            .ok_or("GET, HEAD, POST"),
+        [_, _] => matches!(*method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE)
+            .then_some(())
+            .ok_or("GET, HEAD, PUT, DELETE"),
+        [_, _, "delete"] => matches!(*method, Method::GET | Method::HEAD)
+            .then_some(())
+            .ok_or("GET, HEAD"),
+        _ => return None,
+    };
+    allowed.err()
+}
+
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     let (user_id, token_id, deleting) = match path {
         [user, "create"] => (parse(user)?, None, false),
@@ -90,7 +106,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 Err(error) => Err(error.into()),
             }
         }
-        (Some(token), _, &Method::DELETE) => {
+        (Some(token), false, &Method::DELETE) => {
             repo.delete(actor, user_id, token.id).await?;
             req.session.flash.remove(&format!("{SECRET_PREFIX}{}", token.id));
             Ok(req.redirect(&back))

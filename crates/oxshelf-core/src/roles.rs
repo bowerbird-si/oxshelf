@@ -2,6 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
+    activity::{ActivityDetail, ActivityType},
     api_admin::RolePatch,
     auth::UserContext,
     models::Role,
@@ -141,7 +142,18 @@ impl Repository {
         JointPermissionBuilder(self)
             .rebuild(&mut tx, None, Some(id))
             .await?;
+        let name = input.name.unwrap_or_default().trim();
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::ROLE_CREATE,
+                ActivityDetail::Text(format!("({id}) {name}")),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.notify_activity(&event).await;
         self.role(id).await?.ok_or(DomainError::NotFound)
     }
 
@@ -249,7 +261,22 @@ impl Repository {
                 .rebuild(&mut tx, None, Some(id))
                 .await?;
         }
+        let name = input
+            .name
+            .map(str::trim)
+            .or(role.display_name.as_deref())
+            .unwrap_or_default();
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::ROLE_UPDATE,
+                ActivityDetail::Text(format!("({id}) {name}")),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.notify_activity(&event).await;
         self.role(id).await?.ok_or(DomainError::NotFound)
     }
 
@@ -276,14 +303,14 @@ impl Repository {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let roles = self.prefix.table("roles");
-        let system: String = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT system_name FROM {roles} WHERE id=? FOR UPDATE"
+        let role: Role = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {roles} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(DomainError::NotFound)?;
-        if !system.is_empty() {
+        if !role.system_name.is_empty() {
             return Err(DomainError::Invalid("cannot delete a system role"));
         }
         if SettingsRepo(self)
@@ -323,7 +350,18 @@ impl Repository {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        let name = role.display_name.as_deref().unwrap_or_default();
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::ROLE_DELETE,
+                ActivityDetail::Text(format!("({id}) {name}")),
+                None,
+            )
+            .await?;
         tx.commit().await?;
+        self.notify_activity(&event).await;
         Ok(())
     }
 

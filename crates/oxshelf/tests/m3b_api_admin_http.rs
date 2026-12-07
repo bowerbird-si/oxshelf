@@ -12,7 +12,7 @@ use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
-    activity::{ActivityDetail, ActivityType},
+    activity::{ActivityDetail, ActivityEvent, ActivityFuture, ActivityListener, ActivityType},
     api_tokens::ApiTokenRepo,
     config::OxShelfConfig,
     entities::ContainerInput,
@@ -25,9 +25,17 @@ use oxshelf_core::{
     trash::TrashCan,
     users::UserInput,
 };
+use oxshelf_mail::{ArrayTransport, EmailMessage, MailError, MailTransport, SendFuture};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tower::ServiceExt;
 
 const BASE: &str = "https://example.test/wiki";
@@ -35,26 +43,74 @@ const CSRF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ADMIN_SESSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const OTHER_SESSION: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+#[derive(Clone)]
+struct AuditProbe {
+    repo: Repository,
+    received: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ActivityListener for AuditProbe {
+    fn on_activity<'a>(&'a self, event: &'a ActivityEvent) -> ActivityFuture<'a> {
+        Box::pin(async move {
+            assert!(
+                self.repo
+                    .activity(event.record.id)
+                    .await
+                    .is_ok_and(|row| row.is_some())
+            );
+            if let Ok(mut received) = self.received.lock() {
+                received.push((event.record.event.clone(), event.record.detail.clone()));
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct FailOnceMail {
+    attempted: AtomicBool,
+    delivered: ArrayTransport,
+}
+
+impl MailTransport for FailOnceMail {
+    fn send(&self, message: EmailMessage) -> SendFuture<'_> {
+        if self.attempted.swap(true, Ordering::Relaxed) {
+            self.delivered.send(message)
+        } else {
+            Box::pin(async { Err(MailError::Delivery) })
+        }
+    }
+}
+
 struct Harness {
     app: Router,
     repo: Repository,
     auth: String,
     dir: tempfile::TempDir,
+    audit: AuditProbe,
 }
 
 impl Harness {
     async fn new(fixture: &Fixture) -> Result<Self> {
+        Self::with_mail(fixture, Box::new(ArrayTransport::default())).await
+    }
+
+    async fn with_mail(fixture: &Fixture, mail: Box<dyn MailTransport>) -> Result<Self> {
         let config = OxShelfConfig::from_pairs([
             ("APP_URL", BASE),
             ("MAIL_DRIVER", "array"),
             ("CACHE_DRIVER", "array"),
             ("BCRYPT_ROUNDS", "4"),
         ])?;
+        let audit = AuditProbe {
+            repo: fixture.repo.clone(),
+            received: Arc::default(),
+        };
         let repo = fixture
             .repo
             .clone()
             .with_auth_options(&config)
-            .with_domain_hook(SearchIndex);
+            .with_domain_hook(SearchIndex)
+            .with_activity_listener(audit.clone());
         let users = fixture.table("users");
         sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET password=? WHERE id=1")))
             .bind(bcrypt::hash("fixture session password", 4)?)
@@ -64,11 +120,40 @@ impl Harness {
         let dir = tempfile::tempdir()?;
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        services.mail = mail;
         services.sessions = Box::new(FileSessions::new(dir.path(), Duration::from_secs(3600)));
         let app = web_router(WebApp::new(config, repo.clone(), services, root)?);
-        let harness = Self { app, repo, auth, dir };
+        let harness = Self {
+            app,
+            repo,
+            auth,
+            dir,
+            audit,
+        };
         harness.session(ADMIN_SESSION, 1).await?;
         Ok(harness)
+    }
+
+    async fn assert_audit(&self, kind: &str, detail: String) -> Result {
+        let path = format!("/api/audit-log?filter[type]={kind}");
+        let audit = self.api(Method::GET, &path, None, 200).await?;
+        let rows = audit["data"].as_array().ok_or("missing audit entries")?;
+        assert!(
+            rows.iter().any(|row| row["detail"] == detail
+                && row["type"] == kind
+                && row["loggable_id"].is_null()
+                && row["loggable_type"].is_null()
+                && row["user_id"] == 1),
+            "missing {kind} with detail {detail}: {rows:?}"
+        );
+        assert!(
+            self.audit
+                .received
+                .lock()
+                .map_err(|_| "audit probe poisoned")?
+                .contains(&(kind.to_owned(), detail))
+        );
+        Ok(())
     }
 
     async fn session(&self, session: &str, user: u32) -> Result {
@@ -122,6 +207,7 @@ impl Harness {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/wiki{path}"))
+            .header("x-csrf-token", CSRF)
             .header(header::COOKIE, format!("oxshelf_session={session}"));
         let body = if let Some(form) = form {
             request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
@@ -223,17 +309,21 @@ async fn roles_and_users_list_validate_and_apply_partial_changes() -> Result {
         })),200).await?;
         let role_id = role["id"].as_u64().ok_or("missing role id")?;
         let role_path = format!("/api/roles/{role_id}");
+        h.assert_audit("role_create", format!("({role_id}) Contributors"))
+            .await?;
         assert_eq!(role["permissions"], json!(["book-view-all", "page-view-all"]));
         let updated = h
             .api(
                 Method::PUT,
                 &role_path,
-                Some(json!({"description":"revised"})),
+                Some(json!({"description":"revised","display_name":"Contributor Team"})),
                 200,
             )
             .await?;
         assert_eq!(updated["permissions"], role["permissions"]);
         assert_eq!(updated["external_auth_id"], "team-edit");
+        h.assert_audit("role_update", format!("({role_id}) Contributor Team"))
+            .await?;
 
         let user = h
             .api(
@@ -248,6 +338,8 @@ async fn roles_and_users_list_validate_and_apply_partial_changes() -> Result {
             .await?;
         let user_id = u32::try_from(user["id"].as_u64().ok_or("missing user id")?)?;
         let user_path = format!("/api/users/{user_id}");
+        h.assert_audit("user_create", format!("({user_id}) Contributor"))
+            .await?;
         assert_eq!(user["profile_url"], format!("{BASE}/user/contributor"));
         assert_eq!(user["edit_url"], format!("{BASE}/settings/users/{user_id}"));
         assert_eq!(user["roles"][0]["id"], role_id);
@@ -268,6 +360,8 @@ async fn roles_and_users_list_validate_and_apply_partial_changes() -> Result {
             .await?;
         assert_eq!(updated["email"], "contributor@example.test");
         assert_eq!(updated["roles"], user["roles"]);
+        h.assert_audit("user_update", format!("({user_id}) Handbook Editor"))
+            .await?;
         let duplicate = h
             .api(
                 Method::POST,
@@ -340,7 +434,11 @@ async fn roles_and_users_list_validate_and_apply_partial_changes() -> Result {
             204,
         )
         .await?;
+        h.assert_audit("user_delete", format!("({user_id}) Handbook Editor"))
+            .await?;
         h.api(Method::DELETE, &role_path, None, 204).await?;
+        h.assert_audit("role_delete", format!("({role_id}) Contributor Team"))
+            .await?;
         h.api(Method::GET, &role_path, None, 404).await?;
         let method = h
             .api_as(&h.auth, Method::PATCH, "/api/users", Some(json!({})))
@@ -410,6 +508,112 @@ async fn roles_and_users_list_validate_and_apply_partial_changes() -> Result {
 }
 
 #[tokio::test]
+async fn role_listing_defaults_to_display_name_across_pages() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        for name in ["Team Zulu", "Team Alpha"] {
+            h.api(
+                Method::POST,
+                "/api/roles",
+                Some(json!({"display_name":name})),
+                200,
+            )
+            .await?;
+        }
+        for (offset, name) in [(0, "Team Alpha"), (1, "Team Zulu")] {
+            let path = format!("/api/roles?filter[display_name:like]=Team%20%25&count=1&offset={offset}");
+            let page = h.api(Method::GET, &path, None, 200).await?;
+            assert_eq!(page["total"], 2);
+            assert_eq!(page["data"].as_array().map(Vec::len), Some(1));
+            assert_eq!(page["data"][0]["display_name"], name);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn user_invitation_delivery_failure_rolls_back_and_can_be_retried() -> Result {
+    live(|f| async move {
+        let h = Harness::with_mail(&f, Box::new(FailOnceMail::default())).await?;
+        let data = json!({"name":"Invite Retry","email":"retry@example.test","send_invite":true});
+        h.api(Method::POST, "/api/users", Some(data.clone()), 500).await?;
+        let users = h
+            .api(
+                Method::GET,
+                "/api/users?filter[email]=retry%40example.test",
+                None,
+                200,
+            )
+            .await?;
+        assert_eq!(users, json!({"data":[],"total":0}));
+        let invites = f.table("user_invites");
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {invites}")))
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(count, 0);
+        let audit = h
+            .api(Method::GET, "/api/audit-log?filter[type]=user_create", None, 200)
+            .await?;
+        assert_eq!(audit, json!({"data":[],"total":0}));
+        assert!(
+            h.audit
+                .received
+                .lock()
+                .map_err(|_| "audit probe poisoned")?
+                .iter()
+                .all(|(event, _)| event != ActivityType::USER_CREATE)
+        );
+
+        let retry = h.api(Method::POST, "/api/users", Some(data), 200).await?;
+        let id = u32::try_from(retry["id"].as_u64().ok_or("missing user id")?)?;
+        let user = h.repo.user(id).await?.ok_or("missing retry user")?;
+        assert!(h.repo.invitation_pending(&user).await?);
+        h.assert_audit("user_create", format!("({id}) Invite Retry"))
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn user_list_and_detail_use_mounted_avatar_thumbnails() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let (id, _) = h.user("AvatarReader", &[]).await?;
+        let path = format!("/api/users/{id}");
+        let default = h.api(Method::GET, &path, None, 200).await?;
+        assert_eq!(default["avatar_url"], format!("{BASE}/user_avatar.png"));
+
+        let images = f.table("images");
+        let avatar = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {images}(name,path,url,type) VALUES ('Portrait',?,?,'user')"
+        )))
+        .bind("/uploads/images/user/2026-12/portrait.jpg")
+        .bind("https://old.example.test/uploads/images/user/2026-12/portrait.jpg")
+        .execute(&f.pool)
+        .await?
+        .last_insert_id();
+        let users = f.table("users");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
+            .bind(avatar)
+            .bind(id)
+            .execute(&f.pool)
+            .await?;
+        let expected = format!("{BASE}/uploads/images/user/2026-12/thumbs-50-50/portrait.jpg");
+        let user = h.api(Method::GET, &path, None, 200).await?;
+        assert_eq!(user["avatar_url"], expected);
+        let users = h
+            .api(Method::GET, &format!("/api/users?filter[id]={id}"), None, 200)
+            .await?;
+        assert_eq!(users["total"], 1);
+        assert_eq!(users["data"][0]["avatar_url"], expected);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn search_and_tag_aggregates_enforce_visibility_and_scope() -> Result {
     live(|f| async move {
         let h = Harness::new(&f).await?;
@@ -461,6 +665,41 @@ async fn search_and_tag_aggregates_enforce_visibility_and_scope() -> Result {
         assert_eq!(values["data"][0]["value"],"public");
         assert_eq!(values["total"],1);
         assert_eq!(search("/api/tags/values-for-name").await?.status(),422);
+
+        let restrictions = |view| Some(json!({"role_permissions":[
+            {"role_id":role,"view":view,"create":false,"update":false,"delete":false}
+        ]}));
+        for key in [book.key, chapter.key] {
+            let path = format!("/api/content-permissions/{}/{}", key.kind.as_str(), key.id);
+            h.api(Method::PUT, &path, restrictions(false), 200).await?;
+        }
+        for (kind, id) in [("book",book.key.id),("chapter",chapter.key.id),("book",999_999),("chapter",999_999)] {
+            let path = format!("/api/search/{kind}/{id}?query=Needle");
+            let body = api_json(h.api_as(&reader_auth,Method::GET,&path,None).await?,200,&path).await?;
+            assert_eq!(body, json!({"data":[],"total":0}), "{path}");
+        }
+        let path = format!("/api/content-permissions/page/{}", page.key.id);
+        h.api(Method::PUT, &path, restrictions(true), 200).await?;
+        for path in [
+            "/api/search?query=Needle".to_owned(),
+            format!("/api/search/book/{}?query=Needle", book.key.id),
+            format!("/api/search/chapter/{}?query=Needle", chapter.key.id)
+        ] {
+            let body = api_json(h.api_as(&reader_auth,Method::GET,&path,None).await?,200,&path).await?;
+            assert_eq!(body["total"], 1);
+            assert_eq!(body["data"][0]["id"], page.key.id);
+            assert_eq!(body["data"][0]["type"], "page");
+            assert!(body["data"][0].get("book").is_none());
+            assert!(body["data"][0].get("chapter").is_none());
+            assert_eq!(body["data"][0]["url"], format!("{BASE}/books/field-manual/page/needle-page"));
+        }
+        let path = format!("/api/content-permissions/chapter/{}", chapter.key.id);
+        h.api(Method::PUT, &path, restrictions(true), 200).await?;
+        let results = api_json(search("/api/search?query=%22Needle%20Chapter%22").await?,200,"chapter search").await?;
+        assert_eq!(results["total"], 1);
+        assert_eq!(results["data"][0]["id"], chapter.key.id);
+        assert_eq!(results["data"][0]["type"], "chapter");
+        assert!(results["data"][0].get("book").is_none());
         Ok(())
     }).await
 }
@@ -501,12 +740,23 @@ async fn content_permissions_and_recycle_bin_keep_domain_guards() -> Result {
         assert_eq!(list["data"][0]["deletable"]["parent"]["name"],"Retention");
         let result = h.api(Method::PUT,&format!("/api/recycle-bin/{deletion}"),None,200).await?;
         assert_eq!(result,json!({"restore_count":1}));
+        let page_deletion = trash.soft_destroy_page(&admin,page.key.id).await?;
         let deletion = trash.soft_destroy_book(&admin,book.key.id).await?;
+        let result = h.api(Method::PUT,&format!("/api/recycle-bin/{page_deletion}"),None,200).await?;
+        assert_eq!(result,json!({"restore_count":0}));
+        let entities = f.table("entities");
+        let trashed: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT deleted_at IS NOT NULL FROM {entities} WHERE id=? AND type='page'"
+        ))).bind(page.key.id).fetch_one(&f.pool).await?;
+        assert!(trashed);
         let list = h.api(Method::GET,"/api/recycle-bin",None,200).await?;
+        assert_eq!(list["total"],1);
+        assert_eq!(list["data"][0]["id"],deletion);
         assert_eq!(list["data"][0]["deletable"]["pages_count"],1);
         assert_eq!(list["data"][0]["deletable"]["chapters_count"],0);
         let result = h.api(Method::DELETE,&format!("/api/recycle-bin/{deletion}"),None,200).await?;
         assert_eq!(result,json!({"delete_count":2}));
+        h.assert_audit("recycle_bin_destroy", format!("Deletion ({deletion}) for book ({}) Retention",book.key.id)).await?;
 
         let mut tx = f.pool.begin().await?;
         h.repo.record_activity_with_ip(&mut tx,1,ActivityType::AUTH_LOGIN,ActivityDetail::Text("Log in".into()),Some("203.0.113.0")).await?;
@@ -545,23 +795,23 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
         ] {
             assert!(page.contains(text), "docs missing {text}");
         }
-        for ext in ["html", "json"] {
-            let download = h
-                .web(
-                    ADMIN_SESSION,
-                    Method::GET,
-                    &format!("/api/docs/download?format={ext}"),
-                    None,
-                )
-                .await?;
+        for path in ["/api", "/api/docs", "/api/docs/download"] {
+            let response = h.web(ADMIN_SESSION, Method::POST, path, None).await?;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
+        }
+        for (ext, path) in [
+            ("html", "/api/docs/download"),
+            ("json", "/api/docs/download?format=json"),
+        ] {
+            let download = h.web(ADMIN_SESSION, Method::GET, path, None).await?;
             assert_eq!(
                 download.headers()[header::CONTENT_TYPE],
                 "application/octet-stream"
             );
-            assert!(
-                download.headers()[header::CONTENT_DISPOSITION]
-                    .to_str()?
-                    .contains(&format!("-api-docs.{ext}"))
+            assert_eq!(
+                download.headers()[header::CONTENT_DISPOSITION],
+                format!("attachment; filename*=UTF-8''oxshelf-api-docs.{ext}")
             );
             let body = html(download).await?;
             assert!(body.contains("Getting Started"));
@@ -677,19 +927,26 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
         )
         .await?;
         assert!(confirm.contains("Edited Token"));
-        for path in [&location, &format!("{location}/delete")] {
-            let response = h
-                .web(ADMIN_SESSION, Method::POST, path, Some("_method=delete"))
-                .await?;
-            if path == &location {
-                assert_eq!(
-                    response.headers()[header::LOCATION],
-                    "/wiki/my-account/auth#api_tokens"
-                );
-            } else {
-                assert_eq!(response.status(), 404);
-            }
+        let confirmation = format!("{location}/delete");
+        for (method, path, allow) in [
+            (Method::DELETE, confirmation.as_str(), "GET, HEAD"),
+            (Method::POST, location.as_str(), "GET, HEAD, PUT, DELETE"),
+            (Method::DELETE, "/api-tokens/1/create", "GET, HEAD, POST"),
+        ] {
+            let response = h.web(ADMIN_SESSION, method, path, None).await?;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(response.headers()[header::ALLOW], allow);
         }
+        let response = h.web(ADMIN_SESSION, Method::DELETE, &location, None).await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/wiki/my-account/auth#api_tokens"
+        );
+        assert_eq!(
+            h.web(ADMIN_SESSION, Method::GET, &location, None).await?.status(),
+            404
+        );
         Ok(())
     })
     .await
