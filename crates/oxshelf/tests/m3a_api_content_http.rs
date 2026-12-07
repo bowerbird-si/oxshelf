@@ -852,7 +852,7 @@ async fn permissions_validation_wrong_methods_and_drafts() -> Result {
         assert_eq!(error["error"]["code"], 405);
         app.json(
             Method::GET,
-            &format!("{path}/export/html"),
+            &format!("{path}/export/unknown"),
             Value::Null,
             NOT_FOUND,
         )
