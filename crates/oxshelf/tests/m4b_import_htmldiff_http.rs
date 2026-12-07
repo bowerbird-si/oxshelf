@@ -952,8 +952,8 @@ async fn localized_zip_validation_reports_both_overlong_display_names() -> Resul
         let app = App::new(&f).await?;
         let png = laravel_rust_image::Image::create(6, 6)?.to_png()?.into_bytes();
         let data = json!({"page":{"name":"Page","id":"bad","tags":"not an array",
-            "attachments":[{"name":"a".repeat(192),"link":"https://example.test/"}],
-            "images":[{"name":"é".repeat(192),"type":"gallery","file":"photo.png"}]}});
+            "attachments":[{"name":format!("{} ", "a".repeat(191)),"link":"https://example.test/"}],
+            "images":[{"name":format!(" {} ", "é".repeat(190)),"type":"gallery","file":"photo.png"}]}});
         let bytes = archive(&data, &[("files/photo.png", &png)])?;
         let response = app.upload(&app.admin, "/api/imports", &bytes).await?;
         let payload: Value =
@@ -1015,6 +1015,77 @@ async fn preview_preserves_bookstack_tie_order_and_long_cover_name_imports() -> 
         .await?;
         assert_eq!(name, format!("{}.png", "é".repeat(187)));
         assert_eq!(name.chars().count(), 191);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn public_guest_session_api_import_denial_flashes_error() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let settings = f.table("settings");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {settings} (setting_key, value, type) VALUES ('app-public', 'true', 'string') \
+             ON DUPLICATE KEY UPDATE value = 'true', type = 'string'"
+        )))
+        .execute(&f.pool)
+        .await?;
+        let roles = f.table("roles");
+        let perms = f.table("role_permissions");
+        let joins = f.table("permission_role");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT IGNORE INTO {joins} (permission_id, role_id) \
+             SELECT p.id, r.id FROM {perms} p CROSS JOIN {roles} r \
+             WHERE p.name = 'access-api' AND r.system_name = 'public'"
+        )))
+        .execute(&f.pool)
+        .await?;
+        let landing = app
+            .router
+            .clone()
+            .oneshot(Request::builder().uri("/wiki/").body(Body::empty())?)
+            .await?;
+        assert_eq!(landing.status(), StatusCode::OK);
+        let guest_cookie = landing
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|raw| {
+                raw.split(';')
+                    .next()
+                    .filter(|pair| pair.starts_with("bookstack_session="))
+            })
+            .ok_or("missing guest session cookie")?
+            .to_owned();
+        let denied = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/wiki/api/imports")
+                    .header(header::COOKIE, &guest_cookie)
+                    .header(header::ACCEPT, "text/html")
+                    .header(header::ACCEPT_LANGUAGE, "fr")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(denied.status(), StatusCode::FOUND);
+        assert_eq!(denied.headers()[header::LOCATION], "/wiki/");
+        let redirected = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/wiki/")
+                    .header(header::COOKIE, &guest_cookie)
+                    .header(header::ACCEPT_LANGUAGE, "fr")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let html = String::from_utf8(body(redirected, "guest-home", StatusCode::OK).await?)?;
+        assert!(html.contains("les droits pour accéder à cette page."), "{html}");
         Ok(())
     })
     .await

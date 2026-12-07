@@ -240,22 +240,39 @@ pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) ->
     };
     if quota.retry_after.is_none()
         && refresh
-        && !actor.is_guest()
         && !actor.has(Permission::ContentImport)
         && imports::matches_path(path)
         && !super::m4a_exports::wants_json(&parts.headers)
         && let Some(id) = id
     {
-        use oxshelf_lang::Translator;
-        if let Ok(locale) = super::m4a_exports::actor_locale(app, &actor).await {
-            let message = app
-                .services
-                .translations
-                .translate("errors.permission", &[], Some(&locale));
-            let _guard = app.session_io.read().await;
-            if let Ok(Some(bytes)) = app.services.sessions.read(id)
-                && let Ok(mut session) = serde_json::from_slice::<Session>(&bytes)
-            {
+        use oxshelf_lang::{LocaleManager, Translator};
+        let _guard = app.session_io.read().await;
+        if let Ok(Some(bytes)) = app.services.sessions.read(id)
+            && let Ok(mut session) = serde_json::from_slice::<Session>(&bytes)
+        {
+            let locale = if actor.is_guest() {
+                let accepted = parts
+                    .headers
+                    .get_all(header::ACCEPT_LANGUAGE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Ok(LocaleManager::resolve_for_guest_with_session(
+                    Some(&accepted),
+                    app.config.auto_lang_public(),
+                    session.preferences.get("language").and_then(Value::as_str),
+                    app.config.get("APP_LANG").unwrap_or("en"),
+                )
+                .to_owned())
+            } else {
+                super::m4a_exports::actor_locale(app, &actor).await
+            };
+            if let Ok(locale) = locale {
+                let message = app
+                    .services
+                    .translations
+                    .translate("errors.permission", &[], Some(&locale));
                 session
                     .flash
                     .insert("error".into(), serde_json::Value::String(message));

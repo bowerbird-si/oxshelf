@@ -255,9 +255,10 @@ impl Validator<'_> {
             self.fail(&format!("{key}.name"), "validation.required");
         }
         if matches!(kind, "book" | "chapter" | "page" | "image" | "attachment")
-            && value["name"]
-                .as_str()
-                .is_some_and(|name| crate::entities::validate_name(name).is_err() && !name.trim().is_empty())
+            && value["name"].as_str().is_some_and(|name| {
+                !name.trim().is_empty()
+                    && (name.chars().count() > 191 || crate::entities::validate_name(name).is_err())
+            })
         {
             self.fail(&format!("{key}.name"), "validation.max.string");
         }
