@@ -76,13 +76,17 @@ fn emit(node: roxmltree::Node<'_, '_>, out: &mut String, depth: u8) -> std::fmt:
     if depth == 0 {
         write!(out, " xmlns=\"{NS}\"")?;
     }
+    if name == "use" {
+        let href = node
+            .attribute("href")
+            .or_else(|| node.attribute(("http://www.w3.org/1999/xlink", "href")));
+        if let Some(href) = href.filter(|value| local_id(value)) {
+            write!(out, " href=\"{}\"", crate::markdown::escape(href))?;
+        }
+    }
     for attr in node.attributes() {
         let v = attr.value();
         let k = attr.name();
-        if k == "href" && name == "use" && local_id(v) {
-            write!(out, " href=\"{}\"", crate::markdown::escape(v))?;
-            continue;
-        }
         if attr.namespace().is_some() {
             continue;
         }
@@ -183,6 +187,23 @@ fn passive_paint(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn use_prefers_unqualified_href_and_emits_it_once() -> Result<(), Box<dyn std::error::Error>> {
+        let source = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><defs><rect id="shape"/></defs><use href="#shape" xlink:href="#shape"/><use href="#shape" xlink:href="#other"/><use xlink:href="#shape"/></svg>"##;
+        let clean = String::from_utf8(sanitize(source).ok_or("SVG missing")?)?;
+        let doc = roxmltree::Document::parse(&clean)?;
+        let uses: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "use")))
+            .collect();
+        assert_eq!(uses.len(), 3);
+        for node in uses {
+            assert_eq!(node.attribute("href"), Some("#shape"));
+            assert_eq!(node.attributes().len(), 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn keeps_geometry_without_active_or_external_content() -> Result<(), Box<dyn std::error::Error>> {

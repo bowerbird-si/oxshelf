@@ -127,7 +127,7 @@ pub enum ByteRange {
     Full,
     /// Send the inclusive first and last byte offsets.
     Partial(u64, u64),
-    /// The range was syntactically valid but did not overlap the file.
+    /// The range was inverted or did not overlap the file.
     Unsatisfiable,
 }
 
@@ -194,11 +194,11 @@ pub fn select_range(
         let Some(end) = decimal(last) else {
             return ByteRange::Full;
         };
-        // Compare decimal strings as well, so huge but reversed numbers are invalid.
+        // Compare decimal strings as well, even when either offset saturates.
         let first = first.trim_start_matches('0');
         let last = last.trim_start_matches('0');
         if (last.len(), last) < (first.len(), first) {
-            return ByteRange::Full;
+            return ByteRange::Unsatisfiable;
         }
         end
     };
@@ -248,7 +248,7 @@ mod tests {
             ("bytes=-18", None, ByteRange::Partial(0, 7)),
             ("bytes=2-99999999999999999999999", None, ByteRange::Partial(2, 7)),
             ("bytes=99999999999999999999999-", None, ByteRange::Unsatisfiable),
-            ("bytes=4-2", None, ByteRange::Full),
+            ("bytes=4-2", None, ByteRange::Unsatisfiable),
             ("bytes=2-4,6-7", None, ByteRange::Full),
             ("words=2-4", None, ByteRange::Full),
         ] {

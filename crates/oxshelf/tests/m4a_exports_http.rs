@@ -1031,19 +1031,41 @@ async fn web_permissions_ranges_and_shared_limits() -> Result {
                 builder.header(header::COOKIE, &app.admin.cookie)
             }
         };
-        let denied = app
+        for accept in [
+            "application/json",
+            "application/json-seq",
+            "application/json-patch+json",
+        ] {
+            let denied = app
+                .router
+                .clone()
+                .oneshot(
+                    request(path, Method::GET)
+                        .header(header::COOKIE, &reader.cookie)
+                        .header(header::ACCEPT, accept)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body(denied, path, StatusCode::FORBIDDEN).await?)?,
+                json!({"error": PERMISSION_JSON}),
+                "{accept}"
+            );
+        }
+        let cookie_head = app
             .router
             .clone()
             .oneshot(
-                request(path, Method::GET)
-                    .header(header::COOKIE, &reader.cookie)
-                    .header(header::ACCEPT, "application/json")
+                request(&api, Method::HEAD)
+                    .header(header::COOKIE, &app.admin.cookie)
+                    .header(header::AUTHORIZATION, &app.admin.token)
                     .body(Body::empty())?,
             )
             .await?;
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body(denied, path, StatusCode::FORBIDDEN).await?)?,
-            json!({"error": PERMISSION_JSON})
+        assert!(
+            body(cookie_head, &api, StatusCode::UNAUTHORIZED)
+                .await?
+                .is_empty()
         );
         let denied = app
             .router
@@ -1087,25 +1109,30 @@ async fn web_permissions_ranges_and_shared_limits() -> Result {
                 body(partial, zip_path, StatusCode::PARTIAL_CONTENT).await?,
                 &data[..4]
             );
-            let invalid = app
-                .router
-                .clone()
-                .oneshot(
-                    headers(zip_path, Method::GET)
-                        .header(header::RANGE, "bytes=10000000-")
-                        .body(Body::empty())?,
-                )
-                .await?;
-            assert!(
-                invalid.headers()[header::CONTENT_RANGE]
-                    .to_str()?
-                    .starts_with("bytes */")
-            );
-            assert!(
-                body(invalid, zip_path, StatusCode::RANGE_NOT_SATISFIABLE)
-                    .await?
-                    .is_empty()
-            );
+            for range in ["bytes=10000000-", "bytes=8-4"] {
+                let invalid = app
+                    .router
+                    .clone()
+                    .oneshot(
+                        headers(zip_path, Method::GET)
+                            .header(header::RANGE, range)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                let content_range = invalid.headers()[header::CONTENT_RANGE].to_str()?;
+                assert!(
+                    content_range
+                        .strip_prefix("bytes */")
+                        .and_then(|len| len.parse::<u64>().ok())
+                        .is_some_and(|len| len > 8),
+                    "{range}: {content_range}"
+                );
+                assert!(
+                    body(invalid, zip_path, StatusCode::RANGE_NOT_SATISFIABLE)
+                        .await?
+                        .is_empty()
+                );
+            }
             let head = app
                 .router
                 .clone()
@@ -1120,7 +1147,7 @@ async fn web_permissions_ranges_and_shared_limits() -> Result {
             assert!(body(head, zip_path, StatusCode::OK).await?.is_empty());
         }
 
-        // Four ZIP requests above consumed the same signed-in budget as other web formats.
+        // Five ZIP requests above consumed the same signed-in budget as other web formats.
         let routes = [
             "/books/limits/export/html",
             "/books/limits/chapter/chapter/export/plaintext",
@@ -1128,7 +1155,7 @@ async fn web_permissions_ranges_and_shared_limits() -> Result {
             "/books/limits/export/markdown",
             "/books/limits/export/zip",
         ];
-        for i in 0..6 {
+        for i in 0..5 {
             app.get(&app.admin, routes[i % routes.len()], StatusCode::OK)
                 .await?;
         }

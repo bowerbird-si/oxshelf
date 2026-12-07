@@ -214,14 +214,7 @@ pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) ->
         None
     };
     let authentication = match session_cookie {
-        Some(_) => {
-            let method = if parts.method == Method::HEAD && exports::is_zip_path(path) {
-                &Method::GET
-            } else {
-                &parts.method
-            };
-            authenticate_session(app, method, id).await
-        }
+        Some(_) => authenticate_session(app, &parts.method, id, exports::is_zip_path(path)).await,
         None => authenticate_token(app, &parts).await.map(|actor| (actor, false)),
     };
     let (actor, refresh) = match authentication {
@@ -279,6 +272,7 @@ async fn authenticate_session(
     app: &WebApp,
     method: &Method,
     id: Option<&str>,
+    zip_export: bool,
 ) -> ApiResult<(UserContext, bool)> {
     let existing = id
         .map(|id| app.services.sessions.read(id))
@@ -303,7 +297,12 @@ async fn authenticate_session(
         return Err(ApiAuthError::NoPermission.into());
     }
     if *method != Method::GET {
-        return Err(ApiAuthError::CookieGetOnly.into());
+        let mut error = ApiError::from(ApiAuthError::CookieGetOnly);
+        // ZIP HEAD requires a token, without changing cookie-method errors on other routes.
+        if *method == Method::HEAD && zip_export {
+            error.status = StatusCode::UNAUTHORIZED;
+        }
+        return Err(error);
     }
     Ok((actor, refresh))
 }

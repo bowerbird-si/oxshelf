@@ -506,11 +506,54 @@ pub(super) fn description_html(data: &crate::models::ContainerData) -> DomainRes
             crate::markdown::escape(&data.description).replace('\n', "<br />\n")
         ))
     };
-    let (_, mut clean) = crate::entities::ContentOptions::default().prepare(&source)?;
-    if !php_truthy(Document::fragment(clean.as_str()).text().trim_matches(PHP_TRIM)) {
-        clean = "<p></p>".into();
+    if !php_truthy(strip_description_tags(&source).trim_matches(PHP_TRIM)) {
+        return Ok("<p></p>".into());
     }
+    let (_, clean) = crate::entities::ContentOptions::default().prepare(&source)?;
     Ok(clean)
+}
+
+// The PHP presence check strips markup but does not expand character references.
+// This is not a sanitizer: descriptions are still purified before rendering.
+fn strip_description_tags(mut source: &str) -> String {
+    let mut text = String::new();
+    while let Some(open) = source.find('<') {
+        text.push_str(&source[..open]);
+        source = &source[open + 1..];
+        if source.as_bytes().first().is_none_or(u8::is_ascii_whitespace) {
+            text.push('<');
+            continue;
+        }
+        if let Some(comment) = source.strip_prefix("!--") {
+            source = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let mut quote = None;
+        let mut depth = 1usize;
+        let end = source.bytes().enumerate().find_map(|(i, byte)| {
+            if let Some(active) = quote {
+                if active == byte {
+                    quote = None;
+                }
+            } else {
+                match byte {
+                    b'\'' | b'"' => quote = Some(byte),
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        });
+        source = end.map_or("", |i| &source[i + 1..]);
+    }
+    text.push_str(source);
+    text
 }
 
 fn container_view(entity: &Entity, description: &str) -> Value {
@@ -596,6 +639,29 @@ fn inline_text_tag(tag: &str) -> bool {
 mod tests {
     use super::*;
     use crate::models::ContainerData;
+
+    #[test]
+    fn description_emptiness_is_checked_before_entity_decoding() -> DomainResult<()> {
+        let mut data = ContainerData {
+            description: String::new(),
+            description_html: r#"<p title=">">&#48;</p>"#.into(),
+            default_template_id: None,
+            image_id: None,
+            sort_rule_id: None,
+        };
+        let filtered = description_html(&data)?;
+        assert_eq!(Document::fragment(filtered.as_str()).text().as_ref(), "0");
+        for empty in [
+            "<p>0</p>",
+            "<p><br></p>",
+            "<p>   </p>",
+            "<!-- comment > ignored --><p></p>",
+        ] {
+            data.description_html = empty.into();
+            assert_eq!(description_html(&data)?, "<p></p>");
+        }
+        Ok(())
+    }
 
     #[test]
     fn legacy_descriptions_are_filtered_and_php_trim_preserves_nbsp() -> DomainResult<()> {

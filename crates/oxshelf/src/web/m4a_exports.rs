@@ -161,7 +161,7 @@ fn wants_json(headers: &HeaderMap) -> bool {
         })
         .is_some_and(|(mime, _)| {
             let mime = mime.to_ascii_lowercase();
-            mime.ends_with("/json") || mime.ends_with("+json")
+            mime.contains("/json") || mime.contains("+json")
         })
 }
 
