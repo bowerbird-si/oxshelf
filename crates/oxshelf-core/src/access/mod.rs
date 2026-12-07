@@ -2,6 +2,7 @@
 
 pub mod group_sync;
 pub mod mfa;
+pub mod oidc;
 pub mod social;
 
 use rand::distr::{Alphanumeric, SampleString};

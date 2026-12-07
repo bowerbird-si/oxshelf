@@ -44,6 +44,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(warning) = oxshelf::startup_mfa_warning(&config, &database).await {
         eprintln!("{warning}");
     }
+    for warning in oxshelf::startup_dump_warnings(&config) {
+        eprintln!("{warning}");
+    }
     let root = Path::new(".");
     let services = oxshelf::Services::load(&config, root)?;
     let address = config.get("OXSHELF_LISTEN").unwrap_or("127.0.0.1:8080");

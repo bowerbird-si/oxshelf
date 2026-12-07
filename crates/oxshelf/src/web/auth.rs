@@ -1,8 +1,10 @@
 use super::*;
 use oxshelf_core::{
-    access::{AccessError, LoginService},
+    access::{AccessError, CheckGuard, LoginService},
     auth::AccountToken,
+    config::AuthMethod,
 };
+use oxshelf_lang::Translator;
 use oxshelf_mail::MailConfig;
 
 use std::collections::{HashMap, VecDeque};
@@ -103,7 +105,8 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
     let get = matches!(req.method, Method::GET | Method::HEAD);
     let post = req.method == Method::POST;
     let repo = &req.app.repo;
-    let standard = req.app.config.get("AUTH_METHOD").unwrap_or("standard") == "standard";
+    let auth_method = req.app.config.auth_method();
+    let standard = auth_method == AuthMethod::Standard;
     let throttle = match path {
         ["login"] if post => Some("login"),
         ["register"] if post => Some("register"),
@@ -133,10 +136,29 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             if req.session.user_id.is_some() {
                 return Ok(req.redirect("/"));
             }
+            let prevent_auto_init = req.query.get("prevent_auto_init") == Some("true");
+            if !prevent_auto_init && LoginService::should_auto_initiate(&req.app.config) {
+                return req.render(
+                    "auth.login-initiate",
+                    json!({"auth_method": auth_method.as_str()}),
+                );
+            }
             req.render(
                 "auth.login",
-                json!({"auth_method":"standard","social_drivers":{}}),
+                json!({
+                    "auth_method": auth_method.as_str(),
+                    "social_drivers": social::active_drivers_map(req.app),
+                }),
             )
+        }
+        ["login"] if post && !CheckGuard::allows_password_login(auth_method) => {
+            let msg =
+                req.app
+                    .services
+                    .translations
+                    .translate("errors.permission", &[], Some(&req.ctx.locale));
+            req.flash("error", &msg);
+            Ok(req.redirect("/"))
         }
         ["login"] if post && standard => {
             if req.session.user_id.is_some() {
@@ -173,9 +195,24 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             }
         }
         ["logout"] if post => {
+            if !CheckGuard::allows_standard_logout(auth_method) {
+                let msg =
+                    req.app
+                        .services
+                        .translations
+                        .translate("errors.permission", &[], Some(&req.ctx.locale));
+                req.flash("error", &msg);
+                return Ok(req.redirect("/"));
+            }
             req.session = Session::default();
             req.sign_in(None);
-            Ok(req.redirect("/login"))
+            if LoginService::should_auto_initiate(&req.app.config) {
+                Ok(req.redirect("/login?prevent_auto_init=true"))
+            } else if auth_method == AuthMethod::Standard {
+                Ok(req.redirect("/login"))
+            } else {
+                Ok(req.redirect("/"))
+            }
         }
         ["register"] if (get || post) && standard => {
             if req.session.user_id.is_some() {
@@ -191,7 +228,10 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 return Err(forbidden());
             }
             if get {
-                return req.render("auth.register", json!({"social_drivers": {}}));
+                return req.render(
+                    "auth.register",
+                    json!({"social_drivers": social::active_drivers_map(req.app)}),
+                );
             }
             if !req.form.text("username").is_empty() {
                 return Err(forbidden());

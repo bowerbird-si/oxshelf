@@ -182,8 +182,23 @@ pub(super) fn finish_login_outcome(
     old_fp: &str,
     extra_flash: Option<(&str, String)>,
 ) -> Result<Response> {
+    finish_login_outcome_with_confirmation(req, outcome, old_fp, extra_flash, false)
+}
+
+pub(super) fn finish_login_outcome_with_confirmation(
+    req: &mut WebRequest<'_>,
+    outcome: LoginOutcome,
+    old_fp: &str,
+    extra_flash: Option<(&str, String)>,
+    confirmation_just_sent: bool,
+) -> Result<Response> {
+    let preserved_oidc_id_token = req.session.oidc_id_token.take();
     match outcome {
-        LoginOutcome::Authenticated { user, rotation, .. } => {
+        LoginOutcome::Authenticated {
+            user,
+            method,
+            rotation,
+        } => {
             let target = req
                 .session
                 .intended
@@ -204,6 +219,9 @@ pub(super) fn finish_login_outcome(
                 mfa.clear_verified();
             }
             req.session.mfa = mfa;
+            if method == "oidc" {
+                req.session.oidc_id_token = preserved_oidc_id_token;
+            }
             if let Some((kind, message)) = extra_flash {
                 req.flash(kind, &message);
             }
@@ -212,8 +230,8 @@ pub(super) fn finish_login_outcome(
         LoginOutcome::Stopped {
             user,
             reason,
+            pending,
             rotation,
-            ..
         } => {
             let preserved_intended = req.session.intended.take();
             let mut mfa = std::mem::take(&mut req.session.mfa);
@@ -229,6 +247,9 @@ pub(super) fn finish_login_outcome(
             mfa.rebind_fingerprint(user.id(), old_fp, &new_fp);
             req.session.mfa = mfa;
             req.session.intended = preserved_intended;
+            if pending.method == "oidc" {
+                req.session.oidc_id_token = preserved_oidc_id_token;
+            }
             match reason {
                 StoppedAuthReason::AwaitingEmailConfirmation => {
                     req.session.pending_email = Some(user.user().email.clone());
@@ -245,7 +266,11 @@ pub(super) fn finish_login_outcome(
                         )
                             .into_response());
                     }
-                    Ok(req.redirect("/register/confirm/awaiting"))
+                    if confirmation_just_sent {
+                        Ok(req.redirect("/register/confirm"))
+                    } else {
+                        Ok(req.redirect("/register/confirm/awaiting"))
+                    }
                 }
                 StoppedAuthReason::NeedsMfaSetup => Ok(req.redirect("/mfa/setup")),
                 StoppedAuthReason::NeedsMfaVerification => Ok(req.redirect("/mfa/verify")),

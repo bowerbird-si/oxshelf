@@ -19,6 +19,7 @@ axum.workspace = true
 base64 = "0.22"
 encoding_rs = "0.8"
 httpdate = "1"
+log = "0.4"
 multer = "=4.0.0-rc.1"
 percent-encoding = "2"
 rand = "0.10"
@@ -33,6 +34,8 @@ unicode-normalization = "0.1"
 laravel-rust.workspace = true
 laravel-rust-format-core = { version = "0.1.7", features = ["carbon-locale-all"] }
 laravel-rust-qrcode = { version = "0.1", default-features = false }
+laravel-rust-oidc-core.workspace = true
+laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }
@@ -52,6 +55,7 @@ sha2 = "0.11"
 laravel-rust-google2fa-core = "0.1"
 laravel-rust-image = "0.1"
 bcrypt = "0.19"
+ring = "0.17"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

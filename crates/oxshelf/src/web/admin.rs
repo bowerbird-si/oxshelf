@@ -1,7 +1,7 @@
 use super::wiki::{checked, number, preferred_list_options, preferred_sort};
 use super::*;
 use oxshelf_core::{
-    access::mfa::MfaValueRepo,
+    access::{mfa::MfaValueRepo, social::SocialAccountRepo},
     models::{Role, User},
     permissions::Permission,
     roles::RoleInput,
@@ -14,7 +14,7 @@ pub(super) fn user_view(user: &User, roles: &[Value]) -> Value {
     json!({"id":user.id,"name":user.name,"email":user.email,"slug":user.slug,
         "edit_url":format!("/settings/users/{}",user.id),"profile_url":format!("/user/{slug}"),
         "avatar_url":"/user_avatar.png","system_name":user.system_name,"external_auth_id":user.external_auth_id,
-        "email_confirmed":user.email_confirmed,"created_at_relative":"","image_id":0,"locale":"","social_accounts":{},"roles":roles,"is_guest":user.system_name.as_deref()==Some("public")})
+        "email_confirmed":user.email_confirmed,"created_at_relative":"","image_id":0,"locale":"","social_accounts":[],"roles":roles,"is_guest":user.system_name.as_deref()==Some("public")})
 }
 
 pub(super) fn profile_view(user: &User) -> Value {
@@ -313,6 +313,13 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .collect();
                 let mut user = user_view(target.user(), &assigned);
                 user["role_ids"] = json!(target.role_ids());
+                let connected_social: Vec<String> = SocialAccountRepo::new(repo)
+                    .list_for_user(id)
+                    .await?
+                    .into_iter()
+                    .map(|row| row.driver)
+                    .collect();
+                user["social_accounts"] = json!(connected_social);
                 let resend_invite = standard == "standard"
                     && (!target.is_admin() || actor.is_admin())
                     && repo.invitation_pending(target.user()).await?;
@@ -320,7 +327,7 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 user["api_tokens"] = json!(tokens);
                 let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
                 return req.render("users.edit",json!({"user":user,"model":user,"roles":options,"resend_invite":resend_invite,
-                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":mfa_methods,"can_manage_api_tokens":tokens.is_some()}));
+                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":super::social::active_drivers_map(req.app),"mfa_methods":mfa_methods,"can_manage_api_tokens":tokens.is_some()}));
             }
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
                 return Err(method_not_allowed());
@@ -442,7 +449,7 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             req.render(
                 "users.account.auth",
                 json!({
-                    "category":"auth","mfa_methods":mfa_methods,"auth_method":auth_method,"active_social_drivers":{},
+                    "category":"auth","mfa_methods":mfa_methods,"auth_method":auth_method,"active_social_drivers":super::social::active_drivers_map(req.app),
                     "token_user":user,
                 }),
             )

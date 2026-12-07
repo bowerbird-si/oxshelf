@@ -38,6 +38,9 @@ pub enum SsrError {
     /// The endpoint returned an error status.
     #[error("Response status from endpoint was {0}")]
     Status(u16),
+    /// The response body exceeded the allowed byte limit.
+    #[error("Response exceeded allowed byte size limit")]
+    TooLarge,
 }
 
 /// Validates webhook destinations and pins the resulting DNS answers for delivery.
@@ -203,6 +206,76 @@ impl SsrUrlValidator {
                 }
                 // Dropping the body keeps discard bounded, even for an infinite stream.
                 return Ok(());
+            }
+            Err(SsrError::Redirect)
+        })
+        .await
+        .map_err(|_| SsrError::Timeout)?
+    }
+
+    /// Fetches bounded response bytes via GET without proxies, revalidating and DNS-pinning every
+    /// redirect hop up to `max_redirects`.
+    pub async fn get_bytes(
+        &self,
+        endpoint: &str,
+        max_bytes: u64,
+        timeout: Duration,
+        max_redirects: u8,
+    ) -> Result<Vec<u8>, SsrError> {
+        tokio::time::timeout(timeout, async {
+            let mut location = endpoint.to_owned();
+            for hop in 0..=max_redirects {
+                let (url, sockets) = self.validate(&location).await?;
+                let mut builder = Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .connect_timeout(timeout.min(Duration::from_secs(5)));
+                if let Some(Host::Domain(host)) = url.host() {
+                    builder = builder.resolve_to_addrs(host, &sockets);
+                }
+                let client = builder.build().map_err(|_| SsrError::Request)?;
+                let mut response = client
+                    .get(url.clone())
+                    .send()
+                    .await
+                    .map_err(|_| SsrError::Request)?;
+                let status = response.status();
+                if matches!(
+                    status,
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
+                ) && let Some(next) = response.headers().get(header::LOCATION)
+                {
+                    if hop == max_redirects {
+                        return Err(SsrError::Redirect);
+                    }
+                    let mut next = url
+                        .join(next.to_str().map_err(|_| SsrError::Redirect)?)
+                        .map_err(|_| SsrError::Redirect)?;
+                    if url.origin() != next.origin() {
+                        let _ = next.set_password(None);
+                        let _ = next.set_username("");
+                    }
+                    location = next.into();
+                    continue;
+                }
+                if !status.is_success() {
+                    return Err(SsrError::Status(status.as_u16()));
+                }
+                if response.content_length().is_some_and(|len| len > max_bytes) {
+                    return Err(SsrError::TooLarge);
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| SsrError::Request)? {
+                    if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                        return Err(SsrError::TooLarge);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                return Ok(bytes);
             }
             Err(SsrError::Redirect)
         })

@@ -10,6 +10,8 @@ mod m4a_exports;
 mod m4b_imports;
 mod m4c_themes;
 mod mfa;
+mod oidc;
+mod social;
 mod wiki;
 
 use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
@@ -88,6 +90,9 @@ pub struct WebApp {
     job_pump: tokio::sync::Mutex<()>,
     activity_queue: m3c::ActivityQueue,
     ssr_validator: oxshelf_core::ssr::SsrUrlValidator,
+    oidc_transport: Option<Arc<dyn laravel_rust_oidc_core::HttpTransport>>,
+    social_transport: Option<Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>>,
+    oidc_discovery_lock: tokio::sync::Mutex<()>,
 }
 
 impl WebApp {
@@ -164,7 +169,26 @@ impl WebApp {
             export_limits: Default::default(),
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
+            oidc_transport: None,
+            social_transport: None,
+            oidc_discovery_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Replaces the outbound HTTP transport used for OIDC discovery, JWKS, token, and UserInfo
+    /// requests while keeping OxShelf's HTTPS, timeout, redirect, Content-Type, and byte caps.
+    pub fn with_oidc_transport(mut self, transport: Arc<dyn laravel_rust_oidc_core::HttpTransport>) -> Self {
+        self.oidc_transport = Some(transport);
+        self
+    }
+
+    /// Replaces the outbound HTTP transport used for Socialite OAuth 2.0 and OAuth 1.0a drivers.
+    pub fn with_social_transport(
+        mut self,
+        transport: Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>,
+    ) -> Self {
+        self.social_transport = Some(transport);
+        self
     }
 
     /// Runs one bounded batch of ready jobs, sharing the background pump's lock.
@@ -258,6 +282,26 @@ struct Session {
     mfa_setup_totp_secret: Option<String>,
     #[serde(default)]
     mfa_setup_backup_codes: Option<String>,
+    #[serde(default)]
+    oidc_state: Option<String>,
+    #[serde(default)]
+    oidc_pkce_code: Option<String>,
+    #[serde(default)]
+    oidc_nonce: Option<String>,
+    #[serde(default)]
+    oidc_id_token: Option<String>,
+    #[serde(default)]
+    social_callback: Option<String>,
+    #[serde(default)]
+    social_driver: Option<String>,
+    #[serde(default)]
+    social_oauth2_state: Option<String>,
+    #[serde(default)]
+    social_pkce_verifier: Option<String>,
+    #[serde(default)]
+    social_oauth1_token: Option<String>,
+    #[serde(default)]
+    social_oauth1_token_secret: Option<String>,
     intended: Option<String>,
     pending_email: Option<String>,
     #[serde(default)]
@@ -271,6 +315,18 @@ struct Session {
     flash: Map<String, Value>,
     old: Map<String, Value>,
     errors: Map<String, Value>,
+}
+
+impl Session {
+    fn has_auth_flow_state(&self) -> bool {
+        self.oidc_state.is_some()
+            || self.oidc_pkce_code.is_some()
+            || self.oidc_nonce.is_some()
+            || self.oidc_id_token.is_some()
+            || self.social_callback.is_some()
+            || self.social_oauth2_state.is_some()
+            || self.social_oauth1_token.is_some()
+    }
 }
 
 fn token() -> String {
@@ -360,7 +416,7 @@ fn intended(mount: &str, url: &str) -> Option<String> {
         || path.contains("..")
         || matches!(
             path.split('/').nth(1),
-            Some("login" | "logout" | "register" | "password" | "mfa")
+            Some("login" | "logout" | "register" | "password" | "mfa" | "oidc" | "saml2")
         )
     {
         return None;
@@ -600,8 +656,14 @@ impl WebRequest<'_> {
 
         self.ctx.config.insert(
             "auth.method".into(),
-            json!(self.app.config.get("AUTH_METHOD").unwrap_or("standard")),
+            json!(self.app.config.auth_method().as_str()),
         );
+        self.ctx
+            .config
+            .insert("oidc.name".into(), json!(self.app.config.oidc().name));
+        self.ctx
+            .config
+            .insert("saml2.name".into(), json!(self.app.config.saml2().name));
         self.ctx.config.insert(
             "services.drawio".into(),
             self.app
@@ -633,7 +695,18 @@ impl WebRequest<'_> {
                     .map(|permission| (permission.into(), true)),
             );
             if !actor.is_guest() {
-                self.ctx.user = admin::user_view(actor.user(), &[]).as_object().cloned();
+                let mut user_map = admin::user_view(actor.user(), &[]).as_object().cloned();
+                if let Some(ref mut map) = user_map {
+                    let connected: Vec<String> =
+                        oxshelf_core::access::social::SocialAccountRepo::new(&self.app.repo)
+                            .list_for_user(actor.id())
+                            .await?
+                            .into_iter()
+                            .map(|row| row.driver)
+                            .collect();
+                    map.insert("social_accounts".into(), json!(connected));
+                }
+                self.ctx.user = user_map;
                 let prefix = format!("user:{}:", actor.id());
                 self.ctx.preferences = settings
                     .list(Some(actor.id()))
@@ -933,6 +1006,8 @@ async fn dynamic(
         m4c_themes::disallowed_method(&segments, &method)
             .or_else(|| m3c::disallowed_method(&segments, &method))
             .or_else(|| mfa::disallowed_method(&segments, &method))
+            .or_else(|| oidc::disallowed_method(&segments, &method))
+            .or_else(|| social::disallowed_method(&segments, &method))
     };
     if let Some(allow) = allow {
         return (
@@ -1054,6 +1129,7 @@ async fn dynamic(
                 && req.session.flash.is_empty()
                 && req.session.user_id.is_none()
                 && req.session.mfa.pending_login.is_none()
+                && !req.session.has_auth_flow_state()
                 && !req.rotate))
     {
         return response;
@@ -1104,6 +1180,12 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         .split('/')
         .collect();
     let segments = if segments == [""] { &[][..] } else { &segments[..] };
+    if segments.first() == Some(&"oidc") {
+        return oidc::dispatch(req, segments).await;
+    }
+    if matches!(segments, ["login" | "register", "service", ..]) {
+        return social::dispatch(req, segments).await;
+    }
     if matches!(
         segments.first(),
         Some(&("login" | "logout" | "register" | "password"))

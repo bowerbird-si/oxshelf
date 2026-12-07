@@ -105,6 +105,36 @@ pub async fn startup_mfa_warning(config: &OxShelfConfig, repo: &Repository) -> O
     })
 }
 
+/// Returns startup warnings whenever any SSO debug-dump flag is enabled (threat-model T24).
+pub fn startup_dump_warnings(config: &OxShelfConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if config.oidc().dump_user_details {
+        warnings.push(
+            "Warning: OIDC_DUMP_USER_DETAILS is enabled; OIDC callbacks will return validated claims JSON instead of completing sign-in. Disable in production."
+                .to_owned(),
+        );
+    }
+    if config.saml2().dump_user_details {
+        warnings.push(
+            "Warning: SAML2_DUMP_USER_DETAILS is enabled; SAML2 callbacks will return validated attributes JSON instead of completing sign-in. Disable in production."
+                .to_owned(),
+        );
+    }
+    if config.ldap().dump_user_details {
+        warnings.push(
+            "Warning: LDAP_DUMP_USER_DETAILS is enabled; LDAP logins will return user details JSON instead of completing sign-in. Disable in production."
+                .to_owned(),
+        );
+    }
+    if config.ldap().dump_user_groups {
+        warnings.push(
+            "Warning: LDAP_DUMP_USER_GROUPS is enabled; LDAP logins will return group trace JSON instead of completing sign-in. Disable in production."
+                .to_owned(),
+        );
+    }
+    warnings
+}
+
 /// Builds a Laravel application with a liveness endpoint at `<mount>/status`.
 ///
 /// The framework does not reinterpret BookStack's `.env`. OxShelf owns the

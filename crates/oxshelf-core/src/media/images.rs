@@ -1157,6 +1157,112 @@ impl ImageService<'_> {
         Ok(old)
     }
 
+    /// Returns `true` if `user_id` already has a stored `user` avatar image.
+    pub async fn user_has_avatar(&self, user_id: u32) -> DomainResult<bool> {
+        let users = self.repo.prefix.table("users");
+        let images = self.repo.prefix.table("images");
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(\
+                SELECT 1 FROM {users} u \
+                JOIN {images} i ON i.id = u.image_id AND i.type = 'user' \
+                WHERE u.id = ? AND u.image_id > 0\
+            )"
+        )))
+        .bind(user_id)
+        .fetch_one(&self.repo.pool)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Sniffs, decodes, stores, and attaches an externally fetched avatar image to `user_id`
+    /// when the user does not already have an avatar.
+    ///
+    /// Enforces `WebSafeMimeSniffer` allowlisting plus `laravel-rust-image` decoding under M2
+    /// dimension, pixel, and size caps, rejecting SVG/HTML/polyglot payloads.
+    pub async fn assign_user_avatar(&self, user_id: u32, data: Vec<u8>) -> DomainResult<Option<ImageRecord>> {
+        let sniffed = crate::attachments::sniff_prefix(&data);
+        let ext = match sniffed.mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => return Err(DomainError::Invalid("unsupported avatar image format")),
+        };
+        let processed = raster::process_cover(data, ext).await?;
+        let folder = upload_folder("/uploads/images/user", false);
+        let file_stem = format!("{}-avatar", nonce(16));
+        let path = format!("{folder}/{file_stem}.{ext}");
+        let name = format!("{file_stem}.{ext}");
+        let url = self.disks.url(Disk::Image, &path)?;
+        if url.chars().count() > 191 {
+            return Err(DomainError::Invalid(
+                "image URL is too long for the BookStack schema",
+            ));
+        }
+
+        let _mutation = self.disks.image_mutation.lock().await;
+        let mut created = Vec::new();
+        let result: DomainResult<Option<u32>> = async {
+            let mut tx = self.repo.pool.begin().await?;
+            self.repo.lock_domain(&mut tx).await?;
+            let users = self.repo.prefix.table("users");
+            let images = self.repo.prefix.table("images");
+            let current_image_id: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT image_id FROM {users} WHERE id=? FOR UPDATE"
+            )))
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(current_image_id) = current_image_id else {
+                return Err(DomainError::NotFound);
+            };
+            if current_image_id > 0 {
+                let has_row: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT EXISTS(SELECT 1 FROM {images} WHERE id=? AND type='user')"
+                )))
+                .bind(current_image_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if has_row {
+                    return Ok(None);
+                }
+            }
+
+            self.create_files(&mut tx, &path, processed, &mut created).await?;
+            let inserted = sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
+                 VALUES (?,?,?,'user',?,?,?,NOW(),NOW())"
+            )))
+            .bind(&name)
+            .bind(&path)
+            .bind(&url)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            let image_id = u32::try_from(inserted.last_insert_id())
+                .map_err(|_| DomainError::Invalid("image ID out of range"))?;
+            sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
+                .bind(image_id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(Some(image_id))
+        }
+        .await;
+
+        match result {
+            Ok(Some(id)) => Ok(Some(self.row(id).await?)),
+            Ok(None) => Ok(None),
+            Err(error) => {
+                self.clean_created(&created).await;
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) async fn cleanup_replaced_cover(&self, key: EntityKey, id: u32) -> DomainResult<()> {
         let Some(row) = self.api_cover(key, id).await? else {
             return Ok(());

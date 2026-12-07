@@ -1,10 +1,20 @@
-//! Socialite account link persistence (`social_accounts`).
+//! Socialite account link persistence (`social_accounts`) and driver manager assembly (`M5b`).
 
+use std::sync::Arc;
+
+use laravel_rust_socialite_providers_core::{
+    DriverConfig, Error as SocialiteError, HttpTransport as SocialHttpTransport, SocialiteManager,
+};
 use sqlx::{AssertSqlSafe, FromRow, MySqlConnection};
 use time::OffsetDateTime;
 
 use crate::{
-    DomainError, DomainResult, access::php_trim, auth::UserContext, models::User, permissions::Permission,
+    DomainError, DomainResult,
+    access::php_trim,
+    auth::UserContext,
+    config::{OxShelfConfig, SocialDriver},
+    models::User,
+    permissions::Permission,
     repository::Repository,
 };
 
@@ -38,6 +48,83 @@ impl SocialAccount {
 /// Normalizes a driver name matching `trim(strtolower($driver))`.
 pub fn normalize_driver(driver: &str) -> String {
     php_trim(driver).to_ascii_lowercase()
+}
+
+/// Returns BookStack's `Str::title($driver)` display spelling used in social notifications.
+pub const fn driver_title_name(driver: SocialDriver) -> &'static str {
+    match driver {
+        SocialDriver::Google => "Google",
+        SocialDriver::Github => "Github",
+        SocialDriver::Facebook => "Facebook",
+        SocialDriver::Slack => "Slack",
+        SocialDriver::Twitter => "Twitter",
+        SocialDriver::Azure => "Azure",
+        SocialDriver::Okta => "Okta",
+        SocialDriver::Gitlab => "Gitlab",
+        SocialDriver::Twitch => "Twitch",
+        SocialDriver::Discord => "Discord",
+    }
+}
+
+/// Caps and strips control characters from a provider-supplied `error_description` before flashing.
+pub fn sanitize_provider_error_description(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Configures a [`SocialiteManager`] with every active BookStack driver in `config`.
+pub fn build_socialite_manager(
+    config: &OxShelfConfig,
+    transport: Option<Arc<dyn SocialHttpTransport>>,
+) -> Result<SocialiteManager, SocialiteError> {
+    let manager = match transport {
+        Some(custom) => SocialiteManager::with_transport(custom),
+        None => SocialiteManager::new()?,
+    };
+    let social = config.social();
+    for driver_cfg in social.active_drivers() {
+        let (Some(client_id), Some(client_secret)) =
+            (driver_cfg.client_id.as_deref(), driver_cfg.client_secret.as_ref())
+        else {
+            continue;
+        };
+        let mut cfg = DriverConfig::new(
+            client_id,
+            client_secret.expose(),
+            driver_cfg.redirect_uri.as_str(),
+        );
+        match driver_cfg.driver {
+            SocialDriver::Google if social.google_select_account => {
+                cfg = cfg.with_option("select_account", "true");
+            }
+            SocialDriver::Azure => {
+                if let Some(tenant) = &social.azure_tenant {
+                    cfg = cfg.with_option("tenant", tenant.as_str());
+                }
+            }
+            SocialDriver::Okta => {
+                if let Some(base_url) = &social.okta_base_url {
+                    cfg = cfg.with_option("base_url", base_url.as_str());
+                }
+            }
+            SocialDriver::Gitlab => {
+                if let Some(base_uri) = &social.gitlab_base_uri {
+                    cfg = cfg.with_option("instance_uri", base_uri.as_str());
+                }
+            }
+            _ => {}
+        }
+        manager.configure(driver_cfg.driver.as_str(), cfg);
+    }
+    Ok(manager)
 }
 
 /// Repository for `social_accounts` lookups, linking, and detaching.
