@@ -8,7 +8,7 @@ fn root() -> &'static Path {
 
 #[test]
 fn all_views_compile() -> Result<(), oxshelf_views::ViewError> {
-    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 310);
+    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 317);
     Ok(())
 }
 
@@ -282,7 +282,7 @@ fn theme_overrides_base_view_icon_and_catalog() -> Result<(), Box<dyn std::error
     )?;
     fs::write(theme.path().join("lang/en/common.json"), r#"{"save":"Keep"}"#)?;
     let engine = ViewEngine::new(root(), Some(theme.path()))?;
-    assert_eq!(engine.compile_all()?, 311);
+    assert_eq!(engine.compile_all()?, 318);
     let html = engine.render("errors.404", json!({}), &RenderRequestContext::default())?;
     assert!(html.contains("Keep"));
     assert!(html.contains("viewBox=\"0 0 42 42\""));
@@ -938,5 +938,73 @@ fn theme_resource_collisions_and_adjacent_view_priority() -> Result<(), Box<dyn 
         asset.file.read_to_string(&mut contents)?;
         assert_eq!(contents, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn mfa_views_render_setup_totp_backup_codes_and_verify() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::json;
+
+    let engine = ViewEngine::new(root(), None)?;
+    let req = RenderRequestContext {
+        app_url: "/kb".into(),
+        current_url: "/kb/mfa/setup".into(),
+        csp_nonce: "nonce-mfa".into(),
+        csrf_token: "csrf-mfa-token".into(),
+        settings: json!({"app-name": "OxShelf", "app-name-header": true})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+
+    let setup = engine.render("mfa.setup", json!({"user_methods": {"totp": true}}), &req)?;
+    assert!(setup.contains("/kb/mfa/totp/remove"));
+    assert!(setup.contains("/kb/mfa/backup_codes/generate"));
+    assert!(setup.contains("name=\"_method\" value=\"DELETE\""));
+
+    let totp = engine.render(
+        "mfa.totp-generate",
+        json!({
+            "totp_url": "otpauth://totp/OxShelf:alice%40example.test?secret=JBSWY3DPEHPK3PXP",
+            "svg": "<svg width=\"192\" height=\"192\"></svg>"
+        }),
+        &req,
+    )?;
+    assert!(totp.contains("<svg width=\"192\" height=\"192\"></svg>"));
+    assert!(totp.contains("otpauth://totp/OxShelf:alice%40example.test?secret=JBSWY3DPEHPK3PXP"));
+    assert!(totp.contains("action=\"/kb/mfa/totp/confirm\""));
+
+    let codes = engine.render(
+        "mfa.backup-codes-generate",
+        json!({
+            "codes": ["abcde-12345", "fghij-67890"],
+            "download_url": "data:application/octet-stream;base64,YWJjZGUtMTIzNDUNCg=="
+        }),
+        &req,
+    )?;
+    assert!(codes.contains("abcde-12345"));
+    assert!(codes.contains("download=\"backup-codes.txt\""));
+    assert!(codes.contains("action=\"/kb/mfa/backup_codes/confirm\""));
+
+    let verify_totp = engine.render(
+        "mfa.verify",
+        json!({"method": "totp", "other_methods": ["backup_codes"]}),
+        &req,
+    )?;
+    assert!(verify_totp.contains("action=\"/kb/mfa/totp/verify\""));
+    assert!(verify_totp.contains("/kb/mfa/verify?method=backup_codes"));
+
+    let verify_backup = engine.render(
+        "mfa.verify",
+        json!({"method": "backup_codes", "other_methods": ["totp"]}),
+        &req,
+    )?;
+    assert!(verify_backup.contains("action=\"/kb/mfa/backup_codes/verify\""));
+    assert!(verify_backup.contains("/kb/mfa/verify?method=totp"));
+
+    let verify_none = engine.render("mfa.verify", json!({"method": null, "other_methods": []}), &req)?;
+    assert!(verify_none.contains("/kb/mfa/setup"));
     Ok(())
 }

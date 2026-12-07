@@ -1,0 +1,19 @@
+<div class="setting-list-label">{{ php::echo(trans('auth.mfa_option_totp_title')) }}</div>
+
+<p class="small mb-m">{{ php::echo(trans('auth.mfa_verify_totp_desc')) }}</p>
+
+<form action="{{ php::echo(url(context('app_url'), '/mfa/totp/verify')) }}" method="post" autocomplete="off">
+    {!! csrf_field() !!}
+    <input type="text"
+           name="code"
+           autocomplete="one-time-code"
+           autofocus
+           placeholder="{{ php::echo(trans('auth.mfa_gen_totp_provide_code_here')) }}"
+           class="input-fill-width {{ if errors.has('code') { 'neg' } else { '' } }}">
+    @if(errors.has('code'))
+        <div class="text-neg text-small px-xs">{{ php::echo(errors.first('code')) }}</div>
+    @endif
+    <div class="mt-s text-right">
+        <button class="button">{{ php::echo(trans('common.confirm')) }}</button>
+    </div>
+</form>

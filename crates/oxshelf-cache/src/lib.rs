@@ -224,6 +224,12 @@ pub trait SessionStore: Send + Sync {
     fn refresh(&self, id: &str) -> io::Result<bool>;
     /// Destroys a session, if present.
     fn destroy(&self, id: &str) -> io::Result<()>;
+    /// Destroys live sessions accepted by `predicate` (given session ID and raw bytes)
+    /// and returns how many were removed.
+    fn destroy_where(&self, predicate: &(dyn Fn(&str, &[u8]) -> bool + Sync)) -> io::Result<usize> {
+        let _ = predicate;
+        Ok(0)
+    }
     /// Deletes expired sessions and returns a count.
     fn gc(&self) -> io::Result<usize>;
 }
@@ -296,6 +302,31 @@ impl SessionStore for FileSessions {
 
     fn destroy(&self, id: &str) -> io::Result<()> {
         optional(fs::remove_file(self.path(id)?)).map(|_| ())
+    }
+
+    fn destroy_where(&self, predicate: &(dyn Fn(&str, &[u8]) -> bool + Sync)) -> io::Result<usize> {
+        let mut count = 0;
+        for entry in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| valid_id(id)) else {
+                continue;
+            };
+            let path = entry.path();
+            let Some(meta) = optional(fs::symlink_metadata(&path))? else {
+                continue;
+            };
+            if !meta.is_file() || self.expired(&meta)? {
+                continue;
+            }
+            let Some(bytes) = optional(fs::read(&path))? else {
+                continue;
+            };
+            if predicate(id, &bytes) && optional(fs::remove_file(&path))?.is_some() {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     fn gc(&self) -> io::Result<usize> {
@@ -398,6 +429,15 @@ mod tests {
         assert_eq!(expired.read(&id)?, None);
         assert_eq!(expired.gc()?, 1);
         assert_eq!(store.read(&id)?, None);
+
+        let keep = "b".repeat(40);
+        let drop_id = "c".repeat(40);
+        store.write(&keep, b"keep-user")?;
+        store.write(&drop_id, b"drop-user")?;
+        let removed = store.destroy_where(&|sid, payload| sid != keep && payload == b"drop-user")?;
+        assert_eq!(removed, 1);
+        assert_eq!(store.read(&keep)?.as_deref(), Some(b"keep-user".as_slice()));
+        assert_eq!(store.read(&drop_id)?, None);
         Ok(())
     }
 

@@ -1,0 +1,18 @@
+<div class="setting-list-label">{{ php::echo(trans('auth.mfa_verify_backup_code')) }}</div>
+
+<p class="small mb-m">{{ php::echo(trans('auth.mfa_verify_backup_code_desc')) }}</p>
+
+<form action="{{ php::echo(url(context('app_url'), '/mfa/backup_codes/verify')) }}" method="post" autocomplete="off">
+    {!! csrf_field() !!}
+    <input type="text"
+           name="code"
+           autocomplete="one-time-code"
+           placeholder="{{ php::echo(trans('auth.mfa_verify_backup_code_enter_here')) }}"
+           class="input-fill-width {{ if errors.has('code') { 'neg' } else { '' } }}">
+    @if(errors.has('code'))
+        <div class="text-neg text-small px-xs">{{ php::echo(errors.first('code')) }}</div>
+    @endif
+    <div class="mt-s text-right">
+        <button class="button">{{ php::echo(trans('common.confirm')) }}</button>
+    </div>
+</form>

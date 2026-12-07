@@ -89,6 +89,22 @@ pub async fn boot_database(config: &OxShelfConfig) -> Result<(Repository, Baseli
     Repository::boot(config).await
 }
 
+/// Returns a startup warning when `mfa_values` rows exist in the database while `APP_KEY` is absent.
+pub async fn startup_mfa_warning(config: &OxShelfConfig, repo: &Repository) -> Option<String> {
+    if config.app_key().is_some() {
+        return None;
+    }
+    let count = oxshelf_core::access::mfa::MfaValueRepo::new(repo)
+        .count_rows()
+        .await
+        .ok()?;
+    (count > 0).then(|| {
+        format!(
+            "Warning: {count} mfa_values row(s) exist in the database, but APP_KEY is not configured; MFA enrollment and verification will fail closed until APP_KEY is set."
+        )
+    })
+}
+
 /// Builds a Laravel application with a liveness endpoint at `<mount>/status`.
 ///
 /// The framework does not reinterpret BookStack's `.env`. OxShelf owns the

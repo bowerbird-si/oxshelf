@@ -1,6 +1,7 @@
 use super::wiki::{checked, number, preferred_list_options, preferred_sort};
 use super::*;
 use oxshelf_core::{
+    access::mfa::MfaValueRepo,
     models::{Role, User},
     permissions::Permission,
     roles::RoleInput,
@@ -244,7 +245,13 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .filter(|role| context.role_ids().contains(&role.id))
                     .map(|role| role_view(role, &[]))
                     .collect();
-                list.push(user_view(&user, &roles));
+                let mut view = user_view(&user, &roles);
+                let mfa_count = MfaValueRepo::new(repo)
+                    .list_methods_for_user(user.id)
+                    .await?
+                    .len();
+                view["mfa_values_count"] = json!(mfa_count);
+                list.push(view);
             }
             let mut list_options = preferred_list_options("users", field, descending);
             list_options["search"] = json!(search);
@@ -276,6 +283,19 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             send_invite(req, &email, &token).await;
             Ok(req.redirect(&format!("/settings/users/{id}")))
         }
+        [id, "mfa"] if *id != "create" => {
+            if req.method != Method::DELETE {
+                return Err(method_not_allowed());
+            }
+            let id = number(id)?;
+            let actor_id = actor.id();
+            repo.reset_user_mfa(actor, id).await?;
+            req.invalidate_other_sessions_for_user(id).await?;
+            if id == actor_id {
+                req.session.mfa.clear_verified();
+            }
+            Ok(req.redirect(&format!("/settings/users/{id}")))
+        }
         ["create"] | [_] => {
             let id = if path[0] == "create" {
                 None
@@ -298,8 +318,9 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     && repo.invitation_pending(target.user()).await?;
                 let tokens = super::api_tokens_web::listing(req, id).await?;
                 user["api_tokens"] = json!(tokens);
+                let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
                 return req.render("users.edit",json!({"user":user,"model":user,"roles":options,"resend_invite":resend_invite,
-                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":{},"can_manage_api_tokens":tokens.is_some()}));
+                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":mfa_methods,"can_manage_api_tokens":tokens.is_some()}));
             }
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
                 return Err(method_not_allowed());
@@ -363,11 +384,18 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                         send_invite(req, &user.email, &token).await;
                         return Ok(req.redirect(&format!("/settings/users/{}", user.id)));
                     }
-                    if req.session.user_id == Some(user.id)
-                        && let Some(password) = password
-                    {
-                        let user = repo.authenticate(&user.email, password).await?;
-                        req.sign_in(user.as_ref());
+                    if req.session.user_id == Some(user.id) && password.is_some() {
+                        let old_fp = req.session.fingerprint.clone();
+                        let was_verified = old_fp
+                            .as_deref()
+                            .is_some_and(|fp| req.session.mfa.is_verified_for(user.id, fp));
+                        let updated = repo.session_user_with_mfa(user.id, was_verified).await?;
+                        req.sign_in(updated.as_ref());
+                        if let (Some(old), Some(new_fp)) =
+                            (old_fp.as_deref(), req.session.fingerprint.as_deref())
+                        {
+                            req.session.mfa.rebind_fingerprint(user.id, old, new_fp);
+                        }
                     }
                     req.flash("success", "User saved.");
                     Ok(req.redirect("/settings/users"))
@@ -410,10 +438,11 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             if member.has(Permission::AccessApi) {
                 user["api_tokens"] = json!(super::api_tokens_web::listing(req, id).await?);
             }
+            let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
             req.render(
                 "users.account.auth",
                 json!({
-                    "category":"auth","mfa_methods":{},"auth_method":auth_method,"active_social_drivers":{},
+                    "category":"auth","mfa_methods":mfa_methods,"auth_method":auth_method,"active_social_drivers":{},
                     "token_user":user,
                 }),
             )
@@ -464,8 +493,16 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 .unwrap_or_default();
             match repo.change_password(member, current, password).await {
                 Ok(()) => {
-                    let user = repo.authenticate(&member.user().email, password).await?;
-                    req.sign_in(user.as_ref());
+                    let old_fp = req.session.fingerprint.clone();
+                    let was_verified = old_fp
+                        .as_deref()
+                        .is_some_and(|fp| req.session.mfa.is_verified_for(id, fp));
+                    let updated = repo.session_user_with_mfa(id, was_verified).await?;
+                    req.sign_in(updated.as_ref());
+                    if let (Some(old), Some(new_fp)) = (old_fp.as_deref(), req.session.fingerprint.as_deref())
+                    {
+                        req.session.mfa.rebind_fingerprint(id, old, new_fp);
+                    }
                     req.flash("success", "Password updated.");
                     Ok(req.redirect("/my-account/auth"))
                 }

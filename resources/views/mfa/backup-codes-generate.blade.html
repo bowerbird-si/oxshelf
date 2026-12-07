@@ -1,0 +1,36 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container very-small py-xl">
+        <div class="card content-wrap auto-height">
+            <h1 class="list-heading">{{ php::echo(trans('auth.mfa_gen_backup_codes_title')) }}</h1>
+            <p>{{ php::echo(trans('auth.mfa_gen_backup_codes_desc')) }}</p>
+
+            <div class="text-center mb-xs">
+                <div class="text-bigger code-base p-m" style="column-count: 2">
+                    @foreach(code in codes)
+                        {{ php::echo(code) }} <br>
+                    @endforeach
+                </div>
+            </div>
+
+            <p class="text-right">
+                <a href="{{ php::echo(download_url) }}" download="backup-codes.txt" class="button outline small">{{ php::echo(trans('auth.mfa_gen_backup_codes_download')) }}</a>
+            </p>
+
+            <p class="callout warning">
+                {{ php::echo(trans('auth.mfa_gen_backup_codes_usage_warning')) }}
+            </p>
+
+            <form action="{{ php::echo(url(context('app_url'), '/mfa/backup_codes/confirm')) }}" method="POST">
+                {!! csrf_field() !!}
+                <div class="mt-s text-right">
+                    <a href="{{ php::echo(url(context('app_url'), '/mfa/setup')) }}" class="button outline">{{ php::echo(trans('common.cancel')) }}</a>
+                    <button class="button">{{ php::echo(trans('auth.mfa_gen_confirm_and_enable')) }}</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+@stop

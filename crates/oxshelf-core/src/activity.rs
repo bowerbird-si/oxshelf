@@ -467,6 +467,27 @@ impl Repository {
         Ok(())
     }
 
+    /// Records an MFA self-service setup or removal event (`mfa_setup_method` or `mfa_remove_method`).
+    pub async fn audit_mfa_method(
+        &self,
+        user_id: u32,
+        event_type: &'static str,
+        detail: &str,
+    ) -> DomainResult<()> {
+        let mut tx = self.pool.begin().await?;
+        let event = self
+            .record_activity_with_ip(
+                &mut tx,
+                user_id,
+                event_type,
+                ActivityDetail::Text(detail.to_owned()),
+                None,
+            )
+            .await?;
+        self.commit_with_activities(tx, [&event]).await?;
+        Ok(())
+    }
+
     /// Looks up the current creation time of an account referenced by the audit log.
     pub async fn audit_user_created_at(&self, id: u32) -> sqlx::Result<Option<time::OffsetDateTime>> {
         let table = self.prefix.table("users");

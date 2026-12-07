@@ -1,0 +1,1066 @@
+//! End-to-end HTTP integration tests for OxShelf M5a (MFA flows, routes, views,
+//! enforcement, replay protection, legacy BookStack upgrade, rate limiting, admin reset,
+//! and fail-closed missing `APP_KEY`) against live MariaDB/MySQL.
+
+#[path = "../../oxshelf-core/tests/common/mod.rs"]
+mod common;
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use common::{Fixture, Result, live};
+use laravel_rust_google2fa_core::Google2Fa;
+use oxshelf::{Services, WebApp, startup_mfa_warning, web_router};
+use oxshelf_cache::FileSessions;
+use oxshelf_core::{
+    access::mfa::{AppKeyEncrypter, MfaMethod, MfaRowFormat, MfaValueRepo, OXSHELF_MFA_V1_PREFIX},
+    activity::ActivityType,
+    config::{AppKey, OxShelfConfig},
+    permissions::Permission,
+    roles::RoleInput,
+    users::UserInput,
+};
+use sqlx::AssertSqlSafe;
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tower::ServiceExt;
+
+const ADMIN_EMAIL: &str = "admin@example.invalid";
+const ADMIN_PASS: &str = "testing-password";
+const FIXTURE_KEY: &str = "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+// Real PHP 8.5 Laravel encrypt('JBSWY3DPEHPK3PXP') under FIXTURE_KEY.
+const PHP_TOTP_FIXTURE: &str = "eyJpdiI6Ik1ERXlNelExTmpjNE9XRmlZMlJsWmc9PSIsInZhbHVlIjoidGVWN2xrWGxRWHczXC9hS0dZRnRHazcxOEg2Y0dEWk5LdHpBem1aQjlJZUU9IiwibWFjIjoiOGE3NTc5NGRlNWU0YTRlYTY5YjM5ZDliOWY0M2ZlM2IzMmY1OTk3MmY2ODQ3ZjY4MzViYzk4ZWYzOWNmMmM3NiIsInRhZyI6IiJ9";
+
+struct Server {
+    router: Router,
+    storage: tempfile::TempDir,
+}
+
+impl Server {
+    async fn start(fixture: &Fixture, mount: &str, app_key: Option<&str>) -> Result<Self> {
+        let mut pairs = vec![
+            ("APP_URL", format!("https://wiki.example.test{mount}")),
+            ("MAIL_DRIVER", "array".into()),
+            ("CACHE_DRIVER", "array".into()),
+            ("BCRYPT_ROUNDS", "4".into()),
+        ];
+        if let Some(key) = app_key {
+            pairs.push(("APP_KEY", key.to_owned()));
+        }
+        let config = OxShelfConfig::from_pairs(pairs)?;
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        let storage = tempfile::tempdir()?;
+        services.sessions = Box::new(FileSessions::new(storage.path(), Duration::from_secs(3600)));
+
+        let users = fixture.table("users");
+        let hash = bcrypt::hash(ADMIN_PASS, 4)?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET email=?,password=?,email_confirmed=1 WHERE id=1"
+        )))
+        .bind(ADMIN_EMAIL)
+        .bind(hash)
+        .execute(&fixture.pool)
+        .await?;
+
+        Ok(Self {
+            router: web_router(WebApp::new(config, fixture.repo.clone(), services, root)?),
+            storage,
+        })
+    }
+
+    fn client(&self) -> Client<'_> {
+        Client {
+            server: self,
+            cookie: None,
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), 40000),
+        }
+    }
+}
+
+struct Client<'a> {
+    server: &'a Server,
+    cookie: Option<String>,
+    peer: SocketAddr,
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+}
+
+impl Reply {
+    fn status(&self, expected: u16) {
+        assert_eq!(
+            self.status.as_u16(),
+            expected,
+            "unexpected status {}; body snippet: {}",
+            self.status,
+            self.text.chars().take(600).collect::<String>()
+        );
+    }
+
+    fn location(&self) -> Result<&str> {
+        Ok(self
+            .headers
+            .get(header::LOCATION)
+            .ok_or("missing Location header")?
+            .to_str()?)
+    }
+
+    fn token(&self) -> Result<&str> {
+        let marker = "name=\"_token\" value=\"";
+        let token = self
+            .text
+            .split_once(marker)
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map(|(token, _)| token)
+            .ok_or("missing CSRF token in HTML")?;
+        assert_eq!(token.len(), 40);
+        Ok(token)
+    }
+
+    fn totp_uri(&self) -> Result<String> {
+        let start = self
+            .text
+            .find("otpauth://totp/")
+            .ok_or("missing otpauth:// URI")?;
+        let tail = &self.text[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '<')
+            .unwrap_or(tail.len());
+        Ok(tail[..end].replace("&amp;", "&"))
+    }
+}
+
+impl Client<'_> {
+    fn session_id(&self) -> Result<&str> {
+        self.cookie
+            .as_deref()
+            .and_then(|cookie| cookie.split_once('='))
+            .map(|(_, id)| id)
+            .ok_or("no session cookie".into())
+    }
+
+    async fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<(&str, String)>,
+        csrf_header: Option<&str>,
+    ) -> Result<Reply> {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(cookie) = &self.cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        if let Some(csrf) = csrf_header {
+            builder = builder.header("X-CSRF-TOKEN", csrf);
+        }
+        let mut req = match body {
+            Some((mime, body)) => builder
+                .header(header::CONTENT_TYPE, mime)
+                .body(Body::from(body))?,
+            None => builder.body(Body::empty())?,
+        };
+        req.extensions_mut().insert(ConnectInfo(self.peer));
+        let response = self.server.router.clone().oneshot(req).await?;
+        let (parts, body) = response.into_parts();
+        if let Some(cookie) = parts.headers.get(header::SET_COOKIE) {
+            self.cookie = cookie.to_str()?.split(';').next().map(str::to_owned);
+        }
+        let bytes = to_bytes(body, 8 * 1024 * 1024).await?;
+        Ok(Reply {
+            status: parts.status,
+            headers: parts.headers,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
+    async fn get(&mut self, path: &str) -> Result<Reply> {
+        self.request(Method::GET, path, None, None).await
+    }
+
+    async fn post_form(
+        &mut self,
+        path: &str,
+        csrf: &str,
+        verb: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> Result<Reply> {
+        let mut pairs = fields.to_vec();
+        pairs.push(("_token", csrf));
+        if let Some(method) = verb {
+            pairs.push(("_method", method));
+        }
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        self.request(
+            Method::POST,
+            path,
+            Some(("application/x-www-form-urlencoded", encoded)),
+            None,
+        )
+        .await
+    }
+
+    async fn login_step1(&mut self, email: &str, password: &str) -> Result<(Reply, String, String)> {
+        let login_page = self.get("/login").await?;
+        login_page.status(200);
+        let pre_cookie = self.session_id()?.to_owned();
+        let pre_csrf = login_page.token()?.to_owned();
+        let reply = self
+            .post_form(
+                "/login",
+                &pre_csrf,
+                None,
+                &[("email", email), ("password", password)],
+            )
+            .await?;
+        Ok((reply, pre_cookie, pre_csrf))
+    }
+}
+
+fn secret_from_otpauth(uri: &str) -> Result<String> {
+    let parsed = url::Url::parse(uri)?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "secret")
+        .map(|(_, v)| v.into_owned())
+        .ok_or("missing secret param in otpauth URI".into())
+}
+
+fn current_totp_step() -> Result<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    Ok(Google2Fa::new().get_timestamp(now))
+}
+
+#[tokio::test]
+async fn totp_enrollment_login_dual_rotation_replay_rejection_and_views() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let mut admin = server.client();
+
+        // Standard login succeeds before MFA is configured.
+        let (login_reply, _, _) = admin.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        login_reply.status(302);
+        assert_eq!(login_reply.location()?, "/");
+
+        let auth_page = admin.get("/my-account/auth").await?;
+        auth_page.status(200);
+        assert!(auth_page.text.contains("/mfa/setup"));
+        assert!(auth_page.text.contains("0 methods configured"));
+
+        // Visit /mfa/setup and start TOTP enrollment.
+        let setup_page = admin.get("/mfa/setup").await?;
+        setup_page.status(200);
+        assert!(setup_page.text.contains("/mfa/totp/generate"));
+        assert!(setup_page.text.contains("/mfa/backup_codes/generate"));
+
+        let gen1 = admin.get("/mfa/totp/generate").await?;
+        gen1.status(200);
+        let uri1 = gen1.totp_uri()?;
+        let secret = secret_from_otpauth(&uri1)?;
+        assert_eq!(
+            secret.len(),
+            32,
+            "new TOTP secrets must be 32 Base32 chars (160 bits)"
+        );
+        let expected_uri = Google2Fa::new().get_qr_code_url("OxShelf", ADMIN_EMAIL, &secret)?;
+        assert_eq!(uri1, expected_uri);
+        assert!(gen1.text.contains("<svg "));
+        assert!(gen1.text.contains("width=\"192\" height=\"192\""));
+        assert!(gen1.text.contains("fill=\"#ffffff\""));
+        assert!(gen1.text.contains("fill=\"#206ea7\""));
+
+        // Reloading /mfa/totp/generate reuses the same session secret until confirmed.
+        let gen2 = admin.get("/mfa/totp/generate").await?;
+        gen2.status(200);
+        assert_eq!(gen2.totp_uri()?, uri1);
+
+        // Validation bounds: too short and wrong codes fail cleanly.
+        let csrf = gen2.token()?.to_owned();
+        let short = admin
+            .post_form("/mfa/totp/confirm", &csrf, None, &[("code", "123")])
+            .await?;
+        short.status(302);
+        assert_eq!(short.location()?, "/mfa/totp/generate");
+
+        let wrong = admin
+            .post_form("/mfa/totp/confirm", &csrf, None, &[("code", "000000")])
+            .await?;
+        wrong.status(302);
+        assert_eq!(wrong.location()?, "/mfa/totp/generate");
+
+        // Confirm with valid TOTP code at current step; record last_step so setup code cannot replay.
+        let g2fa = Google2Fa::new();
+        let step0 = current_totp_step()?;
+        let setup_code = g2fa.oath_totp(&secret, step0)?;
+        let confirm = admin
+            .post_form("/mfa/totp/confirm", &csrf, None, &[("code", &setup_code)])
+            .await?;
+        confirm.status(302);
+        assert_eq!(confirm.location()?, "/mfa/setup");
+
+        // Session stays signed in and /mfa/setup, /my-account/auth, /settings/users/1 show 1 method.
+        let setup_after = admin.get("/mfa/setup").await?;
+        setup_after.status(200);
+        assert!(setup_after.text.contains("/mfa/totp/remove"));
+
+        let auth_after = admin.get("/my-account/auth").await?;
+        auth_after.status(200);
+        assert!(auth_after.text.contains("1 method configured"));
+
+        let edit_user = admin.get("/settings/users/1").await?;
+        edit_user.status(200);
+        assert!(edit_user.text.contains("1 method configured"));
+        assert!(edit_user.text.contains("/settings/users/1/mfa"));
+
+        let users_index = admin.get("/settings/users").await?;
+        users_index.status(200);
+        assert!(users_index.text.contains("MFA Configured"));
+
+        // Verify encrypted row uses OxShelf v1 format and stores last_step = Some(step0).
+        let table = f.table("mfa_values");
+        let raw_row: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {table} WHERE user_id=1 AND method='totp'"
+        )))
+        .fetch_one(&f.pool)
+        .await?;
+        assert!(raw_row.starts_with(OXSHELF_MFA_V1_PREFIX));
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let (record, fmt) = AppKeyEncrypter::new(&key).decrypt_totp(1, &raw_row)?;
+        assert_eq!(fmt, MfaRowFormat::OxShelfV1);
+        assert_eq!(record.last_step, Some(step0));
+
+        // Verify audit entry for mfa_setup_method ("totp").
+        let activities = f.table("activities");
+        let setup_audit: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {activities} WHERE type=? AND user_id=1 AND detail='totp'"
+        )))
+        .bind(ActivityType::MFA_SETUP_METHOD)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(setup_audit, 1);
+
+        // Fresh browser: hit protected /books (sets intended), log in -> pending -> verify.
+        let mut browser = server.client();
+        let guarded = browser.get("/books").await?;
+        guarded.status(302);
+        assert_eq!(guarded.location()?, "/login");
+
+        let (step1, pre_cookie, pre_csrf) = browser.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        step1.status(302);
+        assert_eq!(step1.location()?, "/mfa/verify");
+
+        // Session cookie MUST rotate on partial-login entry and old session file MUST be destroyed.
+        let pending_cookie = browser.session_id()?.to_owned();
+        assert_ne!(pending_cookie, pre_cookie);
+        assert!(!server.storage.path().join(&pre_cookie).exists());
+
+        // Pending user with enrolled TOTP cannot access /books or /mfa/setup.
+        let blocked_books = browser.get("/books").await?;
+        blocked_books.status(302);
+        assert_eq!(blocked_books.location()?, "/login");
+        let blocked_setup = browser.get("/mfa/setup").await?;
+        blocked_setup.status(302);
+        assert_eq!(blocked_setup.location()?, "/login");
+
+        // GET /mfa/verify shows TOTP form with a rotated CSRF token.
+        let verify_page = browser.get("/mfa/verify").await?;
+        verify_page.status(200);
+        assert!(verify_page.text.contains("action=\"/mfa/totp/verify\""));
+        let pending_csrf = verify_page.token()?.to_owned();
+        assert_ne!(pending_csrf, pre_csrf);
+
+        // Replaying the setup code (step0) MUST be rejected!
+        let replay_setup = browser
+            .post_form("/mfa/totp/verify", &pending_csrf, None, &[("code", &setup_code)])
+            .await?;
+        replay_setup.status(302);
+        assert_eq!(replay_setup.location()?, "/mfa/verify?method=totp");
+
+        // Next step (step0 + 1, within ±1 window) succeeds, rotates cookie & CSRF AGAIN, and redirects to intended /books!
+        let next_code = g2fa.oath_totp(&secret, step0 + 1)?;
+        let verified = browser
+            .post_form("/mfa/totp/verify", &pending_csrf, None, &[("code", &next_code)])
+            .await?;
+        verified.status(302);
+        assert_eq!(verified.location()?, "/books");
+
+        let post_cookie = browser.session_id()?.to_owned();
+        assert_ne!(post_cookie, pending_cookie);
+        assert!(!server.storage.path().join(&pending_cookie).exists());
+
+        browser.get("/books").await?.status(200);
+        let post_auth_page = browser.get("/my-account/auth").await?;
+        post_auth_page.status(200);
+        let post_csrf = post_auth_page.token()?.to_owned();
+        assert_ne!(post_csrf, pending_csrf);
+
+        // Verify auth_login audit carries the original method ("standard").
+        let login_audits: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT detail FROM {activities} WHERE type=? AND user_id=1 ORDER BY id DESC LIMIT 1"
+        )))
+        .bind(ActivityType::AUTH_LOGIN)
+        .fetch_all(&f.pool)
+        .await?;
+        assert!(
+            login_audits
+                .first()
+                .is_some_and(|detail| detail.starts_with("standard; (1) ")),
+            "unexpected auth_login detail: {login_audits:?}"
+        );
+
+        // Replaying `next_code` (step0 + 1) in another browser is rejected.
+        let mut replayer = server.client();
+        let (r1, _, _) = replayer.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        r1.status(302);
+        assert_eq!(r1.location()?, "/mfa/verify");
+        let r_page = replayer.get("/mfa/verify").await?;
+        let r_csrf = r_page.token()?.to_owned();
+        let r_verify = replayer
+            .post_form("/mfa/totp/verify", &r_csrf, None, &[("code", &next_code)])
+            .await?;
+        r_verify.status(302);
+        assert_eq!(r_verify.location()?, "/mfa/verify?method=totp");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn legacy_bookstack_totp_verifies_and_upgrades_one_way_to_v1() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let table = f.table("mfa_values");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (user_id, method, value, created_at, updated_at) VALUES (1, 'totp', ?, NOW(), NOW())"
+        )))
+        .bind(PHP_TOTP_FIXTURE)
+        .execute(&f.pool)
+        .await?;
+
+        let mut client = server.client();
+        let (step1, _, _) = client.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        step1.status(302);
+        assert_eq!(step1.location()?, "/mfa/verify");
+
+        let verify_page = client.get("/mfa/verify").await?;
+        verify_page.status(200);
+        let csrf = verify_page.token()?.to_owned();
+
+        // Legacy 16-char secret JBSWY3DPEHPK3PXP verifies cleanly.
+        let step = current_totp_step()?;
+        let code = Google2Fa::new().oath_totp("JBSWY3DPEHPK3PXP", step)?;
+        let done = client
+            .post_form("/mfa/totp/verify", &csrf, None, &[("code", &code)])
+            .await?;
+        done.status(302);
+        assert_eq!(done.location()?, "/");
+        client.get("/books").await?.status(200);
+
+        // Row MUST now be upgraded one-way to oxshelf-mfa:v1: with last_step set.
+        let upgraded: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {table} WHERE user_id=1 AND method='totp'"
+        )))
+        .fetch_one(&f.pool)
+        .await?;
+        assert!(upgraded.starts_with(OXSHELF_MFA_V1_PREFIX));
+        assert_ne!(upgraded, PHP_TOTP_FIXTURE);
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let (rec, fmt) = AppKeyEncrypter::new(&key).decrypt_totp(1, &upgraded)?;
+        assert_eq!(fmt, MfaRowFormat::OxShelfV1);
+        assert_eq!(rec.secret(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(rec.last_step, Some(step));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn backup_codes_generate_confirm_500_verify_low_warning_and_method_switching() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let mut admin = server.client();
+        let (step1, _, _) = admin.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        step1.status(302);
+
+        // POST /mfa/backup_codes/confirm without generating first returns 500 exact text.
+        let csrf = admin.get("/my-account/auth").await?.token()?.to_owned();
+        let no_codes = admin
+            .post_form("/mfa/backup_codes/confirm", &csrf, None, &[])
+            .await?;
+        no_codes.status(500);
+        assert_eq!(no_codes.text, "No generated codes found in the session");
+
+        // GET /mfa/backup_codes/generate displays 16 codes and data: download link.
+        let generated = admin.get("/mfa/backup_codes/generate").await?;
+        generated.status(200);
+        let dl_prefix = "href=\"data:application/octet-stream;base64,";
+        let dl_b64 = generated
+            .text
+            .split_once(dl_prefix)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(b64, _)| b64)
+            .ok_or("missing backup codes download link")?;
+        let decoded = String::from_utf8(STANDARD.decode(dl_b64)?)?;
+        let codes: Vec<&str> = decoded.split("\n\n").collect();
+        assert_eq!(codes.len(), 16);
+        for code in &codes {
+            assert!(
+                generated.text.contains(code),
+                "generated HTML missing code {code}"
+            );
+        }
+
+        // Confirm saves codes and audits mfa_setup_method ("backup-codes").
+        let gen_csrf = generated.token()?.to_owned();
+        let confirmed = admin
+            .post_form("/mfa/backup_codes/confirm", &gen_csrf, None, &[])
+            .await?;
+        confirmed.status(302);
+        assert_eq!(confirmed.location()?, "/mfa/setup");
+
+        let activities = f.table("activities");
+        let setup_audit: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {activities} WHERE type=? AND user_id=1 AND detail='backup-codes'"
+        )))
+        .bind(ActivityType::MFA_SETUP_METHOD)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(setup_audit, 1);
+
+        // Fresh browser logs in -> /mfa/verify shows backup_codes.
+        let mut browser = server.client();
+        let (r1, _, _) = browser.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        r1.status(302);
+        assert_eq!(r1.location()?, "/mfa/verify");
+        let verify_page = browser.get("/mfa/verify").await?;
+        verify_page.status(200);
+        assert!(verify_page.text.contains("action=\"/mfa/backup_codes/verify\""));
+        let v_csrf = verify_page.token()?.to_owned();
+
+        // Submitting to /mfa/totp/verify when user has NO TOTP row returns clean validation failure (NOT 500!).
+        let missing_totp = browser
+            .post_form("/mfa/totp/verify", &v_csrf, None, &[("code", "123456")])
+            .await?;
+        missing_totp.status(302);
+        assert_eq!(missing_totp.location()?, "/mfa/verify?method=totp");
+
+        // Invalid length on backup code returns clean validation failure.
+        let too_short = browser
+            .post_form("/mfa/backup_codes/verify", &v_csrf, None, &[("code", "short")])
+            .await?;
+        too_short.status(302);
+        assert_eq!(too_short.location()?, "/mfa/verify?method=backup_codes");
+
+        // Valid code (uppercase with space) succeeds and spends the code.
+        let spaced = codes[0].replace('-', " ").to_ascii_uppercase();
+        let ok = browser
+            .post_form("/mfa/backup_codes/verify", &v_csrf, None, &[("code", &spaced)])
+            .await?;
+        ok.status(302);
+        assert_eq!(ok.location()?, "/");
+        browser.get("/books").await?.status(200);
+
+        // Replaying the spent backup code fails!
+        let mut replay = server.client();
+        replay.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?.0.status(302);
+        let r_page = replay.get("/mfa/verify").await?;
+        let r_csrf = r_page.token()?.to_owned();
+        let r_post = replay
+            .post_form("/mfa/backup_codes/verify", &r_csrf, None, &[("code", codes[0])])
+            .await?;
+        r_post.status(302);
+        assert_eq!(r_post.location()?, "/mfa/verify?method=backup_codes");
+
+        // Also seed TOTP to verify default precedence (totp before backup_codes) and ?method=backup_codes.
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let mfa_repo = MfaValueRepo::new(&f.repo);
+        mfa_repo
+            .upsert_totp(Some(&key), 1, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", None)
+            .await?;
+        let default_verify = replay.get("/mfa/verify").await?;
+        default_verify.status(200);
+        assert!(default_verify.text.contains("action=\"/mfa/totp/verify\""));
+        assert!(default_verify.text.contains("/mfa/verify?method=backup_codes"));
+
+        let switched = replay.get("/mfa/verify?method=backup_codes").await?;
+        switched.status(200);
+        assert!(switched.text.contains("action=\"/mfa/backup_codes/verify\""));
+        assert!(switched.text.contains("/mfa/verify?method=totp"));
+
+        // Low-code warning flash when < 5 codes remain: seed 5 codes, spend 1 -> 4 remain.
+        let five_codes: Vec<String> = codes[1..6].iter().map(|s| (*s).to_owned()).collect();
+        mfa_repo.upsert_backup_codes(Some(&key), 1, &five_codes).await?;
+        let s_csrf = switched.token()?.to_owned();
+        let spend = replay
+            .post_form(
+                "/mfa/backup_codes/verify",
+                &s_csrf,
+                None,
+                &[("code", &five_codes[0])],
+            )
+            .await?;
+        spend.status(302);
+        let after_low = replay.get("/books").await?;
+        after_low.status(200);
+        assert!(
+            after_low
+                .text
+                .contains("You have less than 5 backup codes remaining"),
+            "expected low backup codes warning flash"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn mfa_verification_limiter_locks_out_on_6th_attempt_and_clears_partial_login() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        MfaValueRepo::new(&f.repo)
+            .upsert_totp(Some(&key), 1, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", None)
+            .await?;
+
+        let mut client = server.client();
+        let (step1, _, _) = client.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        step1.status(302);
+        assert_eq!(step1.location()?, "/mfa/verify");
+
+        let verify_page = client.get("/mfa/verify").await?;
+        let csrf = verify_page.token()?.to_owned();
+
+        // First 5 wrong attempts return 302 validation redirect.
+        for _ in 0..5 {
+            let resp = client
+                .post_form("/mfa/totp/verify", &csrf, None, &[("code", "000000")])
+                .await?;
+            resp.status(302);
+            assert_eq!(resp.location()?, "/mfa/verify?method=totp");
+        }
+
+        // 6th attempt returns 429 with Location: /login and auth.mfa_throttle notification.
+        let locked = client
+            .post_form("/mfa/totp/verify", &csrf, None, &[("code", "000000")])
+            .await?;
+        locked.status(429);
+        assert_eq!(locked.location()?, "/login");
+        assert!(
+            locked
+                .text
+                .contains("Too many multi-factor verification attempts")
+        );
+
+        // Following to /login shows the flashed error notification.
+        let login_after = client.get("/login").await?;
+        login_after.status(200);
+        assert!(
+            login_after
+                .text
+                .contains("Too many multi-factor verification attempts")
+        );
+
+        // Partial login was cleared: /mfa/verify now redirects to /login.
+        let cleared = client.get("/mfa/verify").await?;
+        cleared.status(302);
+        assert_eq!(cleared.location()?, "/login");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn mfa_enforced_role_pending_setup_and_live_session_enforcement() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&cfg);
+        let admin = repo.user_context(1).await?;
+
+        let enforced_role = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Enforced MFA",
+                    mfa_enforced: true,
+                    permissions: &[Permission::BookViewAll],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let optional_role = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Optional MFA",
+                    mfa_enforced: false,
+                    permissions: &[Permission::BookViewAll],
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let _enforced_user = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Enforced Alice",
+                    email: "enforced@example.invalid",
+                    password: Some("enforced-pass"),
+                    role_ids: &[enforced_role.id],
+                },
+            )
+            .await?;
+        let _live_user = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Live Bob",
+                    email: "livebob@example.invalid",
+                    password: Some("livebob-pass"),
+                    role_ids: &[optional_role.id],
+                },
+            )
+            .await?;
+
+        // 1. Pending setup flow for enforced_user (0 mfa_values).
+        let mut alice = server.client();
+        let (login_res, pre_cookie, pre_csrf) = alice
+            .login_step1("enforced@example.invalid", "enforced-pass")
+            .await?;
+        login_res.status(302);
+        assert_eq!(login_res.location()?, "/mfa/setup");
+        assert_ne!(alice.session_id()?, pre_cookie);
+
+        // /mfa/verify with 0 methods while mfa_enforced redirects to /mfa/setup.
+        let verify_redir = alice.get("/mfa/verify").await?;
+        verify_redir.status(302);
+        assert_eq!(verify_redir.location()?, "/mfa/setup");
+
+        // /mfa/setup admits pending setup user; generate + confirm TOTP.
+        let setup_page = alice.get("/mfa/setup").await?;
+        setup_page.status(200);
+        let generated = alice.get("/mfa/totp/generate").await?;
+        generated.status(200);
+        let pending_csrf = generated.token()?.to_owned();
+        assert_ne!(pending_csrf, pre_csrf);
+
+        // Pending user cannot call DELETE /mfa/totp/remove (requires auth, not mfa-setup).
+        let del = alice
+            .post_form("/mfa/totp/remove", &pending_csrf, Some("DELETE"), &[])
+            .await?;
+        del.status(302);
+        assert_eq!(del.location()?, "/login");
+
+        let secret = secret_from_otpauth(&generated.totp_uri()?)?;
+        let step0 = current_totp_step()?;
+        let code0 = Google2Fa::new().oath_totp(&secret, step0)?;
+        let confirm = alice
+            .post_form("/mfa/totp/confirm", &pending_csrf, None, &[("code", &code0)])
+            .await?;
+        confirm.status(302);
+        assert_eq!(confirm.location()?, "/login");
+
+        // Flash notification asks user to log in again; pending login was cleared.
+        let login_again = alice.get("/login").await?;
+        login_again.status(200);
+        assert!(
+            login_again
+                .text
+                .contains("Multi-factor method configured, Please now login again")
+        );
+        let setup_blocked = alice.get("/mfa/setup").await?;
+        setup_blocked.status(302);
+        assert_eq!(setup_blocked.location()?, "/login");
+
+        // Sign in again -> /mfa/verify -> complete with step0 + 1 -> signed in!
+        let (login2, _, _) = alice
+            .login_step1("enforced@example.invalid", "enforced-pass")
+            .await?;
+        login2.status(302);
+        assert_eq!(login2.location()?, "/mfa/verify");
+        let vpage = alice.get("/mfa/verify").await?;
+        let vcsrf = vpage.token()?.to_owned();
+        let code1 = Google2Fa::new().oath_totp(&secret, step0 + 1)?;
+        let done = alice
+            .post_form("/mfa/totp/verify", &vcsrf, None, &[("code", &code1)])
+            .await?;
+        done.status(302);
+        assert_eq!(done.location()?, "/");
+        alice.get("/books").await?.status(200);
+
+        // 2. Live session enforcement: flip optional_role.mfa_enforced = 1 on an active session!
+        let mut bob = server.client();
+        bob.login_step1("livebob@example.invalid", "livebob-pass")
+            .await?
+            .0
+            .status(302);
+        bob.get("/books").await?.status(200);
+
+        repo.update_role(
+            &admin,
+            optional_role.id,
+            &RoleInput {
+                name: "Optional MFA",
+                mfa_enforced: true,
+                permissions: &[Permission::BookViewAll],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        // Bob's existing live session is immediately forced out on the very next request!
+        let forced = bob.get("/books").await?;
+        forced.status(302);
+        assert_eq!(forced.location()?, "/login");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn self_removal_and_admin_reset_with_admin_guard_and_session_invalidation() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&cfg);
+        let admin_ctx = repo.user_context(1).await?;
+
+        let manager_role = repo
+            .create_role(
+                &admin_ctx,
+                &RoleInput {
+                    name: "User Manager",
+                    permissions: &[Permission::UsersManage, Permission::BookViewAll],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let member_role = repo
+            .create_role(
+                &admin_ctx,
+                &RoleInput {
+                    name: "Member",
+                    permissions: &[Permission::BookViewAll],
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let manager_user = repo
+            .create_user(
+                &admin_ctx,
+                &UserInput {
+                    name: "Manager Jane",
+                    email: "manager@example.invalid",
+                    password: Some("manager-pass"),
+                    role_ids: &[manager_role.id],
+                },
+            )
+            .await?;
+        let member_user = repo
+            .create_user(
+                &admin_ctx,
+                &UserInput {
+                    name: "Member Sam",
+                    email: "member@example.invalid",
+                    password: Some("member-pass"),
+                    role_ids: &[member_role.id],
+                },
+            )
+            .await?;
+
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let mfa_repo = MfaValueRepo::new(&f.repo);
+
+        // Give system Admin (id=1) TOTP so we can test the non-admin guard.
+        mfa_repo
+            .upsert_totp(Some(&key), 1, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", None)
+            .await?;
+
+        // Member signs in, enrolls both TOTP and backup codes, then tests self-removal.
+        let mut member_live = server.client();
+        member_live
+            .login_step1("member@example.invalid", "member-pass")
+            .await?
+            .0
+            .status(302);
+        let gen_codes = member_live.get("/mfa/backup_codes/generate").await?;
+        let codes_csrf = gen_codes.token()?.to_owned();
+        member_live
+            .post_form("/mfa/backup_codes/confirm", &codes_csrf, None, &[])
+            .await?
+            .status(302);
+        let gen_totp = member_live.get("/mfa/totp/generate").await?;
+        let totp_secret = secret_from_otpauth(&gen_totp.totp_uri()?)?;
+        let totp_csrf = gen_totp.token()?.to_owned();
+        let totp_code = Google2Fa::new().oath_totp(&totp_secret, current_totp_step()?)?;
+        member_live
+            .post_form("/mfa/totp/confirm", &totp_csrf, None, &[("code", &totp_code)])
+            .await?
+            .status(302);
+        assert_eq!(
+            mfa_repo.list_methods_for_user(member_user.id).await?,
+            vec![MfaMethod::Totp, MfaMethod::BackupCodes]
+        );
+
+        // Unknown method on DELETE /mfa/{method}/remove is ignored cleanly.
+        let setup_page = member_live.get("/mfa/setup").await?;
+        let setup_csrf = setup_page.token()?.to_owned();
+        let unknown = member_live
+            .post_form("/mfa/bogus/remove", &setup_csrf, Some("DELETE"), &[])
+            .await?;
+        unknown.status(302);
+        assert_eq!(unknown.location()?, "/mfa/setup");
+        assert_eq!(mfa_repo.list_methods_for_user(member_user.id).await?.len(), 2);
+
+        // Removing backup_codes deletes only backup_codes and audits mfa_remove_method.
+        let removed = member_live
+            .post_form("/mfa/backup_codes/remove", &setup_csrf, Some("DELETE"), &[])
+            .await?;
+        removed.status(302);
+        assert_eq!(removed.location()?, "/mfa/setup");
+        assert_eq!(
+            mfa_repo.list_methods_for_user(member_user.id).await?,
+            vec![MfaMethod::Totp]
+        );
+
+        let activities = f.table("activities");
+        let remove_audit: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {activities} WHERE type=? AND user_id=? AND detail='backup_codes'"
+        )))
+        .bind(ActivityType::MFA_REMOVE_METHOD)
+        .bind(member_user.id)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(remove_audit, 1);
+
+        // Member also opens a second pending-login browser session.
+        let mut member_pending = server.client();
+        let (p_login, _, _) = member_pending
+            .login_step1("member@example.invalid", "member-pass")
+            .await?;
+        p_login.status(302);
+        assert_eq!(p_login.location()?, "/mfa/verify");
+        member_live.get("/books").await?.status(200);
+
+        // Non-admin user manager signs in.
+        let mut manager = server.client();
+        manager
+            .login_step1("manager@example.invalid", "manager-pass")
+            .await?
+            .0
+            .status(302);
+        let mgr_csrf = manager
+            .get(&format!("/settings/users/{}", member_user.id))
+            .await?
+            .token()?
+            .to_owned();
+
+        // Non-admin user manager CANNOT reset system Admin's MFA (M1 admin guard -> 403).
+        let denied = manager
+            .post_form("/settings/users/1/mfa", &mgr_csrf, Some("DELETE"), &[])
+            .await?;
+        denied.status(403);
+        assert!(mfa_repo.has_any_for_user(1).await?);
+
+        // Non-admin user manager CAN reset regular member's MFA -> deletes rows, invalidates sessions, audits.
+        let reset = manager
+            .post_form(
+                &format!("/settings/users/{}/mfa", member_user.id),
+                &mgr_csrf,
+                Some("DELETE"),
+                &[],
+            )
+            .await?;
+        reset.status(302);
+        assert_eq!(reset.location()?, format!("/settings/users/{}", member_user.id));
+        assert!(!mfa_repo.has_any_for_user(member_user.id).await?);
+
+        let reset_audit: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {activities} WHERE type=? AND user_id=? AND detail=?"
+        )))
+        .bind(ActivityType::USER_MFA_RESET)
+        .bind(manager_user.id)
+        .bind(format!("({}) {}", member_user.id, member_user.name))
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(reset_audit, 1);
+
+        // Both target member's active session AND pending session were invalidated!
+        let invalidated_live = member_live.get("/books").await?;
+        invalidated_live.status(302);
+        assert_eq!(invalidated_live.location()?, "/login");
+
+        let invalidated_pending = member_pending.get("/mfa/verify").await?;
+        invalidated_pending.status(302);
+        assert_eq!(invalidated_pending.location()?, "/login");
+
+        // Manager's own session remains active.
+        manager.get("/books").await?.status(200);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn missing_app_key_fails_closed_on_mfa_routes_and_triggers_startup_warning() -> Result {
+    live(|f| async move {
+        let server = Server::start(&f, "", None).await?;
+        let mut admin = server.client();
+        admin.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?.0.status(302);
+        let csrf = admin.get("/my-account/auth").await?.token()?.to_owned();
+
+        // All MFA enrollment endpoints fail closed with 503 EncryptionUnavailable when APP_KEY is absent.
+        for path in ["/mfa/setup", "/mfa/totp/generate", "/mfa/backup_codes/generate"] {
+            let reply = admin.get(path).await?;
+            reply.status(503);
+            assert!(
+                reply
+                    .text
+                    .contains("application encryption key is not configured"),
+                "unexpected body for {path}: {}",
+                reply.text
+            );
+        }
+        for path in ["/mfa/totp/confirm", "/mfa/backup_codes/confirm"] {
+            let reply = admin.post_form(path, &csrf, None, &[("code", "123456")]).await?;
+            reply.status(503);
+            assert!(
+                reply
+                    .text
+                    .contains("application encryption key is not configured")
+            );
+        }
+
+        // Startup warning is None with 0 rows, Some(...) when rows exist without APP_KEY, None when APP_KEY set.
+        let cfg_no_key = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        let cfg_with_key = OxShelfConfig::from_pairs([("APP_KEY", FIXTURE_KEY)])?;
+        assert!(startup_mfa_warning(&cfg_no_key, &f.repo).await.is_none());
+
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        MfaValueRepo::new(&f.repo)
+            .upsert_totp(Some(&key), 1, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", None)
+            .await?;
+        let warning = startup_mfa_warning(&cfg_no_key, &f.repo)
+            .await
+            .ok_or("expected startup warning when mfa_values rows exist without APP_KEY")?;
+        assert!(warning.contains("mfa_values"));
+        assert!(warning.contains("APP_KEY"));
+        assert!(startup_mfa_warning(&cfg_with_key, &f.repo).await.is_none());
+        Ok(())
+    })
+    .await
+}

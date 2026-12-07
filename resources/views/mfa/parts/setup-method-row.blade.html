@@ -1,0 +1,30 @@
+<div class="grid half gap-xl">
+    <div>
+        <div class="setting-list-label">{{ php::echo(trans(format('auth.mfa_option_{}_title', php::strval(method)))) }}</div>
+        <p class="small">
+            {{ php::echo(trans(format('auth.mfa_option_{}_desc', php::strval(method)))) }}
+        </p>
+    </div>
+    <div class="pt-m">
+        @if(php::boolval(php::offset_coalesce(user_methods ?? {}, method) ?? false))
+            <div class="text-pos">
+                @icon('check-circle')
+                {{ php::echo(trans('auth.mfa_setup_configured')) }}
+            </div>
+            <a href="{{ php::echo(url(context('app_url'), format('/mfa/{}/generate', php::strval(method)))) }}" class="button outline small">{{ php::echo(trans('auth.mfa_setup_reconfigure')) }}</a>
+            <div component="dropdown" class="inline relative">
+                <button type="button" refs="dropdown@toggle" class="button outline small">{{ php::echo(trans('common.remove')) }}</button>
+                <div refs="dropdown@menu" class="dropdown-menu">
+                    <p class="text-neg small px-m mb-xs">{{ php::echo(trans('auth.mfa_setup_remove_confirmation')) }}</p>
+                    <form action="{{ php::echo(url(context('app_url'), format('/mfa/{}/remove', php::strval(method)))) }}" method="post">
+                        {!! csrf_field() !!}
+                        {!! method_field('delete') !!}
+                        <button class="text-link small text-item">{{ php::echo(trans('common.confirm')) }}</button>
+                    </form>
+                </div>
+            </div>
+        @else
+            <a href="{{ php::echo(url(context('app_url'), format('/mfa/{}/generate', php::strval(method)))) }}" class="button outline">{{ php::echo(trans('auth.mfa_setup_action')) }}</a>
+        @endif
+    </div>
+</div>

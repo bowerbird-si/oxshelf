@@ -9,6 +9,7 @@ mod m3c;
 mod m4a_exports;
 mod m4b_imports;
 mod m4c_themes;
+mod mfa;
 mod wiki;
 
 use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
@@ -79,6 +80,7 @@ pub struct WebApp {
     session_io: Arc<tokio::sync::RwLock<()>>,
     next_gc: std::sync::Mutex<Instant>,
     auth_limits: std::sync::Mutex<auth::Limits>,
+    mfa_limits: std::sync::Mutex<oxshelf_core::access::mfa::MfaVerificationLimiter>,
     api_limits: std::sync::Mutex<api::Limits>,
     export_limits: std::sync::Mutex<m4a_exports::WebLimits>,
     reset_jobs: Arc<tokio::sync::Semaphore>,
@@ -157,6 +159,7 @@ impl WebApp {
             session_io: Default::default(),
             next_gc: std::sync::Mutex::new(Instant::now()),
             auth_limits: Default::default(),
+            mfa_limits: Default::default(),
             api_limits: Default::default(),
             export_limits: Default::default(),
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
@@ -251,6 +254,10 @@ struct Session {
     fingerprint: Option<String>,
     #[serde(default)]
     mfa: oxshelf_core::access::mfa::MfaSessionState,
+    #[serde(default)]
+    mfa_setup_totp_secret: Option<String>,
+    #[serde(default)]
+    mfa_setup_backup_codes: Option<String>,
     intended: Option<String>,
     pending_email: Option<String>,
     #[serde(default)]
@@ -353,7 +360,7 @@ fn intended(mount: &str, url: &str) -> Option<String> {
         || path.contains("..")
         || matches!(
             path.split('/').nth(1),
-            Some("login" | "logout" | "register" | "password")
+            Some("login" | "logout" | "register" | "password" | "mfa")
         )
     {
         return None;
@@ -366,7 +373,20 @@ type Result<T> = std::result::Result<T, Failure>;
 enum Failure {
     Status(StatusCode),
     Invalid(&'static str),
+    Unavailable(&'static str),
     Internal,
+}
+
+impl From<oxshelf_core::access::mfa::MfaError> for Failure {
+    fn from(error: oxshelf_core::access::mfa::MfaError) -> Self {
+        match error {
+            oxshelf_core::access::mfa::MfaError::EncryptionUnavailable => {
+                Self::Unavailable("application encryption key is not configured")
+            }
+            oxshelf_core::access::mfa::MfaError::Domain(domain) => domain.into(),
+            _ => Self::Internal,
+        }
+    }
 }
 
 impl From<DomainError> for Failure {
@@ -401,6 +421,7 @@ struct WebRequest<'a> {
     app: &'a Arc<WebApp>,
     rendered: AtomicBool,
     client_ip: Option<IpAddr>,
+    session_id: Option<String>,
     session: Session,
     api_token_secret: Option<Value>,
     rotate: bool,
@@ -446,6 +467,7 @@ impl WebRequest<'_> {
         let (status, message) = match failure {
             Failure::Status(status) => (status, status.canonical_reason().unwrap_or("Page Expired")),
             Failure::Invalid(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
+            Failure::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Failure::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         };
         if ajax {
@@ -531,6 +553,32 @@ impl WebRequest<'_> {
         self.session.fingerprint =
             actor.and_then(|actor| actor.session_fingerprint(self.session.csrf.as_bytes()));
         self.ctx.csrf_token.clone_from(&self.session.csrf);
+    }
+
+    async fn invalidate_other_sessions_for_user(&self, target_user_id: u32) -> Result<()> {
+        let app = self.app.clone();
+        let current_id = self.session_id.clone();
+        let guard = app.session_io.clone().write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            app.services.sessions.destroy_where(&|id, bytes| {
+                if current_id.as_deref() == Some(id) {
+                    return false;
+                }
+                serde_json::from_slice::<Session>(bytes).is_ok_and(|session| {
+                    session.user_id == Some(target_user_id)
+                        || session
+                            .mfa
+                            .pending_login
+                            .as_ref()
+                            .is_some_and(|pending| pending.user_id == target_user_id)
+                })
+            })
+        })
+        .await
+        .map_err(|_| Failure::Internal)?
+        .map_err(|_| Failure::Internal)?;
+        Ok(())
     }
 
     async fn load_context(&mut self) -> Result<()> {
@@ -884,6 +932,7 @@ async fn dynamic(
     } else {
         m4c_themes::disallowed_method(&segments, &method)
             .or_else(|| m3c::disallowed_method(&segments, &method))
+            .or_else(|| mfa::disallowed_method(&segments, &method))
     };
     if let Some(allow) = allow {
         return (
@@ -979,6 +1028,7 @@ async fn dynamic(
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|address| address.0.ip()),
+        session_id: old_id.map(str::to_owned),
         session,
         api_token_secret,
         rotate: false,
@@ -1003,6 +1053,7 @@ async fn dynamic(
                 && req.session.intended.is_none()
                 && req.session.flash.is_empty()
                 && req.session.user_id.is_none()
+                && req.session.mfa.pending_login.is_none()
                 && !req.rotate))
     {
         return response;
@@ -1048,6 +1099,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         Some(&("login" | "logout" | "register" | "password"))
     ) {
         return auth::dispatch(req, segments).await;
+    }
+    if segments.first() == Some(&"mfa") {
+        return mfa::dispatch(req, segments).await;
     }
     if let ["help", page @ ("tinymce" | "wysiwyg")] = segments {
         if !matches!(req.method, Method::GET | Method::HEAD) {

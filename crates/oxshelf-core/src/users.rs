@@ -520,6 +520,40 @@ impl Repository {
         Ok(())
     }
 
+    /// Resets all MFA methods for `id`, enforcing `users-manage` and the administrator guard.
+    ///
+    /// Deletes all `mfa_values` and database `sessions` rows for `id` and records `user_mfa_reset`.
+    /// Callers using file sessions must also invalidate the target user's other file sessions.
+    pub async fn reset_user_mfa(&self, actor: &UserContext, id: u32) -> DomainResult<User> {
+        actor.require(Permission::UsersManage)?;
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let user = self.lock_account(&mut tx, id).await?;
+        self.guard_admin(&mut tx, id, None, actor).await?;
+        let mfa_values = self.prefix.table("mfa_values");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {mfa_values} WHERE user_id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let sessions = self.prefix.table("sessions");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {sessions} WHERE user_id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let mut event = self
+            .record_activity_with_ip(
+                &mut tx,
+                actor.id(),
+                ActivityType::USER_MFA_RESET,
+                ActivityDetail::Text(format!("({id}) {}", user.name)),
+                None,
+            )
+            .await?;
+        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
+        self.commit_with_activities(tx, [&event]).await?;
+        Ok(user)
+    }
+
     pub(crate) async fn lock_account(&self, db: &mut MySqlConnection, id: u32) -> DomainResult<User> {
         let users = self.prefix.table("users");
         let user: User = sqlx::query_as(AssertSqlSafe(format!(

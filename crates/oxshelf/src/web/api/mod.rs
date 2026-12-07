@@ -132,6 +132,11 @@ impl From<Failure> for ApiError {
         match error {
             Failure::Status(status) => Self::status(status),
             Failure::Invalid(message) => Self::validation(json!({ "request": [message] })),
+            Failure::Unavailable(message) => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message,
+                validation: None,
+            },
             Failure::Internal => Self::status(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }

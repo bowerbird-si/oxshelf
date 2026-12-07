@@ -367,6 +367,45 @@ impl Repository {
             .filter(|user| user.credential == credential))
     }
 
+    /// Verifies email/password credentials without applying email-confirmation or MFA gates.
+    ///
+    /// Missing, disabled, and `public` accounts take the same bcrypt verification path.
+    /// Pass the returned candidate into [`crate::access::LoginService::login`] to evaluate
+    /// confirmation and MFA enforcement.
+    pub async fn verify_standard_credentials(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> DomainResult<Option<AuthUser>> {
+        let users = self.prefix.table("users");
+        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id,password FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?)"
+        )))
+        .bind(email.trim())
+        .bind("public")
+        .fetch_optional(&self.pool)
+        .await?;
+        let (id, hash) = match row {
+            Some((id, hash)) => (Some(id), Some(hash)),
+            None => (None, None),
+        };
+        let credential = hash
+            .as_ref()
+            .map(|hash| <[u8; 32]>::from(Sha256::digest(hash.as_bytes())));
+        let password = password.to_owned();
+        let cost = self.auth.cost;
+        let valid = tokio::task::spawn_blocking(move || verify_with_cost(&password, hash.as_deref(), cost))
+            .await
+            .map_err(|_| DomainError::Password)?;
+        let Some(id) = id.filter(|_| valid) else {
+            return Ok(None);
+        };
+        Ok(self
+            .session_candidate(id)
+            .await?
+            .filter(|user| user.credential == credential))
+    }
+
     /// Loads a non-public user candidate with its current credential digest, without
     /// applying email-confirmation or MFA gates. Used by `LoginService::login`.
     pub async fn session_candidate(&self, id: u32) -> DomainResult<Option<UserContext>> {

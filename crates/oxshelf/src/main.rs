@@ -41,6 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Search index rebuilt.");
         return Ok(());
     }
+    if let Some(warning) = oxshelf::startup_mfa_warning(&config, &database).await {
+        eprintln!("{warning}");
+    }
     let root = Path::new(".");
     let services = oxshelf::Services::load(&config, root)?;
     let address = config.get("OXSHELF_LISTEN").unwrap_or("127.0.0.1:8080");

@@ -1,5 +1,8 @@
 use super::*;
-use oxshelf_core::auth::AccountToken;
+use oxshelf_core::{
+    access::{AccessError, LoginService},
+    auth::AccountToken,
+};
 use oxshelf_mail::MailConfig;
 
 use std::collections::{HashMap, VecDeque};
@@ -136,18 +139,30 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             )
         }
         ["login"] if post && standard => {
+            if req.session.user_id.is_some() {
+                return Ok(req.redirect("/"));
+            }
             let email = req.form.text("email");
             let password = req.form.text("password");
-            if let Some(user) = repo.authenticate(email, password).await? {
-                repo.audit_login(user.user()).await?;
-                let target = req
-                    .session
-                    .intended
-                    .take()
-                    .and_then(|url| intended(req.app.mount(), &url));
-                req.session = Session::default();
-                req.sign_in(Some(&user));
-                Ok(target.map_or_else(|| req.redirect("/"), |target| redirect(&target)))
+            if let Some(candidate) = repo.verify_standard_credentials(email, password).await? {
+                let old_fp = candidate
+                    .session_fingerprint(req.session.csrf.as_bytes())
+                    .ok_or(Failure::Internal)?;
+                let outcome = LoginService::new(repo)
+                    .login(
+                        candidate.id(),
+                        "standard",
+                        &mut req.session.mfa,
+                        req.session.csrf.as_bytes(),
+                        mfa::now_unix(),
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        AccessError::GuestLoginNotAllowed => forbidden(),
+                        AccessError::Domain(domain) => Failure::from(domain),
+                        _ => Failure::Internal,
+                    })?;
+                mfa::finish_login_outcome(req, outcome, &old_fp, None)
             } else {
                 Ok(req.validation(
                     "/login",

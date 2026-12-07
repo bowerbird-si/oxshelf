@@ -16,6 +16,7 @@ use base64::Engine as _;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use laravel_rust_google2fa_core::{Algorithm as TotpAlgorithm, Google2Fa};
 use rand::{Rng as _, RngExt as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -33,6 +34,12 @@ pub const OXSHELF_MFA_V1_PREFIX: &str = "oxshelf-mfa:v1:";
 
 /// HKDF domain-separation info string for `mfa_values` v1 encryption keys.
 const MFA_HKDF_INFO: &[u8] = b"oxshelf mfa_values v1";
+
+/// HKDF domain-separation info string for session-stored TOTP setup secrets.
+const MFA_SETUP_TOTP_HKDF_INFO: &[u8] = b"oxshelf mfa_setup_totp v1";
+
+/// HKDF domain-separation info string for session-stored backup-code setup sets.
+const MFA_SETUP_CODES_HKDF_INFO: &[u8] = b"oxshelf mfa_setup_backup_codes v1";
 
 /// Supported BookStack MFA methods (`mfa_values.method`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -453,6 +460,59 @@ impl<'a> AppKeyEncrypter<'a> {
         }
     }
 
+    /// Encrypts a pending TOTP setup secret for storage in the server-side session,
+    /// bound to `user_id` via AEAD associated data.
+    pub fn encrypt_setup_totp_secret(&self, user_id: u32, secret: &str) -> Result<String, MfaError> {
+        validate_totp_secret(secret)?;
+        let aad = format!("setup:{user_id}:totp");
+        self.encrypt_aead(MFA_SETUP_TOTP_HKDF_INFO, aad.as_bytes(), secret.as_bytes())
+    }
+
+    /// Decrypts a pending TOTP setup secret stored in the server-side session for `user_id`.
+    pub fn decrypt_setup_totp_secret(
+        &self,
+        user_id: u32,
+        encoded: &str,
+    ) -> Result<Zeroizing<String>, MfaError> {
+        let aad = format!("setup:{user_id}:totp");
+        let plaintext = self.decrypt_aead(
+            MFA_SETUP_TOTP_HKDF_INFO,
+            aad.as_bytes(),
+            encoded,
+            MAX_MFA_ENVELOPE_BYTES,
+        )?;
+        let secret =
+            Zeroizing::new(String::from_utf8(plaintext.to_vec()).map_err(|_| MfaError::InvalidEnvelope)?);
+        validate_totp_secret(&secret)?;
+        Ok(secret)
+    }
+
+    /// Encrypts a pending set of backup codes for storage in the server-side session,
+    /// bound to `user_id` via AEAD associated data.
+    pub fn encrypt_setup_backup_codes(&self, user_id: u32, codes: &[String]) -> Result<String, MfaError> {
+        validate_backup_codes(codes)?;
+        let json = Zeroizing::new(serde_json::to_vec(codes).map_err(|_| MfaError::InvalidEnvelope)?);
+        let aad = format!("setup:{user_id}:backup_codes");
+        self.encrypt_aead(MFA_SETUP_CODES_HKDF_INFO, aad.as_bytes(), &json)
+    }
+
+    /// Decrypts a pending set of backup codes stored in the server-side session for `user_id`.
+    pub fn decrypt_setup_backup_codes(
+        &self,
+        user_id: u32,
+        encoded: &str,
+    ) -> Result<BackupCodesRecord, MfaError> {
+        let aad = format!("setup:{user_id}:backup_codes");
+        let plaintext = self.decrypt_aead(
+            MFA_SETUP_CODES_HKDF_INFO,
+            aad.as_bytes(),
+            encoded,
+            MAX_MFA_ENVELOPE_BYTES,
+        )?;
+        let codes: Vec<String> = serde_json::from_slice(&plaintext).map_err(|_| MfaError::InvalidEnvelope)?;
+        BackupCodesRecord::new(codes)
+    }
+
     /// Builds an AES-256-GCM cipher from an HKDF-SHA256 subkey, zeroizing the subkey copy.
     fn cipher(&self, info: &[u8]) -> Result<Aes256Gcm, MfaError> {
         let hkdf = Hkdf::<Sha256>::new(None, self.key.as_bytes());
@@ -590,6 +650,78 @@ pub fn parse_php_serialized_string(input: &[u8]) -> Result<String, MfaError> {
     }
     let payload = &after_quote[..declared_len];
     String::from_utf8(payload.to_vec()).map_err(|_| MfaError::UnsupportedPhpSerialization)
+}
+
+/// RFC 6238 TOTP generation, `otpauth://` provisioning URI formatting, and replay-protected
+/// verification matching BookStack's `TotpService` (SHA-1, 6 digits, 30 s period, window ±1).
+pub struct TotpService;
+
+impl TotpService {
+    /// Length of newly generated Base32 secrets (32 characters = 160 bits per RFC 4226 §4).
+    pub const SECRET_LENGTH: usize = 32;
+
+    /// Verification window in time steps (±1 step = 90 s total window, matching `google2fa`).
+    pub const WINDOW: u64 = 1;
+
+    /// Minimum accepted TOTP code length during form validation.
+    pub const MIN_CODE_LEN: usize = 4;
+
+    /// Maximum accepted TOTP code length during form validation.
+    pub const MAX_CODE_LEN: usize = 12;
+
+    fn engine() -> Google2Fa {
+        // SHA-1, 6 digits, 30 s period, window 1; allow both 32-char new secrets and
+        // 16-char (or any 16..=128) legacy BookStack secrets.
+        Google2Fa::new()
+            .with_algorithm(TotpAlgorithm::Sha1)
+            .with_enforce_google_authenticator_compatibility(false)
+    }
+
+    /// Generates a fresh 32-character CSPRNG RFC 4648 Base32 secret (160 bits).
+    pub fn generate_secret() -> Result<Zeroizing<String>, MfaError> {
+        let secret = Google2Fa::new()
+            .with_algorithm(TotpAlgorithm::Sha1)
+            .generate_secret_key(Self::SECRET_LENGTH)
+            .map_err(|_| MfaError::InvalidPayload("failed to generate TOTP secret"))?;
+        Ok(Zeroizing::new(secret))
+    }
+
+    /// Formats an `otpauth://totp/...` provisioning URI matching `google2fa::getQRCodeUrl`
+    /// byte for byte.
+    pub fn generate_url(app_name: &str, email: &str, secret: &str) -> Result<String, MfaError> {
+        let clean_name: String = app_name.chars().filter(|c| !c.is_control()).collect();
+        let clean_email: String = email.chars().filter(|c| !c.is_control()).collect();
+        Self::engine()
+            .get_qr_code_url(&clean_name, &clean_email, secret)
+            .map_err(|_| MfaError::InvalidPayload("failed to build TOTP provisioning URI"))
+    }
+
+    /// Verifies `code` against `secret` at the current UTC clock while rejecting any time step
+    /// `<= last_step` (constant-time comparison across the ±1 window).
+    ///
+    /// Returns `Ok(Some(matched_step))` when valid and strictly newer than `last_step`,
+    /// or `Ok(None)` when invalid or replayed.
+    pub fn verify_code_newer(
+        secret: &str,
+        code: &str,
+        last_step: Option<u64>,
+    ) -> Result<Option<u64>, MfaError> {
+        Self::engine()
+            .verify_key_newer(secret, code, last_step, Some(Self::WINDOW))
+            .map_err(|_| MfaError::InvalidPayload("invalid TOTP secret"))
+    }
+
+    /// Deterministic version of [`Self::verify_code_newer`] at an explicit Unix timestamp.
+    pub fn verify_code_newer_at(
+        secret: &str,
+        code: &str,
+        last_step: Option<u64>,
+        unix_secs: u64,
+    ) -> Result<Option<u64>, MfaError> {
+        Self::engine()
+            .verify_key_newer_at(secret, code, last_step, Some(Self::WINDOW), unix_secs)
+            .map_err(|_| MfaError::InvalidPayload("invalid TOTP secret"))
+    }
 }
 
 /// Single-use backup-code generation, cleaning, and constant-time matching.
@@ -1709,5 +1841,75 @@ mod tests {
             full.record_and_check(u32::MAX, None, t0 + Duration::from_secs(61)),
             MfaRateLimitDecision::Allowed
         );
+    }
+
+    #[test]
+    fn totp_service_generates_160_bit_secrets_urls_and_enforces_replay_protection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let secret = TotpService::generate_secret()?;
+        assert_eq!(secret.len(), 32);
+        validate_totp_secret(&secret)?;
+
+        let url = TotpService::generate_url("OxShelf Docs", "alice@example.test", &secret)?;
+        assert_eq!(
+            url,
+            format!(
+                "otpauth://totp/OxShelf%20Docs:alice%40example.test?secret={}&issuer=OxShelf%20Docs&algorithm=SHA1&digits=6&period=30",
+                secret.as_str()
+            )
+        );
+
+        let g2fa = Google2Fa::new();
+        let ts = 1_700_000_100u64;
+        let step = g2fa.get_timestamp(ts);
+        let current_code = g2fa.oath_totp(&secret, step)?;
+        let prev_code = g2fa.oath_totp(&secret, step - 1)?;
+        let next_code = g2fa.oath_totp(&secret, step + 1)?;
+
+        // First verification matches current step.
+        assert_eq!(
+            TotpService::verify_code_newer_at(&secret, &current_code, None, ts)?,
+            Some(step)
+        );
+        // Replaying the same code or an older step within the ±1 window is rejected.
+        assert_eq!(
+            TotpService::verify_code_newer_at(&secret, &current_code, Some(step), ts)?,
+            None
+        );
+        assert_eq!(
+            TotpService::verify_code_newer_at(&secret, &prev_code, Some(step), ts)?,
+            None
+        );
+        // Advancing to a strictly newer step succeeds.
+        assert_eq!(
+            TotpService::verify_code_newer_at(&secret, &next_code, Some(step), ts)?,
+            Some(step + 1)
+        );
+
+        // Legacy 16-char BookStack secrets still verify and support replay protection.
+        let legacy_secret = "JBSWY3DPEHPK3PXP";
+        let legacy_code = g2fa.oath_totp(legacy_secret, step)?;
+        assert_eq!(
+            TotpService::verify_code_newer_at(legacy_secret, &legacy_code, None, ts)?,
+            Some(step)
+        );
+        assert_eq!(
+            TotpService::verify_code_newer_at(legacy_secret, &legacy_code, Some(step), ts)?,
+            None
+        );
+
+        // Session setup secret encryption binds to user_id AAD.
+        let key = fixture_key()?;
+        let enc = AppKeyEncrypter::new(&key);
+        let sealed = enc.encrypt_setup_totp_secret(7, &secret)?;
+        assert_eq!(
+            enc.decrypt_setup_totp_secret(7, &sealed)?.as_str(),
+            secret.as_str()
+        );
+        assert!(matches!(
+            enc.decrypt_setup_totp_secret(8, &sealed),
+            Err(MfaError::AuthenticationFailed)
+        ));
+        Ok(())
     }
 }
