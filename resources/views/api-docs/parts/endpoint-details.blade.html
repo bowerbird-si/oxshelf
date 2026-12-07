@@ -1,0 +1,41 @@
+<div class="mb-m">
+    @foreach(paragraph in endpoint.paragraphs)
+        <p class="mb-xxs">{{ paragraph }}</p>
+    @endforeach
+</div>
+
+@if(php::boolval(endpoint.body_params))
+    <details class="mb-m">
+        <summary class="text-muted">{{ endpoint.parameters_label }} Parameters</summary>
+        <table class="table">
+            <tr>
+                <th>Param Name</th>
+                <th>Value Rules</th>
+            </tr>
+            @foreach((param_name, rules) in endpoint.body_params)
+                <tr>
+                    <td>{{ param_name }}</td>
+                    <td>
+                        @foreach(rule in rules)
+                            <code class="mr-xs">{{ rule }}</code>
+                        @endforeach
+                    </td>
+                </tr>
+            @endforeach
+        </table>
+    </details>
+@endif
+
+@if(php::boolval(endpoint.example_request))
+    <details component="details-highlighter" class="mb-m">
+        <summary class="text-muted">Example Request</summary>
+        <pre><code class="language-json">{{ endpoint.example_request }}</code></pre>
+    </details>
+@endif
+
+@if(php::boolval(endpoint.example_response))
+    <details component="details-highlighter" class="mb-m">
+        <summary class="text-muted">Example Response</summary>
+        <pre><code class="language-json">{{ endpoint.example_response }}</code></pre>
+    </details>
+@endif

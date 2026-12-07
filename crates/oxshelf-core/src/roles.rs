@@ -2,6 +2,7 @@
 
 use crate::{
     DomainError, DomainResult,
+    api_admin::RolePatch,
     auth::UserContext,
     models::Role,
     permissions::{JointPermissionBuilder, Permission},
@@ -89,15 +90,54 @@ impl Repository {
 
     /// Creates a custom role, grants the selected permissions, and indexes its view permissions.
     pub async fn create_role(&self, actor: &UserContext, input: &RoleInput<'_>) -> DomainResult<Role> {
+        let names: Vec<_> = input
+            .permissions
+            .iter()
+            .map(|permission| permission.as_str())
+            .collect();
+        self.create_role_inner(
+            actor,
+            &RolePatch {
+                name: Some(input.name),
+                description: Some(input.description),
+                external_auth_id: Some(input.external_auth_id),
+                mfa_enforced: Some(input.mfa_enforced),
+                permissions: Some(&names),
+            },
+            true,
+        )
+        .await
+    }
+
+    /// Creates a role from the REST projection, ignoring unknown permission names.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::api_admin::RolePatch;
+    /// repo.create_api_role(actor, &RolePatch { name: Some("Operators"), ..Default::default() }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_api_role(&self, actor: &UserContext, input: &RolePatch<'_>) -> DomainResult<Role> {
+        self.create_role_inner(actor, input, false).await
+    }
+
+    async fn create_role_inner(
+        &self,
+        actor: &UserContext,
+        input: &RolePatch<'_>,
+        strict: bool,
+    ) -> DomainResult<Role> {
         actor.require(Permission::UserRolesManage)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let roles = self.prefix.table("roles");
         let result = sqlx::query(AssertSqlSafe(format!("INSERT INTO {roles} (display_name,description,external_auth_id,mfa_enforced,system_name,created_at,updated_at) VALUES (?,?,?,?,?,NOW(),NOW())")))
-            .bind(input.name.trim()).bind(input.description).bind(input.external_auth_id).bind(input.mfa_enforced).bind("").execute(&mut *tx).await?;
+            .bind(input.name.unwrap_or_default().trim()).bind(input.description.unwrap_or_default()).bind(input.external_auth_id.unwrap_or_default()).bind(input.mfa_enforced.unwrap_or_default()).bind("").execute(&mut *tx).await?;
         let id = u32::try_from(result.last_insert_id())
             .map_err(|_| DomainError::Invalid("role ID out of range"))?;
-        self.sync_permissions(&mut tx, id, input.permissions).await?;
+        self.sync_permissions(&mut tx, id, input.permissions.unwrap_or_default(), strict)
+            .await?;
         JointPermissionBuilder(self)
             .rebuild(&mut tx, None, Some(id))
             .await?;
@@ -111,6 +151,51 @@ impl Repository {
         actor: &UserContext,
         id: u32,
         input: &RoleInput<'_>,
+    ) -> DomainResult<Role> {
+        let names: Vec<_> = input
+            .permissions
+            .iter()
+            .map(|permission| permission.as_str())
+            .collect();
+        self.patch_role_inner(
+            actor,
+            id,
+            &RolePatch {
+                name: Some(input.name),
+                description: Some(input.description),
+                external_auth_id: Some(input.external_auth_id),
+                mfa_enforced: Some(input.mfa_enforced),
+                permissions: Some(&names),
+            },
+            true,
+        )
+        .await
+    }
+
+    /// Updates a role without overwriting omitted fields or grants.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::api_admin::RolePatch;
+    /// repo.patch_role(actor, 7, &RolePatch { name: Some("Operators"), ..Default::default() }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn patch_role(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        input: &RolePatch<'_>,
+    ) -> DomainResult<Role> {
+        self.patch_role_inner(actor, id, input, false).await
+    }
+
+    async fn patch_role_inner(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        input: &RolePatch<'_>,
+        strict: bool,
     ) -> DomainResult<Role> {
         actor.require(Permission::UserRolesManage)?;
         let mut tx = self.pool.begin().await?;
@@ -129,29 +214,41 @@ impl Repository {
         let external_auth_id = if role.system_name.is_empty() {
             input.external_auth_id
         } else {
-            &role.external_auth_id
+            None
         };
         let mfa = if role.system_name == "public" {
-            role.mfa_enforced
+            None
         } else {
             input.mfa_enforced
         };
-        sqlx::query(AssertSqlSafe(format!("UPDATE {roles} SET display_name=?,description=?,external_auth_id=?,mfa_enforced=?,updated_at=NOW() WHERE id=?")))
-            .bind(input.name.trim()).bind(input.description).bind(external_auth_id).bind(mfa).bind(id).execute(&mut *tx).await?;
-        let mut selected = input.permissions.to_vec();
-        if role.system_name == "admin" {
-            selected.extend([
-                Permission::UsersManage,
-                Permission::UserRolesManage,
-                Permission::RestrictionsManageAll,
-                Permission::RestrictionsManageOwn,
-                Permission::SettingsManage,
-            ]);
+        if input.name.is_some()
+            || input.description.is_some()
+            || external_auth_id.is_some()
+            || mfa.is_some()
+            || input.permissions.is_some()
+        {
+            sqlx::query(AssertSqlSafe(format!("UPDATE {roles} SET display_name=COALESCE(?,display_name),description=COALESCE(?,description),external_auth_id=COALESCE(?,external_auth_id),mfa_enforced=COALESCE(?,mfa_enforced),updated_at=NOW() WHERE id=?")))
+                .bind(input.name.map(str::trim)).bind(input.description).bind(external_auth_id).bind(mfa).bind(id).execute(&mut *tx).await?;
         }
-        self.sync_permissions(&mut tx, id, &selected).await?;
-        JointPermissionBuilder(self)
-            .rebuild(&mut tx, None, Some(id))
-            .await?;
+        if let Some(permissions) = input.permissions {
+            let mut selected = permissions.to_vec();
+            if role.system_name == "admin" {
+                selected.extend(
+                    [
+                        Permission::UsersManage,
+                        Permission::UserRolesManage,
+                        Permission::RestrictionsManageAll,
+                        Permission::RestrictionsManageOwn,
+                        Permission::SettingsManage,
+                    ]
+                    .map(Permission::as_str),
+                );
+            }
+            self.sync_permissions(&mut tx, id, &selected, strict).await?;
+            JointPermissionBuilder(self)
+                .rebuild(&mut tx, None, Some(id))
+                .await?;
+        }
         tx.commit().await?;
         self.role(id).await?.ok_or(DomainError::NotFound)
     }
@@ -234,7 +331,8 @@ impl Repository {
         &self,
         db: &mut MySqlConnection,
         role: u32,
-        selected: &[Permission],
+        selected: &[&str],
+        strict: bool,
     ) -> DomainResult<()> {
         let grants = self.prefix.table("role_permissions");
         let pivot = self.prefix.table("permission_role");
@@ -242,7 +340,7 @@ impl Repository {
             .bind(role)
             .execute(&mut *db)
             .await?;
-        for name in selected.iter().map(|p| p.as_str()).collect::<BTreeSet<_>>() {
+        for name in selected.iter().copied().collect::<BTreeSet<_>>() {
             let result = sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {pivot} (role_id,permission_id) SELECT ?,id FROM {grants} WHERE name=?"
             )))
@@ -250,7 +348,7 @@ impl Repository {
             .bind(name)
             .execute(&mut *db)
             .await?;
-            if result.rows_affected() != 1 {
+            if strict && result.rows_affected() != 1 {
                 return Err(DomainError::Invalid("not a stored role permission"));
             }
         }

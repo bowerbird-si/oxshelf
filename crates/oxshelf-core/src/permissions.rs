@@ -786,10 +786,72 @@ impl<'a> PermissionsUpdater<'a> {
         rules: &[EntityPermissionRule],
         owner: Option<u32>,
     ) -> DomainResult<()> {
+        self.write_entity_permissions(actor, key, Some(rules), None, owner, false)
+            .await?;
+        Ok(())
+    }
+
+    /// Applies a partial REST permissions change and returns the resulting configuration.
+    ///
+    /// ```no_run
+    /// # async fn example(updater: &oxshelf_core::permissions::PermissionsUpdater<'_>, actor: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::api_admin::ContentPermissionsPatch;
+    /// let data = updater.patch_entity_permissions(actor, key, ContentPermissionsPatch::default()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn patch_entity_permissions(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+        patch: crate::api_admin::ContentPermissionsPatch<'_>,
+    ) -> DomainResult<serde_json::Value> {
+        self.write_entity_permissions(actor, key, patch.roles, patch.fallback, patch.owner, true)
+            .await
+    }
+
+    /// Reads the REST permissions configuration for a visible, administrable entity.
+    ///
+    /// ```no_run
+    /// # async fn example(updater: &oxshelf_core::permissions::PermissionsUpdater<'_>, actor: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let data = updater.read_entity_permissions(actor, key).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn read_entity_permissions(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+    ) -> DomainResult<serde_json::Value> {
+        let entity = self
+            .0
+            .visible_entity(actor, key)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        if !PermissionApplicator::new(self.0, actor)
+            .check_ownable_user_access(&entity, Permission::RestrictionsManage)
+            .await?
+        {
+            return Err(DomainError::Forbidden);
+        }
+        self.0
+            .content_permission_resource(&mut *self.0.pool.acquire().await?, &entity)
+            .await
+    }
+
+    async fn write_entity_permissions(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+        roles: Option<&[EntityPermissionRule]>,
+        fallback: Option<Option<EntityPermissionRule>>,
+        owner: Option<u32>,
+        api: bool,
+    ) -> DomainResult<serde_json::Value> {
         let repo = self.0;
         let mut tx = repo.pool.begin().await?;
         repo.lock_domain(&mut tx).await?;
-        let entity = repo.lock_entity(&mut tx, key).await?;
+        let mut entity = repo.lock_entity(&mut tx, key).await?;
         let access = PermissionApplicator::new(repo, actor);
         access.require(&mut tx, &entity, Permission::View).await?;
         if key.kind == EntityType::Page {
@@ -798,7 +860,25 @@ impl<'a> PermissionsUpdater<'a> {
         access
             .require(&mut tx, &entity, Permission::RestrictionsManage)
             .await?;
-        self.replace(&mut tx, key, rules).await?;
+        if api {
+            let table = repo.prefix.table("entity_permissions");
+            let mut rules: Vec<EntityPermissionRule> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT role_id,`view`,`create`,`update`,`delete` FROM {table} WHERE entity_id=? AND entity_type=?"
+            ))).bind(key.id).bind(key.kind.as_str()).fetch_all(&mut *tx).await?;
+            if let Some(roles) = roles {
+                rules.retain(|rule| rule.role_id == 0);
+                rules.extend(roles.iter().copied().filter(|rule| rule.role_id != 0));
+            }
+            if let Some(fallback) = fallback {
+                rules.retain(|rule| rule.role_id != 0);
+                rules.extend(fallback.map(|rule| EntityPermissionRule { role_id: 0, ..rule }));
+            }
+            if roles.is_some() || fallback.is_some() {
+                self.replace(&mut tx, key, &rules).await?;
+            }
+        } else if let Some(roles) = roles {
+            self.replace(&mut tx, key, roles).await?;
+        }
         let mut owner_changed = false;
         if let Some(owner) = owner {
             let entities = repo.prefix.table("entities");
@@ -816,8 +896,16 @@ impl<'a> PermissionsUpdater<'a> {
             repo.emit_entity_event(&mut tx, EntityEvent::Updated(&entity))
                 .await?;
         }
+        let response = if api {
+            if owner_changed {
+                entity.owned_by = owner;
+            }
+            repo.content_permission_resource(&mut tx, &entity).await?
+        } else {
+            serde_json::Value::Null
+        };
         tx.commit().await?;
-        Ok(())
+        Ok(response)
     }
 
     async fn replace(

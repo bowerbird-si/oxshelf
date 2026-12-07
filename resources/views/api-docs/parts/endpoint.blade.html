@@ -1,0 +1,17 @@
+<div class="flex-container-row items-center gap-m">
+    <span class="api-method text-mono" data-method="{{ endpoint.method }}">{{ endpoint.method }}</span>
+    <h5 id="{{ endpoint.name }}" class="text-mono pb-xs">
+        @if(endpoint.linkable)
+            <a style="color: inherit;" target="_blank" rel="noopener" href="{{ endpoint.url }}">{{ endpoint.url }}</a>
+        @else
+            <span>{{ endpoint.url }}</span>
+        @endif
+    </h5>
+    <h6 class="text-uppercase text-muted text-mono ml-auto">{{ endpoint.controller_method_kebab }}</h6>
+</div>
+
+@include('api-docs.parts.endpoint-details')
+
+@if(!loop.last)
+    <hr>
+@endif

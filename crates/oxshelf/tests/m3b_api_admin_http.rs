@@ -1,0 +1,696 @@
+//! Administrative REST resources and session-backed API screens against MariaDB.
+
+#[path = "../../oxshelf-core/tests/common/mod.rs"]
+mod common;
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, Response, StatusCode, header},
+};
+use common::{Fixture, Result, live};
+use oxshelf::{Services, WebApp, web_router};
+use oxshelf_cache::{FileSessions, SessionStore};
+use oxshelf_core::{
+    activity::{ActivityDetail, ActivityType},
+    api_tokens::ApiTokenRepo,
+    config::OxShelfConfig,
+    entities::ContainerInput,
+    permissions::{Permission, PermissionsUpdater},
+    repository::Repository,
+    revisions::PageInput,
+    roles::RoleInput,
+    search::SearchIndex,
+    settings::SettingsRepo,
+    trash::TrashCan,
+    users::UserInput,
+};
+use serde_json::{Value, json};
+use sqlx::AssertSqlSafe;
+use std::{path::Path, time::Duration};
+use tower::ServiceExt;
+
+const BASE: &str = "https://example.test/wiki";
+const CSRF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ADMIN_SESSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const OTHER_SESSION: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+struct Harness {
+    app: Router,
+    repo: Repository,
+    auth: String,
+    dir: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn new(fixture: &Fixture) -> Result<Self> {
+        let config = OxShelfConfig::from_pairs([
+            ("APP_URL", BASE),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+            ("BCRYPT_ROUNDS", "4"),
+        ])?;
+        let repo = fixture
+            .repo
+            .clone()
+            .with_auth_options(&config)
+            .with_domain_hook(SearchIndex);
+        let users = fixture.table("users");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET password=? WHERE id=1")))
+            .bind(bcrypt::hash("fixture session password", 4)?)
+            .execute(&fixture.pool)
+            .await?;
+        let auth = authorization(&repo, 1).await?;
+        let dir = tempfile::tempdir()?;
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        services.sessions = Box::new(FileSessions::new(dir.path(), Duration::from_secs(3600)));
+        let app = web_router(WebApp::new(config, repo.clone(), services, root)?);
+        let harness = Self { app, repo, auth, dir };
+        harness.session(ADMIN_SESSION, 1).await?;
+        Ok(harness)
+    }
+
+    async fn session(&self, session: &str, user: u32) -> Result {
+        let user = self
+            .repo
+            .session_user(user)
+            .await?
+            .ok_or("missing session user")?;
+        let store = FileSessions::new(self.dir.path(), Duration::from_secs(3600));
+        store.write(
+            session,
+            &serde_json::to_vec(&json!({
+                "csrf":CSRF,"user_id":user.id(),"fingerprint":user.session_fingerprint(CSRF.as_bytes()),
+                "flash":{},"old":{},"errors":{},
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    async fn api_as(
+        &self,
+        auth: &str,
+        method: Method,
+        path: &str,
+        data: Option<Value>,
+    ) -> Result<Response<Body>> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/wiki{path}"))
+            .header(header::AUTHORIZATION, auth);
+        let body = if let Some(data) = data {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(data.to_string())
+        } else {
+            Body::empty()
+        };
+        Ok(self.app.clone().oneshot(request.body(body)?).await?)
+    }
+
+    async fn api(&self, method: Method, path: &str, data: Option<Value>, status: u16) -> Result<Value> {
+        api_json(self.api_as(&self.auth, method, path, data).await?, status, path).await
+    }
+
+    async fn web(
+        &self,
+        session: &str,
+        method: Method,
+        path: &str,
+        form: Option<&str>,
+    ) -> Result<Response<Body>> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/wiki{path}"))
+            .header(header::COOKIE, format!("oxshelf_session={session}"));
+        let body = if let Some(form) = form {
+            request = request.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            Body::from(format!("_token={CSRF}&{form}"))
+        } else {
+            Body::empty()
+        };
+        Ok(self.app.clone().oneshot(request.body(body)?).await?)
+    }
+
+    async fn user(&self, name: &str, grants: &[Permission]) -> Result<(u32, u32)> {
+        let admin = self.repo.user_context(1).await?;
+        let role = self
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name,
+                    permissions: grants,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = self
+            .repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name,
+                    email: &format!("{name}@example.test"),
+                    password: Some("fixture password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        Ok((user.id, role.id))
+    }
+}
+
+async fn authorization(repo: &Repository, user: u32) -> Result<String> {
+    let actor = repo.user_context(user).await?;
+    let token = ApiTokenRepo::new(repo)
+        .create(&actor, user, "fixture client", None)
+        .await?;
+    Ok(format!("Token {}:{}", token.token.token_id, token.secret))
+}
+
+async fn api_json(response: Response<Body>, status: u16, path: &str) -> Result<Value> {
+    let actual = response.status();
+    let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+    assert_eq!(
+        actual.as_u16(),
+        status,
+        "{path}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    if status == 204 {
+        assert!(body.is_empty());
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+async fn html(response: Response<Body>) -> Result<String> {
+    let status = response.status();
+    let body = String::from_utf8(to_bytes(response.into_body(), 2 * 1024 * 1024).await?.to_vec())?;
+    assert_eq!(status, 200, "{}", body.chars().take(500).collect::<String>());
+    Ok(body)
+}
+
+fn container(name: &str) -> ContainerInput<'_> {
+    ContainerInput {
+        name,
+        description_html: "Documentation",
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn roles_and_users_list_validate_and_apply_partial_changes() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let invalid = h
+            .api(
+                Method::POST,
+                "/api/roles",
+                Some(json!({"mfa_enforced":[],"description":"x".repeat(181)})),
+                422,
+            )
+            .await?;
+        assert_eq!(
+            invalid["error"]["validation"]["display_name"],
+            json!(["The display name field is required."])
+        );
+        assert!(invalid["error"]["validation"]["description"].is_array());
+        let role = h.api(Method::POST,"/api/roles",Some(json!({
+            "display_name":"Contributors","description":"maintains docs","external_auth_id":"team-edit",
+            "mfa_enforced":false,"permissions":["page-view-all","book-view-all","not-a-grant"],
+        })),200).await?;
+        let role_id = role["id"].as_u64().ok_or("missing role id")?;
+        let role_path = format!("/api/roles/{role_id}");
+        assert_eq!(role["permissions"], json!(["book-view-all", "page-view-all"]));
+        let updated = h
+            .api(
+                Method::PUT,
+                &role_path,
+                Some(json!({"description":"revised"})),
+                200,
+            )
+            .await?;
+        assert_eq!(updated["permissions"], role["permissions"]);
+        assert_eq!(updated["external_auth_id"], "team-edit");
+
+        let user = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({
+                    "name":"Contributor", "email":"contributor@example.test","language":"it",
+                    "external_auth_id":"external-account","roles":[role_id],"password":"fixture-password",
+                })),
+                200,
+            )
+            .await?;
+        let user_id = u32::try_from(user["id"].as_u64().ok_or("missing user id")?)?;
+        let user_path = format!("/api/users/{user_id}");
+        assert_eq!(user["profile_url"], format!("{BASE}/user/contributor"));
+        assert_eq!(user["edit_url"], format!("{BASE}/settings/users/{user_id}"));
+        assert_eq!(user["roles"][0]["id"], role_id);
+        assert!(user.get("password").is_none());
+        assert_eq!(
+            SettingsRepo::new(&h.repo).get_user(user_id, "language").await?,
+            "it"
+        );
+        let body = h.api(Method::GET, &user_path, None, 200).await?;
+        assert_eq!(body["external_auth_id"], "external-account");
+        let updated = h
+            .api(
+                Method::PUT,
+                &user_path,
+                Some(json!({"name":"Handbook Editor"})),
+                200,
+            )
+            .await?;
+        assert_eq!(updated["email"], "contributor@example.test");
+        assert_eq!(updated["roles"], user["roles"]);
+        let duplicate = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({"name":"Another","email":"contributor@example.test"})),
+                422,
+            )
+            .await?;
+        assert_eq!(
+            duplicate["error"]["validation"]["email"][0],
+            "The email has already been taken."
+        );
+        let invite = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({"name":"Invitee","email":"invitee@example.test","send_invite":1})),
+                200,
+            )
+            .await?;
+        let invitee = h
+            .repo
+            .user(u32::try_from(invite["id"].as_u64().ok_or("missing invitee id")?)?)
+            .await?
+            .ok_or("missing invitee")?;
+        assert!(h.repo.invitation_pending(&invitee).await?);
+
+        let role = h.api(Method::GET, &role_path, None, 200).await?;
+        assert_eq!(
+            role["users"][0],
+            json!({"id":user_id,"name":"Handbook Editor","slug":"handbook-editor"})
+        );
+        let roles = h
+            .api(
+                Method::GET,
+                "/api/roles?filter[display_name:like]=Contrib%25&count=1",
+                None,
+                200,
+            )
+            .await?;
+        assert_eq!(roles["total"], 1);
+        assert_eq!(roles["data"][0]["users_count"], 1);
+        let users = h
+            .api(
+                Method::GET,
+                "/api/users?filter[external_auth_id]=external-account",
+                None,
+                200,
+            )
+            .await?;
+        assert_eq!(users["total"], 1);
+        assert_eq!(users["data"][0]["id"], user_id);
+
+        let blocked = h.api(Method::DELETE, "/api/users/1", None, 500).await?;
+        assert_eq!(blocked["error"]["message"], "You cannot delete the only admin");
+        h.api(Method::DELETE, "/api/roles/1", None, 500).await?;
+        let invalid = h
+            .api(
+                Method::DELETE,
+                &format!("{user_path}?migrate_ownership_id=0"),
+                None,
+                422,
+            )
+            .await?;
+        assert!(invalid["error"]["validation"]["migrate_ownership_id"].is_array());
+        h.api(
+            Method::DELETE,
+            &format!("{user_path}?migrate_ownership_id=1"),
+            None,
+            204,
+        )
+        .await?;
+        h.api(Method::DELETE, &role_path, None, 204).await?;
+        h.api(Method::GET, &role_path, None, 404).await?;
+        let method = h
+            .api_as(&h.auth, Method::PATCH, "/api/users", Some(json!({})))
+            .await?;
+        assert_eq!(method.status(), 405);
+        assert_eq!(method.headers()[header::ALLOW], "GET, HEAD, POST");
+        let (manager, _) = h
+            .user(
+                "AccountManager",
+                &[Permission::AccessApi, Permission::UsersManage],
+            )
+            .await?;
+        let manager = authorization(&h.repo, manager).await?;
+        assert_eq!(
+            h.api_as(
+                &manager,
+                Method::PUT,
+                "/api/users/1",
+                Some(json!({"name":"Blocked"}))
+            )
+            .await?
+            .status(),
+            403
+        );
+        assert_eq!(
+            h.api_as(
+                &manager,
+                Method::POST,
+                "/api/users",
+                Some(json!({
+                    "name":"Blocked","email":"blocked@example.test","roles":[1]
+                }))
+            )
+            .await?
+            .status(),
+            403
+        );
+        assert_eq!(
+            h.api_as(&manager, Method::GET, "/api/audit-log", None)
+                .await?
+                .status(),
+            403
+        );
+        let protected = h
+            .api(
+                Method::PUT,
+                "/api/roles/1",
+                Some(json!({"permissions":["access-api"]})),
+                200,
+            )
+            .await?;
+        assert_eq!(
+            protected["permissions"],
+            json!([
+                "access-api",
+                "restrictions-manage-all",
+                "restrictions-manage-own",
+                "settings-manage",
+                "user-roles-manage",
+                "users-manage"
+            ])
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn search_and_tag_aggregates_enforce_visibility_and_scope() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let admin = h.repo.user_context(1).await?;
+        let (reader, role) = h.user("Reader",&[Permission::AccessApi,Permission::PageViewAll,Permission::BookViewAll,Permission::ChapterViewAll]).await?;
+        let reader_auth = authorization(&h.repo,reader).await?;
+        let book = h.repo.create_book(&admin,&container("Field Manual")).await?.entity;
+        let chapter = h.repo.create_chapter(&admin,book.key.id,&container("Needle Chapter")).await?.entity;
+        let page = h.repo.create_page(&admin,book.key.id,Some(chapter.key.id),&PageInput {
+            name:Some("Needle Page"),html:Some("<p>Needle &lt;literal&gt;</p>"),..Default::default()
+        }).await?.entity;
+        let hidden = h.repo.create_page(&admin,book.key.id,None,&PageInput {
+            name:Some("Needle Secret"),..Default::default()
+        }).await?.entity;
+        let tag_table = f.table("tags");
+        for (page_id, tag_value) in [(page.key.id,"public"),(hidden.key.id,"secret")] {
+            sqlx::query(AssertSqlSafe(format!("INSERT INTO {tag_table}(entity_id,entity_type,name,value,`order`) VALUES (?,'page','Topic',?,0)")))
+                .bind(page_id).bind(tag_value).execute(&f.pool).await?;
+        }
+        let hidden_path = format!("/api/content-permissions/page/{}",hidden.key.id);
+        h.api(Method::PUT,&hidden_path,Some(json!({"role_permissions":[
+            {"role_id":role,"view":false,"create":false,"update":false,"delete":false}
+        ]})),200).await?;
+        let search = |path| h.api_as(&reader_auth,Method::GET,path,None);
+        let results = api_json(search("/api/search?query=Needle").await?,200,"search").await?;
+        assert_eq!(results["total"],2);
+        let page_row = results["data"].as_array().and_then(|rows| rows.iter().find(|row| row["type"]=="page")).ok_or("missing page")?;
+        assert_eq!(page_row["preview_html"]["name"],"<strong>Needle</strong> Page");
+        assert!(page_row["preview_html"]["content"].as_str().is_some_and(|html| html.contains("&lt;literal&gt;")));
+        assert_eq!(page_row["url"],format!("{BASE}/books/field-manual/page/needle-page"));
+        assert_eq!(page_row["book"]["id"],book.key.id);
+        assert_eq!(page_row["chapter"]["id"],chapter.key.id);
+        assert_eq!(page_row["tags"],json!([{"name":"Topic","value":"public","order":0}]));
+
+        for (kind,id,total) in [("book",book.key.id,2),("chapter",chapter.key.id,1)] {
+            let path = format!("/api/search/{kind}/{id}?query=Needle&count=1");
+            let body = api_json(h.api_as(&reader_auth,Method::GET,&path,None).await?,200,&path).await?;
+            assert_eq!(body["total"],total);
+            assert_eq!(body["data"].as_array().map(Vec::len),Some(1));
+        }
+        let invalid = api_json(search("/api/search?page=0&count=101").await?,422,"search validation").await?;
+        for key in ["query","count","page"] {
+            assert!(invalid["error"]["validation"][key].is_array());
+        }
+        let tags = api_json(search("/api/tags/names?filter[name:like]=Top%25").await?,200,"tag names").await?;
+        assert_eq!(tags,json!({"total":1,"data":[{"name":"Topic","values":1,"usages":1,
+            "page_count":1,"chapter_count":0,"book_count":0,"shelf_count":0}]}));
+        let values = api_json(search("/api/tags/values-for-name?name=Topic&filter[value]=public").await?,200,"tag values").await?;
+        assert_eq!(values["data"][0]["value"],"public");
+        assert_eq!(values["total"],1);
+        assert_eq!(search("/api/tags/values-for-name").await?.status(),422);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn content_permissions_and_recycle_bin_keep_domain_guards() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let admin = h.repo.user_context(1).await?;
+        let (reader, role) = h.user("Operator",&[Permission::AccessApi,Permission::BookViewAll,Permission::UsersManage,Permission::SettingsManage]).await?;
+        let reader_auth = authorization(&h.repo,reader).await?;
+        let book = h.repo.create_book(&admin,&container("Retention")).await?.entity;
+        let page = h.repo.create_page(&admin,book.key.id,None,&PageInput {name:Some("Discard"),..Default::default()}).await?.entity;
+        let path = format!("/api/content-permissions/book/{}",book.key.id);
+        let initial = h.api(Method::GET,&path,None,200).await?;
+        assert_eq!(initial["fallback_permissions"],json!({"inheriting":true,"view":null,"create":null,"update":null,"delete":null}));
+        let set = h.api(Method::PUT,&path,Some(json!({
+            "owner_id":reader,
+            "role_permissions":[{"role_id":role,"view":true,"create":false,"update":false,"delete":false}],
+            "fallback_permissions":{"inheriting":false,"view":false,"create":false,"update":false,"delete":false},
+        })),200).await?;
+        assert_eq!(set["owner"]["id"],reader);
+        assert_eq!(set["role_permissions"][0]["role"]["display_name"],"Operator");
+        assert_eq!(set["fallback_permissions"]["view"],false);
+        let clear = h.api(Method::PUT,&path,Some(json!({"fallback_permissions":null})),200).await?;
+        assert_eq!(clear["role_permissions"],set["role_permissions"]);
+        assert_eq!(clear["fallback_permissions"],initial["fallback_permissions"]);
+        let rules = PermissionsUpdater::new(&h.repo).entity_rules(&admin,book.key).await?;
+        assert_eq!(rules.len(),1);
+        let permission_error = api_json(h.api_as(&reader_auth,Method::GET,&path,None).await?,403,&path).await?;
+        assert_eq!(permission_error["error"]["message"],"You do not have permission to perform the requested action.");
+        assert_eq!(h.api_as(&reader_auth,Method::GET,"/api/recycle-bin",None).await?.status(),403);
+
+        let trash = TrashCan::new(&h.repo);
+        let deletion = trash.soft_destroy_page(&admin,page.key.id).await?;
+        let list = h.api(Method::GET,"/api/recycle-bin?filter[deletable_type]=page",None,200).await?;
+        assert_eq!(list["total"],1);
+        assert_eq!(list["data"][0]["deletable"]["parent"]["name"],"Retention");
+        let result = h.api(Method::PUT,&format!("/api/recycle-bin/{deletion}"),None,200).await?;
+        assert_eq!(result,json!({"restore_count":1}));
+        let deletion = trash.soft_destroy_book(&admin,book.key.id).await?;
+        let list = h.api(Method::GET,"/api/recycle-bin",None,200).await?;
+        assert_eq!(list["data"][0]["deletable"]["pages_count"],1);
+        assert_eq!(list["data"][0]["deletable"]["chapters_count"],0);
+        let result = h.api(Method::DELETE,&format!("/api/recycle-bin/{deletion}"),None,200).await?;
+        assert_eq!(result,json!({"delete_count":2}));
+
+        let mut tx = f.pool.begin().await?;
+        h.repo.record_activity_with_ip(&mut tx,1,ActivityType::AUTH_LOGIN,ActivityDetail::Text("Log in".into()),Some("203.0.113.0")).await?;
+        tx.commit().await?;
+        let audit = api_json(h.api_as(&reader_auth,Method::GET,"/api/audit-log?filter[type]=auth_login",None).await?,200,"audit").await?;
+        assert_eq!(audit["total"],1);
+        assert_eq!(audit["data"][0]["ip"],"203.0.113.0");
+        assert_eq!(audit["data"][0]["user"]["id"],1);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let docs = h.api(Method::GET, "/api/docs.json", None, 200).await?;
+        let groups = docs.as_object().ok_or("missing endpoint groups")?;
+        let rows: Vec<_> = groups.values().filter_map(Value::as_array).flatten().collect();
+        assert_eq!(rows.len(), 62);
+        assert_eq!(docs["docs"][0]["name"], "docs-display");
+        assert!(rows.iter().all(|row| {
+            row["uri"]
+                .as_str()
+                .is_some_and(|uri| !uri.contains("import") && !uri.contains("/export/"))
+        }));
+        let response = h.web(ADMIN_SESSION, Method::GET, "/api", None).await?;
+        assert_eq!(response.headers()[header::LOCATION], "/wiki/api/docs");
+        let page = html(h.web(ADMIN_SESSION, Method::GET, "/api/docs", None).await?).await?;
+        for text in [
+            "Jump To Section",
+            "Getting Started",
+            "Show a JSON view of the API docs data.",
+            "/wiki/api/docs.json",
+            "content-permissions-update",
+        ] {
+            assert!(page.contains(text), "docs missing {text}");
+        }
+        for ext in ["html", "json"] {
+            let download = h
+                .web(
+                    ADMIN_SESSION,
+                    Method::GET,
+                    &format!("/api/docs/download?format={ext}"),
+                    None,
+                )
+                .await?;
+            assert_eq!(
+                download.headers()[header::CONTENT_TYPE],
+                "application/octet-stream"
+            );
+            assert!(
+                download.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()?
+                    .contains(&format!("-api-docs.{ext}"))
+            );
+            let body = html(download).await?;
+            assert!(body.contains("Getting Started"));
+            assert!(!body.contains("Jump To Section"));
+            if ext == "json" {
+                assert!(serde_json::from_str::<Value>(&body)?["getting-started-guide"].is_string());
+            }
+        }
+
+        let create = html(
+            h.web(
+                ADMIN_SESSION,
+                Method::GET,
+                "/api-tokens/1/create?context=my-account",
+                None,
+            )
+            .await?,
+        )
+        .await?;
+        assert!(create.contains("/wiki/my-account/auth#api_tokens"));
+        let response = h
+            .web(
+                ADMIN_SESSION,
+                Method::POST,
+                "/api-tokens/1/create",
+                Some("name=Test+Token&expires_at=2090-01-02"),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers()[header::LOCATION]
+            .to_str()?
+            .strip_prefix("/wiki")
+            .ok_or("missing mount")?
+            .to_owned();
+        let token_id: u32 = location.rsplit('/').next().ok_or("missing token id")?.parse()?;
+        let store = FileSessions::new(h.dir.path(), Duration::from_secs(3600));
+        let session: Value = serde_json::from_slice(&store.read(ADMIN_SESSION)?.ok_or("missing session")?)?;
+        let secret = session["flash"][format!("api-token-secret:{token_id}")]
+            .as_str()
+            .ok_or("missing flashed secret")?;
+        assert_eq!(secret.len(), 32);
+        let head = h.web(ADMIN_SESSION, Method::HEAD, &location, None).await?;
+        assert_eq!(head.status(), 200);
+        let first = html(h.web(ADMIN_SESSION, Method::GET, &location, None).await?).await?;
+        assert!(first.contains(secret));
+        let second = html(h.web(ADMIN_SESSION, Method::GET, &location, None).await?).await?;
+        assert!(!second.contains(secret));
+        assert!(second.contains("2090-01-02"));
+        let update = h
+            .web(
+                ADMIN_SESSION,
+                Method::POST,
+                &location,
+                Some("_method=put&name=Edited+Token"),
+            )
+            .await?;
+        assert_eq!(update.status(), 302);
+        for path in ["/settings/users/1", "/my-account/auth"] {
+            let listing = html(h.web(ADMIN_SESSION, Method::GET, path, None).await?).await?;
+            assert!(listing.contains("Edited Token"), "{path} missing token");
+            assert!(!listing.contains(secret));
+        }
+
+        let (manager, _) = h
+            .user("Manager", &[Permission::AccessApi, Permission::UsersManage])
+            .await?;
+        h.session(OTHER_SESSION, manager).await?;
+        for (method, path, form) in [
+            (Method::GET, "/api-tokens/1/create".to_owned(), None),
+            (Method::GET, location.clone(), None),
+            (Method::POST, location.clone(), Some("_method=delete")),
+            (Method::GET, "/api-tokens/2/create".to_owned(), None),
+        ] {
+            assert_eq!(h.web(OTHER_SESSION, method, &path, form).await?.status(), 403);
+        }
+        let settings = html(
+            h.web(OTHER_SESSION, Method::GET, "/settings/users/1", None)
+                .await?,
+        )
+        .await?;
+        assert!(!settings.contains("Edited Token"));
+        authorization(&h.repo, manager).await?;
+        let (manage_only, _) = h.user("ManageOnly", &[Permission::UsersManage]).await?;
+        h.session(OTHER_SESSION, manage_only).await?;
+        assert_eq!(
+            h.web(OTHER_SESSION, Method::GET, "/api/docs", None)
+                .await?
+                .status(),
+            403
+        );
+        let denied_create = format!("/api-tokens/{manager}/create");
+        assert_eq!(
+            h.web(OTHER_SESSION, Method::GET, &denied_create, None)
+                .await?
+                .status(),
+            403
+        );
+        let managed_user = html(
+            h.web(
+                OTHER_SESSION,
+                Method::GET,
+                &format!("/settings/users/{manager}"),
+                None,
+            )
+            .await?,
+        )
+        .await?;
+        assert!(managed_user.contains("fixture client"));
+        assert!(!managed_user.contains("Create Token"));
+        let confirm = html(
+            h.web(ADMIN_SESSION, Method::GET, &format!("{location}/delete"), None)
+                .await?,
+        )
+        .await?;
+        assert!(confirm.contains("Edited Token"));
+        for path in [&location, &format!("{location}/delete")] {
+            let response = h
+                .web(ADMIN_SESSION, Method::POST, path, Some("_method=delete"))
+                .await?;
+            if path == &location {
+                assert_eq!(
+                    response.headers()[header::LOCATION],
+                    "/wiki/my-account/auth#api_tokens"
+                );
+            } else {
+                assert_eq!(response.status(), 404);
+            }
+        }
+        Ok(())
+    })
+    .await
+}

@@ -1,5 +1,7 @@
 mod admin;
 mod api;
+mod api_docs;
+mod api_tokens_web;
 mod auth;
 mod input;
 mod m2;
@@ -184,6 +186,8 @@ struct Session {
     page_editor: Option<(u64, String)>,
     #[serde(default)]
     preferences: Map<String, Value>,
+    #[serde(default)]
+    api_token_context: Option<String>,
     flash: Map<String, Value>,
     old: Map<String, Value>,
     errors: Map<String, Value>,
@@ -318,6 +322,7 @@ struct WebRequest<'a> {
     rendered: AtomicBool,
     client_ip: Option<IpAddr>,
     session: Session,
+    api_token_secret: Option<Value>,
     rotate: bool,
     actor: Option<UserContext>,
     ctx: RenderRequestContext,
@@ -438,6 +443,10 @@ impl WebRequest<'_> {
         self.session.user_id = actor.map(UserContext::id);
         self.session.context_bookshelf_id = None;
         self.session.page_editor = None;
+        self.session.api_token_context = None;
+        self.session
+            .flash
+            .retain(|key, _| !key.starts_with(api_tokens_web::SECRET_PREFIX));
         self.session.fingerprint =
             actor.and_then(|actor| actor.session_fingerprint(self.session.csrf.as_bytes()));
         self.ctx.csrf_token.clone_from(&self.session.csrf);
@@ -688,7 +697,7 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
         headers(&mut response, &nonce, true, &app.config);
         return response;
     };
-    if api::is_path(&path) {
+    if api::is_path(&path) && path.trim_end_matches('/') != "/api" {
         let mut response = api::serve(&app, path.trim_end_matches('/'), parts, body).await;
         if head {
             *response.body_mut() = Body::empty();
@@ -799,6 +808,17 @@ async fn dynamic(
         || method != Method::GET
         || path.starts_with("/search/")
         || path.starts_with("/permissions/form-row/");
+    let api_token_secret = if method == Method::GET {
+        api_tokens_web::pull_secret(&mut session, path)
+    } else {
+        None
+    };
+    let mut flash = if keep_flash {
+        session.flash.clone()
+    } else {
+        std::mem::take(&mut session.flash)
+    };
+    flash.retain(|key, _| !key.starts_with(api_tokens_web::SECRET_PREFIX));
     let ctx = RenderRequestContext {
         csp_nonce: nonce,
         csrf_token: session.csrf.clone(),
@@ -812,11 +832,7 @@ async fn dynamic(
             .path_and_query()
             .map_or_else(|| parts.uri.path().into(), ToString::to_string),
         locale: app.config.get("APP_LANG").unwrap_or("en").into(),
-        session: if keep_flash {
-            session.flash.clone()
-        } else {
-            std::mem::take(&mut session.flash)
-        },
+        session: flash,
         old_input: (if keep_flash {
             session.old.clone()
         } else {
@@ -838,6 +854,7 @@ async fn dynamic(
             .get::<ConnectInfo<SocketAddr>>()
             .map(|address| address.0.ip()),
         session,
+        api_token_secret,
         rotate: false,
         actor: None,
         ctx,
@@ -930,6 +947,12 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
             req.session.intended = intended(req.app.mount(), &req.ctx.current_url);
         }
         return Ok(req.redirect("/login"));
+    }
+    if let Some(result) = api_docs::dispatch(req, segments) {
+        return result;
+    }
+    if let ["api-tokens", path @ ..] = segments {
+        return api_tokens_web::dispatch(req, path).await;
     }
     if let Some(result) = m2::dispatch(req, segments).await {
         return result;

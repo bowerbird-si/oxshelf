@@ -2,12 +2,14 @@
 
 use crate::{
     DomainError, DomainResult,
+    api_admin::UserPatch,
     auth::{AccountToken, UserContext},
     entities::SlugGenerator,
     hooks::EntityEvent,
     models::{Entity, User},
     permissions::{JointPermissionBuilder, Permission},
     repository::Repository,
+    settings::SettingsRepo,
 };
 use sqlx::{AssertSqlSafe, MySqlConnection};
 use std::collections::BTreeSet;
@@ -140,6 +142,26 @@ impl Repository {
         input: &UserInput<'_>,
         invite: bool,
     ) -> DomainResult<(User, Option<String>)> {
+        self.create_user_with_metadata(actor, input, invite, None, None)
+            .await
+    }
+
+    /// Creates an API-managed user together with optional identity, locale and invitation.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, input: &oxshelf_core::users::UserInput<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let (user, invite) = repo.create_user_with_metadata(actor, input, true, None, Some("en")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_user_with_metadata(
+        &self,
+        actor: &UserContext,
+        input: &UserInput<'_>,
+        invite: bool,
+        external_auth_id: Option<&str>,
+        language: Option<&str>,
+    ) -> DomainResult<(User, Option<String>)> {
         actor.require(Permission::UsersManage)?;
         if invite && input.password.is_some() {
             return Err(DomainError::Invalid("invited accounts cannot have a password"));
@@ -153,6 +175,8 @@ impl Repository {
         self.lock_domain(&mut tx).await?;
         let id = self
             .insert_user(&mut tx, input, &hash, input.password.is_some())
+            .await?;
+        self.save_user_metadata(&mut tx, id, external_auth_id, language)
             .await?;
         let token = if invite {
             Some(
@@ -192,13 +216,41 @@ impl Repository {
         id: u32,
         input: &UpdateUserInput<'_>,
     ) -> DomainResult<User> {
+        self.patch_user(
+            actor,
+            id,
+            &UserPatch {
+                name: Some(input.name),
+                email: Some(input.email),
+                password: input.password,
+                roles: input.roles.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Applies changes to an account while preserving omitted fields.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::api_admin::UserPatch;
+    /// repo.patch_user(actor, 7, &UserPatch { name: Some("New name"), ..Default::default() }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn patch_user(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        input: &UserPatch<'_>,
+    ) -> DomainResult<User> {
         actor.require(Permission::UsersManage)?;
-        let roles = input.roles.as_deref();
+        let roles = input.roles;
         if let Some(roles) = roles {
             actor.require(Permission::UserRolesManage)?;
             self.authorize_roles(actor, roles).await?;
         }
-        validate(input.name, input.email)?;
         let hash = match input.password {
             Some(password) => Some(self.hash_in_background(password).await?),
             None => None,
@@ -208,16 +260,17 @@ impl Repository {
         let user = self.lock_account(&mut tx, id).await?;
         self.guard_admin(&mut tx, id, roles, actor).await?;
         let users = self.prefix.table("users");
-        let slug = if user.name != input.name.trim() {
-            SlugGenerator(self)
-                .user_slug(&mut tx, input.name, Some(id))
-                .await?
+        let name = input.name.unwrap_or(&user.name).trim();
+        let email = input.email.unwrap_or(&user.email).trim();
+        validate(name, email)?;
+        let slug = if user.name != name {
+            SlugGenerator(self).user_slug(&mut tx, name, Some(id)).await?
         } else {
             user.slug
         };
         sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),remember_token=IF(?,NULL,remember_token),updated_at=NOW() WHERE id=?")))
-            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(input.password.is_some()).bind(id).execute(&mut *tx).await?;
-        let email_changed = user.email != input.email.trim();
+            .bind(name).bind(email).bind(slug).bind(hash).bind(input.password.is_some()).bind(id).execute(&mut *tx).await?;
+        let email_changed = user.email != email;
         if email_changed || input.password.is_some() {
             let resets = self.prefix.table("password_resets");
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
@@ -240,8 +293,35 @@ impl Repository {
         if let Some(roles) = roles {
             self.sync_user_roles(&mut tx, id, roles).await?;
         }
+        self.save_user_metadata(&mut tx, id, input.external_auth_id, input.language)
+            .await?;
         tx.commit().await?;
         self.user(id).await?.ok_or(DomainError::NotFound)
+    }
+
+    async fn save_user_metadata(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+        external_auth_id: Option<&str>,
+        language: Option<&str>,
+    ) -> DomainResult<()> {
+        if let Some(external_auth_id) = external_auth_id {
+            let table = self.prefix.table("users");
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET external_auth_id=? WHERE id=?"
+            )))
+            .bind(external_auth_id)
+            .bind(id)
+            .execute(&mut *db)
+            .await?;
+        }
+        if let Some(language) = language {
+            SettingsRepo::new(self)
+                .set_on(db, &format!("user:{id}:language"), &serde_json::json!(language))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Deletes an account and transfers entity ownership to the given user, or clears it.

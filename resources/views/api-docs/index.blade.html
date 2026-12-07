@@ -1,0 +1,81 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div component="api-nav" class="container api-docs">
+
+        <div class="grid right-focus reverse-collapse">
+            <div>
+
+                <div refs="api-nav@sidebar" class="sticky-sidebar">
+
+                    <div class="sticky-sidebar-header pt-xl pb-m">
+                        <select refs="api-nav@select" name="navigation" id="navigation">
+                            <option value="getting-started" selected>Jump To Section</option>
+                            <option value="getting-started">Getting Started</option>
+                            @foreach(group in groups)
+                                <option value="{{ group.name }}">{{ title(group.name) }}</option>
+                                @if(group.name == 'docs' || group.name == 'shelves')
+                                    <hr>
+                                @endif
+                            @endforeach
+                        </select>
+                    </div>
+
+                    <div class="flex-container-row wrap gap-xs mb-s">
+                        <a href="{{ url(context('app_url'), '/api/docs/download?format=html') }}" title="Download API docs as HTML" class="button outline small">{!! icon('download') !!}<span>HTML</span></a>
+                        <a href="{{ url(context('app_url'), '/api/docs/download?format=json') }}" title="Download API docs as JSON" class="button outline small">{!! icon('download') !!}<span>JSON</span></a>
+                    </div>
+
+                    <div class="mb-xl">
+                        <p id="sidebar-header-getting-started" class="text-uppercase text-muted mb-xm"><strong>Getting Started</strong></p>
+                        <div class="text-mono">
+                            @foreach(section in getting_started_sections)
+                                <div class="mb-xs"><a href="#{{ section.id }}">{{ section.label }}</a></div>
+                            @endforeach
+                        </div>
+                    </div>
+
+                    @foreach(group in groups)
+                        <div class="mb-xl">
+                            <p id="sidebar-header-{{ group.name }}" class="text-uppercase text-muted mb-xm"><strong>{{ group.name }}</strong></p>
+
+                            @foreach(endpoint in group.endpoints)
+                                <div class="mb-xs">
+                                    <a href="#{{ endpoint.name }}" class="text-mono inline block mr-s">
+                                        <span class="api-method" data-method="{{ endpoint.method }}">{{ endpoint.method }}</span>
+                                    </a>
+                                    <a href="#{{ endpoint.name }}" class="text-mono">
+                                        {{ endpoint.controller_method_kebab }}
+                                    </a>
+                                </div>
+                            @endforeach
+                        </div>
+                    @endforeach
+                </div>
+            </div>
+
+            <div class="pt-xl" style="overflow: auto;">
+
+                <section id="section-getting-started" component="code-highlighter" class="card content-wrap auto-height">
+                    @include('api-docs.parts.getting-started')
+                </section>
+
+                @foreach(group in groups)
+                    <section id="section-{{ group.name }}" class="card content-wrap auto-height">
+                        <h2 class="list-heading text-capitals">{{ group.name }}</h2>
+                        @if(php::boolval(group.model_description))
+                            <p>{{ group.model_description }}</p>
+                        @endif
+                        @foreach(endpoint in group.endpoints)
+                            @include('api-docs.parts.endpoint')
+                        @endforeach
+                    </section>
+                @endforeach
+            </div>
+
+        </div>
+
+
+    </div>
+@stop

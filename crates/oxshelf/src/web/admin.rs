@@ -296,8 +296,10 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 let resend_invite = standard == "standard"
                     && (!target.is_admin() || actor.is_admin())
                     && repo.invitation_pending(target.user()).await?;
+                let tokens = super::api_tokens_web::listing(req, id).await?;
+                user["api_tokens"] = json!(tokens);
                 return req.render("users.edit",json!({"user":user,"model":user,"roles":options,"resend_invite":resend_invite,
-                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":{},"tokens":[]}));
+                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":{},"mfa_methods":{},"can_manage_api_tokens":tokens.is_some()}));
             }
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
                 return Err(method_not_allowed());
@@ -403,10 +405,19 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             "users.account.interface",
             json!({"category":"interface","named_locations":{}}),
         ),
-        ["auth"] if get(req) => req.render(
-            "users.account.auth",
-            json!({"category":"auth","mfa_methods":{},"auth_method":auth_method,"active_social_drivers":{}}),
-        ),
+        ["auth"] if get(req) => {
+            let mut user = user_view(member.user(), &[]);
+            if member.has(Permission::AccessApi) {
+                user["api_tokens"] = json!(super::api_tokens_web::listing(req, id).await?);
+            }
+            req.render(
+                "users.account.auth",
+                json!({
+                    "category":"auth","mfa_methods":{},"auth_method":auth_method,"active_social_drivers":{},
+                    "token_user":user,
+                }),
+            )
+        }
         ["profile" | "interface"] if req.method == Method::PUT => {
             let destination = format!("/my-account/{}", path[0]);
             if let Some(language) = req.form.get("language") {

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0">
+    <title>{{ app_name }} API Docs</title>
+    <style>
+        body {
+            max-width: 800px;
+            margin: 0 auto;
+            padding-bottom: 2rem;
+            font-family: sans-serif;
+        }
+        h2 {
+            margin-top: 2rem;
+        }
+        table.table {
+            border-collapse: collapse;
+        }
+        table.table th, table.table td {
+            border: 1px solid #ccc;
+            padding: 0.2em 0.4em;
+        }
+    </style>
+</head>
+<body>
+
+<h1>{{ app_name }} API Documentation</h1>
+
+<h2>Contents</h2>
+<ul>
+@foreach(section in getting_started_sections)
+    <li><a href="#{{ section.id }}">{{ section.label }}</a></li>
+@endforeach
+<li style="list-style: none">---</li>
+@foreach(group in groups)
+    <li><a href="#section-{{ group.name }}">{{ group.name }}</a></li>
+@endforeach
+</ul>
+
+<section id="section-getting-started" component="code-highlighter" class="card content-wrap auto-height">
+    @include('api-docs.parts.getting-started')
+</section>
+
+@foreach(group in groups)
+    <section id="section-{{ group.name }}" class="card content-wrap auto-height">
+        <h2>{{ group.name }}</h2>
+
+        @if(php::boolval(group.model_description))
+            <p>{{ group.model_description }}</p>
+        @endif
+
+        @foreach(endpoint in group.endpoints)
+            <div>
+                <h3 id="{{ endpoint.name }}">{{ endpoint.name }}</h3>
+                <p>{{ endpoint.method }} {{ endpoint.url }}</p>
+            </div>
+            @include('api-docs.parts.endpoint-details')
+        @endforeach
+    </section>
+@endforeach
+
+</body>
+</html>

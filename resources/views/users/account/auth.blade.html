@@ -87,6 +87,6 @@
     @endif
 
     @if(php::boolval(user_can(context('permissions'), permission('AccessApi'))))
-        @include('users.api-tokens.parts.list', { user: current_user(context('user')), token_context: 'my-account' })
+        @include('users.api-tokens.parts.list', { user: token_user, token_context: 'my-account' })
     @endif
 @stop

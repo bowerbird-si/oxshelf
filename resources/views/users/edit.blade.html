@@ -134,7 +134,9 @@
             </section>
         @endif
 
-        @include('users.api-tokens.parts.list', { user, token_context: 'settings' })
+        @if(can_manage_api_tokens)
+            @include('users.api-tokens.parts.list', { user, token_context: 'settings' })
+        @endif
     </div>
 
 @stop
