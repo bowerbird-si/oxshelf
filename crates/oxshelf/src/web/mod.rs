@@ -88,7 +88,8 @@ pub struct WebApp {
     mfa_limits: std::sync::Mutex<oxshelf_core::access::mfa::MfaVerificationLimiter>,
     api_limits: std::sync::Mutex<api::Limits>,
     export_limits: std::sync::Mutex<m4a_exports::WebLimits>,
-    saml2_acs_limiter: std::sync::Mutex<saml2::Saml2AcsLimiter>,
+    saml2_acs_max_entries: usize,
+    saml2_acs_max_bytes: usize,
     reset_jobs: Arc<tokio::sync::Semaphore>,
     upload_limiter: UploadLimiter,
     job_pump: tokio::sync::Mutex<()>,
@@ -175,7 +176,8 @@ impl WebApp {
             mfa_limits: Default::default(),
             api_limits: Default::default(),
             export_limits: Default::default(),
-            saml2_acs_limiter: std::sync::Mutex::new(saml2::Saml2AcsLimiter::default()),
+            saml2_acs_max_entries: oxshelf_core::access::saml2::SAML2_ACS_MAX_ENTRIES,
+            saml2_acs_max_bytes: oxshelf_core::access::saml2::SAML2_ACS_MAX_TOTAL_BYTES,
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
             oidc_transport: None,
@@ -220,9 +222,11 @@ impl WebApp {
     }
 
     /// Configures maximum concurrent outstanding SAML2 ACS handoff entry count and cumulative
-    /// byte budget (defaults to `SAML2_ACS_MAX_ENTRIES` and `SAML2_ACS_MAX_TOTAL_BYTES`).
+    /// byte budget enforced against the shared cache store (defaults to `SAML2_ACS_MAX_ENTRIES`
+    /// and `SAML2_ACS_MAX_TOTAL_BYTES`).
     pub fn with_saml2_acs_limits(mut self, max_entries: usize, max_bytes: usize) -> Self {
-        self.saml2_acs_limiter = std::sync::Mutex::new(saml2::Saml2AcsLimiter::new(max_entries, max_bytes));
+        self.saml2_acs_max_entries = max_entries;
+        self.saml2_acs_max_bytes = max_bytes;
         self
     }
 
@@ -1269,16 +1273,16 @@ async fn dynamic(
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else if !replace {
-        // A session destroyed while this request was in flight (for example by an admin MFA
-        // reset invalidating the target's sessions, or by GC) must not be written back.
-        // `session_io` serializes this check and write against `destroy_where` and GC.
-        match app.services.sessions.refresh(&id) {
+        // Atomically verify the existing session is still live and persist the updated state under
+        // a single conditional store operation so concurrent invalidation (including from another
+        // worker process) can never be resurrected.
+        match app.services.sessions.write_if_live(&id, &serialized) {
             Ok(true) => {}
-            Ok(false) => return response,
+            Ok(false) => {
+                clear_session_cookie(&mut response, app);
+                return response;
+            }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-        if app.services.sessions.write(&id, &serialized).is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     } else if app.services.sessions.write(&id, &serialized).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

@@ -84,10 +84,13 @@ pub fn saml2_replay_cache_key(issuer: &str, assertion_id: &str) -> String {
     format!("saml2_replay:{issuer}:{assertion_id}")
 }
 
-/// Returns the cache key used to store autoloaded IdP metadata XML.
+/// Returns the versioned cache key used to store autoloaded IdP metadata XML.
+///
+/// The `https-v2` namespace ensures upgrades retaining an existing file cache cannot reuse
+/// metadata cached by pre-hardening builds that allowed HTTP redirects.
 #[must_use]
 pub fn saml2_metadata_cache_key(entity_id: &str) -> String {
-    format!("saml2-metadata::{entity_id}")
+    format!("saml2-metadata:https-v2::{entity_id}")
 }
 
 /// Computes the replay-cache retention TTL so the assertion ID stays cached at least until

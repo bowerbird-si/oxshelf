@@ -7,72 +7,16 @@ use oxshelf_core::access::{
     group_sync::GroupSyncService,
     mfa::MfaError,
     saml2::{
-        SAML2_ACS_CACHE_TTL, SAML2_ACS_MAX_ENTRIES, SAML2_ACS_MAX_TOTAL_BYTES, SAML2_MAX_ACS_PAYLOAD_BYTES,
-        SAML2_METADATA_CACHE_TTL, SlsMessageKind, build_saml2_client, build_saml2_dump_json,
-        build_sp_metadata_xml, classify_raw_sls_query, decrypt_acs_response, encrypt_acs_response,
-        extract_saml2_user_details, fetch_idp_metadata_bytes, generate_acs_id, is_valid_acs_id,
-        parse_idp_metadata_bytes, replay_cache_ttl, saml2_acs_cache_key, saml2_metadata_cache_key,
-        saml2_replay_cache_key, validate_sls_relay_state,
+        SAML2_ACS_CACHE_TTL, SAML2_MAX_ACS_PAYLOAD_BYTES, SAML2_METADATA_CACHE_TTL, SlsMessageKind,
+        build_saml2_client, build_saml2_dump_json, build_sp_metadata_xml, classify_raw_sls_query,
+        decrypt_acs_response, encrypt_acs_response, extract_saml2_user_details, fetch_idp_metadata_bytes,
+        generate_acs_id, is_valid_acs_id, parse_idp_metadata_bytes, replay_cache_ttl, saml2_acs_cache_key,
+        saml2_metadata_cache_key, saml2_replay_cache_key, validate_sls_relay_state,
     },
 };
 use oxshelf_lang::Translator;
-use std::collections::HashMap;
 
-/// Bounds outstanding unconsumed `saml2_acs:` handoff entries by count and total bytes.
-pub(super) struct Saml2AcsLimiter {
-    entries: HashMap<String, (Instant, usize)>,
-    total_bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl Default for Saml2AcsLimiter {
-    fn default() -> Self {
-        Self::new(SAML2_ACS_MAX_ENTRIES, SAML2_ACS_MAX_TOTAL_BYTES)
-    }
-}
-
-impl Saml2AcsLimiter {
-    pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            total_bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn take_expired(&mut self, now: Instant) -> Vec<String> {
-        let mut expired = Vec::new();
-        self.entries.retain(|id, (expires_at, bytes)| {
-            if *expires_at <= now {
-                self.total_bytes = self.total_bytes.saturating_sub(*bytes);
-                expired.push(id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        expired
-    }
-
-    fn try_reserve(&mut self, id: &str, bytes: usize, expires_at: Instant) -> bool {
-        if self.entries.len() >= self.max_entries || self.total_bytes.saturating_add(bytes) > self.max_bytes {
-            return false;
-        }
-        if let Some((_, prev)) = self.entries.insert(id.to_owned(), (expires_at, bytes)) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        true
-    }
-
-    fn release(&mut self, id: &str) {
-        if let Some((_, bytes)) = self.entries.remove(id) {
-            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        }
-    }
-}
+const SAML2_ACS_BUDGET_NAMESPACE: &str = "saml2_acs";
 
 pub(super) fn disallowed_method(segments: &[&str], method: &Method) -> Option<&'static str> {
     match segments {
@@ -192,42 +136,24 @@ pub(super) fn start_acs(app: &Arc<WebApp>, form: &Fields) -> Response {
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    let now = Instant::now();
-    let expired_ids = match app.saml2_acs_limiter.lock() {
-        Ok(mut limiter) => limiter.take_expired(now),
+    let admitted = match app.services.cache.put_bounded(
+        SAML2_ACS_BUDGET_NAMESPACE,
+        &saml2_acs_cache_key(&acs_id),
+        encrypted.as_bytes(),
+        SAML2_ACS_CACHE_TTL,
+        app.saml2_acs_max_entries,
+        app.saml2_acs_max_bytes,
+    ) {
+        Ok(admitted) => admitted,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    for expired_id in expired_ids {
-        let _ = app.services.cache.forget(&saml2_acs_cache_key(&expired_id));
-    }
-
-    let reserved = match app.saml2_acs_limiter.lock() {
-        Ok(mut limiter) => limiter.try_reserve(&acs_id, encrypted.len(), now + SAML2_ACS_CACHE_TTL),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if !reserved {
+    if !admitted {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, HeaderValue::from_static("10"))],
             "SAML2 handoff cache capacity exceeded",
         )
             .into_response();
-    }
-
-    if app
-        .services
-        .cache
-        .put(
-            &saml2_acs_cache_key(&acs_id),
-            encrypted.as_bytes(),
-            SAML2_ACS_CACHE_TTL,
-        )
-        .is_err()
-    {
-        if let Ok(mut limiter) = app.saml2_acs_limiter.lock() {
-            limiter.release(&acs_id);
-        }
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
     redirect(&app.location(&format!("/saml2/acs?id={acs_id}")))
@@ -316,16 +242,13 @@ async fn process_acs(req: &mut WebRequest<'_>) -> Result<Response> {
         return Ok(fail_saml2(req));
     };
 
-    // Atomically pull & delete `saml2_acs:<id>` (single use) and release its handoff slot.
+    // Atomically pull & delete `saml2_acs:<id>` (single use) and release its shared budget slot.
     let encrypted_bytes = req
         .app
         .services
         .cache
-        .pull(&saml2_acs_cache_key(acs_id))
+        .pull_bounded(SAML2_ACS_BUDGET_NAMESPACE, &saml2_acs_cache_key(acs_id))
         .map_err(|_| Failure::Internal)?;
-    if let Ok(mut limiter) = req.app.saml2_acs_limiter.lock() {
-        limiter.release(acs_id);
-    }
     let Some(encrypted_bytes) = encrypted_bytes else {
         return Ok(fail_saml2(req));
     };

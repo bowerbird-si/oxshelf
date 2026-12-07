@@ -6,7 +6,7 @@
 #![deny(missing_docs)]
 
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FOREVER: u64 = 9_999_999_999;
+type BudgetEntries = HashMap<String, (u64, usize)>;
 #[cfg(not(unix))]
 const CACHE_LOCK_FILE: &str = ".cache.lock";
 #[cfg(not(unix))]
@@ -33,6 +34,24 @@ pub trait CacheStore: Send + Sync {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
     /// Atomically reads and removes an unexpired payload (single-use consumption).
     fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
+    /// Atomically stores `key` for `ttl` only if live entries in `namespace` stay within
+    /// `max_entries` and `max_bytes` (cumulative payload bytes) across all workers sharing this
+    /// store.
+    ///
+    /// Returns `Ok(true)` when admitted and stored, `Ok(false)` when capacity would be exceeded
+    /// or `ttl` is zero.
+    fn put_bounded(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> io::Result<bool>;
+    /// Atomically reads and removes an unexpired payload tracked in `namespace`, releasing its
+    /// shared budget slot immediately.
+    fn pull_bounded(&self, namespace: &str, key: &str) -> io::Result<Option<Vec<u8>>>;
     /// Atomically inserts bytes for `ttl` only if no unexpired entry exists for `key`.
     ///
     /// Returns `Ok(true)` when inserted, `Ok(false)` when an unexpired entry already existed
@@ -164,13 +183,113 @@ impl FileCache {
     }
 
     fn path(&self, key: &str) -> PathBuf {
-        let hash = hex::encode(Sha1::digest(key.as_bytes()));
+        self.path_for_hash(&sha1_hex(key))
+    }
+
+    fn path_for_hash(&self, hash: &str) -> PathBuf {
         self.root.join(&hash[..2]).join(&hash[2..4]).join(hash)
     }
 
     fn write(&self, key: &str, payload: &[u8], expiry: u64) -> io::Result<()> {
         atomic_write(&self.path(key), &[format!("{expiry:010}").as_bytes(), payload])
     }
+
+    fn load_budget_index(&self, index_path: &Path, now: u64) -> io::Result<(BudgetEntries, bool)> {
+        let Some(bytes) = read_regular_file(index_path)? else {
+            return Ok((HashMap::new(), false));
+        };
+        if bytes.len() < 10 || parse_expiry_header(&bytes[..10]).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt cache budget index header",
+            ));
+        }
+        let body = std::str::from_utf8(&bytes[10..])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt cache budget index"))?;
+        let mut live = HashMap::new();
+        let mut dirty = false;
+        for line in body.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((exp_str, hash)) = line.split_once(' ') else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt cache budget index entry",
+                ));
+            };
+            let exp = exp_str.parse::<u64>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "corrupt cache budget index expiry")
+            })?;
+            if !is_sha1_hex(std::ffi::OsStr::new(hash)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt cache budget index key",
+                ));
+            }
+            let entry_path = self.path_for_hash(hash);
+            if !is_expiry_live(Some(exp), now) {
+                reject_symlink(&entry_path)?;
+                let _ = optional(fs::remove_file(&entry_path))?;
+                dirty = true;
+                continue;
+            }
+            let Some(meta) = optional(fs::symlink_metadata(&entry_path))? else {
+                dirty = true;
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing non-regular cache entry",
+                ));
+            }
+            let payload_len = usize::try_from(meta.len().saturating_sub(10)).unwrap_or(usize::MAX);
+            live.insert(hash.to_owned(), (exp, payload_len));
+        }
+        Ok((live, dirty))
+    }
+
+    fn save_budget_index(&self, index_key: &str, index_path: &Path, live: &BudgetEntries) -> io::Result<()> {
+        if live.is_empty() {
+            reject_symlink(index_path)?;
+            let _ = optional(fs::remove_file(index_path))?;
+            return Ok(());
+        }
+        let mut entries: Vec<(&str, u64)> = live
+            .iter()
+            .map(|(hash, &(exp, _))| (hash.as_str(), exp))
+            .collect();
+        entries.sort_unstable_by_key(|&(hash, _)| hash);
+        let mut serialized = String::with_capacity(entries.len().saturating_mul(56));
+        let mut max_expiry = 0u64;
+        for (hash, exp) in entries {
+            max_expiry = max_expiry.max(exp);
+            serialized.push_str(&exp.to_string());
+            serialized.push(' ');
+            serialized.push_str(hash);
+            serialized.push('\n');
+        }
+        self.write(index_key, serialized.as_bytes(), max_expiry)
+    }
+}
+
+fn sha1_hex(key: &str) -> String {
+    hex::encode(Sha1::digest(key.as_bytes()))
+}
+
+fn budget_index_key(namespace: &str) -> io::Result<String> {
+    if namespace.is_empty()
+        || !namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid cache budget namespace",
+        ));
+    }
+    Ok(format!("__oxshelf_budget__:{namespace}"))
 }
 
 fn parse_expiry_header(header: &[u8]) -> Option<u64> {
@@ -253,6 +372,82 @@ impl CacheStore for FileCache {
         };
         let _ = optional(fs::remove_file(&path))?;
         Ok(parse_unexpired_payload(bytes))
+    }
+
+    fn put_bounded(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> io::Result<bool> {
+        let index_key = budget_index_key(namespace)?;
+        if key == index_key {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bounded cache key collides with budget index",
+            ));
+        }
+        if ttl.is_zero() {
+            return Ok(false);
+        }
+        let Some(_guard) = self.lock(true)? else {
+            return Err(io::Error::other("failed to acquire cache lock"));
+        };
+        let now = unix_seconds();
+        let target_hash = sha1_hex(key);
+        let index_path = self.path(&index_key);
+        let (mut live, mut dirty) = self.load_budget_index(&index_path, now)?;
+        if live.remove(&target_hash).is_some() {
+            dirty = true;
+        }
+        let live_count = live.len();
+        let live_bytes = live
+            .values()
+            .fold(0usize, |acc, &(_, bytes)| acc.saturating_add(bytes));
+        if live_count >= max_entries || live_bytes.saturating_add(value.len()) > max_bytes {
+            if dirty {
+                self.save_budget_index(&index_key, &index_path, &live)?;
+            }
+            return Ok(false);
+        }
+        let expiry = ttl_expiry(ttl);
+        self.write(key, value, expiry)?;
+        live.insert(target_hash, (expiry, value.len()));
+        if let Err(err) = self.save_budget_index(&index_key, &index_path, &live) {
+            let _ = optional(fs::remove_file(self.path(key)));
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn pull_bounded(&self, namespace: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let index_key = budget_index_key(namespace)?;
+        let Some(_guard) = self.lock(false)? else {
+            return Ok(None);
+        };
+        let path = self.path(key);
+        let pulled = match read_regular_file(&path)? {
+            Some(bytes) => {
+                let _ = optional(fs::remove_file(&path))?;
+                parse_unexpired_payload(bytes)
+            }
+            None => None,
+        };
+        let index_path = self.path(&index_key);
+        if optional(fs::symlink_metadata(&index_path))?.is_some() {
+            let now = unix_seconds();
+            let (mut live, mut dirty) = self.load_budget_index(&index_path, now)?;
+            if live.remove(&sha1_hex(key)).is_some() {
+                dirty = true;
+            }
+            if dirty {
+                self.save_budget_index(&index_key, &index_path, &live)?;
+            }
+        }
+        Ok(pulled)
     }
 
     fn add(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<bool> {
@@ -374,17 +569,24 @@ struct Entry {
     expiry: Option<SystemTime>,
 }
 
+#[derive(Default)]
+struct MemoryState {
+    entries: HashMap<String, Entry>,
+    budgets: HashMap<String, HashSet<String>>,
+}
+
 /// Process-local cache useful in tests.
 #[derive(Default)]
 pub struct MemoryCache {
-    entries: Mutex<HashMap<String, Entry>>,
+    state: Mutex<MemoryState>,
 }
 
 impl MemoryCache {
     fn write(&self, key: &str, value: &[u8], expiry: Option<SystemTime>) -> io::Result<()> {
-        self.entries
+        self.state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?
+            .entries
             .insert(
                 key.to_owned(),
                 Entry {
@@ -398,26 +600,105 @@ impl MemoryCache {
 
 impl CacheStore for MemoryCache {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        let Some(entry) = entries.get(key) else {
+        let Some(entry) = state.entries.get(key) else {
             return Ok(None);
         };
         if entry.expiry.is_some_and(|expiry| expiry <= SystemTime::now()) {
-            entries.remove(key);
+            state.entries.remove(key);
             return Ok(None);
         }
         Ok(Some(entry.payload.clone()))
     }
 
     fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        let Some(entry) = entries.remove(key) else {
+        let Some(entry) = state.entries.remove(key) else {
+            return Ok(None);
+        };
+        if entry.expiry.is_some_and(|expiry| expiry <= SystemTime::now()) {
+            return Ok(None);
+        }
+        Ok(Some(entry.payload))
+    }
+
+    fn put_bounded(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        ttl: Duration,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> io::Result<bool> {
+        let _ = budget_index_key(namespace)?;
+        if ttl.is_zero() {
+            return Ok(false);
+        }
+        let now = SystemTime::now();
+        let expiry = now
+            .checked_add(ttl)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache TTL out of range"))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        let tracked = state.budgets.remove(namespace).unwrap_or_default();
+        let mut live_keys = HashSet::with_capacity(tracked.len());
+        let mut live_bytes = 0usize;
+        for existing_key in tracked {
+            let live = match state.entries.get(&existing_key) {
+                Some(entry) if entry.expiry.is_none_or(|exp| exp > now) => Some(entry.payload.len()),
+                Some(_) => {
+                    state.entries.remove(&existing_key);
+                    None
+                }
+                None => None,
+            };
+            if let Some(len) = live
+                && existing_key != key
+            {
+                live_bytes = live_bytes.saturating_add(len);
+                live_keys.insert(existing_key);
+            }
+        }
+        if live_keys.len() >= max_entries || live_bytes.saturating_add(value.len()) > max_bytes {
+            if !live_keys.is_empty() {
+                state.budgets.insert(namespace.to_owned(), live_keys);
+            }
+            return Ok(false);
+        }
+        state.entries.insert(
+            key.to_owned(),
+            Entry {
+                payload: value.to_vec(),
+                expiry: Some(expiry),
+            },
+        );
+        live_keys.insert(key.to_owned());
+        state.budgets.insert(namespace.to_owned(), live_keys);
+        Ok(true)
+    }
+
+    fn pull_bounded(&self, namespace: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let _ = budget_index_key(namespace)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        if let Some(tracked) = state.budgets.get_mut(namespace) {
+            tracked.remove(key);
+            if tracked.is_empty() {
+                state.budgets.remove(namespace);
+            }
+        }
+        let Some(entry) = state.entries.remove(key) else {
             return Ok(None);
         };
         if entry.expiry.is_some_and(|expiry| expiry <= SystemTime::now()) {
@@ -434,17 +715,18 @@ impl CacheStore for MemoryCache {
         let expiry = now
             .checked_add(ttl)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache TTL out of range"))?;
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        if entries
+        if state
+            .entries
             .get(key)
             .is_some_and(|entry| entry.expiry.is_none_or(|exp| exp > now))
         {
             return Ok(false);
         }
-        entries.insert(
+        state.entries.insert(
             key.to_owned(),
             Entry {
                 payload: value.to_vec(),
@@ -469,29 +751,43 @@ impl CacheStore for MemoryCache {
     }
 
     fn forget(&self, key: &str) -> io::Result<()> {
-        self.entries
+        let mut state = self
+            .state
             .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?
-            .remove(key);
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        state.entries.remove(key);
+        for tracked in state.budgets.values_mut() {
+            tracked.remove(key);
+        }
+        state.budgets.retain(|_, tracked| !tracked.is_empty());
         Ok(())
     }
 
     fn prune_expired(&self) -> io::Result<usize> {
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
         let now = SystemTime::now();
-        let before = entries.len();
-        entries.retain(|_, entry| entry.expiry.is_none_or(|exp| exp > now));
+        let before = state.entries.len();
+        state
+            .entries
+            .retain(|_, entry| entry.expiry.is_none_or(|exp| exp > now));
+        let MemoryState { entries, budgets } = &mut *state;
+        budgets.retain(|_, tracked| {
+            tracked.retain(|key| entries.contains_key(key));
+            !tracked.is_empty()
+        });
         Ok(before.saturating_sub(entries.len()))
     }
 
     fn flush(&self) -> io::Result<()> {
-        self.entries
+        let mut state = self
+            .state
             .lock()
-            .map_err(|_| io::Error::other("cache lock poisoned"))?
-            .clear();
+            .map_err(|_| io::Error::other("cache lock poisoned"))?;
+        state.entries.clear();
+        state.budgets.clear();
         Ok(())
     }
 }
@@ -514,18 +810,20 @@ pub trait SessionStore: Send + Sync {
     fn refresh(&self, id: &str) -> io::Result<bool>;
     /// Atomically rotates a live session `old_id` to `new_id` with `payload`.
     ///
+    /// Implementations MUST perform the liveness check and successor write under a single
+    /// store synchronization boundary so concurrent invalidation (`destroy`, `destroy_where`,
+    /// or `gc`) can never be resurrected. When `old_id == new_id`, this atomically updates
+    /// and refreshes the existing live session without removing it.
+    ///
     /// Returns `Ok(true)` when `old_id` was still live (present and unexpired), `new_id` was
-    /// written, and `old_id` was removed. Returns `Ok(false)` when `old_id` was already
-    /// invalidated, missing, or expired, leaving `new_id` unwritten.
-    fn rotate(&self, old_id: &str, new_id: &str, payload: &[u8]) -> io::Result<bool> {
-        if !self.refresh(old_id)? {
-            return Ok(false);
-        }
-        self.write(new_id, payload)?;
-        if old_id != new_id {
-            self.destroy(old_id)?;
-        }
-        Ok(true)
+    /// written, and `old_id` was removed (if different). Returns `Ok(false)` when `old_id` was
+    /// already invalidated, missing, or expired, leaving `new_id` unwritten.
+    fn rotate(&self, old_id: &str, new_id: &str, payload: &[u8]) -> io::Result<bool>;
+    /// Atomically writes `payload` and refreshes lifetime for `id` ONLY if `id` is still live.
+    ///
+    /// Implemented as a single conditional store operation via [`SessionStore::rotate`].
+    fn write_if_live(&self, id: &str, payload: &[u8]) -> io::Result<bool> {
+        self.rotate(id, id, payload)
     }
     /// Destroys a session, if present.
     fn destroy(&self, id: &str) -> io::Result<()>;
@@ -1123,6 +1421,118 @@ mod tests {
             .map_err(io::Error::other)?;
         let expiry: u64 = header.parse().map_err(io::Error::other)?;
         assert!(expiry >= before + 2, "1.5 s TTL must not be truncated to 1 s");
+        Ok(())
+    }
+
+    #[test]
+    fn session_write_if_live_does_not_recreate_invalidated_or_expired_sessions() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker1 = FileSessions::new(dir.path(), Duration::from_secs(60));
+        let worker2 = FileSessions::new(dir.path(), Duration::from_secs(60));
+        let id = "e".repeat(40);
+
+        // Missing session cannot be created via write_if_live.
+        assert!(!worker1.write_if_live(&id, b"phantom")?);
+        assert_eq!(worker1.read(&id)?, None);
+        assert!(!dir.path().join(&id).exists());
+
+        // Live session is updated atomically in place.
+        worker1.write(&id, b"initial")?;
+        assert!(worker1.write_if_live(&id, b"updated")?);
+        assert_eq!(worker2.read(&id)?.as_deref(), Some(b"updated".as_slice()));
+
+        // Worker 2 invalidates the session; worker 1's conditional save fails without recreating it.
+        assert_eq!(worker2.destroy_where(&|sid, _| sid == id)?, 1);
+        assert!(!worker1.write_if_live(&id, b"resurrected")?);
+        assert_eq!(worker1.read(&id)?, None);
+        assert!(!dir.path().join(&id).exists());
+
+        // Expired session cannot be refreshed or resurrected by write_if_live.
+        let expired_id = "f".repeat(40);
+        worker1.write(&expired_id, b"old")?;
+        let zero_ttl = FileSessions::new(dir.path(), Duration::ZERO);
+        assert!(!zero_ttl.write_if_live(&expired_id, b"stale-update")?);
+        assert_eq!(worker1.read(&expired_id)?.as_deref(), Some(b"old".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn file_cache_bounded_enforces_shared_limits_across_instances_and_restarts() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker1 = FileCache::new(dir.path());
+        let worker2 = FileCache::new(dir.path());
+
+        // Worker 1 fills the 2-entry budget; Worker 2 (fresh instance, zero shared memory)
+        // immediately sees the shared budget exhausted.
+        assert!(worker1.put_bounded(
+            "saml2_acs",
+            "saml2_acs:1",
+            b"aaaa",
+            Duration::from_secs(60),
+            2,
+            100
+        )?);
+        assert!(worker1.put_bounded(
+            "saml2_acs",
+            "saml2_acs:2",
+            b"bbbb",
+            Duration::from_secs(60),
+            2,
+            100
+        )?);
+        assert!(!worker2.put_bounded(
+            "saml2_acs",
+            "saml2_acs:3",
+            b"cccc",
+            Duration::from_secs(60),
+            2,
+            100
+        )?);
+        assert_eq!(worker2.get("saml2_acs:3")?, None);
+
+        // Consuming one entry on Worker 2 frees its slot for Worker 1 immediately.
+        assert_eq!(
+            worker2.pull_bounded("saml2_acs", "saml2_acs:1")?.as_deref(),
+            Some(b"aaaa".as_slice())
+        );
+        assert!(worker1.put_bounded(
+            "saml2_acs",
+            "saml2_acs:3",
+            b"cccc",
+            Duration::from_secs(60),
+            2,
+            100
+        )?);
+
+        // Byte budget is enforced across workers too (8 bytes live, max 10 -> 3 bytes rejected, 2 admitted?
+        // count cap is 3 here so only bytes limit triggers).
+        assert!(!worker2.put_bounded(
+            "saml2_acs",
+            "saml2_acs:4",
+            b"ddd",
+            Duration::from_secs(60),
+            10,
+            10
+        )?);
+        assert!(worker2.put_bounded("saml2_acs", "saml2_acs:4", b"dd", Duration::from_secs(60), 10, 10)?);
+
+        // Consuming every remaining entry deletes the budget index file too.
+        assert!(worker1.pull_bounded("saml2_acs", "saml2_acs:2")?.is_some());
+        assert!(worker1.pull_bounded("saml2_acs", "saml2_acs:3")?.is_some());
+        assert!(worker1.pull_bounded("saml2_acs", "saml2_acs:4")?.is_some());
+        assert!(!worker1.path("__oxshelf_budget__:saml2_acs").exists());
+
+        // MemoryCache enforces the same entry and byte limits.
+        let mem = MemoryCache::default();
+        assert!(mem.put_bounded("saml2_acs", "k1", b"1234", Duration::from_secs(60), 2, 8)?);
+        assert!(!mem.put_bounded("saml2_acs", "k2", b"12345", Duration::from_secs(60), 2, 8)?);
+        assert!(mem.put_bounded("saml2_acs", "k2", b"1234", Duration::from_secs(60), 2, 8)?);
+        assert!(!mem.put_bounded("saml2_acs", "k3", b"1", Duration::from_secs(60), 2, 8)?);
+        assert_eq!(
+            mem.pull_bounded("saml2_acs", "k1")?.as_deref(),
+            Some(b"1234".as_slice())
+        );
+        assert!(mem.put_bounded("saml2_acs", "k3", b"1", Duration::from_secs(60), 2, 8)?);
         Ok(())
     }
 }

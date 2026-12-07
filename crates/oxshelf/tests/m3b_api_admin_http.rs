@@ -967,3 +967,145 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
     })
     .await
 }
+
+/// Regression test for M5 Astra gate #1: the admin users API MUST NOT trim `external_auth_id`,
+/// preserving exact bytes (distinct trailing spaces) and rejecting whitespace-only bindings.
+#[tokio::test]
+async fn admin_api_users_preserves_exact_external_auth_id_and_rejects_blank() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+
+        // Create user A bound to exact "alice".
+        let alice = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({
+                    "name": "Alice",
+                    "email": "alice@example.test",
+                    "external_auth_id": "alice",
+                    "password": "fixture-password",
+                })),
+                200,
+            )
+            .await?;
+        assert_eq!(alice["external_auth_id"], "alice");
+
+        // Create user B bound to exact "alice " (trailing space MUST NOT be trimmed to "alice").
+        let alice_space = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({
+                    "name": "Alice Space",
+                    "email": "alice-space@example.test",
+                    "external_auth_id": "alice ",
+                    "password": "fixture-password",
+                })),
+                200,
+            )
+            .await?;
+        assert_eq!(alice_space["external_auth_id"], "alice ");
+        let alice_space_id = u32::try_from(alice_space["id"].as_u64().ok_or("missing alice_space id")?)?;
+
+        // Duplicate exact "alice " is rejected with 422.
+        let dup = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({
+                    "name": "Alice Space Dup",
+                    "email": "alice-space-dup@example.test",
+                    "external_auth_id": "alice ",
+                    "password": "fixture-password",
+                })),
+                422,
+            )
+            .await?;
+        assert_eq!(
+            dup["error"]["validation"]["external_auth_id"][0],
+            "The external auth id has already been taken."
+        );
+
+        // Whitespace-only external_auth_id on POST is rejected (never trimmed to "").
+        let blank_post = h
+            .api(
+                Method::POST,
+                "/api/users",
+                Some(json!({
+                    "name": "Blank Post",
+                    "email": "blank-post@example.test",
+                    "external_auth_id": "   ",
+                    "password": "fixture-password",
+                })),
+                422,
+            )
+            .await?;
+        assert_eq!(
+            blank_post["error"]["validation"]["external_auth_id"][0],
+            "The external auth id cannot be blank."
+        );
+
+        // Whitespace-only external_auth_id on PUT is rejected (never trimmed to "").
+        let user_path = format!("/api/users/{alice_space_id}");
+        let blank_put = h
+            .api(
+                Method::PUT,
+                &user_path,
+                Some(json!({ "external_auth_id": " \t " })),
+                422,
+            )
+            .await?;
+        assert_eq!(
+            blank_put["error"]["validation"]["external_auth_id"][0],
+            "The external auth id cannot be blank."
+        );
+
+        // Updating via PUT preserves trailing spaces verbatim and rejects collisions.
+        let collide_put = h
+            .api(
+                Method::PUT,
+                &user_path,
+                Some(json!({ "external_auth_id": "alice" })),
+                422,
+            )
+            .await?;
+        assert_eq!(
+            collide_put["error"]["validation"]["external_auth_id"][0],
+            "The external auth id has already been taken."
+        );
+
+        let patched = h
+            .api(
+                Method::PUT,
+                &user_path,
+                Some(json!({ "external_auth_id": "bob " })),
+                200,
+            )
+            .await?;
+        assert_eq!(patched["external_auth_id"], "bob ");
+
+        // Omitting external_auth_id preserves "bob ", while explicit "" clears it.
+        let preserved = h
+            .api(
+                Method::PUT,
+                &user_path,
+                Some(json!({ "name": "Alice Space Renamed" })),
+                200,
+            )
+            .await?;
+        assert_eq!(preserved["external_auth_id"], "bob ");
+
+        let cleared = h
+            .api(
+                Method::PUT,
+                &user_path,
+                Some(json!({ "external_auth_id": "" })),
+                200,
+            )
+            .await?;
+        assert_eq!(cleared["external_auth_id"], "");
+        Ok(())
+    })
+    .await
+}

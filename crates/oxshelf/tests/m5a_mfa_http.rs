@@ -1296,3 +1296,136 @@ async fn admin_mfa_reset_blocks_concurrent_rotating_session_persistence() -> Res
     })
     .await
 }
+
+/// Regression test for M5 Astra gate #3: an ordinary non-rotating web-session save MUST use a
+/// single atomic conditional store operation (`write_if_live` -> `rotate(id, id, ...)`) so a
+/// concurrent invalidation in another worker cannot be resurrected on disk.
+#[tokio::test]
+async fn ordinary_web_session_save_does_not_resurrect_invalidated_session() -> Result {
+    use oxshelf_cache::SessionStore;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct CrossWorkerInvalidatingSessions {
+        inner: Arc<FileSessions>,
+        other_worker: Arc<FileSessions>,
+        invalidate_on_same_id_save: Arc<Mutex<Option<String>>>,
+        did_invalidate: Arc<AtomicBool>,
+    }
+
+    impl SessionStore for CrossWorkerInvalidatingSessions {
+        fn read(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.inner.read(id)
+        }
+        fn write(&self, id: &str, payload: &[u8]) -> std::io::Result<()> {
+            self.inner.write(id, payload)
+        }
+        fn refresh(&self, id: &str) -> std::io::Result<bool> {
+            self.inner.refresh(id)
+        }
+        fn rotate(&self, old_id: &str, new_id: &str, payload: &[u8]) -> std::io::Result<bool> {
+            if old_id == new_id
+                && self
+                    .invalidate_on_same_id_save
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| (slot.as_deref() == Some(old_id)).then(|| slot.take()).flatten())
+                    .is_some()
+            {
+                // Simulate another worker process destroying the session immediately before this
+                // ordinary non-rotating request persists its updated session state.
+                let removed = self.other_worker.destroy_where(&|sid, _| sid == old_id)?;
+                assert_eq!(removed, 1);
+                self.did_invalidate.store(true, Ordering::SeqCst);
+            }
+            self.inner.rotate(old_id, new_id, payload)
+        }
+        fn destroy(&self, id: &str) -> std::io::Result<()> {
+            self.inner.destroy(id)
+        }
+        fn destroy_where(&self, predicate: &(dyn Fn(&str, &[u8]) -> bool + Sync)) -> std::io::Result<usize> {
+            self.inner.destroy_where(predicate)
+        }
+        fn gc(&self) -> std::io::Result<usize> {
+            self.inner.gc()
+        }
+    }
+
+    live(|f| async move {
+        let storage = tempfile::tempdir()?;
+        let inner = Arc::new(FileSessions::new(storage.path(), Duration::from_secs(3600)));
+        let other_worker = Arc::new(FileSessions::new(storage.path(), Duration::from_secs(3600)));
+        let invalidate_on_same_id_save = Arc::new(Mutex::new(None));
+        let did_invalidate = Arc::new(AtomicBool::new(false));
+
+        let config = OxShelfConfig::from_pairs([
+            ("APP_URL", "https://wiki.example.test"),
+            ("APP_KEY", FIXTURE_KEY),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+            ("BCRYPT_ROUNDS", "4"),
+        ])?;
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        services.sessions = Box::new(CrossWorkerInvalidatingSessions {
+            inner: Arc::clone(&inner),
+            other_worker: Arc::clone(&other_worker),
+            invalidate_on_same_id_save: Arc::clone(&invalidate_on_same_id_save),
+            did_invalidate: Arc::clone(&did_invalidate),
+        });
+
+        let users = f.table("users");
+        let hash = bcrypt::hash(ADMIN_PASS, 4)?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET email=?,password=?,email_confirmed=1 WHERE id=1"
+        )))
+        .bind(ADMIN_EMAIL)
+        .bind(hash)
+        .execute(&f.pool)
+        .await?;
+
+        let server = Server {
+            router: web_router(WebApp::new(config, f.repo.clone(), services, root)?),
+            storage,
+        };
+
+        let mut client = server.client();
+        let (login_res, _, _) = client.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+        login_res.status(302);
+        let sid = client.session_id()?.to_owned();
+        assert!(server.storage.path().join(&sid).exists());
+
+        // Arm another worker to invalidate `sid` right before an ordinary non-rotating GET saves it.
+        if let Ok(mut slot) = invalidate_on_same_id_save.lock() {
+            *slot = Some(sid.clone());
+        }
+        let raced = client.get("/books").await?;
+        raced.status(200);
+        assert!(
+            did_invalidate.load(Ordering::SeqCst),
+            "ordinary web-session save must go through atomic write_if_live / rotate(id, id, ...)"
+        );
+        assert!(
+            !server.storage.path().join(&sid).exists(),
+            "ordinary web-session save must NOT recreate a session invalidated by another worker"
+        );
+        let set_cookie = raced
+            .headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("expected dead session cookie to be cleared")?;
+        assert!(
+            set_cookie.starts_with("oxshelf_session=;") && set_cookie.contains("Max-Age=0"),
+            "unexpected Set-Cookie after concurrent invalidation: {set_cookie}"
+        );
+
+        // Next request is unauthenticated.
+        let next = client.get("/books").await?;
+        next.status(302);
+        assert_eq!(next.location()?, "/login");
+        Ok(())
+    })
+    .await
+}

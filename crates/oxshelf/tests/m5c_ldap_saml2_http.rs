@@ -2276,9 +2276,53 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
         );
         server_task.abort();
 
-        // 8c. Successful SAML2_AUTOLOAD_METADATA caching + BookStack merge order (overrides beat metadata).
-        let fetcher = MockMetadataFetcher::new(meta_xml);
+        // 8c. Successful SAML2_AUTOLOAD_METADATA caching + BookStack merge order (overrides beat metadata),
+        //     and versioned cache key invalidation on upgrade from pre-hardening cache entries.
+        let legacy_meta_xml = meta_xml.replace(IDP_SSO_URL, "https://attacker-stale.example.test/sso");
+        assert_ne!(legacy_meta_xml, meta_xml);
+        let fetcher = MockMetadataFetcher::new(meta_xml.clone());
         let autoload_srv = Server::start(
+            &fixture,
+            vec![
+                ("AUTH_METHOD", "saml2".to_owned()),
+                ("SAML2_AUTOLOAD_METADATA", "true".to_owned()),
+                (
+                    "SAML2_IDP_ENTITYID",
+                    "https://idp.example.test/metadata.xml".to_owned(),
+                ),
+            ],
+            None,
+            Some(fetcher.clone()),
+        )
+        .await?;
+        // Pre-seed the legacy pre-hardening cache key (`saml2-metadata::<url>`) with untrusted
+        // metadata to prove upgrades ignore it and refetch under the HTTPS-only policy.
+        FileCache::new(autoload_srv.cache_dir.path()).put(
+            "saml2-metadata::https://idp.example.test/metadata.xml",
+            legacy_meta_xml.as_bytes(),
+            Duration::from_secs(3600),
+        )?;
+        let mut c_upgrade = autoload_srv.client();
+        let (_, loc_upgrade) = start_saml2_login(&mut c_upgrade).await?;
+        assert!(
+            loc_upgrade.starts_with(IDP_SSO_URL),
+            "legacy pre-hardening metadata cache entry must be ignored on upgrade; got {loc_upgrade}"
+        );
+        assert_eq!(
+            fetcher.hits.load(Ordering::SeqCst),
+            1,
+            "first lookup after upgrade must refetch under HTTPS-only policy"
+        );
+        let (_, loc_cached) = start_saml2_login(&mut c_upgrade).await?;
+        assert!(loc_cached.starts_with(IDP_SSO_URL));
+        assert_eq!(
+            fetcher.hits.load(Ordering::SeqCst),
+            1,
+            "versioned metadata cache entry must be reused across subsequent requests"
+        );
+
+        let override_fetcher = MockMetadataFetcher::new(meta_xml);
+        let override_srv = Server::start(
             &fixture,
             vec![
                 ("AUTH_METHOD", "saml2".to_owned()),
@@ -2294,10 +2338,10 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
                 ),
             ],
             None,
-            Some(fetcher.clone()),
+            Some(override_fetcher.clone()),
         )
         .await?;
-        let mut c_auto = autoload_srv.client();
+        let mut c_auto = override_srv.client();
         let (_, loc1) = start_saml2_login(&mut c_auto).await?;
         assert!(
             loc1.starts_with("https://override-sso.example.test/sso"),
@@ -2306,7 +2350,7 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
         let (_, loc2) = start_saml2_login(&mut c_auto).await?;
         assert!(loc2.starts_with("https://override-sso.example.test/sso"));
         assert_eq!(
-            fetcher.hits.load(Ordering::SeqCst),
+            override_fetcher.hits.load(Ordering::SeqCst),
             1,
             "autoloaded metadata must be cached across requests"
         );
@@ -2597,8 +2641,10 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
         );
         assert_eq!(count_cache_files(srv.cache_dir.path()), 1);
 
-        // 2. Fill the entry-count cap (2 entries): 1st and 2nd POST /saml2/acs succeed (302);
-        //    3rd POST /saml2/acs is rejected with 503 without growing disk storage!
+        // 2. Fill the entry-count cap (2 entries) on Worker 1, then prove a separate Worker 2
+        //    (fresh WebApp sharing the same FileCache directory, simulating a second worker or
+        //    restart with zero shared in-memory state) rejects a 3rd POST /saml2/acs with 503
+        //    without growing disk storage!
         let r1 = client
             .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
             .await?;
@@ -2608,9 +2654,38 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
             .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
             .await?;
         r2.status(302);
-        assert_eq!(count_cache_files(srv.cache_dir.path()), 3);
+        let loc2 = r2.location()?.to_owned();
+        // 1 live replay + 2 live handoffs + 1 shared budget index = 4 files.
+        assert_eq!(count_cache_files(srv.cache_dir.path()), 4);
 
-        let r3 = client
+        let make_worker = |max_entries: usize, max_bytes: usize| -> Result<Server> {
+            let w_cfg = OxShelfConfig::from_pairs([
+                ("APP_URL", APP_URL),
+                ("APP_KEY", FIXTURE_KEY),
+                ("AUTH_METHOD", "saml2"),
+                ("MAIL_DRIVER", "log"),
+                ("CACHE_DRIVER", "file"),
+                ("SAML2_IDP_ENTITYID", IDP_ENTITY_ID),
+                ("SAML2_IDP_SSO", IDP_SSO_URL),
+                ("SAML2_IDP_x509", IDP_CERT_PEM),
+            ])?;
+            let mut w_services = Services::load(&w_cfg, &root).map_err(|e| e.to_string())?;
+            let w_sessions = tempfile::tempdir()?;
+            w_services.sessions = Box::new(FileSessions::new(w_sessions.path(), Duration::from_secs(3600)));
+            w_services.cache = Box::new(FileCache::new(srv.cache_dir.path()));
+            let w_app = WebApp::new(w_cfg, fixture.repo.clone(), w_services, &root)?
+                .with_saml2_acs_limits(max_entries, max_bytes);
+            Ok(Server {
+                router: web_router(w_app),
+                cache_dir: tempfile::tempdir()?,
+                _sessions_dir: w_sessions,
+                _media_dir: tempfile::tempdir()?,
+            })
+        };
+
+        let worker2 = make_worker(2, 8192)?;
+        let mut client2 = worker2.client();
+        let r3 = client2
             .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
             .await?;
         r3.status(503);
@@ -2620,16 +2695,35 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
         );
         assert_eq!(
             count_cache_files(srv.cache_dir.path()),
-            3,
-            "rejected POST /saml2/acs must NOT grow cache storage"
+            4,
+            "rejected POST /saml2/acs on second worker must NOT grow cache storage"
         );
 
-        // Consuming one handoff via GET /saml2/acs?id=... frees capacity for a new POST.
-        client.get(&loc1).await?.status(302);
+        // Consuming one handoff on Worker 2 frees capacity in the shared store for Worker 1.
+        client2.get(&loc1).await?.status(302);
         let r4 = client
             .post_form("/saml2/acs", &[("SAMLResponse", "PHNhbWxwOlJlc3BvbnNlLz4=")])
             .await?;
         r4.status(302);
+        let loc4 = r4.location()?.to_owned();
+
+        // A third fresh worker (simulating restart) enforcing a tight cumulative byte cap rejects
+        // an oversized admission against the already-persisted live handoffs on disk.
+        let worker3_bytes = make_worker(16, 200)?;
+        let mut client3 = worker3_bytes.client();
+        let over_disk_bytes = client3
+            .post_form("/saml2/acs", &[("SAMLResponse", &"B".repeat(200))])
+            .await?;
+        over_disk_bytes.status(503);
+
+        // Consuming the remaining live handoffs deletes them AND the shared budget index file.
+        client.get(&loc2).await?.status(302);
+        client2.get(&loc4).await?.status(302);
+        assert_eq!(
+            count_cache_files(srv.cache_dir.path()),
+            1,
+            "only the live saml2_replay entry should remain after all handoffs are consumed"
+        );
 
         // 3. MemoryCache (`CACHE_DRIVER=array`) enforces the cumulative byte cap too.
         let mem_cfg = OxShelfConfig::from_pairs([

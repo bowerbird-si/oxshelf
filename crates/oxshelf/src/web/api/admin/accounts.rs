@@ -153,8 +153,8 @@ async fn save_user(request: &ApiRequest<'_>, target: Option<u32>) -> ApiResult<u
     {
         v.error("email", "The email must be a valid email address.");
     }
-    let password = v.string(data.get("password"), "password", false, 8, usize::MAX);
-    let external_auth_id = v.string(data.get("external_auth_id"), "external_auth_id", false, 0, 191);
+    let password = v.raw_string(data.get("password"), "password", false, 8, usize::MAX);
+    let external_auth_id = v.raw_string(data.get("external_auth_id"), "external_auth_id", false, 0, 191);
     let language = v.string(data.get("language"), "language", false, 0, 15);
     if let Some(language) = language
         && !language
@@ -200,7 +200,7 @@ async fn save_user(request: &ApiRequest<'_>, target: Option<u32>) -> ApiResult<u
             email,
             password,
             roles: assignments.as_ref().map(|_| roles.as_slice()),
-            external_auth_id: external_auth_id.filter(|value| !value.is_empty()),
+            external_auth_id,
             language: language.filter(|value| !value.is_empty()),
         };
         return Ok(repo

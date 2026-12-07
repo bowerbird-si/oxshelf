@@ -92,6 +92,29 @@ impl Validation {
         min: usize,
         max: usize,
     ) -> Option<&'a str> {
+        self.string_inner(value, field, required, min, max, true)
+    }
+
+    pub(super) fn raw_string<'a>(
+        &mut self,
+        value: Option<&'a Value>,
+        field: &str,
+        required: bool,
+        min: usize,
+        max: usize,
+    ) -> Option<&'a str> {
+        self.string_inner(value, field, required, min, max, false)
+    }
+
+    fn string_inner<'a>(
+        &mut self,
+        value: Option<&'a Value>,
+        field: &str,
+        required: bool,
+        min: usize,
+        max: usize,
+        trim: bool,
+    ) -> Option<&'a str> {
         let name = label(field);
         match value {
             None if !required => None,
@@ -100,11 +123,7 @@ impl Validation {
                 None
             }
             Some(Value::String(value)) => {
-                let value = if field == "password" {
-                    value.as_str()
-                } else {
-                    value.trim()
-                };
+                let value = if trim { value.trim() } else { value.as_str() };
                 let len = value.chars().count();
                 if len == 0 && required {
                     self.error(field, format!("The {name} field is required."));

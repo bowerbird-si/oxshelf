@@ -282,7 +282,7 @@ pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) ->
                     .flash
                     .insert("error".into(), serde_json::Value::String(message));
                 if let Ok(bytes) = serde_json::to_vec(&session)
-                    && let Err(error) = app.services.sessions.write(id, &bytes)
+                    && let Err(error) = app.services.sessions.write_if_live(id, &bytes)
                 {
                     eprintln!("Failed to persist import permission notification: {error}");
                 }
