@@ -1411,17 +1411,12 @@ async fn ordinary_web_session_save_does_not_resurrect_invalidated_session() -> R
             !server.storage.path().join(&sid).exists(),
             "ordinary web-session save must NOT recreate a session invalidated by another worker"
         );
-        let set_cookie = raced
-            .headers
-            .get(header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .ok_or("expected dead session cookie to be cleared")?;
         assert!(
-            set_cookie.starts_with("oxshelf_session=;") && set_cookie.contains("Max-Age=0"),
-            "unexpected Set-Cookie after concurrent invalidation: {set_cookie}"
+            raced.headers.get(header::SET_COOKIE).is_none(),
+            "ordinary failed-save response must not emit Set-Cookie (avoids clobbering a concurrent rotation)"
         );
 
-        // Next request is unauthenticated.
+        // Next request with the invalidated cookie is unauthenticated.
         let next = client.get("/books").await?;
         next.status(302);
         assert_eq!(next.location()?, "/login");

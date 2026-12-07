@@ -1544,9 +1544,18 @@ async fn saml2_sp_initiated_login_acs_handoff_replay_cache_and_views() -> Result
             .strip_prefix("/saml2/acs?id=")
             .ok_or("bad acs loc")?
             .to_owned();
-        let raw_cached = FileCache::new(srv.cache_dir.path())
-            .get(&saml2_acs_cache_key(&acs_id))?
-            .ok_or("expected encrypted ACS cache entry")?;
+        assert_eq!(
+            FileCache::new(srv.cache_dir.path()).get(&saml2_acs_cache_key(&acs_id))?,
+            None,
+            "bounded ACS handoffs must be isolated from regular cache keys"
+        );
+        let bounded_acs_dir = srv.cache_dir.path().join("_bounded").join("saml2_acs");
+        let bounded_entry_path = std::fs::read_dir(&bounded_acs_dir)?
+            .flatten()
+            .find(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+            .map(|entry| entry.path())
+            .ok_or("expected encrypted bounded ACS cache entry")?;
+        let raw_cached = std::fs::read(&bounded_entry_path)?;
         let raw_cached_str = String::from_utf8_lossy(&raw_cached);
         assert!(
             !raw_cached_str.contains(&b64),
@@ -2535,25 +2544,17 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
 async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> {
     fn count_cache_files(dir: &Path) -> usize {
         let mut total = 0;
-        let Ok(l1) = std::fs::read_dir(dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
         };
-        for d1 in l1.flatten() {
-            if !d1.file_type().is_ok_and(|t| t.is_dir()) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
                 continue;
-            }
-            if let Ok(l2) = std::fs::read_dir(d1.path()) {
-                for d2 in l2.flatten() {
-                    if !d2.file_type().is_ok_and(|t| t.is_dir()) {
-                        continue;
-                    }
-                    if let Ok(files) = std::fs::read_dir(d2.path()) {
-                        total += files
-                            .flatten()
-                            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
-                            .count();
-                    }
-                }
+            };
+            if ft.is_dir() {
+                total += count_cache_files(&entry.path());
+            } else if ft.is_file() {
+                total += 1;
             }
         }
         total
@@ -2580,31 +2581,23 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
         services.sessions = Box::new(FileSessions::new(sessions_dir.path(), Duration::from_secs(3600)));
         services.cache = Box::new(FileCache::new(cache_dir.path()));
 
-        // Seed an expired abandoned `saml2_acs:` file AND a live `saml2_replay:` file directly
-        // into the FileCache before starting the app.
+        // Seed an expired abandoned bounded `saml2_acs:` file AND a live `saml2_replay:` file
+        // directly into the FileCache before starting the app.
         let direct_cache = FileCache::new(cache_dir.path());
-        direct_cache.put(
+        assert!(direct_cache.put_bounded(
+            "saml2_acs",
             "saml2_acs:0123456789abcdef",
             b"abandoned-payload",
             Duration::from_secs(60),
-        )?;
-        let mut abandoned_path = None;
-        for d1 in std::fs::read_dir(cache_dir.path())?.flatten() {
-            if !d1.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            for d2 in std::fs::read_dir(d1.path())?.flatten() {
-                if !d2.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                for f in std::fs::read_dir(d2.path())?.flatten() {
-                    if f.file_type().is_ok_and(|t| t.is_file()) {
-                        abandoned_path = Some(f.path());
-                    }
-                }
-            }
-        }
-        let abandoned_path = abandoned_path.ok_or("missing seeded saml2_acs cache file")?;
+            16,
+            8192,
+        )?);
+        let bounded_dir = cache_dir.path().join("_bounded").join("saml2_acs");
+        let abandoned_path = std::fs::read_dir(&bounded_dir)?
+            .flatten()
+            .find(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .map(|f| f.path())
+            .ok_or("missing seeded bounded saml2_acs cache file")?;
         std::fs::write(&abandoned_path, b"0000000001abandoned-payload")?;
 
         let replay_key = "saml2_replay:https://idp.example.test:_live_assertion_99";
@@ -2655,8 +2648,8 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
             .await?;
         r2.status(302);
         let loc2 = r2.location()?.to_owned();
-        // 1 live replay + 2 live handoffs + 1 shared budget index = 4 files.
-        assert_eq!(count_cache_files(srv.cache_dir.path()), 4);
+        // 1 live replay + 2 live bounded handoffs = 3 files (no separate index file).
+        assert_eq!(count_cache_files(srv.cache_dir.path()), 3);
 
         let make_worker = |max_entries: usize, max_bytes: usize| -> Result<Server> {
             let w_cfg = OxShelfConfig::from_pairs([
@@ -2695,7 +2688,7 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
         );
         assert_eq!(
             count_cache_files(srv.cache_dir.path()),
-            4,
+            3,
             "rejected POST /saml2/acs on second worker must NOT grow cache storage"
         );
 

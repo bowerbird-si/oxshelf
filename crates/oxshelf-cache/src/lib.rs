@@ -6,7 +6,7 @@
 #![deny(missing_docs)]
 
 use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FOREVER: u64 = 9_999_999_999;
-type BudgetEntries = HashMap<String, (u64, usize)>;
+const BOUNDED_DIR: &str = "_bounded";
 #[cfg(not(unix))]
 const CACHE_LOCK_FILE: &str = ".cache.lock";
 #[cfg(not(unix))]
@@ -34,12 +34,16 @@ pub trait CacheStore: Send + Sync {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
     /// Atomically reads and removes an unexpired payload (single-use consumption).
     fn pull(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
-    /// Atomically stores `key` for `ttl` only if live entries in `namespace` stay within
-    /// `max_entries` and `max_bytes` (cumulative payload bytes) across all workers sharing this
-    /// store.
+    /// Atomically stores `key` in an isolated bounded `namespace` for `ttl` only if live
+    /// entries in `namespace` stay within `max_entries` and `max_bytes` (cumulative payload
+    /// bytes) across all workers sharing this store.
+    ///
+    /// Bounded namespaces are isolated from regular cache keys and from each other: entries
+    /// stored via `put_bounded` are consumed only via [`CacheStore::pull_bounded`] with the
+    /// same `namespace`.
     ///
     /// Returns `Ok(true)` when admitted and stored, `Ok(false)` when capacity would be exceeded
-    /// or `ttl` is zero.
+    /// or `ttl` is zero (leaving any existing entry untouched).
     fn put_bounded(
         &self,
         namespace: &str,
@@ -49,8 +53,8 @@ pub trait CacheStore: Send + Sync {
         max_entries: usize,
         max_bytes: usize,
     ) -> io::Result<bool>;
-    /// Atomically reads and removes an unexpired payload tracked in `namespace`, releasing its
-    /// shared budget slot immediately.
+    /// Atomically reads and removes an unexpired payload stored in `namespace`, returning
+    /// `Ok(None)` if `key` is absent, expired, or not a member of `namespace`.
     fn pull_bounded(&self, namespace: &str, key: &str) -> io::Result<Option<Vec<u8>>>;
     /// Atomically inserts bytes for `ttl` only if no unexpired entry exists for `key`.
     ///
@@ -190,87 +194,95 @@ impl FileCache {
         self.root.join(&hash[..2]).join(&hash[2..4]).join(hash)
     }
 
-    fn write(&self, key: &str, payload: &[u8], expiry: u64) -> io::Result<()> {
-        atomic_write(&self.path(key), &[format!("{expiry:010}").as_bytes(), payload])
+    fn bounded_root(&self) -> PathBuf {
+        self.root.join(BOUNDED_DIR)
     }
 
-    fn load_budget_index(&self, index_path: &Path, now: u64) -> io::Result<(BudgetEntries, bool)> {
-        let Some(bytes) = read_regular_file(index_path)? else {
-            return Ok((HashMap::new(), false));
+    fn bounded_dir(&self, namespace: &str) -> io::Result<PathBuf> {
+        validate_bounded_namespace(namespace)?;
+        Ok(self.bounded_root().join(namespace))
+    }
+
+    fn bounded_path(&self, namespace: &str, key: &str) -> io::Result<PathBuf> {
+        Ok(self.bounded_dir(namespace)?.join(sha1_hex(key)))
+    }
+
+    fn write(&self, key: &str, payload: &[u8], expiry: u64) -> io::Result<()> {
+        let path = self.path(key);
+        reject_symlinks_under(&self.root, &path)?;
+        atomic_write(&path, &[format!("{expiry:010}").as_bytes(), payload])
+    }
+
+    fn scan_bounded_namespace(
+        &self,
+        ns_dir: &Path,
+        exclude_hash: &str,
+        now: u64,
+    ) -> io::Result<(usize, usize)> {
+        reject_symlinks_under(&self.root, ns_dir)?;
+        let Some(dir_meta) = optional(fs::symlink_metadata(ns_dir))? else {
+            return Ok((0, 0));
         };
-        if bytes.len() < 10 || parse_expiry_header(&bytes[..10]).is_none() {
+        if !dir_meta.file_type().is_dir() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "corrupt cache budget index header",
+                io::ErrorKind::InvalidInput,
+                "refusing non-directory bounded cache namespace",
             ));
         }
-        let body = std::str::from_utf8(&bytes[10..])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt cache budget index"))?;
-        let mut live = HashMap::new();
-        let mut dirty = false;
-        for line in body.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let Some((exp_str, hash)) = line.split_once(' ') else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt cache budget index entry",
-                ));
-            };
-            let exp = exp_str.parse::<u64>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "corrupt cache budget index expiry")
-            })?;
-            if !is_sha1_hex(std::ffi::OsStr::new(hash)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt cache budget index key",
-                ));
-            }
-            let entry_path = self.path_for_hash(hash);
-            if !is_expiry_live(Some(exp), now) {
-                reject_symlink(&entry_path)?;
-                let _ = optional(fs::remove_file(&entry_path))?;
-                dirty = true;
-                continue;
-            }
-            let Some(meta) = optional(fs::symlink_metadata(&entry_path))? else {
-                dirty = true;
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for item in optional(fs::read_dir(ns_dir))?.into_iter().flatten() {
+            let item = item?;
+            let path = item.path();
+            let name = item.file_name();
+            let Some(meta) = optional(fs::symlink_metadata(&path))? else {
                 continue;
             };
             if !meta.file_type().is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "refusing non-regular cache entry",
+                    "refusing non-regular bounded cache entry",
                 ));
             }
-            let payload_len = usize::try_from(meta.len().saturating_sub(10)).unwrap_or(usize::MAX);
-            live.insert(hash.to_owned(), (exp, payload_len));
+            if !is_sha1_hex(&name) {
+                if name.to_str().is_some_and(|s| s.starts_with(".tmp")) {
+                    // Safe under StoreLock: no concurrent writer can own a temp file here.
+                    let _ = optional(fs::remove_file(&path))?;
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected file in bounded cache namespace",
+                ));
+            }
+            let mut header = [0u8; 10];
+            let Some(mut file) = optional(File::open(&path))? else {
+                continue;
+            };
+            file.read_exact(&mut header).map_err(|err| {
+                if err.kind() == io::ErrorKind::UnexpectedEof {
+                    io::Error::new(io::ErrorKind::InvalidData, "corrupt bounded cache entry header")
+                } else {
+                    err
+                }
+            })?;
+            let Some(exp) = parse_expiry_header(&header) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt bounded cache entry expiry",
+                ));
+            };
+            if !is_expiry_live(Some(exp), now) {
+                let _ = optional(fs::remove_file(&path))?;
+                continue;
+            }
+            if name.to_str() != Some(exclude_hash) {
+                let payload_len = usize::try_from(meta.len().saturating_sub(10)).unwrap_or(usize::MAX);
+                count = count.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(payload_len);
+            }
         }
-        Ok((live, dirty))
-    }
-
-    fn save_budget_index(&self, index_key: &str, index_path: &Path, live: &BudgetEntries) -> io::Result<()> {
-        if live.is_empty() {
-            reject_symlink(index_path)?;
-            let _ = optional(fs::remove_file(index_path))?;
-            return Ok(());
-        }
-        let mut entries: Vec<(&str, u64)> = live
-            .iter()
-            .map(|(hash, &(exp, _))| (hash.as_str(), exp))
-            .collect();
-        entries.sort_unstable_by_key(|&(hash, _)| hash);
-        let mut serialized = String::with_capacity(entries.len().saturating_mul(56));
-        let mut max_expiry = 0u64;
-        for (hash, exp) in entries {
-            max_expiry = max_expiry.max(exp);
-            serialized.push_str(&exp.to_string());
-            serialized.push(' ');
-            serialized.push_str(hash);
-            serialized.push('\n');
-        }
-        self.write(index_key, serialized.as_bytes(), max_expiry)
+        Ok((count, total_bytes))
     }
 }
 
@@ -278,18 +290,18 @@ fn sha1_hex(key: &str) -> String {
     hex::encode(Sha1::digest(key.as_bytes()))
 }
 
-fn budget_index_key(namespace: &str) -> io::Result<String> {
+fn validate_bounded_namespace(namespace: &str) -> io::Result<()> {
     if namespace.is_empty()
         || !namespace
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid cache budget namespace",
         ));
     }
-    Ok(format!("__oxshelf_budget__:{namespace}"))
+    Ok(())
 }
 
 fn parse_expiry_header(header: &[u8]) -> Option<u64> {
@@ -350,6 +362,7 @@ impl CacheStore for FileCache {
             return Ok(None);
         };
         let path = self.path(key);
+        reject_symlinks_under(&self.root, &path)?;
         let Some(bytes) = read_regular_file(&path)? else {
             return Ok(None);
         };
@@ -367,6 +380,7 @@ impl CacheStore for FileCache {
             return Ok(None);
         };
         let path = self.path(key);
+        reject_symlinks_under(&self.root, &path)?;
         let Some(bytes) = read_regular_file(&path)? else {
             return Ok(None);
         };
@@ -383,13 +397,7 @@ impl CacheStore for FileCache {
         max_entries: usize,
         max_bytes: usize,
     ) -> io::Result<bool> {
-        let index_key = budget_index_key(namespace)?;
-        if key == index_key {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bounded cache key collides with budget index",
-            ));
-        }
+        let ns_dir = self.bounded_dir(namespace)?;
         if ttl.is_zero() {
             return Ok(false);
         }
@@ -398,56 +406,32 @@ impl CacheStore for FileCache {
         };
         let now = unix_seconds();
         let target_hash = sha1_hex(key);
-        let index_path = self.path(&index_key);
-        let (mut live, mut dirty) = self.load_budget_index(&index_path, now)?;
-        if live.remove(&target_hash).is_some() {
-            dirty = true;
-        }
-        let live_count = live.len();
-        let live_bytes = live
-            .values()
-            .fold(0usize, |acc, &(_, bytes)| acc.saturating_add(bytes));
-        if live_count >= max_entries || live_bytes.saturating_add(value.len()) > max_bytes {
-            if dirty {
-                self.save_budget_index(&index_key, &index_path, &live)?;
-            }
+        let (other_count, other_bytes) = self.scan_bounded_namespace(&ns_dir, &target_hash, now)?;
+        if other_count >= max_entries || other_bytes.saturating_add(value.len()) > max_bytes {
             return Ok(false);
         }
+        let entry_path = ns_dir.join(target_hash);
+        reject_symlinks_under(&self.root, &entry_path)?;
         let expiry = ttl_expiry(ttl);
-        self.write(key, value, expiry)?;
-        live.insert(target_hash, (expiry, value.len()));
-        if let Err(err) = self.save_budget_index(&index_key, &index_path, &live) {
-            let _ = optional(fs::remove_file(self.path(key)));
-            return Err(err);
-        }
+        atomic_write(&entry_path, &[format!("{expiry:010}").as_bytes(), value])?;
         Ok(true)
     }
 
     fn pull_bounded(&self, namespace: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let index_key = budget_index_key(namespace)?;
+        let entry_path = self.bounded_path(namespace, key)?;
         let Some(_guard) = self.lock(false)? else {
             return Ok(None);
         };
-        let path = self.path(key);
-        let pulled = match read_regular_file(&path)? {
-            Some(bytes) => {
-                let _ = optional(fs::remove_file(&path))?;
-                parse_unexpired_payload(bytes)
-            }
-            None => None,
+        reject_symlinks_under(&self.root, &entry_path)?;
+        let Some(bytes) = read_regular_file(&entry_path)? else {
+            return Ok(None);
         };
-        let index_path = self.path(&index_key);
-        if optional(fs::symlink_metadata(&index_path))?.is_some() {
-            let now = unix_seconds();
-            let (mut live, mut dirty) = self.load_budget_index(&index_path, now)?;
-            if live.remove(&sha1_hex(key)).is_some() {
-                dirty = true;
-            }
-            if dirty {
-                self.save_budget_index(&index_key, &index_path, &live)?;
-            }
+        let _ = optional(fs::remove_file(&entry_path))?;
+        if let Some(ns_dir) = entry_path.parent() {
+            let _ = fs::remove_dir(ns_dir);
         }
-        Ok(pulled)
+        let _ = fs::remove_dir(self.bounded_root());
+        Ok(parse_unexpired_payload(bytes))
     }
 
     fn add(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<bool> {
@@ -458,6 +442,7 @@ impl CacheStore for FileCache {
             return Err(io::Error::other("failed to acquire cache lock"));
         };
         let path = self.path(key);
+        reject_symlinks_under(&self.root, &path)?;
         // Under the cross-process lock, inspect any existing entry and atomically rename a fresh
         // temp file directly over an expired entry so no concurrent process ever sees a gap.
         if let Some(bytes) = read_regular_file(&path)?
@@ -491,7 +476,7 @@ impl CacheStore for FileCache {
             return Ok(());
         };
         let path = self.path(key);
-        reject_symlink(&path)?;
+        reject_symlinks_under(&self.root, &path)?;
         optional(fs::remove_file(path)).map(|_| ())
     }
 
@@ -547,6 +532,62 @@ impl CacheStore for FileCache {
             }
             let _ = fs::remove_dir(level1.path());
         }
+        let bounded_root = self.bounded_root();
+        if let Some(meta) = optional(fs::symlink_metadata(&bounded_root))?
+            && meta.file_type().is_dir()
+        {
+            for ns_entry in optional(fs::read_dir(&bounded_root))?.into_iter().flatten() {
+                let ns_entry = ns_entry?;
+                let ns_path = ns_entry.path();
+                if !ns_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                if ns_entry
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|name| validate_bounded_namespace(name).is_err())
+                {
+                    continue;
+                }
+                let mut has_remaining = false;
+                for item in optional(fs::read_dir(&ns_path))?.into_iter().flatten() {
+                    let item = item?;
+                    let path = item.path();
+                    if !is_sha1_hex(&item.file_name()) {
+                        has_remaining = true;
+                        continue;
+                    }
+                    let Some(meta) = optional(fs::symlink_metadata(&path))? else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        has_remaining = true;
+                        continue;
+                    }
+                    let mut header = [0u8; 10];
+                    let expired = match optional(File::open(&path))? {
+                        Some(mut file) => match file.read_exact(&mut header) {
+                            Ok(()) => parse_expiry_header(&header)
+                                .is_some_and(|exp| !is_expiry_live(Some(exp), now)),
+                            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => false,
+                            Err(err) => return Err(err),
+                        },
+                        None => continue,
+                    };
+                    if expired {
+                        if optional(fs::remove_file(&path))?.is_some() {
+                            removed += 1;
+                        }
+                    } else {
+                        has_remaining = true;
+                    }
+                }
+                if !has_remaining {
+                    let _ = fs::remove_dir(&ns_path);
+                }
+            }
+            let _ = fs::remove_dir(&bounded_root);
+        }
         Ok(removed)
     }
 
@@ -556,7 +597,9 @@ impl CacheStore for FileCache {
         };
         for entry in optional(fs::read_dir(&self.root))?.into_iter().flatten() {
             let entry = entry?;
-            if is_two_hex(&entry.file_name()) && entry.file_type()?.is_dir() {
+            let is_shard = is_two_hex(&entry.file_name()) && entry.file_type()?.is_dir();
+            let is_bounded = entry.file_name() == BOUNDED_DIR && entry.file_type()?.is_dir();
+            if is_shard || is_bounded {
                 optional(fs::remove_dir_all(entry.path()))?;
             }
         }
@@ -572,7 +615,7 @@ struct Entry {
 #[derive(Default)]
 struct MemoryState {
     entries: HashMap<String, Entry>,
-    budgets: HashMap<String, HashSet<String>>,
+    bounded: HashMap<String, HashMap<String, Entry>>,
 }
 
 /// Process-local cache useful in tests.
@@ -637,7 +680,7 @@ impl CacheStore for MemoryCache {
         max_entries: usize,
         max_bytes: usize,
     ) -> io::Result<bool> {
-        let _ = budget_index_key(namespace)?;
+        validate_bounded_namespace(namespace)?;
         if ttl.is_zero() {
             return Ok(false);
         }
@@ -649,56 +692,46 @@ impl CacheStore for MemoryCache {
             .state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        let tracked = state.budgets.remove(namespace).unwrap_or_default();
-        let mut live_keys = HashSet::with_capacity(tracked.len());
-        let mut live_bytes = 0usize;
-        for existing_key in tracked {
-            let live = match state.entries.get(&existing_key) {
-                Some(entry) if entry.expiry.is_none_or(|exp| exp > now) => Some(entry.payload.len()),
-                Some(_) => {
-                    state.entries.remove(&existing_key);
-                    None
-                }
-                None => None,
-            };
-            if let Some(len) = live
-                && existing_key != key
-            {
-                live_bytes = live_bytes.saturating_add(len);
-                live_keys.insert(existing_key);
+        let ns_entries = state.bounded.entry(namespace.to_owned()).or_default();
+        ns_entries.retain(|_, entry| entry.expiry.is_none_or(|exp| exp > now));
+        let mut other_count = 0usize;
+        let mut other_bytes = 0usize;
+        for (existing_key, entry) in ns_entries.iter() {
+            if existing_key != key {
+                other_count = other_count.saturating_add(1);
+                other_bytes = other_bytes.saturating_add(entry.payload.len());
             }
         }
-        if live_keys.len() >= max_entries || live_bytes.saturating_add(value.len()) > max_bytes {
-            if !live_keys.is_empty() {
-                state.budgets.insert(namespace.to_owned(), live_keys);
+        if other_count >= max_entries || other_bytes.saturating_add(value.len()) > max_bytes {
+            if ns_entries.is_empty() {
+                state.bounded.remove(namespace);
             }
             return Ok(false);
         }
-        state.entries.insert(
+        ns_entries.insert(
             key.to_owned(),
             Entry {
                 payload: value.to_vec(),
                 expiry: Some(expiry),
             },
         );
-        live_keys.insert(key.to_owned());
-        state.budgets.insert(namespace.to_owned(), live_keys);
         Ok(true)
     }
 
     fn pull_bounded(&self, namespace: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let _ = budget_index_key(namespace)?;
+        validate_bounded_namespace(namespace)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
-        if let Some(tracked) = state.budgets.get_mut(namespace) {
-            tracked.remove(key);
-            if tracked.is_empty() {
-                state.budgets.remove(namespace);
-            }
+        let Some(ns_entries) = state.bounded.get_mut(namespace) else {
+            return Ok(None);
+        };
+        let entry = ns_entries.remove(key);
+        if ns_entries.is_empty() {
+            state.bounded.remove(namespace);
         }
-        let Some(entry) = state.entries.remove(key) else {
+        let Some(entry) = entry else {
             return Ok(None);
         };
         if entry.expiry.is_some_and(|expiry| expiry <= SystemTime::now()) {
@@ -756,10 +789,6 @@ impl CacheStore for MemoryCache {
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
         state.entries.remove(key);
-        for tracked in state.budgets.values_mut() {
-            tracked.remove(key);
-        }
-        state.budgets.retain(|_, tracked| !tracked.is_empty());
         Ok(())
     }
 
@@ -769,16 +798,19 @@ impl CacheStore for MemoryCache {
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
         let now = SystemTime::now();
+        let mut removed = 0usize;
         let before = state.entries.len();
         state
             .entries
             .retain(|_, entry| entry.expiry.is_none_or(|exp| exp > now));
-        let MemoryState { entries, budgets } = &mut *state;
-        budgets.retain(|_, tracked| {
-            tracked.retain(|key| entries.contains_key(key));
-            !tracked.is_empty()
+        removed = removed.saturating_add(before.saturating_sub(state.entries.len()));
+        state.bounded.retain(|_, ns_entries| {
+            let before_ns = ns_entries.len();
+            ns_entries.retain(|_, entry| entry.expiry.is_none_or(|exp| exp > now));
+            removed = removed.saturating_add(before_ns.saturating_sub(ns_entries.len()));
+            !ns_entries.is_empty()
         });
-        Ok(before.saturating_sub(entries.len()))
+        Ok(removed)
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -787,7 +819,7 @@ impl CacheStore for MemoryCache {
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
         state.entries.clear();
-        state.budgets.clear();
+        state.bounded.clear();
         Ok(())
     }
 }
@@ -1029,14 +1061,26 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-// Ancestors are trusted and writable only by the app. Its own writes publish
-// regular files by rename, so checking the final component is sufficient here.
+// Store roots are trusted and writable only by the app; reject symlinks at every
+// component created underneath the store root as well as final target paths.
 fn reject_symlink(path: &Path) -> io::Result<()> {
     if optional(fs::symlink_metadata(path))?.is_some_and(|meta| meta.is_symlink()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing symbolic link",
         ));
+    }
+    Ok(())
+}
+
+fn reject_symlinks_under(root: &Path, path: &Path) -> io::Result<()> {
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path outside store root"))?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        current.push(component);
+        reject_symlink(&current)?;
     }
     Ok(())
 }
@@ -1516,23 +1560,105 @@ mod tests {
         )?);
         assert!(worker2.put_bounded("saml2_acs", "saml2_acs:4", b"dd", Duration::from_secs(60), 10, 10)?);
 
-        // Consuming every remaining entry deletes the budget index file too.
+        // Consuming every remaining entry removes the bounded namespace directory too.
         assert!(worker1.pull_bounded("saml2_acs", "saml2_acs:2")?.is_some());
         assert!(worker1.pull_bounded("saml2_acs", "saml2_acs:3")?.is_some());
         assert!(worker1.pull_bounded("saml2_acs", "saml2_acs:4")?.is_some());
-        assert!(!worker1.path("__oxshelf_budget__:saml2_acs").exists());
+        assert!(!dir.path().join(BOUNDED_DIR).exists());
 
-        // MemoryCache enforces the same entry and byte limits.
+        // Strict isolation: pull_bounded never returns regular cache entries or other namespaces.
+        worker1.add("saml2_replay:idp:_live", b"keep", Duration::from_secs(600))?;
+        assert_eq!(worker1.pull_bounded("saml2_acs", "saml2_replay:idp:_live")?, None);
+        assert!(worker1.put_bounded(
+            "other_ns",
+            "shared_key",
+            b"other",
+            Duration::from_secs(60),
+            2,
+            100
+        )?);
+        assert_eq!(worker1.pull_bounded("saml2_acs", "shared_key")?, None);
+        assert_eq!(
+            worker1.pull_bounded("other_ns", "shared_key")?.as_deref(),
+            Some(b"other".as_slice())
+        );
+
+        // Rejected replacement MUST preserve the original entry in accounting and on disk.
+        assert!(worker1.put_bounded("saml2_acs", "k1", b"aaaa", Duration::from_secs(60), 2, 8)?);
+        assert!(worker1.put_bounded("saml2_acs", "k2", b"bbbb", Duration::from_secs(60), 2, 8)?);
+        assert!(!worker2.put_bounded("saml2_acs", "k1", b"ccccc", Duration::from_secs(60), 2, 8)?);
+        // k1 (4 bytes) + k2 (4 bytes) = 8 bytes still live, so a 3rd key or extra byte is rejected.
+        assert!(!worker2.put_bounded("saml2_acs", "k3", b"x", Duration::from_secs(60), 3, 8)?);
+        assert_eq!(
+            worker2.pull_bounded("saml2_acs", "k1")?.as_deref(),
+            Some(b"aaaa".as_slice())
+        );
+        assert_eq!(
+            worker2.pull_bounded("saml2_acs", "k2")?.as_deref(),
+            Some(b"bbbb".as_slice())
+        );
+
+        // Corrupt entry inside a bounded namespace fails closed without touching live replay entries.
+        assert!(worker1.put_bounded("saml2_acs", "good", b"ok", Duration::from_secs(60), 4, 100)?);
+        let corrupt_path = worker1.bounded_path("saml2_acs", "corrupt")?;
+        fs::write(&corrupt_path, b"short")?;
+        let Err(corrupt_err) =
+            worker2.put_bounded("saml2_acs", "next", b"v", Duration::from_secs(60), 4, 100)
+        else {
+            return Err(io::Error::other("corrupt bounded entry must fail closed"));
+        };
+        assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            worker1.get("saml2_replay:idp:_live")?.as_deref(),
+            Some(b"keep".as_slice()),
+            "bounded namespace errors must never touch unrelated live replay markers"
+        );
+        fs::remove_file(&corrupt_path)?;
+
+        // Ancestor symlink under cache root is refused for bounded namespaces.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir()?;
+            let link_dir = tempfile::tempdir()?;
+            let link_cache = FileCache::new(link_dir.path());
+            std::os::unix::fs::symlink(outside.path(), link_dir.path().join(BOUNDED_DIR))?;
+            let Err(sym_err) =
+                link_cache.put_bounded("saml2_acs", "k", b"v", Duration::from_secs(60), 4, 100)
+            else {
+                return Err(io::Error::other("symlinked _bounded ancestor must fail closed"));
+            };
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // Expired bounded entries are reclaimed by prune_expired() while live replay entries survive.
+        let good_path = worker1.bounded_path("saml2_acs", "good")?;
+        fs::write(&good_path, b"0000000001expired-handoff")?;
+        assert_eq!(worker2.prune_expired()?, 1);
+        assert!(!good_path.exists());
+        assert_eq!(
+            worker1.get("saml2_replay:idp:_live")?.as_deref(),
+            Some(b"keep".as_slice())
+        );
+
+        // MemoryCache enforces the same isolation, caps, and rejected-replacement preservation.
         let mem = MemoryCache::default();
+        mem.add("saml2_replay:idp:_mem", b"keep", Duration::from_secs(600))?;
+        assert_eq!(mem.pull_bounded("saml2_acs", "saml2_replay:idp:_mem")?, None);
         assert!(mem.put_bounded("saml2_acs", "k1", b"1234", Duration::from_secs(60), 2, 8)?);
         assert!(!mem.put_bounded("saml2_acs", "k2", b"12345", Duration::from_secs(60), 2, 8)?);
         assert!(mem.put_bounded("saml2_acs", "k2", b"1234", Duration::from_secs(60), 2, 8)?);
-        assert!(!mem.put_bounded("saml2_acs", "k3", b"1", Duration::from_secs(60), 2, 8)?);
+        // Rejected replacement of k1 must keep k1 counted and intact.
+        assert!(!mem.put_bounded("saml2_acs", "k1", b"12345", Duration::from_secs(60), 2, 8)?);
+        assert!(!mem.put_bounded("saml2_acs", "k3", b"1", Duration::from_secs(60), 3, 8)?);
         assert_eq!(
             mem.pull_bounded("saml2_acs", "k1")?.as_deref(),
             Some(b"1234".as_slice())
         );
         assert!(mem.put_bounded("saml2_acs", "k3", b"1", Duration::from_secs(60), 2, 8)?);
+        assert_eq!(
+            mem.get("saml2_replay:idp:_mem")?.as_deref(),
+            Some(b"keep".as_slice())
+        );
         Ok(())
     }
 }

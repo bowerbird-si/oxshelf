@@ -1275,13 +1275,12 @@ async fn dynamic(
     } else if !replace {
         // Atomically verify the existing session is still live and persist the updated state under
         // a single conditional store operation so concurrent invalidation (including from another
-        // worker process) can never be resurrected.
+        // worker process) can never be resurrected. On `Ok(false)`, discard the stale write without
+        // emitting a cookie-clearing header so a late ordinary response cannot clobber a freshly
+        // rotated session cookie from a concurrent login or MFA request.
         match app.services.sessions.write_if_live(&id, &serialized) {
             Ok(true) => {}
-            Ok(false) => {
-                clear_session_cookie(&mut response, app);
-                return response;
-            }
+            Ok(false) => return response,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else if app.services.sessions.write(&id, &serialized).is_err() {
