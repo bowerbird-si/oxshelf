@@ -905,7 +905,7 @@ impl Repository {
     /// Creates a shelf owned by the actor.
     pub async fn create_shelf(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Shelf> {
         let id = self
-            .create_container(actor, EntityType::Shelf, None, input, None)
+            .create_container(actor, EntityType::Shelf, None, input, None, None)
             .await?;
         self.shelf(id).await?.ok_or(DomainError::NotFound)
     }
@@ -926,7 +926,7 @@ impl Repository {
         books: &[u64],
     ) -> DomainResult<Shelf> {
         let id = self
-            .create_container(actor, EntityType::Shelf, None, input, Some(books))
+            .create_container(actor, EntityType::Shelf, None, input, Some(books), None)
             .await?;
         self.shelf(id).await?.ok_or(DomainError::NotFound)
     }
@@ -934,7 +934,7 @@ impl Repository {
     /// Creates a book owned by the actor.
     pub async fn create_book(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Book> {
         let id = self
-            .create_container(actor, EntityType::Book, None, input, None)
+            .create_container(actor, EntityType::Book, None, input, None, None)
             .await?;
         self.book(id).await?.ok_or(DomainError::NotFound)
     }
@@ -947,22 +947,39 @@ impl Repository {
         input: &ContainerInput<'_>,
     ) -> DomainResult<Chapter> {
         let id = self
-            .create_container(actor, EntityType::Chapter, Some(book), input, None)
+            .create_container(actor, EntityType::Chapter, Some(book), input, None, None)
             .await?;
         self.chapter(id).await?.ok_or(DomainError::NotFound)
     }
 
-    async fn create_container(
+    pub(crate) async fn create_container(
         &self,
         actor: &UserContext,
         kind: EntityType,
         book: Option<u64>,
         input: &ContainerInput<'_>,
         books: Option<&[u64]>,
+        priority: Option<u32>,
     ) -> DomainResult<u64> {
-        validate_name(input.name)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
+        let id = self
+            .create_container_on(&mut tx, actor, kind, book, input, (books, priority))
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub(crate) async fn create_container_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        kind: EntityType,
+        book: Option<u64>,
+        input: &ContainerInput<'_>,
+        (books, priority): (Option<&[u64]>, Option<u32>),
+    ) -> DomainResult<u64> {
+        validate_name(input.name)?;
         let priority = match (kind, book) {
             (EntityType::Shelf, _) => {
                 actor.require(Permission::BookshelfCreateAll)?;
@@ -973,46 +990,42 @@ impl Repository {
                 None
             }
             (EntityType::Chapter, Some(id)) => {
-                let parent = self
-                    .lock_entity(&mut tx, EntityKey::new(id, EntityType::Book))
-                    .await?;
+                let parent = self.lock_entity(db, EntityKey::new(id, EntityType::Book)).await?;
                 let access = PermissionApplicator::new(self, actor);
-                access.require(&mut tx, &parent, Permission::View).await?;
-                access
-                    .require(&mut tx, &parent, Permission::ChapterCreate)
-                    .await?;
-                Some(self.next_priority(&mut tx, id, None).await?)
+                access.require(db, &parent, Permission::View).await?;
+                access.require(db, &parent, Permission::ChapterCreate).await?;
+                Some(match priority {
+                    Some(priority) => priority,
+                    None => self.next_priority(db, id, None).await?,
+                })
             }
             _ => return Err(DomainError::Invalid("invalid container parent")),
         };
         let slug = SlugGenerator(self)
-            .entity_slug(&mut tx, kind, book, input.name, None)
+            .entity_slug(db, kind, book, input.name, None)
             .await?;
         let table = self.prefix.table("entities");
         let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type,name,slug,book_id,priority,created_by,updated_by,owned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())")))
             .bind(kind.as_str()).bind(input.name.trim()).bind(slug).bind(book).bind(priority)
-            .bind(actor.id()).bind(actor.id()).bind(actor.id()).execute(&mut *tx).await?.last_insert_id();
+            .bind(actor.id()).bind(actor.id()).bind(actor.id()).execute(&mut *db).await?.last_insert_id();
         let key = EntityKey::new(id, kind);
-        self.store_container(&mut tx, actor, key, input).await?;
+        self.store_container(db, actor, key, input).await?;
         if kind == EntityType::Book && input.sort_rule_id.is_none() {
             crate::sorting::SortRules::new(self)
-                .assign_default_on(&mut tx, id)
+                .assign_default_on(db, id)
                 .await?;
         }
-        JointPermissionBuilder(self)
-            .rebuild(&mut tx, Some(key), None)
-            .await?;
-        self.record_activity(&mut tx, actor.id(), event(kind, true), key, "")
+        JointPermissionBuilder(self).rebuild(db, Some(key), None).await?;
+        self.record_activity(db, actor.id(), event(kind, true), key, "")
             .await?;
         if let Some(books) = books {
-            self.edit_memberships_on(&mut tx, actor, id, books, false).await?;
+            self.edit_memberships_on(db, actor, id, books, false).await?;
         }
-        self.emit_entity_event(&mut tx, EntityEvent::Created(key)).await?;
-        self.save_entity_tags(&mut tx, key, input.tags.as_deref()).await?;
+        self.emit_entity_event(db, EntityEvent::Created(key)).await?;
+        self.save_entity_tags(db, key, input.tags.as_deref()).await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, book, &[key])
+            .run_assigned_on(db, book, &[key])
             .await?;
-        tx.commit().await?;
         Ok(id)
     }
 
@@ -1023,7 +1036,8 @@ impl Repository {
         key: EntityKey,
         input: &ContainerInput<'_>,
     ) -> DomainResult<Entity> {
-        self.update_container_inner(actor, key, input, None).await
+        self.update_container_inner(actor, key, input, None, None, None)
+            .await
     }
 
     /// Updates shelf metadata and, when supplied, its ordered membership in one transaction.
@@ -1042,56 +1056,83 @@ impl Repository {
         input: &ContainerInput<'_>,
         books: Option<&[u64]>,
     ) -> DomainResult<Entity> {
-        self.update_container_inner(actor, EntityKey::new(id, EntityType::Shelf), input, books)
-            .await
+        self.update_container_inner(
+            actor,
+            EntityKey::new(id, EntityType::Shelf),
+            input,
+            books,
+            None,
+            None,
+        )
+        .await
     }
 
-    async fn update_container_inner(
+    pub(crate) async fn update_container_inner(
         &self,
         actor: &UserContext,
         key: EntityKey,
         input: &ContainerInput<'_>,
         books: Option<&[u64]>,
+        destination: Option<u64>,
+        priority: Option<u32>,
+    ) -> DomainResult<Entity> {
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let row = self
+            .update_container_on(&mut tx, actor, key, input, books, (destination, priority))
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub(crate) async fn update_container_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        key: EntityKey,
+        input: &ContainerInput<'_>,
+        books: Option<&[u64]>,
+        (destination, priority): (Option<u64>, Option<u32>),
     ) -> DomainResult<Entity> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
         }
         validate_name(input.name)?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let previous = self.lock_entity(&mut tx, key).await?;
+        let previous = self.lock_entity(db, key).await?;
         let mut row = previous.clone();
         let access = PermissionApplicator::new(self, actor);
-        access.require(&mut tx, &row, Permission::View).await?;
-        access.require(&mut tx, &row, Permission::Update).await?;
-        self.rename(&mut tx, &mut row, input.name).await?;
-        self.store_container(&mut tx, actor, key, input).await?;
+        access.require(db, &row, Permission::View).await?;
+        access.require(db, &row, Permission::Update).await?;
+        if let Some(book) = destination.filter(|book| row.book_id != Some(*book)) {
+            row = self.move_entity_on(db, actor, key, book, None).await?;
+        }
+        self.rename(db, &mut row, input.name).await?;
+        self.store_container(db, actor, key, input).await?;
         let table = self.prefix.table("entities");
         sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,slug=?,updated_by=?,updated_at=NOW() WHERE id=? AND type=?"
+            "UPDATE {table} SET name=?,slug=?,priority=COALESCE(?,priority),updated_by=?,updated_at=NOW() WHERE id=? AND type=?"
         )))
         .bind(&row.name)
         .bind(&row.slug)
+        .bind(priority)
         .bind(actor.id())
         .bind(key.id)
         .bind(key.kind.as_str())
-        .execute(&mut *tx)
+        .execute(&mut *db)
         .await?;
-        self.record_activity(&mut tx, actor.id(), event(key.kind, false), key, "")
+        self.record_activity(db, actor.id(), event(key.kind, false), key, "")
             .await?;
         if let Some(books) = books {
-            self.edit_memberships_on(&mut tx, actor, key.id, books, false)
-                .await?;
+            self.edit_memberships_on(db, actor, key.id, books, false).await?;
         }
-        let row = self.lock_entity(&mut tx, key).await?;
-        self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+        let row = self.lock_entity(db, key).await?;
+        self.emit_entity_event(db, EntityEvent::Updated(&previous))
             .await?;
-        self.save_entity_tags(&mut tx, key, input.tags.as_deref()).await?;
+        self.save_entity_tags(db, key, input.tags.as_deref()).await?;
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, row.book_id, &[key])
+            .run_assigned_on(db, row.book_id, &[key])
             .await?;
-        let row = self.lock_entity(&mut tx, key).await?;
-        tx.commit().await?;
+        let row = self.lock_entity(db, key).await?;
         Ok(row)
     }
 
@@ -1194,19 +1235,32 @@ impl Repository {
         }
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let source = self.lock_entity(&mut tx, key).await?;
+        let result = self.move_entity_on(&mut tx, actor, key, book, chapter).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn move_entity_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        key: EntityKey,
+        book: u64,
+        chapter: Option<u64>,
+    ) -> DomainResult<Entity> {
+        let source = self.lock_entity(db, key).await?;
         let access = PermissionApplicator::new(self, actor);
-        access.require(&mut tx, &source, Permission::View).await?;
-        access.require(&mut tx, &source, Permission::Update).await?;
-        access.require(&mut tx, &source, Permission::Delete).await?;
+        access.require(db, &source, Permission::View).await?;
+        access.require(db, &source, Permission::Update).await?;
+        access.require(db, &source, Permission::Delete).await?;
         if key.kind == EntityType::Page {
-            self.require_draft_owner(&mut tx, actor, &source).await?;
+            self.require_draft_owner(db, actor, &source).await?;
         }
-        let parent = self.lock_parent(&mut tx, book, chapter).await?;
-        access.require(&mut tx, &parent, Permission::View).await?;
+        let parent = self.lock_parent(db, book, chapter).await?;
+        access.require(db, &parent, Permission::View).await?;
         access
             .require(
-                &mut tx,
+                db,
                 &parent,
                 if key.kind == EntityType::Page {
                     Permission::PageCreate
@@ -1219,24 +1273,22 @@ impl Repository {
             return Ok(source);
         }
         let moved_children = if key.kind == EntityType::Chapter && source.book_id != Some(book) {
-            self.authorized_chapter_move_pages(&mut tx, actor, key.id, &parent)
+            self.authorized_chapter_move_pages(db, actor, key.id, &parent)
                 .await?
                 .ok_or(DomainError::Forbidden)?
         } else {
             Vec::new()
         };
-        let priority = self.next_priority(&mut tx, book, chapter).await?;
-        self.move_row(&mut tx, actor, &source, book, chapter, Some(priority))
+        let priority = self.next_priority(db, book, chapter).await?;
+        self.move_row(db, actor, &source, book, chapter, Some(priority))
             .await?;
         for page in &moved_children {
-            self.move_row(&mut tx, actor, page, book, Some(key.id), page.priority)
+            self.move_row(db, actor, page, book, Some(key.id), page.priority)
                 .await?;
         }
-        JointPermissionBuilder(self)
-            .rebuild(&mut tx, Some(key), None)
-            .await?;
+        JointPermissionBuilder(self).rebuild(db, Some(key), None).await?;
         self.record_activity(
-            &mut tx,
+            db,
             actor.id(),
             if key.kind == EntityType::Page {
                 "page_move"
@@ -1247,20 +1299,17 @@ impl Repository {
             "",
         )
         .await?;
-        self.emit_entity_event(&mut tx, EntityEvent::Moved(&source))
-            .await?;
+        self.emit_entity_event(db, EntityEvent::Moved(&source)).await?;
         for page in &moved_children {
-            self.emit_entity_event(&mut tx, EntityEvent::Moved(page)).await?;
+            self.emit_entity_event(db, EntityEvent::Moved(page)).await?;
         }
         let mut moved_keys = Vec::with_capacity(1 + moved_children.len());
         moved_keys.push(key);
         moved_keys.extend(moved_children.iter().map(|page| page.key));
         crate::sorting::BookSorter::new(self)
-            .run_assigned_on(&mut tx, Some(book), &moved_keys)
+            .run_assigned_on(db, Some(book), &moved_keys)
             .await?;
-        let out = self.lock_entity(&mut tx, key).await?;
-        tx.commit().await?;
-        Ok(out)
+        self.lock_entity(db, key).await
     }
 
     pub(crate) async fn authorized_chapter_move_pages(

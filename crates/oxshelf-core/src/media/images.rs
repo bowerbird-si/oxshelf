@@ -320,9 +320,38 @@ impl<'a> ImageService<'a> {
         name: &str,
         data: Vec<u8>,
     ) -> DomainResult<ImageRecord> {
+        self.create_named(actor, kind, page, name, data, None).await
+    }
+
+    /// Creates a gallery upload with an optional display name distinct from its filename.
+    pub async fn create_gallery(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        filename: &str,
+        data: Vec<u8>,
+        name: Option<&str>,
+    ) -> DomainResult<ImageRecord> {
+        self.create_named(actor, PageImageKind::Gallery, page, filename, data, name)
+            .await
+    }
+
+    async fn create_named(
+        &self,
+        actor: &UserContext,
+        kind: PageImageKind,
+        page: u64,
+        name: &str,
+        data: Vec<u8>,
+        display: Option<&str>,
+    ) -> DomainResult<ImageRecord> {
         actor.require(Permission::ImageCreateAll)?;
         self.page(actor, page, true).await?;
         let name = display_name(name, 1)?;
+        let display = display
+            .map(|value| display_name(value, 1))
+            .transpose()?
+            .unwrap_or(name);
         let extension = extension(name);
         if matches!(kind, PageImageKind::Drawio) && extension != "png" {
             return Err(DomainError::Invalid("drawings must be PNG images"));
@@ -350,7 +379,7 @@ impl<'a> ImageService<'a> {
         let insert = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
         )))
-        .bind(name).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
+        .bind(display).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
         .execute(&mut *db).await;
         drop(db);
         let id = match insert {
@@ -535,6 +564,48 @@ impl<'a> ImageService<'a> {
         .execute(&self.repo.pool)
         .await?;
         Ok(())
+    }
+
+    /// Updates a gallery image's name and optional replacement in one mutation.
+    pub async fn api_update_gallery(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        name: Option<&str>,
+        file: Option<(&str, Vec<u8>)>,
+    ) -> DomainResult<ImageRecord> {
+        let _mutation = self.disks.image_mutation.lock().await;
+        let row = self.visible(actor, id).await?;
+        if row.kind != "gallery" {
+            return Err(DomainError::NotFound);
+        }
+        if !self.can_update(actor, &row) {
+            return Err(DomainError::Forbidden);
+        }
+        let name = name.map(|value| display_name(value, 1)).transpose()?;
+        if let Some((filename, data)) = file {
+            let ext = extension(filename);
+            if ext != extension(&row.path) {
+                return Err(DomainError::Invalid(
+                    "replacement image must use the original extension",
+                ));
+            }
+            if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
+                return Err(DomainError::NotFound);
+            }
+            let processed = raster::process(data, &ext, self.image_limit(&row.kind)).await?;
+            self.write_image(&row.path, processed).await?;
+        }
+        let table = self.repo.prefix.table("images");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=COALESCE(?,name),updated_at=NOW(),updated_by=? WHERE id=?"
+        )))
+        .bind(name)
+        .bind(actor.id())
+        .bind(id)
+        .execute(&self.repo.pool)
+        .await?;
+        self.details(actor, id).await
     }
 
     /// Rebuilds the canonical thumbnail renditions for an existing image.
@@ -774,6 +845,135 @@ fn display_name(name: &str, min: usize) -> DomainResult<&str> {
 
 pub(crate) fn owns(actor: &UserContext, owner: Option<u32>, own: Permission, all: Permission) -> bool {
     actor.has(all) || (owner == Some(actor.id()) && actor.has(own))
+}
+
+/// Validated cover data, prepared before starting a content mutation.
+pub struct PreparedCover {
+    name: String,
+    extension: String,
+    processed: raster::Processed,
+}
+
+impl ImageService<'_> {
+    /// Validates and prepares an uploaded book or shelf cover.
+    pub async fn prepare_cover(&self, name: &str, data: Vec<u8>) -> DomainResult<PreparedCover> {
+        let name = display_name(name, 1)?.to_owned();
+        let extension = extension(&name);
+        let processed = raster::process(data, &extension, self.image_limit("cover_book")).await?;
+        Ok(PreparedCover {
+            name,
+            extension,
+            processed,
+        })
+    }
+
+    /// Returns cover metadata only for the expected container and cover type.
+    pub async fn api_cover(&self, key: EntityKey, id: u32) -> DomainResult<Option<ImageRecord>> {
+        let cover = match self.row(id).await {
+            Ok(cover) => cover,
+            Err(DomainError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(
+            (cover.kind == format!("cover_{}", key.kind.as_str()) && cover.uploaded_to == Some(key.id))
+                .then_some(cover),
+        )
+    }
+
+    /// Resolves a gallery URL from the database, without fetching a user-supplied URL.
+    pub async fn api_gallery_by_url(&self, actor: &UserContext, url: &str) -> DomainResult<ImageRecord> {
+        let table = self.repo.prefix.table("images");
+        let matches: Vec<ImageRecord> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {table} r WHERE type='gallery' AND url=? AND CAST(url AS BINARY)=CAST(? AS BINARY) LIMIT 2"
+        ))).bind(url).bind(url).fetch_all(&self.repo.pool).await?;
+        let [row]: [ImageRecord; 1] = matches.try_into().map_err(|_| DomainError::NotFound)?;
+        self.owning_page(actor, &row).await?;
+        Ok(row)
+    }
+
+    /// Opens a visible gallery image from local or configured object storage.
+    pub async fn api_gallery_data(&self, actor: &UserContext, id: u32) -> DomainResult<ServedImage> {
+        let row = self.visible(actor, id).await?;
+        if row.kind != "gallery"
+            || !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == id)
+        {
+            return Err(DomainError::NotFound);
+        }
+        let mut object = self.disks.open(Disk::Image, &row.path).await?;
+        let mime = Raster::sniff(&object.prefix(32).await?)
+            .ok_or(DomainError::Invalid("not a supported image"))?
+            .mime();
+        Ok(ServedImage { object, mime })
+    }
+
+    pub(crate) async fn change_cover_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        key: EntityKey,
+        input: Option<PreparedCover>,
+        created: &mut Vec<String>,
+    ) -> DomainResult<Option<u32>> {
+        let containers = self.repo.prefix.table("entity_container_data");
+        let images = self.repo.prefix.table("images");
+        let old = sqlx::query_scalar::<_, Option<u32>>(AssertSqlSafe(format!(
+            "SELECT image_id FROM {containers} WHERE entity_id=? AND entity_type=? FOR UPDATE"
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .fetch_one(&mut *db)
+        .await?;
+        let new = if let Some(cover) = input {
+            let kind = format!("cover_{}", key.kind.as_str());
+            let folder = upload_folder(&format!("/uploads/images/{kind}"), false);
+            let path = format!("{folder}/{}.{}", nonce(24), cover.extension);
+            let url = self.disks.url(Disk::Image, &path)?;
+            if url.chars().count() > 191 {
+                return Err(DomainError::Invalid(
+                    "image URL is too long for the BookStack schema",
+                ));
+            }
+            self.create_files(db, &path, cover.processed, created).await?;
+            Some(sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
+                 VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+            ))).bind(cover.name).bind(path).bind(url).bind(kind).bind(key.id).bind(actor.id()).bind(actor.id())
+                .execute(&mut *db).await?.last_insert_id())
+        } else {
+            None
+        };
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {containers} SET image_id=? WHERE entity_id=? AND entity_type=?"
+        )))
+        .bind(new)
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .execute(db)
+        .await?;
+        Ok(old)
+    }
+
+    pub(crate) async fn cleanup_replaced_cover(&self, key: EntityKey, id: u32) -> DomainResult<()> {
+        let Some(row) = self.api_cover(key, id).await? else {
+            return Ok(());
+        };
+        let containers = self.repo.prefix.table("entity_container_data");
+        let images = self.repo.prefix.table("images");
+        let referenced: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {containers} WHERE image_id=?)"
+        )))
+        .bind(id)
+        .fetch_one(&self.repo.pool)
+        .await?;
+        if !referenced {
+            self.remove_files(&row).await?;
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                .bind(id)
+                .execute(&self.repo.pool)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

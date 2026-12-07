@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 pub mod activity;
+pub mod api_content;
 pub mod api_tokens;
 pub mod config;
 pub mod listing;

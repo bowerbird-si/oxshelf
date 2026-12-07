@@ -114,6 +114,8 @@ pub struct Comment {
     pub archived: bool,
     /// Author's account ID if known.
     pub author_id: Option<u32>,
+    /// Last editor user ID.
+    pub updated_by: Option<u32>,
     /// Public author name if the account still exists.
     pub author_name: Option<String>,
     /// Profile slug when the author's account still exists.
@@ -130,6 +132,13 @@ pub enum CommentChange<'a> {
     Edit(&'a str),
     /// Change the archive state of a root thread.
     Archive(bool),
+    /// Atomically edit and/or set archive state using the REST update permission.
+    ApiUpdate {
+        /// Replacement HTML.
+        html: Option<&'a str>,
+        /// New archive state.
+        archived: Option<bool>,
+    },
     /// Remove the comment without deleting its replies.
     Delete,
 }
@@ -253,6 +262,24 @@ impl<'a> CommentRepo<'a> {
                 .await?;
                 self.list_on(tx.conn(), page).await?
             }
+            CommentChange::ApiUpdate { html, archived } if update => {
+                if parent.is_some() && archived.is_some() {
+                    return Err(DomainError::Invalid("Only top-level comments can be archived."));
+                }
+                let html = html.map(comment_body).transpose()?;
+                if html.is_some() || archived.is_some() {
+                    sqlx::query(AssertSqlSafe(format!(
+                        "UPDATE {table} SET html=COALESCE(?,html),archived=COALESCE(?,archived),updated_by=COALESCE(?,updated_by),updated_at=NOW() WHERE id=?"
+                    )))
+                    .bind(html.as_deref()).bind(archived).bind(html.as_ref().map(|_|actor.id())).bind(id)
+                    .execute(tx.conn()).await?;
+                }
+                if let Some(html) = html {
+                    self.mentions(tx.conn(), actor, &row, u64::from(id), &html)
+                        .await?;
+                }
+                vec![self.read_on(tx.conn(), u64::from(id)).await?]
+            }
             CommentChange::Delete if delete => {
                 // Leave replies visible as roots and avoid linking them to a future reused local ID.
                 sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET parent_id=NULL WHERE commentable_type='page' AND commentable_id=? AND parent_id=?")))
@@ -304,6 +331,45 @@ impl<'a> CommentRepo<'a> {
         Ok(comments)
     }
 
+    /// Loads a visible published comment and optionally its immediate replies.
+    pub async fn api_read(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        replies: bool,
+    ) -> DomainResult<(Comment, Vec<Comment>)> {
+        let mut tx = self.0.pool.begin().await?;
+        let table = self.0.prefix.table("comments");
+        let page: u64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT commentable_id FROM {table} WHERE id=? AND commentable_type='page'"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DomainError::NotFound)?;
+        visible_on(self.0, &mut tx, actor, EntityKey::new(page, EntityType::Page)).await?;
+        if self.0.page_on(&mut tx, page).await?.draft {
+            return Err(DomainError::NotFound);
+        }
+        let row = self.read_on(&mut tx, u64::from(id)).await?;
+        let mut children = if replies {
+            sqlx::query_as::<_, Comment>(AssertSqlSafe(
+                self.select("c.commentable_id=? AND c.parent_id=? ORDER BY c.id"),
+            ))
+            .bind(page)
+            .bind(row.local_id)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            Vec::new()
+        };
+        for child in &mut children {
+            child.safe_html = sanitize(&child.safe_html)?;
+        }
+        tx.commit().await?;
+        Ok((row, children))
+    }
+
     async fn enabled(&self, db: &mut MySqlConnection) -> DomainResult<bool> {
         Ok(!truthy(
             &SettingsRepo::new(self.0)
@@ -324,7 +390,7 @@ impl<'a> CommentRepo<'a> {
         let comments = self.0.prefix.table("comments");
         let users = self.0.prefix.table("users");
         format!(
-            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id WHERE c.commentable_type='page' AND {filter}"
+            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,c.updated_by,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id WHERE c.commentable_type='page' AND {filter}"
         )
     }
 

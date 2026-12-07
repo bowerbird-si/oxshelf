@@ -75,6 +75,7 @@ mod tests {
                 content_ref: String::new(),
                 archived: false,
                 author_id: None,
+                updated_by: None,
                 author_name: None,
                 author_slug: None,
                 created_at: None,

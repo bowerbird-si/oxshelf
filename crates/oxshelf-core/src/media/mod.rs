@@ -7,5 +7,5 @@ mod raster;
 mod s3;
 pub(crate) mod storage;
 
-pub use images::{GalleryFilter, ImageRecord, ImageService, PageImageKind, ServedImage};
+pub use images::{GalleryFilter, ImageRecord, ImageService, PageImageKind, PreparedCover, ServedImage};
 pub use storage::{MediaStorage, ObjectMeta, ObjectReader, StoredObject};

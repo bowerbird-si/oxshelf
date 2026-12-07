@@ -210,11 +210,23 @@ impl Repository {
         chapter: Option<u64>,
         input: &PageInput<'_>,
     ) -> DomainResult<Page> {
+        self.create_page_with_priority(actor, book, chapter, input, None)
+            .await
+    }
+
+    pub(crate) async fn create_page_with_priority(
+        &self,
+        actor: &UserContext,
+        book: u64,
+        chapter: Option<u64>,
+        input: &PageInput<'_>,
+        priority: Option<u32>,
+    ) -> DomainResult<Page> {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
         let initial = self.page_on(&mut tx, id).await?;
-        let page = self.publish_on(&mut tx, actor, initial, input).await?;
+        let page = self.publish_on(&mut tx, actor, initial, input, priority).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
             .await?;
         self.save_entity_tags(&mut tx, key(id), input.tags.as_deref())
@@ -448,7 +460,7 @@ impl Repository {
         PermissionApplicator::new(self, actor)
             .require(&mut tx, &parent, Permission::PageCreate)
             .await?;
-        let page = self.publish_on(&mut tx, actor, page, input).await?;
+        let page = self.publish_on(&mut tx, actor, page, input, None).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
             .await?;
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
@@ -467,6 +479,7 @@ impl Repository {
         actor: &UserContext,
         mut page: Page,
         input: &PageInput<'_>,
+        priority: Option<u32>,
     ) -> DomainResult<Page> {
         let page_id = page.entity.key.id;
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
@@ -474,7 +487,10 @@ impl Repository {
         let name = input.name.unwrap_or(&page.entity.name).to_owned();
         self.rename(db, &mut page.entity, &name).await?;
         self.apply_page_input(actor, &mut page, input)?;
-        page.entity.priority = Some(self.next_priority(db, book, chapter).await?);
+        page.entity.priority = Some(match priority {
+            Some(priority) => priority,
+            None => self.next_priority(db, book, chapter).await?,
+        });
         page.draft = false;
         page.revision_count = 1;
         self.write_page(db, actor, &page).await?;
@@ -500,12 +516,34 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<Page> {
+        self.update_page_with_location(actor, page_id, input, None, None)
+            .await
+    }
+
+    pub(crate) async fn update_page_with_location(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        parent: Option<(u64, Option<u64>)>,
+        priority: Option<u32>,
+    ) -> DomainResult<Page> {
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let page = self
+        let mut page = self
             .editable_page(&mut tx, actor, page_id, Permission::Update)
             .await?;
         let previous = page.entity.clone();
+        if let Some((book, chapter)) = parent
+            && (Some(book), chapter) != (page.entity.book_id, page.entity.chapter_id.filter(|id| *id != 0))
+        {
+            page.entity = self
+                .move_entity_on(&mut tx, actor, key(page_id), book, chapter)
+                .await?;
+        }
+        if let Some(priority) = priority {
+            page.entity.priority = Some(priority);
+        }
         let page = self.update_version(&mut tx, actor, page, input, false).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;

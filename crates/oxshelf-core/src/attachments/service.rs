@@ -49,6 +49,11 @@ impl Attachment {
         self.external.then(|| safe_link(&self.path).ok()).flatten()
     }
 
+    /// Returns the original URL text only if it passes the safe-link policy.
+    pub fn api_link_content(&self) -> Option<&str> {
+        self.external_url().map(|_| self.path.as_str())
+    }
+
     /// Download name, retaining the original extension after an extensionless rename.
     pub fn file_name(&self) -> String {
         if self.extension.is_empty() || self.name.contains('.') {
@@ -274,10 +279,13 @@ impl<'a> AttachmentService<'a> {
         id: u32,
         input: AttachmentUpload,
     ) -> DomainResult<Attachment> {
-        // The parent and creator are immutable for this attachment ID.
-        self.editable(actor, id).await?;
         let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
         let row = self.row(&mut tx, id, true).await?;
+        self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
+        if !self.can_update(actor, &row) {
+            return Err(DomainError::Forbidden);
+        }
         let (name, ext, path) = self.store(input).await?;
         let replacement = async {
             self.update_row(&mut tx, &row, actor, &name, Some((&path, &ext, false)))
@@ -305,10 +313,13 @@ impl<'a> AttachmentService<'a> {
     ) -> DomainResult<Attachment> {
         let name = name_field(name)?;
         let link = link.map(safe_link).transpose()?;
-        // The parent and creator are immutable for this attachment ID.
-        self.editable(actor, id).await?;
         let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
         let row = self.row(&mut tx, id, true).await?;
+        self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
+        if !self.can_update(actor, &row) {
+            return Err(DomainError::Forbidden);
+        }
         self.update_row(
             &mut tx,
             &row,
@@ -382,13 +393,13 @@ impl<'a> AttachmentService<'a> {
 
     /// Deletes an attachment visible to the actor, checking delete-own/all separately.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
-        let row = self.row(&mut *self.repo.pool.acquire().await?, id, false).await?;
-        self.page(actor, row.uploaded_to, false).await?;
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let row = self.row(&mut tx, id, true).await?;
+        self.page_on(&mut tx, actor, row.uploaded_to, false).await?;
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        let mut tx = self.repo.pool.begin().await?;
-        let row = self.row(&mut tx, id, true).await?;
         let table = self.repo.prefix.table("attachments");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
@@ -397,6 +408,137 @@ impl<'a> AttachmentService<'a> {
         tx.commit().await?;
         if !row.external {
             self.disks.delete(Disk::Attachment, &row.path).await?;
+        }
+        Ok(())
+    }
+
+    /// Finds an attachment on a visible page, including its creator's own draft.
+    pub async fn api_visible(&self, actor: &UserContext, id: u32) -> DomainResult<Attachment> {
+        let mut db = self.repo.pool.acquire().await?;
+        let row = self.row(&mut db, id, false).await?;
+        self.page_on(&mut db, actor, row.uploaded_to, false).await?;
+        Ok(row)
+    }
+
+    /// Opens the already authorized attachment representation. External URLs are never fetched.
+    pub async fn api_object(&self, row: &Attachment) -> DomainResult<StoredObject> {
+        if row.external {
+            return Err(DomainError::NotFound);
+        }
+        self.disks.open(Disk::Attachment, &row.path).await
+    }
+
+    /// Creates a file or link using the final display name without requiring attachment-update permission.
+    pub async fn api_create(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        name: &str,
+        link: Option<&str>,
+        upload: Option<AttachmentUpload>,
+    ) -> DomainResult<Attachment> {
+        actor.require(Permission::AttachmentCreateAll)?;
+        self.page(actor, page, true).await?;
+        let name = name_field(name)?;
+        if let Some(link) = link {
+            safe_link(link)?;
+            return self.insert(actor, page, name, link, "", true).await;
+        }
+        let upload = upload.ok_or(DomainError::Invalid("attachment file is required"))?;
+        let (_, ext, path) = self.store(upload).await?;
+        match self.insert(actor, page, name, &path, &ext, false).await {
+            Ok(row) => Ok(row),
+            Err(error) => {
+                let _ = self.disks.delete(Disk::Attachment, &path).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Updates display name, owning page and representation atomically.
+    pub async fn api_update(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        page: Option<u64>,
+        name: Option<&str>,
+        link: Option<&str>,
+        upload: Option<AttachmentUpload>,
+    ) -> DomainResult<Attachment> {
+        let name = name.map(name_field).transpose()?;
+        if let Some(link) = link {
+            safe_link(link)?;
+        }
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let row = self.row(&mut tx, id, true).await?;
+        self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
+        if !self.can_update(actor, &row) {
+            return Err(DomainError::Forbidden);
+        }
+        let page = page.unwrap_or(row.uploaded_to);
+        if page != row.uploaded_to {
+            self.page_on(&mut tx, actor, page, true).await?;
+        }
+        let stored = match upload.filter(|_| link.is_none()) {
+            Some(upload) => Some(self.store(upload).await?),
+            None => None,
+        };
+        let replacement = link.map(|link| (link, "", true)).or_else(|| {
+            stored
+                .as_ref()
+                .map(|(_, ext, path)| (path.as_str(), ext.as_str(), false))
+        });
+        let result = async {
+            self.update_row(&mut tx, &row, actor, name.unwrap_or(&row.name), replacement)
+                .await?;
+            if page != row.uploaded_to {
+                let table = self.repo.prefix.table("attachments");
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET uploaded_to=? WHERE id=?"
+                )))
+                .bind(page)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let updated = self.row(&mut tx, id, false).await?;
+            tx.commit().await?;
+            Ok(updated)
+        }
+        .await;
+        if result.is_err() {
+            if let Some((_, _, path)) = stored {
+                let _ = self.disks.delete(Disk::Attachment, &path).await;
+            }
+        } else if replacement.is_some() && !row.external {
+            let _ = self.disks.delete(Disk::Attachment, &row.path).await;
+        }
+        result
+    }
+
+    async fn page_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        id: u64,
+        update: bool,
+    ) -> DomainResult<()> {
+        let e = self.repo.prefix.table("entities");
+        let p = self.repo.prefix.table("entity_page_data");
+        let access = PermissionApplicator::new(self.repo, actor);
+        let mut query = sqlx::QueryBuilder::new(format!(
+            "SELECT e.* FROM {e} e JOIN {p} p ON p.page_id=e.id LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
+        ));
+        query.push_bind(id);
+        access.restrict_media_page_sql(&mut query);
+        let page = query
+            .build_query_as::<Entity>()
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        if update {
+            access.require(db, &page, Permission::Update).await?;
         }
         Ok(())
     }
