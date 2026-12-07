@@ -206,7 +206,8 @@ fn session_cookies<'a>(headers: &'a HeaderMap, cookie_name: &str) -> impl Iterat
             let part = part.trim_ascii();
             let equals = part.iter().position(|&byte| byte == b'=');
             let (name, value) = equals.map_or((part, &[][..]), |at| (&part[..at], &part[at + 1..]));
-            (name == cookie_name.as_bytes()).then(|| std::str::from_utf8(value).unwrap_or_default())
+            (name.trim_ascii() == cookie_name.as_bytes())
+                .then(|| std::str::from_utf8(value).unwrap_or_default())
         })
 }
 

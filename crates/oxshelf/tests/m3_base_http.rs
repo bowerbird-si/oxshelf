@@ -409,6 +409,8 @@ async fn configured_cookie_refreshes_live_session_but_never_restores_logout() ->
         for duplicate in [
             format!("wiki_session=malformed; {custom}"),
             format!("{custom}; wiki_session=malformed"),
+            format!("{custom}; wiki_session =malformed"),
+            format!("wiki_session \t=malformed; {custom}"),
         ] {
             auth_failure(
                 request(&app, Method::GET, system, Some(&token), Some(&duplicate)).await?,
