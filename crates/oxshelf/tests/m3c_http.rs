@@ -967,8 +967,8 @@ async fn rejected_notification_insert_rolls_back_activity_mutation_and_webhook_j
         )
         .await?;
         let jobs = f.table("jobs");
-        sqlx::query(AssertSqlSafe(format!(
-            "ALTER TABLE {jobs} ADD CHECK (JSON_VALUE(payload,'$.kind') <> 'notification')"
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE {jobs} ADD CHECK (payload NOT LIKE '%\"kind\":\"notification\"%')"
         )))
         .execute(&f.pool)
         .await?;

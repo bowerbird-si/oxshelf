@@ -166,7 +166,7 @@ impl<'a> WebhookRepo<'a> {
             (id, ActivityType::WEBHOOK_UPDATE)
         } else {
             let id = sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {table} (name,endpoint,active,timeout,created_at,updated_at) VALUES (?,?,?,?,NOW(),NOW())"
+                "INSERT INTO {table} (name,endpoint,active,timeout,last_error,created_at,updated_at) VALUES (?,?,?,?,'',NOW(),NOW())"
             ))).bind(name).bind(endpoint).bind(input.active).bind(input.timeout).execute(&mut *tx).await?.last_insert_id();
             (
                 u32::try_from(id).map_err(|_| DomainError::Invalid("Webhook ID out of range"))?,
