@@ -20,8 +20,8 @@ use rand::{Rng as _, RngExt as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sqlx::AssertSqlSafe;
-use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{DomainError, DomainResult, access::php_trim, config::AppKey, repository::Repository};
 
@@ -130,8 +130,11 @@ pub struct TotpRecord {
 impl TotpRecord {
     /// Creates a validated TOTP record.
     pub fn new(secret: impl Into<String>, last_step: Option<u64>) -> Result<Self, MfaError> {
-        let secret = secret.into();
-        validate_totp_secret(&secret)?;
+        let mut secret = secret.into();
+        if let Err(err) = validate_totp_secret(&secret) {
+            secret.zeroize();
+            return Err(err);
+        }
         Ok(Self { secret, last_step })
     }
 
@@ -172,8 +175,11 @@ pub struct BackupCodesRecord {
 
 impl BackupCodesRecord {
     /// Creates a validated backup-codes record.
-    pub fn new(codes: Vec<String>) -> Result<Self, MfaError> {
-        validate_backup_codes(&codes)?;
+    pub fn new(mut codes: Vec<String>) -> Result<Self, MfaError> {
+        if let Err(err) = validate_backup_codes(&codes) {
+            zeroize_codes(&mut codes);
+            return Err(err);
+        }
         Ok(Self { codes })
     }
 
@@ -185,11 +191,15 @@ impl BackupCodesRecord {
 
 impl Drop for BackupCodesRecord {
     fn drop(&mut self) {
-        for code in &mut self.codes {
-            code.zeroize();
-        }
-        self.codes.clear();
+        zeroize_codes(&mut self.codes);
     }
+}
+
+fn zeroize_codes(codes: &mut Vec<String>) {
+    for code in codes.iter_mut() {
+        code.zeroize();
+    }
+    codes.clear();
 }
 
 impl fmt::Debug for BackupCodesRecord {
@@ -260,17 +270,46 @@ struct LaravelEnvelope {
     tag: String,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Borrowed v1 TOTP plaintext, serialized without copying the secret.
+#[derive(Serialize)]
+struct OxShelfTotpV1Ref<'a> {
+    v: u8,
+    secret: &'a str,
+    last_step: Option<u64>,
+}
+
+/// Owned v1 TOTP plaintext; zeroized on drop.
+#[derive(Deserialize)]
 struct OxShelfTotpV1 {
     v: u8,
     secret: String,
     last_step: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl Drop for OxShelfTotpV1 {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+/// Borrowed v1 backup-codes plaintext, serialized without copying the codes.
+#[derive(Serialize)]
+struct OxShelfBackupCodesV1Ref<'a> {
+    v: u8,
+    codes: &'a [String],
+}
+
+/// Owned v1 backup-codes plaintext; zeroized on drop.
+#[derive(Deserialize)]
 struct OxShelfBackupCodesV1 {
     v: u8,
     codes: Vec<String>,
+}
+
+impl Drop for OxShelfBackupCodesV1 {
+    fn drop(&mut self) {
+        zeroize_codes(&mut self.codes);
+    }
 }
 
 impl<'a> AppKeyEncrypter<'a> {
@@ -283,9 +322,7 @@ impl<'a> AppKeyEncrypter<'a> {
     ///
     /// Returns `nonce (12B) || ciphertext || tag (16B)` encoded as unpadded base64url.
     pub fn encrypt_aead(&self, info: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<String, MfaError> {
-        let mut subkey = self.derive_subkey(info)?;
-        let cipher = Aes256Gcm::new(&subkey.into());
-        subkey.zeroize();
+        let cipher = self.cipher(info)?;
 
         let mut nonce_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce_bytes);
@@ -308,7 +345,7 @@ impl<'a> AppKeyEncrypter<'a> {
         aad: &[u8],
         encoded: &str,
         max_bytes: usize,
-    ) -> Result<Vec<u8>, MfaError> {
+    ) -> Result<Zeroizing<Vec<u8>>, MfaError> {
         if encoded.len() > max_bytes {
             return Err(MfaError::EnvelopeTooLarge);
         }
@@ -322,28 +359,26 @@ impl<'a> AppKeyEncrypter<'a> {
         let nonce_bytes: [u8; 12] = raw[..12].try_into().map_err(|_| MfaError::InvalidEnvelope)?;
         let ciphertext = &raw[12..];
 
-        let mut subkey = self.derive_subkey(info)?;
-        let cipher = Aes256Gcm::new(&subkey.into());
-        subkey.zeroize();
-
-        cipher
+        self.cipher(info)?
             .decrypt(&Nonce::from(nonce_bytes), Payload { msg: ciphertext, aad })
+            .map(Zeroizing::new)
             .map_err(|_| MfaError::AuthenticationFailed)
     }
 
     /// Encrypts a TOTP record in OxShelf's forward-only v1 AES-256-GCM envelope.
     pub fn encrypt_totp_v1(&self, user_id: u32, record: &TotpRecord) -> Result<String, MfaError> {
         validate_totp_secret(record.secret())?;
-        let mut json = serde_json::to_vec(&OxShelfTotpV1 {
-            v: 1,
-            secret: record.secret().to_owned(),
-            last_step: record.last_step,
-        })
-        .map_err(|_| MfaError::InvalidEnvelope)?;
+        let json = Zeroizing::new(
+            serde_json::to_vec(&OxShelfTotpV1Ref {
+                v: 1,
+                secret: record.secret(),
+                last_step: record.last_step,
+            })
+            .map_err(|_| MfaError::InvalidEnvelope)?,
+        );
         let aad = mfa_aad(user_id, MfaMethod::Totp);
-        let encoded = self.encrypt_aead(MFA_HKDF_INFO, aad.as_bytes(), &json);
-        json.zeroize();
-        Ok(format!("{OXSHELF_MFA_V1_PREFIX}{}", encoded?))
+        let encoded = self.encrypt_aead(MFA_HKDF_INFO, aad.as_bytes(), &json)?;
+        Ok(format!("{OXSHELF_MFA_V1_PREFIX}{encoded}"))
     }
 
     /// Encrypts backup codes in OxShelf's forward-only v1 AES-256-GCM envelope.
@@ -353,15 +388,16 @@ impl<'a> AppKeyEncrypter<'a> {
         record: &BackupCodesRecord,
     ) -> Result<String, MfaError> {
         validate_backup_codes(record.codes())?;
-        let mut json = serde_json::to_vec(&OxShelfBackupCodesV1 {
-            v: 1,
-            codes: record.codes().to_vec(),
-        })
-        .map_err(|_| MfaError::InvalidEnvelope)?;
+        let json = Zeroizing::new(
+            serde_json::to_vec(&OxShelfBackupCodesV1Ref {
+                v: 1,
+                codes: record.codes(),
+            })
+            .map_err(|_| MfaError::InvalidEnvelope)?,
+        );
         let aad = mfa_aad(user_id, MfaMethod::BackupCodes);
-        let encoded = self.encrypt_aead(MFA_HKDF_INFO, aad.as_bytes(), &json);
-        json.zeroize();
-        Ok(format!("{OXSHELF_MFA_V1_PREFIX}{}", encoded?))
+        let encoded = self.encrypt_aead(MFA_HKDF_INFO, aad.as_bytes(), &json)?;
+        Ok(format!("{OXSHELF_MFA_V1_PREFIX}{encoded}"))
     }
 
     /// Reads either a legacy BookStack Laravel envelope or an OxShelf v1 envelope for TOTP.
@@ -371,19 +407,18 @@ impl<'a> AppKeyEncrypter<'a> {
         }
         if let Some(encoded) = stored.strip_prefix(OXSHELF_MFA_V1_PREFIX) {
             let aad = mfa_aad(user_id, MfaMethod::Totp);
-            let mut plaintext =
+            let plaintext =
                 self.decrypt_aead(MFA_HKDF_INFO, aad.as_bytes(), encoded, MAX_MFA_ENVELOPE_BYTES)?;
-            let parsed: OxShelfTotpV1 =
+            let mut parsed: OxShelfTotpV1 =
                 serde_json::from_slice(&plaintext).map_err(|_| MfaError::InvalidEnvelope)?;
-            plaintext.zeroize();
             if parsed.v != 1 {
                 return Err(MfaError::InvalidEnvelope);
             }
-            let record = TotpRecord::new(parsed.secret, parsed.last_step)?;
+            let record = TotpRecord::new(std::mem::take(&mut parsed.secret), parsed.last_step)?;
             Ok((record, MfaRowFormat::OxShelfV1))
         } else {
-            let secret = LegacyMfaReader::new(self.key).read_php_string(stored)?;
-            let record = TotpRecord::new(secret, None)?;
+            let mut secret = LegacyMfaReader::new(self.key).read_php_string(stored)?;
+            let record = TotpRecord::new(std::mem::take(&mut *secret), None)?;
             Ok((record, MfaRowFormat::LegacyLaravel))
         }
     }
@@ -399,32 +434,32 @@ impl<'a> AppKeyEncrypter<'a> {
         }
         if let Some(encoded) = stored.strip_prefix(OXSHELF_MFA_V1_PREFIX) {
             let aad = mfa_aad(user_id, MfaMethod::BackupCodes);
-            let mut plaintext =
+            let plaintext =
                 self.decrypt_aead(MFA_HKDF_INFO, aad.as_bytes(), encoded, MAX_MFA_ENVELOPE_BYTES)?;
-            let parsed: OxShelfBackupCodesV1 =
+            let mut parsed: OxShelfBackupCodesV1 =
                 serde_json::from_slice(&plaintext).map_err(|_| MfaError::InvalidEnvelope)?;
-            plaintext.zeroize();
             if parsed.v != 1 {
                 return Err(MfaError::InvalidEnvelope);
             }
-            let record = BackupCodesRecord::new(parsed.codes)?;
+            let record = BackupCodesRecord::new(std::mem::take(&mut parsed.codes))?;
             Ok((record, MfaRowFormat::OxShelfV1))
         } else {
-            let mut json_string = LegacyMfaReader::new(self.key).read_php_string(stored)?;
+            let json_string = LegacyMfaReader::new(self.key).read_php_string(stored)?;
             let codes: Vec<String> = serde_json::from_str(&json_string)
                 .map_err(|_| MfaError::InvalidPayload("backup codes JSON invalid"))?;
-            json_string.zeroize();
+            // `new` zeroizes `codes` when validation fails.
             let record = BackupCodesRecord::new(codes)?;
             Ok((record, MfaRowFormat::LegacyLaravel))
         }
     }
 
-    fn derive_subkey(&self, info: &[u8]) -> Result<[u8; 32], MfaError> {
+    /// Builds an AES-256-GCM cipher from an HKDF-SHA256 subkey, zeroizing the subkey copy.
+    fn cipher(&self, info: &[u8]) -> Result<Aes256Gcm, MfaError> {
         let hkdf = Hkdf::<Sha256>::new(None, self.key.as_bytes());
-        let mut okm = [0u8; 32];
-        hkdf.expand(info, &mut okm)
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hkdf.expand(info, okm.as_mut())
             .map_err(|_| MfaError::InvalidEnvelope)?;
-        Ok(okm)
+        Aes256Gcm::new_from_slice(okm.as_ref()).map_err(|_| MfaError::InvalidEnvelope)
     }
 }
 
@@ -448,7 +483,7 @@ impl<'a> LegacyMfaReader<'a> {
 
     /// Verifies MAC in constant time, decrypts AES-256-CBC with PKCS#7 unpadding,
     /// and returns the raw decrypted plaintext bytes.
-    pub fn decrypt_raw(&self, payload_b64: &str) -> Result<Vec<u8>, MfaError> {
+    pub fn decrypt_raw(&self, payload_b64: &str) -> Result<Zeroizing<Vec<u8>>, MfaError> {
         if payload_b64.len() > MAX_MFA_ENVELOPE_BYTES {
             return Err(MfaError::EnvelopeTooLarge);
         }
@@ -486,28 +521,30 @@ impl<'a> LegacyMfaReader<'a> {
             .map_err(|_| MfaError::InvalidEnvelope)?;
         let iv: [u8; 16] = iv_bytes.try_into().map_err(|_| MfaError::InvalidEnvelope)?;
 
-        let mut ciphertext = base64::engine::general_purpose::STANDARD
-            .decode(envelope.value.as_bytes())
-            .map_err(|_| MfaError::InvalidEnvelope)?;
-        if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        // Decrypted in place: the buffer holds plaintext afterwards (and partially on a
+        // padding failure), so it is zeroized on every exit path.
+        let mut buffer = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(envelope.value.as_bytes())
+                .map_err(|_| MfaError::InvalidEnvelope)?,
+        );
+        if buffer.is_empty() || buffer.len() % 16 != 0 {
             return Err(MfaError::InvalidEnvelope);
         }
 
         let decryptor = cbc::Decryptor::<aes::Aes256>::new(self.key.as_bytes().into(), &iv.into());
-        let plaintext_slice = decryptor
-            .decrypt_padded::<Pkcs7>(&mut ciphertext)
-            .map_err(|_| MfaError::DecryptionFailed)?;
-        let plaintext = plaintext_slice.to_vec();
-        ciphertext.zeroize();
-        Ok(plaintext)
+        let plaintext_len = decryptor
+            .decrypt_padded::<Pkcs7>(buffer.as_mut_slice())
+            .map_err(|_| MfaError::DecryptionFailed)?
+            .len();
+        buffer.truncate(plaintext_len);
+        Ok(buffer)
     }
 
     /// Decrypts a legacy Laravel payload and parses its safe PHP serialized string.
-    pub fn read_php_string(&self, payload_b64: &str) -> Result<String, MfaError> {
-        let mut raw = self.decrypt_raw(payload_b64)?;
-        let result = parse_php_serialized_string(&raw);
-        raw.zeroize();
-        result
+    pub fn read_php_string(&self, payload_b64: &str) -> Result<Zeroizing<String>, MfaError> {
+        let raw = self.decrypt_raw(payload_b64)?;
+        parse_php_serialized_string(&raw).map(Zeroizing::new)
     }
 }
 
@@ -597,16 +634,18 @@ impl BackupCodeService {
     /// Finds the index of a matching backup code by comparing against EVERY stored code
     /// in constant time without short-circuiting.
     pub fn find_matching_index(input_code: &str, codes: &[String]) -> Option<usize> {
-        let clean = Self::clean_input_code(input_code);
+        let clean = Zeroizing::new(Self::clean_input_code(input_code));
         let clean_bytes = clean.as_bytes();
-        let mut matched: Option<usize> = None;
+        // Branch-free selection of the first match: every code is compared and the
+        // result is folded with constant-time primitives.
+        let mut found = Choice::from(0);
+        let mut matched: u64 = 0;
         for (idx, candidate) in codes.iter().enumerate() {
-            let is_match = bool::from(clean_bytes.ct_eq(candidate.as_bytes()));
-            if is_match && matched.is_none() {
-                matched = Some(idx);
-            }
+            let is_match = clean_bytes.ct_eq(candidate.as_bytes());
+            matched.conditional_assign(&u64::try_from(idx).unwrap_or(u64::MAX), is_match & !found);
+            found |= is_match;
         }
-        matched
+        bool::from(found).then(|| usize::try_from(matched).unwrap_or(usize::MAX))
     }
 
     /// Returns `true` if the cleaned input matches any code in `codes`.
@@ -618,7 +657,7 @@ impl BackupCodeService {
     pub fn remove_input_code(input_code: &str, codes: &[String]) -> Option<Vec<String>> {
         let idx = Self::find_matching_index(input_code, codes)?;
         let mut remaining = codes.to_vec();
-        remaining.remove(idx);
+        remaining.remove(idx).zeroize();
         Some(remaining)
     }
 
@@ -1045,6 +1084,29 @@ impl MfaSessionState {
     pub fn clear_verified(&mut self) {
         self.verified = None;
     }
+
+    /// Re-keys the pending login and verified marker after a session ID + CSRF rotation.
+    ///
+    /// The M1 credential fingerprint is an HMAC keyed by the session's CSRF token, so every
+    /// [`SessionRotation::RotateSessionAndCsrf`] changes it. The web layer must call this with the
+    /// fingerprints computed before and after rotation; state bound to any other fingerprint or
+    /// user is cleared (fail closed) rather than carried over.
+    pub fn rebind_fingerprint(&mut self, user_id: u32, previous: &str, current: &str) {
+        match self.pending_login.as_mut() {
+            Some(pending) if pending.matches_user(user_id, previous) => {
+                pending.credential_fingerprint = current.to_owned();
+            }
+            Some(_) => self.pending_login = None,
+            None => {}
+        }
+        match self.verified.as_mut() {
+            Some(marker) if marker.matches(user_id, previous) => {
+                marker.credential_fingerprint = current.to_owned();
+            }
+            Some(_) => self.verified = None,
+            None => {}
+        }
+    }
 }
 
 /// Database-backed MFA requirement checks (`MfaSession.php`).
@@ -1101,9 +1163,18 @@ pub enum MfaRateLimitDecision {
 /// In-process bounded MFA verification rate limiter matching `MfaVerificationLimiter.php`.
 ///
 /// Enforces 5 attempts/minute per user (blocks on 6th) and 60 attempts/minute per IP (blocks on 61st).
+///
+/// Memory is bounded in both dimensions:
+/// - each bucket keeps at most `limit + 1` timestamps (the newest ones), which preserves the
+///   sliding-window `count > limit` decision exactly;
+/// - IP buckets (attacker-controlled cardinality, e.g. IPv6 or spoofed proxies) are capped and
+///   evict the stalest IP bucket when full, but can never evict a per-user bucket;
+/// - user buckets are capped separately and fail closed (locked out) when full, so flooding can
+///   never reset the per-user budget that guards a known account's second factor.
 #[derive(Debug, Default)]
 pub struct MfaVerificationLimiter {
-    buckets: HashMap<String, VecDeque<Instant>>,
+    users: HashMap<u32, VecDeque<Instant>>,
+    ips: HashMap<IpAddr, VecDeque<Instant>>,
     next_prune: Option<Instant>,
 }
 
@@ -1114,7 +1185,10 @@ impl MfaVerificationLimiter {
     pub const MAX_IP_ATTEMPTS: usize = 60;
     /// Sliding window / decay period (60 seconds).
     pub const WINDOW: Duration = Duration::from_secs(60);
-    const MAX_BUCKETS: usize = 4096;
+    /// Maximum tracked IP buckets; the stalest IP bucket is evicted when full.
+    pub const MAX_IP_BUCKETS: usize = 4096;
+    /// Maximum tracked user buckets; new users fail closed when full.
+    pub const MAX_USER_BUCKETS: usize = 65_536;
 
     /// Creates a new empty limiter.
     pub fn new() -> Self {
@@ -1134,33 +1208,46 @@ impl MfaVerificationLimiter {
     /// Increments both user and IP buckets (before checking, matching `MfaVerificationLimiter.php`).
     pub fn increment_attempts(&mut self, user_id: u32, ip: Option<IpAddr>, now: Instant) {
         self.prune_if_due(now);
-        self.hit_key(Self::user_key(user_id), now);
+        hit(
+            &mut self.users,
+            user_id,
+            now,
+            Self::MAX_USER_ATTEMPTS + 1,
+            Self::MAX_USER_BUCKETS,
+            false,
+        );
         if let Some(ip) = ip {
-            self.hit_key(Self::ip_key(ip), now);
+            hit(
+                &mut self.ips,
+                ip,
+                now,
+                Self::MAX_IP_ATTEMPTS + 1,
+                Self::MAX_IP_BUCKETS,
+                true,
+            );
         }
     }
 
     /// Decrements both user and IP buckets on successful MFA verification.
     pub fn decrement_attempts(&mut self, user_id: u32, ip: Option<IpAddr>, now: Instant) {
-        self.decrement_key(&Self::user_key(user_id), now);
+        decrement(&mut self.users, &user_id, now);
         if let Some(ip) = ip {
-            self.decrement_key(&Self::ip_key(ip), now);
+            decrement(&mut self.ips, &ip, now);
         }
     }
 
     /// Returns `true` when user hits >= 6 or IP hits >= 61 (`max + 1` semantics).
+    ///
+    /// Fails closed when the user could not be tracked because the user map is full.
     pub fn has_hit_limit(&mut self, user_id: u32, ip: Option<IpAddr>, now: Instant) -> bool {
-        let user_hits = self.count_key(&Self::user_key(user_id), now);
+        let user_hits = match count(&mut self.users, &user_id, now) {
+            0 if self.users.len() >= Self::MAX_USER_BUCKETS => return true,
+            hits => hits,
+        };
         if user_hits > Self::MAX_USER_ATTEMPTS {
             return true;
         }
-        if let Some(ip) = ip {
-            let ip_hits = self.count_key(&Self::ip_key(ip), now);
-            if ip_hits > Self::MAX_IP_ATTEMPTS {
-                return true;
-            }
-        }
-        false
+        ip.is_some_and(|ip| count(&mut self.ips, &ip, now) > Self::MAX_IP_ATTEMPTS)
     }
 
     /// Increments both keys and evaluates whether the attempt is locked out.
@@ -1181,82 +1268,90 @@ impl MfaVerificationLimiter {
         }
     }
 
+    /// Number of tracked (user, IP) buckets.
+    pub fn tracked_buckets(&self) -> (usize, usize) {
+        (self.users.len(), self.ips.len())
+    }
+
     fn prune_if_due(&mut self, now: Instant) {
         if self.next_prune.is_none_or(|next| now >= next) {
-            self.buckets.retain(|_, times| {
-                while times
-                    .front()
-                    .is_some_and(|t| now.duration_since(*t) >= Self::WINDOW)
-                {
-                    times.pop_front();
-                }
-                !times.is_empty()
-            });
+            prune(&mut self.users, now);
+            prune(&mut self.ips, now);
             self.next_prune = Some(now + Duration::from_secs(5));
         }
     }
+}
 
-    fn hit_key(&mut self, key: String, now: Instant) {
-        if self.buckets.len() >= Self::MAX_BUCKETS && !self.buckets.contains_key(&key) {
-            // Evict expired entries first; if still full, drop the stalest bucket.
-            self.buckets.retain(|_, times| {
-                while times
-                    .front()
-                    .is_some_and(|t| now.duration_since(*t) >= Self::WINDOW)
-                {
-                    times.pop_front();
-                }
-                !times.is_empty()
-            });
-            if self.buckets.len() >= Self::MAX_BUCKETS
-                && let Some(oldest_key) = self
-                    .buckets
-                    .iter()
-                    .min_by_key(|(_, times)| times.back().copied())
-                    .map(|(k, _)| k.clone())
-            {
-                self.buckets.remove(&oldest_key);
-            }
-        }
-        let times = self.buckets.entry(key).or_default();
-        while times
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= Self::WINDOW)
-        {
-            times.pop_front();
-        }
-        times.push_back(now);
+fn expire(times: &mut VecDeque<Instant>, now: Instant) {
+    while times
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= MfaVerificationLimiter::WINDOW)
+    {
+        times.pop_front();
     }
+}
 
-    fn count_key(&mut self, key: &str, now: Instant) -> usize {
-        let Some(times) = self.buckets.get_mut(key) else {
-            return 0;
-        };
-        while times
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= Self::WINDOW)
-        {
-            times.pop_front();
-        }
-        let count = times.len();
-        if count == 0 {
-            self.buckets.remove(key);
-        }
-        count
-    }
+fn prune<K>(buckets: &mut HashMap<K, VecDeque<Instant>>, now: Instant) {
+    buckets.retain(|_, times| {
+        expire(times, now);
+        !times.is_empty()
+    });
+}
 
-    fn decrement_key(&mut self, key: &str, now: Instant) {
-        if let Some(times) = self.buckets.get_mut(key) {
-            while times
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= Self::WINDOW)
+fn hit<K: Copy + Eq + std::hash::Hash>(
+    buckets: &mut HashMap<K, VecDeque<Instant>>,
+    key: K,
+    now: Instant,
+    keep: usize,
+    max_buckets: usize,
+    evict_stalest: bool,
+) {
+    if buckets.len() >= max_buckets && !buckets.contains_key(&key) {
+        prune(buckets, now);
+        if buckets.len() >= max_buckets {
+            if !evict_stalest {
+                // Fail closed: `has_hit_limit` reports an untracked key as locked out.
+                return;
+            }
+            if let Some(stalest) = buckets
+                .iter()
+                .min_by_key(|(_, times)| times.back().copied())
+                .map(|(k, _)| *k)
             {
-                times.pop_front();
+                buckets.remove(&stalest);
             }
-            let _ = times.pop_back();
-            if times.is_empty() {
-                self.buckets.remove(key);
-            }
+        }
+    }
+    let times = buckets.entry(key).or_default();
+    expire(times, now);
+    times.push_back(now);
+    while times.len() > keep {
+        times.pop_front();
+    }
+}
+
+fn count<K: Eq + std::hash::Hash>(
+    buckets: &mut HashMap<K, VecDeque<Instant>>,
+    key: &K,
+    now: Instant,
+) -> usize {
+    let Some(times) = buckets.get_mut(key) else {
+        return 0;
+    };
+    expire(times, now);
+    let hits = times.len();
+    if hits == 0 {
+        buckets.remove(key);
+    }
+    hits
+}
+
+fn decrement<K: Eq + std::hash::Hash>(buckets: &mut HashMap<K, VecDeque<Instant>>, key: &K, now: Instant) {
+    if let Some(times) = buckets.get_mut(key) {
+        expire(times, now);
+        times.pop_back();
+        if times.is_empty() {
+            buckets.remove(key);
         }
     }
 }
@@ -1449,6 +1544,24 @@ mod tests {
 
         let reduced = BackupCodeService::remove_input_code(&spaced_upper, &codes);
         assert_eq!(reduced.as_ref().map(Vec::len), Some(15));
+
+        // Legacy BookStack sets can hold duplicates (uniqueness was checked before lowercasing):
+        // the first match is selected and only one copy is spent, like `array_search`.
+        let dupes: Vec<String> = ["aaaaa-11111", "bbbbb-22222", "bbbbb-22222"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            BackupCodeService::find_matching_index("BBBBB 22222", &dupes),
+            Some(1)
+        );
+        assert_eq!(
+            BackupCodeService::remove_input_code("bbbbb-22222", &dupes),
+            Some(vec!["aaaaa-11111".to_owned(), "bbbbb-22222".to_owned()])
+        );
+        assert_eq!(
+            BackupCodeService::find_matching_index("ccccc-33333", &dupes),
+            None
+        );
         assert!(!BackupCodeService::should_warn_low_codes(5));
         assert!(BackupCodeService::should_warn_low_codes(4));
     }
@@ -1527,5 +1640,74 @@ mod tests {
         assert!(!state.is_verified_for(5, "other-fp"));
         assert!(!state.is_verified_for(6, "fp-secret"));
         assert_eq!(MfaVerifiedMarker::session_key(5), "mfa-verification-passed:5");
+
+        // CSRF rotation re-keys state bound to the previous fingerprint...
+        state.start_pending_login(PendingLogin {
+            user_id: 5,
+            method: "oidc".into(),
+            started_at: 13_000,
+            credential_fingerprint: "fp-secret".into(),
+        });
+        state.rebind_fingerprint(5, "fp-secret", "fp-rotated");
+        assert!(state.is_verified_for(5, "fp-rotated"));
+        assert!(!state.is_verified_for(5, "fp-secret"));
+        assert!(
+            state
+                .active_pending_login(13_600)
+                .is_some_and(|p| p.matches_user(5, "fp-rotated"))
+        );
+        // ...and fails closed for any other user or stale fingerprint.
+        state.rebind_fingerprint(5, "stale-fp", "fp-next");
+        assert!(state.verified.is_none());
+        assert!(state.pending_login.is_none());
+    }
+
+    #[test]
+    fn limiter_ip_flood_cannot_evict_user_budget_and_memory_is_bounded() {
+        let mut limiter = MfaVerificationLimiter::new();
+        let t0 = Instant::now();
+        let victim_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        for _ in 0..5 {
+            assert_eq!(
+                limiter.record_and_check(77, victim_ip, t0),
+                MfaRateLimitDecision::Allowed
+            );
+        }
+        // Attacker sprays MFA attempts for another account from many distinct IPv6 addresses.
+        for n in 0..(MfaVerificationLimiter::MAX_IP_BUCKETS as u128 * 2) {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(0x2001_0db8_u128 << 96 | n));
+            let _ = limiter.record_and_check(78, Some(ip), t0 + Duration::from_millis(1));
+        }
+        let (users, ips) = limiter.tracked_buckets();
+        assert_eq!(users, 2);
+        assert!(ips <= MfaVerificationLimiter::MAX_IP_BUCKETS);
+        // The victim's per-user budget survived the flood: the 6th guess is still blocked.
+        let fresh_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        assert!(matches!(
+            limiter.record_and_check(77, fresh_ip, t0 + Duration::from_millis(2)),
+            MfaRateLimitDecision::LockedOut { .. }
+        ));
+        // Each bucket stores at most `limit + 1` timestamps.
+        assert!(
+            limiter
+                .users
+                .values()
+                .all(|t| t.len() <= MfaVerificationLimiter::MAX_USER_ATTEMPTS + 1)
+        );
+
+        // A full user map fails closed for untracked users instead of evicting live budgets.
+        let mut full = MfaVerificationLimiter::new();
+        for user_id in 0..u32::try_from(MfaVerificationLimiter::MAX_USER_BUCKETS).unwrap_or(u32::MAX) {
+            full.increment_attempts(user_id, None, t0);
+        }
+        assert!(matches!(
+            full.record_and_check(u32::MAX, None, t0),
+            MfaRateLimitDecision::LockedOut { .. }
+        ));
+        // Once the window passes, pruning frees capacity again.
+        assert_eq!(
+            full.record_and_check(u32::MAX, None, t0 + Duration::from_secs(61)),
+            MfaRateLimitDecision::Allowed
+        );
     }
 }

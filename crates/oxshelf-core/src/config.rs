@@ -126,6 +126,51 @@ impl ExportPdfCommand {
     }
 }
 
+/// Settings parsed into redacting, zeroizing wrappers (`AppKey`, `SecretString`). They are removed
+/// from the raw settings map so [`OxShelfConfig::get`] can't expose them and no unzeroized copy
+/// outlives parsing.
+pub const M5_SECRET_KEYS: [&str; 15] = [
+    "APP_KEY",
+    "LDAP_PASS",
+    "OIDC_CLIENT_SECRET",
+    "SAML2_SP_x509_KEY",
+    "SAML2_ONELOGIN_OVERRIDES",
+    "GOOGLE_APP_SECRET",
+    "GITHUB_APP_SECRET",
+    "FACEBOOK_APP_SECRET",
+    "SLACK_APP_SECRET",
+    "TWITTER_APP_SECRET",
+    "AZURE_APP_SECRET",
+    "OKTA_APP_SECRET",
+    "GITLAB_APP_SECRET",
+    "TWITCH_APP_SECRET",
+    "DISCORD_APP_SECRET",
+];
+
+/// Raw settings map that zeroizes [`M5_SECRET_KEYS`] values when dropped.
+struct ScrubSecrets(BTreeMap<String, String>);
+
+impl ScrubSecrets {
+    fn take_without_secrets(&mut self) -> BTreeMap<String, String> {
+        self.scrub();
+        std::mem::take(&mut self.0)
+    }
+
+    fn scrub(&mut self) {
+        for key in M5_SECRET_KEYS {
+            if let Some(mut value) = self.0.remove(key) {
+                zeroize::Zeroize::zeroize(&mut value);
+            }
+        }
+    }
+}
+
+impl Drop for ScrubSecrets {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
 pub(crate) fn enabled_setting(value: Option<&str>) -> Option<&str> {
     value.filter(|word| !matches!(word.to_ascii_lowercase().as_str(), "" | "0" | "false" | "(false)"))
 }
@@ -203,7 +248,9 @@ impl OxShelfConfig {
         K: Into<String>,
         V: Into<String>,
     {
-        let values: BTreeMap<_, _> = pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        // Secrets are zeroized on every exit path, including early config errors.
+        let mut scrubbed = ScrubSecrets(pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect());
+        let values = &scrubbed.0;
         let get = |key: &str| values.get(key).map(String::as_str);
         let mut app_url = Url::parse(get("APP_URL").unwrap_or("http://localhost"))
             .map_err(|_| ConfigError::Invalid("APP_URL"))?;
@@ -326,6 +373,9 @@ impl OxShelfConfig {
         let saml2 = Saml2Config::parse(get)?;
         let oidc = OidcConfig::parse(get)?;
         let social = SocialConfig::parse(get, &app_url)?;
+        let iframe_sources = iframe_sources(get("ALLOWED_IFRAME_SOURCES"));
+        // The typed, zeroizing wrappers above now own the only copies of the M5 secrets.
+        let values = scrubbed.take_without_secrets();
         Ok(Self {
             drawio,
             app_timezone,
@@ -346,7 +396,7 @@ impl OxShelfConfig {
             saml2,
             oidc,
             social,
-            iframe_sources: iframe_sources(get("ALLOWED_IFRAME_SOURCES")),
+            iframe_sources,
             values,
             app_url,
             mount_path,
@@ -1242,6 +1292,25 @@ mod m5_tests {
             );
         }
         assert!(debug_all.contains("[REDACTED]"));
+        // Raw copies are scrubbed from the settings map; only the typed wrappers hold them.
+        for key in M5_SECRET_KEYS {
+            assert!(
+                cfg.get(key).is_none(),
+                "raw secret still exposed via get(): {key}"
+            );
+        }
+        assert_eq!(cfg.get("OIDC_CLIENT_ID"), Some("oxshelf-client"));
+        assert_eq!(
+            cfg.oidc().client_secret.as_ref().map(SecretString::expose),
+            Some("oidc-client-secret-value")
+        );
+        assert!(
+            cfg.saml2()
+                .overrides
+                .sp
+                .as_ref()
+                .is_some_and(|sp| sp.private_key.is_some())
+        );
         Ok(())
     }
 

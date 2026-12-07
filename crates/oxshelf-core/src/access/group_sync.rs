@@ -56,14 +56,15 @@ pub fn parse_role_external_auth_id(external_id: &str) -> Vec<String> {
 
 /// Checks whether a role matches any pre-normalized IdP group name using strict byte equality.
 ///
-/// Uses `external_auth_id` when non-empty (preserving spaces per BookStack), otherwise falls back
-/// to `normalize_group_name(display_name)`.
+/// Uses `external_auth_id` when PHP-truthy (preserving spaces per BookStack), otherwise falls back
+/// to `normalize_group_name(display_name)`. Like `if ($role->external_auth_id)`, the strings `""`
+/// and `"0"` count as unset.
 pub fn role_matches_group_names(
     role_external_auth_id: &str,
     role_display_name: Option<&str>,
     normalized_groups: &[String],
 ) -> bool {
-    if !role_external_auth_id.is_empty() {
+    if !matches!(role_external_auth_id, "" | "0") {
         parse_role_external_auth_id(role_external_auth_id)
             .iter()
             .any(|entry| {
@@ -155,11 +156,15 @@ impl<'a> GroupSyncService<'a> {
 
         let mut final_roles = if detach_existing {
             let mut next = matched.clone();
+            // Same rule as standard and external registration: a system role (`admin`,
+            // `public`) is never attached as the default registration role.
             if let Some(default_role) = SettingsRepo::new(self.0)
                 .registration_roles(&mut tx)
                 .await?
                 .effective
-                && roles.iter().any(|r| r.id == default_role)
+                && roles
+                    .iter()
+                    .any(|r| r.id == default_role && r.system_name.is_empty())
             {
                 next.insert(default_role);
             }
@@ -325,5 +330,12 @@ mod tests {
 
         // Non-empty external_auth_id overrides display_name (does NOT fall back).
         assert!(!role_matches_group_names("non-matching", Some("Admin"), &groups));
+        // PHP-falsy "0" counts as unset, so the display name is used (`if ($role->external_auth_id)`).
+        assert!(role_matches_group_names("0", Some("Admin"), &groups));
+        assert!(!role_matches_group_names(
+            "0",
+            Some("Custom"),
+            &[normalize_group_name("0")]
+        ));
     }
 }

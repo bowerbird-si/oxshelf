@@ -339,6 +339,10 @@ impl<'a> LoginService<'a> {
     ///   stores a 1-hour `PendingLogin` and signals session + CSRF rotation on entry.
     /// - Otherwise clears any partial login, records `auth_login` with `"<method>; (<id>) <name>"`,
     ///   and signals session + CSRF rotation on completion.
+    ///
+    /// `session_key` is the CSRF key the session holds now. Fingerprints are keyed by it, so after
+    /// performing the returned rotation the caller must call
+    /// [`MfaSessionState::rebind_fingerprint`] with the old and new fingerprints.
     pub async fn login(
         &self,
         user_id: u32,

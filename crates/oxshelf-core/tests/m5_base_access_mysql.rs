@@ -176,6 +176,23 @@ async fn group_sync_escaped_commas_strict_equality_detach_and_default_role() -> 
         .fetch_one(&f.pool)
         .await?;
         assert_eq!(audit_count, 1);
+
+        // 5. A system role configured as the default registration role (e.g. imported from
+        // BookStack) is never attached by group sync, matching standard/external registration.
+        let roles_table = f.table("roles");
+        let admin_role_id: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {roles_table} WHERE system_name='admin'"
+        )))
+        .fetch_one(&f.pool)
+        .await?;
+        SettingsRepo::new(&repo)
+            .set("registration-role", &json!(admin_role_id.to_string()))
+            .await?;
+        let res = sync
+            .sync_user_with_found_groups(member.id, &["unmatched-group".into()], true)
+            .await?;
+        assert!(res.assigned_role_ids.is_empty());
+        assert!(!res.granted_admin);
         Ok(())
     })
     .await

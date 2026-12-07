@@ -62,15 +62,21 @@ pub struct AppKey([u8; 32]);
 impl AppKey {
     /// Parses a Laravel `APP_KEY` (`base64:<44 chars>` or a raw 32-byte string).
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        let bytes = if let Some(encoded) = raw.strip_prefix("base64:") {
+        // `Zeroizing` wipes the intermediate buffer on every path (`Vec -> [u8; 32]` conversion
+        // would free the heap copy without clearing it).
+        let bytes = zeroize::Zeroizing::new(if let Some(encoded) = raw.strip_prefix("base64:") {
             base64::engine::general_purpose::STANDARD
                 .decode(encoded.as_bytes())
                 .map_err(|_| ConfigError::Invalid("APP_KEY"))?
         } else {
             raw.as_bytes().to_vec()
-        };
-        let key: [u8; 32] = bytes.try_into().map_err(|_| ConfigError::Invalid("APP_KEY"))?;
-        Ok(Self(key))
+        });
+        let mut key = Self([0; 32]);
+        if bytes.len() != key.0.len() {
+            return Err(ConfigError::Invalid("APP_KEY"));
+        }
+        key.0.copy_from_slice(&bytes);
+        Ok(key)
     }
 
     /// Creates a key directly from 32 raw bytes.
