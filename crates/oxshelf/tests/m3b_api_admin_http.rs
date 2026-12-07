@@ -776,7 +776,7 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
         let docs = h.api(Method::GET, "/api/docs.json", None, 200).await?;
         let groups = docs.as_object().ok_or("missing endpoint groups")?;
         let rows: Vec<_> = groups.values().filter_map(Value::as_array).flatten().collect();
-        assert_eq!(rows.len(), 77);
+        assert_eq!(rows.len(), 82);
         assert_eq!(
             rows.iter()
                 .filter(|row| row["uri"].as_str().is_some_and(|uri| uri.contains("/export/")))
@@ -784,9 +784,19 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
             15
         );
         assert_eq!(docs["docs"][0]["name"], "docs-display");
-        assert!(
-            rows.iter()
-                .all(|row| { row["uri"].as_str().is_some_and(|uri| !uri.contains("import")) })
+        let imports = docs["imports"].as_array().ok_or("missing import endpoints")?;
+        assert_eq!(
+            imports
+                .iter()
+                .filter_map(|row| row["name"].as_str())
+                .collect::<Vec<_>>(),
+            [
+                "imports-list",
+                "imports-create",
+                "imports-read",
+                "imports-run",
+                "imports-delete"
+            ]
         );
         let response = h.web(ADMIN_SESSION, Method::GET, "/api", None).await?;
         assert_eq!(response.headers()[header::LOCATION], "/wiki/api/docs");

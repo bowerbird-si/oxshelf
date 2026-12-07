@@ -2280,6 +2280,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-htmldiff"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a20c05eebe48e5c273337ede1c6cd720ef1496ada56956ab13921c165d2ec5ad"
+dependencies = [
+ "laravel-rust",
+ "laravel-rust-htmldiff-core",
+]
+
+[[package]]
+name = "laravel-rust-htmldiff-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8713f72413eb5d131219bb10aae20334e1c1c61e5ee87217e95c7acd3dd78242"
+dependencies = [
+ "regex",
+ "thiserror",
+]
+
+[[package]]
 name = "laravel-rust-http"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3136,6 +3156,7 @@ dependencies = [
  "infer",
  "jiff 1.1.0",
  "laravel-rust-html-to-markdown",
+ "laravel-rust-htmldiff",
  "laravel-rust-image",
  "laravel-rust-markdown",
  "laravel-rust-pdf-core",

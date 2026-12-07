@@ -1,0 +1,39 @@
+@extends('layouts.simple')
+
+@section('body')
+<div class="container small">
+    <main class="card content-wrap auto-height mt-xxl">
+        <h1 class="list-heading">{{ trans('entities.import') }}</h1>
+        <form action="{{ url(context('app_url'), '/import') }}" method="POST" enctype="multipart/form-data">
+            {!! csrf_field() !!}
+            <p class="text-muted">{{ trans('entities.import_desc') }}</p>
+            <label for="import-file">{{ trans('entities.import_zip_select') }}</label>
+            <input id="import-file" name="file" type="file" accept=".zip,application/zip,application/x-zip-compressed" required>
+            @if(php::boolval(session('validation_errors') ?? []))
+                <p class="text-neg">{{ trans('entities.import_zip_validation_errors') }}</p>
+                <ul>
+                    @foreach(error in session('validation_errors') ?? [])
+                        <li>{{ error }}</li>
+                    @endforeach
+                </ul>
+            @endif
+            <div class="text-right">
+                <a href="{{ url(context('app_url'), '/books') }}" class="button outline">{{ trans('common.cancel') }}</a>
+                <button type="submit" class="button">{{ trans('entities.import_validate') }}</button>
+            </div>
+        </form>
+    </main>
+    <main class="card content-wrap auto-height mt-xxl">
+        <h2 class="list-heading">{{ trans('entities.import_pending') }}</h2>
+        @if(php::boolval(imports))
+            <div class="item-list my-m">
+                @foreach(import in imports)
+                    @include('exports.parts.import', { import })
+                @endforeach
+            </div>
+        @else
+            <p>{{ trans('entities.import_pending_none') }}</p>
+        @endif
+    </main>
+</div>
+@endsection

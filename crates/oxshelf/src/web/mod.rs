@@ -7,6 +7,7 @@ mod input;
 mod m2;
 mod m3c;
 mod m4a_exports;
+mod m4b_imports;
 mod m4c_themes;
 mod wiki;
 
@@ -1074,6 +1075,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     }
     if m3c::allowed(segments).is_some() {
         return m3c::dispatch(req, segments).await;
+    }
+    if let ["import", route @ ..] = segments {
+        return m4b_imports::dispatch(req, route).await;
     }
     if let Some(result) = m4a_exports::dispatch(req, segments).await {
         return result;

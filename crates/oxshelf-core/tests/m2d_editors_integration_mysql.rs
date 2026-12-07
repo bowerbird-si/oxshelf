@@ -138,13 +138,14 @@ fn editor_switch_modes_and_drawio_config_fail_closed() -> Result {
     }
     let diff = revision_diff(
         "<p>Some old text.</p>",
-        "<p>Some <script>alert(1)</script> text.</p>",
+        "<p onclick=\"alert(1)\">Some new text.</p><script>alert(1)</script>",
     );
+    let (_, diff) = oxshelf_core::entities::ContentOptions::default().prepare(&diff)?;
     assert!(
-        diff.contains("<del class=\"diffdel\">old </del>") && diff.contains("&lt;script&gt;"),
+        diff.contains("<del class=\"diff") && diff.contains("<ins class=\"diff"),
         "{diff}"
     );
-    assert!(!diff.contains("<script>"), "{diff}");
+    assert!(!diff.contains("<script") && !diff.contains("onclick"), "{diff}");
     Ok(())
 }
 

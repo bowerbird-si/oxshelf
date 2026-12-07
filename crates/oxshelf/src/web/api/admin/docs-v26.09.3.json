@@ -1648,5 +1648,91 @@
             "example_request": "{\n  \"migrate_ownership_id\": 5\n}",
             "example_response": null
         }
+    ],
+    "imports": [
+        {
+            "name": "imports-list",
+            "uri": "api/imports",
+            "method": "GET",
+            "controller": "BookStack\\Exports\\Controllers\\ImportApiController",
+            "controller_method": "list",
+            "controller_method_kebab": "list",
+            "base_model": "imports",
+            "description": "List existing ZIP imports visible to the user. Requires permission to import content.",
+            "body_params": null,
+            "model_description": null,
+            "example_request": null,
+            "example_response": "{\n  \"data\": [\n    {\n      \"id\": 25,\n      \"name\": \"IT Department\",\n      \"size\": 618462,\n      \"type\": \"book\",\n      \"created_by\": 1,\n      \"created_at\": \"2024-12-20T18:40:38.000000Z\",\n      \"updated_at\": \"2024-12-20T18:40:38.000000Z\"\n    },\n    {\n      \"id\": 27,\n      \"name\": \"Clients\",\n      \"size\": 15364,\n      \"type\": \"chapter\",\n      \"created_by\": 1,\n      \"created_at\": \"2025-03-20T12:41:44.000000Z\",\n      \"updated_at\": \"2025-03-20T12:41:44.000000Z\"\n    }\n  ],\n  \"total\": 2\n}"
+        },
+        {
+            "name": "imports-create",
+            "uri": "api/imports",
+            "method": "POST",
+            "controller": "BookStack\\Exports\\Controllers\\ImportApiController",
+            "controller_method": "create",
+            "controller_method_kebab": "create",
+            "base_model": "imports",
+            "description": "Start a new import from a ZIP file. This does not actually run the import since that is performed via the \"run\" endpoint. This uploads, validates and stores the ZIP file so it's ready to be imported.\nThis \"file\" parameter must be a BookStack-compatible ZIP file, and this must be sent via a 'multipart/form-data' type request.\nRequires permission to import content.",
+            "body_params": {
+                "file": [
+                    "required",
+                    "file",
+                    "max:50000"
+                ]
+            },
+            "model_description": null,
+            "example_request": null,
+            "example_response": "{\n  \"type\": \"chapter\",\n  \"name\": \"Pension Providers\",\n  \"created_by\": 1,\n  \"size\": 2757,\n  \"path\": \"uploads\\/files\\/imports\\/ghnxmS3u9QxLWu82.zip\",\n  \"updated_at\": \"2025-07-18T14:50:27.000000Z\",\n  \"created_at\": \"2025-07-18T14:50:27.000000Z\",\n  \"id\": 31\n}"
+        },
+        {
+            "name": "imports-read",
+            "uri": "api/imports/{id}",
+            "method": "GET",
+            "controller": "BookStack\\Exports\\Controllers\\ImportApiController",
+            "controller_method": "read",
+            "controller_method_kebab": "read",
+            "base_model": "imports",
+            "description": "Read details of a pending ZIP import. The \"details\" property contains high-level metadata regarding the ZIP import content, and the structure of this will change depending on import \"type\". Requires permission to import content.",
+            "body_params": null,
+            "model_description": null,
+            "example_request": null,
+            "example_response": "{\n  \"id\": 25,\n  \"name\": \"IT Department\",\n  \"path\": \"uploads\\/files\\/imports\\/7YOpZ6sGIEbYdRFL.zip\",\n  \"size\": 618462,\n  \"type\": \"book\",\n  \"created_by\": 1,\n  \"created_at\": \"2024-12-20T18:40:38.000000Z\",\n  \"updated_at\": \"2024-12-20T18:40:38.000000Z\",\n  \"details\": {\n    \"id\": 4,\n    \"name\": \"IT Department\",\n    \"chapters\": [\n      {\n        \"id\": 3,\n        \"name\": \"Server Systems\",\n        \"priority\": 1,\n        \"pages\": [\n          {\n            \"id\": 22,\n            \"name\": \"prod-aws-stonehawk\",\n            \"priority\": 0,\n            \"attachments\": [],\n            \"images\": [],\n            \"tags\": []\n          }\n        ],\n        \"tags\": []\n      }\n    ],\n    \"pages\": [\n      {\n        \"id\": 23,\n        \"name\": \"Member Onboarding Guide\",\n        \"priority\": 0,\n        \"attachments\": [],\n        \"images\": [],\n        \"tags\": []\n      },\n      {\n        \"id\": 25,\n        \"name\": \"IT Holiday Party Event\",\n        \"priority\": 2,\n        \"attachments\": [],\n        \"images\": [],\n        \"tags\": []\n      }\n    ],\n    \"tags\": []\n  }\n}"
+        },
+        {
+            "name": "imports-run",
+            "uri": "api/imports/{id}",
+            "method": "POST",
+            "controller": "BookStack\\Exports\\Controllers\\ImportApiController",
+            "controller_method": "run",
+            "controller_method_kebab": "run",
+            "base_model": "imports",
+            "description": "Run the import process for an uploaded ZIP import. The \"parent_id\" and \"parent_type\" parameters are required when the import type is \"chapter\" or \"page\". On success, this endpoint returns the imported item. Requires permission to import content.",
+            "body_params": {
+                "parent_type": [
+                    "string",
+                    "in:book,chapter"
+                ],
+                "parent_id": [
+                    "int"
+                ]
+            },
+            "model_description": null,
+            "example_request": "{\n  \"parent_type\": \"book\",\n  \"parent_id\": 28\n}",
+            "example_response": "{\n  \"id\": 1067,\n  \"book_id\": 28,\n  \"slug\": \"pension-providers\",\n  \"name\": \"Pension Providers\",\n  \"description\": \"Details on the various pension providers that are available\",\n  \"priority\": 7,\n  \"created_at\": \"2025-07-18T14:53:35.000000Z\",\n  \"updated_at\": \"2025-07-18T14:53:36.000000Z\",\n  \"created_by\": 1,\n  \"updated_by\": 1,\n  \"owned_by\": 1,\n  \"default_template_id\": null\n}"
+        },
+        {
+            "name": "imports-delete",
+            "uri": "api/imports/{id}",
+            "method": "DELETE",
+            "controller": "BookStack\\Exports\\Controllers\\ImportApiController",
+            "controller_method": "delete",
+            "controller_method_kebab": "delete",
+            "base_model": "imports",
+            "description": "Delete a pending ZIP import from the system. Requires permission to import content.",
+            "body_params": null,
+            "model_description": null,
+            "example_request": null,
+            "example_response": null
+        }
     ]
 }

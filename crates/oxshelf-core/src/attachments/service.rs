@@ -627,6 +627,51 @@ impl<'a> AttachmentService<'a> {
         Ok(())
     }
 
+    pub(crate) async fn create_imported_on(
+        &self,
+        db: &mut sqlx::MySqlConnection,
+        actor: &UserContext,
+        (page, order): (u64, u32),
+        (name, link, file): ImportedAttachment<'_>,
+        created: &mut Vec<String>,
+    ) -> DomainResult<u32> {
+        let name = name_field(name)?;
+        let (path, extension, external) = if let Some((filename, bytes)) = file {
+            let extension = name_field(filename)?.rsplit_once('.').map_or("", |(_, ext)| ext);
+            if extension.chars().count() > 20 {
+                return Err(DomainError::Invalid("attachment filename extension is too long"));
+            }
+            let path = format!("{}/{}", upload_folder("uploads/files", true), nonce(24));
+            let size = bytes.len() as u64;
+            if !self
+                .disks
+                .write(
+                    Disk::Attachment,
+                    &path,
+                    std::io::Cursor::new(bytes),
+                    size,
+                    "application/octet-stream",
+                    true,
+                )
+                .await?
+            {
+                return Err(DomainError::Storage);
+            }
+            created.push(path.clone());
+            (path, extension, false)
+        } else {
+            (safe_link(link.unwrap_or_default())?, "", true)
+        };
+        let table = self.repo.prefix.table("attachments");
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,`order`,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
+        )))
+        .bind(name).bind(path).bind(extension).bind(external).bind(page)
+        .bind(actor.id()).bind(actor.id()).bind(order).execute(db).await?;
+        Ok(row.last_insert_id() as u32)
+    }
+
     async fn store(&self, input: AttachmentUpload) -> DomainResult<(String, String, String)> {
         let name = name_field(&input.name)?.to_owned();
         let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
@@ -664,6 +709,8 @@ impl<'a> AttachmentService<'a> {
     }
 }
 
+pub(crate) type ImportedAttachment<'a> = (&'a str, Option<&'a str>, Option<(&'a str, Vec<u8>)>);
+
 enum NewAttachment<'a> {
     Link(&'a str),
     File { path: &'a str, extension: &'a str },
@@ -681,7 +728,7 @@ fn name_field(value: &str) -> DomainResult<&str> {
     Ok(value)
 }
 
-fn safe_link(value: &str) -> DomainResult<String> {
+pub(crate) fn safe_link(value: &str) -> DomainResult<String> {
     let invalid = DomainError::Invalid("invalid attachment link");
     let clean = value.trim();
     if clean.is_empty()

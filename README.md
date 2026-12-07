@@ -35,7 +35,9 @@ standard account login, content editing, permissions, and administration. The RE
 content, collaboration, search, and administration. The audit log is available in the web UI and
 REST API. Webhooks and watch and mention notifications are delivered through a database queue.
 HTML, PDF, Markdown, plaintext, and portable ZIP exports are available through the web app and REST API.
-ZIP import and visual revision diffs are not implemented yet.
+Portable ZIP import and visual page revision diffs are also available. The web app includes 53
+locales, the Visual Theme System, and configurable ViewBlocks. Run `theme-migrate --preflight`
+to check a theme before migrating it.
 
 ## Installation and configuration
 
@@ -55,7 +57,7 @@ See the [guide](docs/index.md).
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-301 tests (counted by `kit readme`)
+308 tests (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

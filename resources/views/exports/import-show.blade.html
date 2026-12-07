@@ -1,0 +1,33 @@
+@extends('layouts.simple')
+
+@section('body')
+<div class="container small">
+    <main class="card content-wrap auto-height mt-xxl">
+        <h1 class="list-heading">{{ trans('entities.import_continue') }}</h1>
+        <p>{{ trans('entities.import_continue_desc') }}</p>
+        @if(php::boolval(session('import_errors') ?? []))
+            <h2 class="text-neg">{{ trans('entities.import_errors') }}</h2>
+            <p>{{ trans('entities.import_errors_desc') }}</p>
+            @foreach(error in session('import_errors') ?? [])
+                <p class="text-neg">{{ error }}</p>
+            @endforeach
+        @endif
+        <h2>{{ trans('entities.import_details') }}</h2>
+        @include('exports.parts.import-item', { item: details, type: import.type })
+        <form id="import-run-form" action="{{ url(context('app_url'), '/import/' + php::strval(import.id)) }}" method="POST">
+            {!! csrf_field() !!}
+            @if(needs_parent)
+                <label>{{ trans('entities.import_location') }}</label>
+                <p>{{ trans('entities.import_location_desc') }}</p>
+                @include('entities.selector', { name: 'parent', entity_types: parent_types, entity_permission: parent_permission, selector_size: 'compact' })
+            @endif
+            <button type="submit" class="button">{{ trans('entities.import_run') }}</button>
+        </form>
+        <form id="import-delete-form" action="{{ url(context('app_url'), '/import/' + php::strval(import.id)) }}" method="POST">
+            {!! csrf_field() !!}
+            <input type="hidden" name="_method" value="DELETE">
+            <button type="submit" class="button outline">{{ trans('common.delete') }}</button>
+        </form>
+    </main>
+</div>
+@endsection

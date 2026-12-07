@@ -1,0 +1,27 @@
+<div>
+    <strong>{{ item.name }}</strong>
+    <span class="text-muted">{{ type }}</span>
+    @if(php::boolval(item.chapters ?? []))
+        <ul>
+        @foreach(child in item.chapters)
+            <li>
+                <strong>{{ child.name }}</strong>
+                @if(php::boolval(child.pages ?? []))
+                    <ul>
+                    @foreach(page in child.pages)
+                        <li>{{ page.name }}</li>
+                    @endforeach
+                    </ul>
+                @endif
+            </li>
+        @endforeach
+        </ul>
+    @endif
+    @if(php::boolval(item.pages ?? []))
+        <ul>
+        @foreach(page in item.pages)
+            <li>{{ page.name }}</li>
+        @endforeach
+        </ul>
+    @endif
+</div>

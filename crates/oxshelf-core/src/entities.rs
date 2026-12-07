@@ -265,8 +265,8 @@ fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_r
             ("HTML.Doctype".into(), json!("HTML 4.01 Transitional")),
             ("HTML.Allowed".into(), json!(concat!(
                 "a[href|title|rel],abbr[title],b,blockquote[cite],br,caption,code[class],col[span],colgroup[span],",
-                "dd,del,details[open],div[class|id|style|data-oxshelf-diagram],dl,dt,em,figcaption,figure[class],",
-                "h1[id],h2[id],h3[id],h4[id],h5[id],h6[id],hr,i,img[src|alt|width|height|title],ins,kbd,",
+                "dd,del[class],details[open],div[class|id|style|data-oxshelf-diagram],dl,dt,em,figcaption,figure[class],",
+                "h1[id],h2[id],h3[id],h4[id],h5[id],h6[id],hr,i,img[src|alt|width|height|title],ins[class],kbd,",
                 "li[value|class],mark,ol[start|reversed|id],p[id|style|class],pre[class|id],q[cite],s,samp,small,",
                 "span[class|style|id|data-oxshelf-checkbox],strong,sub,summary,sup,table[class|style|id],tbody,td[colspan|rowspan|style],",
                 "tfoot,th[colspan|rowspan|scope|style],thead,tr,u,ul[id],var"
@@ -1081,27 +1081,40 @@ impl Repository {
         input: ContainerWrite<'_>,
         (books, priority): (Option<&[u64]>, Option<u32>),
     ) -> DomainResult<(u64, ActivityEvent)> {
-        let name = input.name().unwrap_or_default();
-        validate_name(name)?;
-        let priority = match (kind, book) {
-            (EntityType::Shelf, _) => {
-                actor.require(Permission::BookshelfCreateAll)?;
-                None
-            }
-            (EntityType::Book, _) => {
-                actor.require(Permission::BookCreateAll)?;
-                None
-            }
+        match (kind, book) {
+            (EntityType::Shelf, _) => actor.require(Permission::BookshelfCreateAll)?,
+            (EntityType::Book, _) => actor.require(Permission::BookCreateAll)?,
             (EntityType::Chapter, Some(id)) => {
                 let parent = self.lock_entity(db, EntityKey::new(id, EntityType::Book)).await?;
                 let access = PermissionApplicator::new(self, actor);
                 access.require(db, &parent, Permission::View).await?;
                 access.require(db, &parent, Permission::ChapterCreate).await?;
-                Some(match priority {
-                    Some(priority) => priority,
-                    None => self.next_priority(db, id, None).await?,
-                })
             }
+            _ => return Err(DomainError::Invalid("invalid container parent")),
+        }
+        self.insert_container_on(db, actor, (kind, book), input, (books, priority))
+            .await
+    }
+
+    // The portable import runner has already checked the complete permission matrix
+    // under the domain lock. In particular, viewing a newly created book is not
+    // a separate prerequisite for importing its chapters.
+    pub(crate) async fn insert_container_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        (kind, book): (EntityType, Option<u64>),
+        input: ContainerWrite<'_>,
+        (books, priority): (Option<&[u64]>, Option<u32>),
+    ) -> DomainResult<(u64, ActivityEvent)> {
+        let name = input.name().unwrap_or_default();
+        validate_name(name)?;
+        let priority = match (kind, book) {
+            (EntityType::Shelf | EntityType::Book, _) => None,
+            (EntityType::Chapter, Some(id)) => Some(match priority {
+                Some(priority) => priority,
+                None => self.next_priority(db, id, None).await?,
+            }),
             _ => return Err(DomainError::Invalid("invalid container parent")),
         };
         let slug = SlugGenerator(self)
@@ -1268,7 +1281,7 @@ impl Repository {
         Ok((row, activities))
     }
 
-    async fn store_container(
+    pub(crate) async fn store_container(
         &self,
         db: &mut MySqlConnection,
         actor: &UserContext,

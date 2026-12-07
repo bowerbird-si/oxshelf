@@ -251,19 +251,32 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &parent, Permission::View).await?;
         access.require(db, &parent, Permission::PageCreate).await?;
+        let content = self
+            .page_template_on(db, actor, parent.key, book, chapter)
+            .await?;
+        self.insert_page_draft_on(db, actor, (book, chapter), (&content.0, &content.1))
+            .await
+    }
+
+    // Imports stage a blank draft under the authorization already checked by the
+    // runner. A destination's default template is not part of the archive.
+    pub(crate) async fn insert_page_draft_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        (book, chapter): (u64, Option<u64>),
+        (html, markdown): (&str, &str),
+    ) -> DomainResult<u64> {
         let entities = self.prefix.table("entities");
         let pages = self.prefix.table("entity_page_data");
 
-        let (html, markdown) = self
-            .page_template_on(db, actor, parent.key, book, chapter)
-            .await?;
         let editor = SettingsRepo(self).get_on(db, "app-editor").await?;
         let id = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {entities} (type,name,slug,book_id,chapter_id,created_by,updated_by,owned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
         ))).bind("page").bind("New Page").bind("").bind(book).bind(chapter).bind(actor.id()).bind(actor.id()).bind(actor.id())
             .execute(&mut *db).await?.last_insert_id();
 
-        let (text, html) = prepare_page_content(self.content, &html, &markdown)?;
+        let (text, html) = prepare_page_content(self.content, html, markdown)?;
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown) VALUES (?,?,?,?,?,?,?,?)")))
             .bind(id).bind(true).bind(false).bind(0u32).bind(editor.as_str().unwrap_or("wysiwyg")).bind(html).bind(text).bind(markdown)
             .execute(&mut *db).await?;
@@ -474,7 +487,7 @@ impl Repository {
         Ok(page)
     }
 
-    async fn publish_on(
+    pub(crate) async fn publish_on(
         &self,
         db: &mut MySqlConnection,
         actor: &UserContext,
@@ -1131,134 +1144,45 @@ impl Repository {
     }
 }
 
-/// Highlights changes between two HTML revisions as escaped source with insertion
-/// and deletion marks. User-authored HTML is never interpreted by this view.
+/// Computes visual HTML changes. Apply the configured content filter before
+/// rendering this output, just as for other stored page HTML.
 ///
 /// ```
 /// use oxshelf_core::revisions::revision_diff;
-/// assert!(revision_diff("", "<p>new</p>").contains("&lt;p&gt;new&lt;/p&gt;"));
+/// assert!(revision_diff("<p>old</p>", "<p>new</p>").contains("<ins"));
 /// ```
 pub fn revision_diff(before: &str, after: &str) -> String {
-    const MAX_SIDE_BYTES: usize = 512 * 1024;
-    const MAX_TOKENS: usize = 16_384;
-    const MAX_CELLS: usize = 250_000;
-    // HTML escaping expands each source byte to at most six bytes.
+    laravel_rust_htmldiff::Diff::execute(before, after)
+        .unwrap_or_else(|_| revision_diff_preview(before, after))
+}
+
+/// Returns a bounded, inert preview when visual diffing or filtering fails.
+///
+/// ```
+/// use oxshelf_core::revisions::revision_diff_preview;
+/// assert!(revision_diff_preview("", "<p>new</p>").contains("&lt;p&gt;"));
+/// ```
+pub fn revision_diff_preview(before: &str, after: &str) -> String {
     const PREVIEW_BYTES: usize = 8 * 1024;
-
-    fn tokens(source: &str) -> Option<Vec<&str>> {
-        let mut tokens = Vec::new();
-        // Keep separating whitespace so unchanged content stays readable.
-        for token in source.split_inclusive(char::is_whitespace) {
-            if tokens.len() == MAX_TOKENS {
-                return None;
-            }
-            tokens.push(token);
+    let mut output = String::from("<pre class=\"revision-source-diff\">");
+    for (tag, class, source) in [("del", "diffdel", before), ("ins", "diffins", after)] {
+        if source.is_empty() {
+            continue;
         }
-        Some(tokens)
-    }
-
-    fn preview(out: &mut String, tag: &str, source: &str) {
         let end = source.floor_char_boundary(PREVIEW_BYTES.min(source.len()));
-        emit(out, tag, &source[..end]);
+        let escaped = crate::markdown::escape(&source[..end]);
+        output.push_str(&format!("<{tag} class=\"{class}\">{escaped}</{tag}>"));
         if end < source.len() {
-            out.push_str(" [revision preview truncated]\n");
+            output.push_str(" [revision preview truncated]\n");
         }
     }
-
-    fn fallback(mut out: String, before: &str, after: &str) -> String {
-        preview(&mut out, "del", before);
-        preview(&mut out, "ins", after);
-        out.push_str("</pre>");
-        out
-    }
-
-    fn emit(out: &mut String, tag: &str, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if !tag.is_empty() {
-            out.push_str(if tag == "ins" {
-                "<ins class=\"diffins\">"
-            } else {
-                "<del class=\"diffdel\">"
-            });
-        }
-        out.push_str(&crate::markdown::escape(text));
-        if !tag.is_empty() {
-            out.push_str(if tag == "ins" { "</ins>" } else { "</del>" });
-        }
-    }
-
-    let mut out = String::from("<pre class=\"revision-source-diff\">");
-    if before.len() > MAX_SIDE_BYTES || after.len() > MAX_SIDE_BYTES {
-        return fallback(out, before, after);
-    }
-    let (Some(a), Some(b)) = (tokens(before), tokens(after)) else {
-        return fallback(out, before, after);
-    };
-    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-    let suffix = a[prefix..]
-        .iter()
-        .rev()
-        .zip(b[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let old = &a[prefix..a.len() - suffix];
-    let new = &b[prefix..b.len() - suffix];
-    let stride = new.len() + 1;
-    let cells = (old.len() + 1).saturating_mul(stride);
-    if cells > MAX_CELLS {
-        return fallback(out, before, after);
-    }
-    emit(&mut out, "", &a[..prefix].concat());
-    if old.is_empty() || new.is_empty() {
-        preview(&mut out, "del", &old.concat());
-        preview(&mut out, "ins", &new.concat());
-    } else {
-        let mut lcs = vec![0u32; cells];
-        for i in (0..old.len()).rev() {
-            for j in (0..new.len()).rev() {
-                lcs[i * stride + j] = if old[i] == new[j] {
-                    1 + lcs[(i + 1) * stride + j + 1]
-                } else {
-                    lcs[(i + 1) * stride + j].max(lcs[i * stride + j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        let mut tag = "";
-        let mut run = String::new();
-        while i < old.len() || j < new.len() {
-            let (next, text) = if i < old.len() && j < new.len() && old[i] == new[j] {
-                i += 1;
-                j += 1;
-                ("", old[i - 1])
-            } else if i < old.len()
-                && (j == new.len() || lcs[(i + 1) * stride + j] >= lcs[i * stride + j + 1])
-            {
-                i += 1;
-                ("del", old[i - 1])
-            } else {
-                j += 1;
-                ("ins", new[j - 1])
-            };
-            if tag != next {
-                emit(&mut out, tag, &run);
-                run.clear();
-                tag = next;
-            }
-            run.push_str(text);
-        }
-        emit(&mut out, tag, &run);
-    }
-    emit(&mut out, "", &a[a.len() - suffix..].concat());
-    out.push_str("</pre>");
-    out
+    output.push_str("</pre>");
+    output
 }
 
 #[cfg(test)]
 mod diff_budget_tests {
-    use super::revision_diff;
+    use super::revision_diff_preview;
 
     #[test]
     fn oversized_revisions_use_bounded_escaped_utf8_previews() {
@@ -1269,7 +1193,7 @@ mod diff_budget_tests {
         ];
         for before in replacements {
             let after = before.replace("script", "iframe");
-            let diff = revision_diff(&before, &after);
+            let diff = revision_diff_preview(&before, &after);
             assert!(diff.contains("&lt;script&gt;") && diff.contains("&lt;iframe&gt;"));
             assert!(!diff.contains("<script>") && !diff.contains("<iframe>"));
             assert_eq!(diff.matches("[revision preview truncated]").count(), 2);

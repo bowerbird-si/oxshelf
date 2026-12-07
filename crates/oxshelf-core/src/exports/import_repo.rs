@@ -1,0 +1,360 @@
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{AssertSqlSafe, FromRow, MySql, QueryBuilder};
+
+use crate::{
+    DomainError, DomainResult,
+    auth::UserContext,
+    config::OxShelfConfig,
+    listing::{ListingPage, ListingQuery, ListingSpec},
+    media::{
+        MediaStorage,
+        storage::{Disk, nonce},
+    },
+    models::EntityKey,
+    permissions::Permission,
+    repository::Repository,
+};
+
+use super::{ZipExportReader, ZipValidationErrors};
+
+/// A pending ZIP upload, using the BookStack import representation.
+///
+/// ```
+/// use oxshelf_core::exports::Import;
+/// let _: Option<Import> = None;
+/// ```
+#[derive(Debug, Serialize, FromRow)]
+pub struct Import {
+    /// Pending import ID.
+    pub id: u32,
+    /// Name of the root item.
+    pub name: String,
+    /// Original archive size in bytes.
+    pub size: i32,
+    /// Root entity type.
+    pub r#type: String,
+    /// Private upload storage key.
+    pub path: String,
+    /// Uploader ID.
+    pub created_by: Option<u32>,
+    /// Upload timestamp.
+    #[serde(serialize_with = "serialize_date")]
+    pub created_at: Option<time::OffsetDateTime>,
+    /// Last modification timestamp.
+    #[serde(serialize_with = "serialize_date")]
+    pub updated_at: Option<time::OffsetDateTime>,
+    #[serde(skip)]
+    metadata: String,
+}
+
+fn serialize_date<S: serde::Serializer>(
+    value: &Option<time::OffsetDateTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.map(crate::api_content::api_timestamp).serialize(serializer)
+}
+
+impl Import {
+    /// Decodes the root metadata with page bodies and private attachment details omitted.
+    pub fn details(&self) -> DomainResult<Value> {
+        serde_json::from_str(&self.metadata).map_err(|_| DomainError::Storage)
+    }
+}
+
+/// A failure to validate or store a pending ZIP.
+///
+/// ```
+/// use oxshelf_core::{DomainError, exports::ImportUploadError};
+/// assert!(matches!(ImportUploadError::from(DomainError::Forbidden), ImportUploadError::Domain(_)));
+/// ```
+#[derive(Debug, thiserror::Error)]
+pub enum ImportUploadError {
+    /// Validation errors keyed by archive field.
+    #[error(transparent)]
+    Validation(#[from] ZipValidationErrors),
+    /// Persistence or permissions error.
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+}
+
+/// Result of a successful import, independent of the creator's read permissions.
+///
+/// ```
+/// use oxshelf_core::exports::ImportedEntity;
+/// let _: Option<ImportedEntity> = None;
+/// ```
+pub struct ImportedEntity {
+    /// Mounted canonical path to the imported root.
+    pub path: String,
+    /// BookStack entity attributes, without expanded relations.
+    pub attributes: Value,
+}
+
+/// Persistence for private pending BookStack imports.
+///
+/// ```
+/// use oxshelf_core::exports::ImportRepo;
+/// let _: Option<ImportRepo<'_>> = None;
+/// ```
+pub struct ImportRepo<'a> {
+    repo: &'a Repository,
+    storage: &'a MediaStorage,
+    upload_limit: u64,
+}
+
+impl<'a> ImportRepo<'a> {
+    /// Uses an existing repository, storage root and upload size limit.
+    pub fn new(repo: &'a Repository, storage: &'a MediaStorage, upload_limit: u64) -> Self {
+        Self {
+            repo,
+            storage,
+            upload_limit,
+        }
+    }
+
+    /// Lists pending imports, scoped to the uploader unless they can manage settings.
+    pub async fn list(&self, actor: &UserContext) -> DomainResult<Vec<Import>> {
+        ensure_import(actor)?;
+        let table = self.repo.prefix.table("imports");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id,name,size,type,path,created_by,created_at,updated_at,metadata FROM {table}
+             WHERE (? OR created_by=?) ORDER BY id DESC"
+        )))
+        .bind(actor.has(Permission::SettingsManage))
+        .bind(actor.id())
+        .fetch_all(&self.repo.pool)
+        .await?)
+    }
+
+    /// Lists a filtered, sorted and paginated set of visible pending imports.
+    pub async fn list_api<'q>(
+        &self,
+        actor: &UserContext,
+        config: &OxShelfConfig,
+        parameters: impl IntoIterator<Item = (&'q str, &'q str)>,
+    ) -> DomainResult<ListingPage<Import>> {
+        ensure_import(actor)?;
+        let spec = ListingSpec {
+            fields: &[
+                ("id", "i.id"),
+                ("name", "i.name"),
+                ("size", "i.size"),
+                ("type", "i.type"),
+                ("created_by", "i.created_by"),
+                ("created_at", "i.created_at"),
+                ("updated_at", "i.updated_at"),
+            ],
+            filterable_fields: None,
+        };
+        let listing = ListingQuery::parse(config, &spec, parameters);
+        let table = self.repo.prefix.table("imports");
+        let query = |select: &str| {
+            let mut query = QueryBuilder::<MySql>::new(format!("SELECT {select} FROM {table} i WHERE ("));
+            query
+                .push_bind(actor.has(Permission::SettingsManage))
+                .push(" OR i.created_by=")
+                .push_bind(actor.id())
+                .push(")");
+            listing.push_filters(&mut query);
+            query
+        };
+        let total: i64 = query("COUNT(*)")
+            .build_query_scalar()
+            .fetch_one(&self.repo.pool)
+            .await?;
+        let mut rows =
+            query("i.id,i.name,i.size,i.type,i.path,i.created_by,i.created_at,i.updated_at,i.metadata");
+        listing.push_page(&mut rows);
+        let data = rows.build_query_as().fetch_all(&self.repo.pool).await?;
+        Ok(ListingPage {
+            data,
+            total: total.max(0) as u64,
+        })
+    }
+
+    /// Reads a visible pending import.
+    pub async fn find(&self, actor: &UserContext, id: u32) -> DomainResult<Import> {
+        ensure_import(actor)?;
+        let table = self.repo.prefix.table("imports");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id,name,size,type,path,created_by,created_at,updated_at,metadata FROM {table}
+             WHERE id=? AND (? OR created_by=?)"
+        )))
+        .bind(id)
+        .bind(actor.has(Permission::SettingsManage))
+        .bind(actor.id())
+        .fetch_optional(&self.repo.pool)
+        .await?
+        .ok_or(DomainError::NotFound)
+    }
+
+    /// Validates and stages a ZIP for later execution.
+    pub async fn store(&self, actor: &UserContext, bytes: Vec<u8>) -> Result<Import, ImportUploadError> {
+        ensure_import(actor)?;
+        let limit = self.upload_limit;
+        let (bytes, mut model) = tokio::task::spawn_blocking(move || {
+            ZipExportReader::validate(&bytes, limit).map(|archive| (bytes, archive.data))
+        })
+        .await
+        .map_err(|_| DomainError::Storage)??;
+        model.metadata_only();
+        let (kind, name, metadata) = if let Some(book) = model.book {
+            ("book", book.name.clone(), serde_json::to_string(&book))
+        } else if let Some(chapter) = model.chapter {
+            ("chapter", chapter.name.clone(), serde_json::to_string(&chapter))
+        } else if let Some(page) = model.page {
+            ("page", page.name.clone(), serde_json::to_string(&page))
+        } else {
+            return Err(DomainError::Invalid("invalid import root").into());
+        };
+        let name: String = name.chars().take(191).collect();
+        let metadata = metadata.map_err(|_| DomainError::Storage)?;
+        let path = format!("uploads/files/imports/{}.zip", nonce(32));
+        let size = bytes.len() as i32;
+        if !self
+            .storage
+            .write(
+                Disk::Import,
+                &path,
+                std::io::Cursor::new(bytes),
+                size as u64,
+                "application/zip",
+                true,
+            )
+            .await?
+        {
+            return Err(DomainError::Storage.into());
+        }
+        let table = self.repo.prefix.table("imports");
+        let inserted = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,size,type,path,metadata,created_by,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())"
+        )))
+        .bind(name)
+        .bind(size)
+        .bind(kind)
+        .bind(&path)
+        .bind(metadata)
+        .bind(actor.id())
+        .execute(&self.repo.pool)
+        .await;
+        let id = match inserted {
+            Ok(row) => row.last_insert_id() as u32,
+            Err(error) => {
+                self.storage.delete(Disk::Import, &path).await?;
+                return Err(DomainError::from(error).into());
+            }
+        };
+        Ok(self.find(actor, id).await?)
+    }
+
+    /// Revalidates and imports a pending ZIP in a single content transaction.
+    pub async fn run(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        parent: Option<EntityKey>,
+        config: &OxShelfConfig,
+    ) -> Result<ImportedEntity, ImportUploadError> {
+        use tokio::io::AsyncReadExt;
+        ensure_import(actor)?;
+        let mut tx = self.repo.pool.begin().await.map_err(DomainError::from)?;
+        self.repo.lock_domain(&mut tx).await?;
+        let table = self.repo.prefix.table("imports");
+        let path: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT path FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
+        )))
+        .bind(id)
+        .bind(actor.has(Permission::SettingsManage))
+        .bind(actor.id())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(DomainError::from)?
+        .ok_or(DomainError::NotFound)?;
+        let limit = self.upload_limit.min(64_000_000);
+        let object = self.storage.open(Disk::Import, &path).await?;
+        if object.metadata().len > limit {
+            return Err(DomainError::Invalid("The ZIP exceeds the upload limit.").into());
+        }
+        let mut bytes = Vec::new();
+        object
+            .reader(None)
+            .await?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| DomainError::Storage)?;
+        let archive = tokio::task::spawn_blocking(move || ZipExportReader::validate(&bytes, limit))
+            .await
+            .map_err(|_| DomainError::Storage)??;
+        let mut runner = super::zip_run::ZipImportRunner {
+            repo: self.repo,
+            storage: self.storage,
+            config,
+            actor,
+            archive: &archive,
+            images: Vec::new(),
+            attachments: Vec::new(),
+            activities: Vec::new(),
+        };
+        let result = async {
+            let entity = runner.run(&mut tx, parent).await?;
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            self.repo.commit_with_activities(tx, &runner.activities).await?;
+            Ok::<_, DomainError>(entity)
+        }
+        .await;
+        match result {
+            Ok(entity) => {
+                self.storage.delete(Disk::Import, &path).await?;
+                Ok(entity)
+            }
+            Err(error) => {
+                crate::media::ImageService::new(self.repo, self.storage)
+                    .clean_created(&runner.images)
+                    .await;
+                for path in &runner.attachments {
+                    if let Err(cleanup) = self.storage.delete(Disk::Attachment, path).await {
+                        log::warn!("Failed to clean up newly created attachment object: {cleanup}");
+                    }
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Deletes a visible pending ZIP and its private stored object.
+    pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
+        ensure_import(actor)?;
+        let table = self.repo.prefix.table("imports");
+        let mut tx = self.repo.pool.begin().await?;
+        let path: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT path FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
+        )))
+        .bind(id)
+        .bind(actor.has(Permission::SettingsManage))
+        .bind(actor.id())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DomainError::NotFound)?;
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        self.storage.delete(Disk::Import, &path).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+fn ensure_import(actor: &UserContext) -> DomainResult<()> {
+    if actor.has(Permission::ContentImport) {
+        Ok(())
+    } else {
+        Err(DomainError::Forbidden)
+    }
+}

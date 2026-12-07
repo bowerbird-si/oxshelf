@@ -407,6 +407,46 @@ impl<'a> ImageService<'a> {
         }
     }
 
+    pub(crate) async fn create_imported_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        page: u64,
+        kind: PageImageKind,
+        (name, extension, data): (&str, &str, Vec<u8>),
+        created: &mut Vec<String>,
+    ) -> DomainResult<(u32, String)> {
+        let name = display_name(name, 1)?;
+        if matches!(kind, PageImageKind::Drawio) && extension != "png" {
+            return Err(DomainError::Invalid("drawings must be PNG images"));
+        }
+        let processed = raster::process(data, extension, self.image_limit(kind.name())).await?;
+        let folder = upload_folder(&format!("/uploads/images/{}", kind.name()), false);
+        let path = format!("{folder}/{}.{extension}", nonce(24));
+        let url = self.disks.url(Disk::Image, &path)?;
+        if url.chars().count() > 191 {
+            return Err(DomainError::Invalid(
+                "image URL is too long for the BookStack schema",
+            ));
+        }
+        self.create_files(db, &path, processed, created).await?;
+        let table = self.repo.prefix.table("images");
+        let inserted = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+        )))
+        .bind(name)
+        .bind(&path)
+        .bind(&url)
+        .bind(kind.name())
+        .bind(page)
+        .bind(actor.id())
+        .bind(actor.id())
+        .execute(db)
+        .await?;
+        Ok((inserted.last_insert_id() as u32, url))
+    }
+
     async fn check_page_on(
         &self,
         db: &mut MySqlConnection,

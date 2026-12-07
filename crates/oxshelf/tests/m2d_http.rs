@@ -301,7 +301,7 @@ async fn copy_convert_and_diff_use_canonical_mounted_routes() -> Result {
         let diff_path = format!("/books/handbook/page/start/revisions/{revision}/changes");
         let diff = browser.get(&diff_path).await?;
         diff.status(StatusCode::OK);
-        assert!(diff.text()?.contains("class=\"diffdel\">old ") && diff.text()?.contains("class=\"diffins\""));
+        assert!(diff.text()?.contains("<del class=\"diff") && diff.text()?.contains("<ins class=\"diff"));
         assert!(!diff.text()?.contains("<script>literal"));
         let invalid = format!("/books/handbook/page/direct/revisions/{revision}/changes");
         browser.get(&invalid).await?.status(StatusCode::NOT_FOUND);

@@ -45,6 +45,7 @@ pub(crate) enum Disk {
     Image,
     SystemImage,
     Attachment,
+    Import,
 }
 
 impl MediaStorage {
@@ -115,6 +116,7 @@ impl MediaStorage {
     pub(super) fn mode(&self, disk: Disk) -> StorageMode {
         match disk {
             Disk::Attachment => self.attachment,
+            Disk::Import => StorageMode::LocalSecure,
             Disk::SystemImage
                 if matches!(
                     self.image,
@@ -193,7 +195,7 @@ impl MediaStorage {
         self.write(disk, path, data, len, mime, false).await.map(|_| ())
     }
 
-    pub(super) async fn write<R>(
+    pub(crate) async fn write<R>(
         &self,
         disk: Disk,
         path: &str,
@@ -302,6 +304,7 @@ pub(super) fn key(disk: Disk, path: &str) -> DomainResult<&str> {
     let prefix = match disk {
         Disk::Image | Disk::SystemImage => "uploads/images/",
         Disk::Attachment => "uploads/files/",
+        Disk::Import => "uploads/files/imports/",
     };
     if !path.starts_with(prefix)
         || path.len() > 1024

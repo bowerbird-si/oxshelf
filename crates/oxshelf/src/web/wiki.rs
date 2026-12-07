@@ -1661,9 +1661,12 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
                 .ok_or_else(missing)?;
             let diff = if tail.len() == 2 {
                 let previous = repo.previous_revision(req.actor()?, id, row.id).await?;
-                json!(oxshelf_core::revisions::revision_diff(
-                    previous.as_ref().map_or("", |row| row.html.as_str()),
-                    &row.html
+                let before = previous.as_ref().map_or("", |row| row.html.as_str());
+                let diff = oxshelf_core::revisions::revision_diff(before, &row.html);
+                let options = ContentOptions::from_config(&req.app.config);
+                json!(options.prepare(&diff).map_or_else(
+                    |_| oxshelf_core::revisions::revision_diff_preview(before, &row.html),
+                    |(_, html)| html
                 ))
             } else {
                 Value::Null

@@ -12,6 +12,7 @@ homepage = "https://oss.bowerbird.si/oxshelf/"
 authors = ["Bowerbird SI"]
 
 [workspace.dependencies]
+laravel-rust-htmldiff = "0.1"
 axum = "0.8"
 dotenvy = "0.15"
 laravel-rust = { version = "0.2", default-features = false }

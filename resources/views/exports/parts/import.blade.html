@@ -1,0 +1,11 @@
+<div class="item-list-row flex-container-row items-center justify-space-between wrap">
+    <div class="px-m py-s">
+        <a href="{{ url(context('app_url'), '/import/' + php::strval(import.id)) }}" class="text-{{ import.type }}">
+            @icon(import.type) {{ import.name }}
+        </a>
+    </div>
+    <div class="px-m py-s flex-container-row gap-m items-center text-muted">
+        <span>{{ import.size }} B</span>
+        <time datetime="{{ import.created_at }}">{{ import.created_at }}</time>
+    </div>
+</div>
