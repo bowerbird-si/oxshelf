@@ -227,10 +227,8 @@ fn is_public(ip: IpAddr) -> bool {
                 | [203, 0, 113, _]
         ),
         IpAddr::V6(ip) => {
-            if let Some(ip) = ip.to_ipv4_mapped() {
-                return is_public(ip.into());
-            }
             // Only globally scoped unicast, minus documentation and transition ranges.
+            // Rejects the entire ::ffff:0:0/96 IPv4-mapped block unconditionally (RFC 6890).
             let parts = ip.segments();
             matches!(parts[0], 0x2000..=0x3fff)
                 && !matches!(
@@ -301,11 +299,10 @@ mod tests {
             "2001:db9::",
             "2003::",
             "3fff:1000::",
-            "::ffff:93.184.216.34",
         ] {
             assert!(is_public(addr.parse()?), "{addr}");
         }
-        for addr in ["1fff:ffff::", "4000::", "::93.184.216.34"] {
+        for addr in ["1fff:ffff::", "4000::", "::93.184.216.34", "::ffff:93.184.216.34"] {
             assert!(!is_public(addr.parse()?), "{addr}");
         }
         Ok(())
