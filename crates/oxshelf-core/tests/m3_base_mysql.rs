@@ -198,6 +198,8 @@ async fn api_token_crud_masks_secrets_and_notifies_after_commit() -> Result {
                 .map_err(|_| "listener probe poisoned")?
                 .as_slice(),
             [
+                (ActivityType::USER_CREATE, true),
+                (ActivityType::USER_CREATE, true),
                 (ActivityType::API_TOKEN_CREATE, true),
                 (ActivityType::API_TOKEN_UPDATE, true),
                 (ActivityType::API_TOKEN_DELETE, true),
