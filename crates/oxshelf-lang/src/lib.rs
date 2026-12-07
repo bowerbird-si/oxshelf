@@ -27,11 +27,11 @@ pub trait Translator: Send + Sync {
     fn plural(&self, key: &str, count: Number, values: &[(&str, &str)], locale: Option<&str>) -> String;
 }
 
-/// Read-once default and optional theme dictionaries.
+/// Read-once base and ordered override dictionaries.
 #[derive(Clone, Debug)]
 pub struct Catalogs {
     default: JsonTranslator,
-    theme: Option<JsonTranslator>,
+    overrides: Vec<JsonTranslator>,
 }
 
 impl Catalogs {
@@ -44,16 +44,36 @@ impl Catalogs {
         theme: Option<&Path>,
         locale: &str,
     ) -> oxblade::error::Result<Self> {
+        Self::load_layered(default, theme, locale)
+    }
+
+    /// Loads overrides from lowest to highest precedence (modules in folder order, then theme).
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// let catalogs = oxshelf_lang::Catalogs::load_layered(
+    ///     "lang", [Path::new("themes/example/modules/one/lang"), Path::new("themes/example/lang")], "en",
+    /// )?;
+    /// # Ok::<(), oxblade::error::Error>(())
+    /// ```
+    pub fn load_layered<'a>(
+        default: impl AsRef<Path>,
+        overrides: impl IntoIterator<Item = &'a Path>,
+        locale: &str,
+    ) -> oxblade::error::Result<Self> {
         Ok(Self {
             default: JsonTranslator::load(default, locale)?,
-            theme: theme.map(|path| JsonTranslator::load(path, locale)).transpose()?,
+            overrides: overrides
+                .into_iter()
+                .map(|path| JsonTranslator::load(path, locale))
+                .collect::<Result<_, _>>()?,
         })
     }
 
     fn find<'a>(&'a self, key: &str, locale: Option<&'a str>) -> Option<(&'a JsonTranslator, &'a str)> {
         let mut name = locale.filter(|s| !s.is_empty()).unwrap_or(self.default.locale());
         loop {
-            for dictionary in self.theme.iter().chain([&self.default]) {
+            for dictionary in self.overrides.iter().rev().chain([&self.default]) {
                 if dictionary.contains_line(key, Some(name)) {
                     return Some((dictionary, name));
                 }
@@ -190,6 +210,49 @@ mod tests {
         );
         assert_eq!(lang.translate("missing", &[], None), "missing");
         assert!(BladeTranslator::get_for_template(&lang, "common.save", &[], None, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_layers_merge_per_locale_in_bookstack_order() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let base = fixture.path().join("base");
+        let a = fixture.path().join("a");
+        let z = fixture.path().join("z");
+        let theme = fixture.path().join("theme");
+        for (path, locale, lines) in [
+            (
+                &base,
+                "fr",
+                r#"{"base_only":"base","collision":"base","modules":"base","localized":"French"}"#,
+            ),
+            (
+                &a,
+                "fr",
+                r#"{"collision":"first","modules":"first","first_only":"first"}"#,
+            ),
+            (&z, "fr", r#"{"collision":"last","modules":"last"}"#),
+            (&theme, "fr", r#"{"collision":"theme"}"#),
+            (
+                &theme,
+                "en",
+                r#"{"base_only":"English override","fallback":"English fallback"}"#,
+            ),
+        ] {
+            fs::create_dir_all(path.join(locale))?;
+            fs::write(path.join(locale).join("common.json"), lines)?;
+        }
+        let lang = Catalogs::load_layered(base, [a.as_path(), z.as_path(), theme.as_path()], "fr")?;
+        for (key, value) in [
+            ("base_only", "base"),
+            ("collision", "theme"),
+            ("modules", "last"),
+            ("first_only", "first"),
+            ("localized", "French"),
+            ("fallback", "English fallback"),
+        ] {
+            assert_eq!(lang.translate(&format!("common.{key}"), &[], None), value);
+        }
         Ok(())
     }
 

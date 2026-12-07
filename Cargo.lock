@@ -3129,6 +3129,7 @@ dependencies = [
  "oxblade-icons",
  "oxshelf-lang",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

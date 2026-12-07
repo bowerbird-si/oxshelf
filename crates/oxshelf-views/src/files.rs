@@ -164,6 +164,84 @@ pub fn resolve_public_asset(public_root: impl AsRef<Path>, rel_path: &str) -> io
     })
 }
 
+/// Opens the first matching asset from theme-first, folder-ordered module public roots.
+/// Unknown extensions are served as binary data, never as an HTML document.
+///
+/// ```
+/// use std::path::Path;
+/// assert!(oxshelf_views::resolve_theme_asset([Path::new("themes/custom/public")], "../secret.js").is_err());
+/// ```
+pub fn resolve_theme_asset<'a>(
+    public_roots: impl IntoIterator<Item = &'a Path>,
+    path: &str,
+) -> io::Result<PublicAsset> {
+    let content_type = theme_asset_mime(path);
+    for root in public_roots {
+        match confined_file(root, path) {
+            Ok(file) => return Ok(PublicAsset { file, content_type }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+fn theme_asset_mime(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("css") => "text/css",
+        Some("js" | "mjs") => "text/javascript",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("txt" | "html" | "htm") => "text/plain",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("apng") => "image/apng",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("jpeg" | "jpg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("heic") => "image/heic",
+        Some("ico") => "image/vnd.microsoft.icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("ttf") => "font/ttf",
+        Some("eot") => "application/vnd.ms-fontobject",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn theme_mime_only_grants_intended_browser_types() {
+        for (file, mime) in [
+            ("style.CSS", "text/css"),
+            ("theme.js", "text/javascript"),
+            ("theme.mjs", "text/javascript"),
+            ("data.json", "application/json"),
+            ("image.svg", "image/svg+xml"),
+            ("photo.jpg", "image/jpeg"),
+            ("image.webp", "image/webp"),
+            ("font.woff", "font/woff"),
+            ("font.woff2", "font/woff2"),
+            ("font.ttf", "font/ttf"),
+            ("font.eot", "application/vnd.ms-fontobject"),
+            ("document.html", "text/plain"),
+            ("template.php", "application/octet-stream"),
+        ] {
+            assert_eq!(theme_asset_mime(file), mime);
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

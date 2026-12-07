@@ -1,6 +1,12 @@
 //! Shared theme discovery and web/export custom head preparation.
 
+mod block_content;
+pub use block_content::{PageHeading, ViewBlockActivity, ViewBlockContent, page_headings};
+mod blocks;
+pub use blocks::{ViewBlockManager, ViewBlockPreferences};
 mod modules;
+mod preflight;
+pub use preflight::{ThemeDiagnostic, ThemePreflight};
 
 pub use modules::{ThemeModule, ThemeModuleError, ThemeModuleManager};
 
@@ -152,6 +158,34 @@ fn is_active_url(value: &str) -> bool {
             .iter()
             .any(|bad| scheme.eq_ignore_ascii_case(bad))
     })
+}
+
+/// Resolves an optional, single-component `APP_THEME` name beneath the deployment root.
+///
+/// ```
+/// use std::path::Path;
+/// use oxshelf_core::theming::active_theme_path;
+/// assert_eq!(active_theme_path(Path::new("."), Some("custom"))?, Some("./themes/custom".into()));
+/// assert!(active_theme_path(Path::new("."), Some("../elsewhere")).is_err());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn active_theme_path(
+    root: &std::path::Path,
+    name: Option<&str>,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid theme name",
+        ));
+    }
+    Ok(Some(root.join("themes").join(name)))
 }
 
 #[cfg(test)]

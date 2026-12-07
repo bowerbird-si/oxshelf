@@ -1,14 +1,15 @@
 use super::*;
 use EntityType::{Book, Chapter, Page as PageKind, Shelf};
 use oxshelf_core::{
-    collaboration::sort_columns,
+    collaboration::{Favourites, sort_columns},
     editors::Editor,
     entities::{ContainerInput, CopyInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
     models::{ContainerData, Entity, EntityKey, EntityType, Page},
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
     references::{PageIncludeParser, ReferenceStore, ReferenceUpdater},
     revisions::{PageInput, RevisionMeta, SavedDraft},
-    search::SearchRunner,
+    search::{SearchOptions, SearchRunner},
+    theming::{ViewBlockContent, page_headings},
     trash::TrashCan,
 };
 
@@ -289,6 +290,7 @@ async fn rendered_page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> 
                 .await?
         );
     }
+    data["page_nav"] = json!(page_headings(data["html"].as_str().unwrap_or_default()));
     Ok(data)
 }
 
@@ -339,22 +341,43 @@ async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
 
 fn tag_sidebar(prefix: &str, model: &str, entity: &Value) -> Value {
     json!({
+        "id":format!("builtin_{prefix}-show-tags"),
         "view":format!("{prefix}.parts.show-sidebar-section-tags"),
         "data":{(model):entity},
     })
 }
 
-fn sidebar(location: &str, current: &Value, book: &Value, tree: &[Value]) -> Value {
+fn sidebar(req: &WebRequest<'_>, location: &str, current: &Value, book: &Value, tree: &[Value]) -> Value {
     let (prefix, model) = match location {
         "pages-show" => ("pages", "page"),
         "chapters-show" => ("chapters", "chapter"),
         _ => ("books", "book"),
     };
+    let mut left = vec![tag_sidebar(prefix, model, current)];
+    match location {
+        "pages-show" => {
+            left.push(json!({"id":"builtin_pages-show-attachments","view":"pages.parts.show-sidebar-section-attachments","data":{"page":current}}));
+            left.push(json!({"id":"builtin_pages-show-page-nav","view":"pages.parts.show-sidebar-section-page-nav","data":{"page_nav":current["page_nav"]}}));
+        }
+        "books-show" | "chapters-show" => {
+            left.push(json!({"id":format!("builtin_{location}-search-form"),"view":"entities.search-form","data":{"label":super::m4c_themes::translate(req, if location == "books-show" { "entities.books_search_this" } else { "entities.chapters_search_this" })}}));
+        }
+        _ => {}
+    }
+    let book_tree =
+        json!({"view":"entities.book-tree","data":{"current":current,"book":book,"book_tree":tree}});
+    if location != "books-show" {
+        let mut book_tree = book_tree;
+        book_tree["id"] = json!(format!("builtin_{location}-book-tree"));
+        left.push(book_tree);
+    } else {
+        // OxShelf exposes the book tree on books as well; it is not a configurable BookStack block here.
+        left.push(book_tree);
+    }
     json!({
-        format!("{location}:left"): [{"view":"entities.book-tree", "data":{"current":current, "book":book, "book_tree":tree}}],
+        format!("{location}:left"): left,
         format!("{location}:right"): [
-            {"view":format!("{prefix}.parts.show-sidebar-section-actions"), "data":{"watch_options":current["watch_options"]}},
-            tag_sidebar(prefix, model, current),
+            {"id":format!("builtin_{location}-actions"),"view":format!("{prefix}.parts.show-sidebar-section-actions"), "data":{"watch_options":current["watch_options"]}},
         ]
     })
 }
@@ -368,6 +391,7 @@ fn add_reference_details(data: &mut Value, kind: EntityType, count: i64) {
         details["book"] = data["book"].clone();
     }
     let block = json!({
+        "id":format!("builtin_{}-show-details", bucket(kind)),
         "view":format!("{}.parts.show-sidebar-section-details", bucket(kind)),
         "data":details,
     });
@@ -551,21 +575,100 @@ async fn available_books(req: &WebRequest<'_>, attached: &[Value]) -> Result<Vec
         .collect())
 }
 
+async fn activity_block(req: &WebRequest<'_>, scope: Option<EntityKey>) -> Result<Vec<Value>> {
+    let repo = &req.app.repo;
+    let rows = ViewBlockContent::new(repo, req.actor()?).activity(scope).await?;
+    let mut authors = std::collections::BTreeMap::new();
+    let mut activity = Vec::new();
+    for row in rows {
+        let user = if let Some(id) = row.author_id {
+            if let std::collections::btree_map::Entry::Vacant(entry) = authors.entry(id) {
+                entry.insert(repo.user(id).await?.as_ref().map(super::admin::profile_view));
+            }
+            authors.get(&id).and_then(Option::as_ref)
+        } else {
+            None
+        };
+        let row = row.event;
+        activity.push(json!({
+            "user":user, "loggable":meta_view(&row.target), "event":row.event,
+            "created_at_absolute":row.happened_at.map(|time|time.to_string()),
+            "created_at_relative":row.happened_at.map(|time|time.date().to_string()),
+        }));
+    }
+    Ok(activity)
+}
+
+async fn home_blocks(req: &WebRequest<'_>, is_default: bool) -> Result<Value> {
+    let (location, prefix) = if is_default {
+        ("home-default", "default-card")
+    } else {
+        ("home-non-default", "configured-section")
+    };
+    let repo = &req.app.repo;
+    let actor = req.actor()?;
+    let content = ViewBlockContent::new(repo, actor);
+    let recents = if actor.is_guest() {
+        repo.visible_entities_page(actor, Book, (ListingSort::Created, true), 10, 0)
+            .await?
+    } else {
+        content.recently_viewed(None, 10).await?
+    };
+    let favourites = if actor.is_guest() {
+        Vec::new()
+    } else {
+        Favourites::new(repo).list(actor, 0).await?
+    };
+    let updated = repo
+        .visible_entities_page(actor, PageKind, (ListingSort::Updated, true), 10, 0)
+        .await?;
+    Ok(json!({
+        format!("{location}:left"): [
+            {"id":"builtin_home-recent-drafts","view":format!("home.parts.{prefix}-recent-drafts"),
+            "data":{"draft_pages":content.recent_drafts().await?.iter().map(meta_view).collect::<Vec<_>>()}},
+            {"id":"builtin_home-top-favourites","view":format!("home.parts.{prefix}-top-favourites"),
+            "data":{"favourites":favourites.iter().take(6).map(meta_view).collect::<Vec<_>>()}},
+            {"id":"builtin_home-recently-viewed-or-recent-books","view":format!("home.parts.{prefix}-recently-viewed-or-recent-books"),
+            "data":{"recents":recents.iter().map(meta_view).collect::<Vec<_>>()}},
+            {"id":"builtin_home-recently-updated-pages","view":format!("home.parts.{prefix}-recently-updated-pages"),
+            "data":{"recently_updated_pages":updated.iter().map(meta_view).collect::<Vec<_>>()}},
+            {"id":"builtin_home-recent-activity","view":format!("home.parts.{prefix}-recent-activity"),
+            "data":{"activity":activity_block(req,None).await?}},
+        ],
+        format!("{location}:right"): if is_default { vec![] } else { vec![
+            json!({"id":"builtin_home-actions","view":"home.parts.configured-section-actions"}),
+        ] },
+    }))
+}
+
 async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
     match req.ctx.settings.get("app-homepage-type").and_then(Value::as_str) {
         Some("books") => index(req, Book, true).await,
         Some("bookshelves") => index(req, Shelf, true).await,
         Some("page") => {
-            let id = req.ctx.settings.get("app-homepage")
-                .and_then(|value|value.as_u64().or_else(||value.as_str()?.split(':').next()?.parse().ok()))
+            let id = req
+                .ctx
+                .settings
+                .get("app-homepage")
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .or_else(|| value.as_str()?.split(':').next()?.parse().ok())
+                })
                 .ok_or_else(missing)?;
-            let page = req.app.repo.visible_page(req.actor()?,id).await?.filter(|page|!page.draft).ok_or_else(missing)?;
-            req.render("home.specific-page",json!({"custom_homepage":rendered_page_data(req,&page).await?,"home_view":"page"}))
+            let page = req
+                .app
+                .repo
+                .visible_page(req.actor()?, id)
+                .await?
+                .filter(|page| !page.draft)
+                .ok_or_else(missing)?;
+            req.render("home.specific-page",json!({"custom_homepage":rendered_page_data(req,&page).await?,"home_view":"page","view_blocks":home_blocks(req,false).await?}))
         }
-        _ => req.render("home.default", json!({"view_blocks":{"home-default:center":[
-            {"view":"home.parts.default-card-recently-viewed-or-recent-books","data":{"recents":listed(req, Book).await?.0}},
-            {"view":"home.parts.default-card-recently-updated-pages","data":{"recently_updated_pages":listed(req, PageKind).await?.0}}
-        ]}})),
+        _ => req.render(
+            "home.default",
+            json!({"view_blocks":home_blocks(req,true).await?}),
+        ),
     }
 }
 
@@ -583,13 +686,39 @@ async fn index(req: &WebRequest<'_>, kind: EntityType, home: bool) -> Result<Res
         })
         .unwrap_or("list");
     let (values, pager) = listed(req, kind).await?;
+    let view_blocks = if home {
+        home_blocks(req, false).await?
+    } else {
+        let actor = req.actor()?;
+        let repo = &req.app.repo;
+        let recents = ViewBlockContent::new(repo, actor)
+            .recently_viewed(Some(kind), 4)
+            .await?;
+        let new = repo
+            .visible_entities_page(actor, kind, (ListingSort::Created, true), 4, 0)
+            .await?;
+        let popular = SearchRunner::new(repo, actor)
+            .popular(&SearchOptions::parse("", !actor.is_guest()).for_types(&[kind]))
+            .await?;
+        json!({
+            format!("{ty}-index:right"): [{"id":format!("builtin_{ty}-index-actions"),"view":format!("{ty}.parts.index-sidebar-section-actions")}],
+            format!("{ty}-index:left"): [
+                {"id":format!("builtin_{ty}-index-recents"),"view":format!("{ty}.parts.index-sidebar-section-recents"),
+                    "data":{"recents":recents.iter().map(meta_view).collect::<Vec<_>>()}},
+                {"id":format!("builtin_{ty}-index-popular"),"view":format!("{ty}.parts.index-sidebar-section-popular"),
+                    "data":{"popular":popular.results.iter().take(4).map(|row| entity_view(&row.entity, row.book_slug.as_deref().unwrap_or_default(), false)).collect::<Vec<_>>()}},
+                {"id":format!("builtin_{ty}-index-new"),"view":format!("{ty}.parts.index-sidebar-section-new"),
+                    "data":{"new":new.iter().map(meta_view).collect::<Vec<_>>()}},
+            ],
+        })
+    };
     req.render(
         &if home {
             format!("home.{ty}")
         } else {
             format!("{ty}.index")
         },
-        json!({ty:values,format!("{ty}_pagination"):pager,"view":list_view,"list_options":listing_options(req,kind),"home_view":preference_type}),
+        json!({ty:values,format!("{ty}_pagination"):pager,"view":list_view,"list_options":listing_options(req,kind),"home_view":preference_type,"view_blocks":view_blocks}),
     )
 }
 
@@ -765,7 +894,10 @@ async fn show_container(
                 Vec::new()
             };
             json!({"shelf":view,"books":available,"sorted_visible_shelf_books":books,
-                "view_blocks":{"shelves-show:right":[tag_sidebar("shelves", "shelf", &view)]}})
+            "view_blocks":{
+                "shelves-show:left":[tag_sidebar("shelves", "shelf", &view)],
+                "shelves-show:right":[{"id":"builtin_shelves-show-actions","view":"shelves.parts.show-sidebar-section-actions","data":{"shelf":view}}],
+            }})
         }
         Book => {
             let book = repo.visible_book(actor, row.key.id).await?.ok_or_else(missing)?;
@@ -776,7 +908,7 @@ async fn show_container(
             } else {
                 Vec::new()
             };
-            json!({"book":view,"current":view,"book_children":children,"view_blocks":sidebar("books-show",&view,&view,&children)})
+            json!({"book":view,"current":view,"book_children":children,"view_blocks":sidebar(req,"books-show",&view,&view,&children)})
         }
         Chapter => {
             let chapter = repo
@@ -799,7 +931,7 @@ async fn show_container(
                 .and_then(|child| child.get("visible_pages"))
                 .cloned()
                 .unwrap_or(json!([]));
-            json!({"chapter":view,"current":view,"book":book,"pages":pages,"view_blocks":sidebar("chapters-show",&view,&book,&children)})
+            json!({"chapter":view,"current":view,"book":book,"pages":pages,"view_blocks":sidebar(req,"chapters-show",&view,&book,&children)})
         }
         PageKind => return Err(missing()),
     };
@@ -810,6 +942,21 @@ async fn show_container(
     if action.is_empty() {
         let count = ReferenceStore::new(repo).incoming_count(actor, row.key).await?;
         add_reference_details(&mut data, kind, count);
+        if matches!(kind, Shelf | Book) {
+            let blocks = data["view_blocks"][format!("{prefix}-show:left")].as_array_mut();
+            if let Some(blocks) = blocks {
+                blocks.push(json!({"id":format!("builtin_{prefix}-show-activity"),
+                    "view":format!("{prefix}.parts.show-sidebar-section-activity"),
+                    "data":{"activity":activity_block(req,Some(row.key)).await?}}));
+                if kind == Book {
+                    let shelves = ViewBlockContent::new(repo, actor)
+                        .book_shelves(row.key.id)
+                        .await?;
+                    blocks.push(json!({"id":"builtin_books-show-shelves","view":"books.parts.show-sidebar-section-shelves",
+                        "data":{"shelves":shelves.iter().map(meta_view).collect::<Vec<_>>()}}));
+                }
+            }
+        }
     }
     if action.is_empty() && req.method == Method::GET {
         SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
@@ -1350,7 +1497,7 @@ async fn published(
             let mut view = json!({"page":data, "book":book_view, "page_title":row.name,
                 "comment_tree":comment_tree,
                 "watch_options":data["watch_options"],
-                "view_blocks":sidebar("pages-show",&data,&book_view,&tree(req,book).await?)});
+                "view_blocks":sidebar(req,"pages-show",&data,&book_view,&tree(req,book).await?)});
             let count = ReferenceStore::new(repo)
                 .incoming_count(req.actor()?, row.key)
                 .await?;

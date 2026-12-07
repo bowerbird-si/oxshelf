@@ -7,8 +7,11 @@ mod files;
 mod helpers;
 mod icons;
 mod loader;
+mod theme_views;
 
-pub use files::{PublicAsset, resolve_public_asset};
+pub use theme_views::ThemeViews;
+
+pub use files::{PublicAsset, resolve_public_asset, resolve_theme_asset};
 pub use icons::IconRegistry;
 use loader::{ConfinedLoader, EntryKind};
 use oxblade::{
@@ -179,6 +182,7 @@ impl From<oxblade::error::Error> for ViewError {
 pub struct ViewEngine {
     environment: Environment<ConfinedLoader>,
     roots: Vec<PathBuf>,
+    theme_root: Option<PathBuf>,
     english_editor: Map<String, Json>,
     editors: BTreeMap<&'static str, Map<String, Json>>,
     language_options: Json,
@@ -228,50 +232,116 @@ impl ViewEngine {
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```
     pub fn new(root: impl AsRef<Path>, theme: Option<&Path>) -> Result<Self, ViewError> {
+        Self::with_theme_modules(root, theme, &[])
+    }
+
+    /// Loads views, icons and catalogs using enabled module roots in folder order.
+    /// Reads optional `oxshelf-theme.json` at the theme root. Entries target partials
+    /// loaded via `@include`. A missing priority defaults to 50.
+    ///
+    /// ```json
+    /// {
+    ///   "render_before": [
+    ///     {"target_view": "layouts.parts.custom-head", "local_view": "overrides.notice", "priority": 10}
+    ///   ],
+    ///   "render_after": []
+    /// }
+    /// ```
+    ///
+    /// ```no_run
+    /// use std::path::{Path, PathBuf};
+    /// let theme = Path::new("themes/example");
+    /// let modules: Vec<PathBuf> = vec![theme.join("modules/extra")];
+    /// let views = oxshelf_views::ViewEngine::with_theme_modules(".", Some(theme), &modules)?;
+    /// # Ok::<(), oxshelf_views::ViewError>(())
+    /// ```
+    pub fn with_theme_modules(
+        root: impl AsRef<Path>,
+        theme: Option<&Path>,
+        modules: &[PathBuf],
+    ) -> Result<Self, ViewError> {
+        Self::with_theme_views(root, theme, modules, ThemeViews::load(theme)?)
+    }
+
+    /// Builds the renderer with a Rust-configured adjacent-include registry instead of a manifest.
+    ///
+    /// ```no_run
+    /// let views = oxshelf_views::ViewEngine::with_theme_views(".", None, &[], Default::default())?;
+    /// # Ok::<(), oxshelf_views::ViewError>(())
+    /// ```
+    pub fn with_theme_views(
+        root: impl AsRef<Path>,
+        theme: Option<&Path>,
+        modules: &[PathBuf],
+        adjacent: ThemeViews,
+    ) -> Result<Self, ViewError> {
         let root = root.as_ref();
         let base = root.join("resources/views");
-        let theme_dir = |name| theme.map(|root| root.join(name)).filter(|dir| dir.is_dir());
         loader::validate_root(&base)?;
-        let mut roots = vec![base];
-        if let Some(overrides) = theme.map(|path| path.join("views")) {
-            match loader::validate_root(&overrides) {
-                Ok(()) => roots.insert(0, overrides),
+        let mut loader = ConfinedLoader {
+            roots: vec![base],
+            adjacent,
+        };
+        for module in modules {
+            loader.prepend_location(module.join("views"))?;
+        }
+        if let Some(theme) = theme {
+            loader.prepend_location(theme.join("views"))?;
+            loader.prepend_location(theme.to_path_buf())?;
+        }
+        loader.adjacent.validate(|name| {
+            use oxblade::loader::Loader;
+            loader
+                .load(&format!("{}{name}", theme_views::UNWRAPPED))
+                .map(|_| ())
+                .map_err(io::Error::other)
+        })?;
+        let roots = loader.roots.clone();
+        let icon_roots: Vec<_> = theme
+            .into_iter()
+            .chain(modules.iter().map(PathBuf::as_path))
+            .map(|path| path.join("icons"))
+            .collect();
+        let icons = IconRegistry::with_overrides(
+            root.join("resources/icons"),
+            icon_roots.iter().map(PathBuf::as_path),
+        )?;
+        let lang = root.join("lang");
+        let lang_overrides: Vec<_> = modules
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(theme)
+            .map(|path| path.join("lang"))
+            .collect();
+        for path in &lang_overrides {
+            match loader::validate_root(path) {
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        let loader = ConfinedLoader { roots: roots.clone() };
-        let icons = IconRegistry::new(root.join("resources/icons"), theme_dir("icons").as_deref())?;
-        let lang = root.join("lang");
-        let theme_lang = theme_dir("lang");
-        let mut english_editor = read_editor(&lang, "en")?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing English editor catalog"))?;
-        if let Some(theme_lang) = &theme_lang
-            && let Some(overrides) = read_editor(theme_lang, "en")?
-        {
-            english_editor.extend(overrides);
-        }
         let mut editors = BTreeMap::new();
         for &(locale, _) in LocaleManager::locale_map() {
-            if locale == "en" {
-                // English is the phrase catalog and the fallback for every locale.
-                continue;
+            let base = read_editor(&lang, locale)?;
+            if locale == "en" && base.is_none() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "missing English editor catalog").into());
             }
-            let mut messages = read_editor(&lang, locale)?.unwrap_or_default();
-            if let Some(theme_lang) = &theme_lang
-                && let Some(overrides) = read_editor(theme_lang, locale)?
-            {
-                messages.extend(overrides);
+            let mut messages = base.unwrap_or_default();
+            for path in &lang_overrides {
+                if let Some(overrides) = read_editor(path, locale)? {
+                    messages.extend(overrides);
+                }
             }
             editors.insert(locale, messages);
         }
+        let english_editor = editors.remove("en").unwrap_or_default();
         let language_settings: Json = serde_json::from_slice(&fs::read(root.join("lang/en/settings.json"))?)
             .map_err(io::Error::other)?;
         let language_options = language_settings
             .get("language_select")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({"en":"English"}));
-        let catalogs = Catalogs::load(&lang, theme_lang.as_deref(), "en")?;
+        let catalogs = Catalogs::load_layered(&lang, lang_overrides.iter().map(PathBuf::as_path), "en")?;
         let builder = Environment::builder(loader)
             .options(Options {
                 limits: Limits {
@@ -287,6 +357,7 @@ impl ViewEngine {
         Ok(Self {
             environment: helpers::register(builder, icons)?.build(),
             roots,
+            theme_root: theme.map(Path::to_owned),
             english_editor,
             editors,
             language_options,
@@ -388,9 +459,12 @@ impl ViewEngine {
         metadata.insert("locale".into(), Value::Json(&locale_data));
         metadata.insert("editor_translations".into(), Value::Json(&translations));
         metadata.insert("language_options".into(), Value::Json(&self.language_options));
-        Ok(self
-            .environment
-            .render_layers(view, [values(data), metadata], &request, None)?)
+        Ok(self.environment.render_layers(
+            &format!("{}{view}", theme_views::UNWRAPPED),
+            [values(data), metadata],
+            &request,
+            None,
+        )?)
     }
 
     /// Compiles all base and override templates, including base templates shadowed by a theme.
@@ -402,14 +476,20 @@ impl ViewEngine {
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```
     pub fn compile_all(&self) -> Result<usize, ViewError> {
-        fn walk(root: &Path, prefix: &str, errors: &mut Vec<String>) -> io::Result<usize> {
+        fn walk(root: &Path, prefix: &str, theme: bool, errors: &mut Vec<String>) -> io::Result<usize> {
             let mut count = 0;
             let mut directives = DirectiveTable::new();
             directives.register_directive("icon", false);
             for (name, kind) in loader::entries(&root.join(prefix))? {
+                if theme
+                    && prefix.is_empty()
+                    && matches!(name.as_str(), "views" | "modules" | "icons" | "lang" | "public")
+                {
+                    continue;
+                }
                 let relative = format!("{prefix}{name}");
                 match kind {
-                    EntryKind::Directory => count += walk(root, &format!("{relative}/"), errors)?,
+                    EntryKind::Directory => count += walk(root, &format!("{relative}/"), theme, errors)?,
                     EntryKind::Symlink => errors.push(format!(
                         "{}: symlinks are not allowed in view directories",
                         root.join(relative).display()
@@ -436,7 +516,7 @@ impl ViewEngine {
         let mut count = 0;
         let mut errors = Vec::new();
         for root in &self.roots {
-            count += walk(root, "", &mut errors)?;
+            count += walk(root, "", self.theme_root.as_ref() == Some(root), &mut errors)?;
         }
         if !errors.is_empty() {
             errors.sort();

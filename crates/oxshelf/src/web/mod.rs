@@ -6,6 +6,7 @@ mod auth;
 mod input;
 mod m2;
 mod m3c;
+mod m4c_themes;
 mod wiki;
 
 use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
@@ -29,6 +30,7 @@ use oxshelf_core::{
     search::SearchIndex,
     settings::{SettingsRepo, coerce, default_value},
 };
+use oxshelf_lang::LocaleManager;
 use oxshelf_views::{RenderRequestContext, ViewEngine, ViewError, resolve_public_asset};
 use rand::{
     RngExt,
@@ -67,6 +69,7 @@ pub struct WebApp {
     services: Services,
     views: ViewEngine,
     public: PathBuf,
+    theme: m4c_themes::ActiveTheme,
     media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
     locks: [tokio::sync::Mutex<()>; 64],
@@ -96,15 +99,8 @@ impl WebApp {
         services: Services,
         root: &Path,
     ) -> std::result::Result<Self, ViewError> {
-        let theme = config.get("APP_THEME").filter(|name| !name.is_empty());
-        if theme.is_some_and(|name| {
-            !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        }) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid theme name").into());
-        }
-        let theme = theme.map(|name| root.join("themes").join(name));
+        let theme = m4c_themes::ActiveTheme::load(&config, root)?;
+        let views = ViewEngine::with_theme_modules(root, theme.root.as_deref(), &theme.module_roots)?;
         let secure = config.url(&[]).is_ok_and(|url| url.scheme() == "https")
             || config
                 .get("SESSION_SECURE_COOKIE")
@@ -122,16 +118,12 @@ impl WebApp {
         let media_storage = oxshelf_core::media::MediaStorage::new(&config, root)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         let config = Arc::new(config);
-        let theme_lang = theme
-            .as_ref()
-            .map(|theme| theme.join("lang"))
-            .filter(|lang| lang.is_dir());
         let activity_queue = m3c::ActivityQueue {
             wake: Default::default(),
             config: config.clone(),
-            lang: oxshelf_lang::Catalogs::load(
+            lang: oxshelf_lang::Catalogs::load_layered(
                 root.join("lang"),
-                theme_lang.as_deref(),
+                theme.lang_roots().iter().map(PathBuf::as_path),
                 config.get("APP_LANG").unwrap_or("en"),
             )?,
             mail: oxshelf_mail::MailConfig::from_env(|key| config.get(key))
@@ -152,7 +144,8 @@ impl WebApp {
             config,
             activity_queue,
             services,
-            views: ViewEngine::new(root, theme.as_deref())?,
+            views,
+            theme,
             public: root.join("public"),
             secure,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -416,7 +409,8 @@ impl WebRequest<'_> {
         self.actor()?.filter_member()
     }
 
-    fn render(&self, view: &str, data: Value) -> Result<Response> {
+    fn render(&self, view: &str, mut data: Value) -> Result<Response> {
+        m4c_themes::apply_layout(&self.ctx.preferences, &mut data);
         self.app
             .views
             .render(view, data, &self.ctx)
@@ -600,19 +594,42 @@ impl WebRequest<'_> {
                             .insert(key.into(), settings.get_user(actor.id(), key).await?);
                     }
                 }
-                if let Some(locale) = self
-                    .ctx
-                    .preferences
-                    .get("language")
-                    .and_then(Value::as_str)
-                    .filter(|lang| !lang.is_empty())
-                {
-                    self.ctx.locale = locale.into();
-                }
             } else {
                 self.ctx.preferences = self.session.preferences.clone();
             }
         }
+        let default_locale = self.app.config.get("APP_LANG").unwrap_or("en");
+        self.ctx.locale = if self.ctx.user.is_some() {
+            LocaleManager::resolve_for_user(
+                self.ctx.preferences.get("language").and_then(Value::as_str),
+                default_locale,
+            )
+        } else {
+            let accepted = self
+                .headers
+                .get_all(header::ACCEPT_LANGUAGE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect::<Vec<_>>()
+                .join(",");
+            LocaleManager::resolve_for_guest(
+                Some(&accepted),
+                self.app.config.auto_lang_public(),
+                default_locale,
+            )
+        }
+        .to_owned();
+        self.ctx.theme.insert(
+            "head".into(),
+            self.app.theme.head(
+                self.ctx
+                    .settings
+                    .get("app-custom-head")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                &self.ctx.csp_nonce,
+            ),
+        );
         Ok(())
     }
 }
@@ -785,7 +802,11 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         return response;
     }
     let raw_query = parts.uri.query().unwrap_or_default().as_bytes();
-    let mut response = if (parts.method == Method::GET || head)
+    let mut response = if let Some(asset_path) = path.strip_prefix("/theme/") {
+        let mut response = m4c_themes::public_asset(&app.theme, asset_path, &parts.method).await;
+        headers(&mut response, &nonce, false, &app.config);
+        response
+    } else if (parts.method == Method::GET || head)
         && let Some(mut response) = meta(&app, &path, raw_query)
     {
         headers(&mut response, &nonce, false, &app.config);
@@ -852,7 +873,8 @@ async fn dynamic(
     } else if let ["api-tokens", route @ ..] = segments.as_slice() {
         api_tokens_web::disallowed_method(route, &method)
     } else {
-        m3c::disallowed_method(&segments, &method)
+        m4c_themes::disallowed_method(&segments, &method)
+            .or_else(|| m3c::disallowed_method(&segments, &method))
     };
     if let Some(allow) = allow {
         return (
@@ -927,7 +949,6 @@ async fn dynamic(
             .uri
             .path_and_query()
             .map_or_else(|| parts.uri.path().into(), ToString::to_string),
-        locale: app.config.get("APP_LANG").unwrap_or("en").into(),
         session: flash,
         old_input: (if keep_flash {
             session.old.clone()
@@ -1049,6 +1070,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     }
     if let ["api-tokens", path @ ..] = segments {
         return api_tokens_web::dispatch(req, path).await;
+    }
+    if let ["layouts", route @ ..] = segments {
+        return m4c_themes::layout(req, route).await;
     }
     if m3c::allowed(segments).is_some() {
         return m3c::dispatch(req, segments).await;

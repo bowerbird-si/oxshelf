@@ -751,7 +751,7 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
-    fn metadata_from(&self, select: &str, activity: bool) -> QueryBuilder<MySql> {
+    pub(crate) fn metadata_from(&self, select: &str, activity: bool) -> QueryBuilder<MySql> {
         let entities = self.prefix.table("entities");
         let pages = self.prefix.table("entity_page_data");
         let mut query = QueryBuilder::<MySql>::new(format!(

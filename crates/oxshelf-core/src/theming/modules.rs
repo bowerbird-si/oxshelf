@@ -13,11 +13,11 @@ use std::{
     sync::LazyLock,
 };
 
-const DIR_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
@@ -98,42 +98,61 @@ impl ThemeModuleManager {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn load(theme_root: &Path) -> Result<Vec<ThemeModule>, ThemeModuleError> {
-        let modules_path = theme_root.join("modules");
-        let Some(modules) = optional(open_dir(&modules_path)).map_err(io_at(&modules_path))? else {
-            return Ok(Vec::new());
-        };
         let mut loaded = Vec::new();
-        for folder_name in entries(&modules, FileType::Directory).map_err(io_at(&modules_path))? {
-            let folder_path = modules_path.join(&folder_name);
-            let folder = fs::openat(&modules, &folder_name, DIR_FLAGS, Mode::empty())
-                .map_err(|error| io_at(&folder_path)(error.into()))?;
-            let path = folder_path.join(MANIFEST);
-            let Some(contents) = optional(read_file(&folder, OsStr::new(MANIFEST))).map_err(io_at(&path))?
-            else {
-                continue;
-            };
-            let manifest = read_manifest(&path, &contents)?;
-            let head_path = folder_path.join("head");
-            let mut head = Vec::new();
-            if let Some(dir) = optional_head(&folder).map_err(io_at(&head_path))? {
-                for name in entries(&dir, FileType::RegularFile).map_err(io_at(&head_path))? {
-                    if Path::new(&name).extension() == Some(OsStr::new("html"))
-                        && !name.as_bytes().starts_with(b".")
-                    {
-                        head.push(read_file(&dir, &name).map_err(io_at(&head_path.join(&name)))?);
-                    }
-                }
+        visit_modules(theme_root, |_, result| {
+            if let Some(module) = result? {
+                loaded.push(module);
             }
-            loaded.push(ThemeModule {
-                name: manifest.name,
-                description: manifest.description,
-                version: manifest.version,
-                folder_name,
-                head,
-            });
-        }
+            Ok(())
+        })?;
         Ok(loaded)
     }
+}
+
+pub(super) fn visit_modules(
+    theme_root: &Path,
+    mut visit: impl FnMut(&Path, Result<Option<ThemeModule>, ThemeModuleError>) -> Result<(), ThemeModuleError>,
+) -> Result<(), ThemeModuleError> {
+    let modules_path = theme_root.join("modules");
+    let Some(modules) = optional(open_dir(&modules_path)).map_err(io_at(&modules_path))? else {
+        return Ok(());
+    };
+    for name in entries(&modules, FileType::Directory).map_err(io_at(&modules_path))? {
+        let path = modules_path.join(&name);
+        visit(&path, load_module(&modules, &path, name))?;
+    }
+    Ok(())
+}
+
+fn load_module(
+    modules: &OwnedFd,
+    folder_path: &Path,
+    folder_name: OsString,
+) -> Result<Option<ThemeModule>, ThemeModuleError> {
+    let folder = fs::openat(modules, &folder_name, DIR_FLAGS, Mode::empty())
+        .map_err(|error| io_at(folder_path)(error.into()))?;
+    let path = folder_path.join(MANIFEST);
+    let Some(contents) = optional(read_file(&folder, OsStr::new(MANIFEST))).map_err(io_at(&path))? else {
+        return Ok(None);
+    };
+    let manifest = read_manifest(&path, &contents)?;
+    let head_path = folder_path.join("head");
+    let mut head = Vec::new();
+    if let Some(dir) = optional_head(&folder).map_err(io_at(&head_path))? {
+        for name in entries(&dir, FileType::RegularFile).map_err(io_at(&head_path))? {
+            if Path::new(&name).extension() == Some(OsStr::new("html")) && !name.as_bytes().starts_with(b".")
+            {
+                head.push(read_file(&dir, &name).map_err(io_at(&head_path.join(&name)))?);
+            }
+        }
+    }
+    Ok(Some(ThemeModule {
+        name: manifest.name,
+        description: manifest.description,
+        version: manifest.version,
+        folder_name,
+        head,
+    }))
 }
 
 fn read_manifest(path: &Path, contents: &str) -> Result<Manifest, ThemeModuleError> {
@@ -179,7 +198,7 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+pub(super) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     let mut fd = fs::openat(
         fs::CWD,
         if path.is_absolute() { "/" } else { "." },

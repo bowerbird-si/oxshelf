@@ -766,3 +766,177 @@ fn editor_translations_use_english_phrases_and_current_request_catalog()
     assert_eq!(en["Insert callout"], "Insert callout");
     Ok(())
 }
+
+#[test]
+fn renders_all_pinned_locales_and_editor_phrases() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_lang::{Catalogs, LocaleManager, Translator};
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::{Value, json};
+    use std::{collections::BTreeSet, fs};
+
+    let lang = root().join("lang");
+    let catalogs = Catalogs::load(&lang, None, "en")?;
+    let engine = ViewEngine::new(root(), None)?;
+    let directories: BTreeSet<_> = fs::read_dir(&lang)?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry
+                .file_type()
+                .ok()?
+                .is_dir()
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    let pinned: BTreeSet<_> = LocaleManager::locale_map()
+        .iter()
+        .map(|(locale, _)| (*locale).to_owned())
+        .collect();
+    assert_eq!(directories, pinned);
+    assert_eq!(pinned.len(), 53);
+    let english: Value = serde_json::from_slice(&fs::read(lang.join("en/editor.json"))?)?;
+    let english = english.as_object().ok_or("English editor must be a catalog")?;
+    let mut rtl = BTreeSet::new();
+    for &(locale, iso) in LocaleManager::locale_map() {
+        // The pinned catalog calls this key "homepage", not "home".
+        for key in ["common.homepage", "entities.books", "editor.save", "editor.undo"] {
+            let translated = catalogs.translate(key, &[], Some(locale));
+            assert_ne!(translated, key, "{locale}: {key}");
+            assert!(!translated.is_empty(), "{locale}: {key}");
+        }
+        let req = RenderRequestContext {
+            locale: locale.into(),
+            ..Default::default()
+        };
+        let html = engine.render(
+            "auth.login",
+            json!({"auth_method":"standard","social_drivers":{}}),
+            &req,
+        )?;
+        assert!(
+            html.contains(&format!("lang=\"{}\"", iso.replace('_', "-"))),
+            "{locale}"
+        );
+        if html.contains("dir=\"rtl\"") {
+            rtl.insert(locale);
+        } else {
+            assert!(html.contains("dir=\"ltr\""), "{locale}");
+        }
+        let html = engine.render("form.editor-translations", json!({}), &req)?;
+        let line = html
+            .split_once("window.editor_translations = ")
+            .ok_or("missing JS editor map")?
+            .1;
+        let actual: Value = serde_json::from_str(line.split_once(";\n").ok_or("missing JS terminator")?.0)?;
+        let local: Value = serde_json::from_slice(&fs::read(lang.join(locale).join("editor.json"))?)?;
+        let expected = english
+            .iter()
+            .filter_map(|(key, phrase)| {
+                Some((
+                    phrase.as_str()?.to_owned(),
+                    local
+                        .get(key)
+                        .filter(|line| line.is_string())
+                        .unwrap_or(phrase)
+                        .clone(),
+                ))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        assert_eq!(actual, Value::Object(expected), "{locale}");
+    }
+    assert_eq!(rtl, BTreeSet::from(["ar", "fa", "he"]));
+    Ok(())
+}
+
+#[test]
+fn theme_resource_collisions_and_adjacent_view_priority() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::{ThemeViews, resolve_theme_asset};
+    use serde_json::json;
+    use std::{fs, io::Read};
+
+    let theme = tempfile::tempdir()?;
+    let theme = theme.path();
+    let paths = [theme.join("modules/a"), theme.join("modules/z")];
+    let write = |path: &Path, text: &str| -> std::io::Result<()> {
+        fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        fs::write(path, text)
+    };
+    for (index, module) in paths.iter().enumerate() {
+        for name in ["module", "compat", "top"] {
+            write(
+                &module.join(format!("views/{name}.blade.html")),
+                &format!("module-{index}"),
+            )?;
+        }
+        for name in ["book", "page"] {
+            write(
+                &module.join(format!("icons/{name}.svg")),
+                &format!(r#"<svg viewBox="0 0 1{index} 11"><path d="M1 1"/></svg>"#),
+            )?;
+        }
+        for name in ["one.js", "two.js"] {
+            write(&module.join(format!("public/{name}")), &format!("module-{index}"))?;
+        }
+    }
+    write(&theme.join("views/compat.blade.html"), "compat")?;
+    write(&theme.join("views/top.blade.html"), "compat-loser")?;
+    write(&theme.join("top.blade.html"), "top")?;
+    write(
+        &theme.join("icons/book.svg"),
+        r#"<svg viewBox="0 0 42 42"><path d="M1 1"/></svg>"#,
+    )?;
+    write(&theme.join("public/two.js"), "top")?;
+    write(
+        &theme.join("host.blade.html"),
+        "@include('target', { foo: 'shared' }) @icon('book') @icon('page') @icon('chapter')",
+    )?;
+    write(&theme.join("target.blade.html"), "T{{ foo }}")?;
+    for name in ["a", "b", "c", "d"] {
+        write(
+            &theme.join(format!("{name}.blade.html")),
+            &format!("{name}{{{{ foo }}}}"),
+        )?;
+    }
+    let mut adjacent = ThemeViews::default();
+    adjacent.render_before("target", "b", 50)?;
+    adjacent.render_before("target", "a", -1)?;
+    adjacent.render_after("target", "d", 50)?;
+    adjacent.render_after("target", "c", 30)?;
+    let engine = ViewEngine::with_theme_views(root(), Some(theme), &paths, adjacent)?;
+    for (name, expected) in [("module", "module-1"), ("compat", "compat"), ("top", "top")] {
+        assert_eq!(engine.render(name, json!({}), &Default::default())?, expected);
+    }
+    assert_eq!(
+        engine.render("target", json!({"foo":"direct"}), &Default::default())?,
+        "Tdirect"
+    );
+    let html = engine.render("host", json!({}), &Default::default())?;
+    for (before, after) in [
+        ("ashared", "bshared"),
+        ("bshared", "Tshared"),
+        ("Tshared", "cshared"),
+        ("cshared", "dshared"),
+    ] {
+        assert!(
+            html.find(before)
+                .zip(html.find(after))
+                .is_some_and(|(a, b)| a < b),
+            "{html}"
+        );
+    }
+    assert!(
+        html.contains("0 0 42 42") && html.contains("0 0 10 11") && html.contains("data-icon=\"chapter\"")
+    );
+    assert!(!html.contains("0 0 11 11"));
+    let roots = [
+        theme.join("public"),
+        paths[0].join("public"),
+        paths[1].join("public"),
+    ];
+    for (path, expected) in [("one.js", "module-0"), ("two.js", "top")] {
+        let mut asset = resolve_theme_asset(roots.iter().map(|p| p.as_path()), path)?;
+        let mut contents = String::new();
+        asset.file.read_to_string(&mut contents)?;
+        assert_eq!(contents, expected);
+    }
+    Ok(())
+}

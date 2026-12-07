@@ -1,4 +1,4 @@
-use crate::files::confined_file;
+use crate::{ThemeViews, files::confined_file, theme_views::UNWRAPPED};
 use oxblade::{
     error::{Error, ErrorKind, Result},
     loader::{Loader, Source, missing_view},
@@ -11,6 +11,7 @@ use std::{
 pub(crate) struct ConfinedLoader {
     // In lookup order, with the theme ahead of the base.
     pub(crate) roots: Vec<PathBuf>,
+    pub(crate) adjacent: ThemeViews,
 }
 
 fn segment(name: &str) -> bool {
@@ -20,7 +21,26 @@ fn segment(name: &str) -> bool {
             .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
+pub(crate) fn valid_view(name: &str) -> bool {
+    let (namespace, logical) = split_view(name);
+    logical.split('.').all(segment) && namespace.is_none_or(segment)
+}
+
+fn split_view(name: &str) -> (Option<&str>, &str) {
+    name.split_once("::")
+        .map_or((None, name), |(ns, view)| (Some(ns), view))
+}
+
 impl ConfinedLoader {
+    pub(crate) fn prepend_location(&mut self, root: PathBuf) -> io::Result<()> {
+        match validate_root(&root) {
+            Ok(()) => self.roots.insert(0, root),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     pub(crate) fn read(root: &Path, relative: &str) -> io::Result<Source> {
         let mut text = String::new();
         confined_file(root, relative)?.read_to_string(&mut text)?;
@@ -34,10 +54,10 @@ impl Loader for ConfinedLoader {
     }
 
     fn find(&self, name: &str) -> Result<Option<Source>> {
-        let (namespace, logical) = name
-            .split_once("::")
-            .map_or((None, name), |(ns, view)| (Some(ns), view));
-        if !logical.split('.').all(segment) || namespace.is_some_and(|ns| !segment(ns)) {
+        let original = name.strip_prefix(UNWRAPPED);
+        let name = original.unwrap_or(name);
+        let (namespace, logical) = split_view(name);
+        if !valid_view(name) {
             return Err(Error::new(ErrorKind::Load, "invalid view name", None));
         }
         let relative = format!("{}.blade.html", logical.replace('.', "/"));
@@ -47,7 +67,15 @@ impl Loader for ConfinedLoader {
         };
         for root in &self.roots {
             match Self::read(root, &relative) {
-                Ok(source) => return Ok(Some(source)),
+                Ok(source) => {
+                    let source = if original.is_none() && self.adjacent.has(name) {
+                        Source::new(format!("adjacent:{name}"), self.adjacent.wrap(name))
+                    } else {
+                        source
+                    };
+                    return Ok(Some(source));
+                }
+
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     // A broken override (including any symlink) must not fall through.

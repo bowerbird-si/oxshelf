@@ -26,10 +26,17 @@ impl IconRegistry {
     /// # Ok::<(), oxblade_icons::Error>(())
     /// ```
     pub fn new(base: impl AsRef<Path>, theme: Option<&Path>) -> Result<Self, Error> {
-        let roots: Vec<PathBuf> = theme
+        Self::with_overrides(base, theme)
+    }
+
+    pub(crate) fn with_overrides<'a>(
+        base: impl AsRef<Path>,
+        overrides: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Self, Error> {
+        let roots: Vec<PathBuf> = overrides
             .into_iter()
-            .chain([base.as_ref()])
             .map(Path::to_owned)
+            .chain([base.as_ref().to_owned()])
             .collect();
         let set = IconSet::from_lookup("default", "", move |key| {
             let path = format!("{key}.svg");

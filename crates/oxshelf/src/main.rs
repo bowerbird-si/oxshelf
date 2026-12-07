@@ -2,16 +2,31 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod theme_migrate;
+
 use oxshelf_core::config::OxShelfConfig;
 use std::{io, path::Path};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if let [command, rest @ ..] = arguments.as_slice()
+        && command == "theme-migrate"
+    {
+        if !theme_migrate::run(rest, io::stdout().lock())? {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let command = match arguments.as_slice() {
         [] => "serve",
         [command] if matches!(command.as_str(), "migrate" | "serve" | "reindex-search") => command,
-        _ => return Err(io::Error::other("usage: oxshelf [serve|migrate|reindex-search]").into()),
+        _ => {
+            return Err(io::Error::other(
+                "usage: oxshelf [serve|migrate|reindex-search|theme-migrate --preflight [path] [--json]]",
+            )
+            .into());
+        }
     };
     let config = OxShelfConfig::load(".env")?;
     if command == "migrate" {

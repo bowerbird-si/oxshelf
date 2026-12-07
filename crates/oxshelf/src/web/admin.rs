@@ -403,7 +403,7 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         ),
         ["interface"] if get(req) => req.render(
             "users.account.interface",
-            json!({"category":"interface","named_locations":{}}),
+            json!({"category":"interface","named_locations":super::m4c_themes::named_locations(req)}),
         ),
         ["auth"] if get(req) => {
             let mut user = user_view(member.user(), &[]);
