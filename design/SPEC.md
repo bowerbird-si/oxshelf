@@ -1,6 +1,8 @@
-# OxShelf specification (M0–M4)
+# OxShelf specification (M0–M5)
 
-OxShelf is a self-hosted knowledge base on Laravel for Rust, porting [BookStack v26.09.3](https://github.com/BookStackApp/BookStack/tree/bf680915b6dbaf93eee5234ec72dc33bc5abafbf). M0 boots a new MySQL or MariaDB schema or recognizes a migrated BookStack database. M1 implements the unified wiki entity domain, BookStack's `joint_permissions` authorization model, drafts and revisions, `$2y$` authentication, roles, users, settings, recycle bin, `oxblade`-migrated core views with `oxblade-icons`, BookStack's stock vanilla TypeScript/JS and Sass assets, and the full core CRUD web flow. M2 adds all three BookStack v1 editors (Lexical WYSIWYG, legacy TinyMCE static bundle, CodeMirror 6 Markdown) plus draw.io, `laravel-rust-markdown` and `laravel-rust-html-to-markdown` conversion, `PageIncludeParser`, `CrossLinkParser` & `references`, `search_terms` full-text indexing and search query syntax, all 4 image storage modes (including `local_secure_restricted`), attachments with `WebSafeMimeSniffer` and HTTP `Range` streaming, comments with `@mentions`, tags, templates, sort rules, and BookStack's vanilla TypeScript AJAX routes. M3 adds all 60 non-export/non-import `/api/*` REST API endpoints with exact session-over-token (GET-only) authentication precedence, `ListingResponseBuilder`, `/api/docs` & `/api/docs.json`, API token management, audit log with `IP_ADDRESS_PRECISION` masking, webhooks with DNS-pinned `SsrUrlValidator`, and inherited watches, comment `@mentions`, and queued SMTP/Sendmail notifications. M4 adds HTML/Markdown/Plaintext/PDF/ZIP exports (web and REST API, backed by `laravel-rust-pdf` plus optional external PDF hooks), hardened BookStack ZIP import (web and REST API), visual revision HTML diffs via `laravel-rust-htmldiff`, all 53 locales with `Accept-Language` auto-detection, the Visual Theme System with `ViewBlock` layout slots and `/theme/{theme}/{path}` assets, and `oxshelf theme-migrate --preflight`.
+OxShelf is a self-hosted knowledge base on Laravel for Rust, porting [BookStack v26.09.3](https://github.com/BookStackApp/BookStack/tree/bf680915b6dbaf93eee5234ec72dc33bc5abafbf). M0 boots a new MySQL or MariaDB schema or recognizes a migrated BookStack database. M1 implements the unified wiki entity domain, BookStack's `joint_permissions` authorization model, drafts and revisions, `$2y$` authentication, roles, users, settings, recycle bin, `oxblade`-migrated core views with `oxblade-icons`, BookStack's stock vanilla TypeScript/JS and Sass assets, and the full core CRUD web flow. M2 adds all three BookStack v1 editors (Lexical WYSIWYG, legacy TinyMCE static bundle, CodeMirror 6 Markdown) plus draw.io, `laravel-rust-markdown` and `laravel-rust-html-to-markdown` conversion, `PageIncludeParser`, `CrossLinkParser` & `references`, `search_terms` full-text indexing and search query syntax, all 4 image storage modes (including `local_secure_restricted`), attachments with `WebSafeMimeSniffer` and HTTP `Range` streaming, comments with `@mentions`, tags, templates, sort rules, and BookStack's vanilla TypeScript AJAX routes. M3 adds all 60 non-export/non-import `/api/*` REST API endpoints with exact session-over-token (GET-only) authentication precedence, `ListingResponseBuilder`, `/api/docs` & `/api/docs.json`, API token management, audit log with `IP_ADDRESS_PRECISION` masking, webhooks with DNS-pinned `SsrUrlValidator`, and inherited watches, comment `@mentions`, and queued SMTP/Sendmail notifications. M4 adds HTML/Markdown/Plaintext/PDF/ZIP exports (web and REST API, backed by `laravel-rust-pdf` plus optional external PDF hooks), hardened BookStack ZIP import (web and REST API), visual revision HTML diffs via `laravel-rust-htmldiff`, all 53 locales with `Accept-Language` auto-detection, the Visual Theme System with `ViewBlock` layout slots and `/theme/{theme}/{path}` assets, and `oxshelf theme-migrate --preflight`. M5 (in progress) adds enterprise SSO and MFA: TOTP and backup-code MFA with role enforcement, OIDC, the 10 BookStack Socialite drivers, LDAP and SAML2, all through one login gate and the `GroupSyncService` role mapping.
+
+**Roadmap status:** M1–M4 are complete. M5 (`GIN-4910`, ADR 0009) is in progress: `M5-base`, then `M5a` (MFA), `M5b` (OIDC and Socialite) and `M5c` (LDAP and SAML2).
 
 ## Application boundaries
 
@@ -269,6 +271,171 @@ Before M2a/M2b/M2c branch in parallel, a shared foundation lands in `oxshelf` an
   - `ThemeViews` (`render_before` / `render_after` priority-ordered adjacent includes) and `ViewBlockManager` / `ViewBlockPreferences` (all 8 BookStack layout locations, per-user `view-layout#<location>` preferences, and `GET /layouts/{location}`, `PUT /layouts/{location}`, `PUT /layouts/{location}/reset`).
 - **CLI (`oxshelf theme-migrate --preflight [path]`):** Read-only static diagnostic command sharing runtime module discovery to inspect `.blade.php` vs `.blade.html`, `functions.php`, `@php` blocks, PHP `lang/**/*.php`, `bookstack-module.json`, and symlinks, emitting a text or `--json` compatibility report.
 
+## M5: Enterprise SSO (OIDC, SAML2, LDAP, Socialite) and MFA
+
+ADR 0009 records the decisions, the deliberate hardening and the staged PR split. This section is the contract.
+
+### Shared M5 foundation (`M5-base`)
+
+- **Login gate:** every identity source (standard, LDAP, OIDC, SAML2, Socialite) finishes in `LoginService::login(user, method)`.
+  - It rejects the `public` system user.
+  - If the account awaits email confirmation or needs MFA, it stores a partial login (`PendingLogin { user_id, method, started_at, credential_fingerprint }`, expiring after 3600 s) and redirects to `/register/confirm`, `/register/confirm/awaiting` or `/mfa/verify`.
+  - Otherwise it rotates the session ID and CSRF token and records `auth_login` with detail `"<method>; <user>"`.
+  - The session ID and CSRF token also rotate on **entry** to a partial login.
+  - `reattempt_login_for` only completes for the pending user ID.
+  - Session restore requires the MFA-verified marker whenever MFA is required at restore time, so a newly enforcing role re-challenges live sessions.
+- **`CheckGuard` by `AUTH_METHOD`:**
+  - `POST /login` is allowed for `standard` and `ldap`.
+  - `POST /logout` is allowed for `standard`, `ldap` and `oidc`.
+  - `/oidc/*` requires `oidc` and `/saml2/*` requires `saml2`.
+  - On a mismatch, OxShelf flashes `errors.permission` and redirects to `/`.
+  - Socialite routes are unguarded.
+- **`AUTH_AUTO_INITIATE`:** `GET /login` renders `auth/login-initiate`, which auto-submits the CSRF-protected `POST /oidc/login` or `POST /saml2/login` form from a CSP-nonce script. This happens only when `AUTH_AUTO_INITIATE=true`, no Socialite driver is active, `AUTH_METHOD` is `oidc` or `saml2`, and the request lacks `?prevent_auto_init=true`. Logout returns `/login?prevent_auto_init=true` when auto-initiation is active, and `/` otherwise.
+- **Configuration.** All secrets are redacted in `Debug`, and errors name keys only.
+  - **Core:** `AUTH_METHOD` (`standard` by default, or `ldap`, `saml2`, `oidc`), `AUTH_AUTO_INITIATE` (`false`), and `APP_KEY` (`base64:` or raw 32 bytes; required for MFA and the SAML2 ACS handoff).
+  - **LDAP:** `LDAP_SERVER`, `LDAP_DUMP_USER_DETAILS`, `LDAP_DUMP_USER_GROUPS`, `LDAP_DN`, `LDAP_PASS`, `LDAP_BASE_DN`, `LDAP_USER_FILTER` (`(&(uid={user}))`), `LDAP_VERSION`, `LDAP_ID_ATTRIBUTE` (`uid`), `LDAP_EMAIL_ATTRIBUTE` (`mail`), `LDAP_DISPLAY_NAME_ATTRIBUTE` (`cn`, `|`-separated), `LDAP_FOLLOW_REFERRALS`, `LDAP_USER_TO_GROUPS`, `LDAP_GROUP_ATTRIBUTE` (`memberOf`), `LDAP_REMOVE_FROM_GROUPS`, `LDAP_TLS_INSECURE`, `LDAP_TLS_CA_CERT`, `LDAP_START_TLS`, `LDAP_THUMBNAIL_ATTRIBUTE`.
+  - **SAML2:** `SAML2_NAME` (`SSO`), `SAML2_DUMP_USER_DETAILS`, `SAML2_EMAIL_ATTRIBUTE` (`email`), `SAML2_DISPLAY_NAME_ATTRIBUTES` (`username`, `|`-separated), `SAML2_EXTERNAL_ID_ATTRIBUTE`, `SAML2_USER_TO_GROUPS`, `SAML2_GROUP_ATTRIBUTE` (`group`), `SAML2_REMOVE_FROM_GROUPS`, `SAML2_AUTOLOAD_METADATA`, `SAML2_ONELOGIN_OVERRIDES` (typed allowlist), `SAML2_IDP_ENTITYID`, `SAML2_IDP_SSO`, `SAML2_IDP_SLO`, `SAML2_IDP_x509`, `SAML2_IDP_AUTHNCONTEXT` (`true`), `SAML2_SP_x509`, `SAML2_SP_x509_KEY`.
+  - **OIDC:** `OIDC_NAME` (`SSO`), `OIDC_DUMP_USER_DETAILS`, `OIDC_DISPLAY_NAME_CLAIMS` (`name`), `OIDC_EXTERNAL_ID_CLAIM` (`sub`), `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ISSUER` (`https://` only), `OIDC_ISSUER_DISCOVER`, `OIDC_PUBLIC_KEY` (`file://` path), `OIDC_AUTH_ENDPOINT`, `OIDC_TOKEN_ENDPOINT`, `OIDC_USERINFO_ENDPOINT`, `OIDC_END_SESSION_ENDPOINT` (`false`), `OIDC_ADDITIONAL_SCOPES`, `OIDC_FETCH_AVATAR`, `OIDC_USER_TO_GROUPS`, `OIDC_GROUPS_CLAIM` (`groups`, dot-path), `OIDC_REMOVE_FROM_GROUPS`.
+  - **OxShelf addition:** `OIDC_ALLOWED_ALGS` (default `RS256`; opt-in `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`; `none` and `HS*` are rejected).
+  - **Socialite:** `<P>_APP_ID`, `<P>_APP_SECRET`, `<P>_AUTO_REGISTER` and `<P>_AUTO_CONFIRM_EMAIL` for each `<P>` in `GOOGLE`, `GITHUB`, `FACEBOOK`, `SLACK`, `TWITTER`, `AZURE`, `OKTA`, `GITLAB`, `TWITCH`, `DISCORD`. Driver extras: `GOOGLE_SELECT_ACCOUNT`, `AZURE_TENANT`, `OKTA_BASE_URL`, `GITLAB_BASE_URI`. A driver is active when its ID, its secret and `APP_URL` are all PHP-truthy.
+  - **Booleans** use the strict M0 parser (`true`/`(true)`/`1`, `false`/`(false)`/`0`). BookStack instead tests `*_AUTO_REGISTER` and `*_AUTO_CONFIRM_EMAIL` with `=== true` and `*_USER_TO_GROUPS` with `!== false`. ADR 0009 documents the difference.
+
+### MFA storage and legacy migration contract (`M5-base`)
+
+- **Table:** `mfa_values (user_id, method ∈ {totp, backup_codes}, value text)`. There are no schema changes.
+- **Legacy BookStack rows** are Laravel `encrypt()` envelopes: AES-256-CBC with `APP_KEY`, encoded as `base64(json{iv, value, mac, tag})`, where `mac = HMAC-SHA256(iv_b64 ‖ value_b64)`.
+  - The plaintext is a PHP-serialized **string**. TOTP stores `s:<n>:"<BASE32>";`. Backup codes store `s:<n>:"<json_encode(codes)>";`.
+  - OxShelf reads them with a constant-time MAC check before decryption, PKCS#7 unpadding, and a bounded parser that accepts **only** `s:<byte length>:"<bytes>";` with nothing trailing. It never runs PHP `unserialize`.
+  - After that, the value is validated per method: a Base32 secret of 16 to 128 characters, or at most 16 codes matching `[a-z0-9]{5}-[a-z0-9]{5}`.
+- **OxShelf rows:** `oxshelf-mfa:v1:<base64url(nonce ‖ ciphertext ‖ tag)>`, using AES-256-GCM with a key derived by HKDF-SHA256 from `APP_KEY` (info `oxshelf mfa_values v1`) and associated data `"<user_id>:<method>"`.
+  - The plaintext is JSON: `{"v":1,"secret":…,"last_step":…}` for TOTP and `{"v":1,"codes":[…]}` for backup codes.
+  - A legacy row is rewritten on its first successful verification or update. The migration is **one-way**: BookStack can't read rewritten rows, so a rollback means re-enrollment or an admin reset.
+- **`BackupCodeService`:**
+  - It generates 16 CSPRNG codes of the form `xxxxx-xxxxx` (`[a-z0-9]`), unique after lowercasing.
+  - Input is cleaned as `lowercase(replace(' ', '-', php_trim(code)))`.
+  - Matching is constant time across the whole set.
+  - A used code is removed by transactional compare-and-swap.
+  - Fewer than 5 remaining codes shows a warning.
+- **`MfaVerificationLimiter`:** keys `mfa-attempt::user::<id>` and `mfa-attempt::request::<ip>`, decaying after 60 s. Each attempt increments both keys before the check. The 6th attempt per user or the 61st per IP within a minute clears the partial login and returns `429` with a redirect to `/login`. Success decrements both keys.
+
+### MFA routes and flows (`M5a`)
+
+| Route | Middleware | Behaviour |
+| --- | --- | --- |
+| `GET /mfa/setup` | `mfa-setup` | Lists the user's methods |
+| `GET /mfa/totp/generate` | `mfa-setup` | Keeps the session secret `mfa-setup-totp-secret` (32 Base32 characters for new enrollments) and renders the `otpauth://` URL and a QR SVG from `laravel-rust-qrcode` (192 px, margin 4, `rgb(32,110,167)` on white) |
+| `POST /mfa/totp/confirm` | `mfa-setup` | Requires a `code` of 4 to 12 characters that verifies, upserts the row, and records `mfa_setup_method` (`totp`) |
+| `GET /mfa/backup_codes/generate` | `mfa-setup` | Generates a new set each visit and offers it as a `data:application/octet-stream;base64,…` download |
+| `POST /mfa/backup_codes/confirm` | `mfa-setup` | Saves the set and records `mfa_setup_method` (`backup-codes`). Without a set in the session, returns `500` with `No generated codes found in the session` |
+| `GET /mfa/verify` | `guest` | Uses `?method` when the user has it; otherwise `totp` before `backup_codes` |
+| `POST /mfa/totp/verify` | `guest` | Rate-limited. SHA-1, 6 digits, 30 s, window ±1. Accepts only a time step greater than the stored `last_step`, with a compare-and-swap |
+| `POST /mfa/backup_codes/verify` | `guest` | Rate-limited. Requires a `code` of 8 to 12 characters and spends it once |
+| `DELETE /mfa/{method}/remove` | `auth` | Ignores unknown methods and records `mfa_remove_method` |
+| `DELETE /settings/users/{id}/mfa` | `auth` + `users-manage` | Non-admins can't reset administrators. Records `user_mfa_reset` and invalidates the target's other sessions |
+
+- `mfa-setup` admits a signed-in user, or a pending-login user whose MFA is required and who has no enrolled methods.
+- Completing enrollment from a pending login redirects to `/login` with `auth.mfa_setup_login_notification`. Completing it while signed in redirects to `/mfa/setup`.
+- A successful verification marks the session verified, finishes the original login (with its original `method`), and redirects to the same-origin intended URL.
+- A role with `mfa_enforced = 1` makes MFA required for all its members.
+- The views are BookStack's `resources/views/mfa/*` and `mfa/parts/*`, migrated through `oxblade`.
+
+### External account linking and `GroupSyncService` (`M5-base`)
+
+- **OIDC, SAML2 and LDAP** match **only** on `users.external_auth_id` (`utf8mb4_bin`). There is no email-based linking.
+  - If no user has the external ID and the email belongs to another account, the login fails with `errors.error_user_exists_different_creds`.
+  - A new account gets a random 32-character password, `email_confirmed = 0`, the default registration role, the `registration-restrict` domain check and an `auth_register` activity.
+  - An existing account's name and email aren't updated on later logins.
+- **Socialite** links on `social_accounts (driver, driver_id)`. `driver` is lowercased and `avatar` is always stored as `''`.
+  - A signed-in user who completes a callback attaches the account. If the account belongs to the user or to someone else, they get the `social_account_existing` or `social_account_already_used_existing` error.
+  - A guest with a linked account is signed in.
+  - A guest without one is registered when `<P>_AUTO_REGISTER` is on, even if `registration-enabled` is off. Otherwise they get `social_account_not_used`, with registration instructions only when `registration-enabled` is on and `AUTH_METHOD` is neither `ldap` nor `saml2`.
+  - Registration rejects any existing email.
+  - `<P>_AUTO_CONFIRM_EMAIL` confirms only provider-verified emails. With `registration-restrict` set, auto-registration also needs a verified email.
+- **`GroupSyncService::sync(user, groups, remove_from_groups)`:**
+  - Each IdP group becomes `replace(' ', '-', php_trim(ascii_lower(group)))`.
+  - A role whose `external_auth_id` is non-empty matches when any entry of `ascii_lower(external_auth_id)` equals a normalized group. Entries are split on commas **not** preceded by a backslash (`(?<!\\),`); each is `php_trim`med, then `\,` is unescaped to a literal `,`. Entries are **not** space-to-hyphen normalized. So `Wiki\,Admins` matches the group `wiki,admins`, `Editors, Writers` matches either `editors` or `writers`, and `Wiki Admins` or `Wiki\, Admins` never match, because the normalized group would contain `-` where the entry keeps a space.
+  - A role with an empty `external_auth_id` matches when `replace(' ', '-', php_trim(ascii_lower(display_name)))` equals a normalized group.
+  - Comparison is strict byte equality. `ascii_lower` is ASCII-only (PHP ≥ 8.2 `strtolower`), and `php_trim` strips `" \t\n\r\0\x0B"`.
+  - Every role takes part, including `admin` and `public`.
+  - With `remove_from_groups`, the user's roles are replaced by the matched set and then the default registration role is attached. Otherwise matched roles are added.
+  - Sync runs in one transaction, before `LoginService::login`, and rebuilds user-role authorization.
+
+### OIDC and Socialite (`M5b`)
+
+- **OIDC routes:** `POST /oidc/login`, `GET /oidc/callback` and `POST /oidc/logout` (`guard:oidc`).
+- **Login:** scopes are `openid profile email` plus `OIDC_ADDITIONAL_SCOPES`. Login uses PKCE S256 (`oidc_pkce_code`), state `oidc_state = "<time>:<state>"` (single use, valid for 180 s) and a nonce bound to the session.
+- **Token exchange:** HTTP Basic client authentication.
+- **ID token:**
+  - `alg` must be in `OIDC_ALLOWED_ALGS` and match the key type.
+  - Keys come from `OIDC_PUBLIC_KEY` or from discovered JWKS filtered to `kty=RSA` and `use=sig`.
+  - `iss` must match exactly.
+  - `aud` must contain the client ID and have exactly one value.
+  - `azp`, if present, must equal the client ID.
+  - `exp + 120 > now`, and `iat` must be within `[now - 86400, now + 120]`.
+  - `sub` must be non-empty.
+  - The nonce must match.
+- **Discovery:**
+  - Discovery fetches `<issuer>/.well-known/openid-configuration`, requires an exact `issuer` match, and caches the result for 15 minutes.
+  - Endpoints and `jwks_uri` must be `https://`.
+  - Server-side fetches follow no redirects, time out after 5 s, and stop at 64 KiB (256 KiB for JWKS).
+- **Userinfo** is fetched only when the ID token lacks a value. Its `sub` must equal the ID token's `sub`.
+- **Avatars:** `OIDC_FETCH_AVATAR` fetches the `picture` claim through `SsrUrlValidator`.
+- **Dumps:** `OIDC_DUMP_USER_DETAILS` returns the validated claims only.
+- **Logout:** `POST /oidc/logout` redirects to the end-session endpoint with `id_token_hint` and `post_logout_redirect_uri`, when one is enabled.
+- **Socialite routes:**
+  - `GET /login/service/{driver}` starts a login, or a link when the user is signed in.
+  - `GET /login/service/{driver}/callback` handles the response.
+  - `POST /login/service/{driver}/detach` (`auth`) removes the link and redirects to `/my-account/auth#social-accounts`.
+  - `GET /register/service/{driver}` (`guest`) requires `AUTH_METHOD=standard` and `registration-enabled`.
+- **Socialite drivers:** `google` (with `select_account` when `GOOGLE_SELECT_ACCOUNT` is set), `github`, `facebook`, `slack`, `twitter` (OAuth 1.0a), `azure`, `okta`, `gitlab`, `twitch`, `discord`.
+  - The redirect URI is `<APP_URL>/login/service/<driver>/callback`.
+  - An unknown driver returns `404`. An inactive driver shows `errors.social_driver_not_configured`.
+  - OAuth2 drivers check single-use session `state`, and use PKCE S256 where the provider supports it.
+
+### LDAP and SAML2 (`M5c`)
+
+- **LDAP:**
+  - A system bind, anonymous when `LDAP_DN` or `LDAP_PASS` is unset.
+  - A subtree search with `LDAP_USER_FILTER`, where `{user}` and `${user}` become the username with **every byte** hex-escaped (PHP `ldap_escape($v, '', 0)`).
+  - A user bind with the server-returned DN. Empty or whitespace passwords are rejected before binding.
+  - `external_auth_id` is the ID attribute (`BIN;` gives hex), falling back to the DN.
+  - The email comes from the LDAP attribute, or from the login form after a `request-email` prompt.
+  - Groups come from `LDAP_GROUP_ATTRIBUTE` DNs, resolved recursively (at most 32 levels and 1024 groups) and reduced to their first RDN value as `ldap_explode_dn($dn, 1)[0]` gives it.
+  - `LDAP_START_TLS` fails closed. `ldaps://` uses implicit TLS. `LDAP_TLS_CA_CERT` accepts a file or a directory.
+  - `LDAP_THUMBNAIL_ATTRIBUTE` is capped at 1 MiB and decoded as an image.
+- **SAML2 routes:**
+  - `POST /saml2/login` sends an HTTP-Redirect AuthnRequest and flashes `saml2_request_id`.
+  - `POST /saml2/logout` sends an SLO request with the email NameID and `saml2_session_index`.
+  - `GET /saml2/metadata` returns `text/xml`, with SP entity ID `<APP_URL>/saml2/metadata`.
+  - `GET /saml2/sls` validates the signature over the raw query string.
+  - `POST /saml2/acs` runs without session or CSRF middleware. It stores the AEAD-encrypted `SAMLResponse` in the cache under `saml2_acs:<16 chars>` for 10 s and redirects to `GET /saml2/acs?id=…`.
+  - `GET /saml2/acs` takes the cache entry (single use) and processes the response.
+- **Validation:**
+  - DTDs and external entities are off.
+  - The response must hold exactly one assertion, and the signature must cover the consumed response or assertion (protection against XSW variants 1–8).
+  - Exclusive C14N is required. Signatures are checked only against configured or metadata certificates. SHA-1 is rejected unless overridden.
+  - `Destination`, `Recipient`, `Audience`, `Issuer`, `NotBefore`, `NotOnOrAfter` and `InResponseTo` (when a request is pending) are checked.
+  - Assertion IDs can't be replayed.
+- **User details:**
+  - The external ID is `SAML2_EXTERNAL_ID_ATTRIBUTE` or the NameID.
+  - The email is `SAML2_EMAIL_ATTRIBUTE`, falling back to the NameID when it is a valid email.
+  - The display name joins the `SAML2_DISPLAY_NAME_ATTRIBUTES` values and falls back to the external ID.
+  - Groups come from an array-valued `SAML2_GROUP_ATTRIBUTE`.
+- **Dumps:** `SAML2_DUMP_USER_DETAILS` returns `{id_from_idp, attrs_from_idp, attrs_after_parsing}`, and only after validation.
+- **Metadata autoload:** `SAML2_AUTOLOAD_METADATA` fetches `SAML2_IDP_ENTITYID` through `SsrUrlValidator`.
+- **Views:** `auth/login`, `auth/login-initiate` and `auth/parts/login-form-{standard,ldap,oidc,saml2}` render the active method and the social buttons.
+
+### Companion crates
+
+| Crate | Stage | Contract OxShelf relies on |
+| --- | --- | --- |
+| `laravel-rust-google2fa = "0.1"` | `M5a` | RFC 6238 TOTP. Generates Base32 secrets of a configurable length. Builds `otpauth://` URLs identical to `pragmarx/google2fa v9.1.0` `getQRCodeUrl`. Verifies with a window and returns the matched time step, for replay tracking. Compares in constant time |
+| `laravel-rust-qrcode = "0.1"` | `M5a` | SVG rendering with size, margin and two-colour fill |
+| `laravel-rust-oidc = "0.1"` | `M5b` | Discovery with exact issuer match, JWKS parsing and filtering, JWS verification with an explicit allowlist and key-type binding, PKCE S256, nonce, a token client with Basic auth and no-redirect fetches with size caps, signed or JSON userinfo |
+| `laravel-rust-socialite-providers = "0.1"` | `M5b` | The 10 BookStack drivers, including Twitter OAuth 1.0a, Azure tenant, Okta base URL and self-hosted GitLab. Provides state, PKCE where supported, normalized `id`, `email`, `name` and `avatar`, and an explicit email-verified signal where the provider has one |
+| `laravel-rust-ldap = "0.1"` | `M5c` | LDAPv3 bind (simple and anonymous), search and read, StartTLS and LDAPS over `rustls` with a custom CA and an insecure opt-in, referral control, RFC 4515 and full-byte escaping, `ldap_explode_dn`-compatible RDN parsing, and a mock server for tests |
+| `laravel-rust-saml2 = "0.1"` | `M5c` | An XML parser with DTDs and external entities off and resource limits. XML-DSig with exclusive C14N, enveloped signatures and the reference-to-consumed-element rule. Optional assertion decryption. Redirect and POST bindings, SP metadata, an SLO request and response, raw-query signature checks, and php-saml-compatible error reasons |
+
 ## Deferred work
 
-M5–M6 add enterprise SSO/MFA (OIDC/SAML/LDAP/social) and the OAuth 2.1 MCP server. M7–M8 add the upgrade CLI, sequential BookStack rehearsal, full security audit, and release packaging.
+M6 adds the OAuth 2.1 MCP server. M7–M8 add the upgrade CLI (including the `mfa_values` legacy and upgraded row report), sequential BookStack rehearsal, full security audit, and release packaging.

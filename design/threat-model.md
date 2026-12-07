@@ -15,6 +15,7 @@ This document describes the security boundaries, threats, and mitigations for `o
 2. **Database boundary (`oxshelf-core`):** Parameterized `sqlx` queries against MySQL/MariaDB tables with optional `DB_TABLE_PREFIX`. Table prefix configuration comes strictly from trusted environment configuration, validated to an explicit ASCII identifier allowlist before SQL interpolation.
 3. **Filesystem boundary (`oxshelf-cache`, `oxshelf-lang`, future media/theme loaders):** Cache files, session files, translation catalogs, and theme overrides must remain strictly confined to their configured root directories.
 4. **Outbound network boundary (`oxshelf-mail`, future webhooks/SSO/exports):** SMTP connections must use TLS (`rustls`), never log credentials, and validate header/recipient inputs against CRLF injection.
+5. **Identity provider boundary (M5):** OIDC providers, SAML2 IdPs, LDAP directories and the 10 Socialite providers are operator-configured, but everything they return is untrusted until verified: ID tokens, userinfo, SAML responses and metadata, LDAP entries and thumbnails, provider profiles and group claims. The browser carries authorization responses and SAML POSTs, so state, nonce, PKCE, `InResponseTo` and the ACS handoff ID bind them to the initiating session.
 
 ## 3. Threats and mitigations
 
@@ -167,7 +168,138 @@ This document describes the security boundaries, threats, and mitigations for `o
   - `CustomHtmlHeadContentProvider::for_web()` injects the per-request CSP nonce onto both `<script>` and `<style>` elements while `for_export()` excludes module head fragments and strips `<script>` and active content.
   - Revision diffs run through bounded `laravel-rust-htmldiff` (`Limits` input/token/work-budget caps) and pass the resulting diff HTML through `laravel-rust-purifier` before rendering.
 
-## 4. Residual risks and non-goals (M4 scope)
+### T19. MFA bypass, brute force, replay, and legacy `mfa_values` deserialization (M5)
 
-- M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`. M5–M6 will extend this threat model for enterprise SSO/MFA (OIDC/SAML/LDAP/social) and the OAuth 2.1 MCP server.
-- Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, `ALLOWED_SSR_HOSTS` scoping in internal networks, configuring trusted executables if `EXPORT_PDF_COMMAND`/`WKHTMLTOPDF` is opted into, and filesystem permissions on `themes/` and storage directories.
+- **Risk:**
+  - Six-digit TOTP codes and backup codes can be brute-forced online.
+  - A TOTP code seen by an attacker (shoulder-surfing, a phishing relay) stays valid for its ±1 step window. BookStack calls `verifyKey` with no last-used step, so the code can be replayed.
+  - Two concurrent requests can spend the same backup code.
+  - A pending partial login (`auth-login-last-attempted`) planted in a fixated session lets the attacker finish **MFA setup** for a victim whose role enforces MFA, because `AuthenticatedOrPendingMfa` admits pending-setup users. The attacker then enrolls their own TOTP.
+  - Legacy `mfa_values` rows are Laravel `encrypt()` output wrapping PHP-serialized data. Feeding decrypted bytes to a general PHP-unserialize implementation would invite object injection, reference and recursion bombs, and memory exhaustion.
+  - A non-admin `users-manage` actor can reset an administrator's MFA (`UserController::resetMfa` checks only `users-manage`).
+  - An MFA secret or code could leak through logs, `Debug`, flash messages or the session cookie.
+- **Mitigation:**
+  - **Legacy parser:** the Laravel envelope's `mac` is verified in constant time before AES-256-CBC decryption. The plaintext is accepted **only** as the exact grammar `s:<decimal byte length>:"<exactly that many bytes>";` with no trailing data, bounded to 8 KiB. Every other PHP type tag (`O:`, `C:`, `a:`, `r:`, `R:`, `i:`, `b:`, `d:`, `N;`) is a typed error, and nothing is ever instantiated. The inner value is then validated per method: Base32 TOTP secrets of 16 to 128 characters, or a JSON array of at most 16 `[a-z0-9]{5}-[a-z0-9]{5}` strings. Fuzz targets cover the envelope and the parser.
+  - **Forward-only envelope:** rewritten rows use AES-256-GCM under an HKDF-SHA256 subkey of `APP_KEY`, with associated data `"<user_id>:<method>"`, so ciphertext can't be swapped between users or methods. Legacy ciphertext is never written back.
+  - **Verification:** TOTP and backup codes are compared in constant time. TOTP accepts only a time step **greater** than the stored `last_step`, and the update is a compare-and-swap on the row. Backup codes are removed in the same transaction and compare-and-swap that accepted them. Each code works once, even concurrently.
+  - **Throttling:** `MfaVerificationLimiter` increments before checking: 5 failures per user and 60 per IP per minute, keyed `mfa-attempt::user::<id>` and `mfa-attempt::request::<ip>` with the IP resolved through trusted proxies. On lockout it **clears the partial login** and returns `429`, so the attacker has to pass the first factor again.
+  - **Partial login:** the pending state expires after 3600 s and is bound to the user ID and the credential fingerprint. All MFA `POST` and `DELETE` routes need the M1 CSRF token. The session ID and CSRF token rotate when a partial login **starts** and again on completion. `reattempt_login_for` refuses a user that isn't the pending one. `/mfa/setup` admits a pending user only when MFA is required and **no** method is enrolled, so an attacker can't add a method to skip verification.
+  - **Session restore:** restore re-evaluates `mfa_enforced` and requires the verified marker. Removing a method, an admin reset or a password change voids existing verification.
+  - **Admin reset:** it applies M1's guard that non-admins can't modify administrators, and invalidates the target's other sessions.
+  - **Secret handling:** setup secrets live only in the server-side session, never in cookies or URLs (the QR is an inline SVG). They are never logged, flashed or included in `Debug`. A missing `APP_KEY` stops MFA instead of falling back to plaintext.
+
+### T20. OIDC token forgery, algorithm confusion, SSRF, state/nonce/PKCE replay, and claim spoofing (M5)
+
+- **Risk:**
+  - A forged or substituted ID token signs an attacker in: `alg: none`, HS256 using the IdP's RSA public PEM as the HMAC secret, or a token for another client or issuer.
+  - Login CSRF or code injection binds a victim's browser to the attacker's account.
+  - A replayed authorization response or code is reused.
+  - Discovery points the server's JWKS, token or userinfo fetches at internal or cleartext endpoints.
+  - An IdP-supplied `picture` claim drives server-side requests to internal hosts. BookStack's `UserAvatars::getAvatarImageData` has no SSRF check.
+  - `sub`, `iss`, `aud` or `azp` are spoofed or ambiguous.
+  - The debug dump exposes tokens.
+- **Mitigation:**
+  - **Algorithms:** the default allowlist is `RS256` only (BookStack parity). `OIDC_ALLOWED_ALGS` may add only RSA-PKCS1, RSA-PSS or ECDSA algorithms. `none` and `HS*` are config errors. The token's `alg` must match the selected JWK's `kty` and declared `alg`, and `kid` picks the key when present. Keys come only from operator config (a `file://` PEM) or from discovered JWKS filtered to `use=sig`. A key embedded in the token header (`jwk`, `x5u`, `jku`) is never trusted.
+  - **Claims:** `iss` must equal `OIDC_ISSUER` exactly, and discovery's `issuer` must match too. `aud` must contain the client ID and have exactly one entry. `azp`, when present, must equal the client ID. `exp + 120 s > now`, and `iat` must be within `[now - 1 day, now + 120 s]`. `sub` must be non-empty, and the userinfo `sub` must equal the ID token's.
+  - **Account identity:** accounts bind **only** to `external_auth_id` (from `OIDC_EXTERNAL_ID_CLAIM`, default `sub`) under `utf8mb4_bin`, never to email. An email collision with another account fails the login.
+  - **Flow binding:** `state` is single use, compared exactly, and valid for 180 s. PKCE S256 keeps its verifier only in the server-side session. **OxShelf adds a nonce**, which must match the ID token's. An already signed-in session can't complete an OIDC callback.
+  - **Server-side fetches:** discovery, JWKS, token and userinfo require `https://` (including `jwks_uri`, which BookStack doesn't check). They follow no redirects, time out after 5 s, accept only JSON or `application/jwt` bodies, and stop at 64 KiB (256 KiB for JWKS). Discovery results are cached for 15 minutes per issuer.
+  - **Avatars:** the `picture` claim is untrusted per-user data. It is fetched only with `OIDC_FETCH_AVATAR`, through M3's DNS-pinned `SsrUrlValidator` with per-hop checks, then MIME-sniffed and decoded under `laravel-rust-image` limits.
+  - **Debug dump:** `OIDC_DUMP_USER_DETAILS` runs only after signature, `iss` and `aud` validation (BookStack dumps before validating), contains claims only, and is sent `no-store`.
+  - **Logout:** the end-session URL comes only from config or discovery. `post_logout_redirect_uri` is OxShelf's absolute logout URL.
+
+### T21. SAML2 XXE, signature wrapping, C14N divergence, replay, condition bypass, and ACS handoff tampering (M5)
+
+- **Risk:**
+  - SAML responses are attacker-supplied XML that reaches an unauthenticated endpoint. Possible attacks:
+    - External entities or DTD expansion (XXE, billion laughs).
+    - XML Signature Wrapping (XSW 1–8), which moves the signed assertion while the application consumes an unsigned one.
+    - Comment or canonicalization tricks that change the NameID after signing.
+    - Replaying a captured assertion.
+    - Ignoring `InResponseTo`, `Destination`, `Recipient`, `Audience`, `NotBefore` or `NotOnOrAfter`.
+    - Trusting a `KeyInfo`-embedded certificate.
+    - Downgrading to SHA-1.
+  - The POST→GET ACS handoff stores the response server-side. A guessable or reusable handoff ID, or a cache entry readable by other code, could let an attacker inject or replay a response into another browser's session.
+  - `SAML2_ONELOGIN_OVERRIDES` could switch off strict mode.
+- **Mitigation:**
+  - **Parsing:** the parser rejects DTDs and doesn't resolve entities. It caps nesting depth, size, node count and attributes.
+  - **Signatures:**
+    - There must be exactly one assertion.
+    - The signature reference must be a same-document `#ID` that resolves to **the element whose data is consumed**, either the assertion or the response that encloses it. Duplicate IDs are rejected.
+    - Only the enveloped-signature and exclusive C14N 1.0 transforms are allowed.
+    - Verification uses only `SAML2_IDP_x509` or the certificates in fetched metadata.
+    - SHA-1 is rejected unless the operator opts out explicitly.
+    - The XSW 1–8 and comment-injection corpora run in CI.
+  - **Conditions:** `Destination` and `Recipient` must equal the ACS URL, `Audience` the SP entity ID, and `Issuer` the IdP entity ID. `NotBefore` and `NotOnOrAfter` are enforced on `Conditions` and `SubjectConfirmationData` with bounded skew. `InResponseTo` must equal the flashed `saml2_request_id` when one is pending. Assertion IDs are remembered until expiry and rejected on replay.
+  - **ACS handoff:** `POST /saml2/acs` runs without session or CSRF middleware, as in BookStack. It stores the response under a CSPRNG 16-character ID, encrypted with an `APP_KEY` AEAD, for **10 s**. `GET /saml2/acs` **takes** the entry (single use) and then runs full validation in the browser's own session, so the session cookie is `SameSite=Lax`-safe. The redirect target after login must be same-origin (T7).
+  - **Overrides:** `SAML2_ONELOGIN_OVERRIDES` is a typed allowlist. `strict: false`, disabling XML validation, and fingerprint-only certificates are config errors.
+  - **Metadata autoload:** `SAML2_AUTOLOAD_METADATA` fetches go through `SsrUrlValidator` with size and time caps.
+  - **Single logout:** the SLS Redirect-binding signature is checked over the raw query string, and the logout request ID is pulled once.
+
+### T22. LDAP filter or DN injection, unauthenticated-bind bypass, cleartext downgrade, and thumbnail abuse (M5)
+
+- **Risk:**
+  - A username containing `*`, `(`, `)`, `\` or NUL rewrites `LDAP_USER_FILTER`, matching other users or enumerating the directory (RFC 4515).
+  - A DN built from input injects RDNs (RFC 4514).
+  - An empty password turns the user bind into an RFC 4513 unauthenticated bind, which many servers report as success. That would let anyone sign in as any user.
+  - A misconfigured or stripped StartTLS sends `LDAP_PASS` and user passwords in cleartext.
+  - `LDAP_TLS_INSECURE` disables certificate checks.
+  - Recursive group cycles exhaust the server.
+  - An oversized or malicious `thumbnailPhoto` or `jpegPhoto` value exhausts memory or attacks the image decoder.
+  - `LDAP_DUMP_*` exposes directory data.
+- **Mitigation:**
+  - **Filters:** placeholders `{user}` and `${user}` are replaced with **every byte hex-escaped** (`\xx`), exactly like PHP `ldap_escape($value, '', 0)`, and tested against the PHP oracle.
+  - **DNs:** the user bind uses only the DN the server returned from the search. OxShelf never concatenates a DN from input. Group names come from parsing DNs (`ldap_explode_dn($dn, 1)[0]` semantics), never from building them.
+  - **Empty passwords:** an empty or whitespace-only password is rejected before any bind, alongside the login form's `required` validation.
+  - **Transport:**
+    - `LDAP_START_TLS=true` fails the login if StartTLS fails. There is no cleartext retry.
+    - `ldaps://` uses implicit TLS through `rustls`, with `LDAP_TLS_CA_CERT` (canonicalized file or directory).
+    - `LDAP_TLS_INSECURE` needs an explicit opt-in and logs a startup warning.
+    - Bind credentials are never logged. LDAP error details are logged without passwords.
+  - **Groups:** recursion is bounded (32 levels, 1024 groups) with a checked-DN set. Referrals are off unless `LDAP_FOLLOW_REFERRALS` is set.
+  - **Thumbnails:** values are capped at 1 MiB, then MIME-sniffed and decoded by `laravel-rust-image` under pixel limits. Failures are logged without the payload and don't block the login.
+  - **Debug dumps:** `LDAP_DUMP_USER_DETAILS` and `LDAP_DUMP_USER_GROUPS` are explicit debug-only opt-ins. Binary attributes appear as their length, and the dumps never include `LDAP_PASS`.
+
+### T23. Socialite OAuth CSRF, pre-authentication account takeover, open redirects, and credential leakage (M5)
+
+- **Risk:**
+  - A missing or reusable OAuth2 `state` (or OAuth 1.0a temporary-credential binding) enables login CSRF. It can also attach the **attacker's** provider account to a signed-in victim through the `GET /login/service/{driver}/callback` linking path, giving the attacker persistent access to the victim's wiki account.
+  - Auto-linking by email lets an attacker who controls a provider account with an unverified victim email take over the victim.
+  - Auto-register plus auto-confirm on an unverified provider email defeats `registration-restrict` domain allowlists.
+  - A callback or post-logout redirect taken from request input becomes an open redirect.
+  - `*_APP_SECRET`, access tokens or authorization codes leak into logs, error flashes (`error_description` is echoed) or templates.
+- **Mitigation:**
+  - **State and PKCE:** OAuth2 drivers keep a single-use CSPRNG `state` in the server-side session and compare it exactly. They add PKCE S256 where the provider supports it. Twitter uses OAuth 1.0a with session-bound temporary credentials. The session's `social-callback` action (`login` or `register`) is pulled once, and a callback without it fails.
+  - **No email linking (BookStack parity):** a provider identity binds only through `social_accounts (driver, driver_id)` or an explicit link made by a signed-in user. Registration **rejects any existing email** (`error_user_exists_different_creds`). An attacker's provider account can't attach to an existing user through matching email.
+  - **Verified emails (hardening):** `<P>_AUTO_CONFIRM_EMAIL` confirms only emails the provider marks verified. With `registration-restrict` set, auto-registration needs a verified provider email. Otherwise the normal confirmation flow runs.
+  - **Redirects:** the redirect URI is fixed to `<APP_URL>/login/service/<driver>/callback`. After login, the redirect goes to the same-origin intended URL (T7). Linking outcomes redirect to fixed `/my-account/auth` anchors. There is no request-controlled post-logout target.
+  - **Secrets and errors:** driver secrets are redacted in `Debug` and logs. Codes and tokens never reach logs, flash messages, URLs OxShelf generates, or templates. Provider `error_description` is length-capped and HTML-escaped in the flash. Detaching requires `auth` and CSRF.
+
+### T24. Group sync privilege escalation, lockout, and debug-dump secret exposure (M5)
+
+- **Risk:**
+  - IdP-controlled group names map to OxShelf roles, including `admin` (matched by display name `admin` when its `external_auth_id` is empty) and `public`. An attacker who can create or rename IdP groups, or craft look-alike names, can escalate. Look-alike vectors include whitespace or tab padding, case variants, a space turned into a hyphen, Unicode case folding (`İ`, `K`), escaped commas splitting one role entry into several, and PHP loose comparison of numeric strings (`"010" == "10"`).
+  - With `*_REMOVE_FROM_GROUPS=true`, a missing or empty group claim strips every role, including the last administrator's `admin` role, which can lock operators out.
+  - With removal off, roles granted earlier are never revoked, so an admin removed from the IdP group stays admin.
+  - `*_DUMP_USER_DETAILS` and `LDAP_DUMP_USER_GROUPS` print identity data and could expose raw tokens, assertions, keys or secrets.
+- **Mitigation:**
+  - **Normalization:** matching uses BookStack's exact normalization with byte-strict equality. IdP groups become `replace(' ', '-', php_trim(ascii_lower(g)))`. A role's `external_auth_id` is ASCII-lowercased, split only on commas **not** preceded by `\`, then trimmed with PHP `trim` and unescaped from `\,` to `,`. Role entries aren't space-hyphenated, so `Wiki Admins` never matches. Empty `external_auth_id` falls back to the normalized `display_name`. Lowercasing is ASCII-only (no Unicode folding) and comparison is never numeric. An oracle-derived test table pins this.
+  - **Operator guidance:** operators should set an explicit, non-guessable `external_auth_id` on the `admin` role whenever group sync is on, because by default it matches any IdP group named `admin`. M5 documents this in the SSO operator docs and logs a warning when sync grants the `admin` role.
+  - **Applying sync:** sync runs in one transaction, before the session is created, with a `JointPermissionBuilder` rebuild. `remove_from_groups` replaces the user's roles with the matched set and re-attaches the default registration role (BookStack parity). Removing `admin` from the **last** administrator is allowed but logged and audited. Recovery needs a direct role assignment, as in BookStack; M7's CLI scope tracks a recovery command. Residual roles when removal is off are documented as operator-owned.
+  - **Debug dumps:** all dump flags are explicit, debug-only opt-ins that stop the login and return JSON with `Cache-Control: no-store`.
+    - OIDC dumps only the **validated** claims, never the access, refresh or ID token strings, the client secret or the PKCE verifier.
+    - SAML2 dumps `{id_from_idp, attrs_from_idp, attrs_after_parsing}` after validation, never the raw XML, certificates or keys.
+    - LDAP dumps show binary attributes as their length and never include `LDAP_PASS`.
+    - OxShelf logs a startup warning whenever any dump flag is on.
+
+## 4. Residual risks and non-goals (M5 scope)
+
+- M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`.
+- M5 (T19–T24, ADR 0009) covers TOTP and backup-code MFA, OIDC, Socialite, LDAP, SAML2 and group sync. Residual M5 risks:
+  - The `mfa_values` migration is one-way, so rolling back to BookStack needs MFA re-enrollment.
+  - IdP-initiated SAML2 responses (no pending `InResponseTo`) are accepted for BookStack parity.
+  - `*_AUTO_REGISTER` registers independently of `registration-enabled`.
+  - Providers that expose no email-verified signal keep BookStack's operator-trusted email semantics.
+  - Group sync can grant `admin` by name match unless operators set a distinct `external_auth_id`.
+- M6 will extend this threat model for the OAuth 2.1 MCP server.
+- Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, `ALLOWED_SSR_HOSTS` scoping in internal networks, configuring trusted executables if `EXPORT_PDF_COMMAND`/`WKHTMLTOPDF` is opted into, filesystem permissions on `themes/` and storage directories, keeping `APP_KEY` secret and stable (it protects `mfa_values` and the SAML2 handoff), trusting their configured identity providers and directory servers, and leaving every `*_DUMP_USER_DETAILS` / `LDAP_DUMP_USER_GROUPS` flag off in production.
