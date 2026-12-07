@@ -442,15 +442,24 @@ impl Repository {
         Ok((rows, more))
     }
 
-    /// Records a successful HTTP authentication without including credentials.
+    /// Records a successful standard HTTP authentication without including credentials.
     pub async fn audit_login(&self, user: &crate::models::User) -> DomainResult<()> {
+        self.audit_login_with_method(user, "standard").await
+    }
+
+    /// Records a successful authentication with its originating method (`standard`, `ldap`, `oidc`, `saml2`, or social driver).
+    pub async fn audit_login_with_method(
+        &self,
+        user: &crate::models::User,
+        method: &str,
+    ) -> DomainResult<()> {
         let mut tx = self.pool.begin().await?;
         let event = self
             .record_activity_with_ip(
                 &mut tx,
                 user.id,
                 ActivityType::AUTH_LOGIN,
-                ActivityDetail::Text(format!("standard; ({}) {}", user.id, user.name)),
+                ActivityDetail::Text(format!("{method}; ({}) {}", user.id, user.name)),
                 None,
             )
             .await?;

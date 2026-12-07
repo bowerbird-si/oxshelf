@@ -249,6 +249,8 @@ struct Session {
     user_id: Option<u32>,
     #[serde(default)]
     fingerprint: Option<String>,
+    #[serde(default)]
+    mfa: oxshelf_core::access::mfa::MfaSessionState,
     intended: Option<String>,
     pending_email: Option<String>,
     #[serde(default)]
@@ -296,12 +298,19 @@ async fn session_actor(repo: &Repository, session: &Session) -> Result<Option<Us
     let Some(id) = session.user_id else {
         return Ok(None);
     };
-    Ok(repo.session_user(id).await?.filter(|actor| {
-        actor
-            .session_fingerprint(session.csrf.as_bytes())
-            .zip(session.fingerprint.as_deref())
-            .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
-    }))
+    let mfa_verified = session
+        .fingerprint
+        .as_deref()
+        .is_some_and(|fp| session.mfa.is_verified_for(id, fp));
+    Ok(repo
+        .session_user_with_mfa(id, mfa_verified)
+        .await?
+        .filter(|actor| {
+            actor
+                .session_fingerprint(session.csrf.as_bytes())
+                .zip(session.fingerprint.as_deref())
+                .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
+        }))
 }
 
 fn relative<'a>(mount: &str, path: &'a str) -> Option<&'a str> {

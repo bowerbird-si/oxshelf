@@ -10,6 +10,9 @@ use std::{
 use url::Url;
 
 use crate::schema::{InvalidPrefix, TablePrefix};
+#[path = "config_m5.rs"]
+mod m5;
+pub use m5::*;
 
 /// Errors in supported BookStack settings. Values are omitted from diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -123,11 +126,15 @@ impl ExportPdfCommand {
     }
 }
 
-fn enabled_setting(value: Option<&str>) -> Option<&str> {
+pub(crate) fn enabled_setting(value: Option<&str>) -> Option<&str> {
     value.filter(|word| !matches!(word.to_ascii_lowercase().as_str(), "" | "0" | "false" | "(false)"))
 }
 
-fn bool_setting(value: Option<&str>, key: &'static str, default: bool) -> Result<bool, ConfigError> {
+pub(crate) fn bool_setting(
+    value: Option<&str>,
+    key: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError> {
     match value.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
         None => Ok(default),
         Some("false" | "(false)" | "0") => Ok(false),
@@ -170,6 +177,13 @@ pub struct OxShelfConfig {
     export_pdf_command_timeout: Duration,
     allow_untrusted_server_fetching: bool,
     auto_lang_public: bool,
+    auth_method: AuthMethod,
+    auth_auto_initiate: bool,
+    app_key: Option<AppKey>,
+    ldap: LdapConfig,
+    saml2: Saml2Config,
+    oidc: OidcConfig,
+    social: SocialConfig,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -190,7 +204,7 @@ impl OxShelfConfig {
         V: Into<String>,
     {
         let values: BTreeMap<_, _> = pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        let get = |key| values.get(key).map(String::as_str);
+        let get = |key: &str| values.get(key).map(String::as_str);
         let mut app_url = Url::parse(get("APP_URL").unwrap_or("http://localhost"))
             .map_err(|_| ConfigError::Invalid("APP_URL"))?;
         if !matches!(app_url.scheme(), "http" | "https")
@@ -302,6 +316,16 @@ impl OxShelfConfig {
         if get("ALLOWED_SSR_HOSTS").is_some_and(|value| value.chars().any(char::is_control)) {
             return Err(ConfigError::Invalid("ALLOWED_SSR_HOSTS"));
         }
+        let auth_method = AuthMethod::parse(get("AUTH_METHOD"))?;
+        let auth_auto_initiate = bool_setting(get("AUTH_AUTO_INITIATE"), "AUTH_AUTO_INITIATE", false)?;
+        let app_key = match get("APP_KEY").filter(|value| !value.is_empty()) {
+            Some(raw) => Some(AppKey::parse(raw)?),
+            None => None,
+        };
+        let ldap = LdapConfig::parse(get)?;
+        let saml2 = Saml2Config::parse(get)?;
+        let oidc = OidcConfig::parse(get)?;
+        let social = SocialConfig::parse(get, &app_url)?;
         Ok(Self {
             drawio,
             app_timezone,
@@ -315,6 +339,13 @@ impl OxShelfConfig {
             export_pdf_command_timeout: Duration::from_secs(timeout),
             allow_untrusted_server_fetching,
             auto_lang_public,
+            auth_method,
+            auth_auto_initiate,
+            app_key,
+            ldap,
+            saml2,
+            oidc,
+            social,
             iframe_sources: iframe_sources(get("ALLOWED_IFRAME_SOURCES")),
             values,
             app_url,
@@ -431,6 +462,51 @@ impl OxShelfConfig {
     /// Whether guest locale negotiation is enabled (default true).
     pub fn auto_lang_public(&self) -> bool {
         self.auto_lang_public
+    }
+
+    /// Configured primary authentication method (`AUTH_METHOD`, default `standard`).
+    pub fn auth_method(&self) -> AuthMethod {
+        self.auth_method
+    }
+
+    /// Whether `AUTH_AUTO_INITIATE` is set.
+    pub fn auth_auto_initiate(&self) -> bool {
+        self.auth_auto_initiate
+    }
+
+    /// Returns whether login auto-initiation is active (`LoginService::shouldAutoInitiate`).
+    ///
+    /// Active only when `AUTH_AUTO_INITIATE=true`, no Socialite driver is active,
+    /// and `AUTH_METHOD` is `oidc` or `saml2`.
+    pub fn should_auto_initiate(&self) -> bool {
+        self.auth_auto_initiate
+            && !self.social.has_active_drivers()
+            && matches!(self.auth_method, AuthMethod::Oidc | AuthMethod::Saml2)
+    }
+
+    /// Validated Laravel `APP_KEY`, if configured.
+    pub fn app_key(&self) -> Option<&AppKey> {
+        self.app_key.as_ref()
+    }
+
+    /// Parsed LDAP configuration (`services.ldap`).
+    pub fn ldap(&self) -> &LdapConfig {
+        &self.ldap
+    }
+
+    /// Parsed SAML2 configuration (`saml2.php`).
+    pub fn saml2(&self) -> &Saml2Config {
+        &self.saml2
+    }
+
+    /// Parsed OIDC configuration (`oidc.php` plus `OIDC_ALLOWED_ALGS`).
+    pub fn oidc(&self) -> &OidcConfig {
+        &self.oidc
+    }
+
+    /// Parsed Socialite configuration for all 10 built-in drivers.
+    pub fn social(&self) -> &SocialConfig {
+        &self.social
     }
 
     /// Returns validated sources from the space-separated `ALLOWED_IFRAME_SOURCES` setting.
@@ -767,7 +843,7 @@ mod tests {
         let secrets = [
             ("DB_PASSWORD", "db-secret-fixture"),
             ("MAIL_PASSWORD", "mail-secret-fixture"),
-            ("APP_KEY", "app-key-fixture"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             ("OTHER_TOKEN", "unknown-secret-fixture"),
         ];
         let config = OxShelfConfig::from_pairs(secrets)?;
@@ -904,5 +980,344 @@ mod m3_tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod m5_tests {
+    use super::*;
+
+    #[test]
+    fn m5_defaults_and_auto_initiate() -> Result<(), ConfigError> {
+        let cfg = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        assert_eq!(cfg.auth_method(), AuthMethod::Standard);
+        assert!(!cfg.auth_auto_initiate());
+        assert!(!cfg.should_auto_initiate());
+        assert!(cfg.app_key().is_none());
+
+        assert!(cfg.ldap().server.is_none());
+        assert!(cfg.ldap().is_anonymous_bind());
+        assert_eq!(cfg.ldap().user_filter, "(&(uid={user}))");
+        assert_eq!(cfg.ldap().id_attribute, "uid");
+        assert_eq!(cfg.ldap().email_attribute, "mail");
+        assert_eq!(cfg.ldap().display_name_attributes, vec!["cn"]);
+        assert_eq!(cfg.ldap().group_attribute, "memberOf");
+        assert!(!cfg.ldap().user_to_groups);
+        assert!(!cfg.ldap().remove_from_groups);
+        assert!(!cfg.ldap().start_tls);
+
+        assert_eq!(cfg.saml2().name, "SSO");
+        assert_eq!(cfg.saml2().email_attribute, "email");
+        assert_eq!(cfg.saml2().display_name_attributes, vec!["username"]);
+        assert!(cfg.saml2().external_id_attribute.is_none());
+        assert_eq!(cfg.saml2().group_attribute, "group");
+        assert_eq!(cfg.saml2().idp_authn_context, Saml2AuthnContext::Default);
+        assert!(!cfg.saml2().authn_requests_signed);
+        assert!(!cfg.saml2().logout_request_signed);
+        assert!(!cfg.saml2().logout_response_signed);
+
+        assert_eq!(cfg.oidc().name, "SSO");
+        assert_eq!(cfg.oidc().display_name_claims, vec!["name"]);
+        assert_eq!(cfg.oidc().external_id_claim, "sub");
+        assert_eq!(cfg.oidc().groups_claim, "groups");
+        assert_eq!(cfg.oidc().end_session_endpoint, OidcEndSessionEndpoint::Disabled);
+        assert_eq!(cfg.oidc().allowed_algs, vec![OidcAlg::Rs256]);
+        assert!(!cfg.oidc().fetch_avatar);
+
+        assert_eq!(cfg.social().active_drivers().len(), 0);
+        assert!(!cfg.social().google_select_account);
+
+        // Auto-initiate requires OIDC or SAML2 AND zero active social drivers.
+        let oidc_auto = OxShelfConfig::from_pairs([("AUTH_METHOD", "oidc"), ("AUTH_AUTO_INITIATE", "true")])?;
+        assert!(oidc_auto.should_auto_initiate());
+
+        let saml_auto = OxShelfConfig::from_pairs([("AUTH_METHOD", "saml2"), ("AUTH_AUTO_INITIATE", "1")])?;
+        assert!(saml_auto.should_auto_initiate());
+
+        let ldap_auto = OxShelfConfig::from_pairs([("AUTH_METHOD", "ldap"), ("AUTH_AUTO_INITIATE", "true")])?;
+        assert!(!ldap_auto.should_auto_initiate());
+
+        let oidc_with_social = OxShelfConfig::from_pairs([
+            ("APP_URL", "https://wiki.example.test"),
+            ("AUTH_METHOD", "oidc"),
+            ("AUTH_AUTO_INITIATE", "true"),
+            ("GITHUB_APP_ID", "gh-id"),
+            ("GITHUB_APP_SECRET", "gh-secret"),
+        ])?;
+        assert!(oidc_with_social.social().has_active_drivers());
+        assert!(!oidc_with_social.should_auto_initiate());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_all_m5_settings_and_redacts_all_secrets() -> Result<(), ConfigError> {
+        let app_key_b64 = "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let raw_32_key = "0123456789abcdef0123456789abcdef";
+        let raw_cfg = OxShelfConfig::from_pairs([("APP_KEY", raw_32_key)])?;
+        assert_eq!(
+            raw_cfg.app_key().map(AppKey::as_bytes),
+            Some(b"0123456789abcdef0123456789abcdef")
+        );
+
+        let pairs = [
+            ("APP_URL", "https://wiki.example.test/kb"),
+            ("APP_KEY", app_key_b64),
+            ("AUTH_METHOD", "oidc"),
+            ("AUTH_AUTO_INITIATE", "true"),
+            // LDAP
+            ("LDAP_SERVER", "ldap.example.test:389"),
+            ("LDAP_DUMP_USER_DETAILS", "true"),
+            ("LDAP_DUMP_USER_GROUPS", "1"),
+            ("LDAP_DN", "cn=reader,dc=example,dc=test"),
+            ("LDAP_PASS", "ldap-super-secret-value"),
+            ("LDAP_BASE_DN", "ou=users,dc=example,dc=test"),
+            ("LDAP_USER_FILTER", "(&(sAMAccountName=${user}))"),
+            ("LDAP_VERSION", "3"),
+            ("LDAP_ID_ATTRIBUTE", "BIN;objectGUID"),
+            ("LDAP_EMAIL_ATTRIBUTE", "userPrincipalName"),
+            ("LDAP_DISPLAY_NAME_ATTRIBUTE", "givenName|sn"),
+            ("LDAP_FOLLOW_REFERRALS", "true"),
+            ("LDAP_USER_TO_GROUPS", "true"),
+            ("LDAP_GROUP_ATTRIBUTE", "memberOf"),
+            ("LDAP_REMOVE_FROM_GROUPS", "1"),
+            ("LDAP_TLS_INSECURE", "false"),
+            ("LDAP_TLS_CA_CERT", "/etc/ssl/certs/ca.pem"),
+            ("LDAP_START_TLS", "true"),
+            ("LDAP_THUMBNAIL_ATTRIBUTE", "thumbnailPhoto"),
+            // SAML2
+            ("SAML2_NAME", "Corp SAML"),
+            ("SAML2_DUMP_USER_DETAILS", "false"),
+            ("SAML2_EMAIL_ATTRIBUTE", "mail"),
+            ("SAML2_DISPLAY_NAME_ATTRIBUTES", "firstName|lastName"),
+            ("SAML2_EXTERNAL_ID_ATTRIBUTE", "uid"),
+            ("SAML2_USER_TO_GROUPS", "true"),
+            ("SAML2_GROUP_ATTRIBUTE", "roles"),
+            ("SAML2_REMOVE_FROM_GROUPS", "true"),
+            ("SAML2_AUTOLOAD_METADATA", "true"),
+            ("SAML2_IDP_ENTITYID", "https://idp.example.test/metadata.xml"),
+            ("SAML2_IDP_SSO", "https://idp.example.test/sso"),
+            ("SAML2_IDP_SLO", "https://idp.example.test/slo"),
+            ("SAML2_IDP_x509", "MIIC-idp-cert"),
+            ("SAML2_IDP_AUTHNCONTEXT", "urn:ctx:one urn:ctx:two"),
+            ("SAML2_SP_x509", "MIIC-sp-cert"),
+            ("SAML2_SP_x509_KEY", "saml-sp-private-key-secret"),
+            (
+                "SAML2_ONELOGIN_OVERRIDES",
+                r#"{"strict":true,"sp":{"privateKey":"saml-override-private-key-secret"},"security":{"lowercaseUrlencoding":true,"rejectDeprecatedAlgorithm":false}}"#,
+            ),
+            // OIDC
+            ("OIDC_NAME", "Corp OIDC"),
+            ("OIDC_DUMP_USER_DETAILS", "false"),
+            ("OIDC_DISPLAY_NAME_CLAIMS", "given_name|family_name"),
+            ("OIDC_EXTERNAL_ID_CLAIM", "preferred_username"),
+            ("OIDC_CLIENT_ID", "oxshelf-client"),
+            ("OIDC_CLIENT_SECRET", "oidc-client-secret-value"),
+            ("OIDC_ISSUER", "https://auth.example.test"),
+            ("OIDC_ISSUER_DISCOVER", "true"),
+            ("OIDC_PUBLIC_KEY", "file:///etc/oxshelf/oidc.pem"),
+            ("OIDC_AUTH_ENDPOINT", "https://auth.example.test/authorize"),
+            ("OIDC_TOKEN_ENDPOINT", "https://auth.example.test/token"),
+            ("OIDC_USERINFO_ENDPOINT", "https://auth.example.test/userinfo"),
+            ("OIDC_END_SESSION_ENDPOINT", "https://auth.example.test/logout"),
+            ("OIDC_ADDITIONAL_SCOPES", " groups, offline_access , , "),
+            ("OIDC_FETCH_AVATAR", "true"),
+            ("OIDC_USER_TO_GROUPS", "true"),
+            ("OIDC_GROUPS_CLAIM", "realm_access.roles"),
+            ("OIDC_REMOVE_FROM_GROUPS", "true"),
+            ("OIDC_ALLOWED_ALGS", "RS256, ES256, PS256, RS256"),
+            // All 10 Socialite drivers + extras
+            ("GOOGLE_APP_ID", "google-id"),
+            ("GOOGLE_APP_SECRET", "google-secret-value"),
+            ("GOOGLE_AUTO_REGISTER", "true"),
+            ("GOOGLE_AUTO_CONFIRM_EMAIL", "1"),
+            ("GOOGLE_SELECT_ACCOUNT", "true"),
+            ("GITHUB_APP_ID", "github-id"),
+            ("GITHUB_APP_SECRET", "github-secret-value"),
+            ("FACEBOOK_APP_ID", "facebook-id"),
+            ("FACEBOOK_APP_SECRET", "facebook-secret-value"),
+            ("SLACK_APP_ID", "slack-id"),
+            ("SLACK_APP_SECRET", "slack-secret-value"),
+            ("TWITTER_APP_ID", "twitter-id"),
+            ("TWITTER_APP_SECRET", "twitter-secret-value"),
+            ("AZURE_APP_ID", "azure-id"),
+            ("AZURE_APP_SECRET", "azure-secret-value"),
+            ("AZURE_TENANT", "tenant-uuid"),
+            ("OKTA_APP_ID", "okta-id"),
+            ("OKTA_APP_SECRET", "okta-secret-value"),
+            ("OKTA_BASE_URL", "https://org.okta.example.test"),
+            ("GITLAB_APP_ID", "gitlab-id"),
+            ("GITLAB_APP_SECRET", "gitlab-secret-value"),
+            ("GITLAB_BASE_URI", "https://git.example.test"),
+            ("TWITCH_APP_ID", "twitch-id"),
+            ("TWITCH_APP_SECRET", "twitch-secret-value"),
+            ("DISCORD_APP_ID", "discord-id"),
+            ("DISCORD_APP_SECRET", "discord-secret-value"),
+        ];
+
+        let cfg = OxShelfConfig::from_pairs(pairs)?;
+        assert_eq!(cfg.auth_method(), AuthMethod::Oidc);
+        assert_eq!(cfg.ldap().server.as_deref(), Some("ldap://ldap.example.test:389"));
+        assert!(!cfg.ldap().is_anonymous_bind());
+        assert_eq!(cfg.ldap().version, Some(3));
+        assert_eq!(cfg.ldap().display_name_attributes, vec!["givenName", "sn"]);
+        assert!(cfg.ldap().start_tls);
+
+        assert_eq!(cfg.saml2().name, "Corp SAML");
+        assert!(cfg.saml2().authn_requests_signed);
+        assert!(cfg.saml2().logout_request_signed);
+        assert!(cfg.saml2().logout_response_signed);
+        assert_eq!(
+            cfg.saml2().idp_authn_context,
+            Saml2AuthnContext::Explicit(vec!["urn:ctx:one".into(), "urn:ctx:two".into()])
+        );
+        assert_eq!(
+            cfg.saml2()
+                .overrides
+                .security
+                .as_ref()
+                .and_then(|s| s.reject_deprecated_algorithm),
+            Some(false)
+        );
+
+        assert_eq!(cfg.oidc().additional_scopes, vec!["groups", "offline_access"]);
+        assert_eq!(
+            cfg.oidc().allowed_algs,
+            vec![OidcAlg::Rs256, OidcAlg::Es256, OidcAlg::Ps256]
+        );
+        assert_eq!(cfg.oidc().groups_claim, "realm_access.roles");
+        assert!(matches!(
+            cfg.oidc().end_session_endpoint,
+            OidcEndSessionEndpoint::Url(_)
+        ));
+
+        assert_eq!(cfg.social().active_drivers().len(), 10);
+        let google = cfg.social().driver(SocialDriver::Google);
+        assert!(google.active);
+        assert!(google.auto_register);
+        assert!(google.auto_confirm_email);
+        assert_eq!(
+            google.redirect_uri.as_str(),
+            "https://wiki.example.test/kb/login/service/google/callback"
+        );
+        assert!(cfg.social().google_select_account);
+        assert_eq!(cfg.social().azure_tenant.as_deref(), Some("tenant-uuid"));
+        assert_eq!(
+            cfg.social().okta_base_url.as_ref().map(Url::as_str),
+            Some("https://org.okta.example.test/")
+        );
+        assert_eq!(
+            cfg.social().gitlab_base_uri.as_ref().map(Url::as_str),
+            Some("https://git.example.test/")
+        );
+
+        // Verify EVERY secret is redacted in Debug on both root config and sub-configs.
+        let debug_all = format!(
+            "{cfg:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+            cfg.app_key(),
+            cfg.ldap(),
+            cfg.saml2(),
+            cfg.oidc(),
+            cfg.social()
+        );
+        for secret in [
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "ldap-super-secret-value",
+            "saml-sp-private-key-secret",
+            "saml-override-private-key-secret",
+            "oidc-client-secret-value",
+            "google-secret-value",
+            "github-secret-value",
+            "facebook-secret-value",
+            "slack-secret-value",
+            "twitter-secret-value",
+            "azure-secret-value",
+            "okta-secret-value",
+            "gitlab-secret-value",
+            "twitch-secret-value",
+            "discord-secret-value",
+        ] {
+            assert!(
+                !debug_all.contains(secret),
+                "secret leaked in Debug output: {secret}"
+            );
+        }
+        assert!(debug_all.contains("[REDACTED]"));
+        Ok(())
+    }
+
+    #[test]
+    fn social_driver_requires_truthy_app_url_id_and_secret() -> Result<(), ConfigError> {
+        // Without APP_URL, social drivers stay inactive (matching services.callback_url = env('APP_URL', false)).
+        let no_url = OxShelfConfig::from_pairs([("GOOGLE_APP_ID", "id"), ("GOOGLE_APP_SECRET", "sec")])?;
+        assert!(!no_url.social().driver(SocialDriver::Google).active);
+
+        // PHP-falsy "0" or "false" disables the driver.
+        for falsy in ["", "0", "false", "(false)"] {
+            let cfg = OxShelfConfig::from_pairs([
+                ("APP_URL", "https://wiki.example.test"),
+                ("GOOGLE_APP_ID", falsy),
+                ("GOOGLE_APP_SECRET", "sec"),
+            ])?;
+            assert!(!cfg.social().driver(SocialDriver::Google).active);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_m5_settings() {
+        for (key, value) in [
+            ("AUTH_METHOD", "oauth"),
+            ("AUTH_METHOD", "STANDARD"),
+            ("AUTH_AUTO_INITIATE", "yes"),
+            ("APP_KEY", "too-short"),
+            ("APP_KEY", "base64:not-valid-base64!!!"),
+            ("APP_KEY", "base64:c2hvcnQ="),
+            ("LDAP_VERSION", "4"),
+            ("LDAP_START_TLS", "maybe"),
+            ("LDAP_USER_TO_GROUPS", "yes"),
+            ("SAML2_IDP_SSO", "javascript:alert(1)"),
+            ("SAML2_IDP_SLO", "ftp://idp.example.test/slo"),
+            ("SAML2_IDP_AUTHNCONTEXT", "   "),
+            ("SAML2_ONELOGIN_OVERRIDES", "not-json"),
+            ("SAML2_ONELOGIN_OVERRIDES", r#"{"strict":false}"#),
+            (
+                "SAML2_ONELOGIN_OVERRIDES",
+                r#"{"security":{"wantXMLValidation":false}}"#,
+            ),
+            (
+                "SAML2_ONELOGIN_OVERRIDES",
+                r#"{"idp":{"certFingerprint":"aa:bb"}}"#,
+            ),
+            ("SAML2_ONELOGIN_OVERRIDES", r#"{"unknownKey":true}"#),
+            ("OIDC_ISSUER", "http://insecure.example.test"),
+            ("OIDC_AUTH_ENDPOINT", "http://insecure.example.test/auth"),
+            ("OIDC_TOKEN_ENDPOINT", "http://insecure.example.test/token"),
+            ("OIDC_USERINFO_ENDPOINT", "http://insecure.example.test/userinfo"),
+            ("OIDC_END_SESSION_ENDPOINT", "http://insecure.example.test/logout"),
+            ("OIDC_PUBLIC_KEY", "-----BEGIN PUBLIC KEY-----"),
+            ("OIDC_PUBLIC_KEY", "file://"),
+            ("OIDC_ALLOWED_ALGS", ""),
+            ("OIDC_ALLOWED_ALGS", "none"),
+            ("OIDC_ALLOWED_ALGS", "HS256"),
+            ("OIDC_ALLOWED_ALGS", "RS256,HS256"),
+            ("GOOGLE_AUTO_REGISTER", "enabled"),
+            ("GITHUB_AUTO_CONFIRM_EMAIL", "2"),
+            ("OKTA_BASE_URL", "not a url"),
+            ("GITLAB_BASE_URI", "file:///etc/passwd"),
+        ] {
+            let result = OxShelfConfig::from_pairs([(key, value)]);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid(named)) if named == key),
+                "expected ConfigError::Invalid({key:?}) for value {value:?}, got {result:?}"
+            );
+        }
+        // SAML2_AUTOLOAD_METADATA requires SAML2_IDP_ENTITYID to be an HTTP(S) URL if set.
+        assert!(matches!(
+            OxShelfConfig::from_pairs([
+                ("SAML2_AUTOLOAD_METADATA", "true"),
+                ("SAML2_IDP_ENTITYID", "urn:not-a-url"),
+            ]),
+            Err(ConfigError::Invalid("SAML2_IDP_ENTITYID"))
+        ));
     }
 }

@@ -38,7 +38,7 @@ impl Default for AuthPolicy {
 impl AuthPolicy {
     fn from_config(config: &OxShelfConfig) -> Self {
         Self {
-            method: config.get("AUTH_METHOD").unwrap_or("standard").into(),
+            method: config.auth_method().as_str().into(),
             cost: config
                 .get("BCRYPT_ROUNDS")
                 .and_then(|value| value.parse().ok())
@@ -367,16 +367,38 @@ impl Repository {
             .filter(|user| user.credential == credential))
     }
 
-    /// Loads a session candidate with its current credential and checks password-only eligibility.
-    /// The caller must still verify the session fingerprint before trusting this identity.
+    /// Loads a non-public user candidate with its current credential digest, without
+    /// applying email-confirmation or MFA gates. Used by `LoginService::login`.
+    pub async fn session_candidate(&self, id: u32) -> DomainResult<Option<UserContext>> {
+        let mut ctx = match self.user_context(id).await {
+            Ok(ctx) if !ctx.is_guest() => ctx,
+            Ok(_) | Err(DomainError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let users = self.prefix.table("users");
+        let hash: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT password FROM {users} WHERE id=? AND (system_name IS NULL OR system_name<>?)"
+        )))
+        .bind(id)
+        .bind("public")
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(hash) = hash.filter(|hash| has_usable_password(hash)) else {
+            return Ok(None);
+        };
+        ctx.credential = Some(Sha256::digest(hash.as_bytes()).into());
+        Ok(Some(ctx))
+    }
+
+    /// Loads a session candidate with its current credential and checks eligibility,
+    /// requiring MFA to be verified when `mfa_values` exist or a role enforces MFA.
     ///
-    /// ```no_run
-    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
-    /// let candidate = repo.session_user(1).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn session_user(&self, id: u32) -> DomainResult<Option<UserContext>> {
+    /// Pass `mfa_verified = false` to fail closed on MFA-required accounts.
+    pub async fn session_user_with_mfa(
+        &self,
+        id: u32,
+        mfa_verified: bool,
+    ) -> DomainResult<Option<UserContext>> {
         let mut ctx = match self.user_context(id).await {
             Ok(ctx) if !ctx.is_guest() => ctx,
             Ok(_) | Err(DomainError::NotFound) => return Ok(None),
@@ -387,15 +409,36 @@ impl Repository {
         let roles = self.prefix.table("roles");
         let membership = self.prefix.table("role_user");
         let hash: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT password FROM {users} u WHERE u.id=? AND (u.system_name IS NULL OR u.system_name<>?) AND (NOT ? OR u.email_confirmed=1) AND NOT EXISTS(SELECT 1 FROM {values} WHERE user_id=u.id) AND NOT EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=u.id AND r.mfa_enforced=1)"
+            "SELECT password FROM {users} u WHERE u.id=? \
+             AND (u.system_name IS NULL OR u.system_name<>?) \
+             AND (NOT ? OR u.email_confirmed=1) \
+             AND (? OR (NOT EXISTS(SELECT 1 FROM {values} WHERE user_id=u.id) \
+                 AND NOT EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=u.id AND r.mfa_enforced=1)))"
         )))
-        .bind(id).bind("public").bind(self.confirmation_required().await?)
-        .fetch_optional(&self.pool).await?;
+        .bind(id)
+        .bind("public")
+        .bind(self.confirmation_required().await?)
+        .bind(mfa_verified)
+        .fetch_optional(&self.pool)
+        .await?;
         let Some(hash) = hash.filter(|hash| has_usable_password(hash)) else {
             return Ok(None);
         };
         ctx.credential = Some(Sha256::digest(hash.as_bytes()).into());
         Ok(Some(ctx))
+    }
+
+    /// Loads a session candidate with its current credential and checks password-only eligibility.
+    /// The caller must still verify the session fingerprint before trusting this identity.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let candidate = repo.session_user(1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn session_user(&self, id: u32) -> DomainResult<Option<UserContext>> {
+        self.session_user_with_mfa(id, false).await
     }
 
     /// Registers a standard account with the configured default role when sign-ups are enabled.
