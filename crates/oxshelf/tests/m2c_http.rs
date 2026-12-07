@@ -711,7 +711,7 @@ async fn s3_objects_are_signed_and_attachment_ranges_are_forwarded() -> Result {
 }
 
 #[tokio::test]
-async fn page_media_routes_hide_granted_pages_in_hidden_books() -> Result {
+async fn restricted_image_downloads_follow_page_view_in_hidden_books() -> Result {
     live(|f| async move {
         let visible = page(&f).await?;
         let hidden = page(&f).await?;
@@ -776,7 +776,13 @@ async fn page_media_routes_hide_granted_pages_in_hidden_books() -> Result {
         assert_eq!(&exact.2[..], independent);
 
         app.session = READER_SESSION;
-        for path in paths.into_iter().chain([visible_thumb]) {
+        for path in [hidden_path, hidden_thumb, draw_path, draw_thumb] {
+            app.get(path).await?.status(StatusCode::OK);
+        }
+        let exact = app.get(visible_thumb).await?;
+        exact.status(StatusCode::OK);
+        assert_eq!(&exact.2[..], independent);
+        for path in [&base64, &hidden_download, &hidden_edit, &hidden_list] {
             app.get(path).await?.status(StatusCode::NOT_FOUND);
         }
         app.get(gallery_path).await?.status(StatusCode::OK);

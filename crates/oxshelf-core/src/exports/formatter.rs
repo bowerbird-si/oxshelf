@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     time::Duration,
 };
@@ -68,15 +67,9 @@ impl ExportFormat {
         }
     }
 
-    /// Returns the response media type, e.g. `text/markdown`.
+    /// BookStack serves all five export representations as forced downloads.
     pub fn content_type(self) -> &'static str {
-        match self {
-            Self::Html => "text/html",
-            Self::Pdf => "application/pdf",
-            Self::Markdown => "text/markdown",
-            Self::Plaintext => "text/plain",
-            Self::Zip => "application/zip",
-        }
+        "application/octet-stream"
     }
 }
 
@@ -318,7 +311,7 @@ impl<'a> ExportFormatter<'a> {
                 (
                     "exports.book",
                     json!({
-                        "book": container_view(&book.entity, &description_html(&book.data)),
+                        "book": container_view(&book.entity, &description_html(&book.data)?),
                         "children": children
                     }),
                 )
@@ -327,7 +320,7 @@ impl<'a> ExportFormatter<'a> {
     }
 
     async fn chapter_view(&self, ch: &ChapterContents) -> DomainResult<Value> {
-        let mut data = container_view(&ch.chapter.entity, &description_html(&ch.chapter.data));
+        let mut data = container_view(&ch.chapter.entity, &description_html(&ch.chapter.data)?);
         let mut pages = Vec::new();
         for page in &ch.pages {
             pages.push(self.page_view(page, false).await?);
@@ -358,7 +351,7 @@ impl<'a> ExportFormatter<'a> {
         date.and_then(|date| jiff::Timestamp::new(date.unix_timestamp(), date.nanosecond() as i32).ok())
             .map(|timestamp| {
                 timestamp
-                    .to_zoned_datetime(self.config.app_timezone().clone())
+                    .to_zoned_datetime(self.config.display_timezone().clone())
                     .strftime("%Y-%m-%d %H:%M:%S %Z")
                     .to_string()
             })
@@ -368,6 +361,26 @@ impl<'a> ExportFormatter<'a> {
     async fn author_name(&self, user: Option<u32>) -> DomainResult<Option<String>> {
         let Some(id) = user else { return Ok(None) };
         Ok(self.repo.user(id).await?.map(|user| user.name))
+    }
+
+    pub(super) async fn image_asset(
+        &self,
+        images: &ImageService<'_>,
+        url: &Url,
+        cap: u64,
+    ) -> DomainResult<(&'static str, Vec<u8>)> {
+        let path = self.disks.image_url_path(url)?;
+        if path.to_ascii_lowercase().ends_with(".svg") {
+            let object = images.open_authorized(Some(self.actor), &path).await?;
+            let bytes = object_bytes(object, cap.min(1024 * 1024)).await?;
+            let safe = super::svg::sanitize(&bytes).ok_or(DomainError::NotFound)?;
+            if safe.len() as u64 > cap {
+                return Err(DomainError::NotFound);
+            }
+            return Ok(("image/svg+xml", safe));
+        }
+        let image = images.api_image_for_url(self.actor, url).await?;
+        Ok((image.mime, object_bytes(image.object, cap).await?))
     }
 
     /// Embeds accessible uploads without fetching arbitrary remote URLs, then expands relative links.
@@ -401,9 +414,8 @@ impl<'a> ExportFormatter<'a> {
                     continue;
                 };
                 let Some(image) = tokio::time::timeout(Duration::from_secs(3), async {
-                    let image = images.api_image_for_url(self.actor, &url).await.ok()?;
-                    let bytes = object_bytes(image.object, budget as u64).await.ok()?;
-                    Some(data_uri(image.mime, &bytes))
+                    let (mime, bytes) = self.image_asset(&images, &url, budget as u64).await.ok()?;
+                    Some(data_uri(mime, &bytes))
                 })
                 .await
                 .ok()
@@ -483,15 +495,22 @@ pub(super) async fn object_bytes(object: crate::media::StoredObject, cap: u64) -
     Ok(bytes)
 }
 
-pub(super) fn description_html(data: &crate::models::ContainerData) -> Cow<'_, str> {
-    if php_truthy(&data.description_html) {
-        Cow::Borrowed(&data.description_html)
+const PHP_TRIM: [char; 6] = [' ', '\t', '\n', '\r', '\0', '\x0b'];
+
+pub(super) fn description_html(data: &crate::models::ContainerData) -> DomainResult<String> {
+    let source = if php_truthy(&data.description_html) {
+        std::borrow::Cow::Borrowed(data.description_html.as_str())
     } else {
-        Cow::Owned(format!(
+        std::borrow::Cow::Owned(format!(
             "<p>{}</p>",
             crate::markdown::escape(&data.description).replace('\n', "<br />\n")
         ))
+    };
+    let (_, mut clean) = crate::entities::ContentOptions::default().prepare(&source)?;
+    if !php_truthy(Document::fragment(clean.as_str()).text().trim_matches(PHP_TRIM)) {
+        clean = "<p></p>".into();
     }
+    Ok(clean)
 }
 
 fn container_view(entity: &Entity, description: &str) -> Value {
@@ -521,17 +540,21 @@ fn container_text(
 ) -> DomainResult<String> {
     if !markdown {
         let intro = format!("{name}\n{}", data.description);
-        let intro = if book { intro.trim_end() } else { intro.trim() };
+        let intro = if book {
+            intro.trim_end_matches(PHP_TRIM)
+        } else {
+            intro.trim_matches(PHP_TRIM)
+        };
         return Ok(format!("{intro}\n\n{}", children.join("\n\n")));
     }
     let mut output = format!("# {name}\n\n");
-    let description = html_to_markdown(&description_html(data))?;
+    let description = html_to_markdown(&description_html(data)?)?;
     if php_truthy(&description) {
         output.push_str(&description);
         output.push_str("\n\n");
     }
     output.push_str(&children.join("\n\n"));
-    Ok(output.trim().to_owned())
+    Ok(output.trim_matches(PHP_TRIM).to_owned())
 }
 
 fn plain(html: &str) -> String {
@@ -553,7 +576,7 @@ fn plain(html: &str) -> String {
     }
     let mut collapsed = String::new();
     let mut newline = false;
-    for ch in text.trim().chars() {
+    for ch in text.trim_matches(PHP_TRIM).chars() {
         if ch != '\n' || !newline {
             collapsed.push(ch);
         }
@@ -573,6 +596,26 @@ fn inline_text_tag(tag: &str) -> bool {
 mod tests {
     use super::*;
     use crate::models::ContainerData;
+
+    #[test]
+    fn legacy_descriptions_are_filtered_and_php_trim_preserves_nbsp() -> DomainResult<()> {
+        let mut data = ContainerData {
+            description: String::new(),
+            description_html: "<p><br>  </p>".into(),
+            default_template_id: None,
+            image_id: None,
+            sort_rule_id: None,
+        };
+        assert_eq!(description_html(&data)?, "<p></p>");
+        data.description_html = "<p onclick=\"bad()\">Hello</p><script>bad()</script>".into();
+        assert_eq!(description_html(&data)?, "<p>Hello</p>");
+        assert_eq!(plain("<p>&nbsp;content&nbsp;</p>"), "\u{a0}content\u{a0}");
+        assert_eq!(
+            container_text("Title", &data, true, true, &["last\u{a0} \n".into()])?,
+            "# Title\n\nHello\n\nlast\u{a0}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn markdown_and_plaintext_body_rules() -> DomainResult<()> {

@@ -5,6 +5,7 @@ use axum::{
 use oxshelf_core::{
     exports::ExportFormat,
     models::{EntityKey, EntityType},
+    permissions::Permission,
 };
 
 use super::{ApiError, ApiRequest, ApiResult};
@@ -36,7 +37,10 @@ pub(super) async fn dispatch(request: &ApiRequest<'_>) -> ApiResult<Option<Respo
             .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         return Ok(Some(response));
     }
-    m4a_exports::require_export(&request.actor)?;
+    if !request.actor.has(Permission::ContentExport) {
+        let locale = m4a_exports::actor_locale(request.app, &request.actor).await?;
+        return Ok(Some(m4a_exports::denied(request.app, &locale)));
+    }
     let id = id
         .parse()
         .map_err(|_| ApiError::from(oxshelf_core::DomainError::NotFound))?;
@@ -46,7 +50,17 @@ pub(super) async fn dispatch(request: &ApiRequest<'_>) -> ApiResult<Option<Respo
         EntityKey::new(id, kind),
         format,
         None,
+        request.headers,
+        &request.method,
     )
     .await?;
     Ok(Some(response))
+}
+
+pub(super) fn is_zip_path(path: &str) -> bool {
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["api", "books" | "pages" | "chapters", _, "export", "zip"]
+    )
 }

@@ -34,7 +34,8 @@ recognize the baseline and serve the wiki under the path in `APP_URL`. The web a
 standard account login, content editing, permissions, and administration. The REST API covers
 content, collaboration, search, and administration. The audit log is available in the web UI and
 REST API. Webhooks and watch and mention notifications are delivered through a database queue.
-Import and export endpoints are not implemented yet.
+HTML, PDF, Markdown, plaintext, and portable ZIP exports are available through the web app and REST API.
+ZIP import and visual revision diffs are not implemented yet.
 
 ## Installation and configuration
 

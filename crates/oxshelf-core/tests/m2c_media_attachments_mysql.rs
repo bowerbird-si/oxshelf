@@ -443,7 +443,7 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
 }
 
 #[tokio::test]
-async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Result {
+async fn restricted_image_reads_follow_page_view_while_editors_keep_their_own_scope() -> Result {
     live(|f| async move {
         let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local_secure_restricted")])?;
         let root = tempfile::tempdir()?;
@@ -476,8 +476,7 @@ async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Resu
         };
         let draft = f.repo.create_draft_page(&admin, visible_book.key.id, None).await?;
         let entities = f.table("entities");
-        sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=? WHERE id=?")))
-            .bind(reader.id()).bind(draft.entity.key.id).execute(&f.pool).await?;
+
 
         let png = Image::create(32, 24)?.to_png()?.into_bytes();
         let gallery = images.create(&admin, PageImageKind::Gallery, visible.key.id, "Visible image.png", png.clone()).await?;
@@ -486,6 +485,8 @@ async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Resu
         let draft_drawing = images.create(&admin, PageImageKind::Drawio, draft.entity.key.id, "Draft drawing.png", png.clone()).await?;
         let link = attachments.link(&admin, hidden.key.id, "Hidden link", "https://example.test/").await?;
         let draft_link = attachments.link(&admin, draft.entity.key.id, "Draft link", "https://example.test/").await?;
+        sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=? WHERE id=?")))
+            .bind(reader.id()).bind(draft.entity.key.id).execute(&f.pool).await?;
         PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, hidden_book.key,
             &[EntityPermissionRule {role_id: role.id, ..Default::default()}], None).await?;
         PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, hidden.key,
@@ -509,8 +510,12 @@ async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Resu
         for row in [&hidden_gallery, &drawing, &draft_drawing] {
             let (parent, name) = row.path.rsplit_once('/').ok_or("image path")?;
             for path in [row.path.clone(), format!("{parent}/thumbs-150-150/{name}")] {
-                assert!(matches!(images.serve(Some(&reader), &path).await, Err(DomainError::NotFound)));
-                assert!(images.serve(Some(&admin), &path).await.is_ok());
+                assert!(images.serve(Some(&reader), &path).await.is_ok());
+                if row.id == draft_drawing.id {
+                    assert!(matches!(images.serve(Some(&admin), &path).await, Err(DomainError::NotFound)));
+                } else {
+                    assert!(images.serve(Some(&admin), &path).await.is_ok());
+                }
             }
         }
         for row in [&drawing, &draft_drawing] {
@@ -534,6 +539,9 @@ async fn page_media_checks_book_and_draft_creator_and_exact_path_owner() -> Resu
         std::fs::write(invalid_file, &png)?;
         assert!(matches!(images.serve(Some(&reader), &invalid).await, Err(DomainError::NotFound)));
         assert!(images.serve(Some(&reader), &exact).await.is_ok());
+        // A direct row takes precedence over the visible image's thumbnail relationship.
+        PermissionsUpdater::new(&f.repo).update_entity_permissions(&admin, hidden.key,
+            &[EntityPermissionRule {role_id: role.id, ..Default::default()}], None).await?;
         let table = f.table("images");
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (path,type,uploaded_to,name,url) VALUES (?,'gallery',?,'Independent original',?)"

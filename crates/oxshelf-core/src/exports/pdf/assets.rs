@@ -18,7 +18,8 @@ use super::{HTML_CAP, PdfExportError, css, invalid_path};
 use crate::{
     exports::{
         ExportFormatter,
-        formatter::{app_base, app_link, data_uri, object_bytes},
+        formatter::{app_base, app_link, data_uri},
+        svg,
     },
     media::ImageService,
     ssr::{SsrUrlValidator, is_public},
@@ -182,6 +183,7 @@ fn apply(html: &str, replacements: Vec<Replacement>, inline: bool) -> String {
     }
     if inline {
         doc.select_single("head").prepend_html(concat!(
+            "<meta charset=\"utf-8\">",
             "<meta http-equiv=\"Content-Security-Policy\" content=\"",
             "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; ",
             "img-src data:; font-src data:; base-uri 'none'; form-action 'none'\">",
@@ -377,7 +379,10 @@ impl Assets<'_> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
         {
             let payload = decode_data_uri(raw.trim(), MAX_ASSET as usize).ok()?;
-            let mime = asset_mime("", kind, &payload.bytes, self.inline)?;
+            if let Some(safe) = svg::sanitize(&payload.bytes) {
+                return Some(data_uri("image/svg+xml", &safe));
+            }
+            let mime = asset_mime(kind, &payload.bytes)?;
             return Some(data_uri(mime, &payload.bytes));
         }
         let url = self.asset_url(base, raw)?;
@@ -479,8 +484,13 @@ impl Assets<'_> {
                 return None;
             }
             let images = ImageService::new(self.formatter.repo, self.formatter.disks);
-            let image = images.api_image_for_url(self.formatter.actor, &url).await.ok()?;
-            (object_bytes(image.object, cap).await.ok()?, url)
+            let (mime, bytes) = self.formatter.image_asset(&images, &url, cap).await.ok()?;
+            self.remaining -= bytes.len() as u64;
+            return Some(Blob {
+                mime,
+                bytes,
+                effective_url: url,
+            });
         } else if url.origin() == self.app.origin() {
             let path = url.path().strip_prefix(self.app.path())?;
             let path = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
@@ -503,7 +513,13 @@ impl Assets<'_> {
             return None;
         };
         self.remaining -= bytes.len() as u64;
-        let mime = asset_mime(effective_url.path(), kind, &bytes, self.inline)?;
+        let (mime, bytes) = if kind != Kind::Stylesheet
+            && let Some(safe) = svg::sanitize(&bytes)
+        {
+            ("image/svg+xml", safe)
+        } else {
+            (asset_mime(kind, &bytes)?, bytes)
+        };
         Some(Blob {
             bytes,
             mime,
@@ -563,7 +579,7 @@ impl Assets<'_> {
     }
 }
 
-fn asset_mime(path: &str, kind: Kind, bytes: &[u8], inline: bool) -> Option<&'static str> {
+fn asset_mime(kind: Kind, bytes: &[u8]) -> Option<&'static str> {
     if kind == Kind::Stylesheet {
         return Some("text/css");
     }
@@ -574,12 +590,6 @@ fn asset_mime(path: &str, kind: Kind, bytes: &[u8], inline: bool) -> Option<&'st
         )
     {
         return Some(mime);
-    }
-    if !inline
-        && (path.to_ascii_lowercase().ends_with(".svg")
-            || std::str::from_utf8(bytes).is_ok_and(|s| s.trim_start().starts_with("<svg")))
-    {
-        return Some("image/svg+xml");
     }
     if kind != Kind::Image {
         if bytes.starts_with(b"\0\x01\0\0") {

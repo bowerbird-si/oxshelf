@@ -35,12 +35,14 @@ use tower::ServiceExt;
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const APP: &str = "https://example.test/wiki";
 const CSRF: &str = "0123456789012345678901234567890123456789";
+const MIME: &str = "application/octet-stream";
+const PERMISSION_JSON: &str = "You do not have permission to perform the requested action.";
 const FORMATS: [(&str, &str, &str); 5] = [
-    ("html", "html", "text/html"),
-    ("pdf", "pdf", "application/pdf"),
-    ("markdown", "md", "text/markdown"),
-    ("plaintext", "txt", "text/plain"),
-    ("zip", "zip", "application/zip"),
+    ("html", "html", MIME),
+    ("pdf", "pdf", MIME),
+    ("markdown", "md", MIME),
+    ("plaintext", "txt", MIME),
+    ("zip", "zip", MIME),
 ];
 
 struct Auth {
@@ -70,6 +72,8 @@ impl App {
         )?;
         let mut settings = vec![
             ("APP_URL", APP.to_owned()),
+            ("APP_TIMEZONE", "Asia/Tokyo".into()),
+            ("APP_DISPLAY_TIMEZONE", "America/New_York".into()),
             ("MAIL_DRIVER", "array".into()),
             ("CACHE_DRIVER", "array".into()),
             ("BCRYPT_ROUNDS", "4".into()),
@@ -80,7 +84,7 @@ impl App {
                 let capture = root.path().join("capture.html");
                 let program = root.path().join("pdf-converter");
                 let action = if timeout {
-                    "printf '%s\n' \"$1\" > \"$3\"\nexec sleep 10\n"
+                    "sleep 10 &\nworker=$!\nprintf '%s\n' \"$1\" \"$$\" \"$worker\" > \"$3\"\nwait \"$worker\"\n"
                 } else {
                     "cp \"$1\" \"$3\"\nprintf '%%PDF-1.7\\n' > \"$2\"\n"
                 };
@@ -345,6 +349,17 @@ async fn all_thirty_routes_and_download_contracts() -> Result {
             .set("instance-id", &json!("fixture-instance"))
             .await?;
         SettingsRepo::new(&f.repo).set_user(1, "language", "fr").await?;
+        let entities = f.table("entities");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {entities} SET created_at='2025-01-15 12:00:00' WHERE id=? AND type='page'"
+        )))
+        .bind(page.id)
+        .execute(&f.pool)
+        .await?;
+        let (second, second_actor, _) = app.principal(&f, "second", EXPORT).await?;
+        SettingsRepo::new(&f.repo)
+            .set_user(second_actor.id(), "language", "fr")
+            .await?;
         let (reader, _, _) = app.principal(&f, "reader", READ).await?;
         for (root, path, collection, slug, item) in [
             ("book", "/books/handbook", "books", "handbook", book),
@@ -368,7 +383,12 @@ async fn all_thirty_routes_and_download_contracts() -> Result {
                     format!("{path}/export/{format}"),
                     format!("/api/{collection}/{}/export/{format}", item.id),
                 ] {
-                    let reply = app.request(&app.admin, &url, Method::GET, None).await?;
+                    let auth = if root == "page" && !url.starts_with("/api/") {
+                        &second
+                    } else {
+                        &app.admin
+                    };
+                    let reply = app.request(auth, &url, Method::GET, None).await?;
                     assert_eq!(reply.status(), StatusCode::OK, "{url}");
                     assert_eq!(reply.headers()[header::CONTENT_TYPE], media);
                     assert_eq!(
@@ -379,7 +399,9 @@ async fn all_thirty_routes_and_download_contracts() -> Result {
                     if url.starts_with("/api/") {
                         assert!(reply.headers().contains_key("x-ratelimit-remaining"));
                     }
+                    let content_len: usize = reply.headers()[header::CONTENT_LENGTH].to_str()?.parse()?;
                     let data = body(reply, &url, StatusCode::OK).await?;
+                    assert_eq!(content_len, data.len());
                     match format {
                         "html" => {
                             let html = String::from_utf8(data)?;
@@ -394,6 +416,10 @@ async fn all_thirty_routes_and_download_contracts() -> Result {
                                 assert!(html.contains(marker), "missing {marker:?} in {url}");
                             }
                             assert!(!html.contains("forbidden_marker"));
+                            assert!(html.contains("export-engine-none"));
+                            if root == "page" {
+                                assert!(html.contains("2025-01-15 07:00:00 EST"), "{url}");
+                            }
                         }
                         "pdf" => assert!(data.starts_with(b"%PDF-1.7")),
                         "markdown" => {
@@ -417,22 +443,68 @@ async fn all_thirty_routes_and_download_contracts() -> Result {
                         }
                         _ => unreachable!(),
                     }
-                    let denied = app.get(&reader, &url, StatusCode::FORBIDDEN).await?;
                     if url.starts_with("/api/") {
-                        assert_eq!(serde_json::from_slice::<Value>(&denied)?["error"]["code"], 403);
+                        let denied = app.get(&reader, &url, StatusCode::FORBIDDEN).await?;
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&denied)?,
+                            json!({"error": PERMISSION_JSON})
+                        );
+                    } else {
+                        let response = app.request(&reader, &url, Method::GET, None).await?;
+                        assert_eq!(response.status(), StatusCode::FOUND);
+                        assert_eq!(response.headers()[header::LOCATION], "/wiki/");
                     }
                 }
             }
         }
         let docs: Value =
             serde_json::from_slice(&app.get(&app.admin, "/api/docs.json", StatusCode::OK).await?)?;
-        for collection in ["books", "chapters", "pages"] {
+        // Route and generator metadata from BookStack v26.09.3's routes/api.php
+        // and the exact descriptions parsed from the Export API controller docblocks.
+        for (collection, entity) in [("books", "Book"), ("chapters", "Chapter"), ("pages", "Page")] {
             let rows = docs[collection].as_array().ok_or("missing docs group")?;
-            for (format, _, media) in FORMATS {
-                assert!(rows.iter().any(|row| row["uri"]
-                    == format!("api/{collection}/{{id}}/export/{format}")
-                    && row["method"] == "GET"
-                    && row["response_content_type"] == media));
+            for (path, method, kebab, label) in [
+                ("html", "exportHtml", "export-html", "contained HTML file"),
+                ("pdf", "exportPdf", "export-pdf", "PDF file"),
+                ("markdown", "exportMarkdown", "export-markdown", "markdown file"),
+                (
+                    "plaintext",
+                    "exportPlainText",
+                    "export-plain-text",
+                    "plain text file",
+                ),
+                (
+                    "zip",
+                    "exportZip",
+                    "export-zip",
+                    if entity == "Book" {
+                        "contained ZIP export file"
+                    } else {
+                        "contained ZIP file"
+                    },
+                ),
+            ] {
+                let uri = format!("api/{collection}/{{id}}/export/{path}");
+                let row = rows
+                    .iter()
+                    .find(|row| row["uri"] == uri)
+                    .ok_or("missing export docs row")?;
+                let trailing = if matches!(path, "html" | "pdf") { " " } else { "" };
+                assert_eq!(*row, json!({
+                    "name": format!("{collection}-{kebab}"),
+                    "uri": uri,
+                    "method": "GET",
+                    "controller": format!(r"BookStack\Exports\Controllers\{entity}ExportApiController"),
+                    "controller_method": method,
+                    "controller_method_kebab": kebab,
+                    "base_model": collection,
+                    "description": format!("Export a {} as a {label}.{trailing}", entity.to_ascii_lowercase()),
+                    "body_params": null,
+                    "model_description": null,
+                    "example_request": null,
+                    "example_response": null,
+                }));
+
             }
         }
         Ok(())
@@ -475,6 +547,12 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
         .bind(loose.id)
         .execute(&f.pool)
         .await?;
+        let descriptions = f.table("entity_container_data");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {descriptions} SET description_html=? WHERE entity_type='book' AND entity_id=?")))
+            .bind(r#"<p onclick="legacy_js()">Legacy description</p><script>legacy_script()</script>"#)
+            .bind(book.id).execute(&f.pool).await?;
+        sqlx::query(AssertSqlSafe(format!("UPDATE {descriptions} SET description_html='<p><br> </p>' WHERE entity_type='chapter' AND entity_id=?")))
+            .bind(shown.id).execute(&f.pool).await?;
         let admin = f.repo.user_context(1).await?;
         let permissions = PermissionsUpdater::new(&f.repo);
         permissions
@@ -521,12 +599,14 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
                 )
                 .await?;
             assert_eq!(serde_json::from_slice::<Value>(&denied)?["error"]["code"], 404);
-            app.get(
-                &reader,
-                &format!("/books/tree/page/someone-elses-draft/export/{format}"),
-                StatusCode::NOT_FOUND,
-            )
-            .await?;
+            if format == "html" {
+                app.get(
+                    &reader,
+                    "/books/tree/page/someone-elses-draft/export/html",
+                    StatusCode::NOT_FOUND,
+                )
+                .await?;
+            }
             app.get(
                 &reader,
                 &format!("/api/chapters/{}/export/{format}", hidden.id),
@@ -577,6 +657,8 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
                 );
                 assert_eq!(book["book"]["chapters"][0]["pages"][0]["id"], published.id);
                 assert_eq!(book["book"]["pages"], json!([]));
+                assert_eq!(book["book"]["description_html"], "<p>Legacy description</p>");
+                assert_eq!(chapter["chapter"]["description_html"], "<p></p>");
                 continue;
             }
             if format != "pdf" {
@@ -597,6 +679,11 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
             } else {
                 String::from_utf8(bytes_book)?
             };
+            if format != "plaintext" {
+                assert!(book_text.contains("Legacy description"));
+                assert!(!book_text.contains("legacy_js"));
+                assert!(!book_text.contains("legacy_script"));
+            }
             assert!(
                 book_text.contains("Promoted Child"),
                 "{format}: hidden chapter child was not promoted"
@@ -610,8 +697,70 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
                 "{format}"
             );
         }
+        let disks = MediaStorage::new(&app.config, app.root.path())?;
+        let service = AttachmentService::new(&f.repo, &disks);
+        let tmp = tempfile::NamedTempFile::new()?;
+        std::fs::write(tmp.path(), b"hidden parent file")?;
+        let file = service
+            .api_create(
+                &admin,
+                published.id,
+                "file.txt",
+                None,
+                Some(AttachmentUpload {
+                    name: "file.txt".into(),
+                    file: tokio::fs::File::open(tmp.path()).await?,
+                    len: 18,
+                }),
+            )
+            .await?;
+        let link = service
+            .api_create(
+                &admin,
+                published.id,
+                "External link",
+                Some("https://example.net/resource"),
+                None,
+            )
+            .await?;
+        let images = ImageService::new(&f.repo, &disks);
+        let png = laravel_rust_image::Image::create(6, 6)?.to_png()?.into_bytes();
+        let image = images
+            .create(
+                &admin,
+                PageImageKind::Gallery,
+                published.id,
+                "hidden-book.png",
+                png.clone(),
+            )
+            .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {entities} SET created_by=1 WHERE id=? AND type='page'"
+        )))
+        .bind(own.id)
+        .execute(&f.pool)
+        .await?;
+        // Treat the image as previously uploaded, before this page became a draft.
+        sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET draft=0 WHERE page_id=?")))
+            .bind(own.id).execute(&f.pool).await?;
+        let owned_image = images.create(&admin, PageImageKind::Gallery, own.id, "owned-draft.png", png).await?;
+        sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET draft=1 WHERE page_id=?")))
+            .bind(own.id).execute(&f.pool).await?;
+        for (target, html) in [
+            (published, format!("<img src=\"{}\"><img src=\"{}\">", image.url, owned_image.url)),
+            (own, format!("<img src=\"{}\">", owned_image.url)),
+        ] {
+            sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET html=? WHERE page_id=?")))
+                .bind(html).bind(target.id).execute(&f.pool).await?;
+        }
+        let admin_html = String::from_utf8(app.get(&app.admin, &format!("/api/pages/{}/export/html", published.id), StatusCode::OK).await?)?;
+        assert!(admin_html.contains(&owned_image.url), "draft creator should not embed the new owner's image");
+        assert_eq!(admin_html.matches("data:image/png;base64,").count(), 1);
         // The parent slug identifies the route but does not impose an extra View check.
-        for (target, view) in [(book, false), (shown, true), (published, true)] {
+        // Fixture setup only: the app correctly forbids changing another owner's draft restrictions.
+        sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET draft=0 WHERE page_id=?")))
+            .bind(own.id).execute(&f.pool).await?;
+        for (target, view) in [(book, false), (shown, true), (published, true), (own, true)] {
             permissions
                 .update_entity_permissions(
                     &admin,
@@ -625,6 +774,8 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
                 )
                 .await?;
         }
+        sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET draft=1 WHERE page_id=?")))
+            .bind(own.id).execute(&f.pool).await?;
         app.get(&reader, "/books/tree/export/plaintext", StatusCode::NOT_FOUND)
             .await?;
         app.get(
@@ -640,6 +791,42 @@ async fn drafts_and_hidden_chapters_follow_each_format() -> Result {
         )
         .await?;
 
+        let published_path = format!("/api/pages/{}/export", published.id);
+        let html = String::from_utf8(
+            app.get(&reader, &format!("{published_path}/html"), StatusCode::OK)
+                .await?,
+        )?;
+        assert!(html.contains("data:image/png;base64,"));
+        let own_html = String::from_utf8(
+            app.get(
+                &reader,
+                &format!("/api/pages/{}/export/html", own.id),
+                StatusCode::OK,
+            )
+            .await?,
+        )?;
+        assert!(
+            own_html.contains("data:image/png;base64,"),
+            "draft media must follow owned_by"
+        );
+        let archive = app
+            .get(&reader, &format!("{published_path}/zip"), StatusCode::OK)
+            .await?;
+        let (payload, mut archive) = zip_payload(&archive)?;
+        assert_eq!(payload["page"]["attachments"][0]["id"], file.id);
+        assert_eq!(payload["page"]["attachments"][1]["id"], link.id);
+        assert_eq!(
+            payload["page"]["attachments"][1]["link"],
+            "https://example.net/resource"
+        );
+        let name = payload["page"]["attachments"][0]["file"]
+            .as_str()
+            .ok_or("file ref missing")?;
+        let mut bytes = String::new();
+        archive
+            .by_name(&format!("files/{name}"))?
+            .read_to_string(&mut bytes)?;
+        assert_eq!(bytes, "hidden parent file");
         Ok(())
     })
     .await
@@ -671,9 +858,23 @@ async fn secure_images_zip_links_and_offline_command_assets() -> Result {
                 name: "portable.txt".into(), file: tokio::fs::File::open(tmp.path()).await?, len: 19,
             }),
         ).await?;
+        let svg = |stem: &str| format!("uploads/images/gallery/{stem}.svg");
+        let images_table = f.table("images");
+        let mut svg_urls = Vec::new();
+        for (stem, target) in [("visible", shown), ("private", hidden)] {
+            let path = svg(stem);
+            let url = format!("{APP}/{path}");
+            let file = app.root.path().join("storage").join(&path);
+            std::fs::create_dir_all(file.parent().ok_or("SVG parent missing")?)?;
+            std::fs::write(file, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" onload="bad()"><rect width="12" height="12"/><script>{stem}_svg_script</script></svg>"#))?;
+            sqlx::query(AssertSqlSafe(format!("INSERT INTO {images_table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,'gallery',?,1,1,NOW(),NOW())")))
+                .bind(stem).bind(format!("/{path}")).bind(&url).bind(target.id).execute(&f.pool).await?;
+            svg_urls.push(url);
+        }
+        let [shown_svg, hidden_svg] = svg_urls.as_slice() else { return Err("SVG fixtures missing".into()) };
         let pages = f.table("entity_page_data");
         let html = format!(
-            r#"<p>Visible content</p><img src="{}"><img src="{}"><img src="//remote.invalid/image.png" srcset="https://remote.invalid/source.png 1x"><a href="{APP}/books/portable/chapter/notes">Notes</a><a href="{APP}/attachments/{}">Attachment</a><a href="/wiki/link/{}">Visible</a><details><summary>More</summary></details>"#,
+            r#"<p>Visible content 日本語 français</p><img src="{}"><img src="{}"><img src="{shown_svg}"><img src="{hidden_svg}"><img src="//remote.invalid/image.png" srcset="https://remote.invalid/source.png 1x"><a href="{APP}/books/portable/chapter/notes">Notes</a><a href="{APP}/attachments/{}">Attachment</a><a href="/wiki/link/{}">Visible</a><details><summary>More</summary></details>"#,
             shown_img.url, hidden_img.url, attachment.id, shown.id,
         );
         sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET html=?,markdown=? WHERE page_id=?")))
@@ -697,11 +898,23 @@ async fn secure_images_zip_links_and_offline_command_assets() -> Result {
         let html = String::from_utf8(app.get(&reader, &format!("{path}/html"), StatusCode::OK).await?)?;
         assert_eq!(html.matches("data:image/png;base64,").count(), 1);
         assert!(html.contains(&hidden_img.url), "contained HTML should retain the inaccessible image URL");
+        assert!(html.contains(hidden_svg));
+        assert!(!html.contains(shown_svg));
+        let embedded = html.split_once("<img src=\"data:image/svg+xml;base64,").ok_or("visible SVG not embedded")?.1
+            .split('"').next().ok_or("visible SVG data missing")?;
+        let svg = String::from_utf8(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, embedded)?)?;
+        assert!(svg.contains("<rect"));
+        assert!(!svg.contains("script"));
+        assert!(!svg.contains("onload"));
         let output = app.get(&reader, &format!("{path}/pdf"), StatusCode::OK).await?;
         assert!(output.starts_with(b"%PDF-1.7"));
         let capture = app.captured()?;
         assert!(capture.contains("nested-marker"), "nested CSS didn't make it into hook input");
         assert!(capture.contains("open=\"open\""));
+        assert!(capture.contains("<head><meta charset=\"utf-8\">"));
+        assert!(capture.contains("日本語 français"));
+        assert!(capture.contains("<img src=\"data:image/svg+xml;base64,"));
+        assert!(!capture.contains(hidden_svg));
         assert_eq!(capture.matches("data:image/png;base64,").count(), 2);
         for removed in [&hidden_img.url[..], "remote.invalid", "file://", "<link", "link.png", "srcset="] {
             assert!(!capture.contains(removed), "{removed} found in converter HTML");
@@ -734,7 +947,7 @@ async fn secure_images_zip_links_and_offline_command_assets() -> Result {
         let description = data["book"]["description_html"].as_str().ok_or("description missing")?;
         assert!(description.contains(&format!("[[bsexport:image:{}]]", shown_img.id)));
         assert!(description.contains(&format!("[[bsexport:page:{}]]", shown.id)));
-        assert_eq!(row["images"].as_array().ok_or("images missing")?.len(), 1);
+        assert_eq!(row["images"].as_array().ok_or("images missing")?.len(), 2);
         assert_eq!(row["images"][0]["id"], shown_img.id);
         let image = row["images"][0]["file"].as_str().ok_or("image filename missing")?;
         let mut stored = Vec::new();
@@ -744,7 +957,7 @@ async fn secure_images_zip_links_and_offline_command_assets() -> Result {
         let mut stored = String::new();
         zip.by_name(&format!("files/{attachment}"))?.read_to_string(&mut stored)?;
         assert_eq!(stored, "portable attachment");
-        assert_eq!(zip.len(), 4);
+        assert_eq!(zip.len(), 5);
 
         Ok(())
     }).await
@@ -769,9 +982,194 @@ async fn pdf_timeout_is_a_json_error_and_removes_temp_files() -> Result {
         assert_eq!(serde_json::from_slice::<Value>(&data)?["error"]["code"], 500);
         assert!(start.elapsed() < Duration::from_secs(8));
         let capture = app.captured()?;
-        let input = Path::new(capture.trim());
+        let mut fields = capture.lines();
+        let input = Path::new(fields.next().ok_or("input path missing")?);
+        let wrapper: u32 = fields.next().ok_or("wrapper pid missing")?.parse()?;
+        let worker: u32 = fields.next().ok_or("worker pid missing")?.parse()?;
+        assert_ne!(wrapper, worker);
+        for pid in [wrapper, worker] {
+            let exited = || {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+                    s.rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with("Z "))
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !exited() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+        }
         assert!(!input.exists());
         assert!(input.parent().is_some_and(|dir| !dir.exists()));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn web_permissions_ranges_and_shared_limits() -> Result {
+    live(|f| async move {
+        let app = App::new(&f, Some(false)).await?;
+        let book = key(
+            &app.create("/api/books", json!({"name":"Limits"})).await?,
+            EntityType::Book,
+        )?;
+        let ch = chapter(&app, book, "Chapter").await?;
+        let page = page(&app, ch, "Page").await?;
+        let (reader, _, _) = app.principal(&f, "reader", READ).await?;
+        let path = "/books/limits/export/html";
+        let api = format!("/api/pages/{}/export/zip", page.id);
+        let web = "/books/limits/page/page/export/zip";
+        let request = |path: &str, method| Request::builder().method(method).uri(format!("/wiki{path}"));
+        let headers = |path: &str, method| {
+            let builder = request(path, method);
+            if path.starts_with("/api/") {
+                builder.header(header::AUTHORIZATION, &app.admin.token)
+            } else {
+                builder.header(header::COOKIE, &app.admin.cookie)
+            }
+        };
+        let denied = app
+            .router
+            .clone()
+            .oneshot(
+                request(path, Method::GET)
+                    .header(header::COOKIE, &reader.cookie)
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body(denied, path, StatusCode::FORBIDDEN).await?)?,
+            json!({"error": PERMISSION_JSON})
+        );
+        let denied = app
+            .router
+            .clone()
+            .oneshot(request(&api, Method::GET).body(Body::empty())?)
+            .await?;
+        body(denied, &api, StatusCode::UNAUTHORIZED).await?;
+        let redirect = app.request(&reader, path, Method::GET, None).await?;
+        assert_eq!(redirect.status(), StatusCode::FOUND);
+        assert_eq!(redirect.headers()[header::LOCATION], "/wiki/");
+        let flashed = app.get(&reader, "/", StatusCode::OK).await?;
+        assert!(
+            String::from_utf8(flashed)?.contains("You do not have permission to access the requested page.")
+        );
+
+        for zip_path in [&api[..], web] {
+            let get = app
+                .router
+                .clone()
+                .oneshot(headers(zip_path, Method::GET).body(Body::empty())?)
+                .await?;
+            assert_eq!(get.headers()[header::ACCEPT_RANGES], "bytes");
+            let data = body(get, zip_path, StatusCode::OK).await?;
+            assert!(data.starts_with(b"PK"));
+            let partial = app
+                .router
+                .clone()
+                .oneshot(
+                    headers(zip_path, Method::GET)
+                        .header(header::RANGE, "bytes=0-3")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert!(
+                partial.headers()[header::CONTENT_RANGE]
+                    .to_str()?
+                    .starts_with("bytes 0-3/")
+            );
+            assert_eq!(partial.headers()[header::CONTENT_LENGTH], "4");
+            assert_eq!(
+                body(partial, zip_path, StatusCode::PARTIAL_CONTENT).await?,
+                &data[..4]
+            );
+            let invalid = app
+                .router
+                .clone()
+                .oneshot(
+                    headers(zip_path, Method::GET)
+                        .header(header::RANGE, "bytes=10000000-")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert!(
+                invalid.headers()[header::CONTENT_RANGE]
+                    .to_str()?
+                    .starts_with("bytes */")
+            );
+            assert!(
+                body(invalid, zip_path, StatusCode::RANGE_NOT_SATISFIABLE)
+                    .await?
+                    .is_empty()
+            );
+            let head = app
+                .router
+                .clone()
+                .oneshot(
+                    headers(zip_path, Method::HEAD)
+                        .header(header::RANGE, "bytes=0-1")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(head.headers()[header::ACCEPT_RANGES], "bytes");
+            assert!(head.headers()[header::CONTENT_LENGTH].to_str()?.parse::<u64>()? > 4);
+            assert!(body(head, zip_path, StatusCode::OK).await?.is_empty());
+        }
+
+        // Four ZIP requests above consumed the same signed-in budget as other web formats.
+        let routes = [
+            "/books/limits/export/html",
+            "/books/limits/chapter/chapter/export/plaintext",
+            "/books/limits/page/page/export/pdf",
+            "/books/limits/export/markdown",
+            "/books/limits/export/zip",
+        ];
+        for i in 0..6 {
+            app.get(&app.admin, routes[i % routes.len()], StatusCode::OK)
+                .await?;
+        }
+        let throttled = app
+            .request(&app.admin, "/books/missing/export/markdown", Method::GET, None)
+            .await?;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(throttled.headers().contains_key(header::RETRY_AFTER));
+        app.get(&app.admin, &api, StatusCode::OK).await?;
+
+        let admin = f.repo.user_context(1).await?;
+        let guest = f.repo.public_user().await?;
+        let public_role = *guest.role_ids().first().ok_or("missing public role")?;
+        f.repo
+            .update_role(
+                &admin,
+                public_role,
+                &RoleInput {
+                    name: "Public",
+                    permissions: EXPORT,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        SettingsRepo::new(&f.repo).set("app-public", &json!(true)).await?;
+        for route in &routes[..4] {
+            let mut req = request(route, Method::GET).body(Body::empty())?;
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                "203.0.113.1:1234".parse::<std::net::SocketAddr>()?,
+            ));
+            body(app.router.clone().oneshot(req).await?, route, StatusCode::OK).await?;
+        }
+        for (ip, status) in [
+            ("203.0.113.1:1234", StatusCode::TOO_MANY_REQUESTS),
+            ("203.0.113.2:1234", StatusCode::OK),
+        ] {
+            let mut req = request(routes[4], Method::GET).body(Body::empty())?;
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(ip.parse::<std::net::SocketAddr>()?));
+            body(app.router.clone().oneshot(req).await?, routes[4], status).await?;
+        }
         Ok(())
     })
     .await

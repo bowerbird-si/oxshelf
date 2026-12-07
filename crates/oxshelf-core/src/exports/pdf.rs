@@ -276,9 +276,15 @@ async fn run_external(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| PdfExportError::Render)?;
+    let mut group = ProcessGroup(
+        child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+    );
     let result = tokio::time::timeout(timeout, async {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -296,10 +302,13 @@ async fn run_external(
         }
     })
     .await;
+    // A renderer or wrapper can exit before its workers. Kill that group even when the
+    // leader reported success, before interpreting or opening its output.
+    group.terminate();
     match result {
         Ok(Ok(())) => {}
         other => {
-            let _ = child.kill().await;
+            let _ = child.wait().await;
             other.map_err(|_| PdfExportError::Timeout)??;
         }
     }
@@ -322,6 +331,23 @@ async fn run_external(
         return Err(PdfExportError::Render);
     }
     Ok(bytes)
+}
+
+struct ProcessGroup(Option<rustix::process::Pid>);
+
+impl ProcessGroup {
+    fn terminate(&mut self) {
+        if let Some(group) = self.0.take() {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // On cancellation Tokio's kill-on-drop child handling also queues the leader for reaping.
+        self.terminate();
+    }
 }
 
 fn invalid_path() -> io::Error {

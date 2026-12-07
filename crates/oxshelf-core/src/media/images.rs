@@ -173,6 +173,18 @@ impl<'a> ImageService<'a> {
 
     /// Enforces the secure-image matrix, then opens the requested original or thumbnail.
     pub async fn serve(&self, actor: Option<&UserContext>, path: &str) -> DomainResult<ServedImage> {
+        let mut object = self.open_authorized(actor, path).await?;
+        let mime = Raster::sniff(&object.prefix(32).await?)
+            .ok_or(DomainError::NotFound)?
+            .mime();
+        Ok(ServedImage { object, mime })
+    }
+
+    pub(crate) async fn open_authorized(
+        &self,
+        actor: Option<&UserContext>,
+        path: &str,
+    ) -> DomainResult<StoredObject> {
         let image_key = key(Disk::Image, path)?;
         let mode = self.disks.mode(Disk::Image);
         let restricted = mode == StorageMode::LocalSecureRestricted;
@@ -211,7 +223,10 @@ impl<'a> ImageService<'a> {
                     let actor = actor.ok_or(DomainError::Forbidden)?;
                     let id = image.uploaded_to.ok_or(DomainError::NotFound)?;
                     if entity == EntityType::Page {
-                        self.repo.visible_media_page(actor, id).await?;
+                        self.repo
+                            .visible_page(actor, id)
+                            .await?
+                            .ok_or(DomainError::NotFound)?;
                     } else {
                         self.repo
                             .visible_entity(actor, EntityKey::new(id, entity))
@@ -230,11 +245,7 @@ impl<'a> ImageService<'a> {
         {
             return Err(DomainError::Forbidden);
         }
-        let mut object = self.disks.open(disk, image_key).await?;
-        let mime = Raster::sniff(&object.prefix(32).await?)
-            .ok_or(DomainError::NotFound)?
-            .mime();
-        Ok(ServedImage { object, mime })
+        self.disks.open(disk, image_key).await
     }
 
     /// Retrieves a gallery or draw.io record only if its page is visible.

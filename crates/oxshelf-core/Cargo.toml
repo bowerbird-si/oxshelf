@@ -33,7 +33,7 @@ infer = { version = "0.19", default-features = false }
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 rand = "0.10"
@@ -41,6 +41,7 @@ html5ever = "0.40"
 hex = "0.4"
 dom_query = { version = "0.30", default-features = false }
 regex = "1"
+roxmltree = "0.21"
 hmac = "0.13"
 sha2 = "0.11"
 subtle = "2"

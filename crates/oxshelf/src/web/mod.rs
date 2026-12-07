@@ -79,6 +79,7 @@ pub struct WebApp {
     next_gc: std::sync::Mutex<Instant>,
     auth_limits: std::sync::Mutex<auth::Limits>,
     api_limits: std::sync::Mutex<api::Limits>,
+    export_limits: std::sync::Mutex<m4a_exports::WebLimits>,
     reset_jobs: Arc<tokio::sync::Semaphore>,
     upload_limiter: UploadLimiter,
     job_pump: tokio::sync::Mutex<()>,
@@ -156,6 +157,7 @@ impl WebApp {
             next_gc: std::sync::Mutex::new(Instant::now()),
             auth_limits: Default::default(),
             api_limits: Default::default(),
+            export_limits: Default::default(),
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
         })

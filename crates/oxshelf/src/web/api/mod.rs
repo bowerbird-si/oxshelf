@@ -214,7 +214,14 @@ pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) ->
         None
     };
     let authentication = match session_cookie {
-        Some(_) => authenticate_session(app, &parts.method, id).await,
+        Some(_) => {
+            let method = if parts.method == Method::HEAD && exports::is_zip_path(path) {
+                &Method::GET
+            } else {
+                &parts.method
+            };
+            authenticate_session(app, method, id).await
+        }
         None => authenticate_token(app, &parts).await.map(|actor| (actor, false)),
     };
     let (actor, refresh) = match authentication {

@@ -184,13 +184,11 @@
             "controller_method": "exportHtml",
             "controller_method_kebab": "export-html",
             "base_model": "pages",
-            "description": "Export a visible page as a downloadable HTML file. Requires the content-export permission.",
+            "description": "Export a page as a contained HTML file. ",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/html",
-            "file_extension": "html"
+            "example_response": null
         },
         {
             "name": "pages-export-pdf",
@@ -200,13 +198,25 @@
             "controller_method": "exportPdf",
             "controller_method_kebab": "export-pdf",
             "base_model": "pages",
-            "description": "Export a visible page as a downloadable PDF file. Requires the content-export permission.",
+            "description": "Export a page as a PDF file. ",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "application/pdf",
-            "file_extension": "pdf"
+            "example_response": null
+        },
+        {
+            "name": "pages-export-plain-text",
+            "uri": "api/pages/{id}/export/plaintext",
+            "method": "GET",
+            "controller": "BookStack\\Exports\\Controllers\\PageExportApiController",
+            "controller_method": "exportPlainText",
+            "controller_method_kebab": "export-plain-text",
+            "base_model": "pages",
+            "description": "Export a page as a plain text file.",
+            "body_params": null,
+            "model_description": null,
+            "example_request": null,
+            "example_response": null
         },
         {
             "name": "pages-export-markdown",
@@ -216,29 +226,11 @@
             "controller_method": "exportMarkdown",
             "controller_method_kebab": "export-markdown",
             "base_model": "pages",
-            "description": "Export a visible page as a downloadable MARKDOWN file. Requires the content-export permission.",
+            "description": "Export a page as a markdown file.",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/markdown",
-            "file_extension": "md"
-        },
-        {
-            "name": "pages-export-plaintext",
-            "uri": "api/pages/{id}/export/plaintext",
-            "method": "GET",
-            "controller": "BookStack\\Exports\\Controllers\\PageExportApiController",
-            "controller_method": "exportPlainText",
-            "controller_method_kebab": "export-plain-text",
-            "base_model": "pages",
-            "description": "Export a visible page as a downloadable PLAINTEXT file. Requires the content-export permission.",
-            "body_params": null,
-            "model_description": null,
-            "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/plain",
-            "file_extension": "txt"
+            "example_response": null
         },
         {
             "name": "pages-export-zip",
@@ -248,13 +240,11 @@
             "controller_method": "exportZip",
             "controller_method_kebab": "export-zip",
             "base_model": "pages",
-            "description": "Export a visible page as a downloadable ZIP file. Requires the content-export permission.",
+            "description": "Export a page as a contained ZIP file.",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "application/zip",
-            "file_extension": "zip"
+            "example_response": null
         }
     ],
     "chapters": [
@@ -391,13 +381,11 @@
             "controller_method": "exportHtml",
             "controller_method_kebab": "export-html",
             "base_model": "chapters",
-            "description": "Export a visible chapter as a downloadable HTML file. Requires the content-export permission.",
+            "description": "Export a chapter as a contained HTML file. ",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/html",
-            "file_extension": "html"
+            "example_response": null
         },
         {
             "name": "chapters-export-pdf",
@@ -407,13 +395,25 @@
             "controller_method": "exportPdf",
             "controller_method_kebab": "export-pdf",
             "base_model": "chapters",
-            "description": "Export a visible chapter as a downloadable PDF file. Requires the content-export permission.",
+            "description": "Export a chapter as a PDF file. ",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "application/pdf",
-            "file_extension": "pdf"
+            "example_response": null
+        },
+        {
+            "name": "chapters-export-plain-text",
+            "uri": "api/chapters/{id}/export/plaintext",
+            "method": "GET",
+            "controller": "BookStack\\Exports\\Controllers\\ChapterExportApiController",
+            "controller_method": "exportPlainText",
+            "controller_method_kebab": "export-plain-text",
+            "base_model": "chapters",
+            "description": "Export a chapter as a plain text file.",
+            "body_params": null,
+            "model_description": null,
+            "example_request": null,
+            "example_response": null
         },
         {
             "name": "chapters-export-markdown",
@@ -423,29 +423,11 @@
             "controller_method": "exportMarkdown",
             "controller_method_kebab": "export-markdown",
             "base_model": "chapters",
-            "description": "Export a visible chapter as a downloadable MARKDOWN file. Requires the content-export permission.",
+            "description": "Export a chapter as a markdown file.",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/markdown",
-            "file_extension": "md"
-        },
-        {
-            "name": "chapters-export-plaintext",
-            "uri": "api/chapters/{id}/export/plaintext",
-            "method": "GET",
-            "controller": "BookStack\\Exports\\Controllers\\ChapterExportApiController",
-            "controller_method": "exportPlainText",
-            "controller_method_kebab": "export-plain-text",
-            "base_model": "chapters",
-            "description": "Export a visible chapter as a downloadable PLAINTEXT file. Requires the content-export permission.",
-            "body_params": null,
-            "model_description": null,
-            "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/plain",
-            "file_extension": "txt"
+            "example_response": null
         },
         {
             "name": "chapters-export-zip",
@@ -455,13 +437,11 @@
             "controller_method": "exportZip",
             "controller_method_kebab": "export-zip",
             "base_model": "chapters",
-            "description": "Export a visible chapter as a downloadable ZIP file. Requires the content-export permission.",
+            "description": "Export a chapter as a contained ZIP file.",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "application/zip",
-            "file_extension": "zip"
+            "example_response": null
         }
     ],
     "books": [
@@ -597,13 +577,11 @@
             "controller_method": "exportHtml",
             "controller_method_kebab": "export-html",
             "base_model": "books",
-            "description": "Export a visible book as a downloadable HTML file. Requires the content-export permission.",
+            "description": "Export a book as a contained HTML file. ",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/html",
-            "file_extension": "html"
+            "example_response": null
         },
         {
             "name": "books-export-pdf",
@@ -613,13 +591,25 @@
             "controller_method": "exportPdf",
             "controller_method_kebab": "export-pdf",
             "base_model": "books",
-            "description": "Export a visible book as a downloadable PDF file. Requires the content-export permission.",
+            "description": "Export a book as a PDF file. ",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "application/pdf",
-            "file_extension": "pdf"
+            "example_response": null
+        },
+        {
+            "name": "books-export-plain-text",
+            "uri": "api/books/{id}/export/plaintext",
+            "method": "GET",
+            "controller": "BookStack\\Exports\\Controllers\\BookExportApiController",
+            "controller_method": "exportPlainText",
+            "controller_method_kebab": "export-plain-text",
+            "base_model": "books",
+            "description": "Export a book as a plain text file.",
+            "body_params": null,
+            "model_description": null,
+            "example_request": null,
+            "example_response": null
         },
         {
             "name": "books-export-markdown",
@@ -629,29 +619,11 @@
             "controller_method": "exportMarkdown",
             "controller_method_kebab": "export-markdown",
             "base_model": "books",
-            "description": "Export a visible book as a downloadable MARKDOWN file. Requires the content-export permission.",
+            "description": "Export a book as a markdown file.",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/markdown",
-            "file_extension": "md"
-        },
-        {
-            "name": "books-export-plaintext",
-            "uri": "api/books/{id}/export/plaintext",
-            "method": "GET",
-            "controller": "BookStack\\Exports\\Controllers\\BookExportApiController",
-            "controller_method": "exportPlainText",
-            "controller_method_kebab": "export-plain-text",
-            "base_model": "books",
-            "description": "Export a visible book as a downloadable PLAINTEXT file. Requires the content-export permission.",
-            "body_params": null,
-            "model_description": null,
-            "example_request": null,
-            "example_response": null,
-            "response_content_type": "text/plain",
-            "file_extension": "txt"
+            "example_response": null
         },
         {
             "name": "books-export-zip",
@@ -661,13 +633,11 @@
             "controller_method": "exportZip",
             "controller_method_kebab": "export-zip",
             "base_model": "books",
-            "description": "Export a visible book as a downloadable ZIP file. Requires the content-export permission.",
+            "description": "Export a book as a contained ZIP export file.",
             "body_params": null,
             "model_description": null,
             "example_request": null,
-            "example_response": null,
-            "response_content_type": "application/zip",
-            "file_extension": "zip"
+            "example_response": null
         }
     ],
     "shelves": [

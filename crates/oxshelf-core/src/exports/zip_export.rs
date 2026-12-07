@@ -1,6 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::{Cursor, Write},
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, Seek, SeekFrom, Write},
     sync::LazyLock,
 };
 
@@ -11,7 +12,7 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 use super::{
     ExportDocument, ExportFormat, ExportFormatter, ZipExportAttachment, ZipExportBook, ZipExportChapter,
     ZipExportEnvelope, ZipExportImage, ZipExportInstance, ZipExportPage, ZipExportTag,
-    formatter::{ExportRoot, app_base, app_link, description_html, object_bytes},
+    formatter::{ExportRoot, app_base, app_link, description_html},
 };
 use crate::{
     DomainError, DomainResult,
@@ -25,6 +26,22 @@ use crate::{
 };
 
 const ARCHIVE_CAP: u64 = 128 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
+const LIMIT_ERROR: DomainError = DomainError::Invalid("ZIP export exceeds its archive budget");
+
+/// A completed portable ZIP, backed by an anonymous temporary file.
+///
+/// ```
+/// # fn size(archive: oxshelf_core::exports::ExportArchive) -> u64 {
+/// archive.len
+/// # }
+/// ```
+pub struct ExportArchive {
+    /// Seekable file positioned at the start of the archive.
+    pub file: File,
+    /// Length of the complete archive in bytes.
+    pub len: u64,
+}
 static LINKS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:https?://|//)[^\s<>"'()=?#]+|/(?:[a-z0-9._%~-]+/)*(?:books|link|attachments|uploads/images)/[^\s<>"'()=?#]+"#).ok()
 });
@@ -36,12 +53,12 @@ impl ExportFormatter<'_> {
     /// # async fn example(formatter: &oxshelf_core::exports::ExportFormatter<'_>, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
     /// use oxshelf_core::exports::ExportFormat;
     /// let export = formatter.load(key, ExportFormat::Zip).await?;
-    /// let bytes = formatter.zip(&export).await?;
-    /// assert!(bytes.starts_with(b"PK"));
+    /// let archive = formatter.zip(&export).await?;
+    /// assert!(archive.len > 0);
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn zip(&self, doc: &ExportDocument) -> DomainResult<Vec<u8>> {
+    pub async fn zip(&self, doc: &ExportDocument) -> DomainResult<ExportArchive> {
         if doc.format != ExportFormat::Zip {
             return Err(DomainError::Invalid("not a ZIP export"));
         }
@@ -53,8 +70,8 @@ impl ExportFormatter<'_> {
             attachments: HashSet::new(),
             images: HashMap::new(),
             page_images: HashMap::new(),
-            files: BTreeMap::new(),
-            remaining: ARCHIVE_CAP,
+            files: HashSet::new(),
+            archive: Some(ArchiveWriter::new(ARCHIVE_CAP, MAX_ENTRIES)?),
         };
         builder.register_tree(&doc.root).await?;
         let timestamp = jiff::Timestamp::now().to_string();
@@ -96,7 +113,7 @@ impl ExportFormatter<'_> {
                     ZipExportBook {
                         id: archive_id(book.entity.key.id),
                         name: book.entity.name.clone(),
-                        description_html: Some(description_html(&book.data).into_owned()),
+                        description_html: Some(description_html(&book.data)?),
                         tags: builder.tags(book.entity.key).await?,
                         cover,
                         chapters,
@@ -129,7 +146,8 @@ impl ExportFormatter<'_> {
                 page.images = builder.page_images.remove(&id).unwrap_or_default();
             }
         }
-        tokio::task::spawn_blocking(move || write_zip(&envelope, builder.files))
+        let archive = builder.archive.take().ok_or(DomainError::Storage)?;
+        tokio::task::spawn_blocking(move || archive.finish(&envelope))
             .await
             .map_err(|_| DomainError::Storage)?
     }
@@ -143,8 +161,8 @@ struct ZipExportBuilder<'a> {
     attachments: HashSet<u32>,
     images: HashMap<u32, String>,
     page_images: HashMap<u64, Vec<ZipExportImage>>,
-    files: BTreeMap<String, Vec<u8>>,
-    remaining: u64,
+    files: HashSet<String>,
+    archive: Option<ArchiveWriter>,
 }
 
 impl ZipExportBuilder<'_> {
@@ -225,7 +243,7 @@ impl ZipExportBuilder<'_> {
         Ok(ZipExportChapter {
             id: archive_id(ch.entity.key.id),
             name: ch.entity.name.clone(),
-            description_html: Some(description_html(&ch.data).into_owned()),
+            description_html: Some(description_html(&ch.data)?),
             priority: ch.entity.priority.map(i64::from),
             tags: self.tags(ch.entity.key).await?,
             pages,
@@ -235,11 +253,7 @@ impl ZipExportBuilder<'_> {
     async fn page(&mut self, page: &Page) -> DomainResult<ZipExportPage> {
         let key = page.entity.key;
         let service = AttachmentService::new(self.formatter.repo, self.formatter.disks);
-        let attachments = match service.list(self.formatter.actor, key.id).await {
-            Ok(rows) => rows,
-            Err(DomainError::NotFound | DomainError::Forbidden) => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let attachments = service.for_authorized_page(key.id).await?;
         let mut exported = Vec::new();
         for row in attachments {
             let (link, file) = if row.external {
@@ -283,10 +297,38 @@ impl ZipExportBuilder<'_> {
             "bin"
         };
         let name = format!("{kind}-{id}.{ext}");
-        if !self.files.contains_key(&name) {
-            let bytes = object_bytes(object, self.remaining).await?;
-            self.remaining -= bytes.len() as u64;
-            self.files.insert(name.clone(), bytes);
+        if self.files.insert(name.clone()) {
+            let mut archive = self.archive.take().ok_or(DomainError::Storage)?;
+            let len = object.metadata().len;
+            archive.budget.charge_member(len)?;
+            let mut reader = object.reader(None).await?;
+            let entry = format!("files/{name}");
+            let runtime = tokio::runtime::Handle::current();
+            self.archive = Some(
+                tokio::task::spawn_blocking(move || {
+                    use tokio::io::AsyncReadExt;
+                    archive.zip.start_file(entry, options()).map_err(zip_error)?;
+                    let mut buf = [0; 32 * 1024];
+                    let mut remaining = len;
+                    loop {
+                        let chunk_len = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+                        let count = runtime
+                            .block_on(reader.read(&mut buf[..chunk_len]))
+                            .map_err(io_error)?;
+                        if count == 0 {
+                            break;
+                        }
+                        remaining = remaining.checked_sub(count as u64).ok_or(DomainError::Storage)?;
+                        archive.zip.write_all(&buf[..count]).map_err(io_error)?;
+                    }
+                    if remaining != 0 {
+                        return Err(DomainError::Storage);
+                    }
+                    Ok(archive)
+                })
+                .await
+                .map_err(|_| DomainError::Storage)??,
+            );
         }
         Ok(name)
     }
@@ -364,14 +406,15 @@ impl ZipExportBuilder<'_> {
         let Some(destination) = owner.or(page) else {
             return Ok(None);
         };
-        let image = match images.serve(Some(self.formatter.actor), &row.path).await {
-            Ok(image) => image,
+        let object = match images
+            .open_authorized(Some(self.formatter.actor), &row.path)
+            .await
+        {
+            Ok(object) => object,
             Err(DomainError::NotFound | DomainError::Forbidden) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let file = self
-            .file("image", row.id, extension(&row.path), image.object)
-            .await?;
+        let file = self.file("image", row.id, extension(&row.path), object).await?;
         self.page_images
             .entry(destination)
             .or_default()
@@ -428,22 +471,158 @@ fn bodies(envelope: &mut ZipExportEnvelope) -> (Vec<&mut ZipExportPage>, Vec<&mu
     (pages, desc)
 }
 
-fn write_zip(envelope: &ZipExportEnvelope, files: BTreeMap<String, Vec<u8>>) -> DomainResult<Vec<u8>> {
-    let json = serde_json::to_vec(envelope).map_err(|_| DomainError::Storage)?;
-    if json.len() as u64 > ARCHIVE_CAP {
-        return Err(DomainError::Invalid("archive metadata exceeds its byte limit"));
+struct Budget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl Budget {
+    fn charge_member(&mut self, len: u64) -> DomainResult<()> {
+        self.entries = self.entries.checked_sub(1).ok_or(LIMIT_ERROR)?;
+        self.bytes = self.bytes.checked_sub(len).ok_or(LIMIT_ERROR)?;
+        Ok(())
     }
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    zip.start_file("data.json", options)
-        .map_err(|_| DomainError::Storage)?;
-    zip.write_all(&json).map_err(|_| DomainError::Storage)?;
-    zip.add_directory("files/", SimpleFileOptions::default())
-        .map_err(|_| DomainError::Storage)?;
-    for (name, bytes) in files {
-        zip.start_file(format!("files/{name}"), options)
-            .map_err(|_| DomainError::Storage)?;
-        zip.write_all(&bytes).map_err(|_| DomainError::Storage)?;
+}
+
+struct ArchiveWriter {
+    zip: ZipWriter<BoundedFile>,
+    budget: Budget,
+}
+
+impl ArchiveWriter {
+    fn new(cap: u64, entries: usize) -> DomainResult<Self> {
+        let file = tempfile::tempfile().map_err(io_error)?;
+        let mut budget = Budget { bytes: cap, entries };
+        budget.charge_member(0)?; // files/
+        budget.charge_member(0)?; // data.json
+        let mut zip = ZipWriter::new(BoundedFile { file, cap, pos: 0 });
+        zip.add_directory("files/", SimpleFileOptions::default())
+            .map_err(zip_error)?;
+        Ok(Self { zip, budget })
     }
-    Ok(zip.finish().map_err(|_| DomainError::Storage)?.into_inner())
+
+    fn finish(mut self, envelope: &ZipExportEnvelope) -> DomainResult<ExportArchive> {
+        self.zip.start_file("data.json", options()).map_err(zip_error)?;
+        serde_json::to_writer(
+            Counted {
+                writer: &mut self.zip,
+                remaining: self.budget.bytes,
+            },
+            envelope,
+        )
+        .map_err(|error| {
+            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                LIMIT_ERROR
+            } else {
+                DomainError::Storage
+            }
+        })?;
+        let mut file = self.zip.finish().map_err(zip_error)?.file;
+        let len = file.metadata().map_err(io_error)?.len();
+        file.rewind().map_err(io_error)?;
+        Ok(ExportArchive { file, len })
+    }
+}
+
+fn options() -> SimpleFileOptions {
+    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+}
+
+fn io_error(error: io::Error) -> DomainError {
+    if error.kind() == io::ErrorKind::FileTooLarge {
+        LIMIT_ERROR
+    } else {
+        DomainError::Storage
+    }
+}
+
+fn zip_error(error: zip::result::ZipError) -> DomainError {
+    match error {
+        zip::result::ZipError::Io(error) => io_error(error),
+        _ => DomainError::Storage,
+    }
+}
+
+struct Counted<W> {
+    writer: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let count = self.writer.write(buf)?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+struct BoundedFile {
+    file: File,
+    cap: u64,
+    pos: u64,
+}
+
+impl Write for BoundedFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.cap.saturating_sub(self.pos) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let written = self.file.write(buf)?;
+        self.pos += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for BoundedFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = self.file.seek(pos)?;
+        if self.pos > self.cap {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_members_and_single_large_members_exhaust_shared_budget() -> DomainResult<()> {
+        let mut archive = ArchiveWriter::new(1024, 5)?;
+        for index in 0..3 {
+            archive.budget.charge_member(1)?;
+            archive
+                .zip
+                .start_file(format!("files/{index}"), options())
+                .map_err(zip_error)?;
+            archive.zip.write_all(b"a").map_err(io_error)?;
+        }
+        assert!(matches!(
+            archive.budget.charge_member(1),
+            Err(DomainError::Invalid(_))
+        ));
+        let mut archive = ArchiveWriter::new(1024, 5)?;
+        assert!(matches!(
+            archive.budget.charge_member(1025),
+            Err(DomainError::Invalid(_))
+        ));
+        archive.budget.charge_member(1023)?;
+        assert!(matches!(
+            archive.finish(&ZipExportEnvelope::default()),
+            Err(DomainError::Invalid(_))
+        ));
+        Ok(())
+    }
 }

@@ -163,6 +163,11 @@ impl<'a> AttachmentService<'a> {
     /// Returns a visible page's ordered attachments.
     pub async fn list(&self, actor: &UserContext, page: u64) -> DomainResult<Vec<Attachment>> {
         self.page(actor, page, false).await?;
+        self.for_authorized_page(page).await
+    }
+
+    // The export tree has already checked the page, including its draft owner.
+    pub(crate) async fn for_authorized_page(&self, page: u64) -> DomainResult<Vec<Attachment>> {
         let table = self.repo.prefix.table("attachments");
         Ok(sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {SELECT} FROM {table} WHERE uploaded_to=? ORDER BY `order`,id"

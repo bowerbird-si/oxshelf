@@ -160,6 +160,7 @@ pub struct OxShelfConfig {
     drawio: Option<Url>,
     iframe_sources: Vec<String>,
     app_timezone: jiff::tz::TimeZone,
+    display_timezone: jiff::tz::TimeZone,
     api_default_item_count: u32,
     api_max_item_count: u32,
     api_requests_per_min: u32,
@@ -255,6 +256,12 @@ impl OxShelfConfig {
         };
         let app_timezone = jiff::tz::TimeZone::get(get("APP_TIMEZONE").unwrap_or("UTC"))
             .map_err(|_| ConfigError::Invalid("APP_TIMEZONE"))?;
+        let display_timezone = match get("APP_DISPLAY_TIMEZONE").filter(|value| !value.is_empty()) {
+            Some(value) => {
+                jiff::tz::TimeZone::get(value).map_err(|_| ConfigError::Invalid("APP_DISPLAY_TIMEZONE"))?
+            }
+            None => app_timezone.clone(),
+        };
         if let Some(name) = get("SESSION_COOKIE_NAME")
             && (name.is_empty()
                 || !name
@@ -298,6 +305,7 @@ impl OxShelfConfig {
         Ok(Self {
             drawio,
             app_timezone,
+            display_timezone,
             api_default_item_count,
             api_max_item_count,
             api_requests_per_min,
@@ -330,6 +338,11 @@ impl OxShelfConfig {
     /// ```
     pub fn app_timezone(&self) -> &jiff::tz::TimeZone {
         &self.app_timezone
+    }
+
+    /// Time zone for display timestamps, falling back to [Self::app_timezone].
+    pub fn display_timezone(&self) -> &jiff::tz::TimeZone {
+        &self.display_timezone
     }
 
     /// Validated session cookie name, defaulting to `oxshelf_session`.
