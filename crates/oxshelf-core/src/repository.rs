@@ -3,12 +3,12 @@
 //! Raw reads such as [Repository::page] do not enforce user visibility. Use the
 //! `visible_*` methods for request-facing content queries.
 
-use crate::config::OxShelfConfig;
 use crate::models::{
     Activity, ApiToken, Book, Chapter, Entity, EntityKey, EntityType, JointPermission, MfaValue, Page, Role,
     SearchTerm, Setting, Shelf, User,
 };
 use crate::schema::{self, Baseline, MigrationError, TablePrefix};
+use crate::{api_tokens::TOKEN_COLUMNS, config::OxShelfConfig};
 use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
 use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 
@@ -25,6 +25,7 @@ use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 #[derive(Clone)]
 pub struct Repository {
     pub(crate) pool: MySqlPool,
+    pub(crate) activity_listeners: std::sync::Arc<Vec<std::sync::Arc<dyn crate::activity::ActivityListener>>>,
     pub(crate) domain_hooks: std::sync::Arc<Vec<std::sync::Arc<dyn crate::hooks::DomainHook>>>,
     pub(crate) prefix: TablePrefix,
     pub(crate) auth: crate::auth::AuthPolicy,
@@ -63,6 +64,7 @@ impl Repository {
         Self {
             pool,
             prefix,
+            activity_listeners: Default::default(),
             domain_hooks: Default::default(),
             auth: Default::default(),
             content: Default::default(),
@@ -184,10 +186,12 @@ impl Repository {
     /// Looks up a token record by public identifier, without validating it.
     pub async fn api_token(&self, token_id: &str) -> sqlx::Result<Option<ApiToken>> {
         let table = self.prefix.table("api_tokens");
-        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE token_id = ?")))
-            .bind(token_id)
-            .fetch_optional(&self.pool)
-            .await
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {TOKEN_COLUMNS} FROM {table} WHERE token_id = ?"
+        )))
+        .bind(token_id)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     /// Returns opaque MFA rows for a user in insertion order.

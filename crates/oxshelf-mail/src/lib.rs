@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod sendmail;
+pub use sendmail::SendmailTransport;
+
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
@@ -146,6 +149,10 @@ fn smtp_mailbox(address: EmailAddress) -> Result<Mailbox, MailError> {
 }
 
 fn smtp_message(message: EmailMessage) -> Result<Message, MailError> {
+    assemble(message, false)
+}
+
+fn assemble(message: EmailMessage, keep_bcc: bool) -> Result<Message, MailError> {
     header_line(&message.subject)?;
     let mut builder = Message::builder()
         .from(smtp_mailbox(message.from)?)
@@ -162,6 +169,9 @@ fn smtp_message(message: EmailMessage) -> Result<Message, MailError> {
     for reply in message.reply_to {
         builder = builder.reply_to(smtp_mailbox(reply)?);
     }
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
     match message.html_body {
         Some(html) => builder.multipart(MultiPart::alternative_plain_html(message.text_body, html)),
         None => builder.singlepart(SinglePart::plain(message.text_body)),
@@ -172,6 +182,7 @@ fn smtp_message(message: EmailMessage) -> Result<Message, MailError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Driver {
     Smtp,
+    Sendmail,
     Array,
     Log,
 }
@@ -187,6 +198,7 @@ enum Encryption {
 /// hold SMTP credentials.
 pub struct MailConfig {
     driver: Driver,
+    sendmail: Option<SendmailTransport>,
     host: String,
     port: u16,
     encryption: Encryption,
@@ -208,10 +220,14 @@ impl MailConfig {
             .unwrap_or("smtp")
         {
             "smtp" => Driver::Smtp,
+            "sendmail" => Driver::Sendmail,
             "array" => Driver::Array,
             "log" => Driver::Log,
             _ => return Err(MailError::Config("MAIL_MAILER/MAIL_DRIVER")),
         };
+        let sendmail = (driver == Driver::Sendmail)
+            .then(|| SendmailTransport::new(get("MAIL_SENDMAIL_COMMAND").unwrap_or("/usr/sbin/sendmail -bs")))
+            .transpose()?;
         let host = value("MAIL_HOST").unwrap_or("smtp.mailgun.org").to_owned();
         let port = value("MAIL_PORT")
             .unwrap_or("587")
@@ -254,6 +270,7 @@ impl MailConfig {
         };
         Ok(Self {
             driver,
+            sendmail,
             host,
             port,
             encryption,
@@ -286,6 +303,11 @@ impl MailConfig {
     pub fn transport(&self) -> Result<Box<dyn MailTransport>, MailError> {
         match self.driver {
             Driver::Array => Ok(Box::new(ArrayTransport::default())),
+            Driver::Sendmail => self
+                .sendmail
+                .clone()
+                .map(|transport| Box::new(transport) as Box<dyn MailTransport>)
+                .ok_or(MailError::Config("MAIL_SENDMAIL_COMMAND")),
             Driver::Log => Ok(Box::new(LogTransport)),
             Driver::Smtp => {
                 let params =

@@ -74,6 +74,11 @@ pub struct OxShelfConfig {
     attachment_storage: StorageMode,
     drawio: Option<Url>,
     iframe_sources: Vec<String>,
+    api_default_item_count: u32,
+    api_max_item_count: u32,
+    api_requests_per_min: u32,
+    ip_address_precision: u8,
+    allow_internal_ssr: bool,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -153,8 +158,39 @@ impl OxShelfConfig {
             "STORAGE_ATTACHMENT_TYPE",
         )?;
         let drawio = drawio_url(get("DRAWIO"), get("DISABLE_EXTERNAL_SERVICES"))?;
+        let number = |key, default| {
+            get(key).map_or(Ok(default), |value| {
+                value.trim().parse::<u32>().map_err(|_| ConfigError::Invalid(key))
+            })
+        };
+        let api_default_item_count = number("API_DEFAULT_ITEM_COUNT", 100)?.max(1);
+        let api_max_item_count = number("API_MAX_ITEM_COUNT", 500)?.max(1);
+        let api_requests_per_min = number("API_REQUESTS_PER_MIN", 180)?;
+        let ip_address_precision = get("IP_ADDRESS_PRECISION").map_or(Ok(4), |value| {
+            value
+                .trim()
+                .parse::<i64>()
+                .map(|value| value.clamp(0, 4) as u8)
+                .map_err(|_| ConfigError::Invalid("IP_ADDRESS_PRECISION"))
+        })?;
+        let allow_internal_ssr = match get("OXSHELF_ALLOW_INTERNAL_SSR")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("false" | "(false)" | "0") => false,
+            Some("true" | "(true)" | "1") => true,
+            _ => return Err(ConfigError::Invalid("OXSHELF_ALLOW_INTERNAL_SSR")),
+        };
+        if get("ALLOWED_SSR_HOSTS").is_some_and(|value| value.chars().any(char::is_control)) {
+            return Err(ConfigError::Invalid("ALLOWED_SSR_HOSTS"));
+        }
         Ok(Self {
             drawio,
+            api_default_item_count,
+            api_max_item_count,
+            api_requests_per_min,
+            ip_address_precision,
+            allow_internal_ssr,
             iframe_sources: iframe_sources(get("ALLOWED_IFRAME_SOURCES")),
             values,
             app_url,
@@ -167,6 +203,36 @@ impl OxShelfConfig {
             image_storage,
             attachment_storage,
         })
+    }
+
+    /// Default listing page size, at least one.
+    pub fn api_default_item_count(&self) -> u32 {
+        self.api_default_item_count
+    }
+
+    /// Maximum listing page size, at least one.
+    pub fn api_max_item_count(&self) -> u32 {
+        self.api_max_item_count
+    }
+
+    /// Maximum requests per authenticated principal per minute.
+    pub fn api_requests_per_min(&self) -> u32 {
+        self.api_requests_per_min
+    }
+
+    /// Audit IP precision from zero (fully masked) to four (unmasked).
+    pub fn ip_address_precision(&self) -> u8 {
+        self.ip_address_precision
+    }
+
+    /// Raw BookStack host patterns for server-side requests.
+    pub fn allowed_ssr_hosts(&self) -> &str {
+        self.get("ALLOWED_SSR_HOSTS").unwrap_or("*")
+    }
+
+    /// Whether operators have explicitly enabled requests to internal hosts.
+    pub fn allow_internal_ssr(&self) -> bool {
+        self.allow_internal_ssr
     }
 
     /// Returns validated sources from the space-separated `ALLOWED_IFRAME_SOURCES` setting.
@@ -486,5 +552,53 @@ mod iframe_tests {
             ]
         );
         assert_eq!(iframe_sources(Some(" * ")), ["*"]);
+    }
+}
+
+#[cfg(test)]
+mod m3_tests {
+    use super::*;
+
+    #[test]
+    fn api_and_activity_config() -> Result<(), ConfigError> {
+        let config = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        assert_eq!(config.api_default_item_count(), 100);
+        assert_eq!(config.api_max_item_count(), 500);
+        assert_eq!(config.api_requests_per_min(), 180);
+        assert_eq!(config.ip_address_precision(), 4);
+        assert_eq!(config.allowed_ssr_hosts(), "*");
+        assert!(!config.allow_internal_ssr());
+
+        let config = OxShelfConfig::from_pairs([
+            ("API_DEFAULT_ITEM_COUNT", "0"),
+            ("API_MAX_ITEM_COUNT", "0"),
+            ("API_REQUESTS_PER_MIN", "1"),
+            ("IP_ADDRESS_PRECISION", "-17"),
+            ("ALLOWED_SSR_HOSTS", "*.example.test"),
+            ("OXSHELF_ALLOW_INTERNAL_SSR", "true"),
+        ])?;
+        assert_eq!(config.api_default_item_count(), 1);
+        assert_eq!(config.api_max_item_count(), 1);
+        assert_eq!(config.api_requests_per_min(), 1);
+        assert_eq!(config.ip_address_precision(), 0);
+        assert_eq!(config.allowed_ssr_hosts(), "*.example.test");
+        assert!(config.allow_internal_ssr());
+        assert_eq!(
+            OxShelfConfig::from_pairs([("IP_ADDRESS_PRECISION", "30")])?.ip_address_precision(),
+            4
+        );
+        for (key, value) in [
+            ("API_DEFAULT_ITEM_COUNT", "bad"),
+            ("API_MAX_ITEM_COUNT", "-1"),
+            ("API_REQUESTS_PER_MIN", "4.5"),
+            ("IP_ADDRESS_PRECISION", "full"),
+            ("ALLOWED_SSR_HOSTS", "a\nb"),
+            ("OXSHELF_ALLOW_INTERNAL_SSR", "maybe"),
+        ] {
+            assert!(
+                matches!(OxShelfConfig::from_pairs([(key, value)]), Err(ConfigError::Invalid(name)) if name == key)
+            );
+        }
+        Ok(())
     }
 }

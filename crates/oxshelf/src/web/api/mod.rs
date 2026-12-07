@@ -1,0 +1,340 @@
+//! Authentication, request parsing, throttling and routing for the mounted REST API.
+
+mod admin;
+mod content;
+
+use super::{
+    Failure, Session, WebApp, cookie,
+    input::{self, ParsedBody, QueryParams},
+    session_actor, session_cookies, valid_token,
+};
+use axum::{
+    Json,
+    body::Body,
+    http::{HeaderValue, Method, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+};
+use oxshelf_core::{
+    DomainError,
+    api_tokens::{ApiAuthError, ApiTokenRepo},
+    auth::UserContext,
+    permissions::Permission,
+    settings::SettingsRepo,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Limits {
+    users: HashMap<u32, VecDeque<Instant>>,
+    next_prune: Option<Instant>,
+}
+
+struct Quota {
+    limit: u32,
+    remaining: u32,
+    retry_after: Option<u64>,
+}
+
+impl Limits {
+    fn check(&mut self, user_id: u32, limit: u32, now: Instant) -> Quota {
+        if self.next_prune.is_none_or(|next| now >= next) {
+            self.users
+                .retain(|_, times| times.back().is_some_and(|at| now.duration_since(*at) < WINDOW));
+            self.next_prune = Some(now + WINDOW);
+        }
+        if limit == 0 {
+            return Quota {
+                limit,
+                remaining: 0,
+                retry_after: Some(WINDOW.as_secs()),
+            };
+        }
+        let times = self.users.entry(user_id).or_default();
+        while times.front().is_some_and(|at| now.duration_since(*at) >= WINDOW) {
+            times.pop_front();
+        }
+        if times.len() >= limit as usize {
+            let wait = times
+                .front()
+                .map_or(WINDOW, |at| WINDOW - now.duration_since(*at));
+            return Quota {
+                limit,
+                remaining: 0,
+                retry_after: Some(wait.as_secs() + u64::from(wait.subsec_nanos() != 0)),
+            };
+        }
+        times.push_back(now);
+        Quota {
+            limit,
+            remaining: limit - times.len() as u32,
+            retry_after: None,
+        }
+    }
+}
+
+impl Quota {
+    fn add_headers(&self, response: &mut Response) {
+        let headers = response.headers_mut();
+        headers.insert("x-ratelimit-limit", HeaderValue::from(self.limit));
+        headers.insert("x-ratelimit-remaining", HeaderValue::from(self.remaining));
+        if let Some(seconds) = self.retry_after {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+struct ApiError {
+    status: StatusCode,
+    message: &'static str,
+    validation: Option<Value>,
+}
+
+impl ApiError {
+    fn status(status: StatusCode) -> Self {
+        Self {
+            status,
+            message: "An error occurred",
+            validation: None,
+        }
+    }
+
+    fn validation(fields: Value) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: "The given data was invalid.",
+            validation: Some(fields),
+        }
+    }
+}
+
+impl From<ApiAuthError> for ApiError {
+    fn from(error: ApiAuthError) -> Self {
+        Self {
+            status: StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            message: error.message(),
+            validation: None,
+        }
+    }
+}
+
+impl From<Failure> for ApiError {
+    fn from(error: Failure) -> Self {
+        match error {
+            Failure::Status(status) => Self::status(status),
+            Failure::Invalid(message) => Self::validation(json!({ "request": [message] })),
+            Failure::Internal => Self::status(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+}
+
+impl From<DomainError> for ApiError {
+    fn from(error: DomainError) -> Self {
+        match error {
+            DomainError::NotFound => Self {
+                status: StatusCode::NOT_FOUND,
+                message: "The requested resource could not be found.",
+                validation: None,
+            },
+            other => Failure::from(other).into(),
+        }
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::status(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = json!({ "message": self.message, "code": self.status.as_u16() });
+        if let Some(validation) = self.validation {
+            body["validation"] = validation;
+        }
+        (self.status, Json(json!({ "error": body }))).into_response()
+    }
+}
+
+/// Shared inputs for the content and admin API route modules.
+#[allow(dead_code, reason = "M3a and M3b consume these shared request fields")]
+struct ApiRequest<'a> {
+    app: &'a WebApp,
+    path: &'a str,
+    method: Method,
+    actor: UserContext,
+    query: QueryParams,
+    body: ParsedBody,
+}
+
+pub(super) fn is_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    (path == "/api" || path.starts_with("/api/")) && !matches!(path, "/api/docs" | "/api/docs/download")
+}
+
+pub(super) fn invalid_path() -> Response {
+    api_headers(ApiError::status(StatusCode::NOT_FOUND).into_response())
+}
+
+fn api_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) -> Response {
+    let actor = match authenticate(app, &parts).await {
+        Ok(actor) => actor,
+        Err(error) => return api_headers(error.into_response()),
+    };
+    let quota = app
+        .api_limits
+        .lock()
+        .ok()
+        .map(|mut limits| limits.check(actor.id(), app.config.api_requests_per_min(), Instant::now()));
+    let Some(quota) = quota else {
+        return api_headers(ApiError::status(StatusCode::INTERNAL_SERVER_ERROR).into_response());
+    };
+    let mut response = if quota.retry_after.is_some() {
+        ApiError::status(StatusCode::TOO_MANY_REQUESTS).into_response()
+    } else {
+        dispatch(app, path, parts, body, actor)
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
+    };
+    quota.add_headers(&mut response);
+    api_headers(response)
+}
+
+async fn authenticate(app: &WebApp, parts: &Parts) -> ApiResult<UserContext> {
+    // Presence selects the session guard even if the cookie is empty, expired or invalid.
+    if session_cookies(&parts.headers).next().is_none() {
+        let authorization = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .map(|value| value.to_str().map_err(|_| ApiAuthError::BadFormat))
+            .transpose()?;
+        return Ok(ApiTokenRepo::new(&app.repo)
+            .authenticate_header(authorization)
+            .await?);
+    }
+    let existing = cookie(&parts.headers)
+        .map(|id| app.services.sessions.read(id))
+        .transpose()
+        .map_err(|_| ApiAuthError::Internal)?
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
+        .filter(|session| valid_token(&session.csrf));
+    let actor = match existing {
+        Some(session) => session_actor(&app.repo, &session).await?,
+        None => None,
+    };
+    let actor = match actor {
+        Some(actor) => actor,
+        None if SettingsRepo::new(&app.repo).get("app-public").await?.as_bool() == Some(true) => {
+            app.repo.public_user().await?
+        }
+        None => return Err(ApiAuthError::NoPermission.into()),
+    };
+    if !actor.has(Permission::AccessApi) {
+        return Err(ApiAuthError::NoPermission.into());
+    }
+    if parts.method != Method::GET {
+        return Err(ApiAuthError::CookieGetOnly.into());
+    }
+    Ok(actor)
+}
+
+async fn dispatch(
+    app: &WebApp,
+    path: &str,
+    parts: Parts,
+    body: Body,
+    actor: UserContext,
+) -> ApiResult<Response> {
+    let query = QueryParams::parse(parts.uri.query().unwrap_or_default().as_bytes())?;
+    let body = if matches!(
+        parts.method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        input::parse_body(
+            &parts.headers,
+            body,
+            app.config.file_upload_limit_bytes(),
+            &app.upload_limiter,
+            false,
+        )
+        .await?
+    } else {
+        ParsedBody::default()
+    };
+    let mut request = ApiRequest {
+        app,
+        path,
+        method: parts.method,
+        actor,
+        query,
+        body,
+    };
+    if let Some(response) = content::dispatch(&mut request).await? {
+        return Ok(response);
+    }
+    if let Some(response) = admin::dispatch(&mut request).await? {
+        return Ok(response);
+    }
+    Err(ApiError::status(StatusCode::NOT_FOUND))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[test]
+    fn quotas_slide_per_principal() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        assert_eq!(limits.check(1, 2, now).remaining, 1);
+        assert_eq!(limits.check(1, 2, now + Duration::from_secs(15)).remaining, 0);
+        assert_eq!(limits.check(2, 2, now).remaining, 1);
+        assert_eq!(
+            limits
+                .check(1, 2, now + Duration::from_millis(59_900))
+                .retry_after,
+            Some(1)
+        );
+        assert_eq!(limits.check(1, 2, now + WINDOW).retry_after, None);
+        assert_eq!(limits.check(1, 2, now + WINDOW).retry_after, Some(15));
+        assert!(!limits.users.contains_key(&2));
+    }
+
+    #[tokio::test]
+    async fn validation_is_nested_under_error() -> Result<(), Box<dyn std::error::Error>> {
+        let error = ApiError::validation(json!({"name": ["The name field is required."]}));
+        let response = api_headers(error.into_response());
+        assert_eq!(response.status(), 422);
+        let body = to_bytes(response.into_body(), 1024).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({
+                "error": {"code":422,"message":"The given data was invalid.","validation":{"name":["The name field is required."]}}
+            })
+        );
+        Ok(())
+    }
+}

@@ -3128,6 +3128,7 @@ version = "0.1.0"
 dependencies = [
  "lettre",
  "log",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

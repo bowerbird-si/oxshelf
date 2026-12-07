@@ -1,4 +1,5 @@
 mod admin;
+mod api;
 mod auth;
 mod input;
 mod m2;
@@ -71,6 +72,7 @@ pub struct WebApp {
     session_io: Arc<tokio::sync::RwLock<()>>,
     next_gc: std::sync::Mutex<Instant>,
     auth_limits: std::sync::Mutex<auth::Limits>,
+    api_limits: std::sync::Mutex<api::Limits>,
     reset_jobs: Arc<tokio::sync::Semaphore>,
     upload_limiter: UploadLimiter,
 }
@@ -131,6 +133,7 @@ impl WebApp {
             session_io: Default::default(),
             next_gc: std::sync::Mutex::new(Instant::now()),
             auth_limits: Default::default(),
+            api_limits: Default::default(),
             reset_jobs: Arc::new(tokio::sync::Semaphore::new(16)),
             upload_limiter,
         })
@@ -183,16 +186,32 @@ fn valid_token(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut ids = headers
+fn session_cookies(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|h| h.to_str().ok())
         .flat_map(|line| line.split(';'))
         .filter_map(|part| part.trim().split_once('='))
-        .filter_map(|(name, value)| (name == COOKIE && valid_token(value)).then_some(value));
+        .filter_map(|(name, value)| (name == COOKIE).then_some(value))
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    let mut ids = session_cookies(headers).filter(|id| valid_token(id));
     let first = ids.next()?;
     ids.next().is_none().then_some(first)
+}
+
+async fn session_actor(repo: &Repository, session: &Session) -> Result<Option<UserContext>> {
+    let Some(id) = session.user_id else {
+        return Ok(None);
+    };
+    Ok(repo.session_user(id).await?.filter(|actor| {
+        actor
+            .session_fingerprint(session.csrf.as_bytes())
+            .zip(session.fingerprint.as_deref())
+            .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
+    }))
 }
 
 fn relative<'a>(mount: &str, path: &'a str) -> Option<&'a str> {
@@ -442,15 +461,9 @@ impl WebRequest<'_> {
             .iter()
             .map(|(key, value)| (key.to_owned(), json!(value)))
             .collect();
-        if let Some(id) = self.session.user_id {
-            let actor = self.app.repo.session_user(id).await?;
-            let valid = actor
-                .as_ref()
-                .and_then(|a| a.session_fingerprint(self.session.csrf.as_bytes()))
-                .zip(self.session.fingerprint.as_deref())
-                .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())));
-            if valid {
-                self.actor = actor;
+        if self.session.user_id.is_some() {
+            if let Some(actor) = session_actor(&self.app.repo, &self.session).await? {
+                self.actor = Some(actor);
             } else {
                 self.session = Session::default();
                 self.sign_in(None);
@@ -649,10 +662,24 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(path) = decode_path(relative_path) else {
+        if api::is_path(relative_path) {
+            let mut response = api::invalid_path();
+            if head {
+                *response.body_mut() = Body::empty();
+            }
+            return response;
+        }
         let mut response = StatusCode::NOT_FOUND.into_response();
         headers(&mut response, &nonce, true, &app.config);
         return response;
     };
+    if api::is_path(&path) {
+        let mut response = api::serve(&app, path.trim_end_matches('/'), parts, body).await;
+        if head {
+            *response.body_mut() = Body::empty();
+        }
+        return response;
+    }
     let raw_query = parts.uri.query().unwrap_or_default().as_bytes();
     let mut response = if (parts.method == Method::GET || head)
         && let Some(mut response) = meta(&app, &path, raw_query)

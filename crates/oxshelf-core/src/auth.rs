@@ -252,7 +252,7 @@ impl Repository {
             .map_err(|_| DomainError::Password)?
     }
 
-    async fn confirmation_required(&self) -> DomainResult<bool> {
+    pub(crate) async fn confirmation_required(&self) -> DomainResult<bool> {
         let settings = SettingsRepo(self);
         Ok(truthy(&settings.get("registration-confirmation").await?)
             || restricted_registration(&settings.get("registration-restrict").await?))

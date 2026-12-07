@@ -16,10 +16,11 @@ authors.workspace = true
 [dependencies]
 thiserror.workspace = true
 log = "0.4"
+tokio = { workspace = true, features = ["io-util", "process", "time"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "pool", "ring", "webpki-roots"] }
 
 [dev-dependencies]
-tokio.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

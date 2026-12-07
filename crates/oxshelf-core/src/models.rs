@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use time::{Date, OffsetDateTime};
+use time::OffsetDateTime;
 
 /// The four BookStack entity morph types.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -265,22 +265,7 @@ pub struct SearchTerm {
     pub score: i32,
 }
 
-/// Stored API token record. This type does not authenticate callers.
-#[derive(Clone, FromRow, PartialEq, Eq)]
-pub struct ApiToken {
-    /// Row ID.
-    pub id: u32,
-    /// Token label.
-    pub name: String,
-    /// Public token identifier.
-    pub token_id: String,
-    /// Stored token verifier.
-    pub secret: String,
-    /// Owner user ID.
-    pub user_id: u32,
-    /// Expiration date.
-    pub expires_at: Date,
-}
+pub use crate::api_tokens::ApiToken;
 
 /// Stored MFA enrollment value. No legacy decryption is performed in M0.
 #[derive(Clone, FromRow, PartialEq, Eq)]

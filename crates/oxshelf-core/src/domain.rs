@@ -72,9 +72,8 @@ impl Repository {
         target: (u64, &str),
         detail: &str,
     ) -> sqlx::Result<()> {
-        let table = self.prefix.table("activities");
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())")))
-            .bind(event).bind(detail).bind(actor).bind("").bind(target.0).bind(target.1).execute(db).await?;
+        self.insert_activity(db, actor, event, Some(target), detail, None)
+            .await?;
         Ok(())
     }
 }
