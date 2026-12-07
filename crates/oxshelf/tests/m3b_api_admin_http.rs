@@ -180,6 +180,10 @@ impl Harness {
         path: &str,
         data: Option<Value>,
     ) -> Result<Response<Body>> {
+        // Match `oxshelf_core::api_tokens`'s 4-slot process-wide bcrypt verification limit so
+        // parallel integration tests in this binary never trip 429 against each other.
+        static TEST_API_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let _permit = TEST_API_SLOTS.acquire().await?;
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/wiki{path}"))

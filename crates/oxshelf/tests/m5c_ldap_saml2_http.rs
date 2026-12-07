@@ -2553,7 +2553,7 @@ async fn saml2_acs_handoff_bounds_and_expired_cache_reclamation() -> Result<()> 
             };
             if ft.is_dir() {
                 total += count_cache_files(&entry.path());
-            } else if ft.is_file() {
+            } else if ft.is_file() && entry.file_name() != ".cache.lock" {
                 total += 1;
             }
         }

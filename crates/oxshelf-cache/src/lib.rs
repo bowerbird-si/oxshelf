@@ -245,11 +245,6 @@ impl FileCache {
                 ));
             }
             if !is_sha1_hex(&name) {
-                if name.to_str().is_some_and(|s| s.starts_with(".tmp")) {
-                    // Safe under StoreLock: no concurrent writer can own a temp file here.
-                    let _ = optional(fs::remove_file(&path))?;
-                    continue;
-                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unexpected file in bounded cache namespace",
@@ -294,7 +289,7 @@ fn validate_bounded_namespace(namespace: &str) -> io::Result<()> {
     if namespace.is_empty()
         || !namespace
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -423,15 +418,24 @@ impl CacheStore for FileCache {
             return Ok(None);
         };
         reject_symlinks_under(&self.root, &entry_path)?;
-        let Some(bytes) = read_regular_file(&entry_path)? else {
+        let Some(mut bytes) = read_regular_file(&entry_path)? else {
             return Ok(None);
+        };
+        let Some(exp) = bytes.get(..10).and_then(parse_expiry_header) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt bounded cache entry header",
+            ));
         };
         let _ = optional(fs::remove_file(&entry_path))?;
         if let Some(ns_dir) = entry_path.parent() {
             let _ = fs::remove_dir(ns_dir);
         }
         let _ = fs::remove_dir(self.bounded_root());
-        Ok(parse_unexpired_payload(bytes))
+        if !is_expiry_live(Some(exp), unix_seconds()) {
+            return Ok(None);
+        }
+        Ok(Some(bytes.split_off(10)))
     }
 
     fn add(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<bool> {
@@ -533,48 +537,72 @@ impl CacheStore for FileCache {
             let _ = fs::remove_dir(level1.path());
         }
         let bounded_root = self.bounded_root();
-        if let Some(meta) = optional(fs::symlink_metadata(&bounded_root))?
-            && meta.file_type().is_dir()
-        {
+        if let Some(meta) = optional(fs::symlink_metadata(&bounded_root))? {
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing non-directory bounded cache root",
+                ));
+            }
             for ns_entry in optional(fs::read_dir(&bounded_root))?.into_iter().flatten() {
                 let ns_entry = ns_entry?;
                 let ns_path = ns_entry.path();
-                if !ns_entry.file_type()?.is_dir() {
+                let Some(ns_meta) = optional(fs::symlink_metadata(&ns_path))? else {
                     continue;
+                };
+                if !ns_meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing non-directory bounded cache namespace",
+                    ));
                 }
                 if ns_entry
                     .file_name()
                     .to_str()
                     .is_none_or(|name| validate_bounded_namespace(name).is_err())
                 {
-                    continue;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected namespace in bounded cache root",
+                    ));
                 }
                 let mut has_remaining = false;
                 for item in optional(fs::read_dir(&ns_path))?.into_iter().flatten() {
                     let item = item?;
                     let path = item.path();
-                    if !is_sha1_hex(&item.file_name()) {
-                        has_remaining = true;
-                        continue;
-                    }
                     let Some(meta) = optional(fs::symlink_metadata(&path))? else {
                         continue;
                     };
                     if !meta.file_type().is_file() {
-                        has_remaining = true;
-                        continue;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "refusing non-regular bounded cache entry",
+                        ));
+                    }
+                    if !is_sha1_hex(&item.file_name()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected file in bounded cache namespace",
+                        ));
                     }
                     let mut header = [0u8; 10];
-                    let expired = match optional(File::open(&path))? {
-                        Some(mut file) => match file.read_exact(&mut header) {
-                            Ok(()) => parse_expiry_header(&header)
-                                .is_some_and(|exp| !is_expiry_live(Some(exp), now)),
-                            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => false,
-                            Err(err) => return Err(err),
-                        },
-                        None => continue,
+                    let Some(mut file) = optional(File::open(&path))? else {
+                        continue;
                     };
-                    if expired {
+                    file.read_exact(&mut header).map_err(|err| {
+                        if err.kind() == io::ErrorKind::UnexpectedEof {
+                            io::Error::new(io::ErrorKind::InvalidData, "corrupt bounded cache entry header")
+                        } else {
+                            err
+                        }
+                    })?;
+                    let Some(exp) = parse_expiry_header(&header) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "corrupt bounded cache entry expiry",
+                        ));
+                    };
+                    if !is_expiry_live(Some(exp), now) {
                         if optional(fs::remove_file(&path))?.is_some() {
                             removed += 1;
                         }
@@ -1598,16 +1626,38 @@ mod tests {
             Some(b"bbbb".as_slice())
         );
 
-        // Corrupt entry inside a bounded namespace fails closed without touching live replay entries.
+        // Uppercase namespaces are rejected in both stores (case-insensitive filesystem safety).
+        let Err(upper_err) = worker1.put_bounded("Saml2_Acs", "k", b"v", Duration::from_secs(60), 4, 100)
+        else {
+            return Err(io::Error::other("uppercase bounded namespace must be rejected"));
+        };
+        assert_eq!(upper_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Corrupt entry inside a bounded namespace fails closed on put_bounded, pull_bounded, and
+        // prune_expired without deleting the corrupt file or touching live replay entries.
         assert!(worker1.put_bounded("saml2_acs", "good", b"ok", Duration::from_secs(60), 4, 100)?);
         let corrupt_path = worker1.bounded_path("saml2_acs", "corrupt")?;
         fs::write(&corrupt_path, b"short")?;
         let Err(corrupt_err) =
             worker2.put_bounded("saml2_acs", "next", b"v", Duration::from_secs(60), 4, 100)
         else {
-            return Err(io::Error::other("corrupt bounded entry must fail closed"));
+            return Err(io::Error::other("corrupt bounded entry must fail closed on put"));
         };
         assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
+        let Err(pull_err) = worker2.pull_bounded("saml2_acs", "corrupt") else {
+            return Err(io::Error::other("corrupt bounded entry must fail closed on pull"));
+        };
+        assert_eq!(pull_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            corrupt_path.exists(),
+            "corrupt bounded entry must not be silently deleted by pull_bounded"
+        );
+        let Err(prune_err) = worker2.prune_expired() else {
+            return Err(io::Error::other(
+                "corrupt bounded entry must fail closed on prune",
+            ));
+        };
+        assert_eq!(prune_err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
             worker1.get("saml2_replay:idp:_live")?.as_deref(),
             Some(b"keep".as_slice()),
@@ -1615,7 +1665,23 @@ mod tests {
         );
         fs::remove_file(&corrupt_path)?;
 
-        // Ancestor symlink under cache root is refused for bounded namespaces.
+        // Unexpected `.tmp*` file inside a bounded namespace fails closed without deletion.
+        let stray_tmp = dir.path().join(BOUNDED_DIR).join("saml2_acs").join(".tmpstray");
+        fs::write(&stray_tmp, b"stray")?;
+        let Err(tmp_put_err) =
+            worker2.put_bounded("saml2_acs", "next", b"v", Duration::from_secs(60), 4, 100)
+        else {
+            return Err(io::Error::other("unexpected .tmp file must fail closed on put"));
+        };
+        assert_eq!(tmp_put_err.kind(), io::ErrorKind::InvalidData);
+        assert!(stray_tmp.exists());
+        let Err(tmp_prune_err) = worker2.prune_expired() else {
+            return Err(io::Error::other("unexpected .tmp file must fail closed on prune"));
+        };
+        assert_eq!(tmp_prune_err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&stray_tmp)?;
+
+        // Ancestor symlink under cache root is refused for put_bounded and prune_expired.
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir()?;
@@ -1628,6 +1694,12 @@ mod tests {
                 return Err(io::Error::other("symlinked _bounded ancestor must fail closed"));
             };
             assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+            let Err(prune_sym_err) = link_cache.prune_expired() else {
+                return Err(io::Error::other(
+                    "symlinked _bounded ancestor must fail closed on prune",
+                ));
+            };
+            assert_eq!(prune_sym_err.kind(), io::ErrorKind::InvalidInput);
         }
 
         // Expired bounded entries are reclaimed by prune_expired() while live replay entries survive.
@@ -1640,8 +1712,14 @@ mod tests {
             Some(b"keep".as_slice())
         );
 
-        // MemoryCache enforces the same isolation, caps, and rejected-replacement preservation.
+        // MemoryCache enforces the same namespace rules, isolation, caps, and rejected-replacement preservation.
         let mem = MemoryCache::default();
+        let Err(mem_upper) = mem.put_bounded("Saml2_Acs", "k", b"v", Duration::from_secs(60), 2, 8) else {
+            return Err(io::Error::other(
+                "uppercase bounded namespace must be rejected in memory",
+            ));
+        };
+        assert_eq!(mem_upper.kind(), io::ErrorKind::InvalidInput);
         mem.add("saml2_replay:idp:_mem", b"keep", Duration::from_secs(600))?;
         assert_eq!(mem.pull_bounded("saml2_acs", "saml2_replay:idp:_mem")?, None);
         assert!(mem.put_bounded("saml2_acs", "k1", b"1234", Duration::from_secs(60), 2, 8)?);
