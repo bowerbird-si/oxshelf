@@ -4,10 +4,26 @@ use axum::{
     response::IntoResponse,
 };
 use oxshelf_core::{DomainError, exports::ImportUploadError, permissions::Permission};
+use oxshelf_lang::Translator;
 use serde_json::json;
 
 use super::{ApiError, ApiRequest, ApiResult, Response};
 use crate::web::m4b_imports;
+
+pub(super) fn matches_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    path == "/api/imports"
+        || path
+            .strip_prefix("/api/imports/")
+            .is_some_and(|id| id.parse::<u32>().is_ok())
+}
+
+fn validation(req: &ApiRequest<'_>, locale: &str, rule: &str, attribute: &str) -> [String; 1] {
+    [req.app
+        .services
+        .translations
+        .translate(rule, &[("attribute", attribute)], Some(locale))]
+}
 
 pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Response>> {
     let Some(path) = req.path.trim_end_matches('/').strip_prefix("/api/imports") else {
@@ -49,8 +65,10 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
             Json(json!({"data":data,"total":page.total})).into_response()
         }
         (None, Method::POST) => {
-            let bytes = m4b_imports::upload(&mut req.body.files)
-                .ok_or_else(|| ApiError::validation(json!({"file":["The file field is required."]})))?;
+            let locale = crate::web::m4a_exports::actor_locale(req.app, &req.actor).await?;
+            let bytes = m4b_imports::upload(&mut req.body.files).ok_or_else(|| {
+                ApiError::validation(json!({"file":validation(req, &locale, "validation.required", "file")}))
+            })?;
             match repo.store_file(&req.actor, bytes).await {
                 Ok(item) => Json(item).into_response(),
                 Err(error @ ImportUploadError::Validation(_)) => {
@@ -60,7 +78,7 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
                         "ZIP upload failed with the following validation errors:",
                         error,
                     )
-                    .await
+                    .await?
                 }
                 Err(ImportUploadError::Domain(error)) => return Err(error.into()),
             }
@@ -83,27 +101,34 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
                 let kind = req.body.form.get("parent_type");
                 let parent_id = req.body.form.get("parent_id");
                 let mut errors = serde_json::Map::new();
+                let locale = crate::web::m4a_exports::actor_locale(req.app, &req.actor).await?;
                 match kind {
                     None | Some("") => {
                         errors.insert(
                             "parent_type".into(),
-                            json!(["The parent type field is required."]),
+                            json!(validation(req, &locale, "validation.required", "parent type")),
                         );
                     }
                     Some("book" | "chapter") => {}
                     _ => {
                         errors.insert(
                             "parent_type".into(),
-                            json!(["The selected parent type is invalid."]),
+                            json!(validation(req, &locale, "validation.in", "parent type")),
                         );
                     }
                 }
                 match parent_id {
                     None | Some("") => {
-                        errors.insert("parent_id".into(), json!(["The parent id field is required."]));
+                        errors.insert(
+                            "parent_id".into(),
+                            json!(validation(req, &locale, "validation.required", "parent id")),
+                        );
                     }
                     Some(id) if id.parse::<u64>().is_err() => {
-                        errors.insert("parent_id".into(), json!(["The parent id must be an integer."]));
+                        errors.insert(
+                            "parent_id".into(),
+                            json!(validation(req, &locale, "validation.integer", "parent id")),
+                        );
                     }
                     _ => {}
                 }
@@ -122,7 +147,7 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
                         "ZIP import failed with the following errors:",
                         error,
                     )
-                    .await
+                    .await?
                 }
             }
         }
@@ -136,11 +161,9 @@ async fn formatted(
     status: StatusCode,
     intro: &str,
     error: ImportUploadError,
-) -> Response {
-    let locale = crate::web::m4a_exports::actor_locale(req.app, &req.actor)
-        .await
-        .unwrap_or_else(|_| "en".into());
+) -> ApiResult<Response> {
+    let locale = crate::web::m4a_exports::actor_locale(req.app, &req.actor).await?;
     let messages = m4b_imports::errors(req.app, &locale, error).join("\n");
     let payload = json!({"message":format!("{intro} \n{messages}"),"status":"error"});
-    (status, Json(payload)).into_response()
+    Ok((status, Json(payload)).into_response())
 }

@@ -238,6 +238,35 @@ pub(super) async fn serve(app: &WebApp, path: &str, parts: Parts, body: Body) ->
     let Some(quota) = quota else {
         return api_headers(ApiError::status(StatusCode::INTERNAL_SERVER_ERROR).into_response());
     };
+    if quota.retry_after.is_none()
+        && refresh
+        && !actor.is_guest()
+        && !actor.has(Permission::ContentImport)
+        && imports::matches_path(path)
+        && !super::m4a_exports::wants_json(&parts.headers)
+        && let Some(id) = id
+    {
+        use oxshelf_lang::Translator;
+        if let Ok(locale) = super::m4a_exports::actor_locale(app, &actor).await {
+            let message = app
+                .services
+                .translations
+                .translate("errors.permission", &[], Some(&locale));
+            let _guard = app.session_io.read().await;
+            if let Ok(Some(bytes)) = app.services.sessions.read(id)
+                && let Ok(mut session) = serde_json::from_slice::<Session>(&bytes)
+            {
+                session
+                    .flash
+                    .insert("error".into(), serde_json::Value::String(message));
+                if let Ok(bytes) = serde_json::to_vec(&session)
+                    && let Err(error) = app.services.sessions.write(id, &bytes)
+                {
+                    eprintln!("Failed to persist import permission notification: {error}");
+                }
+            }
+        }
+    }
     let mut response = if quota.retry_after.is_some() {
         ApiError::status(StatusCode::TOO_MANY_REQUESTS).into_response()
     } else {

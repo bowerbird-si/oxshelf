@@ -37,17 +37,21 @@ pub(super) fn errors(app: &WebApp, locale: &str, error: ImportUploadError) -> Ve
         ImportUploadError::Validation(error) => error
             .0
             .into_iter()
-            .map(|(key, value)| {
+            .map(|(key, issue)| {
                 let field = key.rsplit('.').next().unwrap_or(&key);
-                let translated = match value.as_str() {
-                    "The name field is required." => Some("validation.required"),
-                    "The referenced file is missing from the archive." => Some("validation.zip_file"),
-                    "The ID must be unique for this type." => Some("validation.zip_unique"),
-                    _ => None,
+                let mut size = app.config.file_upload_limit_bytes() / (1024 * 1024);
+                if issue.rule == "validation.zip_files_total_size" {
+                    size *= 5;
                 }
-                .map_or(value, |rule| {
-                    translations.translate(rule, &[("attribute", field)], Some(locale))
-                });
+                let size = size.to_string();
+                let mut values = vec![
+                    ("attribute", field),
+                    ("size", size.as_str()),
+                    ("max", "191"),
+                    ("values", "link"),
+                ];
+                values.extend(issue.values.iter().map(|(key, value)| (*key, value.as_str())));
+                let translated = translations.translate(issue.rule, &values, Some(locale));
                 format!("[{key}] {translated}")
             })
             .collect(),
@@ -101,7 +105,11 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 return Ok(flash_errors(
                     req,
                     "validation_errors",
-                    vec!["The file field is required.".into()],
+                    vec![req.app.services.translations.translate(
+                        "validation.required",
+                        &[("attribute", "file")],
+                        Some(&req.ctx.locale),
+                    )],
                     "/import",
                 ));
             };
@@ -191,20 +199,22 @@ fn preview(item: &Value, kind: &str, depth: u8, rows: &mut Vec<Value>) {
         "name": item["name"], "type": kind, "depth": depth,
         "attachments": count("attachments"), "images": count("images"), "tags": count("tags"),
     }));
-    let mut children: Vec<_> = item["chapters"]
+    let mut children: Vec<_> = item["pages"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|value| ("chapter", value))
+        .map(|value| ("page", value))
         .chain(
-            item["pages"]
+            item["chapters"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|value| ("page", value)),
+                .map(|value| ("chapter", value)),
         )
         .collect();
-    children.sort_by_key(|(_, value)| value["priority"].as_i64().unwrap_or_default());
+    if kind == "book" {
+        children.sort_by_key(|(_, value)| value["priority"].as_i64().unwrap_or_default());
+    }
     for (kind, child) in children {
         preview(child, kind, depth + 1, rows);
     }

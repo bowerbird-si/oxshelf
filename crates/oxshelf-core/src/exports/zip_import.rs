@@ -18,7 +18,22 @@ use super::ZipExportEnvelope;
 /// ```
 #[derive(Debug, Default, thiserror::Error)]
 #[error("The portable ZIP could not be validated")]
-pub struct ZipValidationErrors(pub BTreeMap<String, String>);
+pub struct ZipValidationErrors(pub BTreeMap<String, ZipValidationIssue>);
+
+/// A localized ZIP validation rule with values for its catalog placeholders.
+///
+/// ```
+/// use oxshelf_core::exports::ZipValidationIssue;
+/// let issue = ZipValidationIssue { rule: "validation.required", values: vec![] };
+/// assert_eq!(issue.rule, "validation.required");
+/// ```
+#[derive(Debug)]
+pub struct ZipValidationIssue {
+    /// Translation catalog key.
+    pub rule: &'static str,
+    /// Values specific to this failure.
+    pub values: Vec<(&'static str, String)>,
+}
 
 /// Validated BookStack data and privately spooled file members. Files are stored
 /// under generated names, never under ZIP entry paths.
@@ -40,6 +55,7 @@ struct Member {
     path: PathBuf,
     len: u64,
     image_extension: Option<&'static str>,
+    mime: &'static str,
 }
 
 impl ZipExportReader {
@@ -57,12 +73,12 @@ impl ZipExportReader {
         let entry_limit = upload_limit;
         let total_limit = upload_limit.saturating_mul(5);
         if len > entry_limit {
-            return Err(error("format", "The ZIP exceeds the upload limit."));
+            return Err(error("format", "validation.zip_file_size"));
         }
-        let format = |err: zip::result::ZipError| error("format", err.to_string());
+        let format = |_: zip::result::ZipError| error("format", "errors.import_zip_cant_read");
         let mut zip = ZipArchive::new(reader).map_err(format)?;
         if zip.len() > MAX_ENTRIES || zip.has_duplicate_names() {
-            return Err(error("format", "Too many entries or duplicate archive paths."));
+            return Err(error("format", "errors.import_zip_cant_read"));
         }
         let mut declared_total = 0u64;
         for index in 0..zip.len() {
@@ -73,21 +89,18 @@ impl ZipExportReader {
                 || item.encrypted()
                 || item.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000)
             {
-                return Err(error("format", "Unsafe archive entry."));
+                return Err(error("format", "errors.import_zip_cant_read"));
             }
             if item.size() > entry_limit {
-                return Err(error("format", "An archive entry is too large."));
+                return Err(error("format", "validation.zip_file_size"));
             }
             declared_total = declared_total.saturating_add(item.size());
             if declared_total > total_limit {
-                return Err(error(
-                    "files",
-                    "The archive exceeds the total decompressed size limit.",
-                ));
+                return Err(error("files", "validation.zip_files_total_size"));
             }
         }
 
-        let io = |e: std::io::Error| error("format", e.to_string());
+        let io = |_: std::io::Error| error("format", "errors.import_zip_cant_read");
         let spool = tempfile::tempdir().map_err(io)?;
         let mut data = None;
         let mut files = HashMap::new();
@@ -119,6 +132,8 @@ impl ZipExportReader {
                             path,
                             len: read,
                             image_extension: image_extension(&header[..count]),
+                            mime: infer::get(&header[..count])
+                                .map_or("application/octet-stream", |kind| kind.mime_type()),
                         },
                     );
                 }
@@ -127,35 +142,27 @@ impl ZipExportReader {
                 std::io::copy(&mut reader, &mut std::io::sink()).map_err(io)?
             };
             if read != declared {
-                return Err(error(
-                    "format",
-                    "An archive entry did not match its reported size.",
-                ));
+                return Err(error("format", "errors.import_zip_cant_read"));
             }
             total = total.saturating_add(read);
             if total > total_limit {
-                return Err(error(
-                    "files",
-                    "The archive exceeds the total decompressed size limit.",
-                ));
+                return Err(error("files", "validation.zip_files_total_size"));
             }
         }
-        let data = data.ok_or_else(|| error("format", "The ZIP archive does not contain data.json."))?;
+        let data = data.ok_or_else(|| error("format", "errors.import_zip_cant_decode_data"))?;
         let open = || {
             std::fs::File::open(&data)
                 .map(std::io::BufReader::new)
                 .map_err(io)
         };
-        let root: Value = serde_json::from_reader(open()?).map_err(|e| error("format", e.to_string()))?;
+        let root: Value = serde_json::from_reader(open()?)
+            .map_err(|_| error("format", "errors.import_zip_cant_decode_data"))?;
         let present: Vec<_> = ["book", "chapter", "page"]
             .into_iter()
             .filter(|kind| root.get(kind).is_some_and(|value| !value.is_null()))
             .collect();
         let [kind] = present.as_slice() else {
-            return Err(error(
-                "format",
-                "The ZIP must contain exactly one book, chapter or page.",
-            ));
+            return Err(error("format", "errors.import_zip_no_data"));
         };
         let mut validator = Validator {
             files: &files,
@@ -165,12 +172,13 @@ impl ZipExportReader {
         };
         validator.model(kind, kind, &root[kind]);
         if validator.total > total_limit {
-            validator.fail("files", "The referenced files exceed the total upload limit.");
+            validator.fail("files", "validation.zip_files_total_size");
         }
         if !validator.errors.0.is_empty() {
             return Err(validator.errors);
         }
-        let data = serde_json::from_reader(open()?).map_err(|e| error("format", e.to_string()))?;
+        let data = serde_json::from_reader(open()?)
+            .map_err(|_| error("format", "errors.import_zip_cant_decode_data"))?;
         Ok(Self {
             data,
             files,
@@ -179,13 +187,18 @@ impl ZipExportReader {
     }
 
     /// Gets the bytes for a relative portable file reference.
-    pub fn file(&self, reference: &str) -> Option<Vec<u8>> {
-        std::fs::read(&self.files.get(&format!("files/{reference}"))?.path).ok()
+    pub async fn file(&self, reference: &str) -> Option<Vec<u8>> {
+        tokio::fs::read(&self.files.get(&format!("files/{reference}"))?.path)
+            .await
+            .ok()
     }
 }
 
-fn error(key: &str, message: impl Into<String>) -> ZipValidationErrors {
-    ZipValidationErrors(BTreeMap::from([(key.to_owned(), message.into())]))
+pub(super) fn error(key: &str, rule: &'static str) -> ZipValidationErrors {
+    ZipValidationErrors(BTreeMap::from([(
+        key.to_owned(),
+        ZipValidationIssue { rule, values: vec![] },
+    )]))
 }
 
 fn safe_path(name: &str) -> bool {
@@ -202,33 +215,57 @@ struct Validator<'a> {
 }
 
 impl Validator<'_> {
-    fn fail(&mut self, field: &str, message: &str) {
-        self.errors.0.insert(field.to_owned(), message.to_owned());
+    fn fail(&mut self, field: &str, rule: &'static str) {
+        self.fail_with(field, rule, []);
+    }
+
+    fn fail_with<const N: usize>(
+        &mut self,
+        field: &str,
+        rule: &'static str,
+        values: [(&'static str, &str); N],
+    ) {
+        self.errors.0.insert(
+            field.to_owned(),
+            ZipValidationIssue {
+                rule,
+                values: values
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into()))
+                    .collect(),
+            },
+        );
     }
 
     fn model(&mut self, kind: &'static str, key: &str, value: &Value) {
         if !value.is_object() {
-            self.fail(key, "Expected an object.");
+            let type_name = match value {
+                Value::Null => "NULL",
+                Value::Bool(_) => "boolean",
+                Value::Number(number) if number.is_f64() => "double",
+                Value::Number(_) => "integer",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => unreachable!(),
+            };
+            self.fail_with(key, "validation.zip_model_expected", [("type", type_name)]);
             return;
         }
         if value["name"].as_str().is_none_or(|name| name.trim().is_empty()) {
-            self.fail(&format!("{key}.name"), "The name field is required.");
+            self.fail(&format!("{key}.name"), "validation.required");
         }
-        if matches!(kind, "book" | "chapter" | "page")
+        if matches!(kind, "book" | "chapter" | "page" | "image" | "attachment")
             && value["name"]
                 .as_str()
                 .is_some_and(|name| crate::entities::validate_name(name).is_err() && !name.trim().is_empty())
         {
-            self.fail(
-                &format!("{key}.name"),
-                "The name must be a valid entity name of at most 191 characters.",
-            );
+            self.fail(&format!("{key}.name"), "validation.max.string");
         }
         if kind != "tag" && !value["id"].is_null() {
             match integer(&value["id"]) {
                 Some(id) if self.ids.insert((kind, id)) => {}
-                Some(_) => self.fail(&format!("{key}.id"), "The ID must be unique for this type."),
-                None => self.fail(&format!("{key}.id"), "The ID must be an integer."),
+                Some(_) => self.fail(&format!("{key}.id"), "validation.zip_unique"),
+                None => self.fail(&format!("{key}.id"), "validation.integer"),
             }
         }
         let strings: &[&str] = match kind {
@@ -239,47 +276,42 @@ impl Validator<'_> {
         };
         for field in strings {
             if !value[field].is_null() && !value[field].is_string() {
-                self.fail(&format!("{key}.{field}"), "Must be a string.");
+                self.fail(&format!("{key}.{field}"), "validation.string");
             }
         }
         if matches!(kind, "page" | "chapter")
             && !value["priority"].is_null()
             && integer(&value["priority"]).is_none()
         {
-            self.fail(&format!("{key}.priority"), "The priority must be an integer.");
+            self.fail(&format!("{key}.priority"), "validation.integer");
         }
         match kind {
-            "book" if !value["cover"].is_null() => self.file(&format!("{key}.cover"), &value["cover"], true),
+            "book" if !value["cover"].is_null() => {
+                self.file(&format!("{key}.cover"), &value["cover"], ImageTypes::Raster)
+            }
             "image" => {
-                self.file(&format!("{key}.file"), &value["file"], true);
-                if value["type"].as_str() == Some("drawio")
-                    && value["file"]
-                        .as_str()
-                        .and_then(|reference| self.files.get(&format!("files/{reference}")))
-                        .and_then(|member| member.image_extension)
-                        .is_some_and(|kind| kind != "png")
-                {
-                    self.fail(&format!("{key}.file"), "Drawings must be PNG images.");
-                }
+                let types = if value["type"].as_str() == Some("drawio") {
+                    ImageTypes::Png
+                } else {
+                    ImageTypes::Raster
+                };
+                self.file(&format!("{key}.file"), &value["file"], types);
                 if !matches!(value["type"].as_str(), Some("gallery" | "drawio")) {
-                    self.fail(
-                        &format!("{key}.type"),
-                        "The image type must be gallery or drawio.",
-                    );
+                    self.fail(&format!("{key}.type"), "validation.in");
                 }
             }
             "attachment" => {
                 if !value["file"].is_null() {
-                    self.file(&format!("{key}.file"), &value["file"], false);
+                    self.file(&format!("{key}.file"), &value["file"], ImageTypes::Any);
                 } else if value["link"].is_null() {
-                    self.fail(&format!("{key}.file"), "A file or link is required.");
+                    self.fail(&format!("{key}.file"), "validation.required_without");
                 }
                 if !value["link"].is_null()
                     && value["link"]
                         .as_str()
                         .is_none_or(|link| crate::attachments::validate_import_link(link).is_err())
                 {
-                    self.fail(&format!("{key}.link"), "The link must be a safe URL.");
+                    self.fail(&format!("{key}.link"), "validation.safe_url");
                 }
             }
             _ => {}
@@ -302,26 +334,45 @@ impl Validator<'_> {
                         self.model(child_kind, &format!("{key}.{field}.{index}"), child);
                     }
                 } else {
-                    self.fail(&format!("{key}.{field}"), "Must be an array.");
+                    self.fail(&format!("{key}.{field}"), "validation.array");
                 }
             }
         }
     }
 
-    fn file(&mut self, key: &str, value: &Value, image: bool) {
+    fn file(&mut self, key: &str, value: &Value, types: ImageTypes) {
         let Some(reference) = value.as_str().filter(|reference| safe_path(reference)) else {
-            self.fail(key, "A valid file reference is required.");
+            self.fail(key, "validation.zip_file");
             return;
         };
         let Some(bytes) = self.files.get(&format!("files/{reference}")) else {
-            self.fail(key, "The referenced file is missing from the archive.");
+            self.fail(key, "validation.zip_file");
             return;
         };
         self.total = self.total.saturating_add(bytes.len);
-        if image && bytes.image_extension.is_none() {
-            self.fail(key, "The referenced file is not a supported image.");
+        let mime = bytes.mime;
+        let allowed = match types {
+            ImageTypes::Any => None,
+            ImageTypes::Png if bytes.image_extension != Some("png") => Some("image/png"),
+            ImageTypes::Raster if bytes.image_extension.is_none() => {
+                Some("image/png, image/jpeg, image/gif, image/webp")
+            }
+            _ => None,
+        };
+        if let Some(allowed) = allowed {
+            self.fail_with(
+                key,
+                "validation.zip_file_mime",
+                [("validTypes", allowed), ("foundType", mime)],
+            );
         }
     }
+}
+
+enum ImageTypes {
+    Any,
+    Png,
+    Raster,
 }
 
 fn integer(value: &Value) -> Option<i64> {

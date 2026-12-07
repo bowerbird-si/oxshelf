@@ -16,7 +16,7 @@ pub use models::*;
 pub use pdf::{PdfExportError, PdfGenerator};
 pub use references::*;
 pub use zip_export::ExportArchive;
-pub use zip_import::{ZipExportReader, ZipValidationErrors};
+pub use zip_import::{ZipExportReader, ZipValidationErrors, ZipValidationIssue};
 
 /// Whether a string is truthy under PHP's string-to-bool conversion.
 ///

@@ -249,8 +249,8 @@ impl<'a> ImportRepo<'a> {
         let name: String = name.chars().take(191).collect();
         let metadata = metadata.map_err(|_| DomainError::Storage)?;
         let path = format!("uploads/files/imports/{}.zip", nonce(32));
-        let size =
-            i32::try_from(size).map_err(|_| DomainError::Invalid("The ZIP exceeds the upload limit."))?;
+        let size = i32::try_from(size)
+            .map_err(|_| super::zip_import::error("format", "validation.zip_file_size"))?;
         if !self
             .storage
             .write(Disk::Import, &path, source, size as u64, "application/zip", true)
@@ -315,7 +315,7 @@ impl<'a> ImportRepo<'a> {
         let limit = self.upload_limit;
         let object = self.storage.open(Disk::Import, &path).await?;
         if object.metadata().len > limit {
-            return Err(DomainError::Invalid("The ZIP exceeds the upload limit.").into());
+            return Err(super::zip_import::error("format", "validation.zip_file_size").into());
         }
         let file = tempfile::tempfile().map_err(|_| DomainError::Storage)?;
         let mut file = tokio::fs::File::from_std(file);

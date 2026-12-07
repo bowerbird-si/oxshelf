@@ -271,9 +271,9 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
         let data = json!({"book":{"id":1,"name":"Guide", "tags":[{"name":"Book label","value":"on"}],
             "description_html":"<a href='[[bsexport:page:4]]'>Read it</a><div drawio-diagram='991'></div>","cover":"nested/source-cover.png",
             "chapters":[{"id":2,"name":"Start","description_html":"<div drawio-diagram='991'></div>","pages":[
-                {"id":3,"name":"Opening","html":"<p><a href='[[bsexport:page:4]]'>Next</a> <a href='[[bsexport:attachment:9]]'>Notes</a><img src='[[bsexport:image:8]]' alt='Diagram'> <a href='[[bsexport:attachment:11]]'>Email</a></p><div drawio-diagram='991'><img src='[[bsexport:image:991]]'></div>","images":[{"id":8,"name":"Diagram","type":"gallery","file":"gallery.png"},{"id":991,"name":"Drawing","type":"drawio","file":"drawing.png"}],"tags":[{"name":"Label","value":"ok"}],
-                "attachments":[{"id":9,"name":"Notes","file":"notes.txt"},{"id":10,"name":"Web","link":"https://example.org/"},{"id":11,"name":"Email","link":"mailto:fixture@example.test"}]},
-                {"id":4,"name":"Next","markdown":"# Bonjour\n\n[Email]([[bsexport:attachment:11]])"}
+                {"id":3,"name":"Opening","html":"<p><a href='[[bsexport:page:4]]'>Next</a> <a href='[[bsexport:attachment:9]]'>Notes</a><img src='[[bsexport:image:8]]' alt='Diagram'> <a href='[[bsexport:attachment:11]]'>Email</a> <a href='[[bsexport:attachment:12]]'>Manual</a></p><div drawio-diagram='991'><img src='[[bsexport:image:991]]'></div>","images":[{"id":8,"name":"Diagram","type":"gallery","file":"gallery.png"},{"id":991,"name":"Drawing","type":"drawio","file":"drawing.png"}],"tags":[{"name":"Label","value":"ok"}],
+                "attachments":[{"id":9,"name":"Notes","file":"notes.txt"},{"id":10,"name":"Web","link":"https://example.org/"},{"id":11,"name":"Email","link":"mailto:fixture@example.test"},{"id":12,"name":"Manual","link":"//example.test/manual.pdf"}]},
+                {"id":4,"name":"Next","markdown":"# Bonjour\n\n[Email]([[bsexport:attachment:11]]) [Manual]([[bsexport:attachment:12]])"}
             ]}]}});
         let png = laravel_rust_image::Image::create(16, 16)?.to_png()?.into_bytes();
         let gallery = laravel_rust_image::Image::create(1800, 20)?.to_png()?.into_bytes();
@@ -308,10 +308,12 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
         let html = String::from_utf8(app.get(&app.admin, "/books/guide/page/opening", StatusCode::OK).await?)?;
         assert!(html.contains("/books/guide/page/next") && html.contains("/attachments/"), "{html}");
         assert!(html.contains("href=\"mailto:fixture@example.test\""));
+        assert!(html.contains("href=\"https://example.test/manual.pdf\""));
         assert!(html.contains("/scaled-1680-/"), "{html}");
         assert!(!html.contains("drawio-diagram=\"991\""));
         let next = String::from_utf8(app.get(&app.admin, "/books/guide/page/next/export/markdown", StatusCode::OK).await?)?;
         assert!(next.contains("[Email](mailto:fixture@example.test)"));
+        assert!(next.contains("[Manual](https://example.test/manual.pdf)"));
         let containers = f.table("entity_container_data");
         let descriptions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT description_html FROM {containers} WHERE entity_type IN ('book','chapter')")))
             .fetch_all(&f.pool).await?;
@@ -336,11 +338,11 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
         let validated = oxshelf_core::exports::ZipExportReader::validate(&cloned_zip, 50_000_000)?;
         let book = validated.data.book.as_ref().ok_or("cloned book")?;
         assert_eq!(book.tags[0].name, "Book label");
-        assert!(validated.file(book.cover.as_deref().ok_or("cover")?).is_some());
+        assert!(validated.file(book.cover.as_deref().ok_or("cover")?).await.is_some());
         let opening = &book.chapters[0].pages[0];
         assert_eq!(opening.tags[0].value.as_deref(), Some("ok"));
-        assert!(validated.file(&opening.images[0].file).is_some());
-        assert_eq!(validated.file(opening.attachments[0].file.as_deref().ok_or("attachment filename")?), Some(b"Notes payload".to_vec()));
+        assert!(validated.file(&opening.images[0].file).await.is_some());
+        assert_eq!(validated.file(opening.attachments[0].file.as_deref().ok_or("attachment filename")?).await, Some(b"Notes payload".to_vec()));
         assert_eq!(opening.attachments[1].link.as_deref(), Some("https://example.org/"));
         let chapter = app.get(&app.admin, "/books/guide/chapter/start/export/zip", StatusCode::OK).await?;
         let pending = staged(&app, &app.admin, &chapter).await?;
@@ -435,11 +437,35 @@ async fn import_routes_scope_pending_uploads_and_report_invalid_archives() -> Re
                     assert_eq!(response.status(), status);
                 }
             }
+            let browser = app
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/wiki/api/imports")
+                        .header(header::COOKIE, &readonly.cookie)
+                        .header(header::ACCEPT, "text/html")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(browser.status(), StatusCode::FOUND);
+            assert_eq!(browser.headers()[header::LOCATION], "/wiki/");
+            let home = String::from_utf8(app.get(&readonly, "/", StatusCode::OK).await?)?;
+            assert!(home.contains("les droits pour accéder à cette page."), "{home}");
+
             let missing = app.request(&owner, &path, Method::POST, None).await?;
             let payload: Value =
                 serde_json::from_slice(&body(missing, &path, StatusCode::UNPROCESSABLE_ENTITY).await?)?;
             assert!(payload["error"]["validation"]["parent_type"].is_array());
             assert!(payload["error"]["validation"]["parent_id"].is_array());
+            assert_eq!(
+                payload["error"]["validation"]["parent_type"][0],
+                "parent type est un champ requis."
+            );
+            assert_eq!(
+                payload["error"]["validation"]["parent_id"][0],
+                "parent id est un champ requis."
+            );
             app.get(&other, &path, StatusCode::NOT_FOUND).await?;
             app.get(&app.admin, &path, StatusCode::OK).await?;
             let listed: Value = serde_json::from_slice(
@@ -915,6 +941,80 @@ async fn importing_a_loose_page_runs_the_destination_sort_rule() -> Result {
             .await?;
         assert_eq!(page["editor"], "markdown");
         assert_eq!(page["priority"], 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn localized_zip_validation_reports_both_overlong_display_names() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let png = laravel_rust_image::Image::create(6, 6)?.to_png()?.into_bytes();
+        let data = json!({"page":{"name":"Page","id":"bad","tags":"not an array",
+            "attachments":[{"name":"a".repeat(192),"link":"https://example.test/"}],
+            "images":[{"name":"é".repeat(192),"type":"gallery","file":"photo.png"}]}});
+        let bytes = archive(&data, &[("files/photo.png", &png)])?;
+        let response = app.upload(&app.admin, "/api/imports", &bytes).await?;
+        let payload: Value =
+            serde_json::from_slice(&body(response, "validation", StatusCode::UNPROCESSABLE_ENTITY).await?)?;
+        let message = payload["message"].as_str().ok_or("message")?;
+        for key in [
+            "[page.attachments.0.name]",
+            "[page.images.0.name]",
+            "[page.id]",
+            "[page.tags]",
+        ] {
+            assert!(message.contains(key), "{message}");
+        }
+        assert!(
+            message.contains("191 caractères") && message.contains("entier") && message.contains("tableau"),
+            "{message}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn preview_preserves_bookstack_tie_order_and_long_cover_name_imports() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let basename = "é".repeat(190);
+        let path = format!("files/nested/{basename}");
+        let png = laravel_rust_image::Image::create(6, 6)?.to_png()?.into_bytes();
+        let data = json!({"book":{"name":"Ordering fixture","cover":format!("nested/{basename}"),
+        "pages":[{"name":"Loose first"}],
+        "chapters":[{"name":"Chapter second","priority":0,"pages":[
+            {"name":"Chapter archive first","priority":10},
+            {"name":"Chapter archive second","priority":1}
+        ]}]}});
+        let bytes = archive(&data, &[(&path, &png)])?;
+        let pending = staged(&app, &app.admin, &bytes).await?;
+        let id = pending["id"].as_u64().ok_or("pending")?;
+        let preview = String::from_utf8(
+            app.get(&app.admin, &format!("/import/{id}"), StatusCode::OK)
+                .await?,
+        )?;
+        let positions = [
+            "Loose first",
+            "Chapter second",
+            "Chapter archive first",
+            "Chapter archive second",
+        ]
+        .map(|name| preview.find(name).ok_or("missing preview item"));
+        let [loose, chapter, first, second] = positions;
+        assert!(loose? < chapter? && first? < second?);
+        let book = app.run(&app.admin, id, json!({})).await?;
+        let images = f.table("images");
+        let name: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT name FROM {images} WHERE type='cover_book' AND uploaded_to=?"
+        )))
+        .bind(book["id"].as_u64().ok_or("book")?)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(name, format!("{}.png", "é".repeat(187)));
+        assert_eq!(name.chars().count(), 191);
         Ok(())
     })
     .await

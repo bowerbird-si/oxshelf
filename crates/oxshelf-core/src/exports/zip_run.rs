@@ -384,7 +384,7 @@ impl<'a> ZipImportRunner<'a> {
                 .as_ref()
                 .and_then(|book| book.cover.as_deref())
         {
-            let bytes = self.file(file)?;
+            let bytes = self.file(file).await?;
             let images = ImageService::new(self.repo, self.storage);
             let extension = super::zip_import::image_extension(&bytes)
                 .ok_or(DomainError::Invalid("unsupported cover image"))?;
@@ -396,7 +396,9 @@ impl<'a> ZipImportRunner<'a> {
                 }) {
                     base.to_owned()
                 } else {
-                    format!("{base}.{extension}")
+                    let suffix = format!(".{extension}");
+                    let stem: String = base.chars().take(191 - suffix.chars().count()).collect();
+                    format!("{stem}{suffix}")
                 };
                 images.prepare_cover(&name, bytes).await?
             };
@@ -499,7 +501,7 @@ impl<'a> ZipImportRunner<'a> {
         use crate::media::PageImageKind;
         let service = ImageService::new(self.repo, self.storage);
         for image in &page.images {
-            let bytes = self.file(&image.file)?;
+            let bytes = self.file(&image.file).await?;
             let extension = super::zip_import::image_extension(&bytes)
                 .ok_or(DomainError::Invalid("unsupported imported image"))?;
             let kind = if image.r#type == "drawio" {
@@ -526,11 +528,11 @@ impl<'a> ZipImportRunner<'a> {
         }
         let service = AttachmentService::new(self.repo, self.storage);
         for (order, attachment) in page.attachments.iter().enumerate() {
-            let file = attachment
-                .file
-                .as_deref()
-                .map(|file| Ok::<_, DomainError>((file.rsplit('/').next().unwrap_or(file), self.file(file)?)))
-                .transpose()?;
+            let file = if let Some(file) = attachment.file.as_deref() {
+                Some((file.rsplit('/').next().unwrap_or(file), self.file(file).await?))
+            } else {
+                None
+            };
             let external = file.is_none();
             let id = service
                 .create_imported_on(
@@ -541,13 +543,15 @@ impl<'a> ZipImportRunner<'a> {
                     &mut self.attachments,
                 )
                 .await?;
-            let direct = if external {
-                let link =
-                    crate::attachments::validate_import_link(attachment.link.as_deref().unwrap_or_default())?;
-                (!link.starts_with("http")).then_some(link)
-            } else {
-                None
-            };
+            // BookStack chooses direct links using the original spelling, not
+            // the cleaned URL (which turns a leading // into https://).
+            let direct = attachment
+                .link
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| external && !path.starts_with("http"))
+                .map(crate::attachments::validate_import_link)
+                .transpose()?;
             let url = match direct {
                 Some(link) => link,
                 None => self
@@ -561,9 +565,10 @@ impl<'a> ZipImportRunner<'a> {
         Ok(())
     }
 
-    fn file(&self, name: &str) -> DomainResult<Vec<u8>> {
+    async fn file(&self, name: &str) -> DomainResult<Vec<u8>> {
         self.archive
             .file(name)
+            .await
             .ok_or(DomainError::Invalid("missing imported file"))
     }
 }

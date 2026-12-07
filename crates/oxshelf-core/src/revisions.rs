@@ -1184,7 +1184,16 @@ pub fn revision_diff(before: &str, after: &str) -> String {
 pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -> DomainResult<String> {
     let flags = config
         .get("APP_CONTENT_FILTERING")
-        .unwrap_or("jhfa")
+        .unwrap_or_else(|| {
+            if config
+                .get("ALLOW_CONTENT_SCRIPTS")
+                .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "(true)" | "1"))
+            {
+                ""
+            } else {
+                "jhfa"
+            }
+        })
         .to_ascii_lowercase();
     let flags = match flags.as_str() {
         "true" | "(true)" | "1" => "jhfa",
@@ -1312,6 +1321,8 @@ mod diff_budget_tests {
         let all = filter_revision_diff(&config("jhfa")?, raw)?;
         assert!(!all.contains("danger") && !all.contains("style-marker") && !all.contains("<form"));
         assert!(all.contains("<ins class=\"diffins\">") && all.contains("<del class=\"diffdel\">"));
+        let allow_scripts = crate::config::OxShelfConfig::from_pairs([("ALLOW_CONTENT_SCRIPTS", "true")])?;
+        assert_eq!(filter_revision_diff(&allow_scripts, raw)?, raw);
         assert_eq!(filter_revision_diff(&config("")?, raw)?, raw);
         Ok(())
     }
