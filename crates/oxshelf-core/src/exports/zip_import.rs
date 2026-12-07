@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek},
+    path::PathBuf,
 };
 
 use serde_json::Value;
@@ -19,8 +20,8 @@ use super::ZipExportEnvelope;
 #[error("The portable ZIP could not be validated")]
 pub struct ZipValidationErrors(pub BTreeMap<String, String>);
 
-/// Validated BookStack data and its in-memory file members. No ZIP path is
-/// written to the filesystem.
+/// Validated BookStack data and privately spooled file members. Files are stored
+/// under generated names, never under ZIP entry paths.
 ///
 /// ```
 /// use oxshelf_core::exports::ZipExportReader;
@@ -30,24 +31,36 @@ pub struct ZipValidationErrors(pub BTreeMap<String, String>);
 pub struct ZipExportReader {
     /// The decoded archive model.
     pub data: ZipExportEnvelope,
-    files: HashMap<String, Vec<u8>>,
+    files: HashMap<String, Member>,
+    _spool: tempfile::TempDir,
+}
+
+#[derive(Debug)]
+struct Member {
+    path: PathBuf,
+    len: u64,
+    image_extension: Option<&'static str>,
 }
 
 impl ZipExportReader {
-    /// Validates structure, size, metadata and referenced files without extracting them to disk.
+    /// Validates structure, size, metadata and referenced files using confined temporary spooling.
     pub fn validate(bytes: &[u8], upload_limit: u64) -> Result<Self, ZipValidationErrors> {
-        const MAX_ENTRIES: usize = 4096;
-        const MAX_ENTRY: u64 = 64_000_000;
-        const MAX_TOTAL: u64 = 256_000_000;
-        const MAX_JSON: u64 = 8_000_000;
+        Self::validate_reader(Cursor::new(bytes), bytes.len() as u64, upload_limit)
+    }
 
-        let entry_limit = upload_limit.min(MAX_ENTRY);
-        let total_limit = upload_limit.saturating_mul(5).min(MAX_TOTAL);
-        if bytes.len() as u64 > entry_limit {
+    pub(super) fn validate_reader(
+        reader: impl Read + Seek,
+        len: u64,
+        upload_limit: u64,
+    ) -> Result<Self, ZipValidationErrors> {
+        const MAX_ENTRIES: usize = 4096;
+        let entry_limit = upload_limit;
+        let total_limit = upload_limit.saturating_mul(5);
+        if len > entry_limit {
             return Err(error("format", "The ZIP exceeds the upload limit."));
         }
         let format = |err: zip::result::ZipError| error("format", err.to_string());
-        let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(format)?;
+        let mut zip = ZipArchive::new(reader).map_err(format)?;
         if zip.len() > MAX_ENTRIES || zip.has_duplicate_names() {
             return Err(error("format", "Too many entries or duplicate archive paths."));
         }
@@ -62,7 +75,7 @@ impl ZipExportReader {
             {
                 return Err(error("format", "Unsafe archive entry."));
             }
-            if item.size() > entry_limit || (name == "data.json" && item.size() > MAX_JSON) {
+            if item.size() > entry_limit {
                 return Err(error("format", "An archive entry is too large."));
             }
             declared_total = declared_total.saturating_add(item.size());
@@ -74,6 +87,8 @@ impl ZipExportReader {
             }
         }
 
+        let io = |e: std::io::Error| error("format", e.to_string());
+        let spool = tempfile::tempdir().map_err(io)?;
         let mut data = None;
         let mut files = HashMap::new();
         let mut total = 0u64;
@@ -82,35 +97,56 @@ impl ZipExportReader {
             let name = item.name().map_err(format)?.into_owned();
             let declared = item.size();
             let retain = name == "data.json" || (name.starts_with("files/") && !item.is_dir());
-            let mut reader = item.take(declared + 1);
-            let mut content = Vec::new();
+            let mut reader = item.take(declared.saturating_add(1));
             let read = if retain {
-                reader.read_to_end(&mut content).map(|size| size as u64)
+                let path = spool.path().join(index.to_string());
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(io)?;
+                let read = std::io::copy(&mut reader, &mut file).map_err(io)?;
+                if name == "data.json" {
+                    data = Some(path);
+                } else {
+                    file.rewind().map_err(io)?;
+                    let mut header = [0; 64];
+                    let count = file.read(&mut header).map_err(io)?;
+                    files.insert(
+                        name,
+                        Member {
+                            path,
+                            len: read,
+                            image_extension: image_extension(&header[..count]),
+                        },
+                    );
+                }
+                read
             } else {
-                std::io::copy(&mut reader, &mut std::io::sink())
-            }
-            .map_err(|e| error("format", e.to_string()))?;
+                std::io::copy(&mut reader, &mut std::io::sink()).map_err(io)?
+            };
             if read != declared {
                 return Err(error(
                     "format",
                     "An archive entry did not match its reported size.",
                 ));
             }
-            total += read;
+            total = total.saturating_add(read);
             if total > total_limit {
                 return Err(error(
                     "files",
                     "The archive exceeds the total decompressed size limit.",
                 ));
             }
-            if name == "data.json" {
-                data = Some(content);
-            } else if retain {
-                files.insert(name, content);
-            }
         }
         let data = data.ok_or_else(|| error("format", "The ZIP archive does not contain data.json."))?;
-        let root: Value = serde_json::from_slice(&data).map_err(|e| error("format", e.to_string()))?;
+        let open = || {
+            std::fs::File::open(&data)
+                .map(std::io::BufReader::new)
+                .map_err(io)
+        };
+        let root: Value = serde_json::from_reader(open()?).map_err(|e| error("format", e.to_string()))?;
         let present: Vec<_> = ["book", "chapter", "page"]
             .into_iter()
             .filter(|kind| root.get(kind).is_some_and(|value| !value.is_null()))
@@ -134,13 +170,17 @@ impl ZipExportReader {
         if !validator.errors.0.is_empty() {
             return Err(validator.errors);
         }
-        let data = serde_json::from_slice(&data).map_err(|e| error("format", e.to_string()))?;
-        Ok(Self { data, files })
+        let data = serde_json::from_reader(open()?).map_err(|e| error("format", e.to_string()))?;
+        Ok(Self {
+            data,
+            files,
+            _spool: spool,
+        })
     }
 
     /// Gets the bytes for a relative portable file reference.
-    pub fn file(&self, reference: &str) -> Option<&[u8]> {
-        self.files.get(&format!("files/{reference}")).map(Vec::as_slice)
+    pub fn file(&self, reference: &str) -> Option<Vec<u8>> {
+        std::fs::read(&self.files.get(&format!("files/{reference}"))?.path).ok()
     }
 }
 
@@ -155,7 +195,7 @@ fn safe_path(name: &str) -> bool {
 }
 
 struct Validator<'a> {
-    files: &'a HashMap<String, Vec<u8>>,
+    files: &'a HashMap<String, Member>,
     ids: HashSet<(&'static str, i64)>,
     total: u64,
     errors: ZipValidationErrors,
@@ -172,7 +212,17 @@ impl Validator<'_> {
             return;
         }
         if value["name"].as_str().is_none_or(|name| name.trim().is_empty()) {
-            self.fail(&format!("{key}.name"), "A name is required.");
+            self.fail(&format!("{key}.name"), "The name field is required.");
+        }
+        if matches!(kind, "book" | "chapter" | "page")
+            && value["name"]
+                .as_str()
+                .is_some_and(|name| crate::entities::validate_name(name).is_err() && !name.trim().is_empty())
+        {
+            self.fail(
+                &format!("{key}.name"),
+                "The name must be a valid entity name of at most 191 characters.",
+            );
         }
         if kind != "tag" && !value["id"].is_null() {
             match integer(&value["id"]) {
@@ -202,6 +252,15 @@ impl Validator<'_> {
             "book" if !value["cover"].is_null() => self.file(&format!("{key}.cover"), &value["cover"], true),
             "image" => {
                 self.file(&format!("{key}.file"), &value["file"], true);
+                if value["type"].as_str() == Some("drawio")
+                    && value["file"]
+                        .as_str()
+                        .and_then(|reference| self.files.get(&format!("files/{reference}")))
+                        .and_then(|member| member.image_extension)
+                        .is_some_and(|kind| kind != "png")
+                {
+                    self.fail(&format!("{key}.file"), "Drawings must be PNG images.");
+                }
                 if !matches!(value["type"].as_str(), Some("gallery" | "drawio")) {
                     self.fail(
                         &format!("{key}.type"),
@@ -258,8 +317,8 @@ impl Validator<'_> {
             self.fail(key, "The referenced file is missing from the archive.");
             return;
         };
-        self.total = self.total.saturating_add(bytes.len() as u64);
-        if image && !valid_image(bytes) {
+        self.total = self.total.saturating_add(bytes.len);
+        if image && bytes.image_extension.is_none() {
             self.fail(key, "The referenced file is not a supported image.");
         }
     }
@@ -269,17 +328,12 @@ fn integer(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
-fn valid_image(bytes: &[u8]) -> bool {
-    image_extension(bytes).is_some()
-}
-
 pub(super) fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     match infer::get(bytes)?.mime_type() {
         "image/png" => Some("png"),
         "image/jpeg" => Some("jpg"),
         "image/gif" => Some("gif"),
         "image/webp" => Some("webp"),
-        "image/avif" => Some("avif"),
         _ => None,
     }
 }
@@ -358,6 +412,26 @@ mod tests {
                 .0
                 .contains_key("files")
         );
+        Ok(())
+    }
+    #[test]
+    fn upload_rejects_unsupported_archive_media_and_long_entity_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let data = serde_json::json!({"page":{"name":"x".repeat(192),"images":[
+            {"type":"gallery","name":"AVIF","file":"photo.avif"},
+            {"type":"drawio","name":"GIF","file":"draw.gif"}
+        ]}});
+        let packed = zip(
+            &data.to_string(),
+            &[
+                ("files/photo.avif", b"\0\0\0\x18ftypavif\0\0\0\0avifmif1"),
+                ("files/draw.gif", b"GIF89a"),
+            ],
+        )?;
+        let errors = ZipExportReader::validate(&packed, 10_000).unwrap_err();
+        for field in ["page.name", "page.images.0.file", "page.images.1.file"] {
+            assert!(errors.0.contains_key(field), "{errors:?}");
+        }
         Ok(())
     }
 }

@@ -315,7 +315,14 @@ impl Repository {
         detail: &str,
         masked_ip: Option<&str>,
     ) -> sqlx::Result<u64> {
-        let target = target.filter(|(_, kind)| matches!(*kind, "bookshelf" | "book" | "chapter" | "page"));
+        let target = target.filter(|(_, kind)| {
+            matches!(*kind, "bookshelf" | "book" | "chapter" | "page")
+                || (*kind == "import"
+                    && matches!(
+                        event,
+                        ActivityType::IMPORT_CREATE | ActivityType::IMPORT_DELETE | ActivityType::IMPORT_RUN
+                    ))
+        });
         let table = self.prefix.table("activities");
         let ip = masked_ip
             .map(str::to_owned)

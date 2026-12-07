@@ -807,6 +807,7 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
             "Show a JSON view of the API docs data.",
             "/wiki/api/docs.json",
             "content-permissions-update",
+            "imports-list",
         ] {
             assert!(page.contains(text), "docs missing {text}");
         }

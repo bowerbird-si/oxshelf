@@ -21,7 +21,13 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
         return Ok(None);
     };
     if !req.actor.has(Permission::ContentImport) {
-        return Err(DomainError::Forbidden.into());
+        let response = if crate::web::m4a_exports::wants_json(req.headers) {
+            let locale = crate::web::m4a_exports::actor_locale(req.app, &req.actor).await?;
+            crate::web::m4a_exports::denied(req.app, &locale)
+        } else {
+            crate::web::redirect(&req.app.location("/"))
+        };
+        return Ok(Some(response));
     }
     let repo = m4b_imports::repo(req.app);
     let response = match (id, req.method.clone()) {
@@ -44,15 +50,18 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
         }
         (None, Method::POST) => {
             let bytes = m4b_imports::upload(&mut req.body.files)
-                .await?
                 .ok_or_else(|| ApiError::validation(json!({"file":["The file field is required."]})))?;
-            match repo.store(&req.actor, bytes).await {
+            match repo.store_file(&req.actor, bytes).await {
                 Ok(item) => Json(item).into_response(),
-                Err(error @ ImportUploadError::Validation(_)) => formatted(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "ZIP upload failed with the following validation errors:",
-                    error,
-                ),
+                Err(error @ ImportUploadError::Validation(_)) => {
+                    formatted(
+                        req,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "ZIP upload failed with the following validation errors:",
+                        error,
+                    )
+                    .await
+                }
                 Err(ImportUploadError::Domain(error)) => return Err(error.into()),
             }
         }
@@ -71,31 +80,50 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
             let parent = if item.r#type == "book" {
                 None
             } else {
-                let kind = req
-                    .body
-                    .form
-                    .get("parent_type")
-                    .ok_or_else(|| invalid("parent_type", "The parent type field is required."))?;
-                if !matches!(kind, "book" | "chapter") {
-                    return Err(invalid("parent_type", "The selected parent type is invalid."));
+                let kind = req.body.form.get("parent_type");
+                let parent_id = req.body.form.get("parent_id");
+                let mut errors = serde_json::Map::new();
+                match kind {
+                    None | Some("") => {
+                        errors.insert(
+                            "parent_type".into(),
+                            json!(["The parent type field is required."]),
+                        );
+                    }
+                    Some("book" | "chapter") => {}
+                    _ => {
+                        errors.insert(
+                            "parent_type".into(),
+                            json!(["The selected parent type is invalid."]),
+                        );
+                    }
                 }
-                let parent_id = req
-                    .body
-                    .form
-                    .get("parent_id")
-                    .ok_or_else(|| invalid("parent_id", "The parent id field is required."))?;
-                Some(
-                    m4b_imports::parent(kind, parent_id)
-                        .ok_or_else(|| invalid("parent_id", "The parent id must be an integer."))?,
-                )
+                match parent_id {
+                    None | Some("") => {
+                        errors.insert("parent_id".into(), json!(["The parent id field is required."]));
+                    }
+                    Some(id) if id.parse::<u64>().is_err() => {
+                        errors.insert("parent_id".into(), json!(["The parent id must be an integer."]));
+                    }
+                    _ => {}
+                }
+                if !errors.is_empty() {
+                    return Err(ApiError::validation(errors.into()));
+                }
+                kind.zip(parent_id)
+                    .and_then(|(kind, id)| m4b_imports::parent(kind, id))
             };
             match repo.run(&req.actor, id, parent, &req.app.config).await {
                 Ok(entity) => Json(entity.attributes).into_response(),
-                Err(error) => formatted(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "ZIP import failed with the following errors:",
-                    error,
-                ),
+                Err(error) => {
+                    formatted(
+                        req,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "ZIP import failed with the following errors:",
+                        error,
+                    )
+                    .await
+                }
             }
         }
         _ => return Err(ApiError::status(StatusCode::METHOD_NOT_ALLOWED)),
@@ -103,12 +131,16 @@ pub(super) async fn dispatch(req: &mut ApiRequest<'_>) -> ApiResult<Option<Respo
     Ok(Some(response))
 }
 
-fn invalid(field: &str, message: &str) -> ApiError {
-    ApiError::validation(json!({ field: [message] }))
-}
-
-fn formatted(status: StatusCode, intro: &str, error: ImportUploadError) -> Response {
-    let messages = m4b_imports::errors(error).join("\n");
+async fn formatted(
+    req: &ApiRequest<'_>,
+    status: StatusCode,
+    intro: &str,
+    error: ImportUploadError,
+) -> Response {
+    let locale = crate::web::m4a_exports::actor_locale(req.app, &req.actor)
+        .await
+        .unwrap_or_else(|_| "en".into());
+    let messages = m4b_imports::errors(req.app, &locale, error).join("\n");
     let payload = json!({"message":format!("{intro} \n{messages}"),"status":"error"});
     (status, Json(payload)).into_response()
 }

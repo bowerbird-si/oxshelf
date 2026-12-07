@@ -17,8 +17,15 @@ static DOCS: LazyLock<Value> =
         },
     );
 
-pub(super) fn docs() -> &'static Value {
-    &DOCS
+pub(super) fn docs(config: &oxshelf_core::config::OxShelfConfig) -> Value {
+    let mut docs = DOCS.clone();
+    if let Some(rule) = docs.pointer_mut("/imports/1/body_params/file/2") {
+        *rule = json!(format!(
+            "max:{}",
+            config.file_upload_limit_bytes() / (1024 * 1024) * 1000
+        ));
+    }
+    docs
 }
 
 pub(super) fn matches_route(path: &[&str]) -> bool {
@@ -48,12 +55,13 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         .and_then(Value::as_str)
         .unwrap_or("OxShelf");
     let config = &req.app.config;
+    let catalog = docs(config);
     let data = json!({
         "page_title":"API Documentation",
         "app_name":app_name,
         "api_default_item_count":config.api_default_item_count(),
         "api_max_item_count":config.api_max_item_count(),
-        "groups":groups(&req.ctx.base_url),
+        "groups":groups(&req.ctx.base_url, &catalog),
         "getting_started_sections":[
             {"id":"authentication","label":"Authentication"},
             {"id":"request-format","label":"Request Format"},
@@ -73,7 +81,7 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
             .map_err(|_| Failure::Internal)
     };
     let (body, ext) = if req.query.get("format") == Some("json") {
-        let mut docs = docs().clone();
+        let mut docs = catalog;
         docs["getting-started-guide"] = json!(render("api-docs.parts.getting-started", data)?);
         (docs.to_string(), "json")
     } else {
@@ -93,29 +101,13 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
     Ok(response)
 }
 
-fn groups(base: &str) -> Vec<Value> {
-    let order = [
-        "docs",
-        "pages",
-        "chapters",
-        "books",
-        "shelves",
-        "attachments",
-        "audit-log",
-        "comments",
-        "content-permissions",
-        "image-gallery",
-        "recycle-bin",
-        "roles",
-        "search",
-        "system",
-        "tags",
-        "users",
-    ];
-    order
+fn groups(base: &str, catalog: &Value) -> Vec<Value> {
+    catalog
+        .as_object()
         .into_iter()
-        .filter_map(|name| {
-            let mut endpoints = docs().get(name)?.as_array()?.clone();
+        .flatten()
+        .filter_map(|(name, rows)| {
+            let mut endpoints = rows.as_array()?.clone();
             let model_description = endpoints.first()?.get("model_description")?.clone();
             for endpoint in &mut endpoints {
                 let uri = endpoint["uri"].as_str().unwrap_or_default();

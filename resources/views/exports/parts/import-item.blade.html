@@ -1,27 +1,9 @@
-<div>
-    <strong>{{ item.name }}</strong>
-    <span class="text-muted">{{ type }}</span>
-    @if(php::boolval(item.chapters ?? []))
-        <ul>
-        @foreach(child in item.chapters)
-            <li>
-                <strong>{{ child.name }}</strong>
-                @if(php::boolval(child.pages ?? []))
-                    <ul>
-                    @foreach(page in child.pages)
-                        <li>{{ page.name }}</li>
-                    @endforeach
-                    </ul>
-                @endif
-            </li>
-        @endforeach
-        </ul>
-    @endif
-    @if(php::boolval(item.pages ?? []))
-        <ul>
-        @foreach(page in item.pages)
-            <li>{{ page.name }}</li>
-        @endforeach
-        </ul>
-    @endif
+<div class="import-item text-{{ item.type }} mb-xs">
+    @if(item.depth > 0) <span aria-hidden="true">@if(item.depth > 1) &nbsp;&nbsp; @endif &nbsp;&nbsp;</span> @endif
+    @icon(item.type) {{ item.name }}
+    <span class="text-muted">
+        @if(item.attachments > 0) @icon('attach') {{ item.attachments }} @endif
+        @if(item.images > 0) @icon('image') {{ item.images }} @endif
+        @if(item.tags > 0) @icon('tag') {{ item.tags }} @endif
+    </span>
 </div>

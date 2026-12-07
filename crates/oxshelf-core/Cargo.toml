@@ -23,7 +23,7 @@ laravel-rust-purifier = "0.1"
 laravel-rust-markdown = "0.1"
 laravel-rust-html-to-markdown = "0.1"
 laravel-rust-image = "0.1"
-laravel-rust-pdf-core = "0.1"
+laravel-rust-pdf-core = "0.2"
 base64 = "0.22"
 cssparser = "0.38"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

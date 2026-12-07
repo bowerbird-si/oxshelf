@@ -2248,14 +2248,15 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-format-core"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a1609d5c0bb6e51ae995b886abf790f5644099af908aa3f720d852a50b01c05"
+checksum = "dacc8ddc9c2d288f6ebff113732dd828c5dde9a910262d303e8ae0c5e4890d4e"
 dependencies = [
  "comrak",
  "getrandom 0.4.3",
  "jiff 1.1.0",
  "pcre2",
+ "regex",
 ]
 
 [[package]]
@@ -2475,9 +2476,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-pdf-core"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "831d9d5405ee19fddbc3e038eee1db60e20fbdb7b7cf73863443bcb85b1f1989"
+checksum = "9410c3a49098d7f8ade724e476f9f583636c6ee7099974d85d5dc4d20d1b75c1"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -3035,9 +3036,9 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oxblade"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "590ed3ba6cf1c711671e97674003f7b8d9e98b6c2dfd5634482955d90ca3a42b"
+checksum = "120a23dde36cbc4667e453676437c92a44801ba1237aa69e598a7a448196aecf"
 dependencies = [
  "blake3",
  "indexmap",
@@ -3061,9 +3062,9 @@ dependencies = [
 
 [[package]]
 name = "oxblade-laravel"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6965131defb1e52affb55dad66e34fb43e432ce32b67a357fa2996f91a84c9f"
+checksum = "686190aea1848e2461154008da93c99ce8cfb7279578e552ed0d5ac86ea2b8f5"
 dependencies = [
  "axum",
  "blake3",
@@ -3078,9 +3079,9 @@ dependencies = [
 
 [[package]]
 name = "oxblade-macros"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8820361b5a67b589dadbcdd2bf95115fd49503507ae7f9b1b982e76faf76db5c"
+checksum = "edcb4cf1a7a5a558a13e049baf014c17388537b5f4bbcd9cc4bf85992844481c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

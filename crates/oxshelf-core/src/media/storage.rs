@@ -115,8 +115,7 @@ impl MediaStorage {
 
     pub(super) fn mode(&self, disk: Disk) -> StorageMode {
         match disk {
-            Disk::Attachment => self.attachment,
-            Disk::Import => StorageMode::LocalSecure,
+            Disk::Attachment | Disk::Import => self.attachment,
             Disk::SystemImage
                 if matches!(
                     self.image,
@@ -130,7 +129,7 @@ impl MediaStorage {
     }
 
     fn local_key(&self, disk: Disk, key: &str) -> String {
-        if matches!(disk, Disk::Attachment) || self.mode(disk) != StorageMode::Local {
+        if matches!(disk, Disk::Attachment | Disk::Import) || self.mode(disk) != StorageMode::Local {
             format!("storage/{key}")
         } else {
             format!("public/{key}")
@@ -214,7 +213,7 @@ impl MediaStorage {
                 &self.local_key(disk, key),
                 data,
                 len,
-                self.mode(disk) == StorageMode::Local && !matches!(disk, Disk::Attachment),
+                self.mode(disk) == StorageMode::Local && !matches!(disk, Disk::Attachment | Disk::Import),
                 exclusive,
             )
             .await;

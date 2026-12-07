@@ -170,7 +170,8 @@ impl WebApp {
     pub async fn drain_jobs(&self) -> sqlx::Result<usize> {
         let _hold = self.job_pump.lock().await;
         let worker =
-            oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref());
+            oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref())
+                .with_import_storage(&self.media_storage);
         let translate = |locale: &str, key: &str| self.activity_queue.translate_notification(locale, key);
         let worker = if let Some(mail) = &self.activity_queue.mail {
             worker.with_notifications(

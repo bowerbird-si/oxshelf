@@ -60,7 +60,7 @@ pub(super) async fn dispatch(request: &mut ApiRequest<'_>) -> ApiResult<Option<R
     let read = matches!(request.method, Method::GET | Method::HEAD);
     let response = match path.as_slice() {
         ["api", "system"] => system(request).await?,
-        ["api", "docs.json"] => Json(crate::web::api_docs::docs()).into_response(),
+        ["api", "docs.json"] => Json(crate::web::api_docs::docs(&request.app.config)).into_response(),
         ["api", "search"] => search(request, None).await?,
         ["api", "search", kind, value] => {
             let kind = if *kind == "book" {

@@ -635,7 +635,11 @@ impl<'a> AttachmentService<'a> {
         (name, link, file): ImportedAttachment<'_>,
         created: &mut Vec<String>,
     ) -> DomainResult<u32> {
-        let name = name_field(name)?;
+        let name = name.trim();
+        crate::entities::validate_name(name)?;
+        if name.chars().any(char::is_control) {
+            return Err(DomainError::Invalid("invalid attachment name"));
+        }
         let (path, extension, external) = if let Some((filename, bytes)) = file {
             let extension = name_field(filename)?.rsplit_once('.').map_or("", |(_, ext)| ext);
             if extension.chars().count() > 20 {

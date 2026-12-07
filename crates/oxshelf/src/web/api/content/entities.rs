@@ -282,13 +282,7 @@ async fn save_page(req: &ApiRequest<'_>, id: Option<u64>) -> ApiResult<Page> {
     let parent = chapter
         .map(|id| EntityKey::new(id, EntityType::Chapter))
         .or_else(|| book.map(|id| EntityKey::new(id, EntityType::Book)));
-    let editor = if markdown.as_ref().is_some_and(|value| !value.is_empty()) {
-        Some("markdown")
-    } else if html.as_ref().is_some_and(|value| !value.is_empty()) {
-        Some("wysiwyg")
-    } else {
-        None
-    };
+    let editor = oxshelf_core::revisions::content_editor(markdown.as_deref(), html.as_deref());
     let input = PageInput {
         name: name.as_deref(),
         html: html

@@ -6,6 +6,7 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     config::OxShelfConfig,
+    jobs::JobQueue,
     listing::{ListingPage, ListingQuery, ListingSpec},
     media::{
         MediaStorage,
@@ -193,11 +194,48 @@ impl<'a> ImportRepo<'a> {
     pub async fn store(&self, actor: &UserContext, bytes: Vec<u8>) -> Result<Import, ImportUploadError> {
         ensure_import(actor)?;
         let limit = self.upload_limit;
-        let (bytes, mut model) = tokio::task::spawn_blocking(move || {
+        let (bytes, model) = tokio::task::spawn_blocking(move || {
             ZipExportReader::validate(&bytes, limit).map(|archive| (bytes, archive.data))
         })
         .await
         .map_err(|_| DomainError::Storage)??;
+        let size = bytes.len() as u64;
+        self.stage(actor, std::io::Cursor::new(bytes), size, model).await
+    }
+
+    /// Validates and stages a request-owned temporary upload without buffering the ZIP.
+    pub async fn store_file(
+        &self,
+        actor: &UserContext,
+        file: tokio::fs::File,
+    ) -> Result<Import, ImportUploadError> {
+        use tokio::io::AsyncSeekExt;
+        ensure_import(actor)?;
+        let mut file = file;
+        let size = file.metadata().await.map_err(|_| DomainError::Storage)?.len();
+        let limit = self.upload_limit;
+        let mut std_file = file.into_std().await;
+        let (std_file, model) = tokio::task::spawn_blocking(move || {
+            ZipExportReader::validate_reader(&mut std_file, size, limit)
+                .map(|archive| (std_file, archive.data))
+        })
+        .await
+        .map_err(|_| DomainError::Storage)??;
+        file = tokio::fs::File::from_std(std_file);
+        file.rewind().await.map_err(|_| DomainError::Storage)?;
+        self.stage(actor, file, size, model).await
+    }
+
+    async fn stage<R>(
+        &self,
+        actor: &UserContext,
+        source: R,
+        size: u64,
+        mut model: super::ZipExportEnvelope,
+    ) -> Result<Import, ImportUploadError>
+    where
+        R: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + Sync + 'static,
+    {
         model.metadata_only();
         let (kind, name, metadata) = if let Some(book) = model.book {
             ("book", book.name.clone(), serde_json::to_string(&book))
@@ -211,39 +249,41 @@ impl<'a> ImportRepo<'a> {
         let name: String = name.chars().take(191).collect();
         let metadata = metadata.map_err(|_| DomainError::Storage)?;
         let path = format!("uploads/files/imports/{}.zip", nonce(32));
-        let size = bytes.len() as i32;
+        let size =
+            i32::try_from(size).map_err(|_| DomainError::Invalid("The ZIP exceeds the upload limit."))?;
         if !self
             .storage
-            .write(
-                Disk::Import,
-                &path,
-                std::io::Cursor::new(bytes),
-                size as u64,
-                "application/zip",
-                true,
-            )
+            .write(Disk::Import, &path, source, size as u64, "application/zip", true)
             .await?
         {
             return Err(DomainError::Storage.into());
         }
         let table = self.repo.prefix.table("imports");
-        let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (name,size,type,path,metadata,created_by,created_at,updated_at)
+        let result = async {
+            let mut tx = self.repo.pool.begin().await?;
+            let inserted = sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (name,size,type,path,metadata,created_by,created_at,updated_at)
              VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())"
-        )))
-        .bind(name)
-        .bind(size)
-        .bind(kind)
-        .bind(&path)
-        .bind(metadata)
-        .bind(actor.id())
-        .execute(&self.repo.pool)
+            )))
+            .bind(&name)
+            .bind(size)
+            .bind(kind)
+            .bind(&path)
+            .bind(metadata)
+            .bind(actor.id())
+            .execute(&mut *tx)
+            .await?;
+            let id = inserted.last_insert_id() as u32;
+            let event = self.audit(&mut tx, actor, "import_create", id, &name).await?;
+            self.repo.commit_with_activities(tx, [&event]).await?;
+            Ok::<_, DomainError>(id)
+        }
         .await;
-        let id = match inserted {
-            Ok(row) => row.last_insert_id() as u32,
+        let id = match result {
+            Ok(id) => id,
             Err(error) => {
-                self.storage.delete(Disk::Import, &path).await?;
-                return Err(DomainError::from(error).into());
+                let _ = self.storage.delete(Disk::Import, &path).await;
+                return Err(error.into());
             }
         };
         Ok(self.find(actor, id).await?)
@@ -262,8 +302,8 @@ impl<'a> ImportRepo<'a> {
         let mut tx = self.repo.pool.begin().await.map_err(DomainError::from)?;
         self.repo.lock_domain(&mut tx).await?;
         let table = self.repo.prefix.table("imports");
-        let path: String = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT path FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
+        let (path, name): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT path,name FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
         )))
         .bind(id)
         .bind(actor.has(Permission::SettingsManage))
@@ -272,20 +312,21 @@ impl<'a> ImportRepo<'a> {
         .await
         .map_err(DomainError::from)?
         .ok_or(DomainError::NotFound)?;
-        let limit = self.upload_limit.min(64_000_000);
+        let limit = self.upload_limit;
         let object = self.storage.open(Disk::Import, &path).await?;
         if object.metadata().len > limit {
             return Err(DomainError::Invalid("The ZIP exceeds the upload limit.").into());
         }
-        let mut bytes = Vec::new();
-        object
-            .reader(None)
-            .await?
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| DomainError::Storage)?;
-        let archive = tokio::task::spawn_blocking(move || ZipExportReader::validate(&bytes, limit))
+        let file = tempfile::tempfile().map_err(|_| DomainError::Storage)?;
+        let mut file = tokio::fs::File::from_std(file);
+        let len = tokio::io::copy(
+            &mut object.reader(None).await?.take(limit.saturating_add(1)),
+            &mut file,
+        )
+        .await
+        .map_err(|_| DomainError::Storage)?;
+        let file = file.into_std().await;
+        let archive = tokio::task::spawn_blocking(move || ZipExportReader::validate_reader(file, len, limit))
             .await
             .map_err(|_| DomainError::Storage)??;
         let mut runner = super::zip_run::ZipImportRunner {
@@ -304,13 +345,22 @@ impl<'a> ImportRepo<'a> {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            let job = JobQueue::new(self.repo)
+                .enqueue_import_cleanup_on(&mut tx, path.clone())
+                .await?;
+            runner
+                .activities
+                .push(self.audit(&mut tx, actor, "import_delete", id, &name).await?);
+            runner
+                .activities
+                .push(self.audit(&mut tx, actor, "import_run", id, &name).await?);
             self.repo.commit_with_activities(tx, &runner.activities).await?;
-            Ok::<_, DomainError>(entity)
+            Ok::<_, DomainError>((entity, job))
         }
         .await;
         match result {
-            Ok(entity) => {
-                self.storage.delete(Disk::Import, &path).await?;
+            Ok((entity, job)) => {
+                self.try_cleanup(job, &path).await;
                 Ok(entity)
             }
             Err(error) => {
@@ -332,8 +382,8 @@ impl<'a> ImportRepo<'a> {
         ensure_import(actor)?;
         let table = self.repo.prefix.table("imports");
         let mut tx = self.repo.pool.begin().await?;
-        let path: String = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT path FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
+        let (path, name): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT path,name FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
         )))
         .bind(id)
         .bind(actor.has(Permission::SettingsManage))
@@ -345,9 +395,39 @@ impl<'a> ImportRepo<'a> {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        self.storage.delete(Disk::Import, &path).await?;
-        tx.commit().await?;
+        let job = JobQueue::new(self.repo)
+            .enqueue_import_cleanup_on(&mut tx, path.clone())
+            .await?;
+        let event = self.audit(&mut tx, actor, "import_delete", id, &name).await?;
+        self.repo.commit_with_activities(tx, [&event]).await?;
+        self.try_cleanup(job, &path).await;
         Ok(())
+    }
+    async fn audit(
+        &self,
+        tx: &mut sqlx::MySqlConnection,
+        actor: &UserContext,
+        event: &'static str,
+        id: u32,
+        name: &str,
+    ) -> sqlx::Result<crate::activity::ActivityEvent> {
+        self.repo
+            .record_activity_on(
+                tx,
+                actor.id(),
+                event,
+                (u64::from(id), "import"),
+                &format!("({id}) {name}"),
+            )
+            .await
+    }
+
+    async fn try_cleanup(&self, job: u64, path: &str) {
+        if self.storage.delete(Disk::Import, path).await.is_ok()
+            && let Err(error) = JobQueue::new(self.repo).finish_import_cleanup(job).await
+        {
+            log::warn!("Could not acknowledge import cleanup: {error}");
+        }
     }
 }
 

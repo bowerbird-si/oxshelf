@@ -1,6 +1,7 @@
 //! JSON jobs stored in the existing BookStack database queue tables.
 
 use crate::{
+    media::{MediaStorage, storage::Disk},
     notifications::{NotificationJob, NotificationManager},
     repository::Repository,
     ssr::SsrUrlValidator,
@@ -17,6 +18,7 @@ const LEASE_SECONDS: u32 = 1200;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Job {
+    ImportCleanup { path: String },
     Webhook { id: u32, body: serde_json::Value },
     Notification { notification: NotificationJob },
 }
@@ -53,6 +55,26 @@ impl<'a> JobQueue<'a> {
         self.enqueue_on(db, Job::Notification { notification }).await
     }
 
+    pub(crate) async fn enqueue_import_cleanup_on(
+        &self,
+        db: &mut MySqlConnection,
+        path: String,
+    ) -> sqlx::Result<u64> {
+        self.enqueue_on(db, Job::ImportCleanup { path }).await
+    }
+
+    pub(crate) async fn finish_import_cleanup(&self, id: u64) -> sqlx::Result<()> {
+        let table = self.0.prefix.table("jobs");
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE id=? AND queue=? AND reserved_at IS NULL"
+        )))
+        .bind(id)
+        .bind(QUEUE)
+        .execute(&self.0.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn enqueue_on(&self, db: &mut MySqlConnection, job: Job) -> sqlx::Result<u64> {
         let table = self.0.prefix.table("jobs");
         let payload = serde_json::to_string(&job).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
@@ -70,6 +92,7 @@ pub struct JobWorker<'a> {
     repo: &'a Repository,
     validator: &'a SsrUrlValidator,
     mail: &'a dyn MailTransport,
+    storage: Option<&'a MediaStorage>,
     notifications: Option<(NotificationManager<'a>, Translate<'a>)>,
 }
 
@@ -84,8 +107,15 @@ impl<'a> JobWorker<'a> {
             repo,
             validator,
             mail,
+            storage: None,
             notifications: None,
         }
+    }
+
+    /// Enables removal of committed, no-longer-pending import archives.
+    pub fn with_import_storage(mut self, storage: &'a MediaStorage) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     /// Enables rendering of queued notifications with fresh recipient and permission data.
@@ -121,6 +151,16 @@ impl<'a> JobWorker<'a> {
             )
         } else {
             match serde_json::from_str::<Job>(&payload) {
+                Ok(Job::ImportCleanup { path }) => (
+                    match self.storage {
+                        Some(storage) => storage
+                            .delete(Disk::Import, &path)
+                            .await
+                            .map_err(|_| "Import archive cleanup failed".into()),
+                        None => Err("Import storage is unavailable".into()),
+                    },
+                    false,
+                ),
                 Ok(Job::Webhook { id, body }) => (
                     DispatchWebhookJob { id, body }
                         .run(self.repo, self.validator)

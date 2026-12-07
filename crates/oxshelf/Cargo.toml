@@ -31,7 +31,7 @@ url.workspace = true
 time = { workspace = true, features = ["formatting"] }
 unicode-normalization = "0.1"
 laravel-rust.workspace = true
-laravel-rust-format-core = { version = "0.1.6", features = ["carbon-locale-all"] }
+laravel-rust-format-core = { version = "0.1.7", features = ["carbon-locale-all"] }
 jiff = "1"
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }

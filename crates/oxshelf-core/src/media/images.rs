@@ -444,6 +444,16 @@ impl<'a> ImageService<'a> {
         .bind(actor.id())
         .execute(db)
         .await?;
+        let url = if matches!(kind, PageImageKind::Gallery) {
+            let display = variant(&path, VARIANTS[1])?;
+            if created.contains(&display) {
+                self.disks.url(Disk::Image, &display)?
+            } else {
+                url
+            }
+        } else {
+            url
+        };
         Ok((inserted.last_insert_id() as u32, url))
     }
 

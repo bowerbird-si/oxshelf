@@ -1663,11 +1663,11 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
                 let previous = repo.previous_revision(req.actor()?, id, row.id).await?;
                 let before = previous.as_ref().map_or("", |row| row.html.as_str());
                 let diff = oxshelf_core::revisions::revision_diff(before, &row.html);
-                let options = ContentOptions::from_config(&req.app.config);
-                json!(options.prepare(&diff).map_or_else(
-                    |_| oxshelf_core::revisions::revision_diff_preview(before, &row.html),
-                    |(_, html)| html
-                ))
+                json!(
+                    oxshelf_core::revisions::filter_revision_diff(&req.app.config, &diff).unwrap_or_else(
+                        |_| oxshelf_core::revisions::revision_diff_preview(before, &row.html)
+                    )
+                )
             } else {
                 Value::Null
             };

@@ -35,6 +35,22 @@ pub struct PageInput<'a> {
     pub tags: Option<Vec<crate::collaboration::Tag>>,
 }
 
+/// Selects an editor for content supplied by an API request or portable import.
+///
+/// ```
+/// use oxshelf_core::revisions::content_editor;
+/// assert_eq!(content_editor(Some("# Notes"), None), Some("markdown"));
+/// ```
+pub fn content_editor(markdown: Option<&str>, html: Option<&str>) -> Option<&'static str> {
+    if markdown.is_some_and(|value| !value.is_empty()) {
+        Some("markdown")
+    } else if html.is_some_and(|value| !value.is_empty()) {
+        Some("wysiwyg")
+    } else {
+        None
+    }
+}
+
 /// A historical version or a user's own unpublished edit.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Revision {
@@ -1156,6 +1172,84 @@ pub fn revision_diff(before: &str, after: &str) -> String {
         .unwrap_or_else(|_| revision_diff_preview(before, after))
 }
 
+/// Filters a visual revision diff according to the independently selected
+/// BookStack content filtering flags.
+///
+/// ```
+/// use oxshelf_core::{config::OxShelfConfig, revisions::filter_revision_diff};
+/// let config = OxShelfConfig::from_pairs([("APP_CONTENT_FILTERING", "j")])?;
+/// assert!(filter_revision_diff(&config, "<p onclick='x()'>Text</p>")?.contains("<p>Text</p>"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -> DomainResult<String> {
+    let flags = config
+        .get("APP_CONTENT_FILTERING")
+        .unwrap_or("jhfa")
+        .to_ascii_lowercase();
+    let flags = match flags.as_str() {
+        "true" | "(true)" | "1" => "jhfa",
+        "false" | "(false)" | "0" => "",
+        value => value,
+    };
+    if flags.is_empty() {
+        return Ok(html.to_owned());
+    }
+    let javascript = flags.contains('j');
+    let forms = flags.contains('f');
+    let non_content = flags.contains('h');
+    let document = dom_query::Document::fragment(html);
+    for node in document.select("*").nodes() {
+        let Some(name) = node.node_name() else { continue };
+        let name: &str = name.as_ref();
+        let contains = |attr: &str, part: &str| {
+            node.attr(attr)
+                .is_some_and(|value| value.to_ascii_lowercase().contains(part))
+        };
+        if (javascript
+            && (name == "script"
+                || ["href", "action", "formaction", "src", "data"]
+                    .iter()
+                    .any(|attr| contains(attr, "javascript:"))
+                || ["src", "data"].iter().any(|attr| contains(attr, "data:"))
+                || node.has_attr("srcdoc")))
+            || (non_content && matches!(name, "link" | "style" | "meta" | "title" | "template"))
+            || (forms
+                && (matches!(name, "form" | "fieldset" | "button" | "textarea" | "select")
+                    || (name == "input"
+                        && node
+                            .attr("type")
+                            .is_none_or(|value| !value.eq_ignore_ascii_case("checkbox")))))
+        {
+            node.remove_from_parent();
+            continue;
+        }
+        for attr in node.attrs() {
+            let name: &str = attr.name.local.as_ref();
+            if (javascript
+                && (name.starts_with("on")
+                    || attr
+                        .name
+                        .prefix
+                        .as_ref()
+                        .is_some_and(|prefix| AsRef::<str>::as_ref(prefix) == "xlink")
+                    || (node.is("svg, svg *")
+                        && ["data:", "javascript:"]
+                            .iter()
+                            .any(|value| attr.value.to_ascii_lowercase().contains(value)))))
+                || (forms && matches!(name, "form" | "formaction" | "formmethod" | "formtarget"))
+            {
+                node.remove_attr(name);
+            }
+        }
+    }
+    let html = document.select("html").inner_html().to_string();
+    if flags.contains('a') {
+        ContentOptions::default().prepare(&html).map(|(_, html)| html)
+    } else {
+        Ok(html)
+    }
+}
+
 /// Returns a bounded, inert preview when visual diffing or filtering fails.
 ///
 /// ```
@@ -1182,23 +1276,43 @@ pub fn revision_diff_preview(before: &str, after: &str) -> String {
 
 #[cfg(test)]
 mod diff_budget_tests {
-    use super::revision_diff_preview;
+    use super::{filter_revision_diff, revision_diff};
 
     #[test]
     fn oversized_revisions_use_bounded_escaped_utf8_previews() {
-        let replacements = [
-            format!("<script>é{}", "é".repeat(300_000)),
-            "<script> à ".repeat(20_000),
-            "<script> à ".repeat(1_000),
-        ];
+        let replacements = [format!("<script>é{}", "é".repeat(3_000_000))];
         for before in replacements {
             let after = before.replace("script", "iframe");
-            let diff = revision_diff_preview(&before, &after);
+            let diff = revision_diff(&before, &after);
             assert!(diff.contains("&lt;script&gt;") && diff.contains("&lt;iframe&gt;"));
             assert!(!diff.contains("<script>") && !diff.contains("<iframe>"));
             assert_eq!(diff.matches("[revision preview truncated]").count(), 2);
             assert!(diff.len() < 100_000);
             assert!(diff.ends_with("</pre>"));
         }
+    }
+    #[test]
+    fn visual_diff_word_and_first_revision_markup() {
+        let diff = revision_diff("<p>Some old words.</p>", "<p>Some new words.</p>");
+        assert!(
+            diff.contains(">old</del>") && diff.contains(">new</ins>"),
+            "{diff}"
+        );
+        let first = revision_diff("", "<p>first</p>");
+        assert!(first.contains(">first</ins>"), "{first}");
+        assert_eq!(revision_diff("", ""), "");
+    }
+
+    #[test]
+    fn diff_flags_are_independent() -> Result<(), Box<dyn std::error::Error>> {
+        let raw = "<style>.style-marker { color: red }</style><script>danger()</script><p onclick='danger()'><ins class='diffins'>new</ins><del class='diffdel'>old</del></p><form><input name='field'></form>";
+        let config = |flags| crate::config::OxShelfConfig::from_pairs([("APP_CONTENT_FILTERING", flags)]);
+        let j = filter_revision_diff(&config("j")?, raw)?;
+        assert!(!j.contains("danger") && j.contains("style-marker") && j.contains("<form"));
+        let all = filter_revision_diff(&config("jhfa")?, raw)?;
+        assert!(!all.contains("danger") && !all.contains("style-marker") && !all.contains("<form"));
+        assert!(all.contains("<ins class=\"diffins\">") && all.contains("<del class=\"diffdel\">"));
+        assert_eq!(filter_revision_diff(&config("")?, raw)?, raw);
+        Ok(())
     }
 }

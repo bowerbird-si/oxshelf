@@ -25,6 +25,9 @@ pub enum DomainError {
     /// The caller lacks the required permission.
     #[error("permission denied")]
     Forbidden,
+    /// One or more creation grants are missing for the planned import.
+    #[error("Missing import creation permissions")]
+    ImportPermissions(Vec<&'static str>),
     /// Invalid input or an action blocked by a domain invariant.
     #[error("{0}")]
     Invalid(&'static str),

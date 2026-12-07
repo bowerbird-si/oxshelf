@@ -387,6 +387,29 @@ mod tests {
     }
 
     #[test]
+    fn builtin_embeds_css_background_from_the_resolver() -> Result<(), Box<dyn std::error::Error>> {
+        let mut resolver = MemoryResourceResolver::new();
+        resolver.insert(
+            "background.png",
+            laravel_rust_image::Image::create(6, 6)?.to_png()?.into_bytes(),
+        );
+        let pdf = render_builtin(
+            assets::Prepared {
+                html: "<div style='width:40px;height:40px;background-image:url(background.png)'>Proof</div>"
+                    .into(),
+                resolver,
+            },
+            Path::new("."),
+            "A4",
+        )?;
+        assert!(
+            pdf.windows(b"/Subtype /Image".len())
+                .any(|part| part == b"/Subtype /Image")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn font_filename_selects_bookstack_family_and_face() {
         assert_eq!(
             font_face("MyCustomFont-BoldItalic.ttf"),

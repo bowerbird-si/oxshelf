@@ -13,7 +13,14 @@
             @endforeach
         @endif
         <h2>{{ trans('entities.import_details') }}</h2>
-        @include('exports.parts.import-item', { item: details, type: import.type })
+        @foreach(item in items)
+            @include('exports.parts.import-item', { item })
+        @endforeach
+        <p>{{ trans('entities.import_size', { size }) }}</p>
+        <p><time datetime="{{ import.created_at }}">{{ import.created_at }}</time></p>
+        @if(php::boolval(uploader))
+            <p>{{ trans('entities.import_uploaded_by') }} {{ uploader }}</p>
+        @endif
         <form id="import-run-form" action="{{ url(context('app_url'), '/import/' + php::strval(import.id)) }}" method="POST">
             {!! csrf_field() !!}
             @if(needs_parent)
@@ -26,7 +33,11 @@
         <form id="import-delete-form" action="{{ url(context('app_url'), '/import/' + php::strval(import.id)) }}" method="POST">
             {!! csrf_field() !!}
             <input type="hidden" name="_method" value="DELETE">
-            <button type="submit" class="button outline">{{ trans('common.delete') }}</button>
+            <details>
+                <summary class="button outline">{{ trans('common.delete') }}</summary>
+                <p>{{ trans('entities.import_delete_desc') }}</p>
+                <button type="submit" class="button outline">{{ trans('common.confirm') }}</button>
+            </details>
         </form>
     </main>
 </div>

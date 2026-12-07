@@ -269,14 +269,15 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
     live(|f| async move {
         let mut app = App::new(&f).await?;
         let data = json!({"book":{"id":1,"name":"Guide", "tags":[{"name":"Book label","value":"on"}],
-            "description_html":"<a href='[[bsexport:page:4]]'>Read it</a>","cover":"cover.png",
-            "chapters":[{"id":2,"name":"Start","pages":[
-                {"id":3,"name":"Opening","html":"<p><a href='[[bsexport:page:4]]'>Next</a> <a href='[[bsexport:attachment:9]]'>Notes</a><img src='[[bsexport:image:8]]' alt='Diagram'></p>","images":[{"id":8,"name":"Diagram","type":"gallery","file":"gallery.png"}],"tags":[{"name":"Label","value":"ok"}],
-                "attachments":[{"id":9,"name":"Notes","file":"notes.txt"},{"id":10,"name":"Web","link":"https://example.org/"}]},
-                {"id":4,"name":"Next","markdown":"# Bonjour"}
+            "description_html":"<a href='[[bsexport:page:4]]'>Read it</a><div drawio-diagram='991'></div>","cover":"nested/source-cover.png",
+            "chapters":[{"id":2,"name":"Start","description_html":"<div drawio-diagram='991'></div>","pages":[
+                {"id":3,"name":"Opening","html":"<p><a href='[[bsexport:page:4]]'>Next</a> <a href='[[bsexport:attachment:9]]'>Notes</a><img src='[[bsexport:image:8]]' alt='Diagram'> <a href='[[bsexport:attachment:11]]'>Email</a></p><div drawio-diagram='991'><img src='[[bsexport:image:991]]'></div>","images":[{"id":8,"name":"Diagram","type":"gallery","file":"gallery.png"},{"id":991,"name":"Drawing","type":"drawio","file":"drawing.png"}],"tags":[{"name":"Label","value":"ok"}],
+                "attachments":[{"id":9,"name":"Notes","file":"notes.txt"},{"id":10,"name":"Web","link":"https://example.org/"},{"id":11,"name":"Email","link":"mailto:fixture@example.test"}]},
+                {"id":4,"name":"Next","markdown":"# Bonjour\n\n[Email]([[bsexport:attachment:11]])"}
             ]}]}});
         let png = laravel_rust_image::Image::create(16, 16)?.to_png()?.into_bytes();
-        let seed = archive(&data, &[("files/notes.txt", b"Notes payload"), ("files/cover.png", &png), ("files/gallery.png", &png)])?;
+        let gallery = laravel_rust_image::Image::create(1800, 20)?.to_png()?.into_bytes();
+        let seed = archive(&data, &[("files/notes.txt", b"Notes payload"), ("files/nested/source-cover.png", &png), ("files/gallery.png", &gallery), ("files/drawing.png", &png)])?;
         let pending = staged(&app, &app.admin, &seed).await?;
         let upload_path = app.root.path().join("storage").join(pending["path"].as_str().ok_or("zip path")?);
         assert!(upload_path.is_file());
@@ -288,8 +289,37 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
         let book = app.run(&app.admin, id, json!({})).await?;
         assert!(!upload_path.exists());
         let book_id = book["id"].as_u64().ok_or("book id")?;
+        let terms = f.table("search_terms");
+        let matches: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {terms} WHERE entity_id=? AND entity_type='book' AND term='guide'")))
+            .bind(book_id).fetch_one(&f.pool).await?;
+        assert!(matches > 0);
+        let refs = f.table("references");
+        let entities = f.table("entities");
+        let matches: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {refs} r JOIN {entities} e ON e.id=r.to_id AND e.type=r.to_type WHERE e.book_id=? AND e.name='Next'")))
+            .bind(book_id).fetch_one(&f.pool).await?;
+        assert!(matches > 0, "missing rewritten forward reference");
+        let events = f.table("activities");
+        let events: Vec<(String, String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT type,detail,user_id FROM {events} WHERE loggable_id=? AND type LIKE 'import_%' ORDER BY id"
+        ))).bind(id).fetch_all(&f.pool).await?;
+        assert_eq!(events.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), ["import_create", "import_delete", "import_run"]);
+        assert!(events.iter().all(|row| row.1 == format!("({id}) Guide") && row.2 == 1));
+
         let html = String::from_utf8(app.get(&app.admin, "/books/guide/page/opening", StatusCode::OK).await?)?;
         assert!(html.contains("/books/guide/page/next") && html.contains("/attachments/"), "{html}");
+        assert!(html.contains("href=\"mailto:fixture@example.test\""));
+        assert!(html.contains("/scaled-1680-/"), "{html}");
+        assert!(!html.contains("drawio-diagram=\"991\""));
+        let next = String::from_utf8(app.get(&app.admin, "/books/guide/page/next/export/markdown", StatusCode::OK).await?)?;
+        assert!(next.contains("[Email](mailto:fixture@example.test)"));
+        let containers = f.table("entity_container_data");
+        let descriptions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT description_html FROM {containers} WHERE entity_type IN ('book','chapter')")))
+            .fetch_all(&f.pool).await?;
+        assert_eq!(descriptions.iter().filter(|value| value.contains("drawio-diagram=\"991\"")).count(), 2);
+        let images = f.table("images");
+        let name: String = sqlx::query_scalar(AssertSqlSafe(format!("SELECT name FROM {images} WHERE type='cover_book' AND uploaded_to=?")))
+            .bind(book_id).fetch_one(&f.pool).await?;
+        assert_eq!(name, "source-cover.png");
         let exported = app.get(&app.admin, "/books/guide/export/zip", StatusCode::OK).await?;
         let staged_web = app.upload(&app.admin, "/import", &exported).await?;
         assert_eq!(staged_web.status(), StatusCode::FOUND);
@@ -310,7 +340,7 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
         let opening = &book.chapters[0].pages[0];
         assert_eq!(opening.tags[0].value.as_deref(), Some("ok"));
         assert!(validated.file(&opening.images[0].file).is_some());
-        assert_eq!(validated.file(opening.attachments[0].file.as_deref().ok_or("attachment filename")?), Some(b"Notes payload".as_slice()));
+        assert_eq!(validated.file(opening.attachments[0].file.as_deref().ok_or("attachment filename")?), Some(b"Notes payload".to_vec()));
         assert_eq!(opening.attachments[1].link.as_deref(), Some("https://example.org/"));
         let chapter = app.get(&app.admin, "/books/guide/chapter/start/export/zip", StatusCode::OK).await?;
         let pending = staged(&app, &app.admin, &chapter).await?;
@@ -320,6 +350,7 @@ async fn portable_import_round_trips_book_chapter_and_page() -> Result {
         let pending = staged(&app, &app.admin, &page).await?;
         let clone = app.run(&app.admin, pending["id"].as_u64().ok_or("pending id")?, json!({"parent_type":"chapter","parent_id":clone["id"]})).await?;
         assert_eq!(clone["name"], "Next");
+        assert_eq!(clone["editor"], "markdown");
         for (format, expected) in [("html", "Export theme marker"), ("markdown", "Bonjour"), ("plaintext", "Bonjour")] {
             let bytes = app.get(&app.admin, &format!("/books/guide/page/next/export/{format}"), StatusCode::OK).await?;
             let text = String::from_utf8(bytes)?;
@@ -371,7 +402,44 @@ async fn import_routes_scope_pending_uploads_and_report_invalid_archives() -> Re
             let bytes = archive(&json!({"page":{"name":"Pending"}}), &[])?;
             let item = staged(&app, &owner, &bytes).await?;
             let path = format!("/api/imports/{}", item["id"]);
-            app.get(&readonly, "/api/imports", StatusCode::FORBIDDEN).await?;
+            for (method, route) in [
+                (Method::GET, "/api/imports"),
+                (Method::POST, "/api/imports"),
+                (Method::GET, path.as_str()),
+                (Method::POST, path.as_str()),
+                (Method::DELETE, path.as_str()),
+            ] {
+                for (accept, status) in [
+                    ("application/json", StatusCode::FORBIDDEN),
+                    ("text/html", StatusCode::FOUND),
+                ] {
+                    let response = app
+                        .router
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method.clone())
+                                .uri(format!("/wiki{route}"))
+                                .header(header::AUTHORIZATION, &readonly.token)
+                                .header(header::ACCEPT, accept)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    if status == StatusCode::FOUND {
+                        assert_eq!(response.headers()[header::LOCATION], "/wiki/");
+                    } else {
+                        let value: Value = serde_json::from_slice(&body(response, route, status).await?)?;
+                        assert!(value["error"].is_string());
+                        continue;
+                    }
+                    assert_eq!(response.status(), status);
+                }
+            }
+            let missing = app.request(&owner, &path, Method::POST, None).await?;
+            let payload: Value =
+                serde_json::from_slice(&body(missing, &path, StatusCode::UNPROCESSABLE_ENTITY).await?)?;
+            assert!(payload["error"]["validation"]["parent_type"].is_array());
+            assert!(payload["error"]["validation"]["parent_id"].is_array());
             app.get(&other, &path, StatusCode::NOT_FOUND).await?;
             app.get(&app.admin, &path, StatusCode::OK).await?;
             let listed: Value = serde_json::from_slice(
@@ -395,6 +463,56 @@ async fn import_routes_scope_pending_uploads_and_report_invalid_archives() -> Re
                     .status(),
                 StatusCode::FOUND
             );
+            let actor = f.repo.user_context(1).await?;
+            let hidden = f
+                .repo
+                .create_book(
+                    &actor,
+                    &oxshelf_core::entities::ContainerInput {
+                        name: "Hidden",
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let absent = hidden.entity.key.id + 100_000;
+            let response = |parent_id| {
+                app.request(
+                    &owner,
+                    &path,
+                    Method::POST,
+                    Some((
+                        "application/json",
+                        json!({"parent_type":"book", "parent_id":parent_id})
+                            .to_string()
+                            .into_bytes(),
+                    )),
+                )
+            };
+            let hidden_api = body(
+                response(hidden.entity.key.id).await?,
+                &path,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .await?;
+            let missing_api = body(response(absent).await?, &path, StatusCode::INTERNAL_SERVER_ERROR).await?;
+            assert_eq!(hidden_api, missing_api);
+            let web_path = format!("/import/{}", item["id"]);
+            for id in [hidden.entity.key.id, absent] {
+                let response = app
+                    .request(
+                        &owner,
+                        &web_path,
+                        Method::POST,
+                        Some((
+                            "application/x-www-form-urlencoded",
+                            format!("parent=book%3A{id}").into_bytes(),
+                        )),
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::FOUND);
+                let preview = String::from_utf8(app.get(&owner, &web_path, StatusCode::OK).await?)?;
+                assert!(preview.contains("Parent book or chapter required for page import."));
+            }
             let error = body(
                 app.upload(&owner, "/api/imports", b"bad zip").await?,
                 "invalid upload",
@@ -480,7 +598,7 @@ async fn import_permissions_distinguish_cover_from_page_images_and_roll_back() -
             )
             .await?;
         let failure = String::from_utf8(body(response, &path, StatusCode::INTERNAL_SERVER_ERROR).await?)?;
-        assert!(failure.contains("permission"), "{failure}");
+        assert!(failure.contains("images"), "{failure}");
         let entities = f.table("entities");
         let count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {entities} WHERE name=?"
@@ -528,6 +646,15 @@ async fn import_permissions_distinguish_cover_from_page_images_and_roll_back() -
         .fetch_one(&f.pool)
         .await?;
         assert_eq!(count, 0);
+        let audit = f.table("activities");
+        let done: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {audit} WHERE loggable_id=? AND type IN ('import_delete','import_run')"
+        )))
+        .bind(pending["id"].as_u64().ok_or("pending")?)
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(done, 0);
+
         let gallery = app.root.path().join("storage/uploads/images/gallery");
         assert_eq!(files_under(&gallery)?, 0);
         app.get(&app.admin, &path, StatusCode::OK).await?;
@@ -584,6 +711,210 @@ async fn invalid_zip_members_are_rejected_on_the_upload_route() -> Result {
             )
             .await?;
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn delete_commit_failure_retains_the_archive_and_pending_row() -> Result {
+    use oxshelf_core::{
+        activity::{ActivityDispatcher, ActivityEvent, DispatchFuture},
+        exports::ImportRepo,
+        media::MediaStorage,
+        repository::Repository,
+    };
+    struct KillDelete(sqlx::MySqlPool);
+    impl ActivityDispatcher for KillDelete {
+        fn enqueue<'a>(
+            &'a self,
+            _: &'a Repository,
+            db: &'a mut sqlx::MySqlConnection,
+            event: &'a ActivityEvent,
+        ) -> DispatchFuture<'a> {
+            Box::pin(async move {
+                if event.record.event.as_str() == "import_delete" {
+                    let connection: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(db).await?;
+                    sqlx::query(AssertSqlSafe(format!("KILL CONNECTION {connection}")))
+                        .execute(&self.0)
+                        .await?;
+                }
+                Ok(())
+            })
+        }
+    }
+    live(|f| async move {
+        let root = tempfile::tempdir()?;
+        let config = OxShelfConfig::from_pairs([("APP_URL", APP)])?;
+        let storage = MediaStorage::new(&config, root.path())?;
+        let actor = f.repo.user_context(1).await?;
+        let repo = f
+            .repo
+            .clone()
+            .with_activity_dispatcher(KillDelete(f.pool.clone()));
+        let imports = ImportRepo::new(&repo, &storage, 1_000_000);
+        let pending = imports
+            .store(&actor, archive(&json!({"book":{"name":"Held"}}), &[])?)
+            .await?;
+        let file = root.path().join("storage").join(&pending.path);
+        assert!(imports.delete(&actor, pending.id).await.is_err());
+        assert!(file.is_file());
+        assert_eq!(imports.find(&actor, pending.id).await?.name, "Held");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn configured_zip_budget_accepts_large_data_json() -> Result {
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let pages: Vec<_> = (0..12).map(|id| json!({"name":format!("Page {id}"),"html":"<p>Text</p>","unused_metadata":"x".repeat(750_000)})).collect();
+        let data = json!({"book":{"name":"Large model","pages":pages}});
+        assert!(serde_json::to_vec(&data)?.len() > 8_000_000);
+        let bytes = archive(&data, &[])?;
+        let pending = staged(&app, &app.admin, &bytes).await?;
+        let book = app.run(&app.admin, pending["id"].as_u64().ok_or("pending")?, json!({})).await?;
+        assert_eq!(book["name"], "Large model");
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn migrated_s3_imports_run_and_delete_with_durable_cleanup_retry() -> Result {
+    use axum::{extract::State, response::IntoResponse};
+    use oxshelf_core::{exports::ImportRepo, jobs::JobWorker, media::MediaStorage, ssr::SsrUrlValidator};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    type Objects = Arc<tokio::sync::Mutex<HashMap<String, Vec<u8>>>>;
+    type Remote = (Objects, Arc<AtomicBool>);
+    async fn remote(State((objects, fail)): State<Remote>, req: Request<Body>) -> Response<Body> {
+        let path = req.uri().path().to_owned();
+        let mut objects = objects.lock().await;
+        match *req.method() {
+            Method::HEAD | Method::GET => {
+                let Some(bytes) = objects.get(&path) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                (
+                    [
+                        (header::ETAG, "\"fixture\""),
+                        (header::CONTENT_LENGTH, &bytes.len().to_string()),
+                    ],
+                    if req.method() == Method::HEAD {
+                        Vec::new()
+                    } else {
+                        bytes.clone()
+                    },
+                )
+                    .into_response()
+            }
+            Method::DELETE if fail.load(Ordering::Relaxed) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Method::DELETE => {
+                objects.remove(&path);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
+    }
+    live(|f| async move {
+        let root = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/s3", listener.local_addr()?);
+        let objects = Objects::default();
+        let fail = Arc::new(AtomicBool::new(true));
+        let router = Router::new().fallback(remote).with_state((objects.clone(), fail.clone()));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let config = OxShelfConfig::from_pairs([
+            ("APP_URL", APP), ("STORAGE_ATTACHMENT_TYPE", "s3"), ("MAIL_DRIVER", "array"),
+            ("STORAGE_S3_ENDPOINT", &endpoint), ("STORAGE_S3_BUCKET", "mock-bucket"),
+            ("STORAGE_S3_REGION", "test-region"), ("STORAGE_S3_KEY", "fixture-key"),
+            ("STORAGE_S3_SECRET", "fixture-secret"),
+        ])?;
+        let disks = MediaStorage::new(&config, root.path())?;
+        let imports = ImportRepo::new(&f.repo, &disks, 1_000_000);
+        let actor = f.repo.user_context(1).await?;
+        let table = f.table("imports");
+        let jobs = f.table("jobs");
+        for (index, run) in [(1, true), (2, false)] {
+            let path = format!("uploads/files/imports/migrated-{index}.zip");
+            let remote_path = format!("/s3/mock-bucket/{path}");
+            let bytes = archive(&json!({"book":{"name":"Migrated"}}), &[])?;
+            let len = bytes.len() as i32;
+            objects.lock().await.insert(remote_path.clone(), bytes);
+            let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (name,type,size,path,metadata,created_by) VALUES ('Migrated','book',?,?,'{{}}',1)")))
+                .bind(len).bind(&path).execute(&f.pool).await?.last_insert_id() as u32;
+            if run {
+                let created = imports.run(&actor, id, None, &config).await?;
+                assert_eq!(created.attributes["name"], "Migrated");
+                assert!(objects.lock().await.contains_key(&remote_path));
+                let queued: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {jobs} WHERE payload LIKE '%import_cleanup%'")))
+                    .fetch_one(&f.pool).await?;
+                assert_eq!(queued, 1);
+                fail.store(false, Ordering::Relaxed);
+                let services = Services::load(&config, root.path()).map_err(|error| error.to_string())?;
+                let validator = SsrUrlValidator::new("", false);
+                let worker = JobWorker::new(&f.repo, &validator, services.mail.as_ref()).with_import_storage(&disks);
+                assert!(worker.run_next().await?);
+            } else {
+                imports.delete(&actor, id).await?;
+            }
+            assert!(!objects.lock().await.contains_key(&remote_path));
+            assert!(imports.find(&actor, id).await.is_err());
+        }
+        server.abort();
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn importing_a_loose_page_runs_the_destination_sort_rule() -> Result {
+    use oxshelf_core::{entities::ContainerInput, revisions::PageInput, sorting::SortRules};
+    live(|f| async move {
+        let app = App::new(&f).await?;
+        let actor = f.repo.user_context(1).await?;
+        let rule = SortRules::new(&f.repo)
+            .save(&actor, None, "Alphabetical", "name_asc")
+            .await?;
+        let book = f
+            .repo
+            .create_book(
+                &actor,
+                &ContainerInput {
+                    name: "Sorted guide",
+                    sort_rule_id: Some(rule),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let id = book.entity.key.id;
+        f.repo
+            .create_page(
+                &actor,
+                id,
+                None,
+                &PageInput {
+                    name: Some("Zulu"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let bytes = archive(&json!({"page":{"name":"Alpha","markdown":"Markdown body"}}), &[])?;
+        let pending = staged(&app, &app.admin, &bytes).await?;
+        let page = app
+            .run(
+                &app.admin,
+                pending["id"].as_u64().ok_or("pending")?,
+                json!({"parent_type":"book","parent_id":id}),
+            )
+            .await?;
+        assert_eq!(page["editor"], "markdown");
+        assert_eq!(page["priority"], 1);
         Ok(())
     })
     .await

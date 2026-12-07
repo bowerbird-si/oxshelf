@@ -38,10 +38,13 @@ impl ZipImportReferences {
     }
 
     fn rewrite(&self, input: Option<&str>) -> String {
-        let rewritten = ZipReferenceParser::parse_references(input.unwrap_or_default(), |kind, id| {
+        ZipReferenceParser::parse_references(input.unwrap_or_default(), |kind, id| {
             self.urls.get(&(kind, id)).cloned()
-        });
-        ZipReferenceParser::replace_drawing_ids(&rewritten, |id| self.drawings.get(&id).copied())
+        })
+    }
+
+    fn rewrite_page(&self, input: Option<&str>) -> String {
+        ZipReferenceParser::replace_drawing_ids(&self.rewrite(input), |id| self.drawings.get(&id).copied())
     }
 }
 
@@ -157,9 +160,13 @@ impl<'a> ZipImportRunner<'a> {
                         .await?;
                 }
                 Body::Page(page) => {
-                    let html = refs.rewrite(page.html.as_deref());
-                    let markdown = refs.rewrite(page.markdown.as_deref());
+                    let html = refs.rewrite_page(page.html.as_deref());
+                    let markdown = refs.rewrite_page(page.markdown.as_deref());
                     let input = PageInput {
+                        editor: crate::revisions::content_editor(
+                            super::php_truthy(&markdown).then_some(markdown.as_str()),
+                            Some(&html),
+                        ),
                         name: Some(&page.name),
                         html: Some(&html),
                         markdown: Some(if super::php_truthy(&markdown) {
@@ -176,6 +183,9 @@ impl<'a> ZipImportRunner<'a> {
                         .await?;
                     self.repo
                         .save_entity_tags(db, key, Some(&tags(&page.tags)))
+                        .await?;
+                    crate::sorting::BookSorter::new(self.repo)
+                        .run_assigned_on(db, item.entity.book_id, &[key])
                         .await?;
                     self.activities.push(activity);
                 }
@@ -254,59 +264,90 @@ impl<'a> ZipImportRunner<'a> {
                     "Must not have a parent set for a Book import.",
                 ));
             }
-            (_, true, Some(key)) if key.kind == Book => Some(self.repo.lock_entity(db, key).await?),
+            (_, true, Some(key)) if key.kind == Book => self.visible_parent(db, key).await?,
             (_, true, _) => return Err(DomainError::Invalid("Parent book required for chapter import.")),
-            (_, _, Some(key)) if matches!(key.kind, Book | Chapter) => {
-                Some(self.repo.lock_entity(db, key).await?)
-            }
+            (_, _, Some(key)) if matches!(key.kind, Book | Chapter) => self.visible_parent(db, key).await?,
             _ => {
                 return Err(DomainError::Invalid(
                     "Parent book or chapter required for page import.",
                 ));
             }
         };
+        if parent.is_none() && model.book.is_none() {
+            return Err(DomainError::Invalid(if model.chapter.is_some() {
+                "Parent book required for chapter import."
+            } else {
+                "Parent book or chapter required for page import."
+            }));
+        }
         let pages = model
             .page
             .iter()
             .chain(model.chapter.iter().flat_map(|chapter| &chapter.pages))
             .chain(model.book.iter().flat_map(book_pages));
-        if let Some(book) = &model.book {
-            self.actor.require(Permission::BookCreateAll).map_err(|_| {
-                DomainError::Invalid("You are lacking the required permissions to create books.")
-            })?;
-            if !book.chapters.is_empty() {
-                self.actor.require(Permission::ChapterCreateAll).map_err(|_| {
-                    DomainError::Invalid("You are lacking the required permissions to create chapters.")
-                })?;
-            }
-            if pages.clone().next().is_some() && !self.actor.has(Permission::PageCreateOwn) {
-                self.actor.require(Permission::PageCreateAll).map_err(|_| {
-                    DomainError::Invalid("You are lacking the required permissions to create pages.")
-                })?;
-            }
-        }
-        if let Some(parent) = &parent {
-            access.require(db, parent, Permission::View).await?;
-            if model.chapter.is_some() {
-                access.require(db, parent, Permission::ChapterCreate).await?;
-            }
-            if pages.clone().next().is_some() {
-                access.require(db, parent, Permission::PageCreate).await?;
-            }
-        }
+        let mut missing = Vec::new();
+        let has_pages = pages.clone().next().is_some();
+        let mut needs_images = false;
+        let mut needs_attachments = false;
         for page in pages {
-            if !page.images.is_empty() {
-                self.actor.require(Permission::ImageCreateAll).map_err(|_| {
-                    DomainError::Invalid("You are lacking the required permissions to create images.")
-                })?;
+            needs_images |= !page.images.is_empty();
+            needs_attachments |= !page.attachments.is_empty();
+        }
+        let (books, chapters, pages) = if let Some(book) = &model.book {
+            (
+                self.actor.has(Permission::BookCreateAll),
+                book.chapters.is_empty() || self.actor.has(Permission::ChapterCreateAll),
+                !has_pages
+                    || self.actor.has(Permission::PageCreateOwn)
+                    || self.actor.has(Permission::PageCreateAll),
+            )
+        } else if let Some(parent) = &parent {
+            (
+                true,
+                model.chapter.is_none() || access.check_on(db, parent, Permission::ChapterCreate).await?,
+                !has_pages || access.check_on(db, parent, Permission::PageCreate).await?,
+            )
+        } else {
+            (true, true, true)
+        };
+        for (allowed, message) in [
+            (books, "You are lacking the required permissions to create books."),
+            (
+                chapters,
+                "You are lacking the required permissions to create chapters.",
+            ),
+            (pages, "You are lacking the required permissions to create pages."),
+            (
+                !needs_images || self.actor.has(Permission::ImageCreateAll),
+                "You are lacking the required permissions to create images.",
+            ),
+            (
+                !needs_attachments || self.actor.has(Permission::AttachmentCreateAll),
+                "You are lacking the required permission to create attachments.",
+            ),
+        ] {
+            if !allowed {
+                missing.push(message);
             }
-            if !page.attachments.is_empty() {
-                self.actor.require(Permission::AttachmentCreateAll).map_err(|_| {
-                    DomainError::Invalid("You are lacking the required permission to create attachments.")
-                })?;
-            }
+        }
+        if !missing.is_empty() {
+            return Err(DomainError::ImportPermissions(missing));
         }
         Ok(parent)
+    }
+
+    async fn visible_parent(&self, db: &mut MySqlConnection, key: EntityKey) -> DomainResult<Option<Entity>> {
+        let table = self.repo.prefix.table("entities");
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "SELECT e.* FROM {table} e WHERE e.deleted_at IS NULL AND e.id="
+        ));
+        query
+            .push_bind(key.id)
+            .push(" AND e.type=")
+            .push_bind(key.kind.as_str());
+        PermissionApplicator::new(self.repo, self.actor).restrict_entity_sql(&mut query);
+        query.push(" FOR UPDATE");
+        Ok(query.build_query_as().fetch_optional(db).await?)
     }
 
     async fn container(
@@ -347,7 +388,18 @@ impl<'a> ZipImportRunner<'a> {
             let images = ImageService::new(self.repo, self.storage);
             let extension = super::zip_import::image_extension(&bytes)
                 .ok_or(DomainError::Invalid("unsupported cover image"))?;
-            let cover = images.prepare_cover(&format!("cover.{extension}"), bytes).await?;
+            let cover = {
+                let base = file.rsplit('/').next().unwrap_or(file);
+                let name = if base.rsplit_once('.').is_some_and(|(_, ext)| {
+                    ext.eq_ignore_ascii_case(extension)
+                        || (extension == "jpg" && ext.eq_ignore_ascii_case("jpeg"))
+                }) {
+                    base.to_owned()
+                } else {
+                    format!("{base}.{extension}")
+                };
+                images.prepare_cover(&name, bytes).await?
+            };
             images
                 .change_cover_on(db, self.actor, key, Some(cover), &mut self.images)
                 .await?;
@@ -479,6 +531,7 @@ impl<'a> ZipImportRunner<'a> {
                 .as_deref()
                 .map(|file| Ok::<_, DomainError>((file.rsplit('/').next().unwrap_or(file), self.file(file)?)))
                 .transpose()?;
+            let external = file.is_none();
             let id = service
                 .create_imported_on(
                     db,
@@ -488,11 +541,22 @@ impl<'a> ZipImportRunner<'a> {
                     &mut self.attachments,
                 )
                 .await?;
-            let url = self
-                .config
-                .url(&["attachments", &id.to_string()])
-                .map_err(|_| DomainError::Storage)?;
-            refs.insert("attachment", attachment.id, url.into());
+            let direct = if external {
+                let link =
+                    crate::attachments::validate_import_link(attachment.link.as_deref().unwrap_or_default())?;
+                (!link.starts_with("http")).then_some(link)
+            } else {
+                None
+            };
+            let url = match direct {
+                Some(link) => link,
+                None => self
+                    .config
+                    .url(&["attachments", &id.to_string()])
+                    .map_err(|_| DomainError::Storage)?
+                    .into(),
+            };
+            refs.insert("attachment", attachment.id, url);
         }
         Ok(())
     }
@@ -500,7 +564,6 @@ impl<'a> ZipImportRunner<'a> {
     fn file(&self, name: &str) -> DomainResult<Vec<u8>> {
         self.archive
             .file(name)
-            .map(<[u8]>::to_vec)
             .ok_or(DomainError::Invalid("missing imported file"))
     }
 }
