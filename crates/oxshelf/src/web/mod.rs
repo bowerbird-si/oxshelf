@@ -1071,6 +1071,16 @@ async fn dynamic(
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    // A session destroyed while this request was in flight (for example by an admin MFA
+    // reset invalidating the target's sessions, or by GC) must not be written back.
+    // `session_io` serializes this check and write against `destroy_where` and GC.
+    if !replace {
+        match app.services.sessions.refresh(&id) {
+            Ok(true) => {}
+            Ok(false) => return response,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
     if serde_json::to_vec(&req.session).map_or(true, |s| app.services.sessions.write(&id, &s).is_err()) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -1185,6 +1195,9 @@ mod tests {
             "/kb/%6cogout",
             "/kb/register/confirm",
             "/kb/password/email",
+            "/kb/mfa/verify",
+            "/kb/mfa/setup",
+            "/kb/%6dfa/totp/generate",
         ] {
             assert!(intended("/kb", location).is_none(), "{location}");
         }

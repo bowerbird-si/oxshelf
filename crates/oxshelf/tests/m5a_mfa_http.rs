@@ -280,6 +280,11 @@ async fn totp_enrollment_login_dual_rotation_replay_rejection_and_views() -> Res
         assert!(gen1.text.contains("width=\"192\" height=\"192\""));
         assert!(gen1.text.contains("fill=\"#ffffff\""));
         assert!(gen1.text.contains("fill=\"#206ea7\""));
+        assert_eq!(
+            gen1.headers.get(header::CACHE_CONTROL).map(|v| v.as_bytes()),
+            Some(&b"private, no-store"[..]),
+            "secret-bearing TOTP setup page must not be cached"
+        );
 
         // Reloading /mfa/totp/generate reuses the same session secret until confirmed.
         let gen2 = admin.get("/mfa/totp/generate").await?;
@@ -505,6 +510,11 @@ async fn backup_codes_generate_confirm_500_verify_low_warning_and_method_switchi
         // GET /mfa/backup_codes/generate displays 16 codes and data: download link.
         let generated = admin.get("/mfa/backup_codes/generate").await?;
         generated.status(200);
+        assert_eq!(
+            generated.headers.get(header::CACHE_CONTROL).map(|v| v.as_bytes()),
+            Some(&b"private, no-store"[..]),
+            "secret-bearing backup-code page must not be cached"
+        );
         let dl_prefix = "href=\"data:application/octet-stream;base64,";
         let dl_b64 = generated
             .text
