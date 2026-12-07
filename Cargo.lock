@@ -3026,7 +3026,9 @@ dependencies = [
  "hex",
  "hmac",
  "httpdate",
+ "jiff 1.1.0",
  "laravel-rust",
+ "laravel-rust-format-core",
  "laravel-rust-image",
  "multer",
  "oxshelf-cache",
@@ -3127,6 +3129,7 @@ version = "0.1.0"
 dependencies = [
  "oxblade",
  "oxblade-icons",
+ "oxshelf-core",
  "oxshelf-lang",
  "rustix",
  "serde",

@@ -1,4 +1,5 @@
 use crate::{files::confined_file, loader::valid_view};
+use oxshelf_core::theming::{ViewBlock, ViewBlockManager};
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -18,6 +19,7 @@ pub(crate) const UNWRAPPED: &str = "@oxshelf-original:";
 pub struct ThemeViews {
     before: Adjacent,
     after: Adjacent,
+    pub(crate) blocks: ViewBlockManager,
 }
 
 type Adjacent = BTreeMap<String, Vec<(String, i32)>>;
@@ -27,6 +29,7 @@ type Adjacent = BTreeMap<String, Vec<(String, i32)>>;
 struct Manifest {
     render_before: Vec<Registration>,
     render_after: Vec<Registration>,
+    view_blocks: Vec<ViewBlock>,
 }
 
 #[derive(Deserialize)]
@@ -69,25 +72,48 @@ impl ThemeViews {
         Ok(())
     }
 
-    pub(crate) fn load(root: Option<&Path>) -> io::Result<Self> {
-        let Some(root) = root else {
-            return Ok(Self::default());
-        };
-        let file = match confined_file(root, MANIFEST) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        let manifest: Manifest =
-            serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::other)?;
-        let mut registry = Self::default();
-        for entry in manifest.render_before {
-            registry.render_before(&entry.target_view, &entry.local_view, entry.priority)?;
+    /// Registers a custom layout block with a logical template name.
+    pub fn register_block(&mut self, block: ViewBlock) -> io::Result<()> {
+        if !valid_view(&block.template) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid view block template name",
+            ));
         }
-        for entry in manifest.render_after {
-            registry.render_after(&entry.target_view, &entry.local_view, entry.priority)?;
+        self.blocks.register(block)
+    }
+
+    /// Validates the syntax and registrations of an `oxshelf-theme.json` manifest.
+    pub fn parse_manifest(reader: impl io::Read) -> io::Result<Self> {
+        let mut registry = Self::default();
+        registry.merge_manifest(reader)?;
+        Ok(registry)
+    }
+
+    pub(crate) fn load(roots: impl IntoIterator<Item = impl AsRef<Path>>) -> io::Result<Self> {
+        let mut registry = Self::default();
+        for root in roots {
+            match confined_file(root.as_ref(), MANIFEST) {
+                Ok(file) => registry.merge_manifest(io::BufReader::new(file))?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(registry)
+    }
+
+    fn merge_manifest(&mut self, reader: impl io::Read) -> io::Result<()> {
+        let manifest: Manifest = serde_json::from_reader(reader).map_err(io::Error::other)?;
+        for entry in manifest.render_before {
+            self.render_before(&entry.target_view, &entry.local_view, entry.priority)?;
+        }
+        for entry in manifest.render_after {
+            self.render_after(&entry.target_view, &entry.local_view, entry.priority)?;
+        }
+        for block in manifest.view_blocks {
+            self.register_block(block)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn has(&self, view: &str) -> bool {
@@ -97,6 +123,13 @@ impl ThemeViews {
     pub(crate) fn validate(&self, mut exists: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
         for (name, _) in self.before.values().chain(self.after.values()).flatten() {
             exists(name)?;
+        }
+        for (location, _) in
+            ViewBlockManager::get_named_locations("default").chain([("home-non-default", "")])
+        {
+            for block in self.blocks.custom(location) {
+                exists(&block.template)?;
+            }
         }
         Ok(())
     }

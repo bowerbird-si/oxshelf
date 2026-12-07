@@ -129,14 +129,23 @@ pub(super) fn named_locations(req: &WebRequest<'_>) -> Map<String, Value> {
 }
 
 fn preference(
+    manager: &ViewBlockManager,
     preferences: &Map<String, Value>,
     location: &str,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
     preferences
         .get(&ViewBlockPreferences::setting_key(location))
         .map_or_else(Default::default, |value| {
-            ViewBlockPreferences::decode(location, value)
+            ViewBlockPreferences::decode(manager, location, value)
         })
+}
+
+pub(super) fn resolved_layout(
+    req: &WebRequest<'_>,
+    location: &str,
+) -> std::collections::BTreeMap<&'static str, Vec<String>> {
+    let manager = req.app.views.view_blocks();
+    manager.resolve(location, &preference(manager, &req.ctx.preferences, location))
 }
 
 pub(super) async fn layout(req: &mut WebRequest<'_>, segments: &[&str]) -> Result<Response> {
@@ -158,11 +167,11 @@ pub(super) async fn layout(req: &mut WebRequest<'_>, segments: &[&str]) -> Resul
     if matches!(req.method, Method::GET | Method::HEAD) {
         let named = named_locations(req);
         let blocks: Map<String, Value> =
-            ViewBlockManager::resolve(location, &preference(&req.ctx.preferences, location))
+            resolved_layout(req, location)
                 .into_iter()
                 .map(|(position, blocks)| {
                     let blocks = blocks.into_iter().map(|id| json!({
-                    "id": id, "label": translate(req, ViewBlockManager::label(location, id).unwrap_or(id)),
+                    "id": id, "label": translate(req, req.app.views.view_blocks().label(location, &id).unwrap_or(&id)),
                 })).collect::<Vec<_>>();
                     (position.to_owned(), json!(blocks))
                 })
@@ -201,7 +210,7 @@ pub(super) async fn layout(req: &mut WebRequest<'_>, segments: &[&str]) -> Resul
                 Ok(req.validation(&path, "layout", message, &[]))
             };
         };
-        ViewBlockPreferences::store(&settings, user, location, &layout).await?;
+        ViewBlockPreferences::store(req.app.views.view_blocks(), &settings, user, location, &layout).await?;
         "preferences.layout_update_success"
     };
     req.flash("success", &translate(req, flash_key));
@@ -209,45 +218,130 @@ pub(super) async fn layout(req: &mut WebRequest<'_>, segments: &[&str]) -> Resul
 }
 
 /// Reorders the handler's already authorized block projections for the current member.
-pub(super) fn apply_layout(preferences: &Map<String, Value>, data: &mut Value) {
+pub(super) fn apply_layout(req: &WebRequest<'_>, view: &str, data: &mut Value) {
+    let location = match view {
+        "home.default" => "home-default",
+        "home.books" | "home.shelves" | "home.specific-page" => "home-non-default",
+        "shelves.index" => "shelves-index",
+        "shelves.show" => "shelves-show",
+        "books.index" => "books-index",
+        "books.show" => "books-show",
+        "chapters.show" => "chapters-show",
+        "pages.show" => "pages-show",
+        _ => return,
+    };
+    if let Some(fields) = data.as_object_mut() {
+        fields.entry("view_blocks").or_insert_with(|| json!({}));
+    }
     let Some(blocks) = data.get_mut("view_blocks").and_then(Value::as_object_mut) else {
         return;
     };
-    let locations = blocks
-        .keys()
-        .filter_map(|key| key.split_once(':').map(|(loc, _)| loc.to_owned()))
-        .collect::<std::collections::BTreeSet<_>>();
-    for location in locations {
-        let positions: Vec<_> = ViewBlockManager::positions(&location).collect();
-        if positions.is_empty() {
-            continue;
-        }
-        let mut by_id = Map::new();
-        for position in &positions {
-            let key = format!("{location}:{position}");
-            if let Some(entries) = blocks.get_mut(&key).and_then(Value::as_array_mut) {
-                entries.retain_mut(|block| {
-                    let Some(id) = block.get("id").and_then(Value::as_str) else {
-                        return true;
-                    };
-                    by_id.insert(id.to_owned(), std::mem::take(block));
-                    false
-                });
-            }
-        }
-        let layout = ViewBlockManager::resolve(&location, &preference(preferences, &location));
-        for position in positions.into_iter().filter(|position| *position != "unused") {
-            let mut placed = layout[position]
-                .iter()
-                .filter_map(|id| by_id.remove(*id))
-                .collect::<Vec<_>>();
-            let key = format!("{location}:{position}");
-            if let Some(original) = blocks.remove(&key).and_then(|value| value.as_array().cloned()) {
-                placed.extend(original);
-            }
-            if !placed.is_empty() {
-                blocks.insert(key, json!(placed));
-            }
+    let mut by_id = Map::new();
+    for position in ViewBlockManager::positions(location) {
+        let key = format!("{location}:{position}");
+        if let Some(entries) = blocks.get_mut(&key).and_then(Value::as_array_mut) {
+            entries.retain_mut(|block| {
+                let Some(id) = block.get("id").and_then(Value::as_str) else {
+                    return true;
+                };
+                by_id.insert(id.to_owned(), std::mem::take(block));
+                false
+            });
         }
     }
+    for block in req.app.views.view_blocks().custom(location) {
+        by_id.insert(block.id.clone(), json!({"view":block.template}));
+    }
+    for (position, ids) in resolved_layout(req, location) {
+        if position == "unused" {
+            continue;
+        }
+        let mut placed = ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect::<Vec<_>>();
+        let key = format!("{location}:{position}");
+        if let Some(Value::Array(original)) = blocks.remove(&key) {
+            placed.extend(original);
+        }
+        if !placed.is_empty() {
+            blocks.insert(key, json!(placed));
+        }
+    }
+}
+
+pub(super) fn content_security_policy(config: &OxShelfConfig, nonce: &str) -> (String, bool) {
+    use oxshelf_core::config::csp_sources;
+    let tokens = |key| {
+        config
+            .get(key)
+            .filter(|value| !matches!(*value, "null" | "(null)"))
+    };
+    let ancestors = csp_sources(tokens("ALLOWED_IFRAME_HOSTS").unwrap_or_default(), &[]);
+    let allow_external_frames = !ancestors.is_empty();
+    let mut frames = config.iframe_sources().to_vec();
+    if let Some(drawio) = config.drawio() {
+        frames.push(drawio.origin().ascii_serialization());
+    }
+    let style_tokens = tokens("ALLOWED_STYLE_SOURCES");
+    let mut styles = csp_sources(
+        style_tokens.unwrap_or("unsafe-inline http: https:"),
+        &["unsafe-inline", "'unsafe-inline'"],
+    );
+    for style in &mut styles {
+        if style == "unsafe-inline" {
+            *style = "'unsafe-inline'".into();
+        }
+    }
+    if !styles.iter().any(|source| source == "'unsafe-inline'") {
+        styles.push(format!("'nonce-{nonce}'"));
+    }
+    let images = csp_sources(
+        tokens("ALLOWED_IMAGE_SOURCES").unwrap_or("http: https:"),
+        &["blob:", "data:"],
+    );
+    let mut rules = vec![
+        directive("frame-ancestors", &["'self'"], ancestors),
+        directive("frame-src", &["'self'", "about:"], frames),
+        directive("style-src", &["'self'"], styles),
+        directive("img-src", &["'self'", "data:", "blob:"], images),
+        "base-uri 'self'".into(),
+    ];
+    // BookStack leaves default-src unset. Accept an explicit fallback without limiting
+    // directives that have their own source lists.
+    if let Some(sources) = tokens("ALLOWED_DEFAULT_SOURCES") {
+        let sources = csp_sources(sources, &["'self'", "'none'", "data:", "blob:"]);
+        rules.push(directive(
+            "default-src",
+            if sources.is_empty() { &["'none'"] } else { &[] },
+            sources,
+        ));
+    }
+    let scripts_filtered = config.get("APP_CONTENT_FILTERING").map_or_else(
+        || {
+            !config
+                .get("ALLOW_CONTENT_SCRIPTS")
+                .is_some_and(|value| matches!(value, "true" | "(true)" | "1"))
+        },
+        |value| value.to_ascii_lowercase().contains('j'),
+    );
+    if scripts_filtered {
+        rules.push(format!(
+            "script-src http: https: 'nonce-{nonce}' 'strict-dynamic'"
+        ));
+        rules.push("object-src 'self'".into());
+    }
+    (rules.join("; "), allow_external_frames)
+}
+
+fn directive(name: &str, defaults: &[&str], sources: Vec<String>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let sources = defaults
+        .iter()
+        .copied()
+        .chain(sources.iter().map(String::as_str))
+        .filter(|source| seen.insert(*source))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{name} {sources}")
 }

@@ -46,6 +46,31 @@ impl ConfinedLoader {
         confined_file(root, relative)?.read_to_string(&mut text)?;
         Ok(Source::new(root.join(relative).to_string_lossy(), text))
     }
+    pub(crate) fn find_in_roots(roots: &[PathBuf], name: &str) -> Result<Option<Source>> {
+        let (namespace, logical) = split_view(name);
+        if !valid_view(name) {
+            return Err(Error::new(ErrorKind::Load, "invalid view name", None));
+        }
+        let relative = format!("{}.blade.html", logical.replace('.', "/"));
+        let relative = match namespace {
+            Some(ns) => format!("vendor/{ns}/{relative}"),
+            None => relative,
+        };
+        for root in roots {
+            match Self::read(root, &relative) {
+                Ok(source) => return Ok(Some(source)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Error::new(
+                        ErrorKind::Load,
+                        format!("cannot read view source: {}", error.kind()),
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Loader for ConfinedLoader {
@@ -56,38 +81,14 @@ impl Loader for ConfinedLoader {
     fn find(&self, name: &str) -> Result<Option<Source>> {
         let original = name.strip_prefix(UNWRAPPED);
         let name = original.unwrap_or(name);
-        let (namespace, logical) = split_view(name);
-        if !valid_view(name) {
-            return Err(Error::new(ErrorKind::Load, "invalid view name", None));
-        }
-        let relative = format!("{}.blade.html", logical.replace('.', "/"));
-        let relative = match namespace {
-            Some(ns) => format!("vendor/{ns}/{relative}"),
-            None => relative,
-        };
-        for root in &self.roots {
-            match Self::read(root, &relative) {
-                Ok(source) => {
-                    let source = if original.is_none() && self.adjacent.has(name) {
-                        Source::new(format!("adjacent:{name}"), self.adjacent.wrap(name))
-                    } else {
-                        source
-                    };
-                    return Ok(Some(source));
-                }
-
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    // A broken override (including any symlink) must not fall through.
-                    return Err(Error::new(
-                        ErrorKind::Load,
-                        format!("cannot read view source: {}", error.kind()),
-                        None,
-                    ));
-                }
+        let source = Self::find_in_roots(&self.roots, name)?;
+        Ok(source.map(|source| {
+            if original.is_none() && self.adjacent.has(name) {
+                Source::new(format!("adjacent:{name}"), self.adjacent.wrap(name))
+            } else {
+                source
             }
-        }
-        Ok(None)
+        }))
     }
 }
 

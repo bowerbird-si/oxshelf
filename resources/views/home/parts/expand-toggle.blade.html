@@ -14,7 +14,7 @@ $key - Unique key for checking existing stored state.
 </button>
 @if(php::boolval(is_open))
     @push('head')
-        <style>
+        <style nonce="{{ csp_nonce }}">
             {{ php::echo(target) }} {display: block;}
         </style>
     @endpush

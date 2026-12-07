@@ -32,7 +32,15 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<bool, Box<dyn std::er
                 .ok_or_else(|| io::Error::other("Set APP_THEME or pass a theme directory to --preflight."))?
         }
     };
-    let report = ThemePreflight::scan(&path);
+    let report = ThemePreflight::scan_with(&path, &|file, source| {
+        if file.file_name().is_some_and(|name| name == "oxshelf-theme.json") {
+            oxshelf_views::ThemeViews::parse_manifest(source.as_bytes())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        } else {
+            oxshelf_views::check_theme_template(source).map_err(|error| error.to_string())
+        }
+    });
     if json {
         serde_json::to_writer_pretty(&mut out, &report)?;
         writeln!(out)?;

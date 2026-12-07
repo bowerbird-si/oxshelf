@@ -1,4 +1,4 @@
-<style>
+<style nonce="{{ csp_nonce }}">
     :root {
         --color-primary: {{ php::echo(setting(context('settings'), 'app-color')) }};
         --color-primary-light: {{ php::echo(setting(context('settings'), 'app-color-light')) }};

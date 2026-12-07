@@ -2,9 +2,10 @@ use super::modules::{DIR_FLAGS, FILE_FLAGS, open_dir, visit_modules};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode};
 use serde::Serialize;
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -40,9 +41,16 @@ pub struct ThemeDiagnostic {
     pub message: String,
 }
 
+type Inspect<'a> = dyn Fn(&Path, &str) -> Result<(), String> + 'a;
+
 impl ThemePreflight {
     /// Scans a directory without executing PHP, following symlinks, or writing to disk.
     pub fn scan(root: &Path) -> Self {
+        Self::scan_with(root, &|_, _| Ok(()))
+    }
+
+    /// Scans with the application's validation of registered manifests and migrated templates.
+    pub fn scan_with(root: &Path, inspect: &Inspect<'_>) -> Self {
         let mut report = Self {
             theme: root.to_owned(),
             blockers: 0,
@@ -50,9 +58,7 @@ impl ThemePreflight {
         };
         match open_dir(root) {
             Ok(dir) => {
-                if let Err(error) = report.walk(&dir, Path::new(""), 0) {
-                    report.add(Path::new("."), "error", "read_error", error.to_string());
-                }
+                let mut active = BTreeSet::new();
                 let discovery = visit_modules(root, |folder, result| {
                     let relative = folder.strip_prefix(root).unwrap_or(folder);
                     match result {
@@ -62,7 +68,9 @@ impl ThemePreflight {
                             "skipped_module",
                             "No bookstack-module.json; runtime skips this folder.",
                         ),
-                        Ok(Some(_)) => {}
+                        Ok(Some(module)) => {
+                            active.insert(module.folder_name().to_owned());
+                        }
                         Err(error) => report.add(relative, "error", "invalid_module", error.to_string()),
                     }
                     Ok(())
@@ -74,6 +82,9 @@ impl ThemePreflight {
                         "module_discovery_error",
                         error.to_string(),
                     );
+                }
+                if let Err(error) = report.walk(&dir, Path::new(""), 0, &active, inspect) {
+                    report.add(Path::new("."), "error", "read_error", error.to_string());
                 }
             }
             Err(error) => report.add(
@@ -104,7 +115,14 @@ impl ThemePreflight {
         });
     }
 
-    fn walk(&mut self, dir: &rustix::fd::OwnedFd, prefix: &Path, depth: usize) -> io::Result<()> {
+    fn walk(
+        &mut self,
+        dir: &rustix::fd::OwnedFd,
+        prefix: &Path,
+        depth: usize,
+        active: &BTreeSet<OsString>,
+        inspect: &Inspect<'_>,
+    ) -> io::Result<()> {
         if depth >= 128 {
             self.add(
                 prefix,
@@ -128,11 +146,13 @@ impl ThemePreflight {
                         &fs::openat(dir, &name, DIR_FLAGS, Mode::empty())?,
                         &path,
                         depth + 1,
+                        active,
+                        inspect,
                     )?,
                     FileType::Symlink => {
                         self.add(&path, "error", "symlink", "Symlinks are not allowed in themes.")
                     }
-                    FileType::RegularFile => self.check_file(dir, &name, &path)?,
+                    FileType::RegularFile => self.check_file(dir, &name, &path, active, inspect)?,
                     _ => {}
                 }
                 Ok(())
@@ -144,65 +164,88 @@ impl ThemePreflight {
         Ok(())
     }
 
-    fn check_file(&mut self, dir: &rustix::fd::OwnedFd, name: &OsStr, path: &Path) -> io::Result<()> {
+    fn check_file(
+        &mut self,
+        dir: &rustix::fd::OwnedFd,
+        name: &OsStr,
+        path: &Path,
+        active: &BTreeSet<OsString>,
+        inspect: &Inspect<'_>,
+    ) -> io::Result<()> {
         let name_text = name.to_string_lossy();
         let parts: Vec<_> = path.iter().collect();
-        if name == "functions.php" && (parts.len() == 1 || (parts.len() == 3 && parts[0] == "modules")) {
+        let module = (parts.first() == Some(&OsStr::new("modules")))
+            .then(|| parts.get(1))
+            .flatten();
+        let enabled = module.is_none_or(|folder| active.contains(*folder));
+        let action = if enabled { "action" } else { "info" };
+        let report_error = if enabled { "error" } else { "info" };
+        let root_file = parts.len() == 1 || (parts.len() == 3 && module.is_some());
+        if name == "functions.php" && root_file {
             self.add(
                 path,
-                "action",
+                action,
                 "php_hooks",
                 "Replace functions.php with oxshelf-theme.json adjacent includes, ViewBlocks, or Rust hooks.",
             );
         }
         if name_text.ends_with(".php")
-            && (parts[0] == "lang" || (parts.len() > 3 && parts[0] == "modules" && parts[2] == "lang"))
+            && (parts[0] == "lang" || (parts.len() > 3 && module.is_some() && parts[2] == "lang"))
         {
             self.add(
                 path,
-                "action",
+                action,
                 "php_translation",
                 "Convert the PHP translation array to a JSON catalog.",
             );
         }
         let legacy = name_text.ends_with(".blade.php");
-        if !legacy && !name_text.ends_with(".blade.html") {
+        let migrated = name_text.ends_with(".blade.html");
+        let manifest = root_file && name == "oxshelf-theme.json";
+        if !legacy && !migrated && !manifest {
             return Ok(());
         }
         if legacy {
             self.add(
                 path,
-                "action",
+                action,
                 "legacy_blade",
                 "Migrate this Blade PHP template to .blade.html with OxBlade.",
             );
         }
-        let file = File::from(fs::openat(dir, name, FILE_FLAGS, Mode::empty())?);
+        let mut file = File::from(fs::openat(dir, name, FILE_FLAGS, Mode::empty())?);
         if !file.metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut has_php = false;
-        for line in BufReader::new(file).lines() {
-            let line = line?.to_ascii_lowercase();
-            if line.contains("@php") || line.contains("<?php") || line.contains("<?=") {
-                has_php = true;
-                break;
+        let mut source = String::new();
+        file.read_to_string(&mut source)?;
+        if manifest {
+            if let Err(message) = inspect(path, &source) {
+                self.add(path, report_error, "invalid_theme_manifest", message);
             }
+            return Ok(());
         }
-        if has_php {
+        // Literal PHP tags and Blade PHP directives cannot execute in OxBlade.
+        let lower = source.to_ascii_lowercase();
+        let php_directive = lower.match_indices("@php").any(|(index, _)| {
+            !lower[..index].ends_with('@')
+                && lower
+                    .as_bytes()
+                    .get(index + 4)
+                    .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+        });
+        if php_directive || lower.contains("<?php") || lower.contains("<?=") {
             self.add(
                 path,
-                "action",
+                action,
                 "inline_php",
                 "Port inline PHP to OxBlade expressions or Rust-projected view data.",
             );
-        } else if !legacy {
-            self.add(
-                path,
-                "info",
-                "ready_blade",
-                "OxBlade template; no inline PHP found.",
-            );
+        } else if migrated {
+            match inspect(path, &source) {
+                Ok(()) => self.add(path, "info", "ready_blade", "OxBlade template accepted."),
+                Err(message) => self.add(path, action, "invalid_blade", message),
+            }
         }
         Ok(())
     }

@@ -25,7 +25,7 @@ use oxshelf_lang::{Catalogs, LocaleManager};
 use serde_json::{Map, Value as Json};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -172,6 +172,81 @@ impl From<oxblade::error::Error> for ViewError {
     }
 }
 
+/// Compiles a migrated template using the same template directives as the runtime.
+pub fn check_theme_template(source: &str) -> Result<(), ViewError> {
+    if source.contains("RUST-BLADE-TODO") || source.contains("todo(") {
+        return Err(helpers::fault("unresolved migration placeholder").into());
+    }
+    let mut directives = DirectiveTable::new();
+    directives.register_directive("icon", false);
+    Program::compile(FileId(0), source, &directives)?;
+    let template = oxblade::parser::parse(FileId(0), source, &directives).template;
+    let mut sources = oxblade::span::SourceMap::default();
+    let _ = sources.add("theme template", source);
+    let checker = oxblade::check::Checker::new(&TEMPLATE_TYPES, &sources, &PreflightHelpers);
+    if let Some(error) = checker
+        .check(&template, &oxblade::check::Scope::default())
+        .diagnostics
+        .into_iter()
+        .find(|item| matches!(item.code, "unknown-helper" | "unknown-method"))
+    {
+        return Err(helpers::fault(error.message).into());
+    }
+    Ok(())
+}
+
+static TEMPLATE_TYPES: std::sync::LazyLock<oxblade::shape::TypeRegistry> =
+    std::sync::LazyLock::new(oxblade::shape::TypeRegistry::default);
+
+struct PreflightHelpers;
+
+impl oxblade::check::Resolver for PreflightHelpers {
+    fn include(&self, _: &str) -> Option<&oxblade::ast::Template> {
+        None
+    }
+
+    fn component(&self, _: &str) -> Option<oxblade::check::ComponentDefinition<'_>> {
+        None
+    }
+
+    fn framework_helper_available(&self, name: &str) -> bool {
+        matches!(name, "old" | "csrf_token" | "error" | "@auth" | "@can")
+    }
+
+    fn has_helper(&self, name: &str) -> bool {
+        // Keep this in sync with the app helpers registered in helpers::register.
+        matches!(
+            name,
+            "icon"
+                | "url"
+                | "external_url"
+                | "versioned_asset"
+                | "setting"
+                | "preference"
+                | "integer_setting"
+                | "permission"
+                | "supported_editor"
+                | "page_editor_type"
+                | "is_empty"
+                | "first_key"
+                | "append_items"
+                | "matches"
+                | "matches_or_contains"
+                | "config"
+                | "current_user"
+                | "trusted_html"
+                | "css_url"
+                | "theme"
+                | "user_can"
+                | "method_field"
+                | "title"
+                | "limit"
+                | "entity_url"
+                | "flash_html"
+        )
+    }
+}
+
 /// A reusable renderer for BookStack layouts, partials and pages.
 ///
 /// ```no_run
@@ -185,7 +260,8 @@ pub struct ViewEngine {
     theme_root: Option<PathBuf>,
     english_editor: Map<String, Json>,
     editors: BTreeMap<&'static str, Map<String, Json>>,
-    language_options: Json,
+    language_options: BTreeMap<&'static str, Json>,
+    blocks: oxshelf_core::theming::ViewBlockManager,
 }
 
 fn values(fields: &Map<String, Json>) -> ValueMap<'_> {
@@ -195,8 +271,8 @@ fn values(fields: &Map<String, Json>) -> ValueMap<'_> {
         .collect()
 }
 
-fn read_editor(root: &Path, locale: &str) -> io::Result<Option<Map<String, Json>>> {
-    let relative = format!("{locale}/editor.json");
+fn read_catalog(root: &Path, locale: &str, group: &str) -> io::Result<Option<Map<String, Json>>> {
+    let relative = format!("{locale}/{group}.json");
     match files::confined_file(root, &relative) {
         Ok(file) => serde_json::from_reader(io::BufReader::new(file))
             .map(Some)
@@ -244,7 +320,11 @@ impl ViewEngine {
     ///   "render_before": [
     ///     {"target_view": "layouts.parts.custom-head", "local_view": "overrides.notice", "priority": 10}
     ///   ],
-    ///   "render_after": []
+    ///   "render_after": [],
+    ///   "view_blocks": [
+    ///     {"id": "theme-notice", "location": "home-default", "default_position": "left",
+    ///      "label": "Notices", "template": "overrides.notice"}
+    ///   ]
     /// }
     /// ```
     ///
@@ -260,7 +340,12 @@ impl ViewEngine {
         theme: Option<&Path>,
         modules: &[PathBuf],
     ) -> Result<Self, ViewError> {
-        Self::with_theme_views(root, theme, modules, ThemeViews::load(theme)?)
+        Self::with_theme_views(
+            root,
+            theme,
+            modules,
+            ThemeViews::load(modules.iter().map(PathBuf::as_path).chain(theme))?,
+        )
     }
 
     /// Builds the renderer with a Rust-configured adjacent-include registry instead of a manifest.
@@ -322,26 +407,58 @@ impl ViewEngine {
         }
         let mut editors = BTreeMap::new();
         for &(locale, _) in LocaleManager::locale_map() {
-            let base = read_editor(&lang, locale)?;
+            let base = read_catalog(&lang, locale, "editor")?;
             if locale == "en" && base.is_none() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "missing English editor catalog").into());
             }
             let mut messages = base.unwrap_or_default();
             for path in &lang_overrides {
-                if let Some(overrides) = read_editor(path, locale)? {
+                if let Some(overrides) = read_catalog(path, locale, "editor")? {
                     messages.extend(overrides);
                 }
             }
             editors.insert(locale, messages);
         }
         let english_editor = editors.remove("en").unwrap_or_default();
-        let language_settings: Json = serde_json::from_slice(&fs::read(root.join("lang/en/settings.json"))?)
-            .map_err(io::Error::other)?;
-        let language_options = language_settings
-            .get("language_select")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({"en":"English"}));
+        let mut keys = Map::new();
+        // Keep the English catalogue's established option order, then add any locale-only entries.
+        for locale in std::iter::once("en").chain(
+            LocaleManager::locale_map()
+                .iter()
+                .map(|&(locale, _)| locale)
+                .filter(|locale| *locale != "en"),
+        ) {
+            for path in std::iter::once(&lang).chain(&lang_overrides) {
+                if let Some(table) = read_catalog(path, locale, "settings")?
+                    && let Some(labels) = table.get("language_select").and_then(Json::as_object)
+                {
+                    keys.extend(labels.keys().map(|key| (key.clone(), Json::Null)));
+                }
+            }
+        }
+        keys.entry("en").or_insert(Json::Null);
         let catalogs = Catalogs::load_layered(&lang, lang_overrides.iter().map(PathBuf::as_path), "en")?;
+        let language_options = LocaleManager::locale_map()
+            .iter()
+            .map(|&(locale, _)| {
+                use oxshelf_lang::Translator;
+                let labels: Map<String, Json> = keys
+                    .keys()
+                    .filter_map(|code| {
+                        let key = format!("settings.language_select.{code}");
+                        let label = catalogs.translate(&key, &[], Some(locale));
+                        (label != key).then(|| (code.clone(), Json::String(label)))
+                    })
+                    .collect();
+                let labels = if labels.is_empty() {
+                    serde_json::json!({"en":"English"})
+                } else {
+                    Json::Object(labels)
+                };
+                (locale, labels)
+            })
+            .collect();
+        let blocks = loader.adjacent.blocks.clone();
         let builder = Environment::builder(loader)
             .options(Options {
                 limits: Limits {
@@ -361,7 +478,18 @@ impl ViewEngine {
             english_editor,
             editors,
             language_options,
+            blocks,
         })
+    }
+
+    /// Checks for a view using the same confined roots and precedence as rendering.
+    pub fn has_view(&self, name: &str) -> Result<bool, ViewError> {
+        Ok(ConfinedLoader::find_in_roots(&self.roots, name)?.is_some())
+    }
+
+    /// Returns the layout blocks declared by the active theme and modules.
+    pub fn view_blocks(&self) -> &oxshelf_core::theming::ViewBlockManager {
+        &self.blocks
     }
 
     /// Renders a dotted template name with JSON presentation data and immutable request state.
@@ -458,7 +586,13 @@ impl ViewEngine {
         metadata.insert("csp_nonce".into(), Value::string(req.csp_nonce.as_str()));
         metadata.insert("locale".into(), Value::Json(&locale_data));
         metadata.insert("editor_translations".into(), Value::Json(&translations));
-        metadata.insert("language_options".into(), Value::Json(&self.language_options));
+        let options = self
+            .language_options
+            .get(locale)
+            .or_else(|| self.language_options.get("en"));
+        if let Some(options) = options {
+            metadata.insert("language_options".into(), Value::Json(options));
+        }
         Ok(self.environment.render_layers(
             &format!("{}{view}", theme_views::UNWRAPPED),
             [values(data), metadata],
@@ -478,8 +612,6 @@ impl ViewEngine {
     pub fn compile_all(&self) -> Result<usize, ViewError> {
         fn walk(root: &Path, prefix: &str, theme: bool, errors: &mut Vec<String>) -> io::Result<usize> {
             let mut count = 0;
-            let mut directives = DirectiveTable::new();
-            directives.register_directive("icon", false);
             for (name, kind) in loader::entries(&root.join(prefix))? {
                 if theme
                     && prefix.is_empty()
@@ -500,6 +632,8 @@ impl ViewEngine {
                             if source.text.contains("RUST-BLADE-TODO") || source.text.contains("todo(") {
                                 return Err(helpers::fault("unresolved migration placeholder").into());
                             }
+                            let mut directives = DirectiveTable::new();
+                            directives.register_directive("icon", false);
                             Program::compile(FileId(0), &source.text, &directives)?;
                             Ok(())
                         })();

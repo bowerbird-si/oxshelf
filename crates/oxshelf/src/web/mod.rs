@@ -410,7 +410,7 @@ impl WebRequest<'_> {
     }
 
     fn render(&self, view: &str, mut data: Value) -> Result<Response> {
-        m4c_themes::apply_layout(&self.ctx.preferences, &mut data);
+        m4c_themes::apply_layout(self, view, &mut data);
         self.app
             .views
             .render(view, data, &self.ctx)
@@ -612,9 +612,10 @@ impl WebRequest<'_> {
                 .filter_map(|value| value.to_str().ok())
                 .collect::<Vec<_>>()
                 .join(",");
-            LocaleManager::resolve_for_guest(
+            LocaleManager::resolve_for_guest_with_session(
                 Some(&accepted),
                 self.app.config.auto_lang_public(),
+                self.session.preferences.get("language").and_then(Value::as_str),
                 default_locale,
             )
         }
@@ -669,18 +670,10 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
-        let mut frame_sources = String::from("'self' about:");
-        if let Some(url) = config.drawio() {
-            frame_sources.push(' ');
-            frame_sources.push_str(&url.origin().ascii_serialization());
+        let (policy, allows_external_frames) = m4c_themes::content_security_policy(config, nonce);
+        if allows_external_frames {
+            h.remove("x-frame-options");
         }
-        for source in config.iframe_sources() {
-            frame_sources.push(' ');
-            frame_sources.push_str(source);
-        }
-        let policy = format!(
-            "script-src 'nonce-{nonce}' 'strict-dynamic' 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; frame-src {frame_sources}"
-        );
         if let Ok(value) = HeaderValue::from_str(&policy) {
             h.insert(header::CONTENT_SECURITY_POLICY, value);
         }

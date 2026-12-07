@@ -185,7 +185,24 @@ const LOCATIONS: &[(&str, &str, Defaults)] = &[
 /// assert_eq!(ViewBlockManager::get_named_locations("default").count(), 7);
 /// assert!(ViewBlockManager::positions("home-default").any(|position| position == "center"));
 /// ```
-pub struct ViewBlockManager;
+#[derive(Clone, Default)]
+pub struct ViewBlockManager(Vec<ViewBlock>);
+
+/// A theme-provided partial and its default layout position.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewBlock {
+    /// Stable ID, unique within the location.
+    pub id: String,
+    /// Layout location, such as `pages-show`.
+    pub location: String,
+    /// Default column, or `unused` for an opt-in block.
+    pub default_position: String,
+    /// Translation key or label shown in the editor.
+    pub label: String,
+    /// Logical name of a confined OxBlade template.
+    pub template: String,
+}
 
 impl ViewBlockManager {
     fn defaults(location: &str) -> Defaults {
@@ -217,24 +234,71 @@ impl ViewBlockManager {
             .chain((!defaults.is_empty()).then_some("unused"))
     }
 
-    /// Gets the translation key for a registered block ID.
-    pub fn label(location: &str, id: &str) -> Option<&'static str> {
+    /// Registers a block for an existing layout location.
+    pub fn register(&mut self, block: ViewBlock) -> std::io::Result<()> {
+        if block.id.is_empty()
+            || block.id.len() > 96
+            || !block
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || block.label.trim().is_empty()
+            || !Self::positions(&block.location).any(|p| p == block.default_position)
+            || self.label(&block.location, &block.id).is_some()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid or duplicate view block {:?} for {:?}",
+                    block.id, block.location
+                ),
+            ));
+        }
+        self.0.push(block);
+        Ok(())
+    }
+
+    /// Lists custom blocks registered for a location, in registration order.
+    pub fn custom<'a>(&'a self, location: &'a str) -> impl Iterator<Item = &'a ViewBlock> {
+        self.0.iter().filter(move |block| block.location == location)
+    }
+
+    /// Gets the translation key or label for a registered block ID.
+    pub fn label(&self, location: &str, id: &str) -> Option<&str> {
         Self::defaults(location)
             .iter()
             .flat_map(|(_, blocks)| *blocks)
             .find_map(|&(block, label)| (block == id).then_some(label))
+            .or_else(|| {
+                self.0
+                    .iter()
+                    .find(|block| block.location == location && block.id == id)
+                    .map(|block| block.label.as_str())
+            })
     }
 
-    /// Discards unknown positions and IDs before storing a layout submission.
-    pub fn validate(location: &str, submitted: &Value) -> BTreeMap<String, Vec<String>> {
+    /// Discards unknown positions and IDs, accepting sparse PHP arrays stored as numeric objects.
+    pub fn validate(&self, location: &str, submitted: &Value) -> BTreeMap<String, Vec<String>> {
         Self::positions(location)
             .filter_map(|position| {
-                let ids = submitted.get(position)?.as_array()?;
+                let value = submitted.get(position)?;
+                let ids: Vec<_> = match value {
+                    Value::Array(values) => values.iter().collect(),
+                    Value::Object(values) => {
+                        let mut ordered: Vec<_> = values
+                            .iter()
+                            .filter_map(|(key, value)| Some((key.parse::<i64>().ok()?, value)))
+                            .collect();
+                        ordered.sort_by_key(|(index, _)| *index);
+                        ordered.into_iter().map(|(_, value)| value).collect()
+                    }
+                    _ => return None,
+                };
                 Some((
                     position.to_owned(),
-                    ids.iter()
+                    ids.into_iter()
                         .filter_map(Value::as_str)
-                        .filter(|id| Self::label(location, id).is_some())
+                        .filter(|id| self.label(location, id).is_some())
                         .map(str::to_owned)
                         .collect(),
                 ))
@@ -245,32 +309,37 @@ impl ViewBlockManager {
     /// Applies user moves and ordering, then restores unmentioned blocks to their default positions.
     /// If an ID occurs twice, the first valid position wins.
     pub fn resolve(
+        &self,
         location: &str,
         preferences: &BTreeMap<String, Vec<String>>,
-    ) -> BTreeMap<&'static str, Vec<&'static str>> {
+    ) -> BTreeMap<&'static str, Vec<String>> {
         let defaults = Self::defaults(location);
         let mut used = HashSet::new();
         let mut result = BTreeMap::new();
         for position in Self::positions(location) {
-            let ids = preferences
-                .get(position)
-                .into_iter()
-                .flatten()
-                .filter_map(|id| {
-                    defaults
-                        .iter()
-                        .flat_map(|(_, blocks)| *blocks)
-                        .find_map(|&(block, _)| (block == id).then_some(block))
-                })
-                .filter(|id| used.insert(*id))
-                .collect::<Vec<_>>();
+            let mut ids = Vec::new();
+            for id in preferences.get(position).into_iter().flatten() {
+                if self.label(location, id).is_some() && used.insert(id.as_str()) {
+                    ids.push(id.clone());
+                }
+            }
             result.insert(position, ids);
         }
         for &(position, blocks) in defaults {
-            result
-                .entry(position)
-                .or_default()
-                .extend(blocks.iter().map(|&(id, _)| id).filter(|id| used.insert(*id)));
+            result.entry(position).or_default().extend(
+                blocks
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .filter(|id| used.insert(*id))
+                    .map(str::to_owned),
+            );
+        }
+        for block in self.custom(location) {
+            if used.insert(block.id.as_str())
+                && let Some(ids) = result.get_mut(block.default_position.as_str())
+            {
+                ids.push(block.id.clone());
+            }
         }
         result
     }
@@ -291,20 +360,25 @@ impl ViewBlockPreferences {
     }
 
     /// Decodes a stored layout, ignoring malformed values.
-    pub fn decode(location: &str, value: &Value) -> BTreeMap<String, Vec<String>> {
+    pub fn decode(
+        manager: &ViewBlockManager,
+        location: &str,
+        value: &Value,
+    ) -> BTreeMap<String, Vec<String>> {
         let decoded = value.as_str().and_then(|json| serde_json::from_str(json).ok());
-        ViewBlockManager::validate(location, decoded.as_ref().unwrap_or(value))
+        manager.validate(location, decoded.as_ref().unwrap_or(value))
     }
 
     /// Persists valid positions and IDs, leaving an unknown location untouched.
     pub async fn store(
+        manager: &ViewBlockManager,
         settings: &SettingsRepo<'_>,
         user: u32,
         location: &str,
         value: &Value,
     ) -> sqlx::Result<()> {
         if !ViewBlockManager::defaults(location).is_empty() && (value.is_array() || value.is_object()) {
-            let layout: Layout = ViewBlockManager::validate(location, value);
+            let layout: Layout = manager.validate(location, value);
             let json =
                 serde_json::to_string(&layout).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
             settings
@@ -326,6 +400,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn sparse_numeric_positions_are_read_in_numeric_order() {
+        let location = "pages-show";
+        let manager = ViewBlockManager::default();
+        let sparse = json!({"left":{"10":"builtin_pages-show-tags","2":"builtin_pages-show-attachments","3":"unknown"}});
+        assert_eq!(
+            ViewBlockPreferences::decode(&manager, location, &json!(sparse.to_string()))["left"],
+            ["builtin_pages-show-attachments", "builtin_pages-show-tags"]
+        );
+    }
+
+    #[test]
     fn pinned_defaults_and_home_location_visibility() {
         assert_eq!(LOCATIONS.len(), 8);
         assert_eq!(
@@ -337,7 +422,7 @@ mod tests {
             ["left", "right", "unused"]
         );
         assert_eq!(
-            ViewBlockManager::resolve("pages-show", &Layout::new())["left"],
+            ViewBlockManager::default().resolve("pages-show", &Layout::new())["left"],
             [
                 "builtin_pages-show-tags",
                 "builtin_pages-show-attachments",
@@ -360,9 +445,13 @@ mod tests {
         let location = "books-show";
         let submitted = json!({"left":["invalid", false, "builtin_books-show-actions"],
             "unused":["builtin_books-show-tags", "builtin_books-show-actions"], "center":["builtin_books-show-details"]});
-        let preferences = ViewBlockPreferences::decode(location, &json!(submitted.to_string()));
+        let preferences = ViewBlockPreferences::decode(
+            &ViewBlockManager::default(),
+            location,
+            &json!(submitted.to_string()),
+        );
         assert_eq!(preferences.len(), 2);
-        let layout = ViewBlockManager::resolve(location, &preferences);
+        let layout = ViewBlockManager::default().resolve(location, &preferences);
         assert_eq!(
             layout["left"],
             [

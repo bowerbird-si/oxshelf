@@ -90,8 +90,18 @@ impl LocaleManager {
         auto_lang_public: bool,
         default_locale: &'a str,
     ) -> &'a str {
+        Self::resolve_for_guest_with_session(accept_language, auto_lang_public, None, default_locale)
+    }
+
+    /// Negotiates a guest locale, or uses the visitor's session preference if negotiation is disabled.
+    pub fn resolve_for_guest_with_session<'a>(
+        accept_language: Option<&str>,
+        auto_lang_public: bool,
+        session_locale: Option<&'a str>,
+        default_locale: &'a str,
+    ) -> &'a str {
         if !auto_lang_public {
-            return default_locale;
+            return Self::resolve_for_user(session_locale, default_locale);
         }
         // Like Symfony's AcceptHeader, later duplicate items replace earlier ones.
         let mut items = BTreeMap::new();

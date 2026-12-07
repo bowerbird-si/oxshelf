@@ -559,6 +559,11 @@ impl OxShelfConfig {
 fn iframe_sources(value: Option<&str>) -> Vec<String> {
     const DEFAULT: &str =
         "https://*.draw.io https://*.youtube.com https://*.youtube-nocookie.com https://*.vimeo.com";
+    csp_sources(value.unwrap_or(DEFAULT), &[])
+}
+
+/// Filters a CSP source list to hosts, HTTP(S) schemes and context-specific safe keywords.
+pub fn csp_sources(value: &str, keywords: &[&str]) -> Vec<String> {
     static HOST_SOURCE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         // Accept HTTP(S) host-sources with optional wildcard, port and path.
         // An allow-list of characters prevents both directive and header injection.
@@ -567,14 +572,15 @@ fn iframe_sources(value: Option<&str>) -> Vec<String> {
         )
         .ok()
     });
-    let value = value.unwrap_or(DEFAULT).trim_matches(' ');
+    let value = value.trim_matches(' ');
     if value == "*" {
         return vec!["*".into()];
     }
     value
         .split(' ')
         .filter(|token| {
-            matches!(*token, "http:" | "https:")
+            keywords.contains(token)
+                || matches!(*token, "http:" | "https:")
                 || HOST_SOURCE
                     .as_ref()
                     .is_some_and(|pattern| pattern.is_match(token))

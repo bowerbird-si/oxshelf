@@ -3,7 +3,7 @@
 mod block_content;
 pub use block_content::{PageHeading, ViewBlockActivity, ViewBlockContent, page_headings};
 mod blocks;
-pub use blocks::{ViewBlockManager, ViewBlockPreferences};
+pub use blocks::{ViewBlock, ViewBlockManager, ViewBlockPreferences};
 mod modules;
 mod preflight;
 pub use preflight::{ThemeDiagnostic, ThemePreflight};

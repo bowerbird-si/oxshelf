@@ -487,10 +487,18 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     let [category] = path else {
         return Err(missing());
     };
+    if category.is_empty()
+        || !category
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(missing());
+    }
     let allowed: &[&str] = match *category {
         "features" => &["app-public", "app-secure-images", "app-disable-comments"],
         "customization" => &[
             "app-name",
+            "app-custom-head",
             "app-name-header",
             "app-editor",
             "app-homepage",
@@ -518,11 +526,19 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             "registration-restrict",
             "registration-confirmation",
         ],
+        _ if get(req) => &[],
         _ => return Err(missing()),
     };
     req.ctx.route_name = "settings.category".into();
     let repo = &req.app.repo;
     if get(req) {
+        let view = format!("settings.categories.{category}");
+        if !req.app.views.has_view(&view).map_err(|error| {
+            eprintln!("OxShelf view {view}: {error}");
+            Failure::Internal
+        })? {
+            return Err(missing());
+        }
         let guest = repo.public_user().await?;
         let roles: Vec<_> = if *category == "registration" {
             let selected = SettingsRepo::new(repo)
@@ -541,7 +557,7 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         } else {
             Vec::new()
         };
-        return req.render(&format!("settings.categories.{category}"),json!({"category":category,"version":crate::version(),"guest_user":user_view(guest.user(),&[]),"roles":roles}));
+        return req.render(&view,json!({"category":category,"version":crate::version(),"guest_user":user_view(guest.user(),&[]),"roles":roles}));
     }
     if req.method != Method::POST {
         return Err(method_not_allowed());
@@ -604,6 +620,7 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 }
                 json!(value)
             }
+            "app-custom-head" => json!(value),
             _ if value.len() > 4096 => return Err(Failure::Invalid("Setting is too long.")),
             _ => json!(value),
         };
@@ -702,6 +719,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     json!(entities.iter().map(super::wiki::meta_view).collect::<Vec<_>>()),
                 );
             }
+            let now = jiff::ZonedDateTime::now();
             let activity = repo
                 .visible_profile_activity(actor, user.id)
                 .await?
@@ -709,7 +727,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 .map(|row| {
                     json!({"user":profile, "loggable":super::wiki::meta_view(&row.target),
                     "event":row.event,"created_at_absolute":row.happened_at.map(|t|t.to_string()),
-                    "created_at_relative":row.happened_at.map(|t|t.date().to_string())})
+                    "created_at_relative":row.happened_at.and_then(|time| super::wiki::relative_activity_time(time, &now, &req.ctx.locale))})
                 })
                 .collect::<Vec<_>>();
             req.render(

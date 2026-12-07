@@ -29,7 +29,7 @@ pub struct ViewBlockActivity {
     #[sqlx(flatten)]
     pub event: VisibleActivity,
     /// ID of the user who caused the event.
-    pub author_id: Option<u32>,
+    pub author_id: Option<i32>,
 }
 
 impl<'a> ViewBlockContent<'a> {

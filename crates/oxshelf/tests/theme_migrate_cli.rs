@@ -14,6 +14,7 @@ fn ready_and_skipped_modules_are_informational_and_active_theme_needs_no_db() ->
     let theme = dir.path().join("themes/example");
     fs::create_dir_all(theme.join("modules/skipped"))?;
     fs::write(theme.join("one.blade.html"), "ready")?;
+    fs::write(theme.join("modules/skipped/functions.php"), "<?php not loaded")?;
     let result = command()
         .current_dir(dir.path())
         .env("APP_THEME", "example")
@@ -25,7 +26,12 @@ fn ready_and_skipped_modules_are_informational_and_active_theme_needs_no_db() ->
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    for message in ["Ready: no migration blockers", "skipped_module", "ready_blade"] {
+    for message in [
+        "Ready: no migration blockers",
+        "skipped_module",
+        "ready_blade",
+        "info [php_hooks] modules/skipped/functions.php",
+    ] {
         assert!(output.contains(message), "{output}");
     }
     Ok(())
@@ -86,5 +92,37 @@ fn json_reports_php_symlinks_and_multiple_invalid_modules_without_writes() -> Re
         "@php echo 1; @endphp"
     );
     assert!(fs::symlink_metadata(theme.join("escape"))?.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn invalid_logical_manifest_and_unported_php_expressions_are_blockers() -> Result {
+    let dir = tempfile::tempdir()?;
+    for (file, contents) in [
+        ("oxshelf-theme.json", r#"{"view_blocks":[{"id":"bad"}]}"#),
+        ("plain.blade.html", r#"<html lang="{{ $locale->htmlLang() }}">"#),
+        ("helper.blade.html", "{{ get_bookstack_instance() }}"),
+    ] {
+        fs::write(dir.path().join(file), contents)?;
+    }
+    let output = command()
+        .args(["theme-migrate", "--preflight", "--json"])
+        .arg(dir.path())
+        .output()?;
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["blockers"], 3);
+    for (path, code) in [
+        ("oxshelf-theme.json", "invalid_theme_manifest"),
+        ("plain.blade.html", "invalid_blade"),
+        ("helper.blade.html", "invalid_blade"),
+    ] {
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["path"] == path && row["code"] == code)),
+            "{report}"
+        );
+    }
     Ok(())
 }

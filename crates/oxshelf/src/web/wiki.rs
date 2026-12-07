@@ -1,6 +1,7 @@
 use super::*;
 use EntityType::{Book, Chapter, Page as PageKind, Shelf};
 use oxshelf_core::{
+    attachments::AttachmentService,
     collaboration::{Favourites, sort_columns},
     editors::Editor,
     entities::{ContainerInput, CopyInput, EntityMeta, FieldUpdate, ListingSort, SlugHistory},
@@ -575,13 +576,27 @@ async fn available_books(req: &WebRequest<'_>, attached: &[Value]) -> Result<Vec
         .collect())
 }
 
+pub(super) fn relative_activity_time(
+    time: time::OffsetDateTime,
+    now: &jiff::ZonedDateTime,
+    locale: &str,
+) -> Option<String> {
+    use laravel_rust_format_core::carbon::{Locale, Relative, diff_for_humans_in};
+    let date = jiff::Timestamp::new(time.unix_timestamp(), time.nanosecond() as i32).ok()?;
+    diff_for_humans_in(Locale::new(locale), date, Relative::Now(now.clone())).ok()
+}
+
 async fn activity_block(req: &WebRequest<'_>, scope: Option<EntityKey>) -> Result<Vec<Value>> {
     let repo = &req.app.repo;
-    let rows = ViewBlockContent::new(repo, req.actor()?).activity(scope).await?;
+    let mut rows = ViewBlockContent::new(repo, req.actor()?).activity(scope).await?;
+    rows.dedup_by(|a, b| {
+        a.event.event == b.event.event && a.event.target.entity.key == b.event.target.entity.key
+    });
+    let now = jiff::ZonedDateTime::now();
     let mut authors = std::collections::BTreeMap::new();
     let mut activity = Vec::new();
     for row in rows {
-        let user = if let Some(id) = row.author_id {
+        let user = if let Some(id) = row.author_id.and_then(|id| u32::try_from(id).ok()) {
             if let std::collections::btree_map::Entry::Vacant(entry) = authors.entry(id) {
                 entry.insert(repo.user(id).await?.as_ref().map(super::admin::profile_view));
             }
@@ -593,7 +608,7 @@ async fn activity_block(req: &WebRequest<'_>, scope: Option<EntityKey>) -> Resul
         activity.push(json!({
             "user":user, "loggable":meta_view(&row.target), "event":row.event,
             "created_at_absolute":row.happened_at.map(|time|time.to_string()),
-            "created_at_relative":row.happened_at.map(|time|time.date().to_string()),
+            "created_at_relative":row.happened_at.and_then(|time| relative_activity_time(time, &now, &req.ctx.locale)),
         }));
     }
     Ok(activity)
@@ -608,37 +623,62 @@ async fn home_blocks(req: &WebRequest<'_>, is_default: bool) -> Result<Value> {
     let repo = &req.app.repo;
     let actor = req.actor()?;
     let content = ViewBlockContent::new(repo, actor);
-    let recents = if actor.is_guest() {
-        repo.visible_entities_page(actor, Book, (ListingSort::Created, true), 10, 0)
-            .await?
-    } else {
-        content.recently_viewed(None, 10).await?
-    };
-    let favourites = if actor.is_guest() {
-        Vec::new()
-    } else {
-        Favourites::new(repo).list(actor, 0).await?
-    };
-    let updated = repo
-        .visible_entities_page(actor, PageKind, (ListingSort::Updated, true), 10, 0)
-        .await?;
-    Ok(json!({
-        format!("{location}:left"): [
-            {"id":"builtin_home-recent-drafts","view":format!("home.parts.{prefix}-recent-drafts"),
-            "data":{"draft_pages":content.recent_drafts().await?.iter().map(meta_view).collect::<Vec<_>>()}},
-            {"id":"builtin_home-top-favourites","view":format!("home.parts.{prefix}-top-favourites"),
-            "data":{"favourites":favourites.iter().take(6).map(meta_view).collect::<Vec<_>>()}},
-            {"id":"builtin_home-recently-viewed-or-recent-books","view":format!("home.parts.{prefix}-recently-viewed-or-recent-books"),
-            "data":{"recents":recents.iter().map(meta_view).collect::<Vec<_>>()}},
-            {"id":"builtin_home-recently-updated-pages","view":format!("home.parts.{prefix}-recently-updated-pages"),
-            "data":{"recently_updated_pages":updated.iter().map(meta_view).collect::<Vec<_>>()}},
-            {"id":"builtin_home-recent-activity","view":format!("home.parts.{prefix}-recent-activity"),
-            "data":{"activity":activity_block(req,None).await?}},
-        ],
-        format!("{location}:right"): if is_default { vec![] } else { vec![
-            json!({"id":"builtin_home-actions","view":"home.parts.configured-section-actions"}),
-        ] },
-    }))
+    let mut blocks = Map::new();
+    for (position, ids) in super::m4c_themes::resolved_layout(req, location) {
+        if position == "unused" {
+            continue;
+        }
+        let mut projected = Vec::new();
+        for id in ids {
+            let Some(name) = id.strip_prefix("builtin_home-") else {
+                continue;
+            };
+            let (suffix, data) = match name {
+                "recent-drafts" => (
+                    name,
+                    json!({"draft_pages":content.recent_drafts().await?.iter().map(meta_view).collect::<Vec<_>>()}),
+                ),
+                "top-favourites" => {
+                    let favourites = if actor.is_guest() {
+                        Vec::new()
+                    } else {
+                        Favourites::new(repo).list(actor, 0).await?
+                    };
+                    (
+                        name,
+                        json!({"favourites":favourites.iter().take(6).map(meta_view).collect::<Vec<_>>()}),
+                    )
+                }
+                "recently-viewed-or-recent-books" => {
+                    let recents = if actor.is_guest() {
+                        repo.visible_entities_page(actor, Book, (ListingSort::Created, true), 10, 0)
+                            .await?
+                    } else {
+                        content.recently_viewed(None, 10).await?
+                    };
+                    (
+                        name,
+                        json!({"recents":recents.iter().map(meta_view).collect::<Vec<_>>()}),
+                    )
+                }
+                "recently-updated-pages" => {
+                    let updated = repo
+                        .visible_entities_page(actor, PageKind, (ListingSort::Updated, true), 8, 0)
+                        .await?;
+                    (
+                        name,
+                        json!({"recently_updated_pages":updated.iter().map(meta_view).collect::<Vec<_>>()}),
+                    )
+                }
+                "recent-activity" => (name, json!({"activity":activity_block(req, None).await?})),
+                "actions" => (name, json!({})),
+                _ => continue,
+            };
+            projected.push(json!({"id":id,"view":format!("home.parts.{prefix}-{suffix}"),"data":data}));
+        }
+        blocks.insert(format!("{location}:{position}"), json!(projected));
+    }
+    Ok(Value::Object(blocks))
 }
 
 async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
@@ -1489,7 +1529,18 @@ async fn published(
             project_access(req, row).await?;
             project_access(req, book).await?;
             let book_view = entity_view(book, "", false);
-            let data = rendered_page_data(req, &page).await?;
+            let mut data = rendered_page_data(req, &page).await?;
+            let layout = super::m4c_themes::resolved_layout(req, "pages-show");
+            if layout.iter().any(|(position, ids)| {
+                *position != "unused" && ids.iter().any(|id| id == "builtin_pages-show-attachments")
+            }) {
+                let service = AttachmentService::new(repo, &req.app.media_storage);
+                let attachments = service.list(req.actor()?, row.key.id).await?;
+                data["attachments"] = json!(attachments.iter().map(|attachment| {
+                    let url = if attachment.external { attachment.external_url() } else { Some(format!("/attachments/{}", attachment.id)) };
+                    json!({"id":attachment.id,"name":attachment.name,"external":attachment.external,"url":url})
+                }).collect::<Vec<_>>());
+            }
             let comment_tree = super::m2::collaboration::page_comments(req, row.key.id).await?;
             if req.method == Method::GET {
                 SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;

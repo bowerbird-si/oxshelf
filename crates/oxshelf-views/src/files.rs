@@ -80,13 +80,17 @@ pub(crate) fn confined_dir(root: &Path) -> io::Result<File> {
     Ok(File::from(directory))
 }
 
-#[cfg(unix)]
 pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags, openat};
-
     if !safe_parts(relative) {
         return Err(invalid_path());
     }
+    open_relative(root, relative)
+}
+
+#[cfg(unix)]
+fn open_relative(root: &Path, relative: &str) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
     let mut directory = confined_dir(root)?;
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -112,10 +116,10 @@ pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
 // Metadata checks and path-based opens are separate on non-Unix. The deployment
 // tree must be application-owned and read-only to untrusted users.
 #[cfg(not(unix))]
-pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
+fn open_relative(root: &Path, relative: &str) -> io::Result<File> {
     use std::fs;
 
-    if !safe_parts(relative) || !fs::symlink_metadata(root)?.is_dir() {
+    if !fs::symlink_metadata(root)?.is_dir() {
         return Err(invalid_path());
     }
     let mut path = root.to_path_buf();
@@ -175,9 +179,16 @@ pub fn resolve_theme_asset<'a>(
     public_roots: impl IntoIterator<Item = &'a Path>,
     path: &str,
 ) -> io::Result<PublicAsset> {
+    if !path.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && !segment.contains(['\\', ':'])
+            && !segment.chars().any(char::is_control)
+    }) {
+        return Err(invalid_path());
+    }
     let content_type = theme_asset_mime(path);
     for root in public_roots {
-        match confined_file(root, path) {
+        match open_relative(root, path) {
             Ok(file) => return Ok(PublicAsset { file, content_type }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
