@@ -334,7 +334,8 @@ async fn shelf_book_chapter_and_page_routes() -> Result {
         assert_eq!(
             original_book,
             &json!({
-                "id":book_id,"name":"API book","slug":"api-book","description":"An API description",
+                "id":book_id,"name":"API book","slug":"api-book","type":"book","description":"An API description",
+                "image_id":Value::Null,"default_template_id":Value::Null,"sort_rule_id":Value::Null,
                 "created_at":book["created_at"],"updated_at":book["updated_at"],
                 "created_by":1,"updated_by":1,"owned_by":1
             })
@@ -874,6 +875,7 @@ async fn child_access_without_book_access_and_move_prechecks() -> Result {
                     name: "Explicit child editor",
                     permissions: &[
                         Permission::AccessApi,
+                        Permission::AttachmentCreateAll,
                         Permission::BookViewAll,
                         Permission::BookshelfViewAll,
                         Permission::BookshelfUpdateAll,
@@ -945,6 +947,7 @@ async fn child_access_without_book_access_and_move_prechecks() -> Result {
                     &[EntityPermissionRule {
                         role_id: role.id,
                         view: true,
+                        create: kind == EntityType::Chapter,
                         update: true,
                         ..Default::default()
                     }],
@@ -973,6 +976,48 @@ async fn child_access_without_book_access_and_move_prechecks() -> Result {
             .await?;
         assert_eq!(shelf["books"][0]["id"], other);
         assert_eq!(shelf["books"][1]["id"], book);
+        assert_eq!(shelf["books"][0]["type"], "book");
+        assert!(shelf["books"][0].get("image_id").is_some());
+        assert!(shelf["books"][0].get("default_template_id").is_some());
+        assert!(shelf["books"][0].get("sort_rule_id").is_some());
+        let editor_ctx = f.repo.user_context(user.id).await?;
+        let hidden_draft = f
+            .repo
+            .create_draft_page(&editor_ctx, book, Some(chapter))
+            .await?
+            .entity
+            .key
+            .id;
+        let hidden_attach = id(&app
+            .as_json(
+                &editor,
+                Method::POST,
+                "attachments",
+                json!({"name":"Hidden book draft link","uploaded_to":hidden_draft,"link":"https://example.test/hidden"}),
+                OK,
+            )
+            .await?)?;
+        let attach_list = app
+            .as_json(
+                &editor,
+                Method::GET,
+                &format!("attachments?filter%5Bid%5D={hidden_attach}"),
+                Value::Null,
+                OK,
+            )
+            .await?;
+        assert_eq!(attach_list["total"], 1);
+        assert_eq!(attach_list["data"][0]["id"], hidden_attach);
+        let attach_read = app
+            .as_json(
+                &editor,
+                Method::GET,
+                &format!("attachments/{hidden_attach}"),
+                Value::Null,
+                OK,
+            )
+            .await?;
+        assert_eq!(attach_read["content"], "https://example.test/hidden");
         for (resource, id) in [("chapters", chapter), ("pages", page)] {
             let list = app
                 .as_json(
@@ -1036,6 +1081,7 @@ async fn draft_editor_attachment_and_immediate_retention() -> Result {
         assert_eq!(updated["html"], "<p>Draft content</p>");
         for link in [
             "/books/drafts",
+            "//example.test/manual.pdf",
             "mailto:docs@example.test",
             "sftp://example.test/a",
         ] {
@@ -1062,6 +1108,7 @@ async fn draft_editor_attachment_and_immediate_retention() -> Result {
             "vbscript:bad",
             "file:///etc/hosts",
             "data:text/html,test",
+            "///example.test/manual.pdf",
         ] {
             app.json(
                 Method::POST,
@@ -1079,7 +1126,7 @@ async fn draft_editor_attachment_and_immediate_retention() -> Result {
                 OK,
             )
             .await?;
-        assert_eq!(list["total"], 3);
+        assert_eq!(list["total"], 4);
 
         SettingsRepo::new(&f.repo)
             .set("recycle-bin-lifetime", &json!(0))

@@ -254,7 +254,7 @@ impl ContentList {
                 access.restrict_drafts_sql(query);
             }
             Self::Entity(EntityType::Chapter) => access.restrict_entity_sql(query),
-            Self::Attachment | Self::Image => access.restrict_media_page_sql(query),
+            Self::Attachment | Self::Image => access.restrict_api_media_page_sql(query),
             _ => access.restrict_navigation_sql(query),
         }
     }

@@ -710,6 +710,11 @@ impl<'a> PermissionApplicator<'a> {
         self.restrict_draft_owner_sql(query, "e.created_by");
     }
 
+    pub(crate) fn restrict_api_media_page_sql(&self, query: &mut QueryBuilder<MySql>) {
+        self.restrict_entity_sql(query);
+        self.restrict_draft_owner_sql(query, "e.created_by");
+    }
+
     fn restrict_draft_owner_sql(&self, query: &mut QueryBuilder<MySql>, user_column: &'static str) {
         query
             .push(" AND (e.type<>")

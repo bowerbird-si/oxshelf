@@ -27,7 +27,7 @@ pub(super) async fn attachment(req: &mut ApiRequest<'_>, id: Option<u32>) -> Api
         let id = id.ok_or(DomainError::NotFound)?;
         let item = service.api_visible(&req.actor, id).await?;
         if req.method == Method::DELETE {
-            service.delete(&req.actor, id).await?;
+            service.api_delete(&req.actor, id).await?;
             return Ok(no_content());
         }
         let url = req

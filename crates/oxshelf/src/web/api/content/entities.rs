@@ -381,10 +381,10 @@ async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> Api
                         .iter()
                         .map(|row| {
                             let mut summary = common(&row.entity);
-                            if let Some(fields) = summary.as_object_mut() {
-                                fields.remove("type");
-                            }
                             summary["description"] = json!(row.data.description);
+                            summary["image_id"] = json!(row.data.image_id);
+                            summary["default_template_id"] = json!(row.data.default_template_id);
+                            summary["sort_rule_id"] = json!(row.data.sort_rule_id);
                             summary
                         })
                         .collect::<Vec<_>>()

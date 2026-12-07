@@ -694,6 +694,27 @@ impl Repository {
             .ok_or(DomainError::NotFound)
     }
 
+    pub(crate) async fn visible_api_media_page_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        id: u64,
+    ) -> DomainResult<Entity> {
+        let entities = self.prefix.table("entities");
+        let pages = self.prefix.table("entity_page_data");
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT e.* FROM {entities} e JOIN {pages} p ON p.page_id=e.id \
+             WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
+        ));
+        query.push_bind(id);
+        PermissionApplicator::new(self, actor).restrict_api_media_page_sql(&mut query);
+        query
+            .build_query_as()
+            .fetch_optional(db)
+            .await?
+            .ok_or(DomainError::NotFound)
+    }
+
     async fn visible_select(
         &self,
         actor: &UserContext,

@@ -215,7 +215,19 @@ impl<'a> AttachmentService<'a> {
         actor.require(Permission::AttachmentCreateAll)?;
         self.page(actor, page, true).await?;
         let (name, ext, path) = self.store(input).await?;
-        match self.insert(actor, page, &name, &path, &ext, false).await {
+        match self
+            .insert_with_visibility(
+                actor,
+                page,
+                &name,
+                NewAttachment::File {
+                    path: &path,
+                    extension: &ext,
+                },
+                false,
+            )
+            .await
+        {
             Ok(record) => Ok(record),
             Err(error) => {
                 self.cleanup_file(&path).await;
@@ -235,19 +247,28 @@ impl<'a> AttachmentService<'a> {
         actor.require(Permission::AttachmentCreateAll)?;
         self.page(actor, page, true).await?;
         let link = safe_link(link)?;
-        self.insert(actor, page, name_field(name)?, link.as_str(), "", true)
-            .await
+        self.insert_with_visibility(
+            actor,
+            page,
+            name_field(name)?,
+            NewAttachment::Link(link.as_str()),
+            false,
+        )
+        .await
     }
 
-    async fn insert(
+    async fn insert_with_visibility(
         &self,
         actor: &UserContext,
         page: u64,
         name: &str,
-        path: &str,
-        extension: &str,
-        external: bool,
+        content: NewAttachment<'_>,
+        api_scope: bool,
     ) -> DomainResult<Attachment> {
+        let (path, extension, external) = match content {
+            NewAttachment::Link(url) => (url, "", true),
+            NewAttachment::File { path, extension } => (path, extension, false),
+        };
         let mut tx = self.repo.pool.begin().await?;
         self.repo.lock_domain(&mut tx).await?;
         self.repo
@@ -264,7 +285,11 @@ impl<'a> AttachmentService<'a> {
         let order = order
             .checked_add(1)
             .ok_or(DomainError::Invalid("too many attachments on this page"))?;
-        self.page_on(&mut tx, actor, page, true).await?;
+        if api_scope {
+            self.api_page_on(&mut tx, actor, page, true).await?;
+        } else {
+            self.page_on(&mut tx, actor, page, true).await?;
+        }
         let result = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,`order`,created_at,updated_at)
              VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
@@ -420,8 +445,29 @@ impl<'a> AttachmentService<'a> {
     pub async fn api_visible(&self, actor: &UserContext, id: u32) -> DomainResult<Attachment> {
         let mut db = self.repo.pool.acquire().await?;
         let row = self.row(&mut db, id, false).await?;
-        self.page_on(&mut db, actor, row.uploaded_to, false).await?;
+        self.api_page_on(&mut db, actor, row.uploaded_to, false).await?;
         Ok(row)
+    }
+
+    /// Deletes an attachment via the REST API using page-level visibility and delete permissions.
+    pub async fn api_delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let row = self.row(&mut tx, id, true).await?;
+        self.api_page_on(&mut tx, actor, row.uploaded_to, false).await?;
+        if !self.can_delete(actor, &row) {
+            return Err(DomainError::Forbidden);
+        }
+        let table = self.repo.prefix.table("attachments");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if !row.external {
+            self.cleanup_file(&row.path).await;
+        }
+        Ok(())
     }
 
     /// Opens the already authorized attachment representation. External URLs are never fetched.
@@ -442,15 +488,31 @@ impl<'a> AttachmentService<'a> {
         upload: Option<AttachmentUpload>,
     ) -> DomainResult<Attachment> {
         actor.require(Permission::AttachmentCreateAll)?;
-        self.page(actor, page, true).await?;
+        let mut db = self.repo.pool.acquire().await?;
+        self.api_page_on(&mut db, actor, page, true).await?;
+        drop(db);
         let name = name_field(name)?;
         if let Some(link) = link {
             safe_link(link)?;
-            return self.insert(actor, page, name, link.trim(), "", true).await;
+            return self
+                .insert_with_visibility(actor, page, name, NewAttachment::Link(link.trim()), true)
+                .await;
         }
         let upload = upload.ok_or(DomainError::Invalid("attachment file is required"))?;
         let (_, ext, path) = self.store(upload).await?;
-        match self.insert(actor, page, name, &path, &ext, false).await {
+        match self
+            .insert_with_visibility(
+                actor,
+                page,
+                name,
+                NewAttachment::File {
+                    path: &path,
+                    extension: &ext,
+                },
+                true,
+            )
+            .await
+        {
             Ok(row) => Ok(row),
             Err(error) => {
                 self.cleanup_file(&path).await;
@@ -477,13 +539,13 @@ impl<'a> AttachmentService<'a> {
         let mut tx = self.repo.pool.begin().await?;
         self.repo.lock_domain(&mut tx).await?;
         let row = self.row(&mut tx, id, true).await?;
-        self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
+        self.api_page_on(&mut tx, actor, row.uploaded_to, true).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
         let page = page.unwrap_or(row.uploaded_to);
         if page != row.uploaded_to {
-            self.page_on(&mut tx, actor, page, true).await?;
+            self.api_page_on(&mut tx, actor, page, true).await?;
         }
         let stored = match upload.filter(|_| link.is_none()) {
             Some(upload) => Some(self.store(upload).await?),
@@ -545,6 +607,21 @@ impl<'a> AttachmentService<'a> {
         Ok(())
     }
 
+    async fn api_page_on(
+        &self,
+        db: &mut MySqlConnection,
+        actor: &UserContext,
+        id: u64,
+        update: bool,
+    ) -> DomainResult<()> {
+        let page = self.repo.visible_api_media_page_on(db, actor, id).await?;
+        let access = PermissionApplicator::new(self.repo, actor);
+        if update {
+            access.require(db, &page, Permission::Update).await?;
+        }
+        Ok(())
+    }
+
     async fn store(&self, input: AttachmentUpload) -> DomainResult<(String, String, String)> {
         let name = name_field(&input.name)?.to_owned();
         let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
@@ -582,6 +659,11 @@ impl<'a> AttachmentService<'a> {
     }
 }
 
+enum NewAttachment<'a> {
+    Link(&'a str),
+    File { path: &'a str, extension: &'a str },
+}
+
 fn name_field(value: &str) -> DomainResult<&str> {
     let value = value.trim();
     if value.is_empty()
@@ -601,9 +683,17 @@ fn safe_link(value: &str) -> DomainResult<String> {
         || value.len() > 2000
         || value.contains('\\')
         || value.chars().any(char::is_control)
-        || clean.starts_with("//")
+        || clean.starts_with("///")
     {
         return Err(invalid);
+    }
+    if clean.starts_with("//") {
+        let url = Url::parse(&format!("https:{clean}"))
+            .map_err(|_| DomainError::Invalid("invalid attachment link"))?;
+        if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid);
+        }
+        return Ok(url.into());
     }
     let Some((scheme, _)) = clean.split_once(':') else {
         return Ok(clean.to_owned());
@@ -636,11 +726,16 @@ mod tests {
             "file:///etc/hosts",
             "javas\tcript:bad",
             "https:\\evil.test",
-            "//example.test",
+            "///example.test/manual.pdf",
+            "//user@evil.test/manual.pdf",
             "https://user@evil.test",
         ] {
             assert!(safe_link(url).is_err(), "{url:?}");
         }
         assert!(safe_link("https://example.test/a?b=c#d").is_ok());
+        assert_eq!(
+            safe_link("//example.test/manual.pdf").ok().as_deref(),
+            Some("https://example.test/manual.pdf")
+        );
     }
 }
