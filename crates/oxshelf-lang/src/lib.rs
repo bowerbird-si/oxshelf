@@ -6,6 +6,9 @@ use oxblade::engine::RenderBudget;
 use oxblade::translate::{JsonTranslator, TranslationLine, Translator as BladeTranslator};
 use std::path::Path;
 
+mod locale;
+pub use locale::LocaleManager;
+
 /// The number passed to a plural choice.
 pub use oxblade::translate::Number;
 

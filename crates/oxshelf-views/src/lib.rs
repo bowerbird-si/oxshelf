@@ -18,7 +18,7 @@ use oxblade::{
     span::FileId,
     value::{Value, ValueMap},
 };
-use oxshelf_lang::Catalogs;
+use oxshelf_lang::{Catalogs, LocaleManager};
 use serde_json::{Map, Value as Json};
 use std::{
     collections::BTreeMap,
@@ -179,7 +179,8 @@ impl From<oxblade::error::Error> for ViewError {
 pub struct ViewEngine {
     environment: Environment<ConfinedLoader>,
     roots: Vec<PathBuf>,
-    editor_strings: Json,
+    english_editor: Map<String, Json>,
+    editors: BTreeMap<&'static str, Map<String, Json>>,
     language_options: Json,
 }
 
@@ -187,6 +188,31 @@ fn values(fields: &Map<String, Json>) -> ValueMap<'_> {
     fields
         .iter()
         .map(|(key, value)| (key.clone(), Value::Json(value)))
+        .collect()
+}
+
+fn read_editor(root: &Path, locale: &str) -> io::Result<Option<Map<String, Json>>> {
+    let relative = format!("{locale}/editor.json");
+    match files::confined_file(root, &relative) {
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file))
+            .map(Some)
+            .map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn editor_translations(english: &Map<String, Json>, local: Option<&Map<String, Json>>) -> Map<String, Json> {
+    english
+        .iter()
+        .filter_map(|(key, phrase)| {
+            let phrase = phrase.as_str()?;
+            let translation = local
+                .and_then(|catalog| catalog.get(key))
+                .and_then(Json::as_str)
+                .unwrap_or(phrase);
+            Some((phrase.to_owned(), Json::String(translation.to_owned())))
+        })
         .collect()
 }
 
@@ -216,15 +242,31 @@ impl ViewEngine {
         }
         let loader = ConfinedLoader { roots: roots.clone() };
         let icons = IconRegistry::new(root.join("resources/icons"), theme_dir("icons").as_deref())?;
-        let editor_strings =
-            serde_json::from_slice(&fs::read(root.join("lang/en/editor.json"))?).map_err(io::Error::other)?;
+        let lang = root.join("lang");
+        let theme_lang = theme_dir("lang");
+        let english_editor = read_editor(&lang, "en")?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing English editor catalog"))?;
+        let mut editors = BTreeMap::new();
+        for &(locale, _) in LocaleManager::locale_map() {
+            let mut messages = if locale == "en" {
+                english_editor.clone()
+            } else {
+                read_editor(&lang, locale)?.unwrap_or_default()
+            };
+            if let Some(theme_lang) = &theme_lang
+                && let Some(overrides) = read_editor(theme_lang, locale)?
+            {
+                messages.extend(overrides);
+            }
+            editors.insert(locale, messages);
+        }
         let language_settings: Json = serde_json::from_slice(&fs::read(root.join("lang/en/settings.json"))?)
             .map_err(io::Error::other)?;
         let language_options = language_settings
             .get("language_select")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({"en":"English"}));
-        let catalogs = Catalogs::load(root.join("lang"), theme_dir("lang").as_deref(), "en")?;
+        let catalogs = Catalogs::load(&lang, theme_lang.as_deref(), "en")?;
         let builder = Environment::builder(loader)
             .options(Options {
                 limits: Limits {
@@ -240,7 +282,8 @@ impl ViewEngine {
         Ok(Self {
             environment: helpers::register(builder, icons)?.build(),
             roots,
-            editor_strings,
+            english_editor,
+            editors,
             language_options,
         })
     }
@@ -262,7 +305,11 @@ impl ViewEngine {
         } else {
             req.locale.as_str()
         };
-        let locale_data = serde_json::json!({ "app_locale": locale, "html_lang": constants::html_language(locale), "html_direction": if matches!(locale, "ar" | "fa" | "he") { "rtl" } else { "ltr" } });
+        let translations = Json::Object(editor_translations(
+            &self.english_editor,
+            self.editors.get(locale),
+        ));
+        let locale_data = serde_json::json!({ "app_locale": locale, "html_lang": constants::html_language(locale), "html_direction": if LocaleManager::is_rtl(locale) { "rtl" } else { "ltr" } });
         let mut user = req.user.as_ref().map(values).unwrap_or_default();
         user.insert("is_guest".into(), Value::Bool(req.user.is_none()));
         user.entry("has_app_access".into()).or_insert_with(|| {
@@ -334,7 +381,7 @@ impl ViewEngine {
         let mut metadata = ValueMap::new();
         metadata.insert("csp_nonce".into(), Value::string(req.csp_nonce.as_str()));
         metadata.insert("locale".into(), Value::Json(&locale_data));
-        metadata.insert("editor_strings".into(), Value::Json(&self.editor_strings));
+        metadata.insert("editor_translations".into(), Value::Json(&translations));
         metadata.insert("language_options".into(), Value::Json(&self.language_options));
         Ok(self
             .environment

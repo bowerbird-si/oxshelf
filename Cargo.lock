@@ -2225,9 +2225,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-format-core"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8145eb9d1251d90abb70a8b78acc6f114e96a506a568344bfe4affd6bd34b67c"
+checksum = "5a1609d5c0bb6e51ae995b886abf790f5644099af908aa3f720d852a50b01c05"
 dependencies = [
  "comrak",
  "getrandom 0.4.3",
@@ -3105,6 +3105,7 @@ name = "oxshelf-lang"
 version = "0.1.0"
 dependencies = [
  "oxblade",
+ "regex",
  "tempfile",
 ]
 

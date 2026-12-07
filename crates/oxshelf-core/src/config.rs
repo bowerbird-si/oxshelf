@@ -1,7 +1,12 @@
 //! BookStack environment mapping without changing the process environment.
 
 use sqlx::{Connection, MySqlConnection, mysql::MySqlConnectOptions};
-use std::{collections::BTreeMap, fmt, path::Path};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use url::Url;
 
 use crate::schema::{InvalidPrefix, TablePrefix};
@@ -53,6 +58,84 @@ impl StorageMode {
     }
 }
 
+/// Paper size for PDF export.
+///
+/// ```
+/// use oxshelf_core::config::{ExportPageSize, OxShelfConfig};
+/// let config = OxShelfConfig::from_pairs([("EXPORT_PAGE_SIZE", "letter")])?;
+/// assert_eq!(config.export_page_size(), ExportPageSize::Letter);
+/// # Ok::<(), oxshelf_core::config::ConfigError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportPageSize {
+    /// ISO A4, the BookStack default.
+    #[default]
+    A4,
+    /// US Letter.
+    Letter,
+}
+
+/// A PDF converter command parsed for direct execution, not shell evaluation.
+///
+/// ```
+/// use oxshelf_core::config::OxShelfConfig;
+/// let config = OxShelfConfig::from_pairs([("EXPORT_PDF_COMMAND", "pdf {input_html_path} {output_pdf_path}")])?;
+/// assert_eq!(config.export_pdf_command().map(|cmd| cmd.executable()), Some("pdf"));
+/// # Ok::<(), oxshelf_core::config::ConfigError>(())
+/// ```
+pub struct ExportPdfCommand {
+    executable: String,
+    args: Vec<String>,
+}
+
+impl ExportPdfCommand {
+    /// Program name or path passed directly to the process API.
+    pub fn executable(&self) -> &str {
+        &self.executable
+    }
+
+    /// Literal arguments, with any path placeholders still intact.
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    fn parse(value: Option<&str>) -> Result<Option<Self>, ConfigError> {
+        let Some(command) = enabled_setting(value.map(|value| value.trim_matches([' ', '\t']))) else {
+            return Ok(None);
+        };
+        let invalid = ConfigError::Invalid("EXPORT_PDF_COMMAND");
+        // Like Sendmail, accept space/tab separation but no quoting or shell syntax.
+        // Curly braces remain literal for the renderer's input/output placeholders.
+        if command.chars().any(|ch| ch.is_control() && ch != '\t')
+            || command.contains([';', '&', '|', '<', '>', '`', '$', '(', ')', '\'', '"', '\\'])
+        {
+            return Err(invalid);
+        }
+        let mut words = command.split_ascii_whitespace();
+        let executable = words
+            .next()
+            .filter(|word| !word.starts_with('-'))
+            .ok_or(invalid)?;
+        Ok(Some(Self {
+            executable: executable.to_owned(),
+            args: words.map(str::to_owned).collect(),
+        }))
+    }
+}
+
+fn enabled_setting(value: Option<&str>) -> Option<&str> {
+    value.filter(|word| !matches!(word.to_ascii_lowercase().as_str(), "" | "0" | "false" | "(false)"))
+}
+
+fn bool_setting(value: Option<&str>, key: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match value.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        None => Ok(default),
+        Some("false" | "(false)" | "0") => Ok(false),
+        Some("true" | "(true)" | "1") => Ok(true),
+        _ => Err(ConfigError::Invalid(key)),
+    }
+}
+
 const DEFAULT_SESSION_COOKIE_NAME: &str = "oxshelf_session";
 
 /// Parsed OxShelf configuration. Debug output redacts environment settings.
@@ -82,6 +165,10 @@ pub struct OxShelfConfig {
     api_requests_per_min: u32,
     ip_address_precision: u8,
     allow_internal_ssr: bool,
+    export_pdf_command: Option<ExportPdfCommand>,
+    export_pdf_command_timeout: Duration,
+    allow_untrusted_server_fetching: bool,
+    auto_lang_public: bool,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -186,14 +273,22 @@ impl OxShelfConfig {
                 .map(|value| value.clamp(0, 4) as u8)
                 .map_err(|_| ConfigError::Invalid("IP_ADDRESS_PRECISION"))
         })?;
-        let allow_internal_ssr = match get("OXSHELF_ALLOW_INTERNAL_SSR")
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            None | Some("false" | "(false)" | "0") => false,
-            Some("true" | "(true)" | "1") => true,
-            _ => return Err(ConfigError::Invalid("OXSHELF_ALLOW_INTERNAL_SSR")),
-        };
+        let allow_internal_ssr = bool_setting(
+            get("OXSHELF_ALLOW_INTERNAL_SSR"),
+            "OXSHELF_ALLOW_INTERNAL_SSR",
+            false,
+        )?;
+        let export_pdf_command = ExportPdfCommand::parse(get("EXPORT_PDF_COMMAND"))?;
+        let timeout = number("EXPORT_PDF_COMMAND_TIMEOUT", 15)?;
+        if !(1..=600).contains(&timeout) {
+            return Err(ConfigError::Invalid("EXPORT_PDF_COMMAND_TIMEOUT"));
+        }
+        let allow_untrusted_server_fetching = bool_setting(
+            get("ALLOW_UNTRUSTED_SERVER_FETCHING"),
+            "ALLOW_UNTRUSTED_SERVER_FETCHING",
+            false,
+        )?;
+        let auto_lang_public = bool_setting(get("APP_AUTO_LANG_PUBLIC"), "APP_AUTO_LANG_PUBLIC", true)?;
         if get("ALLOWED_SSR_HOSTS").is_some_and(|value| value.chars().any(char::is_control)) {
             return Err(ConfigError::Invalid("ALLOWED_SSR_HOSTS"));
         }
@@ -205,6 +300,10 @@ impl OxShelfConfig {
             api_requests_per_min,
             ip_address_precision,
             allow_internal_ssr,
+            export_pdf_command,
+            export_pdf_command_timeout: Duration::from_secs(u64::from(timeout)),
+            allow_untrusted_server_fetching,
+            auto_lang_public,
             iframe_sources: iframe_sources(get("ALLOWED_IFRAME_SOURCES")),
             values,
             app_url,
@@ -270,6 +369,52 @@ impl OxShelfConfig {
     /// Whether operators have explicitly enabled requests to internal hosts.
     pub fn allow_internal_ssr(&self) -> bool {
         self.allow_internal_ssr
+    }
+
+    /// PDF paper size. Only the exact value `letter` switches from A4.
+    pub fn export_page_size(&self) -> ExportPageSize {
+        match self.get("EXPORT_PAGE_SIZE") {
+            Some("letter") => ExportPageSize::Letter,
+            _ => ExportPageSize::A4,
+        }
+    }
+
+    /// Validated external PDF command, if enabled.
+    pub fn export_pdf_command(&self) -> Option<&ExportPdfCommand> {
+        self.export_pdf_command.as_ref()
+    }
+
+    /// External PDF command deadline, validated to 1–600 seconds (default 15).
+    pub fn export_pdf_command_timeout(&self) -> Duration {
+        self.export_pdf_command_timeout
+    }
+
+    /// Locates the configured wkhtmltopdf command, preferring a project-root file.
+    /// The caller must enforce the untrusted-fetching gate before using this engine.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("WKHTMLTOPDF", "/usr/bin/wkhtmltopdf")])?;
+    /// let root = tempfile::tempdir()?;
+    /// assert_eq!(config.wkhtmltopdf_binary(root.path()).as_deref(), Some(std::path::Path::new("/usr/bin/wkhtmltopdf")));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn wkhtmltopdf_binary(&self, root: &Path) -> Option<PathBuf> {
+        let bundled = root.join("wkhtmltopdf");
+        if bundled.is_file() {
+            Some(bundled)
+        } else {
+            enabled_setting(self.get("WKHTMLTOPDF").map(str::trim)).map(PathBuf::from)
+        }
+    }
+
+    /// Whether PDF export permits server-side fetching of untrusted assets.
+    pub fn allow_untrusted_server_fetching(&self) -> bool {
+        self.allow_untrusted_server_fetching
+    }
+
+    /// Whether guest locale negotiation is enabled (default true).
+    pub fn auto_lang_public(&self) -> bool {
+        self.auto_lang_public
     }
 
     /// Returns validated sources from the space-separated `ALLOWED_IFRAME_SOURCES` setting.
@@ -500,6 +645,100 @@ fn database_host(value: &str) -> Result<(&str, Option<&str>), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_defaults_and_disabled_settings() -> Result<(), ConfigError> {
+        for value in ["", "false", "(FALSE)", "0"] {
+            let config =
+                OxShelfConfig::from_pairs([("EXPORT_PDF_COMMAND", value), ("EXPORT_PAGE_SIZE", "unknown")])?;
+            assert_eq!(config.export_page_size(), ExportPageSize::A4);
+            assert_eq!(config.export_pdf_command_timeout(), Duration::from_secs(15));
+            assert!(config.export_pdf_command().is_none());
+            assert!(!config.allow_untrusted_server_fetching());
+            assert!(config.auto_lang_public());
+        }
+        let no_settings = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        assert!(no_settings.export_pdf_command().is_none());
+        assert_eq!(no_settings.export_page_size(), ExportPageSize::A4);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_pdf_argv_and_validated_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let config = OxShelfConfig::from_pairs([
+            ("EXPORT_PAGE_SIZE", "letter"),
+            (
+                "EXPORT_PDF_COMMAND",
+                " /opt/pdf\t--input={input_html_path} {output_pdf_path} ",
+            ),
+            ("EXPORT_PDF_COMMAND_TIMEOUT", "600"),
+            ("ALLOW_UNTRUSTED_SERVER_FETCHING", "(true)"),
+            ("APP_AUTO_LANG_PUBLIC", "false"),
+        ])?;
+        let command = config.export_pdf_command().ok_or("command missing")?;
+        assert_eq!(command.executable(), "/opt/pdf");
+        assert_eq!(command.args(), ["--input={input_html_path}", "{output_pdf_path}"]);
+        assert_eq!(config.export_page_size(), ExportPageSize::Letter);
+        assert_eq!(config.export_pdf_command_timeout(), Duration::from_secs(600));
+        assert!(config.allow_untrusted_server_fetching());
+        assert!(!config.auto_lang_public());
+        assert_eq!(
+            OxShelfConfig::from_pairs([("EXPORT_PDF_COMMAND_TIMEOUT", "1")])?.export_pdf_command_timeout(),
+            Duration::from_secs(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_export_settings() {
+        for (key, values) in [
+            ("EXPORT_PDF_COMMAND_TIMEOUT", &["0", "-1", "601", "15s"][..]),
+            ("ALLOW_UNTRUSTED_SERVER_FETCHING", &["yes", "nope"]),
+            ("APP_AUTO_LANG_PUBLIC", &["2"]),
+            (
+                "EXPORT_PDF_COMMAND",
+                &[
+                    "-pdf",
+                    "pdf\0 arg",
+                    "pdf\n",
+                    "pdf 'quoted'",
+                    "pdf | other",
+                    "pdf && other",
+                    "pdf; other",
+                    "pdf > file",
+                    "pdf `other`",
+                    "pdf $(other)",
+                ],
+            ),
+        ] {
+            for value in values {
+                assert!(
+                    matches!(
+                        OxShelfConfig::from_pairs([(key, *value)]),
+                        Err(ConfigError::Invalid(named)) if named == key
+                    ),
+                    "{key} accepted {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wkhtmltopdf_bundle_precedes_environment_path() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let config = OxShelfConfig::from_pairs([("WKHTMLTOPDF", "/opt/pdf")])?;
+        assert_eq!(config.wkhtmltopdf_binary(root.path()), Some("/opt/pdf".into()));
+        for value in ["", "false", "(FALSE)", "0"] {
+            let disabled = OxShelfConfig::from_pairs([("WKHTMLTOPDF", value)])?;
+            assert_eq!(disabled.wkhtmltopdf_binary(root.path()), None);
+        }
+        let bundled = root.path().join("wkhtmltopdf");
+        std::fs::write(&bundled, b"fixture")?;
+        assert_eq!(config.wkhtmltopdf_binary(root.path()), Some(bundled.clone()));
+        let disabled = OxShelfConfig::from_pairs([("WKHTMLTOPDF", "false")])?;
+        assert_eq!(disabled.wkhtmltopdf_binary(root.path()), Some(bundled));
+        Ok(())
+    }
 
     #[test]
     fn debug_redacts_environment() -> Result<(), ConfigError> {

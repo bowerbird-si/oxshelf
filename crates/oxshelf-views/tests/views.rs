@@ -707,3 +707,49 @@ fn editor_help_uses_stock_shortcuts_and_mounted_license_links() -> Result<(), ox
     }
     Ok(())
 }
+
+#[test]
+fn editor_translations_use_english_phrases_and_current_request_catalog()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_views::RenderRequestContext;
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let theme = tempfile::tempdir()?;
+    fs::create_dir_all(theme.path().join("lang/es_AR"))?;
+    fs::write(
+        theme.path().join("lang/es_AR/editor.json"),
+        r#"{"save":"Guardar tema","general":null,"close":"","theme_only":"Only in the theme"}"#,
+    )?;
+    let engine = ViewEngine::new(root(), Some(theme.path()))?;
+    let render_map = |locale: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let request = RenderRequestContext {
+            locale: locale.into(),
+            csp_nonce: "local-nonce".into(),
+            ..Default::default()
+        };
+        let html = engine.render("form.editor-translations", json!({}), &request)?;
+        assert!(html.contains(r#"nonce="local-nonce""#));
+        let (_, script) = html
+            .split_once("window.editor_translations = ")
+            .ok_or("missing editor map")?;
+        let (encoded, _) = script.rsplit_once(';').ok_or("unterminated assignment")?;
+        Ok(serde_json::from_str(encoded)?)
+    };
+
+    let de = render_map("de")?;
+    assert_eq!(de["Save"], "Speichern");
+    assert_eq!(de["None"], "Keine", "later duplicate English phrase wins");
+    assert!(de.get("save").is_none());
+    let es = render_map("es_AR")?;
+    assert_eq!(es["Save"], "Guardar tema");
+    assert_eq!(
+        es["General"], "General",
+        "fallback goes straight to English, not es"
+    );
+    assert_eq!(es["Close"], "");
+    assert!(es.get("theme_only").is_none());
+    assert_eq!(render_map("fr")?["Save"], "Sauvegarder");
+    assert_eq!(render_map("en")?["Save"], "Save");
+    Ok(())
+}
