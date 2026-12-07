@@ -104,6 +104,58 @@ fn parse_unexpired_payload(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     Some(bytes.split_off(10))
 }
 
+/// Atomically moves `path` to a unique claim file in the same directory, reads it and removes it.
+///
+/// Only one caller (across threads and processes) can rename a given directory entry, so the
+/// claimant owns the bytes exclusively. A symlink planted at `path` is refused, never followed.
+fn claim_and_read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    reject_symlink(path)?;
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let seq = PULL_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let claimed = parent.join(format!(".pull-{}-{seq}.tmp", std::process::id()));
+    match fs::rename(path, &claimed) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let read_result = match fs::symlink_metadata(&claimed) {
+        Ok(meta) if meta.file_type().is_file() => fs::read(&claimed),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing non-regular cache entry",
+        )),
+        Err(err) => Err(err),
+    };
+    let _ = fs::remove_file(&claimed);
+    read_result.map(Some)
+}
+
+/// Replaces an entry already observed as expired with `ours`, without ever deleting a fresh entry.
+///
+/// The expired entry is claimed by renaming it away rather than unlinking `path` blindly: another
+/// process may have replaced it with a fresh entry after the expiry check. When the claimed bytes
+/// turn out to be unexpired, they are restored and this caller loses the race.
+fn replace_expired_entry(path: &Path, dir: &Path, ours: tempfile::NamedTempFile) -> io::Result<bool> {
+    if let Some(claimed) = claim_and_read(path)?
+        && parse_unexpired_payload(claimed.clone()).is_some()
+    {
+        let mut restore = tempfile::NamedTempFile::new_in(dir)?;
+        restore.write_all(&claimed)?;
+        return match restore.persist_noclobber(path) {
+            Ok(_) => Ok(false),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err.error),
+        };
+    }
+    match ours.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.error),
+    }
+}
+
 fn read_unexpired_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     reject_symlink(path)?;
     let Some(bytes) = optional(fs::read(path))? else {
@@ -127,20 +179,9 @@ impl CacheStore for FileCache {
             .lock()
             .map_err(|_| io::Error::other("cache lock poisoned"))?;
         let path = self.path(key);
-        reject_symlink(&path)?;
-        let Some(parent) = path.parent() else {
+        let Some(bytes) = claim_and_read(&path)? else {
             return Ok(None);
         };
-        let seq = PULL_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let claimed = parent.join(format!(".pull-{}-{seq}.tmp", std::process::id()));
-        match fs::rename(&path, &claimed) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        }
-        let read_result = fs::read(&claimed);
-        let _ = fs::remove_file(&claimed);
-        let bytes = read_result?;
         Ok(parse_unexpired_payload(bytes))
     }
 
@@ -159,7 +200,12 @@ impl CacheStore for FileCache {
             .ok_or_else(|| io::Error::other("missing parent directory"))?;
         fs::create_dir_all(dir)?;
 
-        let expiry = unix_seconds().saturating_add(ttl.as_secs().max(1)).min(FOREVER);
+        // Round sub-second TTLs up so the entry lives at least `ttl` (replay caches rely on it).
+        let ttl_secs = ttl
+            .as_secs()
+            .saturating_add(u64::from(ttl.subsec_nanos() > 0))
+            .max(1);
+        let expiry = unix_seconds().saturating_add(ttl_secs).min(FOREVER);
         let header = format!("{expiry:010}");
         let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
         temporary.write_all(header.as_bytes())?;
@@ -171,13 +217,7 @@ impl CacheStore for FileCache {
                 if read_unexpired_file(&path)?.is_some() {
                     return Ok(false);
                 }
-                reject_symlink(&path)?;
-                let _ = optional(fs::remove_file(&path))?;
-                match err.file.persist_noclobber(&path) {
-                    Ok(_) => Ok(true),
-                    Err(err2) if err2.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                    Err(err2) => Err(err2.error),
-                }
+                replace_expired_entry(&path, dir, err.file)
             }
             Err(err) => Err(err.error),
         }
@@ -704,6 +744,52 @@ mod tests {
             }
         }
         assert_eq!(pull_wins, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn add_never_deletes_a_fresh_entry_written_after_the_expiry_check() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = FileCache::new(dir.path());
+        let path = cache.path("replay:raced");
+        let parent = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+        fs::create_dir_all(parent)?;
+
+        // Another process won the race after we saw an expired entry: its fresh entry must survive.
+        let fresh = format!("{:010}winner", unix_seconds() + 600);
+        fs::write(&path, &fresh)?;
+        let mut ours = tempfile::NamedTempFile::new_in(parent)?;
+        ours.write_all(format!("{:010}loser", unix_seconds() + 600).as_bytes())?;
+        assert!(!replace_expired_entry(&path, parent, ours)?);
+        assert_eq!(fs::read(&path)?, fresh.as_bytes());
+
+        // A genuinely expired entry is replaced, and exactly once.
+        fs::write(&path, b"0000000001old")?;
+        let mut ours = tempfile::NamedTempFile::new_in(parent)?;
+        ours.write_all(format!("{:010}new", unix_seconds() + 600).as_bytes())?;
+        assert!(replace_expired_entry(&path, parent, ours)?);
+        assert_eq!(cache.get("replay:raced")?.as_deref(), Some(b"new".as_slice()));
+
+        // No claim files are left behind.
+        let leftovers = fs::read_dir(parent)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".pull-"))
+            .count();
+        assert_eq!(leftovers, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn add_rounds_sub_second_ttls_up() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = FileCache::new(dir.path());
+        let before = unix_seconds();
+        assert!(cache.add("ttl:sub", b"v", Duration::from_millis(1500))?);
+        let bytes = fs::read(cache.path("ttl:sub"))?;
+        let header = std::str::from_utf8(bytes.get(..10).ok_or_else(|| io::Error::other("short"))?)
+            .map_err(io::Error::other)?;
+        let expiry: u64 = header.parse().map_err(io::Error::other)?;
+        assert!(expiry >= before + 2, "1.5 s TTL must not be truncated to 1 s");
         Ok(())
     }
 }
