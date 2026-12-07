@@ -716,6 +716,14 @@ fn editor_translations_use_english_phrases_and_current_request_catalog()
     use std::fs;
 
     let theme = tempfile::tempdir()?;
+    for (locale, phrase) in [("en", "Insert callout"), ("fr", "Insérer un encadré")] {
+        let dir = theme.path().join("lang").join(locale);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("editor.json"),
+            json!({"insert_callout":phrase}).to_string(),
+        )?;
+    }
     fs::create_dir_all(theme.path().join("lang/es_AR"))?;
     fs::write(
         theme.path().join("lang/es_AR/editor.json"),
@@ -749,7 +757,12 @@ fn editor_translations_use_english_phrases_and_current_request_catalog()
     );
     assert_eq!(es["Close"], "");
     assert!(es.get("theme_only").is_none());
-    assert_eq!(render_map("fr")?["Save"], "Sauvegarder");
-    assert_eq!(render_map("en")?["Save"], "Save");
+    assert_eq!(es["Insert callout"], "Insert callout");
+    let fr = render_map("fr")?;
+    assert_eq!(fr["Save"], "Sauvegarder");
+    assert_eq!(fr["Insert callout"], "Insérer un encadré");
+    let en = render_map("en")?;
+    assert_eq!(en["Save"], "Save");
+    assert_eq!(en["Insert callout"], "Insert callout");
     Ok(())
 }

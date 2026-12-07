@@ -279,10 +279,13 @@ impl OxShelfConfig {
             false,
         )?;
         let export_pdf_command = ExportPdfCommand::parse(get("EXPORT_PDF_COMMAND"))?;
-        let timeout = number("EXPORT_PDF_COMMAND_TIMEOUT", 15)?;
-        if !(1..=600).contains(&timeout) {
-            return Err(ConfigError::Invalid("EXPORT_PDF_COMMAND_TIMEOUT"));
-        }
+        let timeout = get("EXPORT_PDF_COMMAND_TIMEOUT")
+            .unwrap_or("15")
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .ok_or(ConfigError::Invalid("EXPORT_PDF_COMMAND_TIMEOUT"))?;
         let allow_untrusted_server_fetching = bool_setting(
             get("ALLOW_UNTRUSTED_SERVER_FETCHING"),
             "ALLOW_UNTRUSTED_SERVER_FETCHING",
@@ -301,7 +304,7 @@ impl OxShelfConfig {
             ip_address_precision,
             allow_internal_ssr,
             export_pdf_command,
-            export_pdf_command_timeout: Duration::from_secs(u64::from(timeout)),
+            export_pdf_command_timeout: Duration::from_secs(timeout),
             allow_untrusted_server_fetching,
             auto_lang_public,
             iframe_sources: iframe_sources(get("ALLOWED_IFRAME_SOURCES")),
@@ -384,7 +387,7 @@ impl OxShelfConfig {
         self.export_pdf_command.as_ref()
     }
 
-    /// External PDF command deadline, validated to 1–600 seconds (default 15).
+    /// External PDF command deadline in positive whole seconds (default 15).
     pub fn export_pdf_command_timeout(&self) -> Duration {
         self.export_pdf_command_timeout
     }
@@ -671,7 +674,7 @@ mod tests {
                 "EXPORT_PDF_COMMAND",
                 " /opt/pdf\t--input={input_html_path} {output_pdf_path} ",
             ),
-            ("EXPORT_PDF_COMMAND_TIMEOUT", "600"),
+            ("EXPORT_PDF_COMMAND_TIMEOUT", "900"),
             ("ALLOW_UNTRUSTED_SERVER_FETCHING", "(true)"),
             ("APP_AUTO_LANG_PUBLIC", "false"),
         ])?;
@@ -679,7 +682,7 @@ mod tests {
         assert_eq!(command.executable(), "/opt/pdf");
         assert_eq!(command.args(), ["--input={input_html_path}", "{output_pdf_path}"]);
         assert_eq!(config.export_page_size(), ExportPageSize::Letter);
-        assert_eq!(config.export_pdf_command_timeout(), Duration::from_secs(600));
+        assert_eq!(config.export_pdf_command_timeout(), Duration::from_secs(900));
         assert!(config.allow_untrusted_server_fetching());
         assert!(!config.auto_lang_public());
         assert_eq!(
@@ -692,7 +695,7 @@ mod tests {
     #[test]
     fn rejects_invalid_export_settings() {
         for (key, values) in [
-            ("EXPORT_PDF_COMMAND_TIMEOUT", &["0", "-1", "601", "15s"][..]),
+            ("EXPORT_PDF_COMMAND_TIMEOUT", &["0", "-1", "15s"][..]),
             ("ALLOW_UNTRUSTED_SERVER_FETCHING", &["yes", "nope"]),
             ("APP_AUTO_LANG_PUBLIC", &["2"]),
             (

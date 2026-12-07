@@ -12,7 +12,7 @@ pub struct PreparedHtmlHead {
     marker: Option<String>,
 }
 
-/// Adds CSP nonces to scripts and styles without changing existing nonce attributes.
+/// Sets the request CSP nonce on scripts and styles, replacing any existing nonce.
 ///
 /// ```
 /// use oxshelf_core::theming::HtmlNonceApplicator;
@@ -26,14 +26,25 @@ impl HtmlNonceApplicator {
     /// Parses a head fragment and marks nonce insertion points on script and style tags.
     pub fn prepare(html: &str) -> PreparedHtmlHead {
         let doc = Document::fragment(html);
-        let targets = doc.select("script:not([nonce]), style:not([nonce])");
+        let root = doc.html_root();
+        let mut pending = vec![root];
+        let mut targets = Vec::new();
+        while let Some(node) = pending.pop() {
+            if node.has_name("script") || node.has_name("style") {
+                targets.push(node);
+            }
+            pending.extend(node.children_it(false));
+            // HTML5 keeps template contents in separate fragments, outside CSS selection.
+            if let Some(fragment) = node.element_ref().and_then(|element| element.template_contents) {
+                pending.push(doc.tree.get_unchecked(&fragment));
+            }
+        }
         if targets.is_empty() {
             return PreparedHtmlHead {
                 html: html.to_owned(),
                 marker: None,
             };
         }
-        let root = doc.html_root();
         // Compare with the serialized original, so a marker encoded as an HTML
         // character reference in the source cannot masquerade as an insertion.
         let normalized = root.inner_html();
@@ -41,7 +52,9 @@ impl HtmlNonceApplicator {
             .map(|index| format!("[CSP_NONCE_{index}]"))
             .find(|marker| !normalized.contains(marker.as_str()));
         if let Some(marker) = &marker {
-            targets.set_attr("nonce", marker);
+            for target in targets {
+                target.set_attr("nonce", marker);
+            }
         }
         PreparedHtmlHead {
             html: root.inner_html().to_string(),
@@ -146,25 +159,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nonce_keeps_raw_text_existing_nonces_and_attribute_values_intact() {
+    fn nonce_keeps_raw_text_and_unrelated_attribute_values_intact() {
         let html = r#"<!-- <style>fake</style> --><script data-test="x > y">if (x < 3) x = "<style>";</script>
-<style>.a::before{content:"<script>"}</style><SCRIPT NONCE="keep">ok</SCRIPT>
-<script nonce="[CSP_NONCE_0]">[CSP_NONCE_0]</script>"#;
+<style>.a::before{content:"<script>"}</style>
+<script>[CSP_NONCE_0]</script>"#;
         let prepared = HtmlNonceApplicator::prepare(html);
         let result = HtmlNonceApplicator::apply(&prepared, r#"safe"&<"#);
         let doc = Document::fragment(result.as_str());
-        assert_eq!(doc.select(r#"[nonce='safe"&<']"#).length(), 2);
+        assert_eq!(doc.select(r#"[nonce='safe"&<']"#).length(), 3);
         assert!(result.contains(r#"if (x < 3) x = "<style>";"#));
         assert!(result.contains(r#".a::before{content:"<script>"}"#));
         assert_eq!(
             doc.select("script[data-test]").attr("data-test").as_deref(),
             Some("x > y")
         );
-        assert!(result.contains(r#"nonce="keep""#));
-        assert!(result.contains(r#"nonce="[CSP_NONCE_0]">[CSP_NONCE_0]"#));
+        assert!(result.contains(">[CSP_NONCE_0]</script>"));
         assert!(result.contains("<!-- <style>fake</style> -->"));
         assert!(HtmlNonceApplicator::apply(&prepared, "second").contains(r#"nonce="second""#));
         assert_eq!(CustomHtmlHeadContentProvider::for_web("", &[], "nonce"), "");
+    }
+
+    #[test]
+    fn request_nonce_overwrites_empty_and_stale_nonces() {
+        let html = r#"<script nonce=""></script><SCRIPT NONCE="old"></SCRIPT>
+<style nonce=""></style><style nonce="old"></style>"#;
+        let prepared = HtmlNonceApplicator::prepare(html);
+        let result = HtmlNonceApplicator::apply(&prepared, "active");
+        let doc = Document::fragment(result.as_str());
+        for tag in ["script", "style"] {
+            assert_eq!(doc.select(tag).length(), 2);
+            assert_eq!(doc.select(&format!(r#"{tag}[nonce="active"]"#)).length(), 2);
+        }
+    }
+
+    #[test]
+    fn request_nonce_also_reaches_scripts_and_styles_in_templates() {
+        let html = r#"<template><script nonce="old"></script><template><style nonce=""></style></template></template>"#;
+        let prepared = HtmlNonceApplicator::prepare(html);
+        let result = HtmlNonceApplicator::apply(&prepared, "active");
+        assert_eq!(
+            result,
+            r#"<template><script nonce="active"></script><template><style nonce="active"></style></template></template>"#
+        );
     }
 
     #[test]

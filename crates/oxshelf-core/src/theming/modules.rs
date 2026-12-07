@@ -30,7 +30,7 @@ const MANIFEST: &str = "bookstack-module.json";
 pub struct ThemeModule {
     /// Display name declared in the manifest.
     pub name: String,
-    /// Optional manifest description, empty if absent.
+    /// Required manifest description, which may be empty.
     pub description: String,
     /// Manifest version, with the original optional `v` prefix.
     pub version: String,
@@ -80,7 +80,6 @@ pub enum ThemeModuleError {
 #[derive(Deserialize)]
 struct Manifest {
     name: String,
-    #[serde(default)]
     description: String,
     version: String,
 }
@@ -242,7 +241,7 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     type Result = std::result::Result<(), Box<dyn std::error::Error>>;
-    const VALID: &str = r#"{"name":"Theme test","version":"v1.2.3-beta"}"#;
+    const VALID: &str = r#"{"name":"Theme test","description":"","version":"v1.2.3-beta"}"#;
 
     #[test]
     fn discovery_and_head_merge_use_folder_order_not_manifest_order() -> Result {
@@ -305,7 +304,7 @@ mod tests {
             "{",
             r#"{"version":"1.0.0"}"#,
             r#"{"name":"Theme"}"#,
-            r#"{"name":1,"version":"1.0.0"}"#,
+            r#"{"name":1,"description":"","version":"1.0.0"}"#,
         ] {
             fs::write(&manifest, json)?;
             assert!(
@@ -314,8 +313,11 @@ mod tests {
         }
         for (json, field_name) in [
             (r#"["Test","", "1.0.0"]"#, "object"),
-            (r#"{"name":"","version":"1.0.0"}"#, "name"),
-            (r#"{"name":"Test","version":"latest"}"#, "version"),
+            (r#"{"name":"","description":"","version":"1.0.0"}"#, "name"),
+            (
+                r#"{"name":"Test","description":"","version":"latest"}"#,
+                "version",
+            ),
         ] {
             fs::write(&manifest, json)?;
             assert!(
@@ -325,6 +327,22 @@ mod tests {
         fs::write(&manifest, VALID)?;
         let loaded = ThemeModuleManager::load(root.path())?;
         assert_eq!(loaded[0].version, "v1.2.3-beta");
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_requires_a_description_but_accepts_an_empty_string() -> Result {
+        let path = Path::new(MANIFEST);
+        assert!(read_manifest(path, VALID)?.description.is_empty());
+        for json in [
+            r#"{"name":"Theme test","version":"v1.2.3-beta"}"#,
+            r#"{"name":"Theme test","description":null,"version":"v1.2.3-beta"}"#,
+        ] {
+            assert!(matches!(
+                read_manifest(path, json),
+                Err(ThemeModuleError::Json { .. })
+            ));
+        }
         Ok(())
     }
 

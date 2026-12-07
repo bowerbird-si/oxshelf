@@ -244,15 +244,20 @@ impl ViewEngine {
         let icons = IconRegistry::new(root.join("resources/icons"), theme_dir("icons").as_deref())?;
         let lang = root.join("lang");
         let theme_lang = theme_dir("lang");
-        let english_editor = read_editor(&lang, "en")?
+        let mut english_editor = read_editor(&lang, "en")?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing English editor catalog"))?;
+        if let Some(theme_lang) = &theme_lang
+            && let Some(overrides) = read_editor(theme_lang, "en")?
+        {
+            english_editor.extend(overrides);
+        }
         let mut editors = BTreeMap::new();
         for &(locale, _) in LocaleManager::locale_map() {
-            let mut messages = if locale == "en" {
-                english_editor.clone()
-            } else {
-                read_editor(&lang, locale)?.unwrap_or_default()
-            };
+            if locale == "en" {
+                // English is the phrase catalog and the fallback for every locale.
+                continue;
+            }
+            let mut messages = read_editor(&lang, locale)?.unwrap_or_default();
             if let Some(theme_lang) = &theme_lang
                 && let Some(overrides) = read_editor(theme_lang, locale)?
             {

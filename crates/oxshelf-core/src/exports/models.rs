@@ -1,7 +1,25 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 // Wire models deliberately do not validate archive roots, file references or per-type ID
 // uniqueness. Those are properties of a full import, not of its metadata projection.
+
+// Imports accept decimal strings for numeric fields, but the wire model always
+// serializes a present value as a number.
+fn optional_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Integer {
+        Number(i64),
+        Text(String),
+    }
+
+    Option::<Integer>::deserialize(deserializer)?
+        .map(|value| match value {
+            Integer::Number(number) => Ok(number),
+            Integer::Text(text) => text.parse().map_err(de::Error::custom),
+        })
+        .transpose()
+}
 
 /// The top-level `data.json` written by BookStack.
 ///
@@ -17,10 +35,12 @@ use serde::{Deserialize, Serialize};
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportEnvelope {
-    /// Export timestamp in ISO 8601 format.
-    pub exported_at: String,
-    /// Source instance metadata.
-    pub instance: ZipExportInstance,
+    /// Export timestamp in ISO 8601 format, optional when importing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<String>,
+    /// Source instance metadata, optional when importing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<ZipExportInstance>,
     /// Book root, when exporting a book.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub book: Option<ZipExportBook>,
@@ -45,7 +65,11 @@ pub struct ZipExportInstance {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportBook {
     /// Archive-local book ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<i64>,
     /// Book name.
     pub name: String,
@@ -70,7 +94,11 @@ pub struct ZipExportBook {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportChapter {
     /// Archive-local chapter ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<i64>,
     /// Chapter name.
     pub name: String,
@@ -78,7 +106,11 @@ pub struct ZipExportChapter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description_html: Option<String>,
     /// Ordering relative to other book children.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub priority: Option<i64>,
     /// Chapter pages.
     #[serde(default)]
@@ -92,7 +124,11 @@ pub struct ZipExportChapter {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportPage {
     /// Archive-local page ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<i64>,
     /// Page name.
     pub name: String,
@@ -103,7 +139,11 @@ pub struct ZipExportPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
     /// Ordering among siblings.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub priority: Option<i64>,
     /// Page attachments.
     #[serde(default)]
@@ -120,7 +160,11 @@ pub struct ZipExportPage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportImage {
     /// Archive-local image ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<i64>,
     /// Image name.
     pub name: String,
@@ -134,7 +178,11 @@ pub struct ZipExportImage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipExportAttachment {
     /// Archive-local attachment ID.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<i64>,
     /// Attachment name.
     pub name: String,
@@ -272,6 +320,60 @@ mod tests {
         let original = book();
         let data: ZipExportEnvelope = serde_json::from_value(original.clone())?;
         assert_eq!(serde_json::to_value(data)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn imports_book_without_export_metadata() -> serde_json::Result<()> {
+        let data: ZipExportEnvelope = serde_json::from_str(r#"{"book":{"name":"Operations"}}"#)?;
+        assert_eq!(data.exported_at, None);
+        assert_eq!(data.instance, None);
+        assert_eq!(
+            data.book.as_ref().map(|book| book.name.as_str()),
+            Some("Operations")
+        );
+        assert_eq!(
+            serde_json::to_value(data)?,
+            json!({"book":{"name":"Operations","chapters":[],"pages":[],"tags":[]}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_strings_and_numeric_ids_and_priorities_serialize_as_numbers() -> serde_json::Result<()> {
+        let original = book();
+        for pointer in [
+            "/book/id",
+            "/book/chapters/0/id",
+            "/book/chapters/0/priority",
+            "/book/chapters/0/pages/0/id",
+            "/book/chapters/0/pages/0/priority",
+            "/book/chapters/0/pages/0/images/0/id",
+            "/book/chapters/0/pages/0/attachments/0/id",
+        ] {
+            let Some(number) = original.pointer(pointer).and_then(Value::as_i64) else {
+                panic!("fixture is missing a number at {pointer}");
+            };
+            for (input, valid) in [
+                (json!(number), true),
+                (json!(number.to_string()), true),
+                (json!("abc"), false),
+                (json!("4.0"), false),
+                (json!(4.0), false),
+            ] {
+                let mut wire = original.clone();
+                let Some(field) = wire.pointer_mut(pointer) else {
+                    panic!("fixture is missing {pointer}");
+                };
+                *field = input;
+                let parsed = serde_json::from_value::<ZipExportEnvelope>(wire);
+                if valid {
+                    assert_eq!(serde_json::to_value(parsed?)?, original, "{pointer}");
+                } else {
+                    assert!(parsed.is_err(), "{pointer} accepted an invalid integer");
+                }
+            }
+        }
         Ok(())
     }
 
