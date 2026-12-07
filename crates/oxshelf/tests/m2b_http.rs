@@ -694,8 +694,11 @@ async fn tag_and_book_lists_apply_validated_personal_sort_defaults() -> Result {
             ("books", "/books", "name", "usages", "Alpha Book", "Zulu Book"),
         ] {
             let assert_order = |html: &str, a: &str, b: &str| -> Result {
+                let body = html
+                    .split_once(r#"id="main-content""#)
+                    .map_or(html, |(_, rest)| rest);
                 assert!(
-                    html.find(a).ok_or("first item missing")? < html.find(b).ok_or("second item missing")?
+                    body.find(a).ok_or("first item missing")? < body.find(b).ok_or("second item missing")?
                 );
                 Ok(())
             };
