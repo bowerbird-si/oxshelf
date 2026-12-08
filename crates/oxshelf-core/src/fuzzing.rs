@@ -616,25 +616,54 @@ pub fn svg_sanitizer(data: &[u8]) {
                 if name == "href" {
                     assert_eq!(tag, "use", "only <use> may carry href");
                     assert!(
-                        attr.value().starts_with('#'),
-                        "sanitized <use href> must be a local fragment, got {:?}",
+                        is_valid_svg_local_fragment(attr.value()),
+                        "sanitized <use href> must be a non-empty local fragment, got {:?}",
                         attr.value()
                     );
                 }
                 if matches!(name, "fill" | "stroke" | "mask" | "clip-path" | "stop-color") {
-                    let trimmed = attr.value().trim();
-                    if let Some(inner) = trimmed.strip_prefix("url(").and_then(|v| v.strip_suffix(')')) {
-                        assert!(
-                            inner.starts_with('#'),
-                            "sanitized paint {name} retained non-local url({inner:?})"
-                        );
-                    }
                     assert!(
-                        !trimmed.to_ascii_lowercase().contains("javascript:"),
-                        "sanitized paint {name} retained javascript: URI"
+                        is_valid_svg_passive_paint(attr.value()),
+                        "sanitized paint {name} retained non-passive value {:?}",
+                        attr.value()
                     );
                 }
             }
         }
     }
+}
+
+fn is_valid_svg_local_fragment(value: &str) -> bool {
+    value.strip_prefix('#').is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+    })
+}
+
+fn is_valid_svg_passive_paint(value: &str) -> bool {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("url(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return is_valid_svg_local_fragment(inner);
+    }
+    if let Some((_, rest)) = trimmed.split_once('(') {
+        let prefix = &trimmed[..trimmed.len() - rest.len() - 1];
+        if matches!(prefix, "rgb" | "rgba" | "hsl" | "hsla") {
+            return rest.strip_suffix(')').is_some_and(|nums| {
+                !nums.is_empty()
+                    && nums
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b" ,.%+-/".contains(&b))
+            });
+        }
+        return false;
+    }
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"#-".contains(&b))
 }

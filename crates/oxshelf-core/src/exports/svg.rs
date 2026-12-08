@@ -176,12 +176,14 @@ fn passive_paint(value: &str) -> bool {
     if v.starts_with("rgb(") || v.starts_with("rgba(") || v.starts_with("hsl(") || v.starts_with("hsla(") {
         return v.split_once('(').is_some_and(|(_, tail)| {
             tail.strip_suffix(')').is_some_and(|nums| {
-                nums.bytes()
-                    .all(|b| b.is_ascii_digit() || b" ,.%+-/".contains(&b))
+                !nums.is_empty()
+                    && nums
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b" ,.%+-/".contains(&b))
             })
         });
     }
-    v.bytes().all(|b| b.is_ascii_alphanumeric() || b"#-".contains(&b))
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"#-".contains(&b))
 }
 
 #[cfg(test)]
