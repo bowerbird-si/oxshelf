@@ -338,6 +338,19 @@ impl SettingsRepo<'_> {
         category: &str,
         changes: &[(&str, Value)],
     ) -> crate::DomainResult<()> {
+        self.update_application_settings_returning_previous(actor, category, changes)
+            .await
+            .map(|_| ())
+    }
+
+    /// Updates application settings atomically, emits one settings activity, and returns
+    /// the previous stored value read under the transaction lock for each updated key.
+    pub async fn update_application_settings_returning_previous(
+        &self,
+        actor: &crate::auth::UserContext,
+        category: &str,
+        changes: &[(&str, Value)],
+    ) -> crate::DomainResult<std::collections::BTreeMap<String, Option<String>>> {
         use crate::{
             activity::{ActivityDetail, ActivityType},
             permissions::Permission,
@@ -345,7 +358,12 @@ impl SettingsRepo<'_> {
         actor.require(Permission::SettingsManage)?;
         let mut tx = self.0.pool.begin().await?;
         self.0.lock_domain(&mut tx).await?;
+        let mut previous = std::collections::BTreeMap::new();
         for (key, value) in changes {
+            if !previous.contains_key(*key) {
+                let existing = self.read_on(&mut tx, key, true).await?.map(|row| row.value);
+                previous.insert((*key).to_owned(), existing);
+            }
             self.set_on(&mut tx, key, value).await?;
         }
         let event = self
@@ -359,7 +377,7 @@ impl SettingsRepo<'_> {
             )
             .await?;
         self.0.commit_with_activities(tx, [&event]).await?;
-        Ok(())
+        Ok(previous)
     }
 
     pub(crate) async fn notification_preference_on(

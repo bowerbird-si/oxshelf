@@ -116,6 +116,20 @@ pub struct ImageService<'a> {
     disks: &'a MediaStorage,
 }
 
+/// A validated, resized avatar upload ready to attach to a user account.
+pub struct PreparedAvatar {
+    ext: &'static str,
+    processed: raster::Processed,
+}
+
+/// A validated, resized system image (`app-logo` or `app-icon`) ready to store on disk.
+pub struct PreparedSystemImage {
+    name: String,
+    ext: String,
+    encoded: Vec<u8>,
+    mime: &'static str,
+}
+
 impl<'a> ImageService<'a> {
     /// Constructs the image service for the given repository and configured disks.
     pub fn new(repo: &'a Repository, disks: &'a MediaStorage) -> Self {
@@ -384,6 +398,7 @@ impl<'a> ImageService<'a> {
             ));
         }
         let mut created = Vec::new();
+        let mut commit_attempted = false;
         let result = async {
             let mut tx = self.repo.pool.begin().await?;
             self.repo.lock_domain(&mut tx).await?;
@@ -395,13 +410,18 @@ impl<'a> ImageService<'a> {
             )))
             .bind(display).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
             .execute(&mut *tx).await?;
+            commit_attempted = true;
             tx.commit().await?;
             Ok(inserted.last_insert_id() as u32)
         }.await;
         match result {
             Ok(id) => self.details(actor, id).await,
             Err(error) => {
-                self.clean_created(&created).await;
+                if commit_attempted {
+                    self.clean_created_reconciled_locked(Disk::Image, &created).await;
+                } else {
+                    self.clean_created(&created).await;
+                }
                 Err(error)
             }
         }
@@ -911,6 +931,68 @@ impl<'a> ImageService<'a> {
         }
     }
 
+    /// Reconciles newly created files after an uncertain commit by checking DB ownership
+    /// on a fresh connection under the domain lock before deleting anything.
+    pub(crate) async fn clean_created_after_uncertain_commit(&self, created: &[String]) {
+        if created.is_empty() {
+            return;
+        }
+        let _mutation = self.disks.image_mutation.lock().await;
+        let _ = self.clean_created_reconciled_locked(Disk::Image, created).await;
+    }
+
+    /// Returns `true` if any created file was retained (either because DB ownership confirmed
+    /// the commit succeeded or because reconciliation could not verify unowned status).
+    async fn clean_created_reconciled_locked(&self, disk: Disk, created: &[String]) -> bool {
+        if created.is_empty() {
+            return false;
+        }
+        let Ok(mut tx) = self.repo.pool.begin().await else {
+            log::warn!("Retaining newly created image objects after uncertain commit: database unavailable");
+            return true;
+        };
+        if let Err(error) = self.repo.lock_domain(&mut tx).await {
+            log::warn!("Retaining newly created image objects after uncertain commit: {error}");
+            return true;
+        }
+        let mut retained = false;
+        for path in created {
+            match self.path_owner_on(&mut *tx, path).await {
+                Ok(PathOwner::None) => {}
+                Ok(_) => {
+                    retained = true;
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!("Retaining newly created image object after reconciliation error: {error}");
+                    retained = true;
+                    continue;
+                }
+            }
+            if let Some(orig) = original_path(path) {
+                match self.path_owner_on(&mut *tx, &orig).await {
+                    Ok(PathOwner::None) => {}
+                    Ok(_) => {
+                        retained = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Retaining newly created image rendition after reconciliation error: {error}"
+                        );
+                        retained = true;
+                        continue;
+                    }
+                }
+            }
+            if let Err(error) = self.disks.delete(disk, path).await {
+                log::warn!("Failed to clean up unowned image object after uncertain commit: {error}");
+                retained = true;
+            }
+        }
+        retained
+    }
+
     async fn write_image(&self, path: &str, data: raster::Processed) -> DomainResult<()> {
         self.put(path, data.kind, data.original).await?;
         self.write_variants(path, data.kind, data.thumbnail, data.scaled)
@@ -944,14 +1026,6 @@ impl<'a> ImageService<'a> {
             }
         }
         Ok(())
-    }
-
-    async fn remove_files(&self, row: &ImageRecord) -> DomainResult<()> {
-        if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
-            return Ok(());
-        }
-        self.remove_renditions(&row.path, false).await?;
-        self.disks.delete(Disk::Image, &row.path).await
     }
 
     async fn remove_renditions(&self, path: &str, keep_canonical: bool) -> DomainResult<()> {
@@ -1241,9 +1315,112 @@ impl ImageService<'_> {
             }
             tx.commit().await?;
             if final_batch {
+                self.cleanup_pending_system_images_locked(dry_run, &mut paths)
+                    .await?;
                 return Ok(paths);
             }
         }
+    }
+
+    async fn cleanup_pending_system_images_locked(
+        &self,
+        dry_run: bool,
+        paths: &mut Vec<String>,
+    ) -> DomainResult<()> {
+        let images = self.repo.prefix.table("images");
+        let settings = self.repo.prefix.table("settings");
+        let mut tx = self.repo.pool.begin().await?;
+        if !dry_run {
+            self.repo.lock_domain(&mut tx).await?;
+        }
+        let raw_queue: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {settings} WHERE setting_key=?{}",
+            if dry_run { "" } else { " FOR UPDATE" }
+        )))
+        .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let pending = parse_pending_system_cleanups(raw_queue.as_deref());
+        if pending.is_empty() {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let live_settings = self.non_user_setting_values_on(&mut tx).await?;
+        let mut remaining: Vec<PendingSystemCleanup> = Vec::new();
+        let mut storage_error: Option<DomainError> = None;
+        for (idx, entry) in pending.iter().enumerate() {
+            match self.find_system_image_on(&mut tx, &entry.value, !dry_run).await? {
+                SystemImageLookup::Unique(id, path, url) => {
+                    if live_settings
+                        .iter()
+                        .any(|raw| setting_references_system_image(raw, &path, &url))
+                    {
+                        remaining.push(entry.clone());
+                        continue;
+                    }
+                    if !dry_run {
+                        if matches!(self.path_owner_on(&mut *tx, &path).await?, PathOwner::Unique(owner) if owner.id == id)
+                            && let Err(error) = self.disks.delete(Disk::SystemImage, &path).await
+                        {
+                            remaining.extend(pending[idx..].iter().cloned());
+                            storage_error = Some(error);
+                            break;
+                        }
+                        sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    paths.push(path);
+                }
+                SystemImageLookup::Ambiguous => {
+                    log::warn!("Deferring queued system image cleanup: ambiguous metadata");
+                    remaining.push(entry.clone());
+                }
+                SystemImageLookup::None => {
+                    if entry.orphan
+                        && let Some(norm) = normalize_system_image_path(&entry.value)
+                        && matches!(self.path_owner_on(&mut *tx, &norm).await?, PathOwner::None)
+                    {
+                        if live_settings
+                            .iter()
+                            .any(|raw| setting_references_system_image(raw, &norm, &norm))
+                        {
+                            remaining.push(entry.clone());
+                            continue;
+                        }
+                        match self.disks.open(Disk::SystemImage, &norm).await {
+                            Ok(_) => {
+                                if !dry_run
+                                    && let Err(error) = self.disks.delete(Disk::SystemImage, &norm).await
+                                {
+                                    remaining.extend(pending[idx..].iter().cloned());
+                                    storage_error = Some(error);
+                                    break;
+                                }
+                                paths.push(norm);
+                            }
+                            Err(DomainError::NotFound) => {}
+                            Err(error) => {
+                                if !dry_run {
+                                    remaining.extend(pending[idx..].iter().cloned());
+                                    storage_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !dry_run {
+            self.write_pending_system_cleanups_on(&mut tx, &remaining).await?;
+        }
+        tx.commit().await?;
+        if let Some(error) = storage_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn delete_owned_image_files_on(
@@ -1326,12 +1503,8 @@ impl ImageService<'_> {
         Ok(image)
     }
 
-    async fn install_user_avatar(
-        &self,
-        user_id: u32,
-        data: Vec<u8>,
-        replace: bool,
-    ) -> DomainResult<(Option<ImageRecord>, bool)> {
+    /// Validates and decodes an avatar upload in memory before modifying any user record.
+    pub async fn prepare_user_avatar(&self, data: Vec<u8>) -> DomainResult<PreparedAvatar> {
         let sniffed = crate::attachments::sniff_prefix(&data);
         let ext = match sniffed.mime {
             "image/png" => "png",
@@ -1341,6 +1514,440 @@ impl ImageService<'_> {
             _ => return Err(DomainError::Invalid("unsupported avatar image format")),
         };
         let processed = raster::process_cover(data, ext).await?;
+        Ok(PreparedAvatar { ext, processed })
+    }
+
+    pub(crate) async fn change_user_avatar_on(
+        &self,
+        db: &mut MySqlConnection,
+        user_id: u32,
+        avatar: Option<PreparedAvatar>,
+        created: &mut Vec<String>,
+    ) -> DomainResult<Option<u32>> {
+        let users = self.repo.prefix.table("users");
+        let images = self.repo.prefix.table("images");
+        let current_image_id: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT image_id FROM {users} WHERE id=? FOR UPDATE"
+        )))
+        .bind(user_id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(current_image_id) = current_image_id else {
+            return Err(DomainError::NotFound);
+        };
+        let old = (current_image_id > 0).then_some(current_image_id.unsigned_abs());
+        let Some(prepared) = avatar else {
+            sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=0 WHERE id=?")))
+                .bind(user_id)
+                .execute(&mut *db)
+                .await?;
+            return Ok(old);
+        };
+        let ext = prepared.ext;
+        let processed = prepared.processed;
+        let folder = upload_folder("/uploads/images/user", false);
+        let file_stem = format!("{}-avatar", nonce(16));
+        let path = format!("{folder}/{file_stem}.{ext}");
+        let name = format!("{file_stem}.{ext}");
+        let url = self.disks.url(Disk::Image, &path)?;
+        if url.chars().count() > 191 {
+            return Err(DomainError::Invalid(
+                "image URL is too long for the BookStack schema",
+            ));
+        }
+        self.create_files(db, &path, processed, created).await?;
+        let inserted = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
+             VALUES (?,?,?,'user',?,?,?,NOW(),NOW())"
+        )))
+        .bind(&name)
+        .bind(&path)
+        .bind(&url)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .execute(&mut *db)
+        .await?;
+        let image_id = u32::try_from(inserted.last_insert_id())
+            .map_err(|_| DomainError::Invalid("image ID out of range"))?;
+        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
+            .bind(image_id)
+            .bind(user_id)
+            .execute(&mut *db)
+            .await?;
+        Ok(old)
+    }
+
+    pub(crate) async fn cleanup_replaced_avatar(&self, id: u32) -> DomainResult<()> {
+        let _mutation = self.disks.image_mutation.lock().await;
+        self.cleanup_old_avatar(id).await
+    }
+
+    /// Validates and resizes a system image (`app-logo` or `app-icon`) in memory without writing to disk.
+    pub async fn prepare_system_image(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> DomainResult<PreparedSystemImage> {
+        let name = display_name(name, 1)?.to_owned();
+        let ext = extension(&name);
+        let (encoded, kind) = raster::process_system(data, &ext, width, height, false).await?;
+        Ok(PreparedSystemImage {
+            name,
+            ext,
+            encoded,
+            mime: kind.mime(),
+        })
+    }
+
+    /// Validates, resizes, and encodes a square application icon variant (`app-icon*`) as PNG in memory.
+    pub async fn prepare_system_icon(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        size: u32,
+    ) -> DomainResult<PreparedSystemImage> {
+        let name = display_name(name, 1)?.to_owned();
+        let ext = extension(&name);
+        let (encoded, kind) = raster::process_system(data, &ext, Some(size), Some(size), true).await?;
+        Ok(PreparedSystemImage {
+            name,
+            ext: "png".to_owned(),
+            encoded,
+            mime: kind.mime(),
+        })
+    }
+
+    /// Stores a previously prepared system image (`app-logo` or `app-icon`) on the system disk.
+    pub async fn save_prepared_system_image(
+        &self,
+        actor: &UserContext,
+        prepared: PreparedSystemImage,
+    ) -> DomainResult<ImageRecord> {
+        actor.require(Permission::SettingsManage)?;
+        let folder = upload_folder("/uploads/images/system", false);
+        let path = format!("{folder}/{}.{}", nonce(24), prepared.ext);
+        let url = self.disks.url(Disk::SystemImage, &path)?;
+        if url.chars().count() > 191 {
+            return Err(DomainError::Invalid(
+                "image URL is too long for the BookStack schema",
+            ));
+        }
+        let _mutation = self.disks.image_mutation.lock().await;
+        let images = self.repo.prefix.table("images");
+        let encoded_len = prepared.encoded.len() as u64;
+        self.disks
+            .put(
+                Disk::SystemImage,
+                &path,
+                std::io::Cursor::new(prepared.encoded),
+                encoded_len,
+                prepared.mime,
+            )
+            .await?;
+        let mut commit_attempted = false;
+        let persisted: DomainResult<ImageRecord> = async {
+            let mut tx = self.repo.pool.begin().await?;
+            self.repo.lock_domain(&mut tx).await?;
+            let inserted = sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
+                 VALUES (?,?,?,'system',0,?,?,NOW(),NOW())"
+            )))
+            .bind(&prepared.name)
+            .bind(&path)
+            .bind(&url)
+            .bind(actor.id())
+            .bind(actor.id())
+            .execute(&mut *tx)
+            .await?;
+            let id = u32::try_from(inserted.last_insert_id())
+                .map_err(|_| DomainError::Invalid("image ID out of range"))?;
+            let row = self.row_on(&mut tx, id, false).await?;
+            commit_attempted = true;
+            tx.commit().await?;
+            Ok(row)
+        }
+        .await;
+        match persisted {
+            Ok(row) => Ok(row),
+            Err(err) => {
+                if commit_attempted {
+                    let retained = self
+                        .clean_created_reconciled_locked(Disk::SystemImage, std::slice::from_ref(&path))
+                        .await;
+                    if retained
+                        && let Err(queue_err) =
+                            self.record_pending_system_image_cleanup_locked(&path, true).await
+                    {
+                        log::warn!(
+                            "Failed to queue uncertain system image {path} for retry cleanup: {queue_err}"
+                        );
+                    }
+                } else if let Err(del_err) = self.disks.delete(Disk::SystemImage, &path).await {
+                    log::warn!("Failed to clean up uncommitted system image {path}: {del_err}");
+                    if let Err(queue_err) = self.record_pending_system_image_cleanup_locked(&path, true).await
+                    {
+                        log::warn!(
+                            "Failed to queue uncommitted system image {path} for retry cleanup: {queue_err}"
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Validates, resizes, and stores a system image (`app-logo` or `app-icon`) on the system disk.
+    pub async fn save_system_image(
+        &self,
+        actor: &UserContext,
+        name: &str,
+        data: Vec<u8>,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> DomainResult<ImageRecord> {
+        actor.require(Permission::SettingsManage)?;
+        let prepared = self.prepare_system_image(name, data, width, height).await?;
+        self.save_prepared_system_image(actor, prepared).await
+    }
+
+    /// Records a system image URL or path for retry during subsequent `cleanup_unused_images` runs.
+    pub async fn record_pending_system_image_cleanup(
+        &self,
+        actor: &UserContext,
+        value: &str,
+    ) -> DomainResult<()> {
+        actor.require(Permission::SettingsManage)?;
+        self.record_pending_system_image_cleanup_locked(value, false)
+            .await
+    }
+
+    async fn enqueue_pending_system_cleanup_on(
+        &self,
+        db: &mut MySqlConnection,
+        value: &str,
+        orphan: bool,
+    ) -> DomainResult<()> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed == "none" {
+            return Ok(());
+        }
+        let settings = self.repo.prefix.table("settings");
+        let raw_queue: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {settings} WHERE setting_key=? FOR UPDATE"
+        )))
+        .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
+        .fetch_optional(&mut *db)
+        .await?;
+        let mut pending = parse_pending_system_cleanups(raw_queue.as_deref());
+        let mut changed = false;
+        if let Some(existing) = pending.iter_mut().find(|item| item.value == trimmed) {
+            if orphan && !existing.orphan {
+                existing.orphan = true;
+                changed = true;
+            }
+        } else {
+            pending.push(PendingSystemCleanup {
+                value: trimmed.to_owned(),
+                orphan,
+            });
+            changed = true;
+        }
+        if changed {
+            self.write_pending_system_cleanups_on(db, &pending).await?;
+        }
+        Ok(())
+    }
+
+    async fn record_pending_system_image_cleanup_locked(
+        &self,
+        value: &str,
+        orphan: bool,
+    ) -> DomainResult<()> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed == "none" {
+            return Ok(());
+        }
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        self.enqueue_pending_system_cleanup_on(&mut tx, trimmed, orphan)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn non_user_setting_values_on(&self, db: &mut MySqlConnection) -> DomainResult<Vec<String>> {
+        let settings = self.repo.prefix.table("settings");
+        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT value,type FROM {settings} \
+             WHERE setting_key NOT LIKE 'user:%' \
+             AND setting_key <> ? \
+             AND value <> ''"
+        )))
+        .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
+        .fetch_all(&mut *db)
+        .await?;
+        let mut values = Vec::with_capacity(rows.len());
+        for (raw, value_type) in rows {
+            if (value_type == "array" || raw.trim_start().starts_with(['[', '{']))
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                collect_json_strings(&parsed, &mut values);
+            }
+            values.push(raw);
+        }
+        Ok(values)
+    }
+
+    async fn find_system_image_on(
+        &self,
+        db: &mut MySqlConnection,
+        value: &str,
+        for_update: bool,
+    ) -> DomainResult<SystemImageLookup> {
+        let images = self.repo.prefix.table("images");
+        let normalized = normalize_system_image_path(value);
+        let bare = normalized
+            .as_deref()
+            .map(|p| p.trim_start_matches('/').to_owned());
+        let lock = if for_update { " FOR UPDATE" } else { "" };
+        let rows: Vec<(u32, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT id,path,url FROM {images} \
+             WHERE type='system' AND (url=? OR path=? OR (? IS NOT NULL AND (path=? OR path=?))) \
+             ORDER BY id{lock}"
+        )))
+        .bind(value)
+        .bind(value)
+        .bind(normalized.as_deref())
+        .bind(normalized.as_deref())
+        .bind(bare.as_deref())
+        .fetch_all(&mut *db)
+        .await?;
+        let mut exact_url: Vec<_> = rows
+            .iter()
+            .filter(|(_, _, url)| url.as_bytes() == value.as_bytes())
+            .cloned()
+            .collect();
+        match exact_url.len() {
+            1 => {
+                if let Some((id, path, url)) = exact_url.pop() {
+                    return Ok(SystemImageLookup::Unique(id, path, url));
+                }
+            }
+            n if n > 1 => return Ok(SystemImageLookup::Ambiguous),
+            _ => {}
+        }
+        let mut exact_path: Vec<_> = rows
+            .into_iter()
+            .filter(|(_, path, _)| {
+                let pb = path.as_bytes();
+                pb == value.as_bytes()
+                    || normalized.as_deref().is_some_and(|n| pb == n.as_bytes())
+                    || bare.as_deref().is_some_and(|b| pb == b.as_bytes())
+            })
+            .collect();
+        Ok(match exact_path.len() {
+            0 => SystemImageLookup::None,
+            1 => exact_path
+                .pop()
+                .map_or(SystemImageLookup::None, |(id, path, url)| {
+                    SystemImageLookup::Unique(id, path, url)
+                }),
+            _ => SystemImageLookup::Ambiguous,
+        })
+    }
+
+    async fn write_pending_system_cleanups_on(
+        &self,
+        db: &mut MySqlConnection,
+        pending: &[PendingSystemCleanup],
+    ) -> DomainResult<()> {
+        let settings = self.repo.prefix.table("settings");
+        if pending.is_empty() {
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM {settings} WHERE setting_key=?"
+            )))
+            .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
+            .execute(&mut *db)
+            .await?;
+        } else {
+            let encoded =
+                serde_json::to_string(pending).map_err(|_| DomainError::Invalid("invalid cleanup queue"))?;
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {settings} (setting_key,value,type,created_at,updated_at) \
+                 VALUES (?,?,'array',NOW(),NOW()) \
+                 ON DUPLICATE KEY UPDATE value=VALUES(value),type='array',updated_at=NOW()"
+            )))
+            .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
+            .bind(encoded)
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Removes a previously stored system image matching the given setting URL or path
+    /// when no application setting still references it.
+    pub async fn delete_system_image_by_url(&self, actor: &UserContext, value: &str) -> DomainResult<()> {
+        actor.require(Permission::SettingsManage)?;
+        if value.is_empty() || value == "none" {
+            return Ok(());
+        }
+        let _mutation = self.disks.image_mutation.lock().await;
+        let images = self.repo.prefix.table("images");
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        match self.find_system_image_on(&mut tx, value, true).await? {
+            SystemImageLookup::Unique(id, path, url) => {
+                let live_settings = self.non_user_setting_values_on(&mut tx).await?;
+                let referenced = live_settings
+                    .iter()
+                    .any(|raw| setting_references_system_image(raw, &path, &url));
+                if !referenced {
+                    if matches!(self.path_owner_on(&mut *tx, &path).await?, PathOwner::Unique(owner) if owner.id == id)
+                    {
+                        self.disks.delete(Disk::SystemImage, &path).await?;
+                    }
+                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                } else {
+                    self.enqueue_pending_system_cleanup_on(&mut tx, &path, false)
+                        .await?;
+                }
+            }
+            SystemImageLookup::Ambiguous => {
+                log::warn!("Deferring system image deletion: ambiguous metadata");
+                self.enqueue_pending_system_cleanup_on(&mut tx, value, false)
+                    .await?;
+            }
+            SystemImageLookup::None => {}
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn install_user_avatar(
+        &self,
+        user_id: u32,
+        data: Vec<u8>,
+        replace: bool,
+    ) -> DomainResult<(Option<ImageRecord>, bool)> {
+        let prepared = self.prepare_user_avatar(data).await?;
+        self.install_prepared_avatar(user_id, prepared, replace).await
+    }
+
+    async fn install_prepared_avatar(
+        &self,
+        user_id: u32,
+        prepared: PreparedAvatar,
+        replace: bool,
+    ) -> DomainResult<(Option<ImageRecord>, bool)> {
+        let ext = prepared.ext;
+        let processed = prepared.processed;
         let folder = upload_folder("/uploads/images/user", false);
         let file_stem = format!("{}-avatar", nonce(16));
         let path = format!("{folder}/{file_stem}.{ext}");
@@ -1354,6 +1961,7 @@ impl ImageService<'_> {
 
         let _mutation = self.disks.image_mutation.lock().await;
         let mut created = Vec::new();
+        let mut commit_attempted = false;
         let result: DomainResult<Option<(ImageRecord, i32)>> = async {
             let mut tx = self.repo.pool.begin().await?;
             self.repo.lock_domain(&mut tx).await?;
@@ -1401,6 +2009,7 @@ impl ImageService<'_> {
                 .execute(&mut *tx)
                 .await?;
             let row = self.row_on(&mut tx, image_id, false).await?;
+            commit_attempted = true;
             tx.commit().await?;
             Ok(Some((row, current_image_id)))
         }
@@ -1414,7 +2023,11 @@ impl ImageService<'_> {
             }
             Ok(None) => Ok((None, false)),
             Err(error) => {
-                self.clean_created(&created).await;
+                if commit_attempted {
+                    self.clean_created_reconciled_locked(Disk::Image, &created).await;
+                } else {
+                    self.clean_created(&created).await;
+                }
                 Err(error)
             }
         }
@@ -1444,31 +2057,258 @@ impl ImageService<'_> {
     }
 
     pub(crate) async fn cleanup_replaced_cover(&self, key: EntityKey, id: u32) -> DomainResult<()> {
-        let Some(row) = self.api_cover(key, id).await? else {
-            return Ok(());
+        let kind = match key.kind {
+            EntityType::Book => "cover_book",
+            EntityType::Shelf => "cover_bookshelf",
+            _ => return Ok(()),
         };
         let containers = self.repo.prefix.table("entity_container_data");
         let images = self.repo.prefix.table("images");
-        let referenced: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM {containers} WHERE image_id=?)"
+        let _mutation = self.disks.image_mutation.lock().await;
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let path: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT i.path FROM {images} i WHERE i.id=? AND i.type=? \
+             AND NOT EXISTS (SELECT 1 FROM {containers} c WHERE c.image_id=i.id)"
         )))
         .bind(id)
-        .fetch_one(&self.repo.pool)
+        .bind(kind)
+        .fetch_optional(&mut *tx)
         .await?;
-        if !referenced {
-            self.remove_files(&row).await?;
+        if let Some(path) = path {
+            self.delete_owned_image_files_on(&mut tx, id, &path).await?;
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
                 .bind(id)
-                .execute(&self.repo.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
+}
+
+const PENDING_SYSTEM_IMAGE_CLEANUPS_KEY: &str = "oxshelf-pending-system-image-cleanups";
+
+enum SystemImageLookup {
+    None,
+    Unique(u32, String, String),
+    Ambiguous,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct PendingSystemCleanup {
+    value: String,
+    #[serde(default)]
+    orphan: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PendingSystemCleanupWire {
+    Structured(PendingSystemCleanup),
+    Legacy(String),
+}
+
+fn parse_pending_system_cleanups(raw: Option<&str>) -> Vec<PendingSystemCleanup> {
+    raw.and_then(|s| serde_json::from_str::<Vec<PendingSystemCleanupWire>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| match item {
+            PendingSystemCleanupWire::Structured(entry) => entry,
+            PendingSystemCleanupWire::Legacy(value) => PendingSystemCleanup { value, orphan: false },
+        })
+        .collect()
+}
+
+fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_json_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts the canonical `/uploads/images/system/...` path from a raw setting value
+/// (bare path, mounted path, or absolute URL with optional query string or fragment).
+pub fn normalize_system_image_path(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return None;
+    }
+    let raw_path = if let Ok(parsed) = url::Url::parse(trimmed) {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        parsed.path().to_owned()
+    } else {
+        trimmed.split(['?', '#']).next().unwrap_or(trimmed).to_owned()
+    };
+    let decoded = percent_encoding::percent_decode_str(&raw_path)
+        .decode_utf8()
+        .ok()?;
+    let rel = if let Some(rest) = decoded.strip_prefix("/uploads/images/system/") {
+        rest
+    } else if let Some(rest) = decoded.strip_prefix("uploads/images/system/") {
+        rest
+    } else if let Some((_, rest)) = decoded.rsplit_once("/uploads/images/system/") {
+        rest
+    } else {
+        return None;
+    };
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(format!("/uploads/images/system/{rel}"))
+}
+
+fn text_references_system_image(
+    text: &str,
+    canonical: Option<&str>,
+    bare: &str,
+    target_bare: Option<&str>,
+) -> bool {
+    if !bare.is_empty() && text.contains(bare) {
+        return true;
+    }
+    if let Some(tb) = target_bare
+        && text.contains(tb)
+    {
+        return true;
+    }
+    let pct_decoded = percent_encoding::percent_decode_str(text).decode_utf8_lossy();
+    if !bare.is_empty() && pct_decoded.contains(bare) {
+        return true;
+    }
+    if let Some(tb) = target_bare
+        && pct_decoded.contains(tb)
+    {
+        return true;
+    }
+    if let Some(target) = canonical {
+        if normalize_system_image_path(text).as_deref() == Some(target) {
+            return true;
+        }
+        for token in text.split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ';' | ',' | '=')
+        }) {
+            if !token.is_empty() && normalize_system_image_path(token).as_deref() == Some(target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn setting_references_system_image(raw_value: &str, path: &str, url: &str) -> bool {
+    if raw_value == path || raw_value == url {
+        return true;
+    }
+    let canonical = normalize_system_image_path(path);
+    if let (Some(target), Some(cand)) = (&canonical, normalize_system_image_path(raw_value))
+        && cand == *target
+    {
+        return true;
+    }
+    let bare = path.trim_start_matches('/');
+    let target_bare = canonical.as_deref().map(|t| t.trim_start_matches('/'));
+    if text_references_system_image(raw_value, canonical.as_deref(), bare, target_bare) {
+        return true;
+    }
+    if raw_value.contains('<') || raw_value.contains('&') {
+        // Parse compound HTML (e.g. app-custom-head) with the HTML5 parser so all
+        // WHATWG named and numeric character references in attributes and text decode faithfully.
+        let doc = dom_query::Document::from(raw_value);
+        for node in doc.select("*").nodes() {
+            for attr in node.attrs() {
+                if text_references_system_image(&attr.value, canonical.as_deref(), bare, target_bare) {
+                    return true;
+                }
+            }
+            if matches!(
+                node.node_name().as_deref(),
+                Some("style" | "STYLE" | "script" | "SCRIPT")
+            ) && text_references_system_image(&node.text(), canonical.as_deref(), bare, target_bare)
+            {
+                return true;
+            }
+        }
+        if text_references_system_image(&doc.root().text(), canonical.as_deref(), bare, target_bare) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_system_image_path_matches_query_mount_and_storage_prefix_urls() {
+        let canonical = "/uploads/images/system/2026-12/abc123.png";
+        for input in [
+            "/uploads/images/system/2026-12/abc123.png",
+            "uploads/images/system/2026-12/abc123.png?v=1",
+            "/wiki/uploads/images/system/2026-12/abc123.png?v=2#frag",
+            "https://example.test/uploads/images/system/2026-12/abc123.png?v=1",
+            "https://example.test/wiki/assets/uploads/images/system/2026-12/abc123.png?v=1",
+        ] {
+            assert_eq!(
+                normalize_system_image_path(input).as_deref(),
+                Some(canonical),
+                "{input}"
+            );
+            assert!(
+                setting_references_system_image(
+                    input,
+                    canonical,
+                    "https://example.test/uploads/images/system/2026-12/abc123.png"
+                ),
+                "{input}"
+            );
+        }
+        for compound in [
+            r#"<link rel="icon" href="/uploads/images/system/2026-12/%61bc123.png">"#,
+            r#"<link rel="icon" href="/uploads/images/system/2026-12/abc123&period;png">"#,
+            r#"<link rel="icon" href="/uploads/images/system/2026-12/%61bc123&period;png?v=1">"#,
+            r#"<link rel=icon href=/wiki/uploads/images/system/2026-12/%61bc123.png?v=2>"#,
+            r#"<link rel="icon" href="/uploads/images/system/2026-12/&#x61;bc123.png">"#,
+            r#"<style>body{background:url(https://example.test/uploads/images/system/2026-12/%61bc123.png)}</style>"#,
+        ] {
+            assert!(
+                setting_references_system_image(
+                    compound,
+                    canonical,
+                    "https://example.test/uploads/images/system/2026-12/abc123.png"
+                ),
+                "compound setting must match: {compound}"
+            );
+        }
+        assert!(!setting_references_system_image(
+            r#"<link rel="icon" href="/uploads/images/system/2026-12/other.png">"#,
+            canonical,
+            "https://example.test/uploads/images/system/2026-12/abc123.png"
+        ));
+        assert_eq!(
+            normalize_system_image_path("/uploads/images/system/../secret.png"),
+            None
+        );
+        assert_eq!(normalize_system_image_path("javascript:alert(1)"), None);
+    }
 
     #[test]
     fn only_supported_rendition_folders_resolve_to_an_original() {

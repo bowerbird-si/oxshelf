@@ -34,3 +34,15 @@ Boot the pinned oracle in a fresh MariaDB fixture database and let `php artisan 
 For a faster check, point `TEST_MYSQL_URL` at a disposable database with schema write access and run `cargo test -p oxshelf-core --test mysql`. The test uses a unique table prefix, exercises boot and repositories, then removes its tables.
 
 The Compose check covers fresh schema and status only. For future write scenarios involving uploads, keep a separate synthetic upload snapshot for each side. Run one-way upgrade rehearsals separately. Never let both applications write to the same database or upload volume.
+
+## Web, route, and UI parity audit
+
+`routes.expected.json` records all 343 upstream BookStack `v26.09.3` routes (260 web, 83 API). `audit-parity.py` checks static source/view/translation/settings/asset/route invariants (`--static`), live HTTP rendering invariants (`--live`), and live side-by-side differential parity against the pinned BookStack oracle (`--live` + `--oracle` + `--discover`).
+
+```sh
+# Fast offline static & unit checks (also run automatically by `cargo test --workspace`)
+conformance/bookstack/check-parity.sh static
+
+# Full live side-by-side BookStack v26.09.3 oracle diff against identical seeded fixtures
+conformance/bookstack/check-parity.sh all
+```

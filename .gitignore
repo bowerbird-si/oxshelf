@@ -4,3 +4,5 @@
 /fuzz/corpus/*/.*
 /.env
 /storage/
+__pycache__/
+*.pyc

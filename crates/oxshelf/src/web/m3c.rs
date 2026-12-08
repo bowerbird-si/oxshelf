@@ -155,8 +155,26 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
     let sort = if filters.by_type { "type" } else { "created_at" };
     let order = if filters.ascending { "asc" } else { "desc" };
     let (rows, more) = repo.audit_page(actor, filters).await?;
+    let mut profile_ids: Vec<u32> = rows
+        .iter()
+        .filter_map(|row| u32::try_from(row.user_id).ok())
+        .collect();
+    if let Ok(id) = query("user").parse::<u32>() {
+        profile_ids.push(id);
+    }
+    let profiles = repo.user_profiles_by_ids(&profile_ids).await?;
+    let now = jiff::ZonedDateTime::now();
+    let enrich_user = |user: &oxshelf_core::models::User| {
+        let mut view = admin::user_view(user, &[]);
+        if let Some(info) = profiles.get(&user.id)
+            && let Some(map) = view.as_object_mut()
+        {
+            admin::apply_profile_info(map, info, &now, &req.ctx.locale);
+        }
+        view
+    };
     let filtered_user = match query("user").parse() {
-        Ok(id) => repo.user(id).await?.map(|user| admin::user_view(&user, &[])),
+        Ok(id) => repo.user(id).await?.map(|user| enrich_user(&user)),
         Err(_) => None,
     };
     let mut activity = Vec::with_capacity(rows.len());
@@ -177,7 +195,7 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
         let user = if let Ok(id) = u32::try_from(row.user_id)
             && repo.audit_user_created_at(id).await? <= row.created_at
         {
-            repo.user(id).await?.map(|user| admin::user_view(&user, &[]))
+            repo.user(id).await?.map(|user| enrich_user(&user))
         } else {
             None
         };
@@ -198,6 +216,7 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
         "activities":activity,"activities_pagination":pagination(req,path,more),
         "filters":{"event":query("event"),"user":query("user"),"date_from":query("date_from"),"date_to":query("date_to"),"ip":query("ip")},
         "filtered_user":filtered_user,"activity_types":types,"audit_filter_all_url":link(req,path,("event","")),"audit_filter_urls":urls,
+        "page_title":"Audit Log",
         "list_options":{"sort_control":{"type":"audit","sort":sort,"order":order,"use_query":true,"options":{"created_at":"Date","type":"Event"}}}
     }))
 }
@@ -226,14 +245,7 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
     match rest {
         [] if get => {
             let search = req.query.text("search").trim().to_lowercase();
-            let sort = match req.query.text("sort") {
-                "endpoint" => "endpoint",
-                "created_at" => "created_at",
-                "updated_at" => "updated_at",
-                "active" => "active",
-                _ => "name",
-            };
-            let descending = req.query.text("order") == "desc";
+            let (sort, descending) = super::wiki::preferred_sort(req, "webhooks", "name", false);
             let mut rows = repo.list(actor).await?;
             rows.retain(|row| {
                 row.name.to_lowercase().contains(&search) || row.endpoint.to_lowercase().contains(&search)
@@ -253,15 +265,17 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             for hook in rows.by_ref().take(20) {
                 hooks.push(webhook_view(&hook, repo.events(actor, hook.id).await?));
             }
+            let mut list_options = super::wiki::preferred_list_options("webhooks", sort, descending);
+            list_options["search"] = json!(search);
             req.render("settings.webhooks.index", json!({
                 "webhooks":hooks,"webhooks_pagination":pagination(req,path,rows.next().is_some()),
-                "list_options":{"search":search,"sort_control":{"type":"webhooks","sort":sort,"order":if descending {"desc"} else {"asc"},"use_query":true,
-                "options":{"name":"Name","endpoint":"Endpoint","created_at":"Created","updated_at":"Updated","active":"Status"}}}
+                "page_title":"Webhooks",
+                "list_options":list_options,
             }))
         }
         ["create"] if get => req.render(
             "settings.webhooks.create",
-            json!({"activity_types":types,"model":{"timeout":3,"active":true}}),
+            json!({"activity_types":types,"model":{"timeout":3,"active":true},"page_title":"Create New Webhook"}),
         ),
         ["create"] if req.method == Method::POST => save_webhook(req, None).await,
         [id] | [id, "delete"] => {
@@ -283,7 +297,7 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             } else {
                 "settings.webhooks.delete"
             };
-            req.render(view, json!({"webhook":webhook,"activity_types":types}))
+            req.render(view, json!({"webhook":webhook,"activity_types":types,"page_title":if rest.len() == 1 { "Edit Webhook" } else { "Delete Webhook" }}))
         }
         _ => Err(missing()),
     }
@@ -391,7 +405,8 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
         "users.account.notifications",
         json!({
             "category":"notifications","preferences":preferences,"watches":projected,
-            "watches_pagination":pagination(req,path,watches.next().is_some())
+            "watches_pagination":pagination(req,path,watches.next().is_some()),
+            "page_title":"Notification Preferences"
         }),
     )
 }

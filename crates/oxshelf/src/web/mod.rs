@@ -642,6 +642,8 @@ impl WebRequest<'_> {
         };
         let data = if status == StatusCode::INTERNAL_SERVER_ERROR {
             json!({"message": message})
+        } else if status == StatusCode::FORBIDDEN {
+            json!({"page_title": "Error"})
         } else {
             json!({})
         };
@@ -751,7 +753,27 @@ impl WebRequest<'_> {
             .insert("app-public".into(), settings.get("app-public").await?);
         self.ctx.settings.entry("app-name").or_insert(json!("OxShelf"));
         self.ctx.settings.entry("app-name-header").or_insert(json!(true));
-        for key in ["app-color", "app-color-dark", "app-homepage-type", "app-editor"] {
+        self.ctx.settings.entry("app-footer-links").or_insert(json!([]));
+        for key in [
+            "app-color",
+            "app-color-light",
+            "link-color",
+            "bookshelf-color",
+            "book-color",
+            "chapter-color",
+            "page-color",
+            "page-draft-color",
+            "app-color-dark",
+            "app-color-light-dark",
+            "link-color-dark",
+            "bookshelf-color-dark",
+            "book-color-dark",
+            "chapter-color-dark",
+            "page-color-dark",
+            "page-draft-color-dark",
+            "app-homepage-type",
+            "app-editor",
+        ] {
             self.ctx.settings.entry(key).or_insert_with(|| default_value(key));
         }
 
@@ -798,6 +820,20 @@ impl WebRequest<'_> {
             if !actor.is_guest() {
                 let mut user_map = admin::user_view(actor.user(), &[]).as_object().cloned();
                 if let Some(ref mut map) = user_map {
+                    if let Some(profile) = self
+                        .app
+                        .repo
+                        .user_profiles_by_ids(&[actor.id()])
+                        .await?
+                        .remove(&actor.id())
+                    {
+                        admin::apply_profile_info(
+                            map,
+                            &profile,
+                            &jiff::ZonedDateTime::now(),
+                            &self.ctx.locale,
+                        );
+                    }
                     let connected: Vec<String> =
                         oxshelf_core::access::social::SocialAccountRepo::new(&self.app.repo)
                             .list_for_user(actor.id())
@@ -825,6 +861,8 @@ impl WebRequest<'_> {
                     "books_view_type",
                     "bookshelf_view_type",
                     "bookshelves_view_type",
+                    "ui-shortcuts-enabled",
+                    "ui-shortcuts",
                 ] {
                     if !self.ctx.preferences.contains_key(key) {
                         self.ctx
@@ -832,6 +870,16 @@ impl WebRequest<'_> {
                             .insert(key.into(), settings.get_user(actor.id(), key).await?);
                     }
                 }
+                let raw_shortcuts = self
+                    .ctx
+                    .preferences
+                    .get("ui-shortcuts")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                self.ctx.preferences.insert(
+                    "shortcut-key-map".into(),
+                    admin::shortcut_map_from_json(raw_shortcuts),
+                );
             } else {
                 self.ctx.preferences = self.session.preferences.clone();
             }
@@ -965,9 +1013,28 @@ pub(crate) fn invalidate_file_sessions(
     Ok(())
 }
 
+pub(super) fn bundled_favicon_asset(app: &WebApp) -> Option<(&'static str, Bytes)> {
+    let mut asset = resolve_public_asset(&app.public, "icon.ico").ok()?;
+    let mut bytes = Vec::new();
+    asset.file.read_to_end(&mut bytes).ok()?;
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        asset.content_type
+    };
+    Some((mime, Bytes::from(bytes)))
+}
+
 fn static_meta(app: &WebApp, path: &str, raw_query: &[u8]) -> Option<Response> {
     Some(match path {
-        "/favicon.ico" => static_file(app, "icon.ico", raw_query),
+        "/favicon.ico" => match bundled_favicon_asset(app) {
+            Some((mime, bytes)) => (
+                [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")],
+                bytes,
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
         _ if path.starts_with("/dist/")
             || path.starts_with("/libs/tinymce/")
             || matches!(
@@ -1075,7 +1142,7 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         headers(&mut response, &nonce, false, &app.config);
         response
     } else if (parts.method == Method::GET || head)
-        && let Some(mut response) = meta::dispatch(&app, &path, &parts.headers)
+        && let Some(mut response) = meta::dispatch(&app, &path, &parts.headers, &nonce)
             .await
             .or_else(|| static_meta(&app, &path, raw_query))
     {

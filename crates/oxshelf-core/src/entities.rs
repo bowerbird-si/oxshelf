@@ -799,7 +799,7 @@ impl Repository {
             .push(sort.0.column())
             .push(if sort.1 { " DESC" } else { " ASC" })
             .push(",e.id ASC LIMIT ")
-            .push_bind(limit.min(101))
+            .push_bind(limit.min(1001))
             .push(" OFFSET ")
             .push_bind(offset);
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
@@ -1019,6 +1019,136 @@ impl Repository {
         self.shelf(id).await?.ok_or(DomainError::NotFound)
     }
 
+    /// Creates a shelf with book memberships and an optional cover image in one transaction.
+    pub async fn create_shelf_with_books_and_cover(
+        &self,
+        actor: &UserContext,
+        disks: &crate::media::MediaStorage,
+        input: &ContainerInput<'_>,
+        books: &[u64],
+        cover: Option<crate::media::PreparedCover>,
+    ) -> DomainResult<Shelf> {
+        if cover.is_some() && input.image_id.is_some() {
+            return Err(DomainError::Invalid(
+                "cannot specify both image_id and a cover upload",
+            ));
+        }
+        let images = crate::media::ImageService::new(self, disks);
+        let mut created = Vec::new();
+        let mut commit_attempted = false;
+        let result: DomainResult<u64> = async {
+            let mut tx = self.pool.begin().await?;
+            self.lock_domain(&mut tx).await?;
+            let (id, activity) = self
+                .create_container_on(
+                    &mut tx,
+                    actor,
+                    EntityType::Shelf,
+                    None,
+                    ContainerWrite::Full(input),
+                    (Some(books), None),
+                )
+                .await?;
+            if let Some(cover) = cover {
+                images
+                    .change_cover_on(
+                        &mut tx,
+                        actor,
+                        EntityKey::new(id, EntityType::Shelf),
+                        Some(cover),
+                        &mut created,
+                    )
+                    .await?;
+            }
+            commit_attempted = true;
+            self.commit_with_activities(tx, [&activity]).await?;
+            Ok(id)
+        }
+        .await;
+        match result {
+            Ok(id) => self.shelf(id).await?.ok_or(DomainError::NotFound),
+            Err(error) => {
+                if commit_attempted {
+                    images.clean_created_after_uncertain_commit(&created).await;
+                } else {
+                    images.clean_created(&created).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Creates a book, optionally attaches it to a shelf, and saves its cover image in one transaction.
+    pub async fn create_book_with_cover(
+        &self,
+        actor: &UserContext,
+        disks: &crate::media::MediaStorage,
+        input: &ContainerInput<'_>,
+        shelf_id: Option<u64>,
+        cover: Option<crate::media::PreparedCover>,
+    ) -> DomainResult<Book> {
+        if cover.is_some() && input.image_id.is_some() {
+            return Err(DomainError::Invalid(
+                "cannot specify both image_id and a cover upload",
+            ));
+        }
+        let images = crate::media::ImageService::new(self, disks);
+        let mut created = Vec::new();
+        let mut commit_attempted = false;
+        let result: DomainResult<u64> = async {
+            let mut tx = self.pool.begin().await?;
+            self.lock_domain(&mut tx).await?;
+            if let Some(shelf) = shelf_id {
+                let shelf_row = self
+                    .lock_entity(&mut tx, EntityKey::new(shelf, EntityType::Shelf))
+                    .await?;
+                let access = PermissionApplicator::new(self, actor);
+                access.require(&mut tx, &shelf_row, Permission::View).await?;
+                access.require(&mut tx, &shelf_row, Permission::Update).await?;
+            }
+            let (id, activity) = self
+                .create_container_on(
+                    &mut tx,
+                    actor,
+                    EntityType::Book,
+                    None,
+                    ContainerWrite::Full(input),
+                    (None, None),
+                )
+                .await?;
+            if let Some(shelf) = shelf_id {
+                self.edit_memberships_on(&mut tx, actor, shelf, &[id], true)
+                    .await?;
+            }
+            if let Some(cover) = cover {
+                images
+                    .change_cover_on(
+                        &mut tx,
+                        actor,
+                        EntityKey::new(id, EntityType::Book),
+                        Some(cover),
+                        &mut created,
+                    )
+                    .await?;
+            }
+            commit_attempted = true;
+            self.commit_with_activities(tx, [&activity]).await?;
+            Ok(id)
+        }
+        .await;
+        match result {
+            Ok(id) => self.book(id).await?.ok_or(DomainError::NotFound),
+            Err(error) => {
+                if commit_attempted {
+                    images.clean_created_after_uncertain_commit(&created).await;
+                } else {
+                    images.clean_created(&created).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Creates a book owned by the actor.
     pub async fn create_book(&self, actor: &UserContext, input: &ContainerInput<'_>) -> DomainResult<Book> {
         let id = self
@@ -1107,6 +1237,9 @@ impl Repository {
         input: ContainerWrite<'_>,
         (books, priority): (Option<&[u64]>, Option<u32>),
     ) -> DomainResult<(u64, ActivityEvent)> {
+        if books.is_some() && kind != EntityType::Shelf {
+            return Err(DomainError::Invalid("only shelves support book memberships"));
+        }
         let name = input.name().unwrap_or_default();
         validate_name(name)?;
         let priority = match (kind, book) {
@@ -1146,6 +1279,78 @@ impl Repository {
             .run_assigned_on(db, book, &[key])
             .await?;
         Ok((id, activity))
+    }
+
+    /// Updates a shelf or book and its cover image in one transaction, cleaning superseded files post-commit.
+    pub async fn update_container_with_cover(
+        &self,
+        actor: &UserContext,
+        disks: &crate::media::MediaStorage,
+        key: EntityKey,
+        input: &ContainerInput<'_>,
+        books: Option<&[u64]>,
+        cover: FieldUpdate<Option<crate::media::PreparedCover>>,
+    ) -> DomainResult<Entity> {
+        if !matches!(key.kind, EntityType::Book | EntityType::Shelf) {
+            return Err(DomainError::Invalid(
+                "only books and shelves support cover images",
+            ));
+        }
+        if books.is_some() && key.kind != EntityType::Shelf {
+            return Err(DomainError::Invalid("only shelves support book memberships"));
+        }
+        if matches!(cover, FieldUpdate::Set(_)) && input.image_id.is_some() {
+            return Err(DomainError::Invalid(
+                "cannot specify both image_id and a cover update",
+            ));
+        }
+        let images = crate::media::ImageService::new(self, disks);
+        let mut created = Vec::new();
+        let mut commit_attempted = false;
+        let result: DomainResult<(Entity, Option<u32>)> = async {
+            let mut tx = self.pool.begin().await?;
+            self.lock_domain(&mut tx).await?;
+            let (row, activities) = self
+                .update_container_on(
+                    &mut tx,
+                    actor,
+                    key,
+                    ContainerWrite::Full(input),
+                    books,
+                    (None, None),
+                )
+                .await?;
+            let old = match cover {
+                FieldUpdate::Keep => None,
+                FieldUpdate::Set(cover) => {
+                    images
+                        .change_cover_on(&mut tx, actor, key, cover, &mut created)
+                        .await?
+                }
+            };
+            commit_attempted = true;
+            self.commit_with_activities(tx, &activities).await?;
+            Ok((row, old))
+        }
+        .await;
+        match result {
+            Ok((row, old)) => {
+                if let Some(old) = old
+                    && let Err(error) = images.cleanup_replaced_cover(key, old).await
+                {
+                    log::warn!("Failed to clean up replaced cover {old}: {error}");
+                }
+                Ok(row)
+            }
+            Err(error) => {
+                if commit_attempted {
+                    images.clean_created_after_uncertain_commit(&created).await;
+                } else {
+                    images.clean_created(&created).await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Replaces editable shelf, book or chapter fields and records previous URLs on rename.
@@ -1215,6 +1420,9 @@ impl Repository {
     ) -> DomainResult<(Entity, Vec<ActivityEvent>)> {
         if key.kind == EntityType::Page {
             return Err(DomainError::Invalid("expected a container"));
+        }
+        if books.is_some() && key.kind != EntityType::Shelf {
+            return Err(DomainError::Invalid("only shelves support book memberships"));
         }
         let previous = self.lock_entity(db, key).await?;
         let mut activities = Vec::new();
@@ -2138,6 +2346,7 @@ impl Repository {
         storage: &MediaStorage,
     ) -> DomainResult<Entity> {
         let mut created_cover_files = Vec::new();
+        let mut commit_attempted = false;
         let result = async {
             let mut tx = self.begin_domain_transaction().await?;
             let db = tx.conn();
@@ -2236,14 +2445,20 @@ impl Repository {
             );
             self.emit_entity_event(db, EntityEvent::Created(shelf.key))
                 .await?;
+            commit_attempted = true;
             tx.commit_with_activities(&activities).await?;
             Ok(shelf)
         }
         .await;
         if result.is_err() && !created_cover_files.is_empty() {
-            ImageService::new(self, storage)
-                .clean_created(&created_cover_files)
-                .await;
+            let images = ImageService::new(self, storage);
+            if commit_attempted {
+                images
+                    .clean_created_after_uncertain_commit(&created_cover_files)
+                    .await;
+            } else {
+                images.clean_created(&created_cover_files).await;
+            }
         }
         result
     }

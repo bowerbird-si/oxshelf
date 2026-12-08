@@ -37,6 +37,21 @@ impl Deletion {
     }
 }
 
+/// Detailed breakdown of one recycle-bin deletion for restore/destroy views.
+#[derive(Clone, Debug)]
+pub struct DeletionSummary {
+    /// The deleted root entity, if still present.
+    pub entity: Option<Entity>,
+    /// Child chapters deleted beneath a book.
+    pub chapters: Vec<Entity>,
+    /// Child pages deleted beneath a book or chapter.
+    pub pages: Vec<Entity>,
+    /// Immediate parent book or chapter, if any.
+    pub parent: Option<Entity>,
+    /// Deletion record for the trashed parent, if the parent itself is in the recycle bin.
+    pub parent_deletion: Option<Deletion>,
+}
+
 /// Manages the database side of the recycle bin. Media filesystem removal is deferred to the media adapter.
 ///
 /// ```no_run
@@ -153,6 +168,82 @@ impl<'a> TrashCan<'a> {
         )))
         .fetch_all(&self.0.pool)
         .await?)
+    }
+
+    /// Loads the deleted entity, its trashed children, and any parent/parent-deletion context.
+    pub async fn deletion_summary(
+        &self,
+        actor: &UserContext,
+        deletion: &Deletion,
+    ) -> DomainResult<DeletionSummary> {
+        actor.require(Permission::SettingsManage)?;
+        let entities = self.0.prefix.table("entities");
+        let deletions_table = self.0.prefix.table("deletions");
+        let key = deletion.key();
+        let entity: Option<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE id=? AND type=?"
+        )))
+        .bind(key.id)
+        .bind(key.kind.as_str())
+        .fetch_optional(&self.0.pool)
+        .await?;
+        let mut chapters = Vec::new();
+        let mut pages = Vec::new();
+        if let Some(root) = &entity {
+            if root.key.kind == EntityType::Book {
+                let rows: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT * FROM {entities} WHERE book_id=? AND type IN ('chapter','page') AND deleted_at IS NOT NULL ORDER BY priority,id"
+                )))
+                .bind(root.key.id)
+                .fetch_all(&self.0.pool)
+                .await?;
+                for row in rows {
+                    if row.key.kind == EntityType::Chapter {
+                        chapters.push(row);
+                    } else {
+                        pages.push(row);
+                    }
+                }
+            } else if root.key.kind == EntityType::Chapter {
+                pages = sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT * FROM {entities} WHERE chapter_id=? AND type='page' AND deleted_at IS NOT NULL ORDER BY priority,id"
+                )))
+                .bind(root.key.id)
+                .fetch_all(&self.0.pool)
+                .await?;
+            }
+        }
+        let parent: Option<Entity> = match entity.as_ref().and_then(Self::parent_key) {
+            Some(parent_key) => {
+                sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT * FROM {entities} WHERE id=? AND type=?"
+                )))
+                .bind(parent_key.id)
+                .bind(parent_key.kind.as_str())
+                .fetch_optional(&self.0.pool)
+                .await?
+            }
+            None => None,
+        };
+        let parent_deletion = match parent.as_ref().filter(|p| p.deleted_at.is_some()) {
+            Some(parent_entity) => {
+                sqlx::query_as(AssertSqlSafe(format!(
+                    "SELECT * FROM {deletions_table} WHERE deletable_type=? AND deletable_id=? ORDER BY id DESC LIMIT 1"
+                )))
+                .bind(parent_entity.key.kind.as_str())
+                .bind(parent_entity.key.id)
+                .fetch_optional(&self.0.pool)
+                .await?
+            }
+            None => None,
+        };
+        Ok(DeletionSummary {
+            entity,
+            chapters,
+            pages,
+            parent,
+            parent_deletion,
+        })
     }
 
     /// Counts all trashed entities, including children of trashed books and chapters.

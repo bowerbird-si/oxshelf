@@ -74,7 +74,7 @@ async fn admin(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             req.render(
                 "settings.categories.sorting",
                 json!({
-                    "category":"sorting","version":crate::version(),"sort_rules":sort_rules
+                    "category":"sorting","version":crate::version(),"sort_rules":sort_rules,"page_title":"Settings"
                 }),
             )
         }
@@ -102,7 +102,7 @@ async fn admin(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             let available: Vec<_> = SortRuleOperation::ALL.into_iter().map(operation).collect();
             req.render(
                 "settings.sort-rules.create",
-                json!({"configured_ops":[],"available_ops":available}),
+                json!({"configured_ops":[],"available_ops":available,"page_title":"Create Sort Rule"}),
             )
         }
         ["rules"] if req.method == Method::POST => save(req, None).await,
@@ -121,7 +121,7 @@ async fn admin(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     req.render(
                         "settings.sort-rules.edit",
                         json!({"rule":data,
-                        "configured_ops":data["operations"],"available_ops":available}),
+                        "configured_ops":data["operations"],"available_ops":available,"page_title":"Edit Sort Rule"}),
                     )
                 }
                 Method::PUT => save(req, Some(id)).await,
@@ -239,7 +239,7 @@ async fn book(req: &WebRequest<'_>, slug: &str, action: &str) -> Result<Response
     let sort_rules: Vec<_> = rules.list().await?.iter().map(rule_view).collect();
     req.render(
         "books.sort",
-        json!({"book":book,"current":book,"sort_rules":sort_rules,"book_children":children}),
+        json!({"book":book,"current":book,"sort_rules":sort_rules,"book_children":children,"page_title":format!("Sort Book {}", row.name)}),
     )
 }
 

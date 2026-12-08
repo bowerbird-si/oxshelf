@@ -38,6 +38,27 @@ pub struct TagGroup {
     pub usages: u64,
 }
 
+/// A label group with per-entity-type counts matching BookStack's `/tags` listing.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct TagGroupCounts {
+    /// Name of the label.
+    pub name: String,
+    /// Value of the label when grouped by name and value.
+    pub value: Option<String>,
+    /// Count of distinct values when grouped by name only.
+    pub values: u64,
+    /// Total number of matching labels.
+    pub usages: u64,
+    /// Matching page assignments.
+    pub page_count: u64,
+    /// Matching chapter assignments.
+    pub chapter_count: u64,
+    /// Matching book assignments.
+    pub book_count: u64,
+    /// Matching shelf assignments.
+    pub shelf_count: u64,
+}
+
 /// Reads and replaces labels using the shared entity namespace.
 pub struct TagRepo<'a>(&'a Repository);
 
@@ -96,6 +117,60 @@ impl<'a> TagRepo<'a> {
         let value = if by_value { "r.value" } else { "NULL" };
         let mut q = QueryBuilder::<MySql>::new(format!(
             "SELECT r.name,{value} AS value,CAST(COUNT(DISTINCT r.value) AS UNSIGNED) AS `values`,CAST(COUNT(*) AS UNSIGNED) AS usages FROM {table} r WHERE TRUE"
+        ));
+        if !name.is_empty() {
+            q.push(" AND r.name=").push_bind(name);
+        }
+        if !search.is_empty() {
+            let pattern = format!("%{}%", like(search));
+            q.push(" AND (r.name LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '!' OR r.value LIKE ")
+                .push_bind(pattern)
+                .push(" ESCAPE '!')");
+        }
+        PermissionApplicator::new(self.0, actor).restrict_entity_relation_sql(&mut q);
+        q.push(if by_value {
+            " GROUP BY r.name,r.value"
+        } else {
+            " GROUP BY r.name"
+        });
+        q.push(" ORDER BY ")
+            .push(if sort_usages {
+                "usages"
+            } else if name.is_empty() {
+                "r.name"
+            } else {
+                "r.value"
+            })
+            .push(if descending { " DESC" } else { " ASC" })
+            .push(",r.name,value LIMIT 51 OFFSET ")
+            .push_bind(offset);
+        Ok(q.build_query_as().fetch_all(&self.0.pool).await?)
+    }
+
+    /// Lists 50 visible tag groups with per-entity-type counts plus a lookahead row.
+    pub async fn list_with_counts(
+        &self,
+        actor: &UserContext,
+        search: &str,
+        name: &str,
+        sort_usages: bool,
+        descending: bool,
+        offset: u64,
+    ) -> DomainResult<Vec<TagGroupCounts>> {
+        let table = self.0.prefix.table("tags");
+        let by_value = !name.is_empty() || !search.is_empty();
+        let value = if by_value { "r.value" } else { "NULL" };
+        let mut q = QueryBuilder::<MySql>::new(format!(
+            "SELECT r.name,{value} AS value,\
+             CAST(COUNT(DISTINCT r.value) AS UNSIGNED) AS `values`,\
+             CAST(COUNT(*) AS UNSIGNED) AS usages,\
+             CAST(SUM(IF(r.entity_type='page',1,0)) AS UNSIGNED) AS page_count,\
+             CAST(SUM(IF(r.entity_type='chapter',1,0)) AS UNSIGNED) AS chapter_count,\
+             CAST(SUM(IF(r.entity_type='book',1,0)) AS UNSIGNED) AS book_count,\
+             CAST(SUM(IF(r.entity_type='bookshelf',1,0)) AS UNSIGNED) AS shelf_count \
+             FROM {table} r WHERE TRUE"
         ));
         if !name.is_empty() {
             q.push(" AND r.name=").push_bind(name);

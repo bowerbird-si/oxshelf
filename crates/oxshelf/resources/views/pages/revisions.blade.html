@@ -14,6 +14,11 @@
 
             <div class="flex-container-row my-m items-center justify-space-between wrap gap-x-m gap-y-s">
                 @include('common.pagination', { pagination: revisions_pagination ?? {} })
+                @if(isset(list_options) && isset(list_options.sort_control))
+                    <div>
+                        @include('common.sort', list_options.sort_control)
+                    </div>
+                @endif
             </div>
 
             @if(revisions.len() > 0)

@@ -12,6 +12,25 @@ use crate::{api_tokens::TOKEN_COLUMNS, config::OxShelfConfig};
 use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
 use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
 
+/// Enriched public profile fields for rendering user badges, avatars, and activity metadata.
+#[derive(Clone, Debug, FromRow)]
+pub struct UserProfileInfo {
+    /// Account ID.
+    pub id: u32,
+    /// Display name.
+    pub name: String,
+    /// Profile slug.
+    pub slug: String,
+    /// Stored avatar image ID (`0` when unset).
+    pub image_id: i32,
+    /// Relative avatar path under `/uploads/images/...` when set.
+    pub avatar_path: Option<String>,
+    /// Account creation timestamp.
+    pub created_at: Option<time::OffsetDateTime>,
+    /// Timestamp of the user's most recent recorded activity, if any.
+    pub last_activity_at: Option<time::OffsetDateTime>,
+}
+
 /// Repository for typed, bound queries against a single BookStack namespace.
 ///
 /// ```no_run
@@ -169,6 +188,93 @@ impl Repository {
         query.push(")");
         let rows: Vec<(u32, String)> = query.build_query_as().fetch_all(&self.pool).await?;
         Ok(rows.into_iter().collect())
+    }
+
+    /// Returns enriched profile metadata (avatar path and join date) for a batch of users.
+    pub async fn user_profiles_by_ids(
+        &self,
+        ids: &[u32],
+    ) -> sqlx::Result<std::collections::BTreeMap<u32, UserProfileInfo>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let users = self.prefix.table("users");
+        let images = self.prefix.table("images");
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "SELECT u.id, u.name, u.slug, u.image_id, i.path AS avatar_path, u.created_at, \
+             NULL AS last_activity_at \
+             FROM {users} u \
+             LEFT JOIN {images} i ON i.id = u.image_id AND i.type = 'user' \
+             WHERE u.id IN ("
+        ));
+        let mut values = query.separated(",");
+        for &id in ids {
+            values.push_bind(id);
+        }
+        query.push(")");
+        let rows: Vec<UserProfileInfo> = query.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|row| (row.id, row)).collect())
+    }
+
+    /// Returns the most recent activity timestamp per user for admin user listings.
+    pub async fn user_last_activities_by_ids(
+        &self,
+        ids: &[u32],
+    ) -> sqlx::Result<std::collections::BTreeMap<u32, time::OffsetDateTime>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let activities = self.prefix.table("activities");
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            "SELECT user_id, MAX(created_at) FROM {activities} WHERE user_id IN ("
+        ));
+        let mut values = query.separated(",");
+        for &id in ids {
+            values.push_bind(id);
+        }
+        query.push(") GROUP BY user_id");
+        let rows: Vec<(i32, Option<time::OffsetDateTime>)> =
+            query.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, ts)| u32::try_from(id).ok().zip(ts))
+            .collect())
+    }
+
+    /// Returns cover image paths (`/uploads/images/...`) for a batch of books and shelves.
+    pub async fn entity_cover_paths(
+        &self,
+        keys: &[EntityKey],
+    ) -> sqlx::Result<std::collections::HashMap<EntityKey, String>> {
+        let mut out = std::collections::HashMap::new();
+        let containers = self.prefix.table("entity_container_data");
+        let images = self.prefix.table("images");
+        for kind in [EntityType::Book, EntityType::Shelf] {
+            let ids: Vec<u64> = keys.iter().filter(|k| k.kind == kind).map(|k| k.id).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let image_kind = format!("cover_{}", kind.as_str());
+            let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+                "SELECT c.entity_id, i.path FROM {containers} c \
+                 JOIN {images} i ON i.id = c.image_id AND i.type = "
+            ));
+            query
+                .push_bind(image_kind)
+                .push(" WHERE c.entity_type = ")
+                .push_bind(kind.as_str())
+                .push(" AND c.entity_id IN (");
+            let mut sep = query.separated(",");
+            for &id in &ids {
+                sep.push_bind(id);
+            }
+            query.push(")");
+            let rows: Vec<(u64, String)> = query.build_query_as().fetch_all(&self.pool).await?;
+            for (id, path) in rows {
+                out.insert(EntityKey::new(id, kind), path);
+            }
+        }
+        Ok(out)
     }
 
     /// Looks up a role by ID.

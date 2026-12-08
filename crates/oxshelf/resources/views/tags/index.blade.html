@@ -1,0 +1,59 @@
+@extends('layouts.simple')
+
+@section('body')
+    <div class="container small">
+
+        <main class="card content-wrap mt-xxl">
+
+            <h1 class="list-heading">{{ php::echo(trans('entities.tags')) }}</h1>
+
+            <p class="text-muted">{{ php::echo(trans('entities.tags_index_desc')) }}</p>
+
+            <div class="flex-container-row wrap justify-space-between items-center mb-s gap-m">
+                <div class="block inline mr-xs">
+                    <form method="get" action="{{ php::echo(url(context('app_url'), '/tags')) }}">
+                        @include('form.request-query-inputs', { params: ['name'] })
+                        <input type="text"
+                               name="search"
+                               placeholder="{{ php::echo(trans('common.search')) }}"
+                               value="{{ php::echo(list_options.search) }}">
+                    </form>
+                </div>
+                <div class="block inline">
+                    @include('common.sort', list_options.sort_control)
+                </div>
+            </div>
+
+            @if(php::boolval(name_filter))
+                <div class="my-m">
+                    <strong class="mr-xs">{{ php::echo(trans('common.filter_active')) }}</strong>
+                    @include('entities.tag', { tag: active_filter_tag })
+                    <form method="get" action="{{ php::echo(url(context('app_url'), '/tags')) }}" class="inline block">
+                        @include('form.request-query-inputs', { params: ['search'] })
+                        <button class="text-button text-warn">@icon('close'){{ php::echo(trans('common.filter_clear')) }}</button>
+                    </form>
+                </div>
+            @endif
+
+            @if(tags.len() > 0)
+                <div class="item-list mt-m">
+                    @foreach(tag in tags)
+                        @include('tags.parts.tags-list-item', { tag, name_filter })
+                    @endforeach
+                </div>
+
+                <div class="my-m">
+                    @include('common.pagination', { pagination: tags_pagination ?? {} })
+                </div>
+            @else
+                <p class="text-muted italic my-xl">
+                    {{ php::echo(trans('common.no_items')) }}.
+                    <br>
+                    {{ php::echo(trans('entities.tags_list_empty_hint')) }}
+                </p>
+            @endif
+        </main>
+
+    </div>
+
+@stop

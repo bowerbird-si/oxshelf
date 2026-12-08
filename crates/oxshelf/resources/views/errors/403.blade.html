@@ -1,0 +1,17 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small py-xl">
+
+        <main class="card content-wrap auto-height">
+            <div id="main-content" class="body">
+                <h3>{{ php::echo(trans('errors.error_occurred')) }}</h3>
+                <h5 class="mb-m">{{ php::echo(message ?? trans('errors.permission')) }}</h5>
+                <p><a href="{{ php::echo(url(context('app_url'), '/')) }}" class="button outline">{{ php::echo(trans('errors.return_home')) }}</a></p>
+            </div>
+        </main>
+
+    </div>
+
+@stop

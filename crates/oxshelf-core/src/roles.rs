@@ -89,6 +89,25 @@ impl Repository {
         Ok(rows.into_iter().map(|row| (row.role, row.users_count)).collect())
     }
 
+    /// Lists users currently assigned to the given role.
+    pub async fn role_users(
+        &self,
+        actor: &UserContext,
+        role_id: u32,
+    ) -> DomainResult<Vec<crate::models::User>> {
+        actor.require(Permission::UserRolesManage)?;
+        let users = self.prefix.table("users");
+        let membership = self.prefix.table("role_user");
+        Ok(sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT u.id, u.name, u.email, u.slug, u.external_auth_id, u.system_name, u.email_confirmed \
+             FROM {users} u JOIN {membership} m ON m.user_id = u.id \
+             WHERE m.role_id = ? ORDER BY u.name, u.id"
+        )))
+        .bind(role_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Creates a custom role, grants the selected permissions, and indexes its view permissions.
     pub async fn create_role(&self, actor: &UserContext, input: &RoleInput<'_>) -> DomainResult<Role> {
         let names: Vec<_> = input

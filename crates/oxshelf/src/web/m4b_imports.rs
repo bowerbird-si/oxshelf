@@ -97,9 +97,10 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
     }
     let repo = repo(req.app);
     match (id, req.method.clone()) {
-        (None, Method::GET | Method::HEAD) => {
-            req.render("exports.import", json!({"imports":repo.list(&actor).await?}))
-        }
+        (None, Method::GET | Method::HEAD) => req.render(
+            "exports.import",
+            json!({"imports":repo.list(&actor).await?,"page_title":"Import"}),
+        ),
         (None, Method::POST) => {
             let Some(bytes) = upload(&mut req.files) else {
                 return Ok(flash_errors(
@@ -140,6 +141,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     "import": import, "items": items, "uploader": uploader, "size": size, "needs_parent": import.r#type != "book",
                     "parent_types": if import.r#type == "chapter" { "book" } else { "chapter,book" },
                     "parent_permission": format!("{}-create", import.r#type),
+                    "page_title": format!("Import {}", import.name),
                 }),
             )
         }

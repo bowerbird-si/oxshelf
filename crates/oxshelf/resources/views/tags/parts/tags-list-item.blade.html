@@ -1,0 +1,31 @@
+<div class="item-list-row flex-container-row items-center wrap">
+    <div class="{{ if php::boolval(name_filter) && php::boolval(tag.value) { 'flex-2' } else { 'flex' } }} py-s px-m min-width-m">
+        <span class="text-bigger mr-xl">@include('entities.tag', { tag })</span>
+    </div>
+    <div class="flex-2 flex-container-row justify-center items-center gap-m py-s px-m min-width-l wrap">
+        <a href="{{ php::echo(url(context('app_url'), tag.search_url)) }}"
+           title="{{ php::echo(trans('entities.tags_usages')) }}"
+           class="flex fill-area min-width-xxs bold text-right text-muted"><span class="opacity-60">@icon('leaderboard')</span>{{ php::echo(tag.usages) }}</a>
+        <a href="{{ php::echo(url(context('app_url'), tag.page_url)) }}"
+           title="{{ php::echo(trans('entities.tags_assigned_pages')) }}"
+           class="flex fill-area min-width-xxs bold text-right text-page"><span class="opacity-60">@icon('page')</span>{{ php::echo(tag.page_count) }}</a>
+        <a href="{{ php::echo(url(context('app_url'), tag.chapter_url)) }}"
+           title="{{ php::echo(trans('entities.tags_assigned_chapters')) }}"
+           class="flex fill-area min-width-xxs bold text-right text-chapter"><span class="opacity-60">@icon('chapter')</span>{{ php::echo(tag.chapter_count) }}</a>
+        <a href="{{ php::echo(url(context('app_url'), tag.book_url)) }}"
+           title="{{ php::echo(trans('entities.tags_assigned_books')) }}"
+           class="flex fill-area min-width-xxs bold text-right text-book"><span class="opacity-60">@icon('book')</span>{{ php::echo(tag.book_count) }}</a>
+        <a href="{{ php::echo(url(context('app_url'), tag.shelf_url)) }}"
+           title="{{ php::echo(trans('entities.tags_assigned_shelves')) }}"
+           class="flex fill-area min-width-xxs bold text-right text-bookshelf"><span class="opacity-60">@icon('bookshelf')</span>{{ php::echo(tag.shelf_count) }}</a>
+    </div>
+    @if(php::boolval(tag.values ?? 0))
+        <div class="flex text-s-right text-muted py-s px-m min-width-s">
+            <a href="{{ php::echo(url(context('app_url'), tag.filter_url)) }}">{{ php::echo(trans('entities.tags_x_unique_values', { count: tag.values })) }}</a>
+        </div>
+    @elseif(!php::boolval(name_filter))
+        <div class="flex text-s-right text-muted py-s px-m min-width-s">
+            <a href="{{ php::echo(url(context('app_url'), tag.filter_url)) }}">{{ php::echo(trans('entities.tags_all_values')) }}</a>
+        </div>
+    @endif
+</div>

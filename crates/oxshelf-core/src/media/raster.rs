@@ -153,6 +153,74 @@ pub(super) async fn process_cover(bytes: Vec<u8>, ext: &str) -> DomainResult<Pro
     process_image(bytes, ext, MAX_BYTES, true).await
 }
 
+pub(super) async fn process_system(
+    bytes: Vec<u8>,
+    ext: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    force_png: bool,
+) -> DomainResult<(Vec<u8>, Raster)> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(INVALID);
+    }
+    let kind = Raster::sniff(&bytes)
+        .filter(|kind| kind.permits(ext))
+        .ok_or(INVALID)?;
+    static WORKERS: std::sync::LazyLock<Arc<Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
+    let permit = WORKERS
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| DomainError::Storage)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match kind {
+            Raster::Png => {
+                png(&bytes).ok_or(INVALID)?;
+            }
+            Raster::Jpeg => {
+                jpeg(&bytes).ok_or(INVALID)?;
+            }
+            Raster::Gif => {
+                gif(&bytes).ok_or(INVALID)?;
+            }
+            Raster::Webp => {
+                let size = bytes
+                    .get(4..8)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes);
+                if size.map(u64::from).map(|size| size + 8) != Some(bytes.len() as u64) {
+                    return Err(INVALID);
+                }
+            }
+            Raster::Avif => return Err(INVALID),
+        }
+        let out_kind = if force_png { Raster::Png } else { kind };
+        let format = out_kind.format()?;
+        let mut options = ImageOptions::default();
+        options.max_dimension = 8192;
+        options.max_pixels = 20_000_000;
+        options.max_input_bytes = usize::try_from(MAX_BYTES).unwrap_or(usize::MAX);
+        options.decode_animation = false;
+        options.strip = true;
+        let mut image = ImageManager::new(options).read(&bytes).map_err(|_| INVALID)?;
+        match (width, height) {
+            (Some(w), Some(h)) if w == h => {
+                image.cover(w, h, Alignment::Center).map_err(|_| INVALID)?;
+            }
+            (w, h) if w.is_some() || h.is_some() => {
+                image.scale_down(w, h).map_err(|_| INVALID)?;
+            }
+            _ => {}
+        }
+        let encoded = image.encode(format, None).map_err(|_| INVALID)?.into_bytes();
+        Ok((encoded, out_kind))
+    })
+    .await
+    .map_err(|_| DomainError::Storage)?
+}
+
 async fn process_image(bytes: Vec<u8>, ext: &str, max_bytes: u64, cover: bool) -> DomainResult<Processed> {
     if bytes.len() as u64 > max_bytes {
         return Err(INVALID);

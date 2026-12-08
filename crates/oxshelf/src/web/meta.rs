@@ -1,23 +1,133 @@
 use super::{
-    Failure, HeaderMap, Html, IntoResponse, Json, Response, SettingsRepo, StatusCode, WebApp, header, json,
-    token,
+    Body, Failure, HeaderMap, Html, IntoResponse, Json, RenderRequestContext, Response, Session,
+    SettingsRepo, StatusCode, Value, WebApp, coerce, default_value, header, json, session_actor,
+    session_cookies, token, valid_token,
 };
+use oxshelf_core::media::ImageService;
 use oxshelf_lang::{LocaleManager, Translator};
 use std::{
     io::{self, Read},
     time::Duration,
 };
+use tokio_util::io::ReaderStream;
 
-pub(super) async fn dispatch(app: &WebApp, path: &str, headers: &HeaderMap) -> Option<Response> {
+pub(super) async fn dispatch(app: &WebApp, path: &str, headers: &HeaderMap, nonce: &str) -> Option<Response> {
     let result = match path {
         "/status" => return Some(status(app).await),
+        "/favicon.ico" => return favicon(app).await,
         "/robots.txt" => robots(app).await,
         "/manifest.json" => manifest(app).await,
         "/opensearch.xml" => opensearch(app, headers).await,
-        "/licenses" => return Some(licenses(app)),
+        "/licenses" => return Some(licenses(app, headers, nonce).await),
         _ => return None,
     };
     Some(result.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+}
+
+/// Returns `raw`'s path relative to `base` (without a leading `/`) when `raw` is an
+/// `http`/`https` URL matching `base`'s parsed origin and mount-path boundary.
+pub(super) fn local_url_relative_path(raw: &str, base: &url::Url) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.origin() != base.origin() {
+        return None;
+    }
+    let base_path = base.path().trim_end_matches('/');
+    let path = parsed.path();
+    let rel = if base_path.is_empty() {
+        path.trim_start_matches('/')
+    } else if path == base_path {
+        ""
+    } else {
+        path.strip_prefix(base_path)?.strip_prefix('/')?
+    };
+    Some(rel.to_owned())
+}
+
+enum FaviconTarget {
+    LocalSystem(String),
+    ExternalRedirect(String),
+    BundledIco,
+}
+
+fn decode_local_system_path(rel_path: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(rel_path)
+        .decode_utf8()
+        .ok()?;
+    let decoded = decoded.trim_start_matches('/');
+    if !decoded.starts_with("uploads/images/system/")
+        || decoded.contains(['%', '\\', '?', '#'])
+        || decoded.chars().any(char::is_control)
+        || decoded
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(decoded.to_owned())
+}
+
+async fn resolve_favicon_target(app: &WebApp) -> FaviconTarget {
+    let Ok(setting) = SettingsRepo::new(&app.repo).get("app-icon-32").await else {
+        return FaviconTarget::BundledIco;
+    };
+    let Some(value) = setting
+        .as_str()
+        .filter(|v| !v.is_empty() && *v != "0" && *v != "none")
+    else {
+        return FaviconTarget::BundledIco;
+    };
+    if let Ok(parsed) = url::Url::parse(value)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        if let Ok(base) = app.config.url(&[])
+            && let Some(rel) = local_url_relative_path(value, &base)
+            && let Some(decoded) = decode_local_system_path(&rel)
+        {
+            return FaviconTarget::LocalSystem(decoded);
+        }
+        return FaviconTarget::ExternalRedirect(parsed.into());
+    }
+    let path_only = value.split(['?', '#']).next().unwrap_or(value);
+    let mount = app.mount();
+    let stripped = if !mount.is_empty() {
+        path_only
+            .strip_prefix(mount)
+            .filter(|tail| tail.starts_with('/'))
+            .unwrap_or(path_only)
+    } else {
+        path_only
+    };
+    match decode_local_system_path(stripped.trim_start_matches('/')) {
+        Some(decoded) => FaviconTarget::LocalSystem(decoded),
+        None => FaviconTarget::BundledIco,
+    }
+}
+
+async fn favicon(app: &WebApp) -> Option<Response> {
+    match resolve_favicon_target(app).await {
+        FaviconTarget::LocalSystem(decoded) => serve_system_favicon(app, &decoded).await,
+        FaviconTarget::ExternalRedirect(location) => Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, location)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::empty())
+            .ok(),
+        FaviconTarget::BundledIco => None,
+    }
+}
+
+async fn serve_system_favicon(app: &WebApp, decoded_rel_path: &str) -> Option<Response> {
+    let service = ImageService::new(&app.repo, &app.media_storage);
+    let image = service.serve(None, decoded_rel_path).await.ok()?;
+    let len = image.object.metadata().len;
+    let reader = image.object.reader(None).await.ok()?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, image.mime)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(ReaderStream::new(reader)))
+        .ok()
 }
 
 async fn status(app: &WebApp) -> Response {
@@ -117,6 +227,24 @@ async fn icons(app: &WebApp) -> Result<Vec<(u16, String)>, Failure> {
     Ok(result)
 }
 
+fn icon_mime(source: &str) -> Option<&'static str> {
+    let path = url::Url::parse(source)
+        .ok()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_else(|| source.split(['?', '#']).next().unwrap_or(source).to_owned());
+    let ext = path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("svg") => Some("image/svg+xml"),
+        Some("ico") => Some("image/vnd.microsoft.icon"),
+        Some("avif") => Some("image/avif"),
+        _ => None,
+    }
+}
+
 async fn manifest(app: &WebApp) -> Result<Response, Failure> {
     let settings = SettingsRepo::new(&app.repo);
     let name = settings.get("app-name").await?;
@@ -128,12 +256,47 @@ async fn manifest(app: &WebApp) -> Result<Response, Failure> {
         .await?
         .into_iter()
         .map(|(size, source)| {
-            json!({
-                "src": source, "sizes": format!("{size}x{size}"), "type": "image/png"
-            })
+            let mut entry = json!({
+                "src": source, "sizes": format!("{size}x{size}")
+            });
+            if let Some(mime) = icon_mime(&source) {
+                entry["type"] = json!(mime);
+            }
+            entry
         })
         .collect::<Vec<_>>();
-    icons.push(json!({"src":url(app, "favicon.ico"), "sizes":"48x48", "type":"image/vnd.microsoft.icon"}));
+    let bundled_mime = super::bundled_favicon_asset(app).map_or("image/vnd.microsoft.icon", |(mime, _)| mime);
+    let favicon_entry = match resolve_favicon_target(app).await {
+        FaviconTarget::LocalSystem(decoded) => {
+            let service = ImageService::new(&app.repo, &app.media_storage);
+            if let Ok(image) = service.serve(None, &decoded).await {
+                json!({
+                    "src": url(app, "favicon.ico"),
+                    "sizes": "32x32",
+                    "type": image.mime,
+                })
+            } else {
+                json!({
+                    "src": url(app, "favicon.ico"),
+                    "sizes": "48x48",
+                    "type": bundled_mime,
+                })
+            }
+        }
+        FaviconTarget::ExternalRedirect(target) => {
+            let mut entry = json!({"src": url(app, "favicon.ico")});
+            if let Some(mime) = icon_mime(&target) {
+                entry["type"] = json!(mime);
+            }
+            entry
+        }
+        FaviconTarget::BundledIco => json!({
+            "src": url(app, "favicon.ico"),
+            "sizes": "48x48",
+            "type": bundled_mime,
+        }),
+    };
+    icons.push(favicon_entry);
     Ok(Json(json!({
         "name": name, "short_name": name, "start_url": "./", "scope": app.location("/"),
         "display": "standalone", "background_color": if dark { "#111111" } else { "#F2F2F2" },
@@ -198,11 +361,19 @@ async fn opensearch(app: &WebApp, headers: &HeaderMap) -> Result<Response, Failu
         escape(&description),
     );
     for (size, source) in icons(app).await?.into_iter().rev() {
-        let _ = writeln!(
-            xml,
-            "  <Image width=\"{size}\" height=\"{size}\" type=\"image/png\">{}</Image>",
-            escape(&source)
-        );
+        if let Some(mime) = icon_mime(&source) {
+            let _ = writeln!(
+                xml,
+                "  <Image width=\"{size}\" height=\"{size}\" type=\"{mime}\">{}</Image>",
+                escape(&source)
+            );
+        } else {
+            let _ = writeln!(
+                xml,
+                "  <Image width=\"{size}\" height=\"{size}\">{}</Image>",
+                escape(&source)
+            );
+        }
     }
     let _ = writeln!(
         xml,
@@ -220,8 +391,8 @@ async fn opensearch(app: &WebApp, headers: &HeaderMap) -> Result<Response, Failu
         .into_response())
 }
 
-fn licenses(app: &WebApp) -> Response {
-    let mut html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Licenses</title></head><body><main><h1>Licenses</h1>".to_owned();
+async fn licenses(app: &WebApp, headers: &HeaderMap, nonce: &str) -> Response {
+    let mut sections = Vec::new();
     for (title, path) in [
         ("OxShelf MIT License", "LICENSE"),
         ("BookStack MIT License", "NOTICE"),
@@ -253,11 +424,156 @@ fn licenses(app: &WebApp) -> Response {
             }
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
-        html.push_str(&format!(
-            "<section><h2>{title}</h2><pre>{}</pre></section>",
-            escape(&contents)
-        ));
+        sections.push(json!({"title": title, "contents": contents}));
     }
-    html.push_str("<p>BookStack® is a UK registered trade mark of Daniel Brown.</p><section><h2>Third-party Rust crate licenses</h2><p>OxShelf incorporates separately licensed Rust crates. See each dependency’s license and copyright notices in the corresponding crate source and the pinned dependency versions in Cargo.lock.</p></section></main></body></html>");
-    Html(html).into_response()
+    let mut ctx = RenderRequestContext {
+        csp_nonce: nonce.to_owned(),
+        app_url: app.mount().into(),
+        base_url: app.config.url(&[]).map_or_else(
+            |_| String::new(),
+            |url| url.as_str().trim_end_matches('/').to_owned(),
+        ),
+        current_url: app.location("/licenses"),
+        ..Default::default()
+    };
+    let settings = SettingsRepo::new(&app.repo);
+    if let Ok(rows) = settings.list(None).await {
+        ctx.settings = rows
+            .into_iter()
+            .map(|s| (s.setting_key, coerce(&s.value, &s.value_type, Value::Null)))
+            .collect();
+    }
+    ctx.settings.entry("app-name").or_insert(json!("OxShelf"));
+    ctx.settings.entry("app-name-header").or_insert(json!(true));
+    ctx.settings.entry("app-footer-links").or_insert(json!([]));
+    for key in [
+        "app-color",
+        "app-color-light",
+        "link-color",
+        "bookshelf-color",
+        "book-color",
+        "chapter-color",
+        "page-color",
+        "page-draft-color",
+        "app-color-dark",
+        "app-color-light-dark",
+        "link-color-dark",
+        "bookshelf-color-dark",
+        "book-color-dark",
+        "chapter-color-dark",
+        "page-color-dark",
+        "page-draft-color-dark",
+    ] {
+        ctx.settings.entry(key).or_insert_with(|| default_value(key));
+    }
+    let accepted = headers
+        .get_all(header::ACCEPT_LANGUAGE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    let default_locale = app.config.get("APP_LANG").unwrap_or("en");
+    ctx.locale = LocaleManager::resolve_for_guest_with_session(
+        Some(&accepted),
+        app.config.auto_lang_public(),
+        None,
+        default_locale,
+    )
+    .to_owned();
+    ctx.preferences
+        .insert("dark-mode-enabled".into(), json!(app.config.default_dark_mode()));
+    // Read-only session inspection: never creates, rotates, or writes a session for stateless probes.
+    let mut cookies = session_cookies(headers, app.cookie_name());
+    if let Some(id) = cookies.next()
+        && cookies.next().is_none()
+        && valid_token(id)
+    {
+        let existing = {
+            let _guard = app.session_io.read().await;
+            app.services.sessions.read(id).ok().flatten()
+        };
+        if let Some(bytes) = existing
+            && let Ok(session) = serde_json::from_slice::<Session>(&bytes)
+            && valid_token(&session.csrf)
+            && let Ok(Some(actor)) = session_actor(&app.repo, &session).await
+        {
+            ctx.csrf_token = session.csrf;
+            let user = actor.user();
+            let mut user_json = super::admin::user_view(user, &[]);
+            if let Ok(profiles) = app.repo.user_profiles_by_ids(&[user.id]).await
+                && let Some(info) = profiles.get(&user.id)
+                && let Some(map) = user_json.as_object_mut()
+            {
+                super::admin::apply_profile_info(map, info, &jiff::ZonedDateTime::now(), &ctx.locale);
+            }
+            ctx.user = user_json.as_object().cloned();
+            for name in actor.permission_names() {
+                ctx.permissions.insert(name.into(), true);
+            }
+            if !actor.is_guest() {
+                if let Ok(dark) = settings.get_user(actor.id(), "dark-mode-enabled").await {
+                    ctx.preferences.insert("dark-mode-enabled".into(), dark);
+                }
+                if let Ok(Value::String(lang)) = settings.get_user(actor.id(), "language").await {
+                    ctx.locale = LocaleManager::resolve_for_user(Some(&lang), default_locale).to_owned();
+                }
+            }
+        }
+    }
+    match app.views.render(
+        "help.licenses",
+        json!({"page_title": "Licenses", "sections": sections}),
+        &ctx,
+    ) {
+        Ok(html) => Html(html).into_response(),
+        Err(error) => {
+            eprintln!("OxShelf view help.licenses: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_url_relative_path;
+
+    #[test]
+    fn local_url_relative_path_enforces_origin_and_mount_boundaries() {
+        let root = url::Url::parse("https://example.test").unwrap();
+        assert_eq!(
+            local_url_relative_path("https://example.test/uploads/images/system/a.png", &root).as_deref(),
+            Some("uploads/images/system/a.png")
+        );
+        assert_eq!(
+            local_url_relative_path(
+                "https://example.test.cdn.example/uploads/images/system/a.png",
+                &root
+            ),
+            None
+        );
+        assert_eq!(
+            local_url_relative_path("https://example.test:8443/uploads/images/system/a.png", &root),
+            None
+        );
+        assert_eq!(
+            local_url_relative_path("http://example.test/uploads/images/system/a.png", &root),
+            None
+        );
+        assert_eq!(local_url_relative_path("javascript:alert(1)", &root), None);
+
+        let mounted = url::Url::parse("https://example.test/wiki").unwrap();
+        assert_eq!(
+            local_url_relative_path("https://example.test/wiki/uploads/images/system/a.png", &mounted)
+                .as_deref(),
+            Some("uploads/images/system/a.png")
+        );
+        assert_eq!(
+            local_url_relative_path("https://example.test/wiki-assets/a.png", &mounted),
+            None
+        );
+        assert_eq!(
+            local_url_relative_path("https://example.test/other/a.png", &mounted),
+            None
+        );
+    }
 }

@@ -147,7 +147,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             if !prevent_auto_init && LoginService::should_auto_initiate(&req.app.config) {
                 return req.render(
                     "auth.login-initiate",
-                    json!({"auth_method": auth_method.as_str()}),
+                    json!({"auth_method": auth_method.as_str(), "page_title": "Log in"}),
                 );
             }
             req.render(
@@ -155,6 +155,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 json!({
                     "auth_method": auth_method.as_str(),
                     "social_drivers": social::active_drivers_map(req.app),
+                    "page_title": "Log in",
                 }),
             )
         }
@@ -238,7 +239,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             if get {
                 return req.render(
                     "auth.register",
-                    json!({"social_drivers": social::active_drivers_map(req.app)}),
+                    json!({"social_drivers": social::active_drivers_map(req.app), "page_title": "Sign up"}),
                 );
             }
             if !req.form.text("username").is_empty() {
@@ -275,12 +276,17 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 Err(error) => Err(error.into()),
             }
         }
-        ["register", "confirm"] if get => req.render("auth.register-confirm", json!({})),
+        ["register", "confirm"] if get => {
+            req.render("auth.register-confirm", json!({"page_title": "Confirm Email"}))
+        }
         ["register", "confirm", "awaiting"] if get => {
             if req.session.pending_email.is_none() {
                 return Ok(req.redirect("/login"));
             }
-            req.render("auth.register-confirm-awaiting", json!({}))
+            req.render(
+                "auth.register-confirm-awaiting",
+                json!({"page_title": "Awaiting Approval"}),
+            )
         }
         ["register", "confirm", "resend"] if post => {
             let Some(email) = &req.session.pending_email else {
@@ -307,10 +313,13 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 Ok(req.redirect("/register/confirm"))
             }
         }
-        ["register", "confirm", token] if get => {
-            req.render("auth.register-confirm-accept", json!({"token":token}))
+        ["register", "confirm", token] if get => req.render(
+            "auth.register-confirm-accept",
+            json!({"token":token, "page_title": "Confirm Email"}),
+        ),
+        ["password", "email"] if get && standard => {
+            req.render("auth.passwords.email", json!({"page_title": "Reset Password"}))
         }
-        ["password", "email"] if get && standard => req.render("auth.passwords.email", json!({})),
         ["password", "email"] if post && standard => {
             let email: String = req.form.text("email").trim().chars().take(192).collect();
             let permit = req
@@ -342,7 +351,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
         ["password", "reset", token] if get && standard => req.render(
             "auth.passwords.reset",
-            json!({"token": token, "model": {"email":req.query.text("email")}}),
+            json!({"token": token, "model": {"email":req.query.text("email")}, "page_title": "Reset Password"}),
         ),
         ["password", "reset"] if post && standard => {
             let token = req.form.text("token");
@@ -388,7 +397,10 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 return Ok(req.redirect("/"));
             }
             if get {
-                return req.render("auth.invite-set-password", json!({"token":token}));
+                return req.render(
+                    "auth.invite-set-password",
+                    json!({"token":token, "page_title": "Set Password"}),
+                );
             }
             let password = req.form.text("password");
             match repo.consume_invite(token, password).await {

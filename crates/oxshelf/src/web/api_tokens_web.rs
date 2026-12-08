@@ -59,10 +59,13 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         |id| format!("/api-tokens/{user_id}/{id}"),
     );
     match (api_token, deleting, &req.method) {
-        (None, false, _) if read => req.render("users.api-tokens.create", json!({"user":user,"back":back})),
+        (None, false, _) if read => req.render(
+            "users.api-tokens.create",
+            json!({"user":user,"back":back,"page_title":"Create API Token"}),
+        ),
         (Some(token), true, _) if read => req.render(
             "users.api-tokens.delete",
-            json!({"user":user,"token":token_view(&token)}),
+            json!({"user":user,"token":token_view(&token),"page_title":"Delete API Token"}),
         ),
         (Some(token), false, _) if read => {
             let token_url = token_view(&token);
@@ -73,7 +76,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             };
             req.render(
                 "users.api-tokens.edit",
-                json!({"user":user,"token":token_url,"model":token_url,"secret":secret,"back":back}),
+                json!({"user":user,"token":token_url,"model":token_url,"secret":secret,"back":back,"page_title":"Edit API Token"}),
             )
         }
         (None, false, &Method::POST) => {

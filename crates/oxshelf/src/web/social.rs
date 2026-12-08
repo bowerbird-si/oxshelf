@@ -51,7 +51,7 @@ fn signed_in_member<'a>(req: &'a WebRequest<'_>) -> Option<&'a UserContext> {
 
 fn driver_not_found(req: &WebRequest<'_>) -> Result<Response> {
     let msg = translate(req, "errors.social_driver_not_found", &[]);
-    let mut resp = req.render("errors.404", json!({"message": msg}))?;
+    let mut resp = req.render("errors.404", json!({"message": msg, "page_title": "Not Found"}))?;
     *resp.status_mut() = StatusCode::NOT_FOUND;
     Ok(resp)
 }
@@ -63,7 +63,7 @@ fn driver_not_configured(req: &WebRequest<'_>, driver: SocialDriver) -> Result<R
         "errors.social_driver_not_configured",
         &[("socialAccount", title)],
     );
-    let mut resp = req.render("errors.500", json!({"message": msg}))?;
+    let mut resp = req.render("errors.500", json!({"message": msg, "page_title": "Error"}))?;
     *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
     Ok(resp)
 }

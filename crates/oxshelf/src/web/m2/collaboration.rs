@@ -1,11 +1,14 @@
 use super::super::{
     Failure, Response, Result, WebRequest, intended, method_not_allowed, missing, redirect,
-    wiki::{canonical, meta_view, number, part, preferred_sort},
+    wiki::{
+        canonical, meta_view_with_time, number, part, preferred_list_options, preferred_sort,
+        relative_activity_time,
+    },
 };
 use axum::{
     Json,
     http::{Method, StatusCode},
-    response::{Html, IntoResponse},
+    response::IntoResponse,
 };
 use oxshelf_core::{
     DomainError,
@@ -15,10 +18,11 @@ use oxshelf_core::{
     },
     models::{EntityKey, EntityType},
     permissions::Permission,
+    repository::UserProfileInfo,
     settings::coerce,
 };
 use serde_json::{Value, json};
-use std::fmt::Write as _;
+use std::collections::BTreeMap;
 
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Option<Result<Response>> {
     Some(match path {
@@ -103,14 +107,23 @@ async fn templates(req: &WebRequest<'_>) -> Result<Response> {
     } else {
         json!({})
     };
+    let now = jiff::ZonedDateTime::now();
     let templates: Vec<_> = rows.into_iter().take(10).map(|row| json!({
         "id":row.key.id,"name":row.name,"updated_at_absolute":row.updated_at.map(|time|time.to_string()),
-        "updated_at_relative":""
+        "updated_at_relative":row.updated_at.and_then(|t| relative_activity_time(t, &now, &req.ctx.locale)).unwrap_or_default()
     })).collect();
     req.render(
         "pages.parts.template-manager-list",
         json!({"templates":templates,"templates_pagination":pagination}),
     )
+}
+
+fn tag_search_url(term: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("term", term)
+        .finish()
+        .replace('*', "%2A");
+    format!("/search?{query}")
 }
 
 async fn tags(req: &WebRequest<'_>) -> Result<Response> {
@@ -119,7 +132,7 @@ async fn tags(req: &WebRequest<'_>) -> Result<Response> {
     let name = req.query.text("name");
     let (field, descending) = preferred_sort(req, "tags", "name", false);
     let rows = TagRepo::new(&req.app.repo)
-        .list(
+        .list_with_counts(
             req.actor()?,
             search,
             name,
@@ -128,48 +141,76 @@ async fn tags(req: &WebRequest<'_>) -> Result<Response> {
             (page - 1) * 50,
         )
         .await?;
-    let mut out = String::new();
-    write!(out, r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Tags</title><main><h1>Tags</h1>
-        <form action="{}"><label>Search tags <input name="search" value="{}"></label><input type="hidden" name="name" value="{}"><button>Search</button></form>
-        <table><thead><tr><th>Name</th><th>Value</th><th>Usages</th></tr></thead><tbody>"#,
-        escape(&req.app.location("/tags")), escape(search), escape(name)).map_err(|_| Failure::Internal)?;
-    for tag in rows.iter().take(50) {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("name", &tag.name)
-            .finish();
-        write!(
-            out,
-            r#"<tr><td><a href="?{}">{}</a></td><td>{}</td><td>{}</td></tr>"#,
-            escape(&query),
-            escape(&tag.name),
-            escape(tag.value.as_deref().unwrap_or_default()),
-            tag.usages
-        )
-        .map_err(|_| Failure::Internal)?;
-    }
-    out.push_str("</tbody></table><nav>");
-    for (enabled, num, rel) in [(page > 1, page - 1, "prev"), (rows.len() > 50, page + 1, "next")] {
-        if enabled {
-            let link = req.app.location(&page_link(
-                req,
-                "/tags",
-                num,
-                &["search", "name", "sort", "order"],
-            ));
-            write!(out, r#"<a rel="{rel}" href="{}">{rel}</a> "#, escape(&link))
-                .map_err(|_| Failure::Internal)?;
-        }
-    }
-    out.push_str("</nav></main></html>");
-    Ok(Html(out).into_response())
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let has_more = rows.len() > 50;
+    let link = |num| page_link(req, "/tags", num, &["search", "name", "sort", "order"]);
+    let pagination = if page > 1 || has_more {
+        json!({
+            "links": [{"label": page, "active": true}],
+            "previous": (page > 1).then(|| link(page - 1)),
+            "next": has_more.then(|| link(page + 1)),
+        })
+    } else {
+        json!({})
+    };
+    let by_value = !name.is_empty() || !search.is_empty();
+    let tags: Vec<Value> = rows
+        .into_iter()
+        .take(50)
+        .map(|tag| {
+            let val = tag.value.as_deref().unwrap_or_default();
+            let name_term = format!("[{}]", tag.name);
+            let value_term = format!("[{}={}]", tag.name, val);
+            let base_term = if tag.value.is_some() && !val.is_empty() {
+                value_term.clone()
+            } else {
+                name_term.clone()
+            };
+            let filter_query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("name", &tag.name)
+                .finish();
+            json!({
+                "name": tag.name,
+                "value": val,
+                "name_url": tag_search_url(&name_term),
+                "value_url": tag_search_url(&value_term),
+                "search_url": tag_search_url(&base_term),
+                "page_url": tag_search_url(&format!("{base_term} {{type:page}}")),
+                "chapter_url": tag_search_url(&format!("{base_term} {{type:chapter}}")),
+                "book_url": tag_search_url(&format!("{base_term} {{type:book}}")),
+                "shelf_url": tag_search_url(&format!("{base_term} {{type:bookshelf}}")),
+                "filter_url": format!("/tags?{filter_query}"),
+                "values": if by_value { 0 } else { tag.values },
+                "usages": tag.usages,
+                "page_count": tag.page_count,
+                "chapter_count": tag.chapter_count,
+                "book_count": tag.book_count,
+                "shelf_count": tag.shelf_count,
+            })
+        })
+        .collect();
+    let mut list_options = preferred_list_options("tags", field, descending);
+    list_options["search"] = json!(search);
+    let active_filter_tag = if !name.is_empty() {
+        json!({
+            "name": name,
+            "value": "",
+            "name_url": tag_search_url(&format!("[{name}]")),
+            "value_url": tag_search_url(&format!("[{name}]")),
+        })
+    } else {
+        Value::Null
+    };
+    req.render(
+        "tags.index",
+        json!({
+            "tags": tags,
+            "tags_pagination": pagination,
+            "name_filter": name,
+            "active_filter_tag": active_filter_tag,
+            "list_options": list_options,
+            "page_title": "Tags",
+        }),
+    )
 }
 
 async fn users(req: &WebRequest<'_>, kind: &str) -> Result<Response> {
@@ -179,9 +220,24 @@ async fn users(req: &WebRequest<'_>, kind: &str) -> Result<Response> {
         .repo
         .collaboration_users(req.member()?, mentions, req.query.text("search"))
         .await?;
-    let users: Vec<_> = rows.into_iter().map(|(id, name, slug)| {
-        json!({"id":id,"name":name,"profile_url":format!("/user/{}",part(&slug)),"slug":slug})
-    }).collect();
+    let ids: Vec<u32> = rows.iter().map(|(id, _, _)| *id).collect();
+    let profiles = req.app.repo.user_profiles_by_ids(&ids).await?;
+    let users: Vec<_> = rows
+        .into_iter()
+        .map(|(id, name, slug)| {
+            let avatar = profiles
+                .get(&id)
+                .and_then(|info| info.avatar_path.as_deref())
+                .unwrap_or("/user_avatar.png");
+            json!({
+                "id": id,
+                "name": name,
+                "profile_url": format!("/user/{}", part(&slug)),
+                "slug": slug,
+                "avatar_url": avatar,
+            })
+        })
+        .collect();
     let view = if mentions {
         "form.user-mention-list"
     } else {
@@ -198,26 +254,84 @@ fn text_input<'a>(req: &'a WebRequest<'_>, name: &str) -> Result<Option<&'a str>
     }
 }
 
-fn comment_view(comment: &Comment) -> Value {
-    let author = comment.author_name.as_ref().zip(comment.author_slug.as_ref()).map(|(name, slug)| {
-        json!({"id":comment.author_id,"name":name,"profile_url":format!("/user/{}",part(slug))})
-    });
+fn profile_badge(info: &UserProfileInfo) -> Value {
     json!({
-        "id":comment.id,"local_id":comment.local_id,"parent_id":comment.parent_id,"safe_html":comment.safe_html,
-        "type":"comment","archived":comment.archived,"content_ref":comment.content_ref,"owned_by":comment.author_id,
-        "created_by":author,"created_at_absolute":comment.created_at.map(|t|t.to_string()),"created_at_relative":"",
-        "updated_at_absolute":comment.updated_at.map(|t|t.to_string()),"is_updated":comment.created_at != comment.updated_at,
+        "id": info.id,
+        "name": info.name,
+        "profile_url": format!("/user/{}", part(&info.slug)),
+        "avatar_url": info.avatar_path.as_deref().unwrap_or("/user_avatar.png"),
     })
 }
 
-fn branch_view(branch: &CommentBranch<'_>) -> Value {
+fn comment_view(
+    comment: &Comment,
+    profiles: &BTreeMap<u32, UserProfileInfo>,
+    now: &jiff::ZonedDateTime,
+    locale: &str,
+) -> Value {
+    let author = comment
+        .author_id
+        .and_then(|id| profiles.get(&id))
+        .map(profile_badge)
+        .or_else(|| {
+            comment
+                .author_name
+                .as_ref()
+                .zip(comment.author_slug.as_ref())
+                .map(|(name, slug)| {
+                    json!({
+                        "id": comment.author_id,
+                        "name": name,
+                        "profile_url": format!("/user/{}", part(slug)),
+                        "avatar_url": "/user_avatar.png",
+                    })
+                })
+        });
+    let updater = comment
+        .updated_by
+        .and_then(|id| profiles.get(&id))
+        .map(profile_badge);
+    let created_rel = comment
+        .created_at
+        .and_then(|t| relative_activity_time(t, now, locale))
+        .unwrap_or_default();
+    let updated_rel = comment
+        .updated_at
+        .and_then(|t| relative_activity_time(t, now, locale))
+        .unwrap_or_default();
+    json!({
+        "id":comment.id,"local_id":comment.local_id,"parent_id":comment.parent_id,"safe_html":comment.safe_html,
+        "type":"comment","archived":comment.archived,"content_ref":comment.content_ref,"owned_by":comment.author_id,
+        "created_by":author,"updated_by":updater,
+        "created_at_absolute":comment.created_at.map(|t|t.to_string()),"created_at_relative":created_rel,
+        "updated_at_absolute":comment.updated_at.map(|t|t.to_string()),"updated_at_relative":updated_rel,
+        "is_updated":comment.created_at != comment.updated_at,
+    })
+}
+
+async fn comment_profiles(req: &WebRequest<'_>, rows: &[Comment]) -> Result<BTreeMap<u32, UserProfileInfo>> {
+    let mut ids: Vec<u32> = rows
+        .iter()
+        .flat_map(|c| [c.author_id, c.updated_by].into_iter().flatten())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(req.app.repo.user_profiles_by_ids(&ids).await?)
+}
+
+fn branch_view(
+    branch: &CommentBranch<'_>,
+    profiles: &BTreeMap<u32, UserProfileInfo>,
+    now: &jiff::ZonedDateTime,
+    locale: &str,
+) -> Value {
     // Emit open/close events for the template. The HTML remains nested without
     // recursive template includes or deeply nested JSON values.
     let mut pending = vec![Some(branch)];
     let mut nodes = Vec::new();
     while let Some(next) = pending.pop() {
         if let Some(node) = next {
-            nodes.push(json!({"comment":comment_view(node.comment)}));
+            nodes.push(json!({"comment":comment_view(node.comment, profiles, now, locale)}));
             pending.push(None);
             pending.extend(node.children.iter().rev().map(Some));
         } else {
@@ -232,6 +346,8 @@ pub(in crate::web) async fn page_comments(req: &mut WebRequest<'_>, page: u64) -
         return Ok(json!({"enabled":false}));
     };
     project_comment_permissions(req, &rows)?;
+    let profiles = comment_profiles(req, &rows).await?;
+    let now = jiff::ZonedDateTime::now();
     let actor = req.actor()?;
     let can_update = actor.has(Permission::CommentUpdateAll)
         || (actor.has(Permission::CommentUpdateOwn)
@@ -239,7 +355,12 @@ pub(in crate::web) async fn page_comments(req: &mut WebRequest<'_>, page: u64) -
     let (archived, active): (Vec<_>, Vec<_>) = CommentTree::new(&rows)
         .roots
         .iter()
-        .map(|branch| (branch.comment.archived, branch_view(branch)))
+        .map(|branch| {
+            (
+                branch.comment.archived,
+                branch_view(branch, &profiles, &now, &req.ctx.locale),
+            )
+        })
         .partition(|(archived, _)| *archived);
     let archived: Vec<_> = archived.into_iter().map(|(_, branch)| branch).collect();
     let active: Vec<_> = active.into_iter().map(|(_, branch)| branch).collect();
@@ -300,9 +421,11 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
                 .create(actor, number(id)?, body()?, parent, reference)
                 .await?;
             project_comment_permissions(req, std::slice::from_ref(&comment))?;
+            let profiles = comment_profiles(req, std::slice::from_ref(&comment)).await?;
+            let now = jiff::ZonedDateTime::now();
             req.render(
                 "comments.comment-branch",
-                json!({"branch":[{"comment":comment_view(&comment)},null],"read_only":false}),
+                json!({"branch":[{"comment":comment_view(&comment, &profiles, &now, &req.ctx.locale)},null],"read_only":false}),
             )
         }
         (&Method::PUT, []) => {
@@ -311,9 +434,11 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
                 .await?;
             let comment = rows.first().ok_or(Failure::Internal)?;
             project_comment_permissions(req, &rows)?;
+            let profiles = comment_profiles(req, &rows).await?;
+            let now = jiff::ZonedDateTime::now();
             req.render(
                 "comments.comment",
-                json!({"comment":comment_view(comment),"read_only":false}),
+                json!({"comment":comment_view(comment, &profiles, &now, &req.ctx.locale),"read_only":false}),
             )
         }
         (&Method::PUT, [action @ ("archive" | "unarchive")]) => {
@@ -326,6 +451,8 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
                     other => other.into(),
                 })?;
             project_comment_permissions(req, &rows)?;
+            let profiles = comment_profiles(req, &rows).await?;
+            let now = jiff::ZonedDateTime::now();
             let tree = CommentTree::new(&rows);
             let branch = tree
                 .roots
@@ -334,7 +461,7 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
                 .ok_or(Failure::Internal)?;
             req.render(
                 "comments.comment-branch",
-                json!({"branch":branch_view(branch),"read_only":false}),
+                json!({"branch":branch_view(branch, &profiles, &now, &req.ctx.locale),"read_only":false}),
             )
         }
         (&Method::DELETE, []) => {
@@ -351,11 +478,24 @@ async fn favourites(req: &WebRequest<'_>) -> Result<Response> {
     let rows = Favourites::new(&req.app.repo)
         .list(req.member()?, (page - 1) * 20)
         .await?;
-    let entities: Vec<_> = rows.iter().take(20).map(meta_view).collect();
+    let now = jiff::ZonedDateTime::now();
+    let shown = &rows[..rows.len().min(20)];
+    let keys: Vec<EntityKey> = shown.iter().map(|r| r.entity.key).collect();
+    let covers = req.app.repo.entity_cover_paths(&keys).await?;
+    let entities: Vec<_> = shown
+        .iter()
+        .map(|row| {
+            let mut v = meta_view_with_time(row, &now, &req.ctx.locale);
+            if let Some(cover) = covers.get(&row.entity.key) {
+                v["cover_url"] = json!(cover);
+            }
+            v
+        })
+        .collect();
     let more = (rows.len() > 20).then(|| page_link(req, "/favourites", page + 1, &[]));
     req.render(
         "common.detailed-listing-with-more",
-        json!({"entities":entities,"title":"My Favourites","has_more_link":more}),
+        json!({"entities":entities,"title":"My Favourites","page_title":"My Favourites","has_more_link":more}),
     )
 }
 
@@ -492,6 +632,40 @@ pub(in crate::web) async fn entity_details(
         .collect();
     // The entity tag template adds the app mount to these relative URLs.
     view["tags"] = json!(tags);
+    let now = jiff::ZonedDateTime::now();
+    if let Some(created) = row.created_at {
+        view["created_at_relative"] =
+            json!(relative_activity_time(created, &now, &req.ctx.locale).unwrap_or_default());
+    }
+    if let Some(updated) = row.updated_at {
+        view["updated_at_relative"] =
+            json!(relative_activity_time(updated, &now, &req.ctx.locale).unwrap_or_default());
+    }
+    let mut user_ids: Vec<u32> = [row.created_by, row.updated_by, row.owned_by]
+        .into_iter()
+        .flatten()
+        .collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    if !user_ids.is_empty() {
+        let profiles = repo.user_profiles_by_ids(&user_ids).await?;
+        if let Some(id) = row.created_by
+            && let Some(info) = profiles.get(&id)
+        {
+            view["created_by"] = profile_badge(info);
+        }
+        if let Some(id) = row.updated_by
+            && let Some(info) = profiles.get(&id)
+        {
+            view["updated_by"] = profile_badge(info);
+            view["updated_by_loaded"] = json!(true);
+        }
+        if let Some(id) = row.owned_by
+            && let Some(info) = profiles.get(&id)
+        {
+            view["owned_by"] = profile_badge(info);
+        }
+    }
     if !show_personal {
         return Ok(());
     }

@@ -72,14 +72,36 @@ pub(super) fn entity_view(entity: &Entity, book_slug: &str, draft: bool) -> Valu
     json!({
         "id": entity.key.id, "type": entity.key.kind.as_str(), "name": entity.name,
         "slug": entity.slug, "url": url(entity, book_slug, draft), "book_id": entity.book_id,
-        "chapter_id": entity.chapter_id, "draft": draft, "tags": [], "attachments": [], "is_favourite":false,
+        "chapter_id": entity.chapter_id, "draft": draft, "excerpt": "", "tags": [], "attachments": [], "is_favourite":false,
         "created_at": {"timestamp":entity.created_at.map(|time|time.unix_timestamp())},
         "updated_at": {"timestamp":entity.updated_at.map(|time|time.unix_timestamp())},
         "deleted_at": entity.deleted_at.map(|time|time.to_string()),
         "created_at_absolute": entity.created_at.map(|time|time.to_string()),
         "updated_at_absolute": entity.updated_at.map(|time|time.to_string()),
-        "created_at_relative":"", "updated_at_relative":"", "created_by":null, "updated_by":null, "owned_by":null
+        "created_at_relative":"", "updated_at_relative":"", "created_by":null, "updated_by":null, "updated_by_loaded":false, "owned_by":null
     })
+}
+
+fn fill_relative_times(view: &mut Value, entity: &Entity, now: &jiff::ZonedDateTime, locale: &str) {
+    if let Some(created) = entity.created_at {
+        view["created_at_relative"] = json!(relative_activity_time(created, now, locale).unwrap_or_default());
+    }
+    if let Some(updated) = entity.updated_at {
+        view["updated_at_relative"] = json!(relative_activity_time(updated, now, locale).unwrap_or_default());
+    }
+}
+
+async fn attach_covers(repo: &Repository, views: &mut [Value], keys: &[EntityKey]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let covers = repo.entity_cover_paths(keys).await?;
+    for (view, key) in views.iter_mut().zip(keys.iter()) {
+        if let Some(path) = covers.get(key) {
+            view["cover_url"] = json!(path);
+        }
+    }
+    Ok(())
 }
 
 fn container_view(entity: &Entity, book_slug: &str, data: &ContainerData) -> Result<Value> {
@@ -306,6 +328,12 @@ pub(super) fn meta_view(row: &EntityMeta) -> Value {
     view
 }
 
+pub(super) fn meta_view_with_time(row: &EntityMeta, now: &jiff::ZonedDateTime, locale: &str) -> Value {
+    let mut view = meta_view(row);
+    fill_relative_times(&mut view, &row.entity, now, locale);
+    view
+}
+
 async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
     let nodes = req
         .app
@@ -366,14 +394,10 @@ fn sidebar(req: &WebRequest<'_>, location: &str, current: &Value, book: &Value, 
         }
         _ => {}
     }
-    let book_tree =
-        json!({"view":"entities.book-tree","data":{"current":current,"book":book,"book_tree":tree}});
     if location != "books-show" {
-        let mut book_tree = book_tree;
+        let mut book_tree =
+            json!({"view":"entities.book-tree","data":{"current":current,"book":book,"book_tree":tree}});
         book_tree["id"] = json!(format!("builtin_{location}-book-tree"));
-        left.push(book_tree);
-    } else {
-        // OxShelf exposes the book tree on books as well; it is not a configurable BookStack block here.
         left.push(book_tree);
     }
     json!({
@@ -387,7 +411,8 @@ fn sidebar(req: &WebRequest<'_>, location: &str, current: &Value, book: &Value, 
 fn add_reference_details(data: &mut Value, kind: EntityType, count: i64) {
     let key = format!("{}-show:right", bucket(kind));
     let entity = model(kind);
-    let mut details = json!({"reference_count":count,"watch_options":null});
+    let watch_options = data.get("watch_options").cloned().unwrap_or(Value::Null);
+    let mut details = json!({"reference_count":count,"watch_options":watch_options});
     details[entity] = data[entity].clone();
     if matches!(kind, PageKind | Chapter) {
         details["book"] = data["book"].clone();
@@ -436,7 +461,11 @@ pub(super) fn list_sort(ty: &str) -> Value {
             (field.into(), json!(label))
         })
         .collect();
-    json!({"search":"","sort_control":{"type":ty,"sort":columns[0],"order":"asc","options":options,"use_query":true}})
+    let persisted = matches!(
+        ty,
+        "books" | "bookshelves" | "shelf_books" | "page_revisions" | "users" | "roles" | "webhooks" | "tags"
+    );
+    json!({"search":"","sort_control":{"type":ty,"sort":columns[0],"order":"asc","options":options,"use_query":!persisted}})
 }
 
 pub(super) fn preferred_sort(
@@ -476,7 +505,20 @@ fn sort_kind(kind: EntityType) -> &'static str {
     }
 }
 
-const PAGE_SIZE: u32 = 25;
+const PAGE_SIZE: u32 = 18;
+
+async fn page_size_for(req: &WebRequest<'_>, kind: EntityType) -> Result<u32> {
+    let key = match kind {
+        Book => "lists-page-count-books",
+        Shelf => "lists-page-count-shelves",
+        PageKind => "lists-page-count-pages",
+        Chapter => return Ok(PAGE_SIZE),
+    };
+    let count = SettingsRepo::new(&req.app.repo)
+        .get_integer(key, i64::from(PAGE_SIZE), 1, 1000)
+        .await?;
+    Ok(u32::try_from(count).unwrap_or(PAGE_SIZE))
+}
 
 fn page_number(req: &WebRequest<'_>) -> u64 {
     req.query
@@ -547,6 +589,7 @@ fn pagination(req: &WebRequest<'_>, more: bool) -> Value {
 
 async fn listed(req: &WebRequest<'_>, kind: EntityType) -> Result<(Vec<Value>, Value)> {
     let (column, descending, _) = sort(req, kind);
+    let page_size = page_size_for(req, kind).await?;
     let rows = req
         .app
         .repo
@@ -554,15 +597,20 @@ async fn listed(req: &WebRequest<'_>, kind: EntityType) -> Result<(Vec<Value>, V
             req.actor()?,
             kind,
             (column, descending),
-            PAGE_SIZE + 1,
-            (page_number(req) - 1) * u64::from(PAGE_SIZE),
+            page_size + 1,
+            (page_number(req) - 1) * u64::from(page_size),
         )
         .await?;
-    let pager = pagination(req, rows.len() > PAGE_SIZE as usize);
-    Ok((
-        rows.iter().take(PAGE_SIZE as usize).map(meta_view).collect(),
-        pager,
-    ))
+    let pager = pagination(req, rows.len() > page_size as usize);
+    let shown = &rows[..rows.len().min(page_size as usize)];
+    let now = jiff::ZonedDateTime::now();
+    let mut values: Vec<Value> = shown
+        .iter()
+        .map(|row| meta_view_with_time(row, &now, &req.ctx.locale))
+        .collect();
+    let keys: Vec<EntityKey> = shown.iter().map(|row| row.entity.key).collect();
+    attach_covers(&req.app.repo, &mut values, &keys).await?;
+    Ok((values, pager))
 }
 
 async fn available_books(req: &WebRequest<'_>, attached: &[Value]) -> Result<Vec<Value>> {
@@ -594,20 +642,31 @@ async fn activity_block(req: &WebRequest<'_>, scope: Option<EntityKey>) -> Resul
         a.event.event == b.event.event && a.event.target.entity.key == b.event.target.entity.key
     });
     let now = jiff::ZonedDateTime::now();
-    let mut authors = std::collections::BTreeMap::new();
+    let mut author_ids: Vec<u32> = rows
+        .iter()
+        .filter_map(|row| row.author_id.and_then(|id| u32::try_from(id).ok()))
+        .collect();
+    author_ids.sort_unstable();
+    author_ids.dedup();
+    let profiles = repo.user_profiles_by_ids(&author_ids).await?;
     let mut activity = Vec::new();
     for row in rows {
-        let user = if let Some(id) = row.author_id.and_then(|id| u32::try_from(id).ok()) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = authors.entry(id) {
-                entry.insert(repo.user(id).await?.as_ref().map(super::admin::profile_view));
-            }
-            authors.get(&id).and_then(Option::as_ref)
-        } else {
-            None
-        };
+        let user = row
+            .author_id
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| profiles.get(&id))
+            .map(|info| {
+                json!({
+                    "id": info.id,
+                    "name": info.name,
+                    "slug": info.slug,
+                    "profile_url": format!("/user/{}", part(&info.slug)),
+                    "avatar_url": info.avatar_path.as_deref().unwrap_or("/user_avatar.png"),
+                })
+            });
         let row = row.event;
         activity.push(json!({
-            "user":user, "loggable":meta_view(&row.target), "event":row.event,
+            "user":user, "loggable":meta_view_with_time(&row.target, &now, &req.ctx.locale), "event":row.event,
             "created_at_absolute":row.happened_at.map(|time|time.to_string()),
             "created_at_relative":row.happened_at.and_then(|time| relative_activity_time(time, &now, &req.ctx.locale)),
         }));
@@ -732,34 +791,70 @@ async fn index(req: &WebRequest<'_>, kind: EntityType, home: bool) -> Result<Res
     } else {
         let actor = req.actor()?;
         let repo = &req.app.repo;
-        let recents = ViewBlockContent::new(repo, actor)
+        let now = jiff::ZonedDateTime::now();
+        let recents_rows = ViewBlockContent::new(repo, actor)
             .recently_viewed(Some(kind), 4)
             .await?;
-        let new = repo
+        let new_rows = repo
             .visible_entities_page(actor, kind, (ListingSort::Created, true), 4, 0)
             .await?;
-        let popular = SearchRunner::new(repo, actor)
+        let popular_page = SearchRunner::new(repo, actor)
             .popular(&SearchOptions::parse("", !actor.is_guest()).for_types(&[kind]))
             .await?;
+        let mut recents: Vec<Value> = recents_rows
+            .iter()
+            .map(|row| meta_view_with_time(row, &now, &req.ctx.locale))
+            .collect();
+        let recents_keys: Vec<EntityKey> = recents_rows.iter().map(|r| r.entity.key).collect();
+        attach_covers(repo, &mut recents, &recents_keys).await?;
+        let mut new_views: Vec<Value> = new_rows
+            .iter()
+            .map(|row| meta_view_with_time(row, &now, &req.ctx.locale))
+            .collect();
+        let new_keys: Vec<EntityKey> = new_rows.iter().map(|r| r.entity.key).collect();
+        attach_covers(repo, &mut new_views, &new_keys).await?;
+        let popular_slice = &popular_page.results[..popular_page.results.len().min(4)];
+        let mut popular_views: Vec<Value> = popular_slice
+            .iter()
+            .map(|row| {
+                let mut v = entity_view(&row.entity, row.book_slug.as_deref().unwrap_or_default(), false);
+                v["excerpt"] = json!(row.excerpt);
+                fill_relative_times(&mut v, &row.entity, &now, &req.ctx.locale);
+                v
+            })
+            .collect();
+        let pop_keys: Vec<EntityKey> = popular_slice.iter().map(|r| r.entity.key).collect();
+        attach_covers(repo, &mut popular_views, &pop_keys).await?;
         json!({
             format!("{ty}-index:right"): [{"id":format!("builtin_{ty}-index-actions"),"view":format!("{ty}.parts.index-sidebar-section-actions")}],
             format!("{ty}-index:left"): [
                 {"id":format!("builtin_{ty}-index-recents"),"view":format!("{ty}.parts.index-sidebar-section-recents"),
-                    "data":{"recents":recents.iter().map(meta_view).collect::<Vec<_>>()}},
+                    "data":{"recents":recents}},
                 {"id":format!("builtin_{ty}-index-popular"),"view":format!("{ty}.parts.index-sidebar-section-popular"),
-                    "data":{"popular":popular.results.iter().take(4).map(|row| entity_view(&row.entity, row.book_slug.as_deref().unwrap_or_default(), false)).collect::<Vec<_>>()}},
+                    "data":{"popular":popular_views}},
                 {"id":format!("builtin_{ty}-index-new"),"view":format!("{ty}.parts.index-sidebar-section-new"),
-                    "data":{"new":new.iter().map(meta_view).collect::<Vec<_>>()}},
+                    "data":{"new":new_views}},
             ],
         })
     };
+    let page_title = if home {
+        Value::Null
+    } else if kind == Shelf {
+        json!("Shelves")
+    } else {
+        json!("Books")
+    };
+    let mut payload = json!({ty:values,format!("{ty}_pagination"):pager,"view":list_view,"list_options":listing_options(req,kind),"home_view":preference_type,"view_blocks":view_blocks});
+    if !page_title.is_null() {
+        payload["page_title"] = page_title;
+    }
     req.render(
         &if home {
             format!("home.{ty}")
         } else {
             format!("{ty}.index")
         },
-        json!({ty:values,format!("{ty}_pagination"):pager,"view":list_view,"list_options":listing_options(req,kind),"home_view":preference_type,"view_blocks":view_blocks}),
+        payload,
     )
 }
 
@@ -787,9 +882,9 @@ async fn create_container(
         return req.render(
             &format!("{}.create", bucket(kind)),
             match kind {
-                Shelf => json!({"books":available_books(req, &[]).await?}),
-                Book => json!({"bookshelf":parent.map(|s| entity_view(s, "", false))}),
-                Chapter => json!({"book":parent.map(|s| entity_view(s, "", false))}),
+                Shelf => json!({"books":available_books(req, &[]).await?,"page_title":"Create New Shelf"}),
+                Book => json!({"bookshelf":parent.map(|s| entity_view(s, "", false)),"page_title":"Create New Book"}),
+                Chapter => json!({"book":parent.map(|s| entity_view(s, "", false)),"page_title":"Create New Chapter"}),
                 PageKind => return Err(missing()),
             },
         );
@@ -797,19 +892,51 @@ async fn create_container(
     if req.method != Method::POST {
         return Err(method_not_allowed());
     }
+    let prepared_cover = if matches!(kind, Shelf | Book)
+        && let Some((name, bytes)) = super::admin::take_uploaded_bytes(req, "image").await?
+    {
+        let images = oxshelf_core::media::ImageService::new(&req.app.repo, &req.app.media_storage);
+        match images.prepare_cover(&name, bytes).await {
+            Ok(prepared) => Some(prepared),
+            Err(DomainError::Invalid(message)) => {
+                let target = match (kind, parent) {
+                    (Shelf, _) => "/create-shelf".to_owned(),
+                    (Book, Some(shelf)) => format!("{}/create-book", url(shelf, "", false)),
+                    (Book, None) => "/create-book".to_owned(),
+                    _ => "/".to_owned(),
+                };
+                return Ok(req.validation(&target, "image", message, &["name", "description_html"]));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    } else {
+        None
+    };
+    let actor = req.actor()?;
     let data = container_input(req)?;
     let row = match kind {
         Shelf => {
             let books = book_ids(&req.form)?;
-            repo.create_shelf_with_books(actor, &data, &books).await?.entity
+            repo.create_shelf_with_books_and_cover(
+                actor,
+                &req.app.media_storage,
+                &data,
+                &books,
+                prepared_cover,
+            )
+            .await?
+            .entity
         }
         Book => {
-            let book = repo.create_book(actor, &data).await?;
-            if let Some(shelf) = parent {
-                repo.attach_shelf_book(actor, shelf.key.id, book.entity.key.id)
-                    .await?;
-            }
-            book.entity
+            repo.create_book_with_cover(
+                actor,
+                &req.app.media_storage,
+                &data,
+                parent.map(|shelf| shelf.key.id),
+                prepared_cover,
+            )
+            .await?
+            .entity
         }
         Chapter => {
             repo.create_chapter(actor, parent.ok_or_else(missing)?.key.id, &data)
@@ -844,15 +971,53 @@ async fn show_container(
     let prefix = bucket(kind);
     match action {
         [] if req.method == Method::PUT => {
+            require(req, row, Permission::Update).await?;
+            let image_upload = if matches!(kind, Shelf | Book) {
+                super::admin::take_uploaded_bytes(req, "image").await?
+            } else {
+                None
+            };
+            let image_reset = matches!(kind, Shelf | Book) && checked(req.form.text("image_reset"));
+            let prepared_cover = if let Some((name, bytes)) = image_upload {
+                let images = oxshelf_core::media::ImageService::new(&req.app.repo, &req.app.media_storage);
+                match images.prepare_cover(&name, bytes).await {
+                    Ok(prepared) => Some(prepared),
+                    Err(DomainError::Invalid(message)) => {
+                        return Ok(req.validation(
+                            &format!("{path}/edit"),
+                            "image",
+                            message,
+                            &["name", "description_html"],
+                        ));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                None
+            };
             let books = if kind == Shelf && req.form.get("books").is_some() {
                 Some(book_ids(&req.form)?)
             } else {
                 None
             };
+            let cover_update = if let Some(prepared) = prepared_cover {
+                FieldUpdate::Set(Some(prepared))
+            } else if image_reset {
+                FieldUpdate::Set(None)
+            } else {
+                FieldUpdate::Keep
+            };
             let input = container_input(req)?;
-            let updated = if kind == Shelf {
-                repo.update_shelf(req.actor()?, row.key.id, &input, books.as_deref())
-                    .await?
+            let updated = if matches!(kind, Shelf | Book) {
+                repo.update_container_with_cover(
+                    req.actor()?,
+                    &req.app.media_storage,
+                    row.key,
+                    &input,
+                    books.as_deref(),
+                    cover_update,
+                )
+                .await?
             } else {
                 repo.update_container(req.actor()?, row.key, &input).await?
             };
@@ -925,16 +1090,23 @@ async fn show_container(
             if descending {
                 books.reverse();
             }
-            let books: Vec<_> = books.iter().map(meta_view).collect();
+            let now = jiff::ZonedDateTime::now();
+            let mut book_views: Vec<_> = books
+                .iter()
+                .map(|b| meta_view_with_time(b, &now, &req.ctx.locale))
+                .collect();
+            let book_keys: Vec<EntityKey> = books.iter().map(|b| b.entity.key).collect();
+            attach_covers(repo, &mut book_views, &book_keys).await?;
             let mut view = container_view(row, "", &shelf.data)?;
+            attach_covers(repo, std::slice::from_mut(&mut view), &[row.key]).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
-            view["visible_books"] = json!(books);
+            view["visible_books"] = json!(book_views);
             let available = if action == ["edit"] {
-                available_books(req, &books).await?
+                available_books(req, &book_views).await?
             } else {
                 Vec::new()
             };
-            json!({"shelf":view,"books":available,"sorted_visible_shelf_books":books,
+            json!({"shelf":view,"books":available,"sorted_visible_shelf_books":book_views,
             "view_blocks":{
                 "shelves-show:left":[tag_sidebar("shelves", "shelf", &view)],
                 "shelves-show:right":[{"id":"builtin_shelves-show-actions","view":"shelves.parts.show-sidebar-section-actions","data":{"shelf":view}}],
@@ -943,6 +1115,7 @@ async fn show_container(
         Book => {
             let book = repo.visible_book(actor, row.key.id).await?.ok_or_else(missing)?;
             let mut view = container_view(row, "", &book.data)?;
+            attach_covers(repo, std::slice::from_mut(&mut view), &[row.key]).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             let children = if action.is_empty() {
                 tree(req, row).await?
@@ -976,9 +1149,29 @@ async fn show_container(
         }
         PageKind => return Err(missing()),
     };
-    data["page_title"] = json!(row.name);
+    let entity_label = match kind {
+        Shelf => "Shelf",
+        Book => "Book",
+        Chapter => "Chapter",
+        PageKind => "Page",
+    };
+    data["page_title"] = json!(match action {
+        ["edit"] => format!("Edit {entity_label} {}", row.name),
+        ["delete"] => format!("Delete {entity_label} {}", row.name),
+        _ => row.name.clone(),
+    });
     data["watch_options"] = data[model(kind)]["watch_options"].clone();
-    data["view"] = json!("list");
+    let shelf_view = req
+        .query
+        .get("view")
+        .or_else(|| {
+            req.ctx
+                .preferences
+                .get("bookshelf_view_type")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("grid");
+    data["view"] = json!(if kind == Shelf { shelf_view } else { "list" });
     data["list_options"] = list_options;
     if action.is_empty() {
         let count = ReferenceStore::new(repo).incoming_count(actor, row.key).await?;
@@ -1030,7 +1223,10 @@ async fn copy_form(req: &mut WebRequest<'_>, row: &Entity, path: &str) -> Result
             }
             _ => return Err(missing()),
         };
-        return req.render(&format!("{}.copy", bucket(kind)), json!({model(kind):item}));
+        return req.render(
+            &format!("{}.copy", bucket(kind)),
+            json!({model(kind):item,"page_title":format!("Copy {}", row.name)}),
+        );
     }
     if req.method != Method::POST {
         return Err(method_not_allowed());
@@ -1234,7 +1430,10 @@ async fn create_page(
         parent_view["book"] = book_view.clone();
     }
     if actor.is_guest() {
-        return req.render("pages.guest-create", json!({"parent":parent_view}));
+        return req.render(
+            "pages.guest-create",
+            json!({"parent":parent_view,"page_title":"New Page"}),
+        );
     }
     let (html, markdown) = repo
         .page_template(actor, book.key.id, chapter.map(|row| row.key.id))
@@ -1361,11 +1560,16 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
             .insert("warning".into(), json!(warnings.join("\n")));
     }
     let editor = editor.as_str();
+    let edit_title = if page.draft {
+        format!("Editing Draft {}", page.entity.name)
+    } else {
+        format!("Editing Page {}", page.entity.name)
+    };
     req.render(
         "pages.edit",
         json!({"page":data,"editor":editor,"is_draft":page.draft,
         "is_draft_revision":is_draft_revision,"drafts_enabled":!req.actor()?.is_guest(),"image_types":[],
-        "page_title":page.entity.name,"changelog":""}),
+        "page_title":edit_title,"changelog":""}),
     )
 }
 
@@ -1398,7 +1602,7 @@ async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]
             require(req, &page.entity, Permission::Delete).await?;
             req.render(
                 "pages.delete",
-                json!({"page":page_data(req,&page).await?,"used_as_template":false}),
+                json!({"page":page_data(req,&page).await?,"used_as_template":false,"page_title":format!("Delete Draft: {}", page.entity.name)}),
             )
         }
         [] if req.method == Method::DELETE => {
@@ -1566,7 +1770,7 @@ async fn published(
             require(req, row, Permission::Delete).await?;
             req.render(
                 "pages.delete",
-                json!({"page":page_data(req,&page).await?,"used_as_template":false}),
+                json!({"page":page_data(req,&page).await?,"used_as_template":false,"page_title":format!("Delete Page: {}", row.name)}),
             )
         }
         [] if req.method == Method::DELETE => {
@@ -1586,17 +1790,36 @@ async fn published(
 }
 
 async fn rev_view(req: &WebRequest<'_>, row: &RevisionMeta, page: &Value, path: &str) -> Result<Value> {
+    let now = jiff::ZonedDateTime::now();
     let author = match row.created_by {
-        Some(id) => req.app.repo.user(id).await?,
+        Some(id) => req
+            .app
+            .repo
+            .user_profiles_by_ids(&[id])
+            .await?
+            .remove(&id)
+            .map(|info| {
+                json!({
+                    "id": info.id,
+                    "name": info.name,
+                    "slug": info.slug,
+                    "profile_url": format!("/user/{}", part(&info.slug)),
+                    "avatar_url": info.avatar_path.as_deref().unwrap_or("/user_avatar.png"),
+                })
+            }),
         None => None,
     };
+    let created_rel = row
+        .created_at
+        .and_then(|time| relative_activity_time(time, &now, &req.ctx.locale))
+        .unwrap_or_default();
     Ok(json!({
         "id":row.id,"name":row.name,"type":"revision","page":page,"url":format!("{path}/revisions/{}",row.id),
         "revision_number":row.revision_number,"is_markdown":row.is_markdown,"summary":row.summary,
         "created_at_absolute":row.created_at.map(|time|time.to_string()),
-        "created_at_relative":row.created_at.map(|time|time.date().to_string()),
+        "created_at_relative":created_rel,
         "updated_at_absolute":null,"updated_at_relative":null,"updated_by":null,"owned_by":null,
-        "created_by":author.map(|user|admin::profile_view(&user))
+        "created_by":author
     }))
 }
 
@@ -1646,7 +1869,8 @@ async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) 
     req.render(
         "pages.revisions",
         json!({"page":page,"revisions":values,"revisions_pagination":pager,
-            "list_options":preferred_list_options("page_revisions","id",descending)}),
+            "list_options":preferred_list_options("page_revisions","id",descending),
+            "page_title":format!("Page Revisions for {}", row.name)}),
     )
 }
 
@@ -1699,7 +1923,7 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
             display["name"] = json!(meta.name);
             req.render(
                 "pages.revision",
-                json!({"page":display,"revision":revision,"diff":diff}),
+                json!({"page":display,"revision":revision,"diff":diff,"page_title":format!("Revision #{}: {}", meta.revision_number, meta.name)}),
             )
         }
         _ => Err(method_not_allowed()),
@@ -1790,7 +2014,13 @@ async fn permissions(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Re
         item["book"] = parent_view(req, row).await?;
     }
     let kind = row.key.kind;
-    req.render(&format!("{}.permissions",bucket(kind)),json!({model(kind):item,"data":{
+    let perm_title = match kind {
+        Shelf => "Shelf Permissions",
+        Book => "Book Permissions",
+        Chapter => "Chapter Permissions",
+        PageKind => "Page Permissions",
+    };
+    req.render(&format!("{}.permissions",bucket(kind)),json!({model(kind):item,"page_title":perm_title,"data":{
         "permissions_with_roles":with,"roles_not_assigned":without,"everyone_else_role":{"id":0,"display_name":"Everyone Else","description":""},
         "everyone_else_permission":rule_view(fallback.unwrap_or_default()),"everyone_else_inheriting":fallback.is_none()
     }}))
@@ -1823,7 +2053,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             req.render(
                 "common.detailed-listing-paginated",
                 json!({
-                    "title":"Recently Updated Pages","entities":entities,"entities_pagination":pager
+                    "title":"Recently Updated Pages","page_title":"Recently Updated Pages","entities":entities,"entities_pagination":pager
                 }),
             )
         }

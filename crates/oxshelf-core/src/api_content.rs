@@ -532,8 +532,21 @@ impl Repository {
         books: Option<&[u64]>,
         cover: FieldUpdate<Option<PreparedCover>>,
     ) -> DomainResult<EntityKey> {
+        if books.is_some()
+            && !matches!(
+                target,
+                CoveredContainer::CreateShelf
+                    | CoveredContainer::Update(EntityKey {
+                        kind: EntityType::Shelf,
+                        ..
+                    })
+            )
+        {
+            return Err(DomainError::Invalid("only shelves support book memberships"));
+        }
         let images = ImageService::new(self, disks);
         let mut created = Vec::new();
+        let mut commit_attempted = false;
         let result = async {
             let mut tx = self.pool.begin().await?;
             self.lock_domain(&mut tx).await?;
@@ -607,6 +620,7 @@ impl Repository {
                         .await?
                 }
             };
+            commit_attempted = true;
             self.commit_with_activities(tx, &activities).await?;
             Ok((key, old))
         }
@@ -622,7 +636,11 @@ impl Repository {
                 Ok(key)
             }
             Err(error) => {
-                images.clean_created(&created).await;
+                if commit_attempted {
+                    images.clean_created_after_uncertain_commit(&created).await;
+                } else {
+                    images.clean_created(&created).await;
+                }
                 Err(error)
             }
         }

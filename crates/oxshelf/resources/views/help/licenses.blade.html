@@ -1,0 +1,29 @@
+@extends('layouts.simple')
+
+@section('body')
+
+    <div class="container small">
+
+        <div class="my-l">&nbsp;</div>
+
+        <main class="card content-wrap auto-height">
+            <h1 class="list-heading">Licenses</h1>
+
+            @foreach(section in sections)
+                <section class="mb-l">
+                    <h2 class="list-heading">{{ php::echo(section.title) }}</h2>
+                    <pre class="text-small" style="white-space: pre-wrap;">{{ php::echo(section.contents) }}</pre>
+                </section>
+            @endforeach
+
+            <p class="text-muted">BookStack&reg; is a UK registered trade mark of Daniel Brown.</p>
+
+            <section class="mt-l">
+                <h2 class="list-heading">Third-party Rust crate licenses</h2>
+                <p>OxShelf incorporates separately licensed Rust crates. See each dependency&rsquo;s license and copyright notices in the corresponding crate source and the pinned dependency versions in Cargo.lock.</p>
+            </section>
+        </main>
+
+    </div>
+
+@stop

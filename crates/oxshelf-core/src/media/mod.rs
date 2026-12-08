@@ -7,7 +7,10 @@ mod raster;
 mod s3;
 pub(crate) mod storage;
 
-pub use images::{GalleryFilter, ImageRecord, ImageService, PageImageKind, PreparedCover, ServedImage};
+pub use images::{
+    GalleryFilter, ImageRecord, ImageService, PageImageKind, PreparedAvatar, PreparedCover,
+    PreparedSystemImage, ServedImage, normalize_system_image_path,
+};
 pub use storage::{MediaStorage, ObjectMeta, ObjectReader, StoredObject};
 
 /// Maximum input bytes for an uploaded gallery raster or cover (excluding draw.io).

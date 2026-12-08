@@ -228,8 +228,15 @@ async fn full(req: &WebRequest<'_>, runner: &SearchRunner<'_>, signed_in: bool) 
     ].into_iter().filter(|(name, _)| signed_in || !matches!(*name, "viewed_by_me" | "not_viewed_by_me"))
         .map(|(name, label)| json!({"name": name, "label": label, "checked": !field(&format!("filters[{name}]")).is_empty()}))
         .collect::<Vec<_>>();
+    let term_str = options.to_string();
+    let page_title = if term_str.is_empty() {
+        "Search".to_owned()
+    } else {
+        format!("Search for {term_str}")
+    };
     req.render("search.all", json!({
-        "entities": result_views(results, false, true), "total": total, "term": options.to_string(),
+        "entities": result_views(results, false, true), "total": total, "term": term_str,
+        "page_title": page_title,
         "search": field("search"), "extras": field("extras"), "exacts": values("exact[]"), "tags": values("tags[]"),
         "types": types, "filters": filters, "toggles": toggles,
         "sort_by_comment": field("filters[sort_by]") == "last_commented",

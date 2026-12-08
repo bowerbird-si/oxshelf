@@ -1,0 +1,2752 @@
+{
+  "upstream_version": "v26.09.3",
+  "total": 343,
+  "web_count": 260,
+  "api_count": 83,
+  "routes": [
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api",
+      "action": "ApiDocsController@redirect",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/attachments",
+      "action": "AttachmentApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/attachments",
+      "action": "AttachmentApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/attachments/{id}",
+      "action": "AttachmentApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/attachments/{id}",
+      "action": "AttachmentApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/attachments/{id}",
+      "action": "AttachmentApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/audit-log",
+      "action": "AuditLogApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books",
+      "action": "BookApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/books",
+      "action": "BookApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/books/{id}",
+      "action": "BookApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books/{id}",
+      "action": "BookApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/books/{id}",
+      "action": "BookApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books/{id}/export/html",
+      "action": "BookExportApiController@exportHtml",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books/{id}/export/markdown",
+      "action": "BookExportApiController@exportMarkdown",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books/{id}/export/pdf",
+      "action": "BookExportApiController@exportPdf",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books/{id}/export/plaintext",
+      "action": "BookExportApiController@exportPlainText",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/books/{id}/export/zip",
+      "action": "BookExportApiController@exportZip",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters",
+      "action": "ChapterApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/chapters",
+      "action": "ChapterApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/chapters/{id}",
+      "action": "ChapterApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters/{id}",
+      "action": "ChapterApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/chapters/{id}",
+      "action": "ChapterApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters/{id}/export/html",
+      "action": "ChapterExportApiController@exportHtml",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters/{id}/export/markdown",
+      "action": "ChapterExportApiController@exportMarkdown",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters/{id}/export/pdf",
+      "action": "ChapterExportApiController@exportPdf",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters/{id}/export/plaintext",
+      "action": "ChapterExportApiController@exportPlainText",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/chapters/{id}/export/zip",
+      "action": "ChapterExportApiController@exportZip",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/comments",
+      "action": "CommentApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/comments",
+      "action": "CommentApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/comments/{id}",
+      "action": "CommentApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/comments/{id}",
+      "action": "CommentApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/comments/{id}",
+      "action": "CommentApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/content-permissions/{contentType}/{contentId}",
+      "action": "ContentPermissionApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/content-permissions/{contentType}/{contentId}",
+      "action": "ContentPermissionApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/docs",
+      "action": "ApiDocsController@display",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/docs.json",
+      "action": "ApiDocsController@json",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/docs/download",
+      "action": "ApiDocsController@download",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/image-gallery",
+      "action": "ImageGalleryApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/image-gallery",
+      "action": "ImageGalleryApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/image-gallery/url/data",
+      "action": "ImageGalleryApiController@readDataForUrl",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/image-gallery/{id}",
+      "action": "ImageGalleryApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/image-gallery/{id}",
+      "action": "ImageGalleryApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/image-gallery/{id}",
+      "action": "ImageGalleryApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/image-gallery/{id}/data",
+      "action": "ImageGalleryApiController@readData",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/imports",
+      "action": "ImportApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/imports",
+      "action": "ImportApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/imports/{id}",
+      "action": "ImportApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/imports/{id}",
+      "action": "ImportApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/imports/{id}",
+      "action": "ImportApiController@run",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages",
+      "action": "PageApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/pages",
+      "action": "PageApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/pages/{id}",
+      "action": "PageApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages/{id}",
+      "action": "PageApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/pages/{id}",
+      "action": "PageApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages/{id}/export/html",
+      "action": "PageExportApiController@exportHtml",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages/{id}/export/markdown",
+      "action": "PageExportApiController@exportMarkdown",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages/{id}/export/pdf",
+      "action": "PageExportApiController@exportPdf",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages/{id}/export/plaintext",
+      "action": "PageExportApiController@exportPlainText",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/pages/{id}/export/zip",
+      "action": "PageExportApiController@exportZip",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/recycle-bin",
+      "action": "RecycleBinApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/recycle-bin/{deletionId}",
+      "action": "RecycleBinApiController@destroy",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/recycle-bin/{deletionId}",
+      "action": "RecycleBinApiController@restore",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/roles",
+      "action": "RoleApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/roles",
+      "action": "RoleApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/roles/{id}",
+      "action": "RoleApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/roles/{id}",
+      "action": "RoleApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/roles/{id}",
+      "action": "RoleApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/search",
+      "action": "SearchApiController@all",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/search/book/{id}",
+      "action": "SearchApiController@book",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/search/chapter/{id}",
+      "action": "SearchApiController@chapter",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/shelves",
+      "action": "BookshelfApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/shelves",
+      "action": "BookshelfApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/shelves/{id}",
+      "action": "BookshelfApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/shelves/{id}",
+      "action": "BookshelfApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/shelves/{id}",
+      "action": "BookshelfApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/system",
+      "action": "SystemApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/tags/names",
+      "action": "TagApiController@listNames",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/tags/values-for-name",
+      "action": "TagApiController@listValues",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/users",
+      "action": "UserApiController@list",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api/users",
+      "action": "UserApiController@create",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api/users/{id}",
+      "action": "UserApiController@delete",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api/users/{id}",
+      "action": "UserApiController@read",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api/users/{id}",
+      "action": "UserApiController@update",
+      "kind": "api"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/",
+      "action": "HomeController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/ajax/page/{id}",
+      "action": "PageController@ajaxDestroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/ajax/page/{id}",
+      "action": "PageController@getPageAjax",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/ajax/page/{id}/save-draft",
+      "action": "PageController@saveDraft",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/ajax/tags/suggest/names",
+      "action": "TagController@getNameSuggestions",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/ajax/tags/suggest/values",
+      "action": "TagController@getValueSuggestions",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api-tokens/{userId}/create",
+      "action": "UserApiTokenController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/api-tokens/{userId}/create",
+      "action": "UserApiTokenController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/api-tokens/{userId}/{tokenId}",
+      "action": "UserApiTokenController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api-tokens/{userId}/{tokenId}",
+      "action": "UserApiTokenController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/api-tokens/{userId}/{tokenId}",
+      "action": "UserApiTokenController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/api-tokens/{userId}/{tokenId}/delete",
+      "action": "UserApiTokenController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/attachments/edit/{id}",
+      "action": "AttachmentController@getUpdateForm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/attachments/get/page/{pageId}",
+      "action": "AttachmentController@listForPage",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/attachments/link",
+      "action": "AttachmentController@attachLink",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/attachments/sort/page/{pageId}",
+      "action": "AttachmentController@sortForPage",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/attachments/upload",
+      "action": "AttachmentController@upload",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/attachments/upload/{id}",
+      "action": "AttachmentController@uploadUpdate",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/attachments/{id}",
+      "action": "AttachmentController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/attachments/{id}",
+      "action": "AttachmentController@get",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/attachments/{id}",
+      "action": "AttachmentController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books",
+      "action": "BookController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books",
+      "action": "BookController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}",
+      "action": "ChapterController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}",
+      "action": "ChapterController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}",
+      "action": "ChapterController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/convert-to-book",
+      "action": "ChapterController@convertToBook",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/copy",
+      "action": "ChapterController@showCopy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/copy",
+      "action": "ChapterController@copy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/create-guest-page",
+      "action": "PageController@createAsGuest",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/create-page",
+      "action": "PageController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/delete",
+      "action": "ChapterController@showDelete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/edit",
+      "action": "ChapterController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/export/html",
+      "action": "ChapterExportController@html",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/export/markdown",
+      "action": "ChapterExportController@markdown",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/export/pdf",
+      "action": "ChapterExportController@pdf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/export/plaintext",
+      "action": "ChapterExportController@plainText",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/export/zip",
+      "action": "ChapterExportController@zip",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/move",
+      "action": "ChapterController@showMove",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/move",
+      "action": "ChapterController@move",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/permissions",
+      "action": "PermissionsController@showForChapter",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/permissions",
+      "action": "PermissionsController@updateForChapter",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/chapter/{chapterSlug}/references",
+      "action": "ReferenceController@chapter",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/convert-to-shelf",
+      "action": "BookController@convertToShelf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/copy",
+      "action": "BookController@showCopy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/copy",
+      "action": "BookController@copy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/create-chapter",
+      "action": "ChapterController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/create-chapter",
+      "action": "ChapterController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/create-guest-page",
+      "action": "PageController@createAsGuest",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/create-page",
+      "action": "PageController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/books/{bookSlug}/draft/{pageId}",
+      "action": "PageController@destroyDraft",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/draft/{pageId}",
+      "action": "PageController@editDraft",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/draft/{pageId}",
+      "action": "PageController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/draft/{pageId}/delete",
+      "action": "PageController@showDeleteDraft",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/export/html",
+      "action": "BookExportController@html",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/export/markdown",
+      "action": "BookExportController@markdown",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/export/pdf",
+      "action": "BookExportController@pdf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/export/plaintext",
+      "action": "BookExportController@plainText",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/export/zip",
+      "action": "BookExportController@zip",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}",
+      "action": "PageController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}",
+      "action": "PageController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}",
+      "action": "PageController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/copy",
+      "action": "PageController@showCopy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/copy",
+      "action": "PageController@copy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/delete",
+      "action": "PageController@showDelete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/edit",
+      "action": "PageController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/export/html",
+      "action": "PageExportController@html",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/export/markdown",
+      "action": "PageExportController@markdown",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/export/pdf",
+      "action": "PageExportController@pdf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/export/plaintext",
+      "action": "PageExportController@plainText",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/export/zip",
+      "action": "PageExportController@zip",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/move",
+      "action": "PageController@showMove",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/move",
+      "action": "PageController@move",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/permissions",
+      "action": "PermissionsController@showForPage",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/permissions",
+      "action": "PermissionsController@updateForPage",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/references",
+      "action": "ReferenceController@page",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/revisions",
+      "action": "PageRevisionController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/revisions/{revId}",
+      "action": "PageRevisionController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/revisions/{revId}/changes",
+      "action": "PageRevisionController@changes",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/revisions/{revId}/delete",
+      "action": "PageRevisionController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/page/{pageSlug}/revisions/{revId}/restore",
+      "action": "PageRevisionController@restore",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/permissions",
+      "action": "PermissionsController@showForBook",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/permissions",
+      "action": "PermissionsController@updateForBook",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{bookSlug}/sort",
+      "action": "BookSortController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{bookSlug}/sort",
+      "action": "BookSortController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/books/{id}",
+      "action": "BookController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{slug}",
+      "action": "BookController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/books/{slug}",
+      "action": "BookController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{slug}/delete",
+      "action": "BookController@showDelete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{slug}/edit",
+      "action": "BookController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{slug}/references",
+      "action": "ReferenceController@book",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/books/{slug}/sort-item",
+      "action": "BookSortController@showItem",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/comment/{id}",
+      "action": "CommentController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/comment/{id}",
+      "action": "CommentController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/comment/{id}/archive",
+      "action": "CommentController@archive",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/comment/{id}/unarchive",
+      "action": "CommentController@unarchive",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/comment/{pageId}",
+      "action": "CommentController@savePageComment",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/create-book",
+      "action": "BookController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/create-shelf",
+      "action": "BookshelfController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/favicon.ico",
+      "action": "MetaController@favicon",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/favourites",
+      "action": "FavouriteController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/favourites/add",
+      "action": "FavouriteController@add",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/favourites/remove",
+      "action": "FavouriteController@remove",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/help/tinymce",
+      "action": "ViewController",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/help/wysiwyg",
+      "action": "ViewController",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/home",
+      "action": "HomeController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/images/drawio",
+      "action": "DrawioImageController@list",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/images/drawio",
+      "action": "DrawioImageController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/images/drawio/base64/{id}",
+      "action": "DrawioImageController@getAsBase64",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/images/edit/{id}",
+      "action": "ImageController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/images/gallery",
+      "action": "GalleryImageController@list",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/images/gallery",
+      "action": "GalleryImageController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/images/{id}",
+      "action": "ImageController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/images/{id}",
+      "action": "ImageController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/images/{id}/file",
+      "action": "ImageController@updateFile",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/images/{id}/rebuild-thumbnails",
+      "action": "ImageController@rebuildThumbnails",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/import",
+      "action": "ImportController@start",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/import",
+      "action": "ImportController@upload",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/import/{id}",
+      "action": "ImportController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/import/{id}",
+      "action": "ImportController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/import/{id}",
+      "action": "ImportController@run",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/layouts/{location}",
+      "action": "LayoutController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/layouts/{location}",
+      "action": "LayoutController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/layouts/{location}/reset",
+      "action": "LayoutController@reset",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/licenses",
+      "action": "MetaController@licenses",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/link/{id}",
+      "action": "PageController@redirectFromLink",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/login",
+      "action": "LoginController@getLogin",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/login",
+      "action": "LoginController@login",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/login/service/{socialDriver}",
+      "action": "SocialController@login",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/login/service/{socialDriver}/callback",
+      "action": "SocialController@callback",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/login/service/{socialDriver}/detach",
+      "action": "SocialController@detach",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/logout",
+      "action": "LoginController@logout",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/manifest.json",
+      "action": "MetaController@pwaManifest",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/mfa/backup_codes/confirm",
+      "action": "MfaBackupCodesController@confirm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/mfa/backup_codes/generate",
+      "action": "MfaBackupCodesController@generate",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/mfa/backup_codes/verify",
+      "action": "MfaBackupCodesController@verify",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/mfa/setup",
+      "action": "MfaController@setup",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/mfa/totp/confirm",
+      "action": "MfaTotpController@confirm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/mfa/totp/generate",
+      "action": "MfaTotpController@generate",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/mfa/totp/verify",
+      "action": "MfaTotpController@verify",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/mfa/verify",
+      "action": "MfaController@verify",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/mfa/{method}/remove",
+      "action": "MfaController@remove",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/my-account",
+      "action": "UserAccountController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account",
+      "action": "UserAccountController@redirect",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account/auth",
+      "action": "UserAccountController@showAuth",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/my-account/auth/password",
+      "action": "UserAccountController@updatePassword",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account/delete",
+      "action": "UserAccountController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account/interface",
+      "action": "UserAccountController@showInterface",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/my-account/interface",
+      "action": "UserAccountController@updateInterface",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account/notifications",
+      "action": "UserAccountController@showNotifications",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/my-account/notifications",
+      "action": "UserAccountController@updateNotifications",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account/profile",
+      "action": "UserAccountController@showProfile",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/my-account/profile",
+      "action": "UserAccountController@updateProfile",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/my-account/shortcuts",
+      "action": "UserAccountController@showShortcuts",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/my-account/shortcuts",
+      "action": "UserAccountController@updateShortcuts",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/oidc/callback",
+      "action": "OidcController@callback",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/oidc/login",
+      "action": "OidcController@login",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/oidc/logout",
+      "action": "OidcController@logout",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/opensearch.xml",
+      "action": "MetaController@opensearch",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/page-revisions/user-drafts/{pageId}",
+      "action": "PageRevisionController@destroyUserDraft",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/pages/recently-updated",
+      "action": "PageController@showRecentlyUpdated",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/password/email",
+      "action": "ForgotPasswordController@showLinkRequestForm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/password/email",
+      "action": "ForgotPasswordController@sendResetLinkEmail",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/password/reset",
+      "action": "ResetPasswordController@reset",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/password/reset/{token}",
+      "action": "ResetPasswordController@showResetForm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/permissions/form-row/{entityType}/{roleId}",
+      "action": "PermissionsController@formRowForRole",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PATCH"
+      ],
+      "uri": "/preferences/change-expansion/{type}",
+      "action": "UserPreferencesController@changeExpansion",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PATCH"
+      ],
+      "uri": "/preferences/change-sort/{type}",
+      "action": "UserPreferencesController@changeSort",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PATCH"
+      ],
+      "uri": "/preferences/change-view/{type}",
+      "action": "UserPreferencesController@changeView",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PATCH"
+      ],
+      "uri": "/preferences/toggle-dark-mode",
+      "action": "UserPreferencesController@toggleDarkMode",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PATCH"
+      ],
+      "uri": "/preferences/update-code-language-favourite",
+      "action": "UserPreferencesController@updateCodeLanguageFavourite",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/register",
+      "action": "RegisterController@getRegister",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/register",
+      "action": "RegisterController@postRegister",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/register/confirm",
+      "action": "ConfirmEmailController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/register/confirm/accept",
+      "action": "ConfirmEmailController@confirm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/register/confirm/awaiting",
+      "action": "ConfirmEmailController@showAwaiting",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/register/confirm/resend",
+      "action": "ConfirmEmailController@resend",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/register/confirm/{token}",
+      "action": "ConfirmEmailController@showAcceptForm",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/register/invite/{token}",
+      "action": "UserInviteController@showSetPassword",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/register/invite/{token}",
+      "action": "UserInviteController@setPassword",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/register/service/{socialDriver}",
+      "action": "SocialController@register",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/robots.txt",
+      "action": "MetaController@robots",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/saml2/acs",
+      "action": "Saml2Controller@processAcs",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/saml2/acs",
+      "action": "Saml2Controller@startAcs",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/saml2/login",
+      "action": "Saml2Controller@login",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/saml2/logout",
+      "action": "Saml2Controller@logout",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/saml2/metadata",
+      "action": "Saml2Controller@metadata",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/saml2/sls",
+      "action": "Saml2Controller@sls",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search",
+      "action": "SearchController@search",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/book/{bookId}",
+      "action": "SearchController@searchBook",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/chapter/{bookId}",
+      "action": "SearchController@searchChapter",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/entity-selector",
+      "action": "SearchController@searchForSelector",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/entity-selector-templates",
+      "action": "SearchController@templatesForSelector",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/entity/siblings",
+      "action": "SearchController@searchSiblings",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/suggest",
+      "action": "SearchController@searchSuggestions",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/users/mention",
+      "action": "UserSearchController@forMentions",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/search/users/select",
+      "action": "UserSearchController@forSelect",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings",
+      "action": "SettingController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/audit",
+      "action": "AuditLogController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/maintenance",
+      "action": "MaintenanceController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/maintenance/cleanup-images",
+      "action": "MaintenanceController@cleanupImages",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/maintenance/regenerate-references",
+      "action": "MaintenanceController@regenerateReferences",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/maintenance/send-test-email",
+      "action": "MaintenanceController@sendTestEmail",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/recycle-bin",
+      "action": "RecycleBinController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/recycle-bin/empty",
+      "action": "RecycleBinController@empty",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/recycle-bin/{id}",
+      "action": "RecycleBinController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/recycle-bin/{id}/destroy",
+      "action": "RecycleBinController@showDestroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/recycle-bin/{id}/restore",
+      "action": "RecycleBinController@showRestore",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/recycle-bin/{id}/restore",
+      "action": "RecycleBinController@restore",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/roles",
+      "action": "RoleController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/roles/delete/{id}",
+      "action": "RoleController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/roles/delete/{id}",
+      "action": "RoleController@showDelete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/roles/new",
+      "action": "RoleController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/roles/new",
+      "action": "RoleController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/roles/{id}",
+      "action": "RoleController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/settings/roles/{id}",
+      "action": "RoleController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/sorting/rules",
+      "action": "SortRuleController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/sorting/rules/new",
+      "action": "SortRuleController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/sorting/rules/{id}",
+      "action": "SortRuleController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/sorting/rules/{id}",
+      "action": "SortRuleController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/settings/sorting/rules/{id}",
+      "action": "SortRuleController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/users",
+      "action": "UserController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/users/create",
+      "action": "UserController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/users/create",
+      "action": "UserController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/users/{id}",
+      "action": "UserController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/users/{id}",
+      "action": "UserController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/settings/users/{id}",
+      "action": "UserController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/users/{id}/delete",
+      "action": "UserController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/users/{id}/mfa",
+      "action": "UserController@resetMfa",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/webhooks",
+      "action": "WebhookController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/webhooks/create",
+      "action": "WebhookController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/webhooks/create",
+      "action": "WebhookController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/settings/webhooks/{id}",
+      "action": "WebhookController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/webhooks/{id}",
+      "action": "WebhookController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/settings/webhooks/{id}",
+      "action": "WebhookController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/webhooks/{id}/delete",
+      "action": "WebhookController@delete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/settings/{category}",
+      "action": "SettingController@category",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/settings/{category}",
+      "action": "SettingController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves",
+      "action": "BookshelfController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/shelves",
+      "action": "BookshelfController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves/{shelfSlug}/create-book",
+      "action": "BookController@create",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/shelves/{shelfSlug}/create-book",
+      "action": "BookController@store",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "DELETE"
+      ],
+      "uri": "/shelves/{slug}",
+      "action": "BookshelfController@destroy",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves/{slug}",
+      "action": "BookshelfController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/shelves/{slug}",
+      "action": "BookshelfController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "POST"
+      ],
+      "uri": "/shelves/{slug}/copy-permissions",
+      "action": "PermissionsController@copyShelfPermissionsToBooks",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves/{slug}/delete",
+      "action": "BookshelfController@showDelete",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves/{slug}/edit",
+      "action": "BookshelfController@edit",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves/{slug}/permissions",
+      "action": "PermissionsController@showForShelf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/shelves/{slug}/permissions",
+      "action": "PermissionsController@updateForShelf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/shelves/{slug}/references",
+      "action": "ReferenceController@shelf",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/status",
+      "action": "StatusController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/tags",
+      "action": "TagController@index",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/templates",
+      "action": "PageTemplateController@list",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/templates/{templateId}",
+      "action": "PageTemplateController@get",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/theme/{theme}/{path}",
+      "action": "ThemeController@publicFile",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/uploads/images/{path}",
+      "action": "ImageController@showImage",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/user/{slug}",
+      "action": "UserProfileController@show",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "PUT"
+      ],
+      "uri": "/watching/update",
+      "action": "WatchController@update",
+      "kind": "web"
+    },
+    {
+      "methods": [
+        "GET"
+      ],
+      "uri": "/{fallbackPlaceholder}",
+      "action": "MetaController@notFound",
+      "kind": "web"
+    }
+  ]
+}

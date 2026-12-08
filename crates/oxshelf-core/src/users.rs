@@ -186,9 +186,39 @@ impl Repository {
         external_auth_id: Option<&str>,
         language: Option<&str>,
     ) -> DomainResult<(User, Option<String>)> {
-        self.create_user_transaction(actor, input, invite, external_auth_id, language, async |_, _| {
-            Ok(())
-        })
+        self.create_user_transaction(
+            actor,
+            input,
+            invite,
+            external_auth_id,
+            language,
+            None,
+            async |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// Creates a user together with optional identity, locale, invitation, and avatar in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_user_with_avatar(
+        &self,
+        actor: &UserContext,
+        disks: &crate::media::MediaStorage,
+        input: &UserInput<'_>,
+        invite: bool,
+        external_auth_id: Option<&str>,
+        language: Option<&str>,
+        avatar: Option<crate::media::PreparedAvatar>,
+    ) -> DomainResult<(User, Option<String>)> {
+        self.create_user_transaction(
+            actor,
+            input,
+            invite,
+            external_auth_id,
+            language,
+            avatar.map(|prepared| (disks, prepared)),
+            async |_, _| Ok(()),
+        )
         .await
     }
 
@@ -215,11 +245,12 @@ impl Repository {
         deliver: impl AsyncFnOnce(&str, &str) -> DomainResult<()>,
     ) -> DomainResult<User> {
         Ok(self
-            .create_user_transaction(actor, input, true, external_auth_id, language, deliver)
+            .create_user_transaction(actor, input, true, external_auth_id, language, None, deliver)
             .await?
             .0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_user_transaction(
         &self,
         actor: &UserContext,
@@ -227,6 +258,7 @@ impl Repository {
         invite: bool,
         external_auth_id: Option<&str>,
         language: Option<&str>,
+        avatar: Option<(&crate::media::MediaStorage, crate::media::PreparedAvatar)>,
         deliver: impl AsyncFnOnce(&str, &str) -> DomainResult<()>,
     ) -> DomainResult<(User, Option<String>)> {
         actor.require(Permission::UsersManage)?;
@@ -241,40 +273,65 @@ impl Repository {
             Some(password) => self.hash_in_background(password).await?,
             None => "!".into(),
         };
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let id = self
-            .insert_user(&mut tx, input, &hash, input.password.is_some())
-            .await?;
-        self.save_user_metadata(&mut tx, id, external_auth_id, language)
-            .await?;
-        let token = if invite {
-            Some(
-                self.issue_account_token(&mut tx, id, AccountToken::Invite)
-                    .await?,
-            )
-        } else {
-            None
+        let (images, prepared_avatar) = match avatar {
+            Some((disks, prepared)) => (Some(crate::media::ImageService::new(self, disks)), Some(prepared)),
+            None => (None, None),
         };
-        let user = self.lock_account(&mut tx, id).await?;
-        let mut event = self
-            .record_activity_with_ip(
-                &mut tx,
-                actor.id(),
-                ActivityType::USER_CREATE,
-                ActivityDetail::Text(format!("({id}) {}", user.name)),
-                None,
-            )
-            .await?;
-        if let Some(token) = &token
-            && let Err(error) = deliver(&user.email, token).await
-        {
-            tx.rollback().await?;
-            return Err(error);
+        let mut created = Vec::new();
+        let mut commit_attempted = false;
+        let result: DomainResult<(User, Option<String>)> = async {
+            let mut tx = self.pool.begin().await?;
+            self.lock_domain(&mut tx).await?;
+            let id = self
+                .insert_user(&mut tx, input, &hash, input.password.is_some())
+                .await?;
+            self.save_user_metadata(&mut tx, id, external_auth_id, language)
+                .await?;
+            if let (Some(images), Some(prepared)) = (&images, prepared_avatar) {
+                images
+                    .change_user_avatar_on(&mut tx, id, Some(prepared), &mut created)
+                    .await?;
+            }
+            let token = if invite {
+                Some(
+                    self.issue_account_token(&mut tx, id, AccountToken::Invite)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let user = self.lock_account(&mut tx, id).await?;
+            let mut event = self
+                .record_activity_with_ip(
+                    &mut tx,
+                    actor.id(),
+                    ActivityType::USER_CREATE,
+                    ActivityDetail::Text(format!("({id}) {}", user.name)),
+                    None,
+                )
+                .await?;
+            if let Some(token) = &token
+                && let Err(error) = deliver(&user.email, token).await
+            {
+                tx.rollback().await?;
+                return Err(error);
+            }
+            event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
+            commit_attempted = true;
+            self.commit_with_activities(tx, [&event]).await?;
+            Ok((user, token))
         }
-        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
-        self.commit_with_activities(tx, [&event]).await?;
-        Ok((user, token))
+        .await;
+        if result.is_err()
+            && let Some(images) = &images
+        {
+            if commit_attempted {
+                images.clean_created_after_uncertain_commit(&created).await;
+            } else {
+                images.clean_created(&created).await;
+            }
+        }
+        result
     }
 
     pub(crate) async fn insert_user(
@@ -331,6 +388,32 @@ impl Repository {
         id: u32,
         input: &UserPatch<'_>,
     ) -> DomainResult<User> {
+        self.patch_user_inner(actor, id, input, None).await
+    }
+
+    /// Applies account changes and optional avatar replacement/removal in one transaction.
+    pub async fn patch_user_with_avatar(
+        &self,
+        actor: &UserContext,
+        disks: &crate::media::MediaStorage,
+        id: u32,
+        input: &UserPatch<'_>,
+        avatar: crate::entities::FieldUpdate<Option<crate::media::PreparedAvatar>>,
+    ) -> DomainResult<User> {
+        self.patch_user_inner(actor, id, input, Some((disks, avatar)))
+            .await
+    }
+
+    async fn patch_user_inner(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        input: &UserPatch<'_>,
+        avatar: Option<(
+            &crate::media::MediaStorage,
+            crate::entities::FieldUpdate<Option<crate::media::PreparedAvatar>>,
+        )>,
+    ) -> DomainResult<User> {
         actor.require(Permission::UsersManage)?;
         if let Some(ext) = input.external_auth_id {
             validate_external_auth_id(ext, true)?;
@@ -344,58 +427,96 @@ impl Repository {
             Some(password) => Some(self.hash_in_background(password).await?),
             None => None,
         };
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let user = self.lock_account(&mut tx, id).await?;
-        self.guard_admin(&mut tx, id, roles, actor).await?;
-        let users = self.prefix.table("users");
-        let name = input.name.unwrap_or(&user.name).trim();
-        let email = input.email.unwrap_or(&user.email).trim();
-        validate(name, email)?;
-        let slug = if user.name != name {
-            SlugGenerator(self).user_slug(&mut tx, name, Some(id)).await?
-        } else {
-            user.slug
+        let (images, avatar_change) = match avatar {
+            Some((disks, change)) => (Some(crate::media::ImageService::new(self, disks)), Some(change)),
+            None => (None, None),
         };
-        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),remember_token=IF(?,NULL,remember_token),updated_at=NOW() WHERE id=?")))
-            .bind(name).bind(email).bind(slug).bind(hash).bind(input.password.is_some()).bind(id).execute(&mut *tx).await?;
-        let email_changed = user.email != email;
-        if email_changed || input.password.is_some() {
-            let resets = self.prefix.table("password_resets");
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
-                .bind(&user.email)
+        let mut created = Vec::new();
+        let mut commit_attempted = false;
+        let result: DomainResult<Option<u32>> = async {
+            let mut tx = self.pool.begin().await?;
+            self.lock_domain(&mut tx).await?;
+            let user = self.lock_account(&mut tx, id).await?;
+            self.guard_admin(&mut tx, id, roles, actor).await?;
+            let users = self.prefix.table("users");
+            let name = input.name.unwrap_or(&user.name).trim();
+            let email = input.email.unwrap_or(&user.email).trim();
+            validate(name, email)?;
+            let slug = if user.name != name {
+                SlugGenerator(self).user_slug(&mut tx, name, Some(id)).await?
+            } else {
+                user.slug
+            };
+            sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),remember_token=IF(?,NULL,remember_token),updated_at=NOW() WHERE id=?")))
+                .bind(name).bind(email).bind(slug).bind(hash).bind(input.password.is_some()).bind(id).execute(&mut *tx).await?;
+            let email_changed = user.email != email;
+            if email_changed || input.password.is_some() {
+                let resets = self.prefix.table("password_resets");
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
+                    .bind(&user.email)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if email_changed {
+                let confirmations = self.prefix.table("email_confirmations");
+                sqlx::query(AssertSqlSafe(format!(
+                    "DELETE FROM {confirmations} WHERE user_id=?"
+                )))
+                .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            }
+            if email_changed || input.password.is_some() {
+                self.clear_invites(&mut tx, id).await?;
+            }
+            if let Some(roles) = roles {
+                self.sync_user_roles(&mut tx, id, roles).await?;
+            }
+            self.save_user_metadata(&mut tx, id, input.external_auth_id, input.language)
+                .await?;
+            let old_avatar = match (&images, avatar_change) {
+                (Some(images), Some(crate::entities::FieldUpdate::Set(avatar))) => {
+                    images
+                        .change_user_avatar_on(&mut tx, id, avatar, &mut created)
+                        .await?
+                }
+                _ => None,
+            };
+            let mut event = self
+                .record_activity_with_ip(
+                    &mut tx,
+                    actor.id(),
+                    ActivityType::USER_UPDATE,
+                    ActivityDetail::Text(format!("({id}) {name}")),
+                    None,
+                )
+                .await?;
+            event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
+            commit_attempted = true;
+            self.commit_with_activities(tx, [&event]).await?;
+            Ok(old_avatar)
         }
-        if email_changed {
-            let confirmations = self.prefix.table("email_confirmations");
-            sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM {confirmations} WHERE user_id=?"
-            )))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        .await;
+        match result {
+            Ok(old_avatar) => {
+                if let (Some(images), Some(old)) = (&images, old_avatar)
+                    && let Err(error) = images.cleanup_replaced_avatar(old).await
+                {
+                    log::warn!("Failed to clean up replaced avatar {old}: {error}");
+                }
+                self.user(id).await?.ok_or(DomainError::NotFound)
+            }
+            Err(error) => {
+                if let Some(images) = &images {
+                    if commit_attempted {
+                        images.clean_created_after_uncertain_commit(&created).await;
+                    } else {
+                        images.clean_created(&created).await;
+                    }
+                }
+                Err(error)
+            }
         }
-        if email_changed || input.password.is_some() {
-            self.clear_invites(&mut tx, id).await?;
-        }
-        if let Some(roles) = roles {
-            self.sync_user_roles(&mut tx, id, roles).await?;
-        }
-        self.save_user_metadata(&mut tx, id, input.external_auth_id, input.language)
-            .await?;
-        let mut event = self
-            .record_activity_with_ip(
-                &mut tx,
-                actor.id(),
-                ActivityType::USER_UPDATE,
-                ActivityDetail::Text(format!("({id}) {name}")),
-                None,
-            )
-            .await?;
-        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
-        self.commit_with_activities(tx, [&event]).await?;
-        self.user(id).await?.ok_or(DomainError::NotFound)
     }
 
     /// Returns all users whose `external_auth_id` matches `external_auth_id` byte-for-byte.
@@ -629,7 +750,7 @@ impl Repository {
     /// # }
     /// ```
     pub async fn delete_non_admin_user(&self, actor: &UserContext, id: u32) -> DomainResult<bool> {
-        self.delete_user_inner(actor, id, None, true).await
+        self.delete_user_inner(actor, id, None, true, false).await
     }
 
     /// Deletes an account and transfers entity ownership to the given user, or clears it.
@@ -639,7 +760,22 @@ impl Repository {
         id: u32,
         new_owner: Option<u32>,
     ) -> DomainResult<()> {
-        self.delete_user_inner(actor, id, new_owner, false)
+        self.delete_user_inner(actor, id, new_owner, false, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// Deletes the calling member's own account, protecting the last administrator and system accounts.
+    pub async fn delete_own_account(&self, actor: &UserContext, new_owner: Option<u32>) -> DomainResult<()> {
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
+        let owner = if actor.has(Permission::UsersManage) {
+            new_owner
+        } else {
+            None
+        };
+        self.delete_user_inner(actor, actor.id(), owner, false, true)
             .await
             .map(|_| ())
     }
@@ -650,8 +786,11 @@ impl Repository {
         id: u32,
         new_owner: Option<u32>,
         non_admin_only: bool,
+        self_delete: bool,
     ) -> DomainResult<bool> {
-        actor.require(Permission::UsersManage)?;
+        if !self_delete {
+            actor.require(Permission::UsersManage)?;
+        }
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let user = if non_admin_only {
@@ -965,71 +1104,146 @@ impl Repository {
         name: &str,
         email: Option<&str>,
     ) -> DomainResult<()> {
+        self.update_profile_inner(actor, name, email, None, None).await
+    }
+
+    /// Updates the member's own profile, optional language preference, and avatar in one transaction.
+    pub async fn update_profile_with_avatar(
+        &self,
+        actor: &UserContext,
+        disks: &crate::media::MediaStorage,
+        name: &str,
+        email: Option<&str>,
+        language: Option<&str>,
+        avatar: crate::entities::FieldUpdate<Option<crate::media::PreparedAvatar>>,
+    ) -> DomainResult<()> {
+        self.update_profile_inner(actor, name, email, language, Some((disks, avatar)))
+            .await
+    }
+
+    async fn update_profile_inner(
+        &self,
+        actor: &UserContext,
+        name: &str,
+        email: Option<&str>,
+        language: Option<&str>,
+        avatar: Option<(
+            &crate::media::MediaStorage,
+            crate::entities::FieldUpdate<Option<crate::media::PreparedAvatar>>,
+        )>,
+    ) -> DomainResult<()> {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let user = self.lock_account(&mut tx, actor.id()).await?;
-        let email = email
-            .filter(|_| actor.has(Permission::UsersManage))
-            .unwrap_or(&user.email)
-            .trim();
-        validate(name, email)?;
-        let slug = if name.trim() != user.name {
-            SlugGenerator(self)
-                .user_slug(&mut tx, name, Some(user.id))
-                .await?
-        } else {
-            user.slug
+        let (images, avatar_change) = match avatar {
+            Some((disks, change)) => (Some(crate::media::ImageService::new(self, disks)), Some(change)),
+            None => (None, None),
         };
-        let users = self.prefix.table("users");
-        let taken: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM {users} WHERE email=? AND id<>?)"
-        )))
-        .bind(email)
-        .bind(user.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if taken {
-            return Err(DomainError::Invalid("email address already in use"));
-        }
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {users} SET name=?,slug=?,email=?,updated_at=NOW() WHERE id=?"
-        )))
-        .bind(name.trim())
-        .bind(slug)
-        .bind(email)
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
-        if email != user.email {
-            let resets = self.prefix.table("password_resets");
-            let confirmations = self.prefix.table("email_confirmations");
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
-                .bind(&user.email)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM {confirmations} WHERE user_id=?"
+        let mut created = Vec::new();
+        let mut commit_attempted = false;
+        let result: DomainResult<Option<u32>> = async {
+            let mut tx = self.pool.begin().await?;
+            self.lock_domain(&mut tx).await?;
+            let user = self.lock_account(&mut tx, actor.id()).await?;
+            let email = email
+                .filter(|_| actor.has(Permission::UsersManage))
+                .unwrap_or(&user.email)
+                .trim();
+            validate(name, email)?;
+            let slug = if name.trim() != user.name {
+                SlugGenerator(self)
+                    .user_slug(&mut tx, name, Some(user.id))
+                    .await?
+            } else {
+                user.slug
+            };
+            let users = self.prefix.table("users");
+            let taken: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {users} WHERE email=? AND id<>?)"
             )))
+            .bind(email)
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if taken {
+                return Err(DomainError::Invalid("email address already in use"));
+            }
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {users} SET name=?,slug=?,email=?,updated_at=NOW() WHERE id=?"
+            )))
+            .bind(name.trim())
+            .bind(slug)
+            .bind(email)
             .bind(user.id)
             .execute(&mut *tx)
             .await?;
-            self.clear_invites(&mut tx, user.id).await?;
+            if email != user.email {
+                let resets = self.prefix.table("password_resets");
+                let confirmations = self.prefix.table("email_confirmations");
+                sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
+                    .bind(&user.email)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "DELETE FROM {confirmations} WHERE user_id=?"
+                )))
+                .bind(user.id)
+                .execute(&mut *tx)
+                .await?;
+                self.clear_invites(&mut tx, user.id).await?;
+            }
+            if let Some(language) = language {
+                SettingsRepo::new(self)
+                    .set_on(
+                        &mut tx,
+                        &format!("user:{}:language", user.id),
+                        &serde_json::json!(language),
+                    )
+                    .await?;
+            }
+            let old_avatar = match (&images, avatar_change) {
+                (Some(images), Some(crate::entities::FieldUpdate::Set(avatar))) => {
+                    images
+                        .change_user_avatar_on(&mut tx, user.id, avatar, &mut created)
+                        .await?
+                }
+                _ => None,
+            };
+            let mut event = self
+                .record_activity_with_ip(
+                    &mut tx,
+                    actor.id(),
+                    ActivityType::USER_UPDATE,
+                    ActivityDetail::Text(format!("({}) {}", user.id, name.trim())),
+                    None,
+                )
+                .await?;
+            event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, user.id).await?);
+            commit_attempted = true;
+            self.commit_with_activities(tx, [&event]).await?;
+            Ok(old_avatar)
         }
-        let mut event = self
-            .record_activity_with_ip(
-                &mut tx,
-                actor.id(),
-                ActivityType::USER_UPDATE,
-                ActivityDetail::Text(format!("({}) {}", user.id, name.trim())),
-                None,
-            )
-            .await?;
-        event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, user.id).await?);
-        self.commit_with_activities(tx, [&event]).await?;
-        Ok(())
+        .await;
+        match result {
+            Ok(old_avatar) => {
+                if let (Some(images), Some(old)) = (&images, old_avatar)
+                    && let Err(error) = images.cleanup_replaced_avatar(old).await
+                {
+                    log::warn!("Failed to clean up replaced avatar {old}: {error}");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(images) = &images {
+                    if commit_attempted {
+                        images.clean_created_after_uncertain_commit(&created).await;
+                    } else {
+                        images.clean_created(&created).await;
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 }
 

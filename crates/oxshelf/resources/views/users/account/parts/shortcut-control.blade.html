@@ -7,6 +7,6 @@
                id="shortcut-{{ php::echo(id) }}"
                name="shortcut[{{ php::echo(id) }}]"
                readonly
-               value="{{ php::echo(shortcuts.id) }}">
+               value="{{ php::echo(php::offset_coalesce(shortcuts, id) ?? '') }}">
     </div>
 </div>
