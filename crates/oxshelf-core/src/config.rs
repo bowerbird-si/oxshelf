@@ -300,25 +300,31 @@ impl OxShelfConfig {
             None
         };
         let raw_app_url = get("APP_URL").unwrap_or("http://localhost");
-        let mut app_url = Url::parse(raw_app_url).map_err(|_| ConfigError::Invalid("APP_URL"))?;
-        if !matches!(app_url.scheme(), "http" | "https")
-            || app_url.host_str().is_none()
-            || !app_url.username().is_empty()
-            || app_url.password().is_some()
-            || app_url.query().is_some()
-            || app_url.fragment().is_some()
+        let trimmed_app_url = raw_app_url.trim();
+        if trimmed_app_url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
             return Err(ConfigError::Invalid("APP_URL"));
         }
-        if let Some(after_scheme) = raw_app_url
-            .trim()
-            .find("://")
-            .map(|idx| &raw_app_url.trim()[idx + 3..])
-            && let Some(slash) = after_scheme.find(['/', '\\'])
-        {
+        // Require a canonical `http://` or `https://` delimiter and validate the raw path
+        // before `Url::parse` normalizes single-slash schemes, backslashes, or dot segments.
+        let after_scheme = trimmed_app_url
+            .get(..8)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            .map(|_| &trimmed_app_url[8..])
+            .or_else(|| {
+                trimmed_app_url
+                    .get(..7)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                    .map(|_| &trimmed_app_url[7..])
+            })
+            .ok_or(ConfigError::Invalid("APP_URL"))?;
+        if after_scheme.is_empty() || after_scheme.starts_with(['/', '\\']) {
+            return Err(ConfigError::Invalid("APP_URL"));
+        }
+        if let Some(slash) = after_scheme.find(['/', '\\']) {
             let raw_path = &after_scheme[slash..];
-            // Inspect the unnormalized path before Url::parse collapses dot segments,
-            // percent-encoded dots, backslashes, or repeated slashes.
             if raw_path.contains(['%', '\\', '?', '#'])
                 || raw_path.contains("//")
                 || raw_path
@@ -329,6 +335,16 @@ impl OxShelfConfig {
             {
                 return Err(ConfigError::Invalid("APP_URL mount path"));
             }
+        }
+        let mut app_url = Url::parse(trimmed_app_url).map_err(|_| ConfigError::Invalid("APP_URL"))?;
+        if !matches!(app_url.scheme(), "http" | "https")
+            || app_url.host_str().is_none()
+            || !app_url.username().is_empty()
+            || app_url.password().is_some()
+            || app_url.query().is_some()
+            || app_url.fragment().is_some()
+        {
+            return Err(ConfigError::Invalid("APP_URL"));
         }
         let mcp = crate::mcp::McpConfig::parse(get)?;
         mcp.validate_https(app_url.as_str(), get("APP_ENV").unwrap_or("production"))?;
@@ -1701,6 +1717,22 @@ mod m5_tests {
 
     #[test]
     fn app_url_mount_rejects_empty_segments_and_keeps_login_redirect_same_origin() {
+        for bad_url in [
+            "https:/wiki.example.test/team/../docs",
+            "https:wiki.example.test/team/../docs",
+            "https:///wiki.example.test/docs",
+            "https:\\\\wiki.example.test/docs",
+            "https://wiki.example.test/team/.\t./docs",
+        ] {
+            assert!(
+                matches!(
+                    OxShelfConfig::from_pairs([("APP_ENV", "local"), ("APP_URL", bad_url)]),
+                    Err(ConfigError::Invalid("APP_URL"))
+                ),
+                "expected APP_URL rejection for {bad_url:?}"
+            );
+        }
+
         for bad in [
             "https://wiki.example.test//evil.test",
             "https://wiki.example.test//evil.test/kb",
