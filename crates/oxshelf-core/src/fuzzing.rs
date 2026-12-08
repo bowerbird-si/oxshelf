@@ -536,7 +536,8 @@ pub fn url_mount_confinement(data: &[u8]) {
 }
 
 /// Exercises the export passive-SVG sanitizer (`oxshelf_core::exports::svg::sanitize`)
-/// and asserts that no active markup, DTDs, foreign objects, or remote URLs survive.
+/// and asserts that parsed elements, attributes, and URL-bearing properties contain no
+/// active markup, DTDs, foreign objects, or remote URLs.
 pub fn svg_sanitizer(data: &[u8]) {
     if data.len() > 256 * 1024 {
         return;
@@ -549,26 +550,91 @@ pub fn svg_sanitizer(data: &[u8]) {
         };
         assert!(text.starts_with("<svg"));
         assert!(text.ends_with("</svg>"));
-        let lower = text.to_ascii_lowercase();
-        for forbidden in [
-            "<script",
-            "<!doctype",
-            "<!entity",
-            "<foreignobject",
-            "javascript:",
-            "onload=",
-            "onerror=",
-            "href=\"http://",
-            "href=\"https://",
-        ] {
+        let doc = match roxmltree::Document::parse(text) {
+            Ok(doc) => doc,
+            Err(error) => panic!("sanitized SVG must remain well-formed XML: {error}"),
+        };
+        let root = doc.root_element();
+        assert_eq!(root.tag_name().name(), "svg");
+        assert_eq!(root.tag_name().namespace(), Some("http://www.w3.org/2000/svg"));
+        for node in doc.descendants() {
             assert!(
-                !lower.contains(forbidden),
-                "sanitized SVG retained forbidden token {forbidden:?}: {text}"
+                !node.is_pi() && !node.is_comment(),
+                "sanitized SVG must not retain comments or processing instructions"
             );
+            if !node.is_element() {
+                continue;
+            }
+            assert_eq!(
+                node.tag_name().namespace(),
+                Some("http://www.w3.org/2000/svg"),
+                "sanitized SVG retained non-SVG namespace on <{}>",
+                node.tag_name().name()
+            );
+            let tag = node.tag_name().name();
+            assert!(
+                matches!(
+                    tag,
+                    "svg"
+                        | "g"
+                        | "path"
+                        | "rect"
+                        | "circle"
+                        | "ellipse"
+                        | "line"
+                        | "polyline"
+                        | "polygon"
+                        | "text"
+                        | "tspan"
+                        | "title"
+                        | "desc"
+                        | "defs"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "stop"
+                        | "clipPath"
+                        | "mask"
+                        | "pattern"
+                        | "symbol"
+                        | "use"
+                ),
+                "sanitized SVG retained disallowed element <{tag}>"
+            );
+            for attr in node.attributes() {
+                assert!(
+                    attr.namespace().is_none(),
+                    "sanitized SVG retained namespaced attribute {:?}:{}",
+                    attr.namespace(),
+                    attr.name()
+                );
+                let name = attr.name();
+                let lower_name = name.to_ascii_lowercase();
+                assert!(
+                    !lower_name.starts_with("on") && lower_name != "style",
+                    "sanitized SVG retained active attribute {name:?}"
+                );
+                if name == "href" {
+                    assert_eq!(tag, "use", "only <use> may carry href");
+                    assert!(
+                        attr.value().starts_with('#'),
+                        "sanitized <use href> must be a local fragment, got {:?}",
+                        attr.value()
+                    );
+                }
+                if matches!(name, "fill" | "stroke" | "mask" | "clip-path" | "stop-color") {
+                    let trimmed = attr.value().trim();
+                    if let Some(inner) = trimmed.strip_prefix("url(").and_then(|v| v.strip_suffix(')')) {
+                        assert!(
+                            inner.starts_with('#'),
+                            "sanitized paint {name} retained non-local url({inner:?})"
+                        );
+                    }
+                    assert!(
+                        !trimmed.to_ascii_lowercase().contains("javascript:"),
+                        "sanitized paint {name} retained javascript: URI"
+                    );
+                }
+            }
         }
-        assert!(
-            roxmltree::Document::parse(text).is_ok(),
-            "sanitized SVG must remain well-formed XML"
-        );
     }
 }

@@ -204,10 +204,13 @@ ENTRYPOINT ["/opt/app/oxshelf"]
 CMD ["serve"]
 DOCKERFILE
 
-# 2. Prepare host volume and a container-specific .env owned by UID/GID 65532
+# 2. Prepare host volume, install your database CA bundle (if using a private CA),
+#    and create a private 0600 container-specific .env owned by UID/GID 65532 before writing secrets.
 #    Use a DB_HOST reachable from the container network (not 127.0.0.1 unless using --network host),
 #    and keep OXSHELF_LISTEN=0.0.0.0:8080 so Docker's published port reaches OxShelf.
-mkdir -p /srv/oxshelf-data
+install -d -m 0750 -o 65532 -g 65532 /srv/oxshelf-data
+install -m 0644 -o 65532 -g 65532 /path/to/your/db-ca.pem /srv/oxshelf-data/db-ca.pem
+install -m 0600 -o 65532 -g 65532 /dev/null /srv/oxshelf-data/.env
 cat >/srv/oxshelf-data/.env <<'EOF'
 APP_ENV=production
 APP_URL=https://wiki.example.test
@@ -225,8 +228,6 @@ DB_SSL_CA=/data/db-ca.pem
 
 OXSHELF_LISTEN=0.0.0.0:8080
 EOF
-chmod 0600 /srv/oxshelf-data/.env
-chown -R 65532:65532 /srv/oxshelf-data
 
 # 3. Initialize schema and admin account, then start the container
 #    OxShelf automatically reads /data/.env from OXSHELF_DATA_DIR=/data.

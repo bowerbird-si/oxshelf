@@ -22,7 +22,7 @@ OxShelf implements BookStack v26.09.3's REST API surface: 60 core content, colla
 ### Rate limiting and error envelope
 
 - `API_REQUESTS_PER_MIN` (default `180`) enforces per-authenticated-user sliding-window throttling, emitting `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and (on `429 Too Many Requests`) `Retry-After`.
-- `/api/*` failures return BookStack's JSON envelope (with one browser-compatibility exception: permission denial on `/api/imports*` redirects with HTTP `302` to `<mount>/` unless the client's highest-priority `Accept` media type requests JSON, i.e. `/json` or `+json`):
+- `/api/*` failures return BookStack's nested JSON envelope below, with one endpoint-specific exception on `/api/imports*` permission denials (`content-import` missing): JSON-preferring clients (`Accept` highest-priority media type `/json` or `+json`) receive HTTP `403` with a flat `{"error": "<message>"}` body, while non-JSON browser clients receive a `302` redirect to `<mount>/`:
   ```json
   {
     "error": {

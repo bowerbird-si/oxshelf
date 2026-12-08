@@ -32,8 +32,9 @@ Take the final rollback snapshot **only after** traffic is drained and all PHP w
      -h 127.0.0.1 -u <db-user> -p <db-name> > bookstack-v26.09.3-backup.sql
    ```
 2. **Uploads and storage:**
-   - For local storage (`local`, `local_secure`, `local_secure_restricted`), back up `public/uploads/` and `storage/uploads/` (including `storage/uploads/images/` and `storage/uploads/files/`) plus any custom `storage/fonts/dompdf/` fonts.
-   - If `STORAGE_TYPE`, `STORAGE_IMAGE_TYPE`, or `STORAGE_ATTACHMENT_TYPE` uses `s3`, snapshot or copy the S3 bucket (or verify bucket versioning/point-in-time recovery) after the write freeze so object storage matches the database dump.
+   - Always back up `public/uploads/` (including `public/uploads/images/system/`, where site logos and icons stay on local disk even when `s3` is enabled) and any custom `storage/fonts/dompdf/` fonts.
+   - For local storage (`local`, `local_secure`, `local_secure_restricted`), also back up `storage/uploads/` (including `storage/uploads/images/` and `storage/uploads/files/`).
+   - If `STORAGE_TYPE`, `STORAGE_IMAGE_TYPE`, or `STORAGE_ATTACHMENT_TYPE` uses `s3`, snapshot or copy the S3 bucket (or verify bucket versioning/point-in-time recovery) after the write freeze so object storage matches the database dump alongside the local `public/uploads/` backup.
 3. **Configuration and secrets:** Back up `.env`, recording `APP_KEY`, `APP_URL`, `DB_TABLE_PREFIX`, `APP_TIMEZONE`, `DB_SSL_MODE`, `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA`, `STORAGE_TYPE`, `STORAGE_IMAGE_TYPE`, `STORAGE_ATTACHMENT_TYPE`, and any SSO or S3 settings.
 4. **Themes:** Back up `themes/` if `APP_THEME` is set.
 
@@ -123,8 +124,9 @@ OxShelf handles legacy rows without PHP `unserialize`:
 Because cutover creates additive `oxshelf_migrations` / `mcp_*` tables, inserts `access-mcp` into `role_permissions` and `permission_role`, and rewrites verified `mfa_values` rows one-way to `oxshelf-mfa:v1:`, rollback is **restore from the Step 3 post-freeze snapshot**. Restoring that snapshot returns the site to the exact pre-cutover state and **discards any pages, uploads, comments, or account changes written through OxShelf after cutover**:
 
 1. Stop `oxshelf` and keep incoming traffic paused.
-2. Restore the post-freeze `mysqldump` snapshot, your local `public/uploads/` + `storage/uploads/` backup, and (when `s3` storage is enabled) the matching S3 bucket snapshot/version state.
-3. Start PHP BookStack against the restored snapshot and resume traffic.
+2. Drop and recreate (or restore into an empty) target database before importing the post-freeze `mysqldump` snapshot — importing directly over the migrated database would leave additive OxShelf-only tables (`oxshelf_migrations`, `mcp_*`) behind.
+3. Restore your local `public/uploads/` (including system images) and `storage/uploads/` backups, and (when `s3` storage is enabled) restore the matching S3 bucket snapshot/version state.
+4. Start PHP BookStack against the restored snapshot and resume traffic.
 
 If you ever need to move a database back after new wiki edits without restoring the full snapshot, users whose `mfa_values` rows were rewritten to `oxshelf-mfa:v1:` must have MFA reset and re-enrolled in BookStack.
 
@@ -155,4 +157,4 @@ Every ability and parity test is tracked in [`parity.toml`](../parity.toml). The
 
 - [CLI and operations](cli-and-operations.md) — maintenance commands, reverse proxy subpath mounts, systemd, and container recipes.
 - [Troubleshooting](troubleshooting.md) — concrete fixes for upgrade preflight errors, MFA warnings, and theme blockers.
-- [Tracking upstream](tracking-upstream.md) — how OxShelf rehearses live PHP BookStack upgrades in CI.
+- [Tracking upstream](tracking-upstream.md) — how OxShelf pins BookStack releases, runs MySQL CI tests, and runs manual two-engine PHP upgrade rehearsals.

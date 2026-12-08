@@ -448,6 +448,9 @@ impl OxShelfConfig {
             None => None,
         };
         let db_ssl_mode = DbSslMode::parse(get("DB_SSL_MODE"), db_ssl_ca.is_some())?;
+        if db_ssl_mode == DbSslMode::Disabled && db_ssl_ca.is_some() {
+            return Err(ConfigError::Invalid("DB_SSL_MODE"));
+        }
         if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
             return Err(ConfigError::Invalid("DB_CONNECTION"));
         }
@@ -1924,6 +1927,22 @@ mod m5_tests {
 
         assert!(matches!(
             OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_SSL_MODE", "relaxed")]),
+            Err(ConfigError::Invalid("DB_SSL_MODE"))
+        ));
+        assert!(matches!(
+            OxShelfConfig::from_pairs([
+                ("APP_ENV", "local"),
+                ("DB_SSL_MODE", "disabled"),
+                ("DB_SSL_CA", "/etc/ssl/certs/db-ca.pem"),
+            ]),
+            Err(ConfigError::Invalid("DB_SSL_MODE"))
+        ));
+        assert!(matches!(
+            OxShelfConfig::from_pairs([
+                ("APP_ENV", "local"),
+                ("DB_SSL_MODE", "disabled"),
+                ("MYSQL_ATTR_SSL_CA", "/etc/ssl/certs/db-ca.pem"),
+            ]),
             Err(ConfigError::Invalid("DB_SSL_MODE"))
         ));
         assert!(matches!(

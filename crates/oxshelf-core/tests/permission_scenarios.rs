@@ -62,7 +62,7 @@ fn committed_php_permission_fixture_has_35_scenarios_and_provenance() -> Result 
             .packages
             .get("bookstackapp/bookstack")
             .map(String::as_str),
-        Some("26.09.3")
+        Some(oxshelf_core::schema::BOOKSTACK_TAG.trim_start_matches('v'))
     );
     Ok(())
 }
