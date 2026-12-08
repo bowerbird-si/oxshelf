@@ -112,6 +112,7 @@ pub struct UserContext {
     grants: HashSet<String>,
     admin: bool,
     credential: Option<[u8; 32]>,
+    security_epoch: u64,
 }
 
 /// Authenticated or public account context. Passwords and tokens are never returned.
@@ -134,7 +135,19 @@ impl UserContext {
             grants: HashSet::new(),
             admin: false,
             credential: None,
+            security_epoch: 0,
         }
+    }
+
+    /// Security epoch captured with this authenticated session candidate.
+    ///
+    /// ```
+    /// # fn epoch(user: &oxshelf_core::auth::UserContext) -> u64 {
+    /// user.security_epoch()
+    /// # }
+    /// ```
+    pub fn security_epoch(&self) -> u64 {
+        self.security_epoch
     }
 
     /// Returns a credential binding keyed to a session's random CSRF secret.
@@ -150,6 +163,11 @@ impl UserContext {
         mac.update(b"oxshelf session credential");
         mac.update(&self.id().to_be_bytes());
         mac.update(&self.credential?);
+        // Keep pre-upgrade bindings valid at epoch zero, but also bind pending MFA
+        // logins and verified markers to the epoch once the account has been reset.
+        if self.security_epoch != 0 {
+            mac.update(&self.security_epoch.to_be_bytes());
+        }
         Some(
             mac.finalize()
                 .into_bytes()
@@ -321,6 +339,7 @@ impl Repository {
             grants,
             admin,
             credential: None,
+            security_epoch: 0,
         })
     }
 
@@ -409,24 +428,60 @@ impl Repository {
     /// Loads a non-public user candidate with its current credential digest, without
     /// applying email-confirmation or MFA gates. Used by `LoginService::login`.
     pub async fn session_candidate(&self, id: u32) -> DomainResult<Option<UserContext>> {
-        let mut ctx = match self.user_context(id).await {
-            Ok(ctx) if !ctx.is_guest() => ctx,
-            Ok(_) | Err(DomainError::NotFound) => return Ok(None),
+        self.load_session_candidate(id, None).await
+    }
+
+    async fn load_session_candidate(
+        &self,
+        id: u32,
+        require_verified: Option<bool>,
+    ) -> DomainResult<Option<UserContext>> {
+        let confirm = require_verified.is_some() && self.confirmation_required().await?;
+        let mut tx = self.pool.begin().await?;
+        match self.lock_account(&mut tx, id).await {
+            Ok(_) => {}
+            Err(DomainError::NotFound | DomainError::Forbidden) => return Ok(None),
             Err(error) => return Err(error),
-        };
+        }
+        let mut ctx = self.user_context_on(&mut tx, id).await?;
         let users = self.prefix.table("users");
-        let hash: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT password FROM {users} WHERE id=? AND (system_name IS NULL OR system_name<>?)"
+        let hash: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !has_usable_password(&hash) || (confirm && !ctx.user().email_confirmed) {
+            return Ok(None);
+        }
+        if require_verified == Some(false) {
+            let (enrolled, enforced) = self.mfa_requirements_on(&mut tx, id).await?;
+            if enrolled || enforced {
+                return Ok(None);
+            }
+        }
+        ctx.credential = Some(Sha256::digest(hash.as_bytes()).into());
+        ctx.security_epoch = self.security_epoch_on(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(Some(ctx))
+    }
+
+    pub(crate) async fn mfa_requirements_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+    ) -> sqlx::Result<(bool, bool)> {
+        let values = self.prefix.table("mfa_values");
+        let roles = self.prefix.table("roles");
+        let membership = self.prefix.table("role_user");
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {values} WHERE user_id=?),
+                    EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id
+                           WHERE m.user_id=? AND r.mfa_enforced=1)"
         )))
         .bind(id)
-        .bind("public")
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(hash) = hash.filter(|hash| has_usable_password(hash)) else {
-            return Ok(None);
-        };
-        ctx.credential = Some(Sha256::digest(hash.as_bytes()).into());
-        Ok(Some(ctx))
+        .bind(id)
+        .fetch_one(db)
+        .await
     }
 
     /// Loads a session candidate with its current credential and checks eligibility,
@@ -438,33 +493,7 @@ impl Repository {
         id: u32,
         mfa_verified: bool,
     ) -> DomainResult<Option<UserContext>> {
-        let mut ctx = match self.user_context(id).await {
-            Ok(ctx) if !ctx.is_guest() => ctx,
-            Ok(_) | Err(DomainError::NotFound) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let users = self.prefix.table("users");
-        let values = self.prefix.table("mfa_values");
-        let roles = self.prefix.table("roles");
-        let membership = self.prefix.table("role_user");
-        let hash: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT password FROM {users} u WHERE u.id=? \
-             AND (u.system_name IS NULL OR u.system_name<>?) \
-             AND (NOT ? OR u.email_confirmed=1) \
-             AND (? OR (NOT EXISTS(SELECT 1 FROM {values} WHERE user_id=u.id) \
-                 AND NOT EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=u.id AND r.mfa_enforced=1)))"
-        )))
-        .bind(id)
-        .bind("public")
-        .bind(self.confirmation_required().await?)
-        .bind(mfa_verified)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(hash) = hash.filter(|hash| has_usable_password(hash)) else {
-            return Ok(None);
-        };
-        ctx.credential = Some(Sha256::digest(hash.as_bytes()).into());
-        Ok(Some(ctx))
+        self.load_session_candidate(id, Some(mfa_verified)).await
     }
 
     /// Loads a session candidate with its current credential and checks password-only eligibility.

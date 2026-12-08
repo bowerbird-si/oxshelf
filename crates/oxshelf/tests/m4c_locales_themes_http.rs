@@ -221,7 +221,7 @@ theme-auth
     }
 
     async fn add_reader(&self, fixture: &Fixture) -> Result {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = fixture.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let user = repo

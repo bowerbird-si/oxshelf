@@ -2094,6 +2094,7 @@ async fn oidc_dump_user_details_post_verification_and_startup_warnings() -> Resu
 
         // Startup warnings check (threat-model T24).
         let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("OIDC_DUMP_USER_DETAILS", "true"),
             ("LDAP_DUMP_USER_DETAILS", "true"),
             ("SAML2_DUMP_USER_DETAILS", "true"),

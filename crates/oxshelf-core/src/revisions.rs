@@ -1208,7 +1208,7 @@ pub fn revision_diff(before: &str, after: &str) -> String {
 ///
 /// ```
 /// use oxshelf_core::{config::OxShelfConfig, revisions::filter_revision_diff};
-/// let config = OxShelfConfig::from_pairs([("APP_CONTENT_FILTERING", "j")])?;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("APP_CONTENT_FILTERING", "j")])?;
 /// assert!(filter_revision_diff(&config, "<p onclick='x()'>Text</p>")?.contains("<p>Text</p>"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -1346,13 +1346,21 @@ mod diff_budget_tests {
     #[test]
     fn diff_flags_are_independent() -> Result<(), Box<dyn std::error::Error>> {
         let raw = "<style>.style-marker { color: red }</style><script>danger()</script><p onclick='danger()'><ins class='diffins'>new</ins><del class='diffdel'>old</del></p><form><input name='field'></form>";
-        let config = |flags| crate::config::OxShelfConfig::from_pairs([("APP_CONTENT_FILTERING", flags)]);
+        let config = |flags| {
+            crate::config::OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
+                ("APP_CONTENT_FILTERING", flags),
+            ])
+        };
         let j = filter_revision_diff(&config("j")?, raw)?;
         assert!(!j.contains("danger") && j.contains("style-marker") && j.contains("<form"));
         let all = filter_revision_diff(&config("jhfa")?, raw)?;
         assert!(!all.contains("danger") && !all.contains("style-marker") && !all.contains("<form"));
         assert!(all.contains("<ins class=\"diffins\">") && all.contains("<del class=\"diffdel\">"));
-        let allow_scripts = crate::config::OxShelfConfig::from_pairs([("ALLOW_CONTENT_SCRIPTS", "true")])?;
+        let allow_scripts = crate::config::OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("ALLOW_CONTENT_SCRIPTS", "true"),
+        ])?;
         assert_eq!(filter_revision_diff(&allow_scripts, raw)?, raw);
         assert_eq!(filter_revision_diff(&config("")?, raw)?, raw);
         Ok(())

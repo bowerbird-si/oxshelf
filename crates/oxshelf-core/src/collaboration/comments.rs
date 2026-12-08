@@ -406,14 +406,22 @@ impl<'a> CommentRepo<'a> {
         {
             return Err(DomainError::NotFound);
         }
-        let mut rows: Vec<Comment> = sqlx::query_as(AssertSqlSafe(
-            self.select("c.commentable_id=? ORDER BY c.local_id,c.id LIMIT ? OFFSET ?"),
-        ))
-        .bind(page)
-        .bind(limit.min(51))
-        .bind(offset)
-        .fetch_all(&mut *tx)
-        .await?;
+        let entities = self.0.prefix.table("entities");
+        let pages = self.0.prefix.table("entity_page_data");
+        let joins = format!(
+            "JOIN {entities} e ON e.id=c.commentable_id AND e.type='page' AND e.deleted_at IS NULL
+             JOIN {pages} p ON p.page_id=e.id AND p.draft=0
+             LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL"
+        );
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(self.select_joined(&joins, "TRUE"));
+        query.push(" AND c.commentable_id=").push_bind(page);
+        PermissionApplicator::new(self.0, actor).restrict_navigation_sql(&mut query);
+        query
+            .push(" ORDER BY c.local_id,c.id LIMIT ")
+            .push_bind(limit.min(51))
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let mut rows: Vec<Comment> = query.build_query_as().fetch_all(&mut *tx).await?;
         for row in &mut rows {
             row.safe_html = sanitize(&row.safe_html)?;
         }
@@ -477,10 +485,14 @@ impl<'a> CommentRepo<'a> {
     }
 
     fn select(&self, filter: &'static str) -> String {
+        self.select_joined("", filter)
+    }
+
+    fn select_joined(&self, joins: &str, filter: &'static str) -> String {
         let comments = self.0.prefix.table("comments");
         let users = self.0.prefix.table("users");
         format!(
-            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,c.updated_by,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id WHERE c.commentable_type='page' AND {filter}"
+            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,c.updated_by,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id {joins} WHERE c.commentable_type='page' AND {filter}"
         )
     }
 

@@ -130,6 +130,30 @@ impl Repository {
         .await
     }
 
+    /// Returns public names for a batch of account IDs, omitting deleted accounts.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> sqlx::Result<()> {
+    /// let names = repo.user_names(&[1, 2]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn user_names(&self, ids: &[u32]) -> sqlx::Result<std::collections::BTreeMap<u32, String>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let table = self.prefix.table("users");
+        let mut query =
+            sqlx::QueryBuilder::<sqlx::MySql>::new(format!("SELECT id,name FROM {table} WHERE id IN ("));
+        let mut values = query.separated(",");
+        for &id in ids {
+            values.push_bind(id);
+        }
+        query.push(")");
+        let rows: Vec<(u32, String)> = query.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Looks up a role by ID.
     pub async fn role(&self, id: u32) -> sqlx::Result<Option<Role>> {
         let table = self.prefix.table("roles");

@@ -43,7 +43,7 @@ impl ActivityListener for AuditProbe {
 #[tokio::test]
 async fn api_token_crud_masks_secrets_and_notifies_after_commit() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let probe = AuditProbe {
             repo: f.repo.clone(),
             recorded: Default::default(),
@@ -278,9 +278,16 @@ async fn token_expiry_uses_app_timezone_not_mysql_session_timezone() -> Result {
         }
         drop((first, second));
 
-        let east =
-            OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4"), ("APP_TIMEZONE", "Pacific/Kiritimati")])?;
-        let west = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4"), ("APP_TIMEZONE", "Pacific/Niue")])?;
+        let east = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("BCRYPT_ROUNDS", "4"),
+            ("APP_TIMEZONE", "Pacific/Kiritimati"),
+        ])?;
+        let west = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("BCRYPT_ROUNDS", "4"),
+            ("APP_TIMEZONE", "Pacific/Niue"),
+        ])?;
         let east_repo = f.repo.clone().with_auth_options(&east);
         let west_repo = f.repo.clone().with_auth_options(&west);
         let east_tokens = ApiTokenRepo::new(&east_repo);
@@ -325,7 +332,7 @@ async fn token_expiry_uses_app_timezone_not_mysql_session_timezone() -> Result {
 #[tokio::test]
 async fn listing_filters_total_and_paged_data_with_bound_arguments() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("API_MAX_ITEM_COUNT", "2")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("API_MAX_ITEM_COUNT", "2")])?;
         let spec = ListingSpec {
             fields: &[("id", "r.id"), ("name", "r.display_name")],
             filterable_fields: None,

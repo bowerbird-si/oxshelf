@@ -533,6 +533,7 @@ mod tests {
         // Anonymous bind allowed only when both LDAP_DN and LDAP_PASS are unset;
         // bare ldap:// defaults to mandatory StartTLS.
         let anon = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldap.example.test:389"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
         ])?;
@@ -543,6 +544,7 @@ mod tests {
 
         // Plaintext ldap:// with LDAP_START_TLS=false is rejected (no cleartext binds).
         let plaintext = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldap://ldap.example.test:389"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
             ("LDAP_START_TLS", "false"),
@@ -554,6 +556,7 @@ mod tests {
 
         // Orphan password fails closed.
         let orphan_pass = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldap.example.test"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
             ("LDAP_PASS", "orphan-secret"),
@@ -565,6 +568,7 @@ mod tests {
 
         // DN without password fails closed.
         let missing_pass = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldap.example.test"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
             ("LDAP_DN", "cn=svc,dc=example,dc=test"),
@@ -576,6 +580,7 @@ mod tests {
 
         // ldaps:// sets implicit TLS; combining with LDAP_START_TLS fails closed.
         let ldaps = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldaps://ldap.example.test:636"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
         ])?;
@@ -585,6 +590,7 @@ mod tests {
         );
 
         let ldaps_starttls = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldaps://ldap.example.test:636"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
             ("LDAP_START_TLS", "true"),
@@ -596,6 +602,7 @@ mod tests {
 
         // LDAP_VERSION=2 is rejected by LDAPv3-only client validation.
         let v2 = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldap.example.test"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
             ("LDAP_VERSION", "2"),
@@ -610,6 +617,7 @@ mod tests {
     #[test]
     fn requested_attributes_strip_bin_prefix_and_deduplicate() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_ID_ATTRIBUTE", "BIN;objectGUID"),
             ("LDAP_EMAIL_ATTRIBUTE", "mail"),
             ("LDAP_DISPLAY_NAME_ATTRIBUTE", "givenName|sn|cn"),
@@ -637,6 +645,7 @@ mod tests {
     #[test]
     fn extract_details_and_dump_redact_binary_attributes() -> Result<(), Box<dyn std::error::Error>> {
         let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_ID_ATTRIBUTE", "BIN;objectGUID"),
             ("LDAP_EMAIL_ATTRIBUTE", "mail"),
             ("LDAP_DISPLAY_NAME_ATTRIBUTE", "givenName|sn"),
@@ -692,6 +701,7 @@ mod tests {
     async fn authenticate_uses_full_byte_hex_escape_and_rejects_whitespace_passwords()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_SERVER", "ldap.example.test"),
             ("LDAP_BASE_DN", "dc=example,dc=test"),
             ("LDAP_DN", "cn=svc,dc=example,dc=test"),

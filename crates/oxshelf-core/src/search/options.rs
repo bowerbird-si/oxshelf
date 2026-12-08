@@ -96,7 +96,7 @@ impl SearchOptions {
     ///
     /// ```
     /// use oxshelf_core::search::SearchOptions;
-    /// let opts = SearchOptions::from_pairs([("search", "one"), ("types[]", "page")], false);
+    /// let opts = SearchOptions::from_pairs([("APP_ENV", "local"), ("search", "one"), ("types[]", "page")], false);
     /// assert_eq!(opts.counts(), [1, 0, 0, 1]);
     /// ```
     pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>, signed_in: bool) -> Self {

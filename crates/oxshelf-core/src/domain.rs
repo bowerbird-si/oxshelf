@@ -25,6 +25,9 @@ pub enum DomainError {
     /// The caller lacks the required permission.
     #[error("permission denied")]
     Forbidden,
+    /// The approving session predates a revocation of the account's sessions.
+    #[error("session is no longer current")]
+    StaleSession,
     /// One or more creation grants are missing for the planned import.
     #[error("Missing import creation permissions")]
     ImportPermissions(Vec<&'static str>),

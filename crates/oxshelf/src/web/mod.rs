@@ -124,6 +124,9 @@ impl WebApp {
         services: Services,
         root: &Path,
     ) -> std::result::Result<Self, ViewError> {
+        config
+            .validate_server_transport()
+            .map_err(std::io::Error::other)?;
         let mcp_documents =
             laravel_rust_mcp_oauth::fetch::HttpDocuments::new().map_err(std::io::Error::other)?;
         let theme = m4c_themes::ActiveTheme::load(&config, root)?;
@@ -373,6 +376,8 @@ struct Session {
     csrf: String,
     user_id: Option<u32>,
     #[serde(default)]
+    security_epoch: u64,
+    #[serde(default)]
     fingerprint: Option<String>,
     #[serde(default)]
     mfa: oxshelf_core::access::mfa::MfaSessionState,
@@ -426,6 +431,12 @@ struct Session {
 }
 
 impl Session {
+    fn mfa_verified_for(&self, id: u32) -> bool {
+        self.fingerprint
+            .as_deref()
+            .is_some_and(|fp| self.mfa.is_verified_for(id, fp))
+    }
+
     fn has_auth_flow_state(&self) -> bool {
         self.oidc_state.is_some()
             || self.oidc_pkce_code.is_some()
@@ -473,18 +484,16 @@ async fn session_actor(repo: &Repository, session: &Session) -> Result<Option<Us
     let Some(id) = session.user_id else {
         return Ok(None);
     };
-    let mfa_verified = session
-        .fingerprint
-        .as_deref()
-        .is_some_and(|fp| session.mfa.is_verified_for(id, fp));
+    let mfa_verified = session.mfa_verified_for(id);
     Ok(repo
         .session_user_with_mfa(id, mfa_verified)
         .await?
         .filter(|actor| {
-            actor
-                .session_fingerprint(session.csrf.as_bytes())
-                .zip(session.fingerprint.as_deref())
-                .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
+            actor.security_epoch() == session.security_epoch
+                && actor
+                    .session_fingerprint(session.csrf.as_bytes())
+                    .zip(session.fingerprint.as_deref())
+                    .is_some_and(|(current, stored)| bool::from(current.as_bytes().ct_eq(stored.as_bytes())))
         }))
 }
 
@@ -713,6 +722,7 @@ impl WebRequest<'_> {
         self.rotate = true;
         self.session.csrf = token();
         self.session.user_id = actor.map(UserContext::id);
+        self.session.security_epoch = actor.map_or(0, UserContext::security_epoch);
         self.session.context_bookshelf_id = None;
         self.session.page_editor = None;
         self.session.api_token_context = None;

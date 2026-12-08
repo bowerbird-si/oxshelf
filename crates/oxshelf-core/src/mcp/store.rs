@@ -11,10 +11,11 @@ use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
-use crate::repository::Repository;
+use crate::{DomainError, DomainResult, permissions::Permission, repository::Repository};
 
 const CLIENT: &str = "mcp_oauth_clients";
 const GRANT: &str = "mcp_grants";
+const IDENTITY: &str = "mcp_grant_identities";
 const PENDING: &str = "mcp_authorization_requests";
 const CODE: &str = "mcp_authorization_codes";
 const TOKEN: &str = "mcp_tokens";
@@ -289,13 +290,16 @@ impl McpOAuthStore<'_> {
     /// Consumes a pending request once, refusing to redirect to a removed callback.
     ///
     /// Return `Ok(None)` from the decision to deny the request, or an error to leave it untouched.
+    /// Approval also requires a live, eligible account and a current session epoch.
     pub async fn decide_pending(
         &self,
         id: &str,
         now: OffsetDateTime,
         decide: impl FnOnce(&Pending, &Client) -> sqlx::Result<Option<Approval>>,
-    ) -> sqlx::Result<Option<PendingDecision>> {
+    ) -> DomainResult<Option<PendingDecision>> {
         let mut tx = self.repo.pool.begin().await?;
+        // Serialize with role changes and MFA reset before taking OAuth row locks.
+        self.repo.lock_domain(&mut tx).await?;
         let table = self.table(PENDING);
         let pending: Option<Pending> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND expires_at>? FOR UPDATE"
@@ -311,6 +315,7 @@ impl McpOAuthStore<'_> {
         let result = if let Some(client) = client.filter(|c| matches_callback(c, &pending.authorization)) {
             let approved = match decide(&pending, &client)? {
                 Some(approval) => {
+                    self.check_approver(&mut tx, &approval).await?;
                     let grant = self.reuse_grant(&mut tx, &pending, &approval, now).await?;
                     let code = self
                         .insert_code(&mut tx, &grant.id, &pending.authorization, &approval, now)
@@ -329,6 +334,44 @@ impl McpOAuthStore<'_> {
             .await?;
         tx.commit().await?;
         Ok(result)
+    }
+
+    async fn check_approver(&self, db: &mut MySqlConnection, approval: &Approval) -> DomainResult<()> {
+        let id = approval.user_id;
+        match self.repo.lock_account(db, id).await {
+            Err(DomainError::NotFound) => return Err(DomainError::StaleSession),
+            result => {
+                result?;
+            }
+        }
+        if self.repo.security_epoch_on(db, id).await? != approval.security_epoch {
+            return Err(DomainError::StaleSession);
+        }
+        let actor = self.repo.user_context_on(db, id).await?;
+        let (enrolled, enforced) = self.repo.mfa_requirements_on(db, id).await?;
+        let mfa_ok = if enrolled {
+            approval.mfa_verified
+        } else {
+            !enforced
+        };
+        if actor.is_guest() || !actor.user().email_confirmed || !actor.has(Permission::AccessMcp) || !mfa_ok {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn identity_on(
+        &self,
+        db: &mut MySqlConnection,
+        grant: &str,
+    ) -> sqlx::Result<Option<GrantIdentity>> {
+        let table = self.table(IDENTITY);
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT client_name,client_host,client_verdict FROM {table} WHERE grant_id=?"
+        )))
+        .bind(grant)
+        .fetch_optional(db)
+        .await
     }
 
     async fn reuse_grant(
@@ -350,11 +393,15 @@ impl McpOAuthStore<'_> {
         .fetch_all(&mut *db)
         .await?;
         let set: BTreeSet<_> = scopes.iter().collect();
-        if let Some(grant) = candidates
-            .into_iter()
-            .find(|grant| grant.scopes.iter().collect::<BTreeSet<_>>() == set)
-        {
-            return Ok(grant);
+        // Preserve the original identity of each grant, including when a later
+        // consent selects a differently classified callback for the same client.
+        for grant in candidates {
+            if grant.family == approval.family
+                && grant.scopes.iter().collect::<BTreeSet<_>>() == set
+                && self.identity_on(db, &grant.id).await?.as_ref() == Some(&approval.identity)
+            {
+                return Ok(grant);
+            }
         }
         let id = Ulid::new().to_string();
         sqlx::query(AssertSqlSafe(format!(
@@ -368,6 +415,16 @@ impl McpOAuthStore<'_> {
         .bind(&approval.family)
         .bind(now)
         .bind(now)
+        .execute(&mut *db)
+        .await?;
+        let identity = self.table(IDENTITY);
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {identity} (grant_id, client_name, client_host, client_verdict) VALUES (?,?,?,?)"
+        )))
+        .bind(&id)
+        .bind(&approval.identity.client_name)
+        .bind(&approval.identity.client_host)
+        .bind(approval.identity.client_verdict.as_str())
         .execute(db)
         .await?;
         Ok(Grant {
@@ -737,6 +794,7 @@ impl McpOAuthStore<'_> {
             .execute(&mut *tx)
             .await?;
         }
+        let identity = self.identity_on(&mut tx, &grant.id).await?;
         let touch_grant = due(grant.last_used_at, now);
         let touch_client = due(client.last_used_at, now);
         if touch_grant {
@@ -762,6 +820,7 @@ impl McpOAuthStore<'_> {
         Ok(Some(AuthenticatedMcpGrant {
             grant,
             client,
+            identity,
             scopes,
             redirect_uri,
         }))
@@ -883,7 +942,12 @@ impl McpOAuthStore<'_> {
         let mut connections = Vec::with_capacity(grants.len());
         for grant in grants {
             if let Some(client) = self.client_on(&mut tx, &grant.client_id, false).await? {
-                connections.push(Connection { grant, client });
+                let identity = self.identity_on(&mut tx, &grant.id).await?;
+                connections.push(Connection {
+                    grant,
+                    client,
+                    identity,
+                });
             }
         }
         tx.commit().await?;

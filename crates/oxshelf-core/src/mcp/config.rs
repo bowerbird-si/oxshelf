@@ -11,7 +11,7 @@ pub const SUPPORTED_SCOPES: [&str; 3] = ["mcp:read", "mcp:write", "mcp:delete"];
 ///
 /// ```
 /// use oxshelf_core::config::OxShelfConfig;
-/// let config = OxShelfConfig::from_pairs([("MCP_OAUTH_DCR", "false")])?;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("MCP_OAUTH_DCR", "false")])?;
 /// assert!(config.mcp().enabled && !config.mcp().dcr);
 /// # Ok::<(), oxshelf_core::config::ConfigError>(())
 /// ```
@@ -191,11 +191,12 @@ mod tests {
             "*",
         ] {
             assert!(
-                OxShelfConfig::from_pairs([("MCP_ALLOWED_ORIGINS", origin)]).is_err(),
+                OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("MCP_ALLOWED_ORIGINS", origin)]).is_err(),
                 "{origin}"
             );
         }
         let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             (
                 "MCP_ALLOWED_ORIGINS",
                 " https://Agent.Example.test:443, http://[::1]:8080 ",
@@ -218,7 +219,10 @@ mod tests {
             ("MCP_OAUTH_CLIENT_ID_PREFIX", ""),
             ("MCP_ENABLED", "maybe"),
         ] {
-            assert!(OxShelfConfig::from_pairs([(key, value)]).is_err(), "{key}");
+            assert!(
+                OxShelfConfig::from_pairs([("APP_ENV", "testing"), (key, value)]).is_err(),
+                "{key}"
+            );
         }
         Ok(())
     }
@@ -226,7 +230,7 @@ mod tests {
     #[test]
     fn enforces_https_only_at_explicit_production_config_or_mcp_boot() -> Result<(), ConfigError> {
         let http = "http://localhost/kb";
-        let config = OxShelfConfig::from_pairs([("APP_URL", http)])?;
+        let config = OxShelfConfig::from_pairs([("APP_URL", http), ("APP_ENV", "local")])?;
         assert!(config.mcp().validate_https(http, "").is_err());
         assert!(config.mcp().validate_https(http, "staging").is_err());
         assert!(config.mcp().validate_https(http, "local").is_ok());

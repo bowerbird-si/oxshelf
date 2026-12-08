@@ -173,10 +173,10 @@ fn copy(src: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 async fn token(f: &Fixture, user: u32) -> Result<String> {
-    let repo = f
-        .repo
-        .clone()
-        .with_auth_options(&OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?);
+    let repo = f.repo.clone().with_auth_options(&OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("BCRYPT_ROUNDS", "4"),
+    ])?);
     let admin = repo.user_context(1).await?;
     let token = ApiTokenRepo::new(&repo)
         .create(&admin, user, "M3a test", None)

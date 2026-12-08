@@ -185,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_only_at_the_configured_mount() -> Result<(), Box<dyn std::error::Error>> {
-        let config = OxShelfConfig::from_pairs([("APP_URL", "http://localhost/kb")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "http://localhost/kb")])?;
         let app = application(&config)?;
         app.boot()
             .await

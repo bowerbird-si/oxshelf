@@ -329,6 +329,7 @@ mod tests {
         // AWS S3 API Reference, "Using an Authorization Header", Example: GET Object.
         // https://awsdocs.s3.amazonaws.com/S3/latest/s3-api.pdf#page=29
         let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("STORAGE_S3_KEY", "AKIAIOSFODNN7EXAMPLE"),
             ("STORAGE_S3_SECRET", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
             ("STORAGE_S3_BUCKET", "examplebucket"),
@@ -363,6 +364,7 @@ mod tests {
     #[test]
     fn virtual_hosted_style_and_key_encoding() -> Result<(), Box<dyn std::error::Error>> {
         let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("STORAGE_S3_KEY", "fixture-key"),
             ("STORAGE_S3_SECRET", "fixture-signing-value"),
             ("STORAGE_S3_BUCKET", "bucket"),

@@ -452,6 +452,19 @@ impl<'a> LoginService<'a> {
             .session_candidate(user_id)
             .await?
             .ok_or(AccessError::GuestLoginNotAllowed)?;
+        self.login_candidate(user, method, state, session_key, now_unix)
+            .await
+    }
+
+    async fn login_candidate(
+        &self,
+        user: UserContext,
+        method: &str,
+        state: &mut MfaSessionState,
+        session_key: &[u8],
+        now_unix: i64,
+    ) -> Result<LoginOutcome, AccessError> {
+        let user_id = user.id();
         if user.is_guest() {
             return Err(AccessError::GuestLoginNotAllowed);
         }
@@ -520,7 +533,9 @@ impl<'a> LoginService<'a> {
         if !pending.matches_user(user_id, &current_fp) {
             return Err(AccessError::PendingLoginMismatch);
         }
-        self.login(user_id, &pending.method, state, session_key, now_unix)
+        // Preserve the epoch of the candidate that matched the pending login, even
+        // if a reset is committed before the remaining checks or session writes.
+        self.login_candidate(user, &pending.method, state, session_key, now_unix)
             .await
     }
 
@@ -590,11 +605,15 @@ mod tests {
         assert!(CheckGuard::allows_saml2(AuthMethod::Saml2));
         assert!(!CheckGuard::allows_saml2(AuthMethod::Oidc));
 
-        let default_cfg = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        let default_cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
         assert!(!LoginService::should_auto_initiate(&default_cfg));
         assert_eq!(LoginService::logout_redirect_path(&default_cfg), "/");
 
-        let auto_cfg = OxShelfConfig::from_pairs([("AUTH_METHOD", "saml2"), ("AUTH_AUTO_INITIATE", "true")])?;
+        let auto_cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("AUTH_METHOD", "saml2"),
+            ("AUTH_AUTO_INITIATE", "true"),
+        ])?;
         assert!(LoginService::should_auto_initiate(&auto_cfg));
         assert_eq!(
             LoginService::logout_redirect_path(&auto_cfg),

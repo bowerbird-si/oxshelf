@@ -16,8 +16,8 @@ use oxshelf_core::{
     mcp::{
         McpAttribution, McpClientVerdict, McpConfig, SUPPORTED_SCOPES,
         store::{
-            Approval, Authorization, Client, ClientMetadata, CodeExchange, CodeProof, Digest,
-            RefreshExchange, TokenPair,
+            Approval, Authorization, Client, ClientMetadata, CodeExchange, CodeProof, Digest, Grant,
+            GrantIdentity, RefreshExchange, TokenPair,
         },
         urls,
     },
@@ -42,6 +42,7 @@ impl<D: Documents> DocumentSource for ErasedDocuments<D> {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Bucket {
     Authorize(Option<IpAddr>),
+    FetchDocument(Option<IpAddr>),
     Register(Option<IpAddr>),
     Token(Option<IpAddr>),
     Approval(u32),
@@ -404,7 +405,7 @@ fn fresh(client: &Client, now: OffsetDateTime, hours: u32) -> bool {
         .is_some_and(|fetched| now - fetched < Span::hours(hours.into()))
 }
 
-async fn resolve_client(app: &WebApp, id: &str) -> OAuthResult<Option<Client>> {
+async fn resolve_client(app: &WebApp, ip: Option<IpAddr>, id: &str) -> OAuthResult<Option<Client>> {
     if !client_id(id) {
         return Ok(None);
     }
@@ -427,6 +428,7 @@ async fn resolve_client(app: &WebApp, id: &str) -> OAuthResult<Option<Client>> {
             return Ok(observed.filter(|c| !c.redirect_uris.is_empty()));
         }
     }
+    limit(app, Bucket::FetchDocument(ip), cfg.authorizations_per_hour)?;
     let document = match app.mcp_documents.fetch(id).await {
         Ok(bytes) => cimd::parse_document(id, &bytes).ok(),
         Err(FetchError::Transient) => {
@@ -511,10 +513,14 @@ async fn authorize(app: &WebApp, ip: Option<IpAddr>, raw: &[u8]) -> OAuthResult<
     let input = params(raw)?;
     let redirect_uri =
         arg(&input, "redirect_uri").ok_or_else(|| Problem::bad("A registered redirect URI is required."))?;
-    let client = resolve_client(app, arg(&input, "client_id").ok_or_else(Problem::invalid_client)?)
-        .await?
-        .filter(|client| client_matches(client, redirect_uri))
-        .ok_or_else(|| Problem::bad("The client or redirect URI could not be verified."))?;
+    let client = resolve_client(
+        app,
+        ip,
+        arg(&input, "client_id").ok_or_else(Problem::invalid_client)?,
+    )
+    .await?
+    .filter(|client| client_matches(client, redirect_uri))
+    .ok_or_else(|| Problem::bad("The client or redirect URI could not be verified."))?;
     let urls = urls(&app.config);
     let callback = Callback {
         uri: redirect_uri,
@@ -637,21 +643,34 @@ fn display(config: &OxShelfConfig, wiki_name: &str, client: &Client, selected: &
     }
 }
 
+impl AppDisplay {
+    fn identity(&self) -> GrantIdentity {
+        GrantIdentity {
+            client_name: self.name.chars().take(120).collect(),
+            client_host: self.host.chars().take(255).collect(),
+            client_verdict: self.trust,
+        }
+    }
+}
+
 pub(super) fn attribution(
     config: &OxShelfConfig,
     wiki_name: &str,
     client: &Client,
+    grant: &Grant,
+    identity: Option<&GrantIdentity>,
     redirect: Option<&str>,
-    grant_id: &str,
 ) -> McpAttribution {
-    let app = display(config, wiki_name, client, redirect.unwrap_or_default());
+    let identity = identity
+        .cloned()
+        .unwrap_or_else(|| display(config, wiki_name, client, redirect.unwrap_or_default()).identity());
     McpAttribution {
-        grant_id: Some(grant_id.to_owned()),
+        grant_id: Some(grant.id.clone()),
         client_id: client.client_id.clone(),
-        client_name: app.name.chars().take(120).collect(),
-        client_host: app.host.chars().take(255).collect(),
-        client_family: app.family,
-        client_verdict: app.trust,
+        client_name: identity.client_name,
+        client_host: identity.client_host,
+        client_family: grant.family.clone(),
+        client_verdict: identity.client_verdict,
     }
 }
 
@@ -688,10 +707,9 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         .await?
         .filter(|client| client_matches(client, &pending.authorization.redirect_uri))
         .ok_or_else(expired)?;
-    // The browser only loads already-validated metadata. On a signed-in decision, refresh
-    // stale CIMD before the store's final callback check under the client lock.
-    let client = if post && member.is_some() && client.registration == "cimd" {
-        resolve_client(req.app, &client.client_id)
+    // Refresh stale metadata for signed-in viewers; anonymous viewers only use the cache.
+    let client = if member.is_some() && client.registration == "cimd" {
+        resolve_client(req.app, req.client_ip, &client.client_id)
             .await?
             .filter(|client| client_matches(client, &pending.authorization.redirect_uri))
             .ok_or_else(expired)?
@@ -705,13 +723,13 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         .get("app-name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let app = display(
-        &req.app.config,
-        wiki_name,
-        &client,
-        &pending.authorization.redirect_uri,
-    );
     if !post {
+        let app = display(
+            &req.app.config,
+            wiki_name,
+            &client,
+            &pending.authorization.redirect_uri,
+        );
         let can_approve = match member {
             Some(actor) => eligible(&req.app.repo, actor)
                 .await
@@ -744,7 +762,7 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
     };
     let decision = req.form.get("decision").unwrap_or_default();
     let Some(actor) = member else {
-        return if decision == "sign_in" {
+        return if decision == "sign_in" || req.rotate {
             Ok(sign_in(req))
         } else {
             Err(Problem::bad("Sign in before deciding."))
@@ -756,35 +774,48 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         return Ok(sign_in(req));
     }
     let now = OffsetDateTime::now_utc();
-    let credentials = match decision {
-        "approve" => {
-            if !eligible(&req.app.repo, actor)
-                .await
-                .map_err(|_| Problem::unavailable())?
-            {
-                return Err(Problem::new(
-                    StatusCode::FORBIDDEN,
-                    "access_denied",
-                    "This account cannot approve the connection.",
-                ));
-            }
-            let code = secret::generate(&cfg.token_prefix, TokenKind::Code);
-            let approval = Approval {
-                user_id: actor.id(),
-                family: app.family,
-                code_hash: Digest::of(code.expose()),
-                expires_at: now + Span::seconds(cfg.code_ttl_seconds.into()),
-            };
-            Some((code, approval))
-        }
+    let code = match decision {
+        "approve" => Some(secret::generate(&cfg.token_prefix, TokenKind::Code)),
         "deny" => None,
         _ => return Err(Problem::bad("Choose an approval decision.")),
     };
-    let (code, approval) = credentials.map_or((None, None), |(code, approval)| (Some(code), Some(approval)));
     let decided = store
-        .decide_pending(id, now, |_, _| Ok(approval))
-        .await?
-        .ok_or_else(expired)?;
+        .decide_pending(id, now, |pending, client| {
+            Ok(code.as_ref().map(|code| {
+                let app = display(
+                    &req.app.config,
+                    wiki_name,
+                    client,
+                    &pending.authorization.redirect_uri,
+                );
+                Approval {
+                    user_id: actor.id(),
+                    security_epoch: req.session.security_epoch,
+                    mfa_verified: req.session.mfa_verified_for(actor.id()),
+                    identity: app.identity(),
+                    family: app.family,
+                    code_hash: Digest::of(code.expose()),
+                    expires_at: now + Span::seconds(cfg.code_ttl_seconds.into()),
+                }
+            }))
+        })
+        .await;
+    let decided = match decided {
+        Ok(decided) => decided.ok_or_else(expired)?,
+        Err(DomainError::StaleSession) => {
+            req.session = Session::default();
+            req.sign_in(None);
+            return Ok(sign_in(req));
+        }
+        Err(DomainError::Forbidden) => {
+            return Err(Problem::new(
+                StatusCode::FORBIDDEN,
+                "access_denied",
+                "This account cannot approve the connection.",
+            ));
+        }
+        Err(_) => return Err(Problem::unavailable()),
+    };
     let urls = urls(&req.app.config);
     let callback = Callback {
         uri: &decided.pending.authorization.redirect_uri,

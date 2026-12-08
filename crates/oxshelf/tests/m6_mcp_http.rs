@@ -3,11 +3,19 @@
 #[path = "../../oxshelf-core/tests/common/mod.rs"]
 mod common;
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{Fixture, Result, live};
-use laravel_rust_mcp_oauth::fetch::FakeDocuments;
+use laravel_rust_mcp_oauth::fetch::{Documents, FakeDocuments, FetchError};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::FileSessions;
 use oxshelf_core::config::OxShelfConfig;
@@ -15,7 +23,11 @@ use reqwest::{Client, Method, Response, StatusCode, header};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use sqlx::AssertSqlSafe;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Notify},
+    task::JoinHandle,
+};
 use url::Url;
 
 const EMAIL: &str = "admin@example.invalid";
@@ -25,12 +37,43 @@ const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CALLBACK: &str = "http://127.0.0.1:8123/callback";
 const AGENT: &str = "https://agent.example.test/client.json";
 
+#[derive(Default)]
+struct FetchPause {
+    started: Notify,
+    resume: Notify,
+}
+
+#[derive(Default)]
+struct TestDocuments {
+    responses: FakeDocuments,
+    fetches: AtomicUsize,
+    pause: Mutex<Option<Arc<FetchPause>>>,
+}
+
+impl TestDocuments {
+    fn insert(&self, url: &str, response: std::result::Result<Vec<u8>, FetchError>) {
+        self.responses.insert(url, response);
+    }
+}
+
+impl Documents for TestDocuments {
+    async fn get(&self, url: &str) -> std::result::Result<Vec<u8>, FetchError> {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        let pause = self.pause.lock().await.take();
+        if let Some(pause) = pause {
+            pause.started.notify_one();
+            pause.resume.notified().await;
+        }
+        self.responses.get(url).await
+    }
+}
+
 struct Server {
     http: Client,
     origin: String,
     base: String,
     mount: String,
-    documents: Arc<FakeDocuments>,
+    documents: Arc<TestDocuments>,
     worker: JoinHandle<std::io::Result<()>>,
     _sessions: tempfile::TempDir,
 }
@@ -62,7 +105,7 @@ impl Server {
         let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
         let sessions = tempfile::tempdir()?;
         services.sessions = Box::new(FileSessions::new(sessions.path(), Duration::from_secs(3600)));
-        let documents = Arc::new(FakeDocuments::default());
+        let documents = Arc::new(TestDocuments::default());
         let app = WebApp::new(config, f.repo.clone(), services, root)?.with_mcp_documents(documents.clone());
         let router = web_router(app);
         let worker = tokio::spawn(async move {
@@ -758,7 +801,7 @@ async fn consent_enforces_mfa_csrf_verdicts_switch_deny_and_per_account_limit() 
         )
         .await?;
         let secret = "JBSWY3DPEHPK3PXP";
-        let cfg = OxShelfConfig::from_pairs([("APP_KEY", KEY)])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_KEY", KEY)])?;
         MfaValueRepo::new(&f.repo)
             .upsert_totp(cfg.app_key(), 1, secret, None)
             .await?;
@@ -895,7 +938,7 @@ async fn bearer_checks_live_account_state_and_joint_permissions() -> Result {
         let admin = repo.user_context(1).await?;
         let role = repo.create_role(&admin,&RoleInput {
             name:"MCP reader",description:"",external_auth_id:"",mfa_enforced:false,
-            permissions:&[Permission::AccessMcp,Permission::BookViewAll,Permission::ChapterViewAll,Permission::PageViewAll,Permission::RevisionViewAll],
+            permissions:&[Permission::AccessMcp,Permission::AccessApi,Permission::BookViewAll,Permission::ChapterViewAll,Permission::PageViewAll,Permission::RevisionViewAll],
         }).await?;
         let email = "reader@example.invalid";
         let reader = repo.create_user(&admin,&UserInput {
@@ -924,9 +967,24 @@ async fn bearer_checks_live_account_state_and_joint_permissions() -> Result {
         for (kind,id) in [("book",book),("chapter",chapter),("page",hidden),("page",draft)] {
             assert_eq!(s.tool(access,&format!("get_{kind}"),json!({"id":id})).await?["error"],"not_found");
         }
+        let update = |id| json!({"id":id,"expected_revision_count":1,"html":"<p>New</p>"});
+        let hidden_error = s.tool(access,"update_page",update(hidden)).await?;
+        assert_eq!(hidden_error["error"],"not_found");
+        assert_eq!(s.tool(access,"update_page",update(u64::from(u32::MAX))).await?,hidden_error);
         let visible = s.tool(access,"list_pages",json!({})).await?;
         assert_eq!(visible["total"],1);
         assert_eq!(visible["items"][0]["id"],page);
+        let directly_shared = repo.create_page(&admin,book,None,&input("Direct grant")).await?.entity.key.id;
+        let comment = oxshelf_core::collaboration::CommentRepo::new(repo)
+            .api_create(&admin,directly_shared,"<p>Not navigable</p>",None,"").await?;
+        updater.update_entity_permissions(&admin,EntityKey::new(directly_shared,EntityType::Page),
+            &[EntityPermissionRule{role_id:role.id,view:true,..Default::default()}],None).await?;
+        assert_eq!(s.tool(access,"get_page",json!({"id":directly_shared})).await?["id"],directly_shared);
+        assert_eq!(s.tool(access,"list_comments",json!({"page_id":directly_shared})).await?["items"],json!([]));
+        let rest = b.get(&s.url("/api/comments")).await?;
+        assert_eq!(rest.status(),StatusCode::OK);
+        let rest: Value = rest.json().await?;
+        assert!(rest["data"].as_array().ok_or("missing comments")?.iter().all(|row| row["id"] != comment.id));
         let history = s.tool(access,"list_page_revisions",json!({"page_id":page})).await?;
         let revision = number(&history["items"][0],"id")?;
         let pivot = f.table("permission_role");
@@ -1202,6 +1260,419 @@ async fn cimd_cache_removes_callbacks_and_limits_before_fetching() -> Result {
             StatusCode::TOO_MANY_REQUESTS
         );
         assert!(store.find_client(untouched).await?.is_none());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn server_transport_rejects_http_unless_explicitly_exempt() -> Result {
+    use oxshelf_core::{config::ConfigError, repository::Repository};
+
+    for (env, enabled, allowed) in [
+        (None, true, false),
+        (Some(""), true, false),
+        (Some("  "), true, false),
+        (Some("staging"), true, false),
+        (Some("production"), true, false),
+        (Some("local"), true, true),
+        (Some("testing"), true, true),
+        (None, false, true),
+    ] {
+        let config = OxShelfConfig::from_pairs(
+            [
+                ("APP_URL", "http://localhost"),
+                ("MCP_ENABLED", if enabled { "true" } else { "false" }),
+                ("CACHE_DRIVER", "array"),
+                ("MAIL_DRIVER", "array"),
+            ]
+            .into_iter()
+            .chain(env.map(|value| ("APP_ENV", value))),
+        );
+        if allowed {
+            let config = config?;
+            assert_eq!(config.get("APP_ENV"), env.or(Some("production")));
+            let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+            let pool = sqlx::mysql::MySqlPoolOptions::new().connect_lazy("mysql://localhost/wiki")?;
+            let repo = Repository::new(pool, config.table_prefix().clone());
+            let services = Services::load(&config, root).map_err(|error| error.to_string())?;
+            WebApp::new(config, repo, services, root)?;
+        } else {
+            assert!(
+                matches!(config, Err(ConfigError::Invalid("APP_URL (MCP requires HTTPS)"))),
+                "{env:?}"
+            );
+            let dir = tempfile::tempdir()?;
+            let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_oxshelf"));
+            serve
+                .arg("serve")
+                .current_dir(dir.path())
+                .env_clear()
+                .env("APP_URL", "http://localhost")
+                .env("MCP_ENABLED", "true")
+                // Even if transport validation regresses, don't contact a live writer.
+                .env("DB_PORT", "0");
+            if let Some(value) = env {
+                serve.env("APP_ENV", value);
+            }
+            let output = serve.output()?;
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("MCP requires HTTPS"), "{env:?}: {stderr}");
+        }
+    }
+    Ok(())
+}
+
+async fn age_cimd(f: &Fixture) -> Result {
+    let clients = f.table("mcp_oauth_clients");
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {clients} SET metadata_fetched_at=UTC_TIMESTAMP(6)-INTERVAL 2 HOUR WHERE client_id=?"
+    )))
+    .bind(AGENT)
+    .execute(&f.pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mfa_reset_invalidates_an_approval_paused_after_browser_authentication() -> Result {
+    use laravel_rust_google2fa_core::Google2Fa;
+    use oxshelf_core::access::mfa::{MfaSession, MfaValueRepo};
+
+    live(|f| async move {
+        let s = Server::start(&f, "/wiki", &[("MCP_OAUTH_METADATA_CACHE_HOURS", "1")]).await?;
+        assert!(!MfaSession::new(&f.repo).user_role_enforces_mfa(1).await?);
+        let secret = "JBSWY3DPEHPK3PXP";
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_KEY", KEY)])?;
+        MfaValueRepo::new(&f.repo)
+            .upsert_totp(cfg.app_key(), 1, secret, None)
+            .await?;
+
+        let mut b = s.browser();
+        assert_eq!(location(&b.login(EMAIL).await?)?, "/wiki/mfa/verify");
+        let verify = b.get(&s.url("/mfa/verify")).await?.text().await?;
+        let step = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp())? / 30;
+        let totp = Google2Fa::new().oath_totp(secret, step)?;
+        assert_eq!(
+            b.post(
+                &s.url("/mfa/totp/verify"),
+                &[("_token", csrf(&verify)?), ("code", &totp)]
+            )
+            .await?
+            .status(),
+            StatusCode::FOUND
+        );
+
+        let mut stale = s.browser();
+        assert_eq!(location(&stale.login(EMAIL).await?)?, "/wiki/mfa/verify");
+        let verify = stale.get(&s.url("/mfa/verify")).await?.text().await?;
+        let next_totp = Google2Fa::new().oath_totp(secret, step + 1)?;
+        assert_eq!(
+            stale
+                .post(
+                    &s.url("/mfa/totp/verify"),
+                    &[("_token", csrf(&verify)?), ("code", &next_totp)]
+                )
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        assert!(stale.get(&s.url("/my-account/auth")).await?.status().is_success());
+
+        s.document(AGENT, "Test agent", CALLBACK);
+        let old_code = authorize_code(&s, &mut b, AGENT, CALLBACK, None).await?;
+        let pending = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
+        let path = location(&pending)?;
+        let form = b.get(path).await?.text().await?;
+        let fields = [("_token", csrf(&form)?), ("decision", "approve")];
+
+        age_cimd(&f).await?;
+        let pause = Arc::new(FetchPause::default());
+        *s.documents.pause.lock().await = Some(pause.clone());
+        let reset_in_flight = async {
+            tokio::time::timeout(Duration::from_secs(5), pause.started.notified()).await?;
+            // Call the database path directly so no file-session sweep can hide
+            // the stale session from a worker which has already authenticated it.
+            let admin = f.repo.user_context(1).await?;
+            let reset = f.repo.reset_user_mfa(&admin, 1).await;
+            pause.resume.notify_one();
+            reset?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (reply, reset) = tokio::join!(b.post(path, &fields), reset_in_flight);
+        reset?;
+        assert_eq!(location(&reply?)?, "/wiki/login");
+        assert_eq!(
+            s.exchange(AGENT, CALLBACK, &old_code).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let grants = f.repo.mcp_oauth().connections(1).await?;
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].grant.revoked_at.is_some());
+        let codes = f.table("mcp_authorization_codes");
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {codes}")))
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(count, 1);
+
+        // This distinct session was not swept or rotated by the in-flight response.
+        assert_eq!(
+            location(&stale.get(&s.url("/my-account/auth")).await?)?,
+            "/wiki/login"
+        );
+        assert_eq!(b.login(EMAIL).await?.status(), StatusCode::FOUND);
+        let approved = b.approve(path).await?;
+        assert_eq!(
+            s.exchange(AGENT, CALLBACK, &param(&approved, "code")?)
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cimd_consent_fetch_budget_is_shared_across_accounts_and_methods() -> Result {
+    use oxshelf_core::{permissions::Permission, roles::RoleInput, users::UserInput};
+
+    live(|f| async move {
+        let s = Server::start(
+            &f,
+            "",
+            &[
+                ("MCP_OAUTH_AUTHORIZATIONS_PER_HOUR", "2"),
+                ("MCP_OAUTH_METADATA_CACHE_HOURS", "1"),
+            ],
+        )
+        .await?;
+        let admin = f.repo.user_context(1).await?;
+        let role = f
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Consent testers",
+                    description: "",
+                    external_auth_id: "",
+                    mfa_enforced: false,
+                    permissions: &[Permission::AccessMcp],
+                },
+            )
+            .await?;
+        let email = "agent-reader@example.invalid";
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
+        let user = f
+            .repo
+            .clone()
+            .with_auth_options(&cfg)
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Agent reader",
+                    email,
+                    password: Some(PASS),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        set_password(&f, user.id, email).await?;
+
+        s.document(AGENT, "Test agent", CALLBACK);
+        let first = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
+        let second = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
+        let first = location(&first)?;
+        let second = location(&second)?;
+        assert_eq!(s.documents.fetches.load(Ordering::Relaxed), 1);
+        let mut a = s.browser();
+        let mut b = s.browser();
+        a.login(EMAIL).await?;
+        b.login(email).await?;
+        let a_form = a.get(first).await?.text().await?;
+        let b_form = b.get(second).await?.text().await?;
+        age_cimd(&f).await?;
+        let approved = a
+            .post(first, &[("_token", csrf(&a_form)?), ("decision", "approve")])
+            .await?;
+        assert!(param(&Url::parse(location(&approved)?)?, "code")?.starts_with("oxshelf_ac_"));
+        assert_eq!(s.documents.fetches.load(Ordering::Relaxed), 2);
+
+        age_cimd(&f).await?;
+        let denied = b
+            .post(second, &[("_token", csrf(&b_form)?), ("decision", "approve")])
+            .await?;
+        assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!denied.headers().contains_key(header::LOCATION));
+        assert_eq!(b.get(second).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(s.documents.fetches.load(Ordering::Relaxed), 2);
+        assert!(f.repo.mcp_oauth().connections(user.id).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tag_activity_and_attribution_commit_together_and_database_failure_is_503() -> Result {
+    live(|f| async move {
+        let s = Server::start(&f, "", &[]).await?;
+        let mut b = s.browser();
+        b.login(EMAIL).await?;
+        let client = s.register("Tag editor", CALLBACK).await?;
+        let token = tokens(&s, &mut b, &client, CALLBACK, Some("mcp:read mcp:write")).await?;
+        let access = string(&token, "access_token")?;
+        let book = number(
+            &s.tool(access, "create_book", json!({"name":"Tag test"})).await?,
+            "id",
+        )?;
+        let page = number(
+            &s.tool(
+                access,
+                "create_page",
+                json!({"book_id":book,"name":"Tags","html":"<p>Original</p>"}),
+            )
+            .await?,
+            "id",
+        )?;
+        let args = |value| json!({"entity_type":"page","id":page,"tags":[{"name":"Team","value":value}]});
+        assert_eq!(
+            s.tool(access, "update_entity_tags", args("Docs")).await?["tags"][0]["value"],
+            "Docs"
+        );
+
+        let activities = f.table("activities");
+        let attributions = f.table("mcp_activity_attributions");
+        let updates = format!(
+            "SELECT a.id,m.client_id FROM {activities} a LEFT JOIN {attributions} m ON a.id=m.activity_id
+             WHERE a.type='page_update' AND a.loggable_type='page' AND a.loggable_id=?"
+        );
+        let fetch_updates = || {
+            sqlx::query_as::<_, (u32, Option<String>)>(AssertSqlSafe(updates.as_str()))
+                .bind(page)
+                .fetch_all(&f.pool)
+        };
+        let committed = fetch_updates().await?;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].1.as_deref(), Some(client.as_str()));
+
+        let trigger = f.table("fail_tag_attr");
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON {attributions} FOR EACH ROW
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected attribution write failure'"
+        )))
+        .execute(&f.pool)
+        .await?;
+        assert_eq!(
+            s.rpc(Some(access), "ping", json!({})).await?.status(),
+            StatusCode::OK
+        );
+        let response = s
+            .rpc(
+                Some(access),
+                "tools/call",
+                json!({"name":"update_entity_tags","arguments":args("Other")}),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+        assert_eq!(
+            response.json::<Value>().await?["error"],
+            "temporarily_unavailable"
+        );
+        assert_eq!(fetch_updates().await?, committed);
+        let tags = s.tool(access, "list_tags", json!({"name":"Team"})).await?;
+        assert_eq!(tags["items"].as_array().ok_or("missing tags")?.len(), 1);
+        assert_eq!(tags["items"][0]["value"], "Docs");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn verified_dcr_consent_identity_survives_registry_changes_and_labels_only_agent_revisions() -> Result {
+    use oxshelf_core::{mcp::McpClientVerdict, revisions::PageInput};
+
+    const KNOWN_CALLBACK: &str = "https://claude.com/api/mcp/auth_callback";
+    live(|f| async move {
+        let s = Server::start(&f, "", &[]).await?;
+        let mut b = s.browser();
+        b.login(EMAIL).await?;
+        let client = s.register("Claude", KNOWN_CALLBACK).await?;
+        let token = tokens(&s, &mut b, &client, KNOWN_CALLBACK, Some("mcp:read mcp:write")).await?;
+        let access = string(&token, "access_token")?;
+        let clients = f.table("mcp_oauth_clients");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {clients} SET name='OxShelf', redirect_uris=? WHERE client_id=?"
+        )))
+        .bind(json!([CALLBACK]))
+        .bind(&client)
+        .execute(&f.pool)
+        .await?;
+        let connected = b.get(&s.url("/my-account/auth")).await?.text().await?;
+        assert!(connected.contains("by Claude on behalf of"));
+        assert!(!connected.contains("look-alike") && !connected.contains("Local application"));
+
+        let book = number(
+            &s.tool(access, "create_book", json!({"name":"Shared book"}))
+                .await?,
+            "id",
+        )?;
+        let human = f.repo.user_context(1).await?;
+        let first = f
+            .repo
+            .create_page(
+                &human,
+                book,
+                None,
+                &PageInput {
+                    name: Some("Shared page"),
+                    html: Some("<p>Human text</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page = first.entity.key.id;
+        s.tool(
+            access,
+            "update_page",
+            json!({"id":page,"expected_revision_count":first.revision_count,"html":"<p>Agent text</p>"}),
+        )
+        .await?;
+        let history = s
+            .tool(access, "list_page_revisions", json!({"page_id":page}))
+            .await?;
+        let rows = history["items"].as_array().ok_or("missing revisions")?;
+        assert_eq!(rows.len(), 2);
+        let agent_rev = &rows[0];
+        let human_rev = &rows[1];
+        for row in rows {
+            assert_eq!(row["created_by"], human.id());
+            assert_eq!(row["author_name"], human.user().name);
+        }
+        assert!(human_rev["mcp_attribution"].is_null());
+        let attribution = &agent_rev["mcp_attribution"];
+        assert_eq!(attribution["client_name"], "Claude");
+        assert_eq!(attribution["client_host"], "claude.com");
+        assert_eq!(
+            attribution["label"],
+            format!("by Claude on behalf of {}", human.user().name)
+        );
+        let agent_id = number(agent_rev, "id")?;
+        let stored = f
+            .repo
+            .revision_attribution(u32::try_from(agent_id)?)
+            .await?
+            .ok_or("missing attribution")?;
+        assert_eq!(stored.client_verdict, McpClientVerdict::Verified);
+        let detail = s
+            .tool(
+                access,
+                "get_page_revision",
+                json!({"page_id":page,"revision_id":agent_id}),
+            )
+            .await?;
+        assert_eq!(detail["mcp_attribution"], *attribution);
         Ok(())
     })
     .await

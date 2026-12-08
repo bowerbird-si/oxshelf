@@ -24,7 +24,7 @@ use crate::{
 ///
 /// ```
 /// use oxshelf_core::{config::OxShelfConfig, media::MediaStorage};
-/// let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local")])?;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("STORAGE_TYPE", "local")])?;
 /// let disks = MediaStorage::new(&config, std::path::Path::new("."))?;
 /// # Ok::<(), oxshelf_core::config::ConfigError>(())
 /// ```

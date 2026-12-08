@@ -40,7 +40,7 @@ async fn group_sync_escaped_commas_strict_equality_detach_and_default_role() -> 
         let db_version: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&f.pool).await?;
         eprintln!("m5_base_access_mysql running against DB version: {db_version}");
 
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin = repo.user_context(1).await?;
 
@@ -204,7 +204,7 @@ async fn group_sync_escaped_commas_strict_equality_detach_and_default_role() -> 
 #[tokio::test]
 async fn social_account_repo_strict_mysql_insert_lookup_and_detach() -> Result {
     live(|f| async move {
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin = repo.user_context(1).await?;
 
@@ -470,7 +470,7 @@ async fn concurrent_backup_code_consumption_allows_only_one_spend() -> Result {
 #[tokio::test]
 async fn external_registration_login_gate_and_mfa_session_restore() -> Result {
     live(|f| async move {
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin = repo.user_context(1).await?;
 
@@ -672,7 +672,7 @@ async fn external_registration_login_gate_and_mfa_session_restore() -> Result {
 #[tokio::test]
 async fn external_auth_id_exact_bytes_ambiguity_blank_and_concurrent_registration() -> Result {
     live(|f| async move {
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin = repo.user_context(1).await?;
         let reg = RegistrationService::new(&repo);

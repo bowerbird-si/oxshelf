@@ -90,6 +90,13 @@ fn pair(label: &str, now: OffsetDateTime) -> TokenPair {
 fn approval(user_id: u32, label: &str) -> Approval {
     Approval {
         user_id,
+        security_epoch: 0,
+        mfa_verified: false,
+        identity: oxshelf_core::mcp::store::GrantIdentity {
+            client_name: "MCP test client".into(),
+            client_host: "localhost".into(),
+            client_verdict: McpClientVerdict::LocalProgram,
+        },
         family: "other".to_owned(),
         code_hash: Digest::of(label),
         expires_at: NOW + Duration::minutes(5),
@@ -168,7 +175,7 @@ async fn additive_upgrade_seeds_once_and_leaves_bookstack_ledger_intact() -> Res
         assert!(!roles("access-mcp").fetch_all(&f.pool).await?.contains(&3));
         assert_eq!(migrate(&f.pool, &prefix).await?, Baseline::Existing);
         assert_eq!(count(&f, "migrations").await?, 103);
-        assert_eq!(count(&f, "oxshelf_migrations").await?, 4);
+        assert_eq!(count(&f, "oxshelf_migrations").await?, 5);
         Ok(())
     }).await
 }
@@ -459,10 +466,22 @@ async fn revocation_user_cascade_and_pruning() -> Result {
         migrate_oxshelf(&f.pool, &prefix).await?;
         let store = f.repo.mcp_oauth();
         let admin = f.repo.user_context(1).await?;
-        let repo = f
-            .repo
-            .clone()
-            .with_auth_options(&OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?);
+        let repo = f.repo.clone().with_auth_options(&OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("BCRYPT_ROUNDS", "4"),
+        ])?);
+        let role = repo
+            .create_role(
+                &admin,
+                &oxshelf_core::roles::RoleInput {
+                    name: "OAuth test role",
+                    description: "",
+                    external_auth_id: "",
+                    mfa_enforced: false,
+                    permissions: &[oxshelf_core::permissions::Permission::AccessMcp],
+                },
+            )
+            .await?;
         let other_user = repo
             .create_user(
                 &admin,
@@ -470,7 +489,7 @@ async fn revocation_user_cascade_and_pruning() -> Result {
                     name: "OAuth test user",
                     email: "oauth@example.test",
                     password: Some("fixture password"),
-                    role_ids: &[2],
+                    role_ids: &[role.id],
                 },
             )
             .await?
@@ -698,6 +717,7 @@ async fn repository_boot_installs_and_reopens_a_fresh_namespace() -> Result {
         let url = url::Url::parse(&url)?;
         let port = url.port().unwrap_or(3306).to_string();
         let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("DB_TABLE_PREFIX", prefix.as_str()),
             ("DB_HOST", url.host_str().ok_or("missing test database hostname")?),
             ("DB_PORT", &port),
@@ -714,7 +734,7 @@ async fn repository_boot_installs_and_reopens_a_fresh_namespace() -> Result {
                 .has(oxshelf_core::permissions::Permission::AccessMcp)
         );
         assert_eq!(count(&f, "migrations").await?, 103);
-        assert_eq!(count(&f, "oxshelf_migrations").await?, 4);
+        assert_eq!(count(&f, "oxshelf_migrations").await?, 5);
         assert_eq!(Repository::boot(&config).await?.1, Baseline::Existing);
         Ok(())
     }

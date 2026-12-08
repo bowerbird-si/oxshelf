@@ -63,7 +63,7 @@ async fn actor(f: &Fixture, admin: &UserContext, grants: &[Permission]) -> Resul
 #[tokio::test]
 async fn administrators_and_active_accounts_are_protected_from_invites() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let manager = actor(&f, &admin, &[Permission::UsersManage]).await?;
@@ -403,7 +403,7 @@ async fn entity_rebuild_drops_stale_grants_for_it_and_its_children() -> Result {
 #[tokio::test]
 async fn setting_a_pending_users_password_invalidates_the_invite() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let pending = actor(&f, &admin, &[]).await?;
@@ -443,7 +443,7 @@ async fn setting_a_pending_users_password_invalidates_the_invite() -> Result {
 #[tokio::test]
 async fn resetting_a_pending_users_password_invalidates_the_invite() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let pending = actor(&f, &admin, &[]).await?;
@@ -467,7 +467,7 @@ async fn resetting_a_pending_users_password_invalidates_the_invite() -> Result {
 #[tokio::test]
 async fn redemption_removes_stale_invites_without_changing_ineligible_users() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let pending = actor(&f, &admin, &[]).await?;
@@ -515,7 +515,7 @@ async fn redemption_removes_stale_invites_without_changing_ineligible_users() ->
 #[tokio::test]
 async fn registration_role_cannot_be_deleted_until_replaced() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let settings = SettingsRepo::new(&repo);
@@ -571,7 +571,7 @@ async fn registration_role_cannot_be_deleted_until_replaced() -> Result {
 #[tokio::test]
 async fn login_honors_confirmation_settings_and_configured_bcrypt_cost() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let email = "import@example.test";
@@ -623,7 +623,11 @@ async fn external_auth_methods_disable_standard_registration() -> Result {
             .set("registration-enabled", &json!(true))
             .await?;
         for method in ["ldap", "saml2", "oidc"] {
-            let config = OxShelfConfig::from_pairs([("AUTH_METHOD", method), ("BCRYPT_ROUNDS", "4")])?;
+            let config = OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
+                ("AUTH_METHOD", method),
+                ("BCRYPT_ROUNDS", "4"),
+            ])?;
             let repo = f.repo.clone().with_auth_options(&config);
             assert!(matches!(
                 repo.register("Denied", "denied@example.test", "example password")
@@ -702,7 +706,7 @@ async fn system_role_updates_preserve_only_admin_vital_grants() -> Result {
 #[tokio::test]
 async fn legacy_account_tokens_use_exact_case_and_expiry() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let pending = actor(&f, &admin, &[]).await?;

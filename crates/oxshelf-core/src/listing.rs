@@ -96,7 +96,7 @@ impl ListingQuery {
     ///
     /// ```
     /// use oxshelf_core::{config::OxShelfConfig, listing::{ListingQuery, ListingSpec}};
-    /// let config = OxShelfConfig::from_pairs([("API_MAX_ITEM_COUNT", "10")])?;
+    /// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("API_MAX_ITEM_COUNT", "10")])?;
     /// let spec = ListingSpec { fields: &[("id", "e.id")], filterable_fields: None };
     /// let listing = ListingQuery::parse(&config, &spec, [("count", "99"), ("filter[id:gt]", "2")]);
     /// assert_eq!(listing.count, 10);
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn paging_and_sorting() -> Result<(), crate::config::ConfigError> {
-        let config = OxShelfConfig::from_pairs([("API_MAX_ITEM_COUNT", "50")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("API_MAX_ITEM_COUNT", "50")])?;
         for (key, expected, column, descending) in [
             ("", 50, "e.id", false),
             ("+name", 50, "e.name", false),
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn filters_are_allowlisted_and_bound() -> Result<(), crate::config::ConfigError> {
-        let config = OxShelfConfig::from_pairs([("API_DEFAULT_ITEM_COUNT", "20")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("API_DEFAULT_ITEM_COUNT", "20")])?;
         let listing = ListingQuery::parse(
             &config,
             &SPEC,

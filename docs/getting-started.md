@@ -5,6 +5,7 @@ Run OxShelf's foundation against a disposable MySQL or MariaDB database and chec
 Create a database and give the application account access to it. In the checkout, add a `.env` file with your test database settings.
 
 ```dotenv
+APP_ENV=local
 APP_URL=http://127.0.0.1:8080/wiki
 DB_HOST=127.0.0.1
 DB_PORT=3306
@@ -13,6 +14,8 @@ DB_USERNAME=oxshelf
 DB_TABLE_PREFIX=wiki_
 MAIL_DRIVER=array
 ```
+
+When MCP is enabled, use HTTPS outside the `local` and `testing` environments. An unset or blank `APP_ENV` defaults to `production`.
 
 Supply `DB_PASSWORD` through the process environment or private `.env`. Process variables take precedence.
 

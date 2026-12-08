@@ -21,19 +21,23 @@ use tokio::io::AsyncReadExt;
 #[test]
 fn disk_options_inherit_independently() -> Result {
     let c = OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
         ("STORAGE_TYPE", "s3"),
         ("STORAGE_IMAGE_TYPE", "local_secure_restricted"),
     ])?;
     assert_eq!(c.image_storage(), StorageMode::LocalSecureRestricted);
     assert_eq!(c.attachment_storage(), StorageMode::S3);
-    assert!(OxShelfConfig::from_pairs([("STORAGE_IMAGE_TYPE", "unknown")]).is_err());
+    assert!(OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("STORAGE_IMAGE_TYPE", "unknown")]).is_err());
     Ok(())
 }
 
 #[tokio::test]
 async fn restricted_images_follow_owning_type_and_draft_visibility() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local_secure_restricted")])?;
+        let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("STORAGE_TYPE", "local_secure_restricted"),
+        ])?;
         let root = tempfile::tempdir()?;
         let disks = MediaStorage::new(&config, root.path())?;
         let service = ImageService::new(&f.repo, &disks);
@@ -194,7 +198,7 @@ async fn restricted_images_follow_owning_type_and_draft_visibility() -> Result {
 #[tokio::test]
 async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownership() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("STORAGE_TYPE", "local")])?;
         let root = tempfile::tempdir()?;
         let disks = MediaStorage::new(&config, root.path())?;
         let images = ImageService::new(&f.repo, &disks);
@@ -445,7 +449,7 @@ async fn image_and_attachment_lifecycles_use_confined_disks_and_checked_ownershi
 #[tokio::test]
 async fn restricted_image_reads_follow_page_view_while_editors_keep_their_own_scope() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local_secure_restricted")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("STORAGE_TYPE", "local_secure_restricted")])?;
         let root = tempfile::tempdir()?;
         let disks = MediaStorage::new(&config, root.path())?;
         let images = ImageService::new(&f.repo, &disks);
@@ -591,10 +595,12 @@ fn png_with_text_padding(min_bytes: usize) -> Result<Vec<u8>> {
 async fn ambiguous_metadata_and_lowered_drawio_limit_behave_safely() -> Result {
     live(|f| async move {
         let high_limit = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("STORAGE_TYPE", "local_secure_restricted"),
             ("FILE_UPLOAD_SIZE_LIMIT", "2"),
         ])?;
         let low_limit = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("STORAGE_TYPE", "local_secure_restricted"),
             ("FILE_UPLOAD_SIZE_LIMIT", "1"),
         ])?;

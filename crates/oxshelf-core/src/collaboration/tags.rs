@@ -47,7 +47,7 @@ impl<'a> TagRepo<'a> {
         Self(repo)
     }
 
-    /// Replaces all labels and dispatches TagsSaved before committing.
+    /// Replaces all labels, dispatches TagsSaved, and records the edit atomically.
     pub async fn replace(&self, actor: &UserContext, key: EntityKey, tags: &[Tag]) -> DomainResult<()> {
         let mut tx = self.0.begin_domain_transaction().await?;
         let row = visible_on(self.0, tx.conn(), actor, key).await?;
@@ -55,7 +55,12 @@ impl<'a> TagRepo<'a> {
             .require(tx.conn(), &row, Permission::Update)
             .await?;
         tx.replace_tags(key, tags).await?;
-        tx.commit().await
+        let event = crate::entities::event(key.kind, false);
+        let activity = self
+            .0
+            .record_activity(tx.conn(), actor.id(), event, key, "")
+            .await?;
+        tx.commit_with_activities([&activity]).await
     }
 
     /// Returns the ordered labels for an entity the reader can see, including their own drafts.

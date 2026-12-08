@@ -115,14 +115,18 @@ fn editor_switch_modes_and_drawio_config_fail_closed() -> Result {
             .contains("<s>source</s>")
     );
     assert!(
-        OxShelfConfig::from_pairs([("DISABLE_EXTERNAL_SERVICES", "true")])?
+        OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("DISABLE_EXTERNAL_SERVICES", "true")])?
             .drawio()
             .is_none()
     );
     assert_eq!(
-        OxShelfConfig::from_pairs([("DISABLE_EXTERNAL_SERVICES", "true"), ("DRAWIO", "true")])?
-            .drawio()
-            .and_then(url::Url::host_str),
+        OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("DISABLE_EXTERNAL_SERVICES", "true"),
+            ("DRAWIO", "true")
+        ])?
+        .drawio()
+        .and_then(url::Url::host_str),
         Some("embed.diagrams.net")
     );
     for input in [
@@ -134,7 +138,10 @@ fn editor_switch_modes_and_drawio_config_fail_closed() -> Result {
         "https://user@example.test",
         "https://example.test/\n",
     ] {
-        assert!(OxShelfConfig::from_pairs([("DRAWIO", input)]).is_err(), "{input}");
+        assert!(
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("DRAWIO", input)]).is_err(),
+            "{input}"
+        );
     }
     let diff = revision_diff(
         "<p>Some old text.</p>",
@@ -244,7 +251,7 @@ async fn conversion_rolls_back_reparenting_on_an_innodb_constraint_error() -> Re
             .entity;
         let root = tempfile::tempdir()?;
         let disks = MediaStorage::new(
-            &OxShelfConfig::from_pairs([("STORAGE_TYPE", "local")])?,
+            &OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("STORAGE_TYPE", "local")])?,
             root.path(),
         )?;
         let membership = f.table("bookshelves_books");
@@ -333,7 +340,7 @@ async fn conversion_refuses_denied_chapters_and_pages_without_mutating_the_hiera
         let snapshot = format!("SELECT COUNT(*) FROM {entities}");
         let before: i64 = sqlx::query_scalar(AssertSqlSafe(snapshot.as_str())).fetch_one(&f.pool).await?;
         let root = tempfile::tempdir()?;
-        let disks = MediaStorage::new(&OxShelfConfig::from_pairs([("STORAGE_TYPE", "local")])?, root.path())?;
+        let disks = MediaStorage::new(&OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("STORAGE_TYPE", "local")])?, root.path())?;
         let permissions = PermissionsUpdater::new(repo);
         let deny_delete = [EntityPermissionRule {role_id: role.id, view: true, update: true, create: true, delete: false}];
         permissions.update_entity_permissions(&admin, page.key, &deny_delete, None).await?;

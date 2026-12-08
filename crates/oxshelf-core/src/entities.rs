@@ -2456,7 +2456,7 @@ pub(crate) fn validate_name(name: &str) -> DomainResult<()> {
     Ok(())
 }
 
-fn event(kind: EntityType, create: bool) -> &'static str {
+pub(crate) fn event(kind: EntityType, create: bool) -> &'static str {
     match (kind, create) {
         (EntityType::Shelf, true) => "bookshelf_create",
         (EntityType::Shelf, false) => "bookshelf_update",

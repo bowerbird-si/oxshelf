@@ -704,8 +704,10 @@ mod tests {
 
     #[test]
     fn oidc_scopes_deduplicate_preserving_bookstack_order() -> Result<(), crate::config::ConfigError> {
-        let cfg =
-            OxShelfConfig::from_pairs([("OIDC_ADDITIONAL_SCOPES", "groups, email, offline_access, groups")])?;
+        let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("OIDC_ADDITIONAL_SCOPES", "groups, email, offline_access, groups"),
+        ])?;
         assert_eq!(
             oidc_scopes(cfg.oidc()),
             vec!["openid", "profile", "email", "groups", "offline_access"]
@@ -717,6 +719,7 @@ mod tests {
     fn oidc_user_details_extracts_nested_groups_display_name_and_picture()
     -> Result<(), crate::config::ConfigError> {
         let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("OIDC_DISPLAY_NAME_CLAIMS", "given_name|family_name"),
             ("OIDC_GROUPS_CLAIM", "realm_access.roles"),
             ("OIDC_USER_TO_GROUPS", "true"),
@@ -779,10 +782,16 @@ mod tests {
 
     #[test]
     fn configured_issuer_preserves_exact_trailing_slash_spelling() -> Result<(), crate::config::ConfigError> {
-        let bare = OxShelfConfig::from_pairs([("OIDC_ISSUER", "https://idp.example.test")])?;
+        let bare = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("OIDC_ISSUER", "https://idp.example.test"),
+        ])?;
         assert_eq!(configured_issuer(&bare), Some("https://idp.example.test"));
 
-        let slashed = OxShelfConfig::from_pairs([("OIDC_ISSUER", "https://idp.example.test/")])?;
+        let slashed = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("OIDC_ISSUER", "https://idp.example.test/"),
+        ])?;
         assert_eq!(configured_issuer(&slashed), Some("https://idp.example.test/"));
         Ok(())
     }

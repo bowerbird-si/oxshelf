@@ -19,7 +19,7 @@ pub enum McpClientVerdict {
 }
 
 impl McpClientVerdict {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Verified => "verified",
             Self::LocalProgram => "local_program",

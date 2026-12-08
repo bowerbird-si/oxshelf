@@ -75,6 +75,9 @@ Three constraints shape the design:
   4. `2026_12_08_000004_add_mcp_token_scopes` (M6a): adds a nullable scope cap to OxShelf's
      token rows. A narrowed refresh and its successors retain that cap, including grace-window
      retries. Old rows with no cap inherit the original grant's scopes.
+  5. `2026_12_08_000004_create_mcp_grant_identities_table`: stores the server-classified name, host,
+     and verdict for the selected callback in `{prefix}mcp_grant_identities`. The table references the
+     grant with `ON DELETE CASCADE` and leaves the shared grant schema unchanged.
 - Existing BookStack tables (`page_revisions`, `activities`, `entities`) are never altered, avoiding
   table-copy DDL locks on large upgrades and preserving 100% compatibility with M0–M5 queries.
 
@@ -89,11 +92,13 @@ Three constraints shape the design:
     `MCP_OAUTH_METADATA_MAX_STALE_HOURS` (default `168`), `MCP_OAUTH_RETENTION_DAYS` (default `90`).
   - `MCP_OAUTH_TOKEN_PREFIX` (default `oxshelf_`), `MCP_OAUTH_CLIENT_ID_PREFIX` (default `oxshelf_c_`).
   - Rate limits: `MCP_OAUTH_AUTHORIZATIONS_PER_HOUR` (`60`), `MCP_OAUTH_REGISTRATIONS_PER_HOUR` (`30`),
-    `MCP_OAUTH_TOKENS_PER_MINUTE` (`60`), `MCP_OAUTH_APPROVALS_PER_HOUR` (`10`).
+    `MCP_OAUTH_TOKENS_PER_MINUTE` (`60`), `MCP_OAUTH_APPROVALS_PER_HOUR` (`10`). Actual outbound
+    CIMD fetches use a separate per-IP budget with the same authorization limit, shared across
+    authorization and consent refreshes.
   - `MCP_ALLOWED_ORIGINS` (optional comma-separated extra browser `Origin` allowlist beyond
     `APP_URL`'s origin).
   - Non-HTTPS `APP_URL` is rejected when `MCP_ENABLED=true` unless `APP_ENV` is `local` or `testing`
-    (matching `laravel-rust-mcp-oauth` startup enforcement).
+    at configuration load and server startup. An unset or blank `APP_ENV` means `production`.
 - Discovery documents are built with `laravel_rust_mcp_oauth::protocol::metadata`:
   - `Urls::new(app_url, "/mcp", "/oauth")` derives `issuer`, `resource`, `resource_metadata`
     (`/.well-known/oauth-protected-resource<mount>/mcp`), and OAuth endpoints (`<mount>/oauth/*`).
@@ -139,6 +144,10 @@ Three constraints shape the design:
   grants and allows instant one-click revocation. Admin MFA reset (`DELETE /settings/users/{id}/mfa`)
   also revokes all active MCP grants for the target user, matching session invalidation.
 
+- Consent approval checks current account eligibility and the browser session's security epoch under
+  the account row lock. Admin MFA reset advances the epoch and revokes existing MCP grants in one
+  transaction. Sessions with older epochs are invalid even on workers that did not see the reset.
+
 ### 5. Optimistic concurrency (`expected_revision_count`)
 
 - `PageInput` gains `pub expected_revision_count: Option<u32>`.
@@ -154,8 +163,9 @@ Three constraints shape the design:
 ### 6. Server-derived client/agent attribution
 
 - `oxshelf_core::mcp::with_mcp_attribution(McpAttribution, future)` scopes a tokio task-local
-  attribution derived strictly from the authenticated OAuth grant and `mcp_oauth_clients` row (never
-  from tool arguments).
+  attribution derived strictly from the authenticated OAuth grant and its consent-time identity
+  (never from tool arguments). The connected-apps screen uses the same snapshot. Legacy grants
+  without a snapshot fall back to the registration and, when available, the original callback.
 - Inside `insert_revision` and `record_activity`, when `with_mcp_attribution` is active, the same
   database transaction inserts a matching row into `{prefix}mcp_revision_attributions` /
   `{prefix}mcp_activity_attributions`.

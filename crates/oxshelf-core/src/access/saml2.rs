@@ -783,6 +783,7 @@ mod tests {
     fn extract_user_details_enforces_single_value_and_email_fallback()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("SAML2_EMAIL_ATTRIBUTE", "mail"),
             ("SAML2_DISPLAY_NAME_ATTRIBUTES", "givenName|sn"),
             ("SAML2_EXTERNAL_ID_ATTRIBUTE", "uid"),

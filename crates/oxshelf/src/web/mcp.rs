@@ -301,15 +301,20 @@ async fn rpc(
                 &app.config,
                 wiki_name.as_str().unwrap_or_default(),
                 &grant.client,
+                &grant.grant,
+                grant.identity.as_ref(),
                 grant.redirect_uri.as_deref(),
-                &grant.grant.id,
             );
-            with_request_ip(
+            match with_request_ip(
                 ip,
                 app.config.ip_address_precision(),
                 with_mcp_attribution(attribution, tool.call(app, actor, params.get("arguments"))),
             )
             .await
+            {
+                Ok(result) => result,
+                Err(_) => return unavailable(),
+            }
         }
         _ => return rpc_error(StatusCode::OK, id, -32601, "Method not found"),
     };

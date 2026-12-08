@@ -200,7 +200,12 @@ impl Tool {
         })
     }
 
-    pub(super) async fn call(&self, app: &WebApp, actor: &UserContext, input: Option<&Value>) -> Value {
+    pub(super) async fn call(
+        &self,
+        app: &WebApp,
+        actor: &UserContext,
+        input: Option<&Value>,
+    ) -> sqlx::Result<Value> {
         let empty = Map::new();
         let input = match input {
             Some(Value::Object(input)) => Some(input),
@@ -218,13 +223,14 @@ impl Tool {
         let page_id = input.and_then(|fields| fields.get("page_id").or_else(|| fields.get("id")));
         let (data, error) = match result {
             Ok(data) => (data, false),
+            Err(DomainError::Database(error)) => return Err(error),
             Err(error) => (error_value(error, page_id), true),
         };
-        json!({
+        Ok(json!({
             "content": [{"type":"text","text":data.to_string()}],
             "structuredContent": data,
             "isError": error
-        })
+        }))
     }
 
     fn validate(&self, fields: &Map<String, Value>) -> DomainResult<()> {
@@ -522,6 +528,7 @@ async fn save_page(
         ..Default::default()
     };
     let page = if let Some(id) = id {
+        visible(repo, actor, EntityKey::new(id, Page)).await?;
         repo.api_update_page(actor, id, &input, None, None).await?
     } else {
         let chapter_id = args.int("chapter_id");
@@ -618,12 +625,23 @@ async fn revisions(
             let rows = repo
                 .list_revisions_by_id(actor, page, true, args.limit() + 1, args.offset())
                 .await?;
+            // The lookahead only drives pagination; do not load its author or attribution.
+            let shown = rows.iter().take(args.limit() as usize);
+            let attribution = repo
+                .revision_attributions(&shown.clone().map(|row| row.id).collect::<Vec<_>>())
+                .await?;
+            let authors = repo
+                .user_names(&shown.filter_map(|row| row.created_by).collect::<Vec<_>>())
+                .await?;
             let rows = rows
                 .into_iter()
                 .map(|row| {
+                    let author = row.created_by.and_then(|id| authors.get(&id)).map(String::as_str);
                     json!({
                         "id":row.id,"page_id":page,"name":row.name,"summary":row.summary,
                         "revision_number":row.revision_number,"created_at":row.created_at.map(api_timestamp),
+                        "created_by":row.created_by,"author_name":author,
+                        "mcp_attribution":revision_attribution_json(attribution.get(&row.id), author),
                     })
                 })
                 .collect();
@@ -634,20 +652,16 @@ async fn revisions(
                 .get_revision(actor, page, args.u32("revision_id")?)
                 .await?
                 .ok_or(DomainError::NotFound)?;
-            let attribution = if let Some(attr) = repo.revision_attribution(row.id).await? {
-                let author = match row.created_by {
-                    Some(id) => repo.user(id).await?.map(|user| user.name),
-                    None => None,
-                };
-                json!({"client_name":attr.client_name,"client_host":attr.client_host,"client_family":attr.client_family,
-                    "label":attr.format_actor_label(author.as_deref().unwrap_or("Deleted user"))})
-            } else {
-                Value::Null
+            let author = match row.created_by {
+                Some(id) => repo.user(id).await?.map(|user| user.name),
+                None => None,
             };
+            let attribution = repo.revision_attribution(row.id).await?;
             Ok(
                 json!({"id":row.id,"page_id":page,"name":row.name,"html":row.html,"markdown":row.markdown,
                 "created_at":row.created_at.map(api_timestamp),"revision_number":row.revision_number,
-                "summary":row.summary,"mcp_attribution":attribution}),
+                "summary":row.summary,"created_by":row.created_by,"author_name":author,
+                "mcp_attribution":revision_attribution_json(attribution.as_ref(), author.as_deref())}),
             )
         }
         Action::Restore => {
@@ -659,4 +673,14 @@ async fn revisions(
         }
         _ => Err(DomainError::Invalid("Not a revision tool")),
     }
+}
+
+fn revision_attribution_json(
+    attr: Option<&oxshelf_core::mcp::McpAttribution>,
+    author: Option<&str>,
+) -> Value {
+    attr.map_or(Value::Null, |attr| {
+        json!({"client_name":attr.client_name,"client_host":attr.client_host,"client_family":attr.client_family,
+            "label":attr.format_actor_label(author.unwrap_or("Deleted user"))})
+    })
 }

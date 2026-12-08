@@ -231,7 +231,7 @@ async fn grant_notifications(f: &Fixture) -> Result {
 }
 
 async fn editor(f: &Fixture, name: &str, email: &str) -> Result<u32> {
-    let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
     let repo = f.repo.clone().with_auth_options(&config);
     let admin = repo.user_context(1).await?;
     Ok(repo
@@ -291,7 +291,7 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
             .route("/same",post(||async{(StatusCode::PERMANENT_REDIRECT,[(header::LOCATION,"/capture")])}))
             .with_state(captures.clone());
         let server = tokio::spawn(async move { axum::serve(sock,routes).await });
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS","4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS","4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let book = repo.create_book(&admin,&ContainerInput {name:"Hidden Parent",..Default::default()}).await?;

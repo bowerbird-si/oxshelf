@@ -33,7 +33,7 @@ pub enum ConfigError {
 ///
 /// ```
 /// use oxshelf_core::config::{OxShelfConfig, StorageMode};
-/// let config = OxShelfConfig::from_pairs([("STORAGE_TYPE", "local_secure")])?;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("STORAGE_TYPE", "local_secure")])?;
 /// assert_eq!(config.image_storage(), StorageMode::LocalSecure);
 /// # Ok::<(), oxshelf_core::config::ConfigError>(())
 /// ```
@@ -65,7 +65,7 @@ impl StorageMode {
 ///
 /// ```
 /// use oxshelf_core::config::{ExportPageSize, OxShelfConfig};
-/// let config = OxShelfConfig::from_pairs([("EXPORT_PAGE_SIZE", "letter")])?;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("EXPORT_PAGE_SIZE", "letter")])?;
 /// assert_eq!(config.export_page_size(), ExportPageSize::Letter);
 /// # Ok::<(), oxshelf_core::config::ConfigError>(())
 /// ```
@@ -82,7 +82,7 @@ pub enum ExportPageSize {
 ///
 /// ```
 /// use oxshelf_core::config::OxShelfConfig;
-/// let config = OxShelfConfig::from_pairs([("EXPORT_PDF_COMMAND", "pdf {input_html_path} {output_pdf_path}")])?;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("EXPORT_PDF_COMMAND", "pdf {input_html_path} {output_pdf_path}")])?;
 /// assert_eq!(config.export_pdf_command().map(|cmd| cmd.executable()), Some("pdf"));
 /// # Ok::<(), oxshelf_core::config::ConfigError>(())
 /// ```
@@ -243,6 +243,18 @@ impl fmt::Debug for OxShelfConfig {
 }
 
 impl OxShelfConfig {
+    /// Rechecks the MCP transport policy before serving requests.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
+    /// config.validate_server_transport()?;
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn validate_server_transport(&self) -> Result<(), ConfigError> {
+        self.mcp
+            .validate_https(self.app_url.as_str(), self.get("APP_ENV").unwrap_or("production"))
+    }
+
     /// Parses settings in order. A later entry overrides an earlier one.
     pub fn from_pairs<K, V>(pairs: impl IntoIterator<Item = (K, V)>) -> Result<Self, ConfigError>
     where
@@ -251,6 +263,10 @@ impl OxShelfConfig {
     {
         // Secrets are zeroized on every exit path, including early config errors.
         let mut scrubbed = ScrubSecrets(pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect());
+        let app_env = scrubbed.0.entry("APP_ENV".into()).or_default();
+        if app_env.trim().is_empty() {
+            *app_env = "production".into();
+        }
         let values = &scrubbed.0;
         let get = |key: &str| values.get(key).map(String::as_str);
         let mut app_url = Url::parse(get("APP_URL").unwrap_or("http://localhost"))
@@ -265,9 +281,7 @@ impl OxShelfConfig {
             return Err(ConfigError::Invalid("APP_URL"));
         }
         let mcp = crate::mcp::McpConfig::parse(get)?;
-        if get("APP_ENV") == Some("production") {
-            mcp.validate_https(app_url.as_str(), "production")?;
-        }
+        mcp.validate_https(app_url.as_str(), get("APP_ENV").unwrap_or("production"))?;
         let mount_path = app_url.path().trim_end_matches('/').to_owned();
         if !mount_path
             .bytes()
@@ -436,7 +450,7 @@ impl OxShelfConfig {
     /// Validated application time zone for calendar dates, UTC by default.
     ///
     /// ```
-    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_TIMEZONE", "Pacific/Niue")])?;
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("APP_TIMEZONE", "Pacific/Niue")])?;
     /// assert_eq!(config.app_timezone().iana_name(), Some("Pacific/Niue"));
     /// # Ok::<(), oxshelf_core::config::ConfigError>(())
     /// ```
@@ -452,7 +466,7 @@ impl OxShelfConfig {
     /// Validated session cookie name, defaulting to `oxshelf_session`.
     ///
     /// ```
-    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("SESSION_COOKIE_NAME", "wiki")])?;
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("SESSION_COOKIE_NAME", "wiki")])?;
     /// assert_eq!(config.session_cookie_name(), "wiki");
     /// # Ok::<(), oxshelf_core::config::ConfigError>(())
     /// ```
@@ -513,7 +527,7 @@ impl OxShelfConfig {
     /// The caller must enforce the untrusted-fetching gate before using this engine.
     ///
     /// ```
-    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("WKHTMLTOPDF", "/usr/bin/wkhtmltopdf")])?;
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("WKHTMLTOPDF", "/usr/bin/wkhtmltopdf")])?;
     /// let root = tempfile::tempdir()?;
     /// assert_eq!(config.wkhtmltopdf_binary(root.path()).as_deref(), Some(std::path::Path::new("/usr/bin/wkhtmltopdf")));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -586,6 +600,7 @@ impl OxShelfConfig {
     ///
     /// ```
     /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([
+    ///     ("APP_ENV", "local"),
     ///     ("ALLOWED_IFRAME_SOURCES", "https://*.example.test"),
     /// ])?;
     /// assert_eq!(config.iframe_sources(), ["https://*.example.test"]);
@@ -598,7 +613,7 @@ impl OxShelfConfig {
     /// Returns the enabled draw.io embed URL, or `None` if drawings are disabled.
     ///
     /// ```
-    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("DRAWIO", "false")])?;
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DRAWIO", "false")])?;
     /// assert!(config.drawio().is_none());
     /// # Ok::<(), oxshelf_core::config::ConfigError>(())
     /// ```
@@ -640,7 +655,7 @@ impl OxShelfConfig {
     /// Returns the multipart file-byte budget. `FILE_UPLOAD_SIZE_LIMIT` is set in MiB.
     ///
     /// ```
-    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "2")])?;
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("FILE_UPLOAD_SIZE_LIMIT", "2")])?;
     /// assert_eq!(config.file_upload_limit_bytes(), 2 * 1024 * 1024);
     /// # Ok::<(), oxshelf_core::config::ConfigError>(())
     /// ```
@@ -651,7 +666,7 @@ impl OxShelfConfig {
     /// Returns the total concurrent temporary upload spool budget in bytes (`OXSHELF_UPLOAD_SPOOL_LIMIT_MIB`, default 256 MiB).
     ///
     /// ```
-    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "128")])?;
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "128")])?;
     /// assert_eq!(config.upload_spool_limit_bytes(), 128 * 1024 * 1024);
     /// # Ok::<(), oxshelf_core::config::ConfigError>(())
     /// ```
@@ -820,15 +835,18 @@ mod tests {
     #[test]
     fn export_defaults_and_disabled_settings() -> Result<(), ConfigError> {
         for value in ["", "false", "(FALSE)", "0"] {
-            let config =
-                OxShelfConfig::from_pairs([("EXPORT_PDF_COMMAND", value), ("EXPORT_PAGE_SIZE", "unknown")])?;
+            let config = OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
+                ("EXPORT_PDF_COMMAND", value),
+                ("EXPORT_PAGE_SIZE", "unknown"),
+            ])?;
             assert_eq!(config.export_page_size(), ExportPageSize::A4);
             assert_eq!(config.export_pdf_command_timeout(), Duration::from_secs(15));
             assert!(config.export_pdf_command().is_none());
             assert!(!config.allow_untrusted_server_fetching());
             assert!(config.auto_lang_public());
         }
-        let no_settings = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        let no_settings = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
         assert!(no_settings.export_pdf_command().is_none());
         assert_eq!(no_settings.export_page_size(), ExportPageSize::A4);
         Ok(())
@@ -837,6 +855,7 @@ mod tests {
     #[test]
     fn literal_pdf_argv_and_validated_settings() -> Result<(), Box<dyn std::error::Error>> {
         let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("EXPORT_PAGE_SIZE", "letter"),
             (
                 "EXPORT_PDF_COMMAND",
@@ -854,7 +873,8 @@ mod tests {
         assert!(config.allow_untrusted_server_fetching());
         assert!(!config.auto_lang_public());
         assert_eq!(
-            OxShelfConfig::from_pairs([("EXPORT_PDF_COMMAND_TIMEOUT", "1")])?.export_pdf_command_timeout(),
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("EXPORT_PDF_COMMAND_TIMEOUT", "1")])?
+                .export_pdf_command_timeout(),
             Duration::from_secs(1)
         );
         Ok(())
@@ -885,7 +905,7 @@ mod tests {
             for value in values {
                 assert!(
                     matches!(
-                        OxShelfConfig::from_pairs([(key, *value)]),
+                        OxShelfConfig::from_pairs([("APP_ENV", "testing"), (key, *value)]),
                         Err(ConfigError::Invalid(named)) if named == key
                     ),
                     "{key} accepted {value:?}"
@@ -897,16 +917,16 @@ mod tests {
     #[test]
     fn wkhtmltopdf_bundle_precedes_environment_path() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config = OxShelfConfig::from_pairs([("WKHTMLTOPDF", "/opt/pdf")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("WKHTMLTOPDF", "/opt/pdf")])?;
         assert_eq!(config.wkhtmltopdf_binary(root.path()), Some("/opt/pdf".into()));
         for value in ["", "false", "(FALSE)", "0"] {
-            let disabled = OxShelfConfig::from_pairs([("WKHTMLTOPDF", value)])?;
+            let disabled = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("WKHTMLTOPDF", value)])?;
             assert_eq!(disabled.wkhtmltopdf_binary(root.path()), None);
         }
         let bundled = root.path().join("wkhtmltopdf");
         std::fs::write(&bundled, b"fixture")?;
         assert_eq!(config.wkhtmltopdf_binary(root.path()), Some(bundled.clone()));
-        let disabled = OxShelfConfig::from_pairs([("WKHTMLTOPDF", "false")])?;
+        let disabled = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("WKHTMLTOPDF", "false")])?;
         assert_eq!(disabled.wkhtmltopdf_binary(root.path()), Some(bundled));
         Ok(())
     }
@@ -919,7 +939,7 @@ mod tests {
             ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             ("OTHER_TOKEN", "unknown-secret-fixture"),
         ];
-        let config = OxShelfConfig::from_pairs(secrets)?;
+        let config = OxShelfConfig::from_pairs(secrets.into_iter().chain([("APP_ENV", "testing")]))?;
         let debug = format!("{config:?}");
         for (name, value) in secrets {
             assert!(!debug.contains(name));
@@ -949,23 +969,41 @@ mod tests {
 
     #[test]
     fn bookstack_hosts_allow_an_inline_port() -> Result<(), ConfigError> {
-        let config = OxShelfConfig::from_pairs([("DB_HOST", "database:3308"), ("DB_PORT", "3309")])?;
+        let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("DB_HOST", "database:3308"),
+            ("DB_PORT", "3309"),
+        ])?;
         assert_eq!((config.db_host.as_str(), config.db_port), ("database", 3308));
-        let config = OxShelfConfig::from_pairs([("DB_HOST", "[::1]:3310")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("DB_HOST", "[::1]:3310")])?;
         assert_eq!((config.db_host.as_str(), config.db_port), ("::1", 3310));
-        assert!(OxShelfConfig::from_pairs([("DB_HOST", "[bad]:3310")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("DB_HOST", "[bad]:3310")]).is_err());
         Ok(())
     }
 
     #[test]
     fn rejects_invalid_options() {
-        assert!(OxShelfConfig::from_pairs([("DB_PORT", "0")]).is_err());
-        assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "0")]).is_err());
-        assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "18446744073709551615")]).is_err());
-        assert!(OxShelfConfig::from_pairs([("FILE_UPLOAD_SIZE_LIMIT", "257")]).is_err());
-        assert!(OxShelfConfig::from_pairs([("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "0")]).is_err());
+        assert!(OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("DB_PORT", "0")]).is_err());
+        assert!(
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("FILE_UPLOAD_SIZE_LIMIT", "0")]).is_err()
+        );
         assert!(
             OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
+                ("FILE_UPLOAD_SIZE_LIMIT", "18446744073709551615")
+            ])
+            .is_err()
+        );
+        assert!(
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("FILE_UPLOAD_SIZE_LIMIT", "257")]).is_err()
+        );
+        assert!(
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "0")])
+                .is_err()
+        );
+        assert!(
+            OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
                 ("FILE_UPLOAD_SIZE_LIMIT", "64"),
                 ("OXSHELF_UPLOAD_SPOOL_LIMIT_MIB", "32")
             ])
@@ -973,7 +1011,9 @@ mod tests {
         );
         assert!(OxShelfConfig::from_pairs([("APP_URL", "file:///tmp")]).is_err());
         assert!(OxShelfConfig::from_pairs([("APP_URL", "https://wiki.test/{x}")]).is_err());
-        assert!(OxShelfConfig::from_pairs([("DB_TABLE_PREFIX", "bad-prefix")]).is_err());
+        assert!(
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("DB_TABLE_PREFIX", "bad-prefix")]).is_err()
+        );
     }
 }
 
@@ -1008,7 +1048,7 @@ mod m3_tests {
 
     #[test]
     fn api_and_activity_config() -> Result<(), ConfigError> {
-        let config = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
         assert_eq!(config.api_default_item_count(), 100);
         assert_eq!(config.api_max_item_count(), 500);
         assert_eq!(config.api_requests_per_min(), 180);
@@ -1017,6 +1057,7 @@ mod m3_tests {
         assert!(!config.allow_internal_ssr());
 
         let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("API_DEFAULT_ITEM_COUNT", "0"),
             ("API_MAX_ITEM_COUNT", "0"),
             ("API_REQUESTS_PER_MIN", "1"),
@@ -1031,7 +1072,8 @@ mod m3_tests {
         assert_eq!(config.allowed_ssr_hosts(), "*.example.test");
         assert!(config.allow_internal_ssr());
         assert_eq!(
-            OxShelfConfig::from_pairs([("IP_ADDRESS_PRECISION", "30")])?.ip_address_precision(),
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("IP_ADDRESS_PRECISION", "30")])?
+                .ip_address_precision(),
             4
         );
         for (key, value) in [
@@ -1049,7 +1091,7 @@ mod m3_tests {
             ("OXSHELF_ALLOW_INTERNAL_SSR", "maybe"),
         ] {
             assert!(
-                matches!(OxShelfConfig::from_pairs([(key, value)]), Err(ConfigError::Invalid(name)) if name == key)
+                matches!(OxShelfConfig::from_pairs([("APP_ENV", "testing"), (key, value)]), Err(ConfigError::Invalid(name)) if name == key)
             );
         }
         Ok(())
@@ -1062,7 +1104,7 @@ mod m5_tests {
 
     #[test]
     fn m5_defaults_and_auto_initiate() -> Result<(), ConfigError> {
-        let cfg = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
         assert_eq!(cfg.auth_method(), AuthMethod::Standard);
         assert!(!cfg.auth_auto_initiate());
         assert!(!cfg.should_auto_initiate());
@@ -1101,13 +1143,25 @@ mod m5_tests {
         assert!(!cfg.social().google_select_account);
 
         // Auto-initiate requires OIDC or SAML2 AND zero active social drivers.
-        let oidc_auto = OxShelfConfig::from_pairs([("AUTH_METHOD", "oidc"), ("AUTH_AUTO_INITIATE", "true")])?;
+        let oidc_auto = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("AUTH_METHOD", "oidc"),
+            ("AUTH_AUTO_INITIATE", "true"),
+        ])?;
         assert!(oidc_auto.should_auto_initiate());
 
-        let saml_auto = OxShelfConfig::from_pairs([("AUTH_METHOD", "saml2"), ("AUTH_AUTO_INITIATE", "1")])?;
+        let saml_auto = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("AUTH_METHOD", "saml2"),
+            ("AUTH_AUTO_INITIATE", "1"),
+        ])?;
         assert!(saml_auto.should_auto_initiate());
 
-        let ldap_auto = OxShelfConfig::from_pairs([("AUTH_METHOD", "ldap"), ("AUTH_AUTO_INITIATE", "true")])?;
+        let ldap_auto = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("AUTH_METHOD", "ldap"),
+            ("AUTH_AUTO_INITIATE", "true"),
+        ])?;
         assert!(!ldap_auto.should_auto_initiate());
 
         let oidc_with_social = OxShelfConfig::from_pairs([
@@ -1126,7 +1180,7 @@ mod m5_tests {
     fn parses_all_m5_settings_and_redacts_all_secrets() -> Result<(), ConfigError> {
         let app_key_b64 = "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
         let raw_32_key = "0123456789abcdef0123456789abcdef";
-        let raw_cfg = OxShelfConfig::from_pairs([("APP_KEY", raw_32_key)])?;
+        let raw_cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_KEY", raw_32_key)])?;
         assert_eq!(
             raw_cfg.app_key().map(AppKey::as_bytes),
             Some(b"0123456789abcdef0123456789abcdef")
@@ -1340,7 +1394,11 @@ mod m5_tests {
     #[test]
     fn social_driver_requires_truthy_app_url_id_and_secret() -> Result<(), ConfigError> {
         // Without APP_URL, social drivers stay inactive (matching services.callback_url = env('APP_URL', false)).
-        let no_url = OxShelfConfig::from_pairs([("GOOGLE_APP_ID", "id"), ("GOOGLE_APP_SECRET", "sec")])?;
+        let no_url = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("GOOGLE_APP_ID", "id"),
+            ("GOOGLE_APP_SECRET", "sec"),
+        ])?;
         assert!(!no_url.social().driver(SocialDriver::Google).active);
 
         // PHP-falsy "0" or "false" disables the driver.
@@ -1397,7 +1455,7 @@ mod m5_tests {
             ("OKTA_BASE_URL", "not a url"),
             ("GITLAB_BASE_URI", "file:///etc/passwd"),
         ] {
-            let result = OxShelfConfig::from_pairs([(key, value)]);
+            let result = OxShelfConfig::from_pairs([("APP_ENV", "testing"), (key, value)]);
             assert!(
                 matches!(result, Err(ConfigError::Invalid(named)) if named == key),
                 "expected ConfigError::Invalid({key:?}) for value {value:?}, got {result:?}"
@@ -1412,6 +1470,7 @@ mod m5_tests {
             assert!(
                 matches!(
                     OxShelfConfig::from_pairs([
+                        ("APP_ENV", "testing"),
                         ("SAML2_AUTOLOAD_METADATA", "true"),
                         ("SAML2_IDP_ENTITYID", bad_metadata_url),
                     ]),
@@ -1424,16 +1483,19 @@ mod m5_tests {
         // AUTH_METHOD=ldap rejects plaintext ldap:// with LDAP_START_TLS=false and conflicting ldaps:// + StartTLS.
         for pairs in [
             [
+                ("APP_ENV", "testing"),
                 ("AUTH_METHOD", "ldap"),
                 ("LDAP_SERVER", "ldap://dir.example.test:389"),
                 ("LDAP_START_TLS", "false"),
             ],
             [
+                ("APP_ENV", "testing"),
                 ("AUTH_METHOD", "ldap"),
                 ("LDAP_SERVER", "dir.example.test"),
                 ("LDAP_START_TLS", "false"),
             ],
             [
+                ("APP_ENV", "testing"),
                 ("AUTH_METHOD", "ldap"),
                 ("LDAP_SERVER", "ldaps://dir.example.test:636"),
                 ("LDAP_START_TLS", "true"),
@@ -1449,6 +1511,7 @@ mod m5_tests {
         }
         // ldaps:// without explicit LDAP_START_TLS works seamlessly with implicit LDAPS.
         let ldaps_default = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("AUTH_METHOD", "ldap"),
             ("LDAP_SERVER", "ldaps://dir.example.test:636"),
         ]);

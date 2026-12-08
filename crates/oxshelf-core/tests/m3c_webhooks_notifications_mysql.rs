@@ -295,10 +295,10 @@ async fn pinned_hostname_redirect_cannot_reach_unlisted_internal_address() -> Re
             "HTTP/1.1 302 Found\r\nLocation: http://{addr}/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ).as_bytes()).await
     });
-    let config = oxshelf_core::config::OxShelfConfig::from_pairs([(
-        "ALLOWED_SSR_HOSTS",
-        format!("{origin} *").as_str(),
-    )])?;
+    let config = oxshelf_core::config::OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("ALLOWED_SSR_HOSTS", format!("{origin} *").as_str()),
+    ])?;
     let validator = SsrUrlValidator::from_config(&config);
     let (_, sockets) = validator.validate(&origin).await?;
     assert!(sockets.contains(&addr));
@@ -307,7 +307,10 @@ async fn pinned_hostname_redirect_cannot_reach_unlisted_internal_address() -> Re
         Err(SsrError::Address)
     ));
     server.await??;
-    let config = oxshelf_core::config::OxShelfConfig::from_pairs([("OXSHELF_ALLOW_INTERNAL_SSR", "true")])?;
+    let config = oxshelf_core::config::OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("OXSHELF_ALLOW_INTERNAL_SSR", "true"),
+    ])?;
     assert!(
         SsrUrlValidator::from_config(&config)
             .validate(&format!("http://{addr}"))

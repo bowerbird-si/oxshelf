@@ -785,7 +785,7 @@ async fn role(f: &Fixture, admin: &UserContext, name: &str, permissions: &[Permi
 }
 
 async fn account(f: &Fixture, admin: &UserContext, name: &str, email: &str, roles: &[u32]) -> Result<User> {
-    let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
     Ok(f.repo
         .clone()
         .with_auth_options(&config)
@@ -1319,7 +1319,7 @@ async fn account_management_preserves_roles_and_revokes_reset_tokens() -> Result
             Err(oxshelf_core::DomainError::Forbidden)
         ));
         assert_eq!(f.repo.user_context(reader.id).await?.role_ids(), [3, 4]);
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         assert!(
             !f.repo
                 .clone()
@@ -1473,7 +1473,7 @@ async fn admin_retries_keep_checkbox_selections_and_registration_none() -> Resul
             .await?
             .status(302);
         assert_eq!(settings.get_integer("registration-role", -1, 0, 1000).await?, 0);
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let registration = repo.register("No Role", "none@example.test", PASSWORD).await?;
         assert!(

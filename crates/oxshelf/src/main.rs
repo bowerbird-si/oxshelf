@@ -35,6 +35,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if command == "serve" {
+        config.validate_server_transport()?;
+    }
     let (database, _) = oxshelf::boot_database(&config).await?;
     if command == "reindex-search" {
         oxshelf_core::search::SearchIndex::backfill(&database).await?;

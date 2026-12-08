@@ -946,6 +946,7 @@ async fn ldap_empty_password_ambiguous_partial_and_starttls_fail_closed() -> Res
         // Plaintext ldap:// with LDAP_START_TLS=false is rejected at config load when AUTH_METHOD=ldap.
         assert!(
             OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
                 ("AUTH_METHOD", "ldap"),
                 ("LDAP_SERVER", "ldap://127.0.0.1:389"),
                 ("LDAP_BASE_DN", "ou=Users,dc=example,dc=test"),
@@ -1212,6 +1213,7 @@ async fn ldap_recursive_groups_cycles_sync_and_debug_dumps() -> Result<()> {
         // Startup warnings include LDAP_DUMP_USER_DETAILS, LDAP_DUMP_USER_GROUPS, LDAP_TLS_INSECURE,
         // SAML2_DUMP_USER_DETAILS, and SAML2 rejectDeprecatedAlgorithm=false.
         let warn_cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("LDAP_DUMP_USER_DETAILS", "true"),
             ("LDAP_DUMP_USER_GROUPS", "true"),
             ("LDAP_TLS_INSECURE", "true"),
@@ -2246,6 +2248,7 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
 
         assert!(
             OxShelfConfig::from_pairs([
+                ("APP_ENV", "testing"),
                 ("AUTH_METHOD", "saml2"),
                 ("SAML2_AUTOLOAD_METADATA", "true"),
                 (
@@ -2372,12 +2375,17 @@ async fn saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff() -> Resu
             r#"{"unknownField":123}"#,
         ] {
             assert!(
-                OxShelfConfig::from_pairs([("SAML2_ONELOGIN_OVERRIDES", bad_override)]).is_err(),
+                OxShelfConfig::from_pairs([
+                    ("APP_ENV", "testing"),
+                    ("SAML2_ONELOGIN_OVERRIDES", bad_override)
+                ])
+                .is_err(),
                 "expected config error for {bad_override}"
             );
         }
         // SHA-1 signatureAlgorithm and unsupported encryption override fail closed at client build.
         let sha1_cfg = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
             ("SAML2_IDP_ENTITYID", IDP_ENTITY_ID),
             ("SAML2_IDP_SSO", IDP_SSO_URL),
             ("SAML2_IDP_x509", IDP_CERT_PEM),

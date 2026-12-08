@@ -103,10 +103,38 @@ pub struct Pending {
     pub expires_at: OffsetDateTime,
 }
 
+/// Server-classified client identity captured at consent time.
+///
+/// ```
+/// use oxshelf_core::mcp::{McpClientVerdict, store::GrantIdentity};
+/// let identity = GrantIdentity {
+///     client_name: "Example agent".into(),
+///     client_host: "agent.example.test".into(),
+///     client_verdict: McpClientVerdict::Unreviewed,
+/// };
+/// assert_eq!(identity.client_host, "agent.example.test");
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, FromRow)]
+pub struct GrantIdentity {
+    /// Verified name or self-asserted display name.
+    pub client_name: String,
+    /// Host of the selected callback or the client metadata document.
+    pub client_host: String,
+    /// Trust classification of the client for the selected callback.
+    #[sqlx(try_from = "String")]
+    pub client_verdict: crate::mcp::McpClientVerdict,
+}
+
 /// Consent and the digest of a freshly generated authorization code.
 pub struct Approval {
     /// OxShelf account that granted consent.
     pub user_id: u32,
+    /// Security epoch recorded in the approving browser session.
+    pub security_epoch: u64,
+    /// Whether that session verified a bound second factor.
+    pub mfa_verified: bool,
+    /// Client identity for this consent, classified using the selected callback.
+    pub identity: GrantIdentity,
     /// Server-assigned analytics family at approval.
     pub family: String,
     /// Authorization code digest.
@@ -152,6 +180,8 @@ pub struct AuthenticatedMcpGrant {
     pub grant: Grant,
     /// Client registration, used for server-derived attribution.
     pub client: Client,
+    /// Consent-time identity, absent for grants created before snapshotting.
+    pub identity: Option<GrantIdentity>,
     /// Effective scopes of this access token, which may be narrower than the grant.
     pub scopes: Vec<String>,
     /// Callback selected during the authorization that issued this token.
@@ -164,6 +194,8 @@ pub struct Connection {
     pub grant: Grant,
     /// The client registration.
     pub client: Client,
+    /// Consent-time identity, absent for grants created before snapshotting.
+    pub identity: Option<GrantIdentity>,
 }
 
 /// A code row, without the stored digest.

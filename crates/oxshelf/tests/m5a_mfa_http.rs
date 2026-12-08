@@ -696,7 +696,7 @@ async fn mfa_verification_limiter_locks_out_on_6th_attempt_and_clears_partial_lo
 async fn mfa_enforced_role_pending_setup_and_live_session_enforcement() -> Result {
     live(|f| async move {
         let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin = repo.user_context(1).await?;
 
@@ -845,7 +845,7 @@ async fn mfa_enforced_role_pending_setup_and_live_session_enforcement() -> Resul
 async fn self_removal_and_admin_reset_with_admin_guard_and_session_invalidation() -> Result {
     live(|f| async move {
         let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin_ctx = repo.user_context(1).await?;
 
@@ -1057,8 +1057,8 @@ async fn missing_app_key_fails_closed_on_mfa_routes_and_triggers_startup_warning
         }
 
         // Startup warning is None with 0 rows, Some(...) when rows exist without APP_KEY, None when APP_KEY set.
-        let cfg_no_key = OxShelfConfig::from_pairs([] as [(&str, &str); 0])?;
-        let cfg_with_key = OxShelfConfig::from_pairs([("APP_KEY", FIXTURE_KEY)])?;
+        let cfg_no_key = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
+        let cfg_with_key = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_KEY", FIXTURE_KEY)])?;
         assert!(startup_mfa_warning(&cfg_no_key, &f.repo).await.is_none());
 
         let key = AppKey::parse(FIXTURE_KEY)?;
@@ -1173,7 +1173,7 @@ async fn admin_mfa_reset_blocks_concurrent_rotating_session_persistence() -> Res
             storage,
         };
 
-        let cfg = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let cfg = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&cfg);
         let admin_ctx = repo.user_context(1).await?;
         let role = repo

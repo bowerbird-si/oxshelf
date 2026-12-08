@@ -213,6 +213,7 @@ pub(super) fn finish_login_outcome_with_confirmation(
                 req.sign_in(Some(&user));
             } else {
                 req.session.user_id = Some(user.id());
+                req.session.security_epoch = user.security_epoch();
                 req.session.fingerprint = user.session_fingerprint(req.session.csrf.as_bytes());
             }
             if let Some(new_fp) = req.session.fingerprint.as_deref() {
@@ -327,7 +328,7 @@ async fn complete_mfa_verification(
     extra_flash: Option<(&str, String)>,
 ) -> Result<Response> {
     let _ = req.session.mfa.mark_verified(user.id(), old_fp.to_owned());
-    let outcome = LoginService::new(&req.app.repo)
+    let outcome = match LoginService::new(&req.app.repo)
         .reattempt_login_for(
             user.id(),
             &mut req.session.mfa,
@@ -335,11 +336,16 @@ async fn complete_mfa_verification(
             now_unix(),
         )
         .await
-        .map_err(|err| match err {
-            AccessError::PendingLoginMismatch => Failure::Status(StatusCode::FORBIDDEN),
-            AccessError::Domain(domain) => Failure::from(domain),
-            _ => Failure::Internal,
-        })?;
+    {
+        Ok(outcome) => outcome,
+        Err(AccessError::PendingLoginMismatch) => {
+            req.session = Session::default();
+            req.sign_in(None);
+            return Ok(req.redirect("/login"));
+        }
+        Err(AccessError::Domain(domain)) => return Err(Failure::from(domain)),
+        Err(_) => return Err(Failure::Internal),
+    };
     req.app
         .mfa_limits
         .lock()

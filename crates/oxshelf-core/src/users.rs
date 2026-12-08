@@ -620,6 +620,13 @@ impl Repository {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        let epoch = self.security_epoch_on(&mut tx, id).await?;
+        let epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
+        crate::settings::SettingsRepo::new(self)
+            .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(epoch))
+            .await?;
         self.mcp_oauth()
             .revoke_all_for_user_on(&mut tx, id, time::OffsetDateTime::now_utc())
             .await?;
@@ -635,6 +642,22 @@ impl Repository {
         event.related_item = Some(crate::webhooks::user_snapshot(self, &mut tx, id).await?);
         self.commit_with_activities(tx, [&event]).await?;
         Ok(user)
+    }
+
+    // Callers hold the account row lock for the lifetime of the transaction.
+    pub(crate) async fn security_epoch_on(&self, db: &mut MySqlConnection, id: u32) -> sqlx::Result<u64> {
+        let settings = self.prefix.table("settings");
+        let value: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {settings} WHERE setting_key=? FOR UPDATE"
+        )))
+        .bind(security_epoch_key(id))
+        .fetch_optional(db)
+        .await?;
+        value.map_or(Ok(0), |value| {
+            value
+                .parse()
+                .map_err(|_| sqlx::Error::Protocol("invalid security epoch".into()))
+        })
     }
 
     pub(crate) async fn lock_account(&self, db: &mut MySqlConnection, id: u32) -> DomainResult<User> {
@@ -851,4 +874,8 @@ impl Repository {
         .fetch_all(&self.pool)
         .await?)
     }
+}
+
+fn security_epoch_key(id: u32) -> String {
+    format!("user:{id}:security_epoch")
 }

@@ -21,6 +21,7 @@ fn ready_and_skipped_modules_are_informational_and_active_theme_needs_no_db() ->
     let result = command()
         .current_dir(dir.path())
         .env("APP_THEME", "example")
+        .env("APP_ENV", "testing")
         .args(["theme-migrate", "--preflight"])
         .output()?;
     let output = String::from_utf8(result.stdout)?;

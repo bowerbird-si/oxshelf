@@ -527,8 +527,9 @@ mod tests {
     #[test]
     fn local_date_crosses_midnight_in_the_configured_zone() -> Result<(), Box<dyn std::error::Error>> {
         let instant: Timestamp = "2024-02-28T12:00:00Z".parse()?;
-        let east = OxShelfConfig::from_pairs([("APP_TIMEZONE", "Pacific/Kiritimati")])?;
-        let west = OxShelfConfig::from_pairs([("APP_TIMEZONE", "Pacific/Niue")])?;
+        let east =
+            OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_TIMEZONE", "Pacific/Kiritimati")])?;
+        let west = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_TIMEZONE", "Pacific/Niue")])?;
         assert_eq!(local_date(instant, east.app_timezone()).to_string(), "2024-02-29");
         assert_eq!(local_date(instant, west.app_timezone()).to_string(), "2024-02-28");
         Ok(())

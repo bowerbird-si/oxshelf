@@ -5,6 +5,7 @@ use crate::schema::TablePrefix;
 const PERMISSION: &str = "2026_12_08_000001_add_access_mcp_permission";
 const OAUTH: &str = "2026_12_08_000002_create_mcp_oauth_tables";
 const TOKEN_SCOPES: &str = "2026_12_08_000004_add_mcp_token_scopes";
+const GRANT_IDENTITIES: &str = "2026_12_08_000004_create_mcp_grant_identities_table";
 const ATTRIBUTION: &str = "2026_12_08_000003_create_mcp_attribution_tables";
 
 pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> sqlx::Result<()> {
@@ -51,7 +52,11 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         "utf8mb4_0900_bin"
     };
     // DDL auto-commits. A failed/interrupted batch can restart at the first missing table.
-    for (name, ddl) in [(OAUTH, OAUTH_DDL), (ATTRIBUTION, ATTRIBUTION_DDL)] {
+    for (name, ddl) in [
+        (OAUTH, OAUTH_DDL),
+        (ATTRIBUTION, ATTRIBUTION_DDL),
+        (GRANT_IDENTITIES, GRANT_IDENTITIES_DDL),
+    ] {
         if applied.iter().any(|applied| applied == name) {
             continue;
         }
@@ -170,3 +175,13 @@ const ATTRIBUTION_DDL: &[&str] = &[
             REFERENCES `__P__mcp_grants` (id) ON DELETE SET NULL
     )",
 ];
+
+const GRANT_IDENTITIES_DDL: &[&str] = &["`__P__mcp_grant_identities` (
+    grant_id CHAR(26) PRIMARY KEY,
+    client_name VARCHAR(120) NOT NULL,
+    client_host VARCHAR(255) NOT NULL DEFAULT '',
+    client_verdict VARCHAR(24) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT `__P__mcp_gid_fk` FOREIGN KEY (grant_id)
+        REFERENCES `__P__mcp_grants` (id) ON DELETE CASCADE
+)"];
