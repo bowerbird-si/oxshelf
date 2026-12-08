@@ -44,6 +44,20 @@ Collection endpoints return `{"data": [...], "total": <filtered_count>}` and acc
 - `sort` — `field`, `+field`, or `-field` validated against the endpoint's allowlisted fields (unknown fields fall back to the first allowed field while keeping `-` descending direction).
 - `filter[field:op]=value` — supports all 7 BookStack operators: `eq` (default if omitted or unknown), `ne`, `gt`, `lt`, `gte`, `lte`, and `like`. Unknown fields are ignored and every value is bound as a SQL parameter on top of `PermissionApplicator` visibility queries.
 
+Create a page and query filtered collections with an API token:
+
+```sh
+# Filter books updated after a date, sorted newest first
+curl -fsS -H "Authorization: Token <token-id>:<token-secret>" \
+  "https://wiki.example.test/api/books?filter[updated_at:gte]=2026-01-01&sort=-updated_at&count=25"
+
+# Create a page inside book 7
+curl -fsS -X POST -H "Authorization: Token <token-id>:<token-secret>" \
+  -H "Content-Type: application/json" \
+  "https://wiki.example.test/api/pages" \
+  -d '{"book_id": 7, "name": "Architecture", "html": "<p>Overview</p>"}'
+```
+
 ### Endpoint groups
 
 - **Content and collaboration:** `/api/shelves`, `/api/books`, `/api/chapters`, `/api/pages`, `/api/attachments`, `/api/image-gallery` (plus `/url/data` and `/{id}/data`), `/api/comments`.
@@ -106,6 +120,35 @@ To prevent an autonomous agent from overwriting edits made by humans or other cl
 - Inside the domain write lock, OxShelf checks `page.revision_count == expected_revision_count`.
 - On mismatch, OxShelf aborts the write without modifying the page and returns a conflict result carrying the live `current_revision_count` and `updated_at` so the client can re-read and reconcile before retrying.
 
+Example JSON-RPC 2.0 `tools/call` request (send `Accept: application/json, text/event-stream` and `Authorization: Bearer <access-token>`):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "update_page",
+    "arguments": {
+      "id": 42,
+      "expected_revision_count": 3,
+      "html": "<p>Updated text.</p>",
+      "summary": "Fix link"
+    }
+  }
+}
+```
+
+When `revision_count` has advanced before the write acquires the lock, `result.structuredContent` returns:
+
+```json
+{
+  "error": "revision_conflict",
+  "current_revision_count": 4,
+  "updated_at": "2026-12-07T14:30:00Z"
+}
+```
+
 ### Client and user attribution
 
 Every MCP mutation records the authenticated user as the BookStack author while storing server-derived OAuth client metadata in `{prefix}mcp_revision_attributions` and `{prefix}mcp_activity_attributions`:
@@ -114,3 +157,9 @@ Every MCP mutation records the authenticated user as the BookStack author while 
 - Clients are classified as `Verified`, `LocalProgram`, `Unreviewed`, or `Lookalike` (detecting Unicode confusables impersonating `"OxShelf"`, `"BookStack"`, `APP_NAME`, or known clients) on both the browser approval page and attribution records.
 - Foreign keys to grants use `ON DELETE SET NULL`, so historical attribution survives token revocation and grant pruning.
 - Users can inspect and revoke connected MCP apps at `<mount>/my-account/auth`; revoking via `POST <mount>/oauth/revoke` or resetting a user's MFA via web or `bookstack:reset-mfa` revokes active grants immediately.
+
+## Next steps
+
+- Copy complete OAuth 2.1 MCP and REST API `curl` recipes from the [Cookbook](cookbook.md).
+- Configure MCP token TTLs, rate limits, and `MCP_ALLOWED_ORIGINS` in [Configuration](configuration.md).
+- Review OAuth 2.1 and REST API trust boundaries in [Security](security.md).

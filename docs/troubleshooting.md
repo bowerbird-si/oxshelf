@@ -2,6 +2,21 @@
 
 Diagnose and fix real OxShelf startup errors, database and collation mismatches, MFA and SSO warnings, storage checks, OTLP issues, and theme blockers.
 
+## Quick error reference
+
+| Error or symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `ConfigError::Invalid("APP_URL")` / `APP_URL mount path` | Missing scheme, credentials, query, fragment, `//`, or `.`/`..` in `APP_URL` | Set a clean canonical `https://host[/subpath]` |
+| `ConfigError::Invalid("APP_URL (MCP requires HTTPS)")` | `APP_ENV` defaults to `production` and `MCP_ENABLED=true` requires HTTPS | Set `APP_ENV=local` locally, `https://` in production, or `MCP_ENABLED=false` |
+| `ConfigError::DatabaseDriver` | `DB_CONNECTION` is `pgsql`, `sqlite`, or unsupported | Use MySQL 8.0+ (`mysql`) or MariaDB 10.6+ (`mariadb`) |
+| `MigrationError::Incompatible` | DB engine version, binary collation, prefix, or v26.09.3 ledger mismatch | Run `oxshelf oxshelf:migrate-from-bookstack --dry-run --json` |
+| `MigrationError::Locked` | Another process holds the 15 s MySQL migration advisory lock | Run `oxshelf migrate` once before starting replicas |
+| `ConfigError::Invalid("LDAP_START_TLS")` | Unencrypted `ldap://` (`false`) or `StartTLS` on `ldaps://` (`true`) | Leave `LDAP_START_TLS` unset (or `true` for `ldap://`, `false` for `ldaps://`) |
+| `mfa_values` warning / `unreadable_rows > 0` | `APP_KEY` missing or differs from BookStack's `APP_KEY` | Copy BookStack's exact `APP_KEY`, or reset affected users with `bookstack:reset-mfa` |
+| `ApiAuthError::CookieGetOnly` (`403`) | Session cookie sent alongside `Authorization: Token` on a non-`GET` `/api/*` call | Drop session cookies from API token requests |
+| `theme-migrate --preflight` exits `1` | `.blade.php`, `functions.php`, PHP lang files, symlinks, or invalid manifest | Convert views to `.blade.html`, JSON catalogs, and `oxshelf-theme.json` |
+| `oxshelf --healthcheck` exits `1` | Non-loopback `OXSHELF_LISTEN`, server down, or `/status` check failed | Bind `127.0.0.1` or `0.0.0.0`, match `OXSHELF_DATA_DIR`, and inspect `<mount>/status` |
+
 ## `ConfigError::Invalid("APP_URL")` or `APP_URL mount path`
 
 - **Symptom:** Startup aborts with `invalid APP_URL` or `invalid APP_URL mount path`.
@@ -95,3 +110,9 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 - **Symptom:** A webhook shows an error in `webhooks.last_error` or `bookstack:refresh-avatar` fails to reach a private/intranet host.
 - **Cause:** `SsrUrlValidator` blocks private, loopback, link-local, and CGNAT IP addresses by default even when `ALLOWED_SSR_HOSTS=*`.
 - **Fix:** Add an explicit non-wildcard host or IP entry to `ALLOWED_SSR_HOSTS` (or opt in explicitly with `OXSHELF_ALLOW_INTERNAL_SSR=true` if your threat model permits internal server-side requests).
+
+## Next steps
+
+- Look up every environment variable rule in [Configuration](configuration.md).
+- Copy working SSO, S3, MCP, and theme setups from the [Cookbook](cookbook.md).
+- Review the full BookStack cutover runbook in [Migrating from PHP](migrating-from-php.md).

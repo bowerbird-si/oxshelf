@@ -8,6 +8,27 @@ Startup-validated boolean settings accept `true`, `(true)`, or `1` to enable a f
 
 ## Core application and URL mount
 
+A typical production core and verified MySQL/MariaDB TLS configuration:
+
+```dotenv
+APP_ENV=production
+APP_URL=https://wiki.example.test/kb
+APP_KEY=base64:<32-byte-base64-key>
+APP_TIMEZONE=UTC
+
+OXSHELF_LISTEN=127.0.0.1:8080
+SESSION_SECURE_COOKIE=true
+
+DB_CONNECTION=mysql
+DB_HOST=db.internal
+DB_PORT=3306
+DB_DATABASE=oxshelf
+DB_USERNAME=oxshelf
+DB_PASSWORD=<db-password>
+DB_SSL_MODE=verify_identity
+DB_SSL_CA=/srv/oxshelf/db-ca.pem
+```
+
 | Key | Default | Notes |
 | --- | --- | --- |
 | `APP_ENV` | `production` | Unset or blank defaults to `production`. Non-`local`/non-`testing` environments enforce HTTPS for `APP_URL` when `MCP_ENABLED=true`. `demo` enables demo restrictions on admin API endpoints. |
@@ -81,6 +102,18 @@ Startup-validated boolean settings accept `true`, `(true)`, or `1` to enable a f
 
 OxShelf accepts both BookStack's legacy key names and Laravel's newer names. No transport connects at boot.
 
+```dotenv
+MAIL_MAILER=smtp
+MAIL_HOST=smtp.example.test
+MAIL_PORT=587
+MAIL_ENCRYPTION=starttls
+MAIL_USERNAME=oxshelf-mailer
+MAIL_PASSWORD=<smtp-password>
+MAIL_FROM_NAME="OxShelf Wiki"
+```
+
+Set `MAIL_FROM_ADDRESS` to your verified sender mailbox (for local development without an SMTP relay, set `MAIL_MAILER=log`).
+
 | Key | Default | Notes |
 | --- | --- | --- |
 | `MAIL_MAILER` / `MAIL_DRIVER` | `smtp` | Supported transports: `smtp`, `sendmail`, `array`, `log`. `MAIL_MAILER` takes precedence over `MAIL_DRIVER`. |
@@ -129,6 +162,8 @@ OxShelf accepts both BookStack's legacy key names and Laravel's newer names. No 
 | `APP_THEME` | unset | Single directory segment matching `[A-Za-z0-9_-]+` under `<OXSHELF_DATA_DIR>/themes/<APP_THEME>/`. Path separators or `..` fail with `ConfigError::Invalid("APP_THEME")`. |
 
 ## Authentication, MFA, and enterprise SSO
+
+OxShelf wires MFA and enterprise SSO through the companion crates [laravel-rust-google2fa](https://oss.bowerbird.si/google2fa/), [laravel-rust-oidc](https://oss.bowerbird.si/oidc/), [laravel-rust-socialite-providers](https://oss.bowerbird.si/socialite-providers/), [laravel-rust-ldap](https://oss.bowerbird.si/ldap/), and [laravel-rust-saml2](https://oss.bowerbird.si/saml2/). See the [Cookbook](cookbook.md) for complete copy-paste OIDC, LDAPv3, and SAML 2.0 `.env` blocks.
 
 | Key | Default | Notes |
 | --- | --- | --- |

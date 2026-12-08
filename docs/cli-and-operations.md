@@ -134,7 +134,7 @@ server {
 
 **Complete unit file (`/etc/systemd/system/oxshelf.service`):**
 
-```systemd
+```ini
 [Unit]
 Description=OxShelf knowledge base
 After=network-online.target mariadb.service mysql.service
