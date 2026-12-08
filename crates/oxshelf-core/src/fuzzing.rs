@@ -11,7 +11,6 @@ use std::{
 };
 
 use sqlx::{MySql, QueryBuilder};
-use url::Url;
 
 use crate::{
     access::{
@@ -495,9 +494,14 @@ pub fn url_mount_confinement(data: &[u8]) {
         let mount = config.mount_path();
         let login_location = format!("{mount}/login");
         assert!(!login_location.starts_with("//"));
-        if let Ok(resolved) = Url::parse(config.app_url().as_str()).and_then(|u| u.join(&login_location)) {
-            assert_eq!(resolved.origin(), config.app_url().origin());
-        }
+        let resolved = match config.app_url().join(&login_location) {
+            Ok(resolved) => resolved,
+            Err(error) => panic!(
+                "accepted APP_URL {} failed to join login redirect {login_location}: {error}",
+                config.app_url()
+            ),
+        };
+        assert_eq!(resolved.origin(), config.app_url().origin());
         if let Ok(built) = config.url(&segments) {
             assert!(relative_mount_path(mount, built.path()).is_some());
         }

@@ -299,8 +299,8 @@ impl OxShelfConfig {
         } else {
             None
         };
-        let mut app_url = Url::parse(get("APP_URL").unwrap_or("http://localhost"))
-            .map_err(|_| ConfigError::Invalid("APP_URL"))?;
+        let raw_app_url = get("APP_URL").unwrap_or("http://localhost");
+        let mut app_url = Url::parse(raw_app_url).map_err(|_| ConfigError::Invalid("APP_URL"))?;
         if !matches!(app_url.scheme(), "http" | "https")
             || app_url.host_str().is_none()
             || !app_url.username().is_empty()
@@ -309,6 +309,26 @@ impl OxShelfConfig {
             || app_url.fragment().is_some()
         {
             return Err(ConfigError::Invalid("APP_URL"));
+        }
+        if let Some(after_scheme) = raw_app_url
+            .trim()
+            .find("://")
+            .map(|idx| &raw_app_url.trim()[idx + 3..])
+            && let Some(slash) = after_scheme.find(['/', '\\'])
+        {
+            let raw_path = &after_scheme[slash..];
+            // Inspect the unnormalized path before Url::parse collapses dot segments,
+            // percent-encoded dots, backslashes, or repeated slashes.
+            if raw_path.contains(['%', '\\', '?', '#'])
+                || raw_path.contains("//")
+                || raw_path
+                    .trim_end_matches('/')
+                    .split('/')
+                    .skip(1)
+                    .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+            {
+                return Err(ConfigError::Invalid("APP_URL mount path"));
+            }
         }
         let mcp = crate::mcp::McpConfig::parse(get)?;
         mcp.validate_https(app_url.as_str(), get("APP_ENV").unwrap_or("production"))?;
@@ -1687,6 +1707,15 @@ mod m5_tests {
             "https://wiki.example.test//",
             "https://wiki.example.test/wiki//sub",
             "https://wiki.example.test/wiki//",
+            "https://wiki.example.test/team/../docs",
+            "https://wiki.example.test/./docs",
+            "https://wiki.example.test/..",
+            "https://wiki.example.test/docs/.",
+            "https://wiki.example.test/%2e%2e/docs",
+            "https://wiki.example.test/%2e/docs",
+            "https://wiki.example.test/%2E%2E/docs",
+            "https://wiki.example.test/docs/%2e",
+            "https://wiki.example.test/team\\..\\docs",
         ] {
             assert!(
                 matches!(
