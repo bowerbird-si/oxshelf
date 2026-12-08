@@ -3,7 +3,7 @@
 
 tagline = "A self-hosted knowledge base and wiki compatible with BookStack v26.09.3."
 lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust. It opens existing MySQL 8.0+ or MariaDB 10.6+ BookStack databases, embeds all frontend assets, templates, icons, and 53 locales in a single executable, and adds an OAuth 2.1 MCP server and OpenTelemetry tracing."
-install = "cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf"
+install = "cargo install --locked oxshelf"
 
 [[feature]]
 title = "Keep existing BookStack data"
@@ -30,15 +30,14 @@ title = "Single binary and OpenTelemetry"
 text = "Embeds views, icons, locales, and JS/CSS bundles in one executable, ships all 16 bookstack:* commands plus oxshelf:migrate-from-bookstack, and exports OTLP/HTTP traces when configured."
 
 [[example]]
-title = "Boot a local wiki from source"
-text = "Clone the repository, configure a local .env for MySQL 8.0+ or MariaDB 10.6+, initialize the schema, create an administrator, and start the HTTP server."
+title = "Boot a local wiki"
+text = "Install the single binary, configure a local .env for MySQL 8.0+ or MariaDB 10.6+, initialize the schema, create an administrator, and start the HTTP server."
 lang = "sh"
 code = """
-git clone https://github.com/bowerbird-si/oxshelf.git
-cd oxshelf
-cargo run --locked -p oxshelf -- migrate
-cargo run --locked -p oxshelf -- bookstack:create-admin
-cargo run --locked -p oxshelf -- serve
+cargo install --locked oxshelf
+oxshelf migrate
+oxshelf bookstack:create-admin
+oxshelf serve
 """
 
 [[example]]

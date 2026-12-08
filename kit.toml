@@ -11,7 +11,7 @@ slug = "oxshelf"
 language = "rust"
 kind = "app-port"
 description = "Rust port of github.com/BookStackApp/BookStack: self-hosted knowledge base and wiki built on Laravel for Rust. Community package, not affiliated with Laravel."
-status = "pre-release"          # pre-release until the first release, then alpha | beta | stable
+status = "alpha"                # pre-release until the first release, then alpha | beta | stable
 laravel = true
 maintenance = "active"          # active | maintenance | unmaintained
 security_sensitive = true
@@ -25,7 +25,7 @@ image = true
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [readme]
-listed = false                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
+listed = true                   # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
 scorecard_badge = false         # true once an OpenSSF Scorecard report is published
 
 [[readme.related]]

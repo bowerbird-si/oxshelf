@@ -1,27 +1,17 @@
 # oxshelf
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/oxshelf/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/oxshelf/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/oxshelf/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2035%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT AND Apache-2.0 AND BSD-2-Clause AND ISC](https://img.shields.io/badge/licence-MIT%20AND%20Apache--2.0%20AND%20BSD--2--Clause%20AND%20ISC-blue?style=flat)](#status-and-licence)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/oxshelf/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/oxshelf/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/oxshelf?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/oxshelf) [![docs.rs](https://img.shields.io/docsrs/oxshelf?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/oxshelf) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2035%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT AND Apache-2.0 AND BSD-2-Clause AND ISC](https://img.shields.io/badge/licence-MIT%20AND%20Apache--2.0%20AND%20BSD--2--Clause%20AND%20ISC-blue?style=flat)](#status-and-licence)
 <!-- /kit:badges -->
 
 Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackApp/BookStack): self-hosted knowledge base and wiki built on Laravel for Rust.
 
-**Status:** in development, not released yet.
-
 ## Install
-
-OxShelf is currently **pre-release** (`v0.1.0` has not been published yet). Install from Git source until `v0.1.0` ships:
-
-```sh
-cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf
-```
-
-Once `v0.1.0` is published, the generated release channels below will be available:
 
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:<version>`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.1.0`.
 <!-- /kit:install -->
 
 ## Quick start

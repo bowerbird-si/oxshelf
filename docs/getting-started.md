@@ -1,6 +1,6 @@
 # Getting started
 
-Install OxShelf from Git, configure a MySQL 8.0+ or MariaDB 10.6+ database, create an administrator account, and start serving your wiki.
+Install OxShelf, configure a MySQL 8.0+ or MariaDB 10.6+ database, create an administrator account, and start serving your wiki.
 
 ## Prerequisites
 
@@ -10,19 +10,22 @@ Install OxShelf from Git, configure a MySQL 8.0+ or MariaDB 10.6+ database, crea
 
 ## Install
 
-Install the single binary directly from Git:
+Install the single binary from crates.io:
 
 ```sh
-cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf
+cargo install --locked oxshelf
 ```
 
-Or clone the repository to run commands from a source checkout:
+Or use one of the prebuilt distribution channels:
 
-```sh
-git clone https://github.com/bowerbird-si/oxshelf.git
-cd oxshelf
-cargo build --locked --release -p oxshelf --bin oxshelf
-```
+- **Prebuilt Linux archives (`x86_64` and `aarch64`):** Download a verified tarball from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases) and extract the `oxshelf` binary.
+- **OCI container image:** Pull `ghcr.io/bowerbird-si/oxshelf:0.1.0` (see [Container deployment with `/data` volume](cli-and-operations.md#container-deployment-with-data-volume)).
+- **From source:**
+  ```sh
+  git clone https://github.com/bowerbird-si/oxshelf.git
+  cd oxshelf
+  cargo build --locked --release -p oxshelf --bin oxshelf
+  ```
 
 ## Create a minimal `.env`
 
