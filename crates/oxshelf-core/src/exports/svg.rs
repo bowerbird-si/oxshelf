@@ -172,18 +172,65 @@ fn passive_paint(value: &str) -> bool {
     if let Some(id) = v.strip_prefix("url(").and_then(|v| v.strip_suffix(')')) {
         return local_id(id);
     }
-    // Color keywords and functional color notation, not CSS escapes or URL functions.
-    if v.starts_with("rgb(") || v.starts_with("rgba(") || v.starts_with("hsl(") || v.starts_with("hsla(") {
-        return v.split_once('(').is_some_and(|(_, tail)| {
-            tail.strip_suffix(')').is_some_and(|nums| {
-                !nums.is_empty()
-                    && nums
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b" ,.%+-/".contains(&b))
-            })
-        });
+    if let Some(hex) = v.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
-    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"#-".contains(&b))
+    // Color keywords and functional color notation, not CSS escapes or URL functions.
+    if let Some((func, tail)) = v.split_once('(') {
+        if !matches!(func, "rgb" | "rgba" | "hsl" | "hsla") {
+            return false;
+        }
+        return tail.strip_suffix(')').is_some_and(valid_color_args);
+    }
+    !v.is_empty() && v.as_bytes()[0].is_ascii_alphabetic() && v.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn valid_color_args(args: &str) -> bool {
+    let parts: Vec<&str> = args.split('/').collect();
+    if parts.len() > 2 {
+        return false;
+    }
+    let mut count = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        let mut tokens = 0usize;
+        for token in part.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+            if token.is_empty() {
+                continue;
+            }
+            if !valid_color_component(token) {
+                return false;
+            }
+            tokens += 1;
+        }
+        if idx == 0 && !(3..=4).contains(&tokens) {
+            return false;
+        }
+        if idx == 1 && (tokens != 1 || count != 3) {
+            return false;
+        }
+        count += tokens;
+    }
+    (3..=4).contains(&count)
+}
+
+fn valid_color_component(token: &str) -> bool {
+    let token = token
+        .strip_prefix('+')
+        .or_else(|| token.strip_prefix('-'))
+        .unwrap_or(token);
+    let token = token.strip_suffix('%').unwrap_or(token);
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in token.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+        } else {
+            return false;
+        }
+    }
+    digits > 0 && dots <= 1
 }
 
 #[cfg(test)]
@@ -209,12 +256,17 @@ mod tests {
 
     #[test]
     fn keeps_geometry_without_active_or_external_content() -> Result<(), Box<dyn std::error::Error>> {
-        let xml = br##"<svg xmlns="http://www.w3.org/2000/svg" onload="bad()"><script>bad()</script><rect width="8" fill="url(https://remote.invalid/a)"/><use href="file:///tmp/a"/><path d="M0 0L8 8" stroke="#000"/></svg>"##;
+        let xml = br##"<svg xmlns="http://www.w3.org/2000/svg" onload="bad()"><script>bad()</script><rect width="8" fill="url(https://remote.invalid/a)"/><use href="file:///tmp/a"/><path d="M0 0L8 8" stroke="#000"/><rect fill="#" stroke="rgb( )" mask="hsl(,)"/><rect fill="rgb(10, 20, 30)" stroke="rgba(10, 20, 30, 0.5)"/></svg>"##;
         let clean = String::from_utf8(sanitize(xml).ok_or("SVG missing")?)?;
         assert!(clean.contains("M0 0L8 8"));
         assert!(!clean.contains("remote.invalid"));
         assert!(!clean.contains("file:"));
         assert!(!clean.contains("bad()"));
+        assert!(!clean.contains("fill=\"#\""));
+        assert!(!clean.contains("rgb( )"));
+        assert!(!clean.contains("hsl(,)"));
+        assert!(clean.contains("fill=\"rgb(10, 20, 30)\""));
+        assert!(clean.contains("stroke=\"rgba(10, 20, 30, 0.5)\""));
         assert!(sanitize(br#"<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///tmp/a">]><svg>&x;</svg>"#).is_none());
         Ok(())
     }

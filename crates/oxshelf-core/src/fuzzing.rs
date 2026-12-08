@@ -650,20 +650,58 @@ fn is_valid_svg_passive_paint(value: &str) -> bool {
     {
         return is_valid_svg_local_fragment(inner);
     }
-    if let Some((_, rest)) = trimmed.split_once('(') {
-        let prefix = &trimmed[..trimmed.len() - rest.len() - 1];
-        if matches!(prefix, "rgb" | "rgba" | "hsl" | "hsla") {
-            return rest.strip_suffix(')').is_some_and(|nums| {
-                !nums.is_empty()
-                    && nums
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b" ,.%+-/".contains(&b))
-            });
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some((prefix, rest)) = trimmed.split_once('(') {
+        if !matches!(prefix, "rgb" | "rgba" | "hsl" | "hsla") {
+            return false;
         }
-        return false;
+        return rest.strip_suffix(')').is_some_and(|args| {
+            let parts: Vec<&str> = args.split('/').collect();
+            if parts.len() > 2 {
+                return false;
+            }
+            let mut count = 0usize;
+            for (idx, part) in parts.iter().enumerate() {
+                let mut tokens = 0usize;
+                for token in part.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+                    if token.is_empty() {
+                        continue;
+                    }
+                    let token = token
+                        .strip_prefix('+')
+                        .or_else(|| token.strip_prefix('-'))
+                        .unwrap_or(token);
+                    let token = token.strip_suffix('%').unwrap_or(token);
+                    let mut dots = 0usize;
+                    let mut digits = 0usize;
+                    for b in token.bytes() {
+                        if b.is_ascii_digit() {
+                            digits += 1;
+                        } else if b == b'.' {
+                            dots += 1;
+                        } else {
+                            return false;
+                        }
+                    }
+                    if digits == 0 || dots > 1 {
+                        return false;
+                    }
+                    tokens += 1;
+                }
+                if idx == 0 && !(3..=4).contains(&tokens) {
+                    return false;
+                }
+                if idx == 1 && (tokens != 1 || count != 3) {
+                    return false;
+                }
+                count += tokens;
+            }
+            (3..=4).contains(&count)
+        });
     }
     !trimmed.is_empty()
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"#-".contains(&b))
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
 }
