@@ -34,7 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         collect(&root, entry, &mut files)?;
     }
     files.sort_unstable();
-    let out = PathBuf::from(env::var("OUT_DIR")?).join("runtime-assets.bin.gz");
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let manifest = files.join("\n") + "\n";
+    fs::write(out_dir.join("runtime-assets-manifest.txt"), manifest)?;
+    let out = out_dir.join("runtime-assets.bin.gz");
     let mut archive = GzBuilder::new()
         .mtime(0)
         .operating_system(3)

@@ -8,6 +8,7 @@ use std::{
 use tempfile::{Builder, TempDir};
 
 const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime-assets.bin.gz"));
+const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/runtime-assets-manifest.txt"));
 const MAGIC: &[u8; 9] = b"OXASSETS\x01";
 const MAX_ENTRIES: u32 = 4096;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -25,26 +26,12 @@ pub struct RuntimeAssets {
     _staging: Option<TempDir>,
 }
 
-const REQUIRED_DISK_ASSETS: &[&str] = &[
-    "resources/views/layouts/base.blade.html",
-    "resources/icons/book.svg",
-    "resources/licenses/lexical.txt",
-    "resources/licenses/bookstack-dist-js.txt",
-    "resources/licenses/material-icons.txt",
-    "lang/en/editor.json",
-    "lang/en/settings.json",
-    "public/dist/app.js",
-    "public/dist/styles.css",
-    "public/dist/export-styles.css",
-    "public/libs/tinymce/tinymce.min.js",
-    "public/libs/tinymce/license.txt",
-];
-
 impl RuntimeAssets {
     /// Uses a complete on-disk asset tree, or stages the embedded assets until the last handle drops.
     pub fn resolve(data_root: &Path) -> io::Result<Arc<Self>> {
-        if REQUIRED_DISK_ASSETS
-            .iter()
+        if MANIFEST
+            .lines()
+            .filter(|path| !path.is_empty())
             .all(|path| data_root.join(path).is_file())
         {
             return Ok(Arc::new(Self {
@@ -212,13 +199,26 @@ mod tests {
     #[test]
     fn incomplete_disk_tree_falls_back_to_embedded_bundle() -> io::Result<()> {
         let data = tempfile::tempdir()?;
-        for path in ["resources/views", "resources/icons", "lang/en", "public/dist"] {
-            fs::create_dir_all(data.path().join(path))?;
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in MANIFEST.lines().filter(|path| !path.is_empty()) {
+            if rel == "resources/views/auth/login.blade.html" {
+                continue;
+            }
+            let dest = data.path().join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(crate_root.join(rel), &dest)?;
         }
-        // Missing required files such as `lang/en/editor.json` must not suppress the fallback.
+        // Missing even a single bundled view must fall back to the embedded assets.
         let assets = RuntimeAssets::resolve(data.path())?;
         assert_ne!(assets.root(), data.path());
-        assert!(assets.root().join("lang/en/editor.json").is_file());
+        assert!(
+            assets
+                .root()
+                .join("resources/views/auth/login.blade.html")
+                .is_file()
+        );
         assert!(!assets.root().join("public/uploads").exists());
         Ok(())
     }
@@ -229,12 +229,12 @@ mod tests {
         let assets = RuntimeAssets::resolve(crate_root)?;
         assert_eq!(assets.root(), crate_root);
         let override_dir = tempfile::tempdir()?;
-        for rel in REQUIRED_DISK_ASSETS {
+        for rel in MANIFEST.lines().filter(|path| !path.is_empty()) {
             let dest = override_dir.path().join(rel);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&dest, b"override")?;
+            fs::copy(crate_root.join(rel), &dest)?;
         }
         let override_assets = RuntimeAssets::resolve(override_dir.path())?;
         assert_eq!(override_assets.root(), override_dir.path());

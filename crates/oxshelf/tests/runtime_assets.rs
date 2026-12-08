@@ -88,11 +88,13 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
 #[tokio::test]
 async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Partial tree with directories present but missing `lang/en/editor.json` must fall back.
+    // Disk tree missing only one bundled view (`auth/login.blade.html`) must fall back.
     let partial = tempfile::tempdir()?;
-    for dir in ["resources/views", "resources/icons", "lang/en", "public/dist"] {
-        std::fs::create_dir_all(partial.path().join(dir))?;
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in ["lang", "resources", "public"] {
+        copy_dir_all(crate_root.join(dir), partial.path().join(dir))?;
     }
+    std::fs::remove_file(partial.path().join("resources/views/auth/login.blade.html"))?;
     let pairs = [
         ("APP_URL", "https://localhost/wiki"),
         ("CACHE_DRIVER", "array"),
@@ -101,6 +103,10 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
     let config = OxShelfConfig::from_pairs(pairs)?;
     let services = Services::load(&config, partial.path())?;
     assert_ne!(services.assets.root(), partial.path());
+    assert!(
+        ViewEngine::new(services.assets.root(), None)?.has_view("auth.login")?,
+        "fallback assets must supply missing auth.login template"
+    );
     let pool = MySqlPoolOptions::new().connect_lazy("mysql://unused@127.0.0.1:1/unused")?;
     let repo = Repository::new(pool, config.table_prefix().clone());
     let app = WebApp::new(config, repo, services, partial.path())?;
@@ -111,18 +117,9 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
 
     // Complete disk tree is used directly without extraction and serves overridden assets.
     let complete = tempfile::tempdir()?;
-    copy_dir_all(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lang"),
-        complete.path().join("lang"),
-    )?;
-    copy_dir_all(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
-        complete.path().join("resources"),
-    )?;
-    copy_dir_all(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("public"),
-        complete.path().join("public"),
-    )?;
+    for dir in ["lang", "resources", "public"] {
+        copy_dir_all(crate_root.join(dir), complete.path().join(dir))?;
+    }
     let custom_js = b"/* disk-override-marker */";
     std::fs::write(complete.path().join("public/dist/app.js"), custom_js)?;
     let config = OxShelfConfig::from_pairs(pairs)?;
