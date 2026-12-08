@@ -117,12 +117,20 @@ impl OtelConfig {
             }
         }
         let key = "OTEL_RESOURCE_ATTRIBUTES";
-        let resource_attributes = pairs(get(key), key)
+        let resource_attributes: BTreeMap<String, String> = pairs(get(key), key)
             .map(|pair| pair.map(|(name, value)| (name.to_owned(), value)))
             .collect::<Result<_, ConfigError>>()?;
         let service_name = get("OTEL_SERVICE_NAME")
-            .filter(|name| !name.trim().is_empty())
-            .or_else(|| get("APP_NAME").filter(|name| !name.trim().is_empty()))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                resource_attributes
+                    .get("service.name")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+            })
+            .or_else(|| get("APP_NAME").map(str::trim).filter(|name| !name.is_empty()))
             .unwrap_or("oxshelf")
             .to_owned();
         let sampler = match get("OTEL_TRACES_SAMPLER")
@@ -216,6 +224,20 @@ mod tests {
         assert_eq!(config.otel().service_name, "oxshelf");
         assert_eq!(config.otel().sampler, OtelSampler::ParentBasedAlwaysOn);
         assert_eq!(config.otel().sampler_ratio, 1.0);
+        let from_resource = configured([
+            ("APP_NAME", "App Wiki"),
+            (
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service.name=wiki-prod,deployment.environment.name=prod",
+            ),
+        ])?;
+        assert_eq!(from_resource.otel().service_name, "wiki-prod");
+        let explicit_wins = configured([
+            ("APP_NAME", "App Wiki"),
+            ("OTEL_RESOURCE_ATTRIBUTES", "service.name=wiki-prod"),
+            ("OTEL_SERVICE_NAME", "explicit-wiki"),
+        ])?;
+        assert_eq!(explicit_wins.otel().service_name, "explicit-wiki");
         for (key, value) in [("OTEL_SDK_DISABLED", "true"), ("OTEL_TRACES_EXPORTER", "NONE")] {
             let config = configured([
                 ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),

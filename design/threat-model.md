@@ -409,7 +409,7 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Risk:**
   - `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` often carry API keys or bearer tokens; printing them in `Debug` logs or startup errors would leak collector credentials. Accepting arbitrary schemes or credential-bearing URLs in `OTEL_EXPORTER_OTLP_*ENDPOINT` could misroute telemetry or expose secrets in URLs.
 - **Mitigation:**
-  - `OtelConfig` redacts header values in `Debug`, disables export completely (zero outbound traffic) unless an explicit `http://` or `https://` endpoint is configured and neither `OTEL_SDK_DISABLED=true` nor `OTEL_TRACES_EXPORTER=none` is set, rejects embedded userinfo/passwords or non-HTTP(S) schemes in OTLP endpoints, and validates `OTEL_TRACES_SAMPLER` names and `[0.0, 1.0]` ratios at startup.
+  - `OtelConfig` redacts header values in `Debug`, disables export completely (zero outbound traffic) unless an explicit `http://` or `https://` endpoint is configured and neither `OTEL_SDK_DISABLED=true` nor `OTEL_TRACES_EXPORTER=none` is set, rejects embedded userinfo/passwords or non-HTTP(S) schemes in OTLP endpoints, validates `OTEL_TRACES_SAMPLER` names and `[0.0, 1.0]` ratios at startup, and configures the OTLP HTTP exporter client with `reqwest::redirect::Policy::none()` so 307/308 redirects cannot forward trace payloads or collector credentials to another origin.
 
 ### T38. Span PII/secret disclosure and `--healthcheck` target abuse (M8)
 

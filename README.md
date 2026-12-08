@@ -79,7 +79,7 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/oxshe
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-474 tests · 35 PHP fixtures · 10 fuzz targets (counted by `kit readme`)
+477 tests · 35 PHP fixtures · 10 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

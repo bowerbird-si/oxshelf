@@ -8,11 +8,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const PUBLIC_ROOT_FILES: &[&str] = &[
+    "public/book_default_cover.png",
+    "public/icon-128.png",
+    "public/icon-180.png",
+    "public/icon-32.png",
+    "public/icon-64.png",
+    "public/icon.ico",
+    "public/icon.png",
+    "public/loading.gif",
+    "public/loading_error.png",
+    "public/logo.png",
+    "public/user_avatar.png",
+];
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let mut files = Vec::new();
-    for dir in ["lang", "resources", "public"] {
-        collect(&root, dir, &mut files)?;
+    // Explicitly allowlist tracked asset subtrees so operator content under
+    // `public/uploads/` is never embedded when the crate directory is used as a data dir.
+    for entry in ["lang", "resources", "public/dist", "public/libs"]
+        .into_iter()
+        .chain(PUBLIC_ROOT_FILES.iter().copied())
+    {
+        collect(&root, entry, &mut files)?;
     }
     files.sort_unstable();
     let out = PathBuf::from(env::var("OUT_DIR")?).join("runtime-assets.bin.gz");
@@ -34,6 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn collect(root: &Path, relative: &str, files: &mut Vec<String>) -> io::Result<()> {
+    if relative == "public/uploads" || relative.starts_with("public/uploads/") {
+        return Ok(());
+    }
     let path = root.join(relative);
     println!("cargo:rerun-if-changed={relative}");
     let kind = path.symlink_metadata()?.file_type();

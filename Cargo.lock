@@ -3694,6 +3694,7 @@ dependencies = [
  "log",
  "multer",
  "opentelemetry",
+ "opentelemetry-otlp",
  "opentelemetry_sdk",
  "oxshelf-cache",
  "oxshelf-core",

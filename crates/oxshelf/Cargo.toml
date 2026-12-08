@@ -5,7 +5,23 @@ documentation = "https://docs.rs/oxshelf"
 readme = "README.md"
 keywords = ["oxshelf", "laravel", "bookstack", "bookstackapp"]
 categories = ["web-programming"]
-include = ["src/**", "build.rs", "examples/**", "lang/**", "resources/**", "public/**", "LICENSES/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+include = [
+    "src/**",
+    "build.rs",
+    "examples/**",
+    "lang/**",
+    "resources/**",
+    "public/dist/**",
+    "public/libs/**",
+    "public/*.png",
+    "public/*.ico",
+    "public/*.gif",
+    "LICENSES/**",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "Cargo.toml",
+]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +31,11 @@ homepage.workspace = true
 authors.workspace = true
 
 [package.metadata.kit]
+asset-licences = [
+    "LICENSES/Apache-2.0.txt",
+    "LICENSES/BSD-2-Clause.txt",
+    "LICENSES/ISC.txt",
+]
 smoke-args = ["--version"]
 
 [build-dependencies]
@@ -24,7 +45,9 @@ flate2 = "1"
 flate2 = "1"
 tracing = "0.1"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "internal-logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 axum.workspace = true
 base64 = "0.22"

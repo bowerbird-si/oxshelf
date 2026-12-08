@@ -25,12 +25,27 @@ pub struct RuntimeAssets {
     _staging: Option<TempDir>,
 }
 
+const REQUIRED_DISK_ASSETS: &[&str] = &[
+    "resources/views/layouts/base.blade.html",
+    "resources/icons/book.svg",
+    "resources/licenses/lexical.txt",
+    "resources/licenses/bookstack-dist-js.txt",
+    "resources/licenses/material-icons.txt",
+    "lang/en/editor.json",
+    "lang/en/settings.json",
+    "public/dist/app.js",
+    "public/dist/styles.css",
+    "public/dist/export-styles.css",
+    "public/libs/tinymce/tinymce.min.js",
+    "public/libs/tinymce/license.txt",
+];
+
 impl RuntimeAssets {
     /// Uses a complete on-disk asset tree, or stages the embedded assets until the last handle drops.
     pub fn resolve(data_root: &Path) -> io::Result<Arc<Self>> {
-        if ["resources/views", "resources/icons", "lang", "public/dist"]
+        if REQUIRED_DISK_ASSETS
             .iter()
-            .all(|path| data_root.join(path).is_dir())
+            .all(|path| data_root.join(path).is_file())
         {
             return Ok(Arc::new(Self {
                 root: data_root.to_owned(),
@@ -85,6 +100,7 @@ fn extract(bundle: &[u8], root: &Path) -> io::Result<()> {
         if !["lang/", "resources/", "public/"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
+            || path.starts_with("public/uploads/")
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
             || path.contains(['\\', '\0', ':'])
         {
@@ -148,6 +164,7 @@ mod tests {
             b"public/dir\\file",
             b"public/file\0",
             b"public/\xff",
+            b"public/uploads/secret.txt",
             b"other/file",
         ] {
             let target = tempfile::tempdir()?;
@@ -193,15 +210,36 @@ mod tests {
     }
 
     #[test]
-    fn complete_disk_tree_is_used_without_extraction() -> io::Result<()> {
+    fn incomplete_disk_tree_falls_back_to_embedded_bundle() -> io::Result<()> {
         let data = tempfile::tempdir()?;
-        for path in ["resources/views", "resources/icons", "lang", "public/dist"] {
+        for path in ["resources/views", "resources/icons", "lang/en", "public/dist"] {
             fs::create_dir_all(data.path().join(path))?;
         }
+        // Missing required files such as `lang/en/editor.json` must not suppress the fallback.
         let assets = RuntimeAssets::resolve(data.path())?;
-        assert_eq!(assets.root(), data.path());
-        drop(assets);
-        assert!(data.path().exists());
+        assert_ne!(assets.root(), data.path());
+        assert!(assets.root().join("lang/en/editor.json").is_file());
+        assert!(!assets.root().join("public/uploads").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn complete_disk_tree_is_used_without_extraction() -> io::Result<()> {
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let assets = RuntimeAssets::resolve(crate_root)?;
+        assert_eq!(assets.root(), crate_root);
+        let override_dir = tempfile::tempdir()?;
+        for rel in REQUIRED_DISK_ASSETS {
+            let dest = override_dir.path().join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&dest, b"override")?;
+        }
+        let override_assets = RuntimeAssets::resolve(override_dir.path())?;
+        assert_eq!(override_assets.root(), override_dir.path());
+        drop(override_assets);
+        assert!(override_dir.path().exists());
         Ok(())
     }
 }
