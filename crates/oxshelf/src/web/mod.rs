@@ -13,6 +13,7 @@ mod m4c_themes;
 mod mcp;
 mod mcp_oauth;
 mod mcp_tools;
+mod meta;
 mod mfa;
 mod oidc;
 mod saml2;
@@ -433,6 +434,15 @@ struct Session {
 }
 
 impl Session {
+    fn references_user(&self, user: u32) -> bool {
+        self.user_id == Some(user)
+            || self
+                .mfa
+                .pending_login
+                .as_ref()
+                .is_some_and(|pending| pending.user_id == user)
+    }
+
     fn mfa_verified_for(&self, id: u32) -> bool {
         self.fingerprint
             .as_deref()
@@ -747,14 +757,8 @@ impl WebRequest<'_> {
                 if current_id.as_deref() == Some(id) {
                     return false;
                 }
-                serde_json::from_slice::<Session>(bytes).is_ok_and(|session| {
-                    session.user_id == Some(target_user_id)
-                        || session
-                            .mfa
-                            .pending_login
-                            .as_ref()
-                            .is_some_and(|pending| pending.user_id == target_user_id)
-                })
+                serde_json::from_slice::<Session>(bytes)
+                    .is_ok_and(|session| session.references_user(target_user_id))
             })
         })
         .await
@@ -966,39 +970,52 @@ fn static_file(app: &WebApp, file: &str, raw_query: &[u8]) -> Response {
         .into_response()
 }
 
-fn licenses(app: &WebApp) -> Response {
-    let Some(root) = app.public.parent() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let files = [
-        "LICENSE",
-        "NOTICE",
-        "resources/licenses/lexical.txt",
-        "resources/licenses/bookstack-dist-js.txt",
-        "resources/licenses/material-icons.txt",
-    ];
-    let Ok(notices) = files
-        .map(|name| std::fs::read_to_string(root.join(name)))
-        .into_iter()
-        .collect::<std::io::Result<Vec<_>>>()
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        notices.join("\n\n"),
-    )
-        .into_response()
+pub(crate) fn invalidate_file_sessions(
+    config: &OxShelfConfig,
+    root: &Path,
+    user_id: u32,
+) -> std::io::Result<()> {
+    use oxshelf_cache::{FileSessions, SessionStore};
+    let minutes = config
+        .get("SESSION_LIFETIME")
+        .unwrap_or("120")
+        .parse::<u64>()
+        .ok()
+        .and_then(|value| value.checked_mul(60))
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| std::io::Error::other("invalid SESSION_LIFETIME"))?;
+    let sessions = FileSessions::new(
+        root.join("storage/framework/sessions"),
+        Duration::from_secs(minutes),
+    );
+    sessions.destroy_where(&|_, data| {
+        serde_json::from_slice::<Session>(data).is_ok_and(|session| session.references_user(user_id))
+    })?;
+    Ok(())
 }
 
-fn meta(app: &WebApp, path: &str, raw_query: &[u8]) -> Option<Response> {
+fn static_meta(app: &WebApp, path: &str, raw_query: &[u8]) -> Option<Response> {
     Some(match path {
-        "/licenses" => licenses(app),
-        "/status" => Json(json!({"status": "ok"})).into_response(),
-        "/robots.txt" => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "User-agent: *\nDisallow: /\n").into_response(),
-        "/manifest.json" => Json(json!({"name":"OxShelf", "short_name":"OxShelf", "start_url":app.location("/"), "scope":app.location("/"), "display":"standalone", "icons":[{"src":app.location("/icon-180.png"),"sizes":"180x180","type":"image/png"}]})).into_response(),
         "/favicon.ico" => static_file(app, "icon.ico", raw_query),
-        _ if path.starts_with("/dist/") || path.starts_with("/libs/tinymce/") || matches!(path, "/book_default_cover.png" | "/icon.ico" | "/logo.png" | "/user_avatar.png" | "/loading.gif" | "/loading_error.png" | "/icon.png" | "/icon-32.png" | "/icon-64.png" | "/icon-128.png" | "/icon-180.png") => static_file(app, path.trim_start_matches('/'), raw_query),
+        _ if path.starts_with("/dist/")
+            || path.starts_with("/libs/tinymce/")
+            || matches!(
+                path,
+                "/book_default_cover.png"
+                    | "/icon.ico"
+                    | "/logo.png"
+                    | "/user_avatar.png"
+                    | "/loading.gif"
+                    | "/loading_error.png"
+                    | "/icon.png"
+                    | "/icon-32.png"
+                    | "/icon-64.png"
+                    | "/icon-128.png"
+                    | "/icon-180.png"
+            ) =>
+        {
+            static_file(app, path.trim_start_matches('/'), raw_query)
+        }
         _ => return None,
     })
 }
@@ -1087,9 +1104,11 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         headers(&mut response, &nonce, false, &app.config);
         response
     } else if (parts.method == Method::GET || head)
-        && let Some(mut response) = meta(&app, &path, raw_query)
+        && let Some(mut response) = meta::dispatch(&app, &path, &parts.headers)
+            .await
+            .or_else(|| static_meta(&app, &path, raw_query))
     {
-        headers(&mut response, &nonce, false, &app.config);
+        headers(&mut response, &nonce, path == "/licenses", &app.config);
         response
     } else {
         // `/saml2/sls` validates the raw unmodified HTTP-Redirect query string directly under

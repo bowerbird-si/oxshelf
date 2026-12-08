@@ -36,6 +36,23 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// Checks that the configured namespace has a populated baseline migration ledger.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) {
+    /// let healthy = repo.has_migration_ledger().await;
+    /// # }
+    /// ```
+    pub async fn has_migration_ledger(&self) -> bool {
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            self.prefix.table("migrations")
+        )))
+        .fetch_one(&self.pool)
+        .await
+        .is_ok_and(|count| count > 0)
+    }
+
     /// Opens a private pool and installs or recognizes the baseline.
     ///
     /// ```no_run

@@ -206,7 +206,31 @@ fn statements(template: &str) -> impl Iterator<Item = &str> {
         .filter(|sql| !sql.is_empty())
 }
 
-fn table_names() -> impl Iterator<Item = &'static str> {
+/// Lists the migration ledger expected from the pinned BookStack baseline.
+///
+/// ```
+/// assert_eq!(oxshelf_core::schema::migration_names().count(), 103);
+/// ```
+pub fn migration_names() -> impl Iterator<Item = &'static str> {
+    LEDGER.lines()
+}
+
+/// Lists the current additive migration batches and the access-MCP seed batch.
+///
+/// ```
+/// let (batches, seed) = oxshelf_core::schema::additive_migrations();
+/// assert!(batches.contains(&seed));
+/// ```
+pub fn additive_migrations() -> (&'static [&'static str], &'static str) {
+    crate::mcp::schema::migration_names()
+}
+
+/// Lists the tables owned by the pinned BookStack baseline, without the prefix.
+///
+/// ```
+/// assert_eq!(oxshelf_core::schema::table_names().count(), 41);
+/// ```
+pub fn table_names() -> impl Iterator<Item = &'static str> {
     DDL.lines().filter_map(|line| {
         line.strip_prefix("CREATE TABLE IF NOT EXISTS `__PREFIX__")?
             .split_once('`')

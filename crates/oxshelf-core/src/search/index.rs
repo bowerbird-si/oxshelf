@@ -33,6 +33,25 @@ impl SearchIndex {
     /// # }
     /// ```
     pub async fn backfill(repo: &Repository) -> DomainResult<()> {
+        Self::backfill_with_progress(repo, |_| Ok(())).await
+    }
+
+    /// Rebuilds the index and reports how many entities each committed batch processed.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// oxshelf_core::search::SearchIndex::backfill_with_progress(repo, |total| {
+    ///     eprintln!("{total} entities processed");
+    ///     Ok(())
+    /// }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn backfill_with_progress(
+        repo: &Repository,
+        mut progress: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> DomainResult<()> {
+        let mut total = 0;
         let mut cursor = None;
         loop {
             let mut tx = repo.begin_domain_transaction().await?;
@@ -41,6 +60,10 @@ impl SearchIndex {
                 Self::refresh(tx.conn(), &repo.prefix, key).await?;
             }
             tx.commit().await?;
+            total += batch.len();
+            if !batch.is_empty() {
+                progress(total).map_err(sqlx::Error::Io)?;
+            }
             cursor = batch.last().copied();
             if batch.len() < 250 {
                 break;

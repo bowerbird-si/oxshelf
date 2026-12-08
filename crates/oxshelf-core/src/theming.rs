@@ -4,7 +4,9 @@ mod block_content;
 pub use block_content::{PageHeading, ViewBlockActivity, ViewBlockContent, page_headings};
 mod blocks;
 pub use blocks::{ViewBlock, ViewBlockManager, ViewBlockPreferences};
+mod install;
 mod modules;
+pub use install::{ModuleCollision, ModuleInstall, ModulePackage};
 mod preflight;
 pub use preflight::{ThemeDiagnostic, ThemePreflight};
 
@@ -158,6 +160,16 @@ fn is_active_url(value: &str) -> bool {
             .iter()
             .any(|bad| scheme.eq_ignore_ascii_case(bad))
     })
+}
+
+/// Verifies a directory and every ancestor can be opened without following symlinks.
+///
+/// ```
+/// oxshelf_core::theming::confined_directory(std::path::Path::new("."))?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn confined_directory(path: &std::path::Path) -> std::io::Result<()> {
+    modules::open_dir(path).map(drop)
 }
 
 /// Resolves an optional, single-component `APP_THEME` name beneath the deployment root.

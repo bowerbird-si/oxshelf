@@ -474,6 +474,127 @@ impl Repository {
         Ok(())
     }
 
+    /// Creates a confirmed operator-managed administrator under the account-domain lock.
+    ///
+    /// In initial mode, replaces the recognized seeded administrator or returns `None`
+    /// if a non-default administrator already exists. This trusts the local caller.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let created = repo.provision_admin("Admin", "admin@example.test", None, Some("sso-id"), true).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn provision_admin(
+        &self,
+        name: &str,
+        email: &str,
+        password: Option<&str>,
+        external: Option<&str>,
+        initial: bool,
+    ) -> DomainResult<Option<u32>> {
+        validate(name, email)?;
+        if let Some(external) = external {
+            validate_external_auth_id(external, false)?;
+        }
+        let hash = match password {
+            Some(password) => self.hash_in_background(password).await?,
+            None if external.is_some() => "!".into(),
+            None => {
+                return Err(DomainError::Invalid(
+                    "provide a password or external authentication ID",
+                ));
+            }
+        };
+        let mut tx = self.pool.begin().await?;
+        self.lock_domain(&mut tx).await?;
+        let roles = self.prefix.table("roles");
+        let pivot = self.prefix.table("role_user");
+        let users = self.prefix.table("users");
+        let admin: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {roles} WHERE system_name='admin' FOR UPDATE"
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut seed = None;
+        if initial {
+            let accounts: Vec<(u32, String, u64)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT u.id,u.email,CAST(u.password='!' AS UNSIGNED) FROM {users} u
+                JOIN {pivot} p ON p.user_id=u.id WHERE p.role_id=? FOR UPDATE"
+            )))
+            .bind(admin)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (id, email, placeholder) in accounts {
+                let oxshelf_seed = ["admin@example.invalid", "admin@example.test"]
+                    .iter()
+                    .any(|address| email.eq_ignore_ascii_case(address));
+                if seed.is_none()
+                    && (email.eq_ignore_ascii_case("admin@admin.com") || (placeholder != 0 && oxshelf_seed))
+                {
+                    seed = Some((id, email));
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        let id = if let Some((id, old_email)) = seed {
+            let slug = SlugGenerator(self)
+                .user_slug(&mut tx, name.trim(), Some(id))
+                .await?;
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {users} SET name=?,email=?,slug=?,password=?,email_confirmed=1,remember_token=NULL,updated_at=NOW() WHERE id=?"
+            ))).bind(name.trim()).bind(email.trim()).bind(slug).bind(&hash).bind(id).execute(&mut *tx).await?;
+            let resets = self.prefix.table("password_resets");
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM {resets} WHERE email IN (?,?)"
+            )))
+            .bind(old_email)
+            .bind(email.trim())
+            .execute(&mut *tx)
+            .await?;
+            let confirms = self.prefix.table("email_confirmations");
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {confirms} WHERE user_id=?")))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            self.clear_invites(&mut tx, id).await?;
+            self.mcp_oauth()
+                .revoke_all_for_user_on(&mut tx, id, time::OffsetDateTime::now_utc())
+                .await?;
+            id
+        } else {
+            self.insert_user(
+                &mut tx,
+                &UserInput {
+                    name,
+                    email,
+                    password,
+                    role_ids: &[admin],
+                },
+                &hash,
+                true,
+            )
+            .await?
+        };
+        self.save_user_metadata(&mut tx, id, Some(external.unwrap_or_default()), None)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    /// Deletes only non-system, non-admin users, checking membership under the deletion lock.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.delete_non_admin_user(actor, 42).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_non_admin_user(&self, actor: &UserContext, id: u32) -> DomainResult<bool> {
+        self.delete_user_inner(actor, id, None, true).await
+    }
+
     /// Deletes an account and transfers entity ownership to the given user, or clears it.
     pub async fn delete_user(
         &self,
@@ -481,10 +602,40 @@ impl Repository {
         id: u32,
         new_owner: Option<u32>,
     ) -> DomainResult<()> {
+        self.delete_user_inner(actor, id, new_owner, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn delete_user_inner(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        new_owner: Option<u32>,
+        non_admin_only: bool,
+    ) -> DomainResult<bool> {
         actor.require(Permission::UsersManage)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
-        let user = self.lock_account(&mut tx, id).await?;
+        let user = if non_admin_only {
+            let users = self.prefix.table("users");
+            let roles = self.prefix.table("roles");
+            let pivot = self.prefix.table("role_user");
+            let eligible: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {users} u WHERE u.id=? AND u.system_name IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM {pivot} p JOIN {roles} r ON r.id=p.role_id
+                   WHERE p.user_id=u.id AND r.system_name='admin'))"
+            )))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !eligible {
+                return Ok(false);
+            }
+            self.lock_account(&mut tx, id).await?
+        } else {
+            self.lock_account(&mut tx, id).await?
+        };
         self.guard_admin(&mut tx, id, Some(&[]), actor).await?;
         if let Some(owner) = new_owner {
             if id == owner {
@@ -597,7 +748,7 @@ impl Repository {
             .await?;
         event.related_item = Some(snapshot);
         self.commit_with_activities(tx, [&event]).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Resets all MFA methods for `id`, enforcing `users-manage` and the administrator guard.

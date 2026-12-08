@@ -2,48 +2,47 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod theme_migrate;
-
 use oxshelf_core::config::OxShelfConfig;
 use std::{io, path::Path};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(arguments.as_slice(), [flag] if matches!(flag.as_str(), "help" | "--help" | "-h")) {
+        oxshelf::cli::help(io::stdout().lock())?;
+        return Ok(());
+    }
     if let [command, rest @ ..] = arguments.as_slice()
         && command == "theme-migrate"
+        && !matches!(rest, [flag] if matches!(flag.as_str(), "--help" | "-h"))
     {
-        if !theme_migrate::run(rest, io::stdout().lock())? {
+        if !oxshelf::cli::theme_preflight(rest, Path::new("."), io::stdout().lock())
+            .map_err(io::Error::other)?
+        {
             std::process::exit(1);
         }
         return Ok(());
     }
-    let command = match arguments.as_slice() {
-        [] => "serve",
-        [command] if matches!(command.as_str(), "migrate" | "serve" | "reindex-search") => command,
-        _ => {
-            return Err(io::Error::other(
-                "usage: oxshelf [serve|migrate|reindex-search|theme-migrate --preflight [path] [--json]]",
-            )
-            .into());
-        }
-    };
     let config = OxShelfConfig::load(".env")?;
-    if command == "migrate" {
-        let (_, baseline) = oxshelf::boot_database(&config).await?;
-        println!("{baseline:?}");
+    if !(arguments.is_empty() || matches!(arguments.as_slice(), [command] if command == "serve")) {
+        let code = oxshelf::cli::run(
+            &arguments,
+            &config,
+            Path::new("."),
+            None,
+            &mut io::BufReader::new(io::stdin()),
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        if code != 0 {
+            std::process::exit(i32::from(code));
+        }
         return Ok(());
     }
-
-    if command == "serve" {
-        config.validate_server_transport()?;
-    }
+    config.validate_server_transport()?;
     let (database, _) = oxshelf::boot_database(&config).await?;
-    if command == "reindex-search" {
-        oxshelf_core::search::SearchIndex::backfill(&database).await?;
-        println!("Search index rebuilt.");
-        return Ok(());
-    }
     if let Some(warning) = oxshelf::startup_mfa_warning(&config, &database).await {
         eprintln!("{warning}");
     }

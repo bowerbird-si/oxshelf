@@ -80,7 +80,14 @@ pub(crate) fn confined_dir(root: &Path) -> io::Result<File> {
     Ok(File::from(directory))
 }
 
-pub(crate) fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
+/// Opens a regular file beneath a trusted root using a confined relative path.
+///
+/// ```no_run
+/// let file = oxshelf_views::confined_file(std::path::Path::new("."), "LICENSE")?;
+/// assert!(file.metadata()?.is_file());
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn confined_file(root: &Path, relative: &str) -> io::Result<File> {
     if !safe_parts(relative) {
         return Err(invalid_path());
     }

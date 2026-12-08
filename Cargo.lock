@@ -3672,6 +3672,7 @@ dependencies = [
  "laravel-rust-saml2-core",
  "laravel-rust-socialite-providers-core",
  "log",
+ "md-5",
  "oxshelf-mail",
  "percent-encoding",
  "pulldown-cmark",

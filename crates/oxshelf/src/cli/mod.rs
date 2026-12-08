@@ -1,0 +1,699 @@
+//! Operator commands. Maintenance commands never implicitly install a database.
+
+mod database;
+mod module;
+mod upgrade;
+
+use oxshelf_core::{
+    auth::UserContext,
+    config::OxShelfConfig,
+    entities::ContentOptions,
+    media::{ImageService, MediaStorage},
+    permissions::{JointPermissionBuilder, PermissionsUpdater},
+    references::{CrossLinkParser, ReferenceStore},
+    repository::Repository,
+    schema,
+    search::SearchIndex,
+    sorting::{BookSorter, SortRules},
+};
+use rand::distr::{Alphanumeric, SampleString};
+use sqlx::{AssertSqlSafe, MySqlPool};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead, Write},
+    path::Path,
+};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
+
+const COMMANDS: &[(&str, &str, usize, usize)] = &[
+    ("serve", "", 0, 0),
+    ("migrate", "", 0, 0),
+    ("reindex-search", "", 0, 0),
+    ("theme-migrate", "--preflight [path] [--json]", 0, 1),
+    (
+        "bookstack:assign-sort-rule",
+        "[sort-rule-id] [--all-books|--books-without-sort|--books-with-sort=<id>] [-n] [-f]",
+        0,
+        1,
+    ),
+    ("bookstack:cleanup-images", "[-a] [-f] [-v] [-n]", 0, 0),
+    ("bookstack:clear-activity", "[-n]", 0, 0),
+    ("bookstack:clear-revisions", "[-a] [-n]", 0, 0),
+    ("bookstack:clear-views", "[-n]", 0, 0),
+    (
+        "bookstack:copy-shelf-permissions",
+        "[-a|--slug=<slug>] [-n] [-f]",
+        0,
+        0,
+    ),
+    (
+        "bookstack:create-admin",
+        "[--email=<email>] [--name=<name>] [--password=<password>] [--external-auth-id=<id>] [--generate-password] [--initial] [-n]",
+        0,
+        0,
+    ),
+    ("bookstack:delete-users", "[-n] [-f]", 0, 0),
+    (
+        "bookstack:install-module",
+        "<location> [--replace|--alongside] [-n]",
+        1,
+        1,
+    ),
+    (
+        "bookstack:refresh-avatar",
+        "[--id=<id>|--email=<email>|--users-without-avatars|-a] [-f] [-n]",
+        0,
+        0,
+    ),
+    (
+        "bookstack:regenerate-permissions",
+        "[--database=<connection>] [-n]",
+        0,
+        0,
+    ),
+    (
+        "bookstack:regenerate-references",
+        "[--database=<connection>] [-n]",
+        0,
+        0,
+    ),
+    (
+        "bookstack:regenerate-search",
+        "[--database=<connection>] [-n]",
+        0,
+        0,
+    ),
+    (
+        "bookstack:reset-mfa",
+        "[--id=<id>|--email=<email>] [-f] [-n]",
+        0,
+        0,
+    ),
+    ("bookstack:update-url", "<oldUrl> <newUrl> [-f] [-n]", 2, 2),
+    ("bookstack:db-utf8mb4", "[--database=<connection>] [-n]", 0, 0),
+    (
+        "oxshelf:migrate-from-bookstack",
+        "[--dry-run|--apply] [--json] [--rebuild-indexes] [--theme-path=<path>]",
+        0,
+        0,
+    ),
+];
+
+fn invalid(message: &'static str) -> Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message).into()
+}
+
+struct Args<'a> {
+    flags: BTreeMap<&'a str, &'a str>,
+    pos: Vec<&'a str>,
+}
+
+impl<'a> Args<'a> {
+    fn parse(spec: &(&str, &str, usize, usize), args: &'a [String]) -> Result<Self> {
+        let (_, syntax, min, max) = *spec;
+        let mut flags = BTreeMap::new();
+        let mut pos = Vec::new();
+        let mut items = args.iter();
+        let mut positional = false;
+        while let Some(arg) = items.next().map(String::as_str) {
+            if positional || !arg.starts_with('-') {
+                pos.push(arg);
+                continue;
+            }
+            if arg == "--" {
+                positional = true;
+                continue;
+            }
+            let (flag, value) = arg
+                .split_once('=')
+                .map_or((arg, None), |(key, value)| (key, Some(value)));
+            let (key, short) = match flag {
+                "-a" | "--all" => ("all", "-a"),
+                "-f" | "--force" => ("force", "-f"),
+                "-v" | "--verbose" => ("verbose", "-v"),
+                "-n" | "--no-interaction" => ("no-interaction", "-n"),
+                "-s" | "--slug" => ("slug", ""),
+                flag => (
+                    flag.strip_prefix("--")
+                        .ok_or_else(|| invalid("unknown command option"))?,
+                    "",
+                ),
+            };
+            let long = format!("--{key}");
+            let entry = syntax
+                .split([' ', '[', '|', ']'])
+                .find(|item| {
+                    *item == long
+                        || (!short.is_empty() && *item == short)
+                        || item.split_once('=').is_some_and(|(name, _)| name == long)
+                })
+                .ok_or_else(|| invalid("unknown command option"))?;
+            let value = if entry.contains('=') {
+                value
+                    .or_else(|| items.next().map(String::as_str).filter(|s| !s.starts_with("--")))
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("option requires a value"))?
+            } else {
+                if value.is_some() {
+                    return Err(invalid("option does not accept a value"));
+                }
+                ""
+            };
+            if flags.insert(key, value).is_some() {
+                return Err(invalid("duplicate command option"));
+            }
+        }
+        if !(min..=max).contains(&pos.len()) {
+            return Err(invalid("wrong number of positional arguments"));
+        }
+        Ok(Self { flags, pos })
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.flags.contains_key(key)
+    }
+    fn value(&self, key: &str) -> Option<&'a str> {
+        self.flags.get(key).copied()
+    }
+    fn selector(&self, keys: &[&'static str]) -> Result<&'static str> {
+        let mut selected = keys.iter().copied().filter(|key| self.has(key));
+        let key = selected
+            .next()
+            .ok_or_else(|| invalid("specify one target selector"))?;
+        if selected.next().is_some() {
+            return Err(invalid("specify only one target selector"));
+        }
+        Ok(key)
+    }
+}
+
+/// Prints global help without loading configuration or opening a database.
+///
+/// ```
+/// let mut output = Vec::new();
+/// oxshelf::cli::help(&mut output)?;
+/// assert!(String::from_utf8_lossy(&output).contains("bookstack:create-admin"));
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn help(mut out: impl Write) -> io::Result<()> {
+    writeln!(out, "Usage: oxshelf <command> [options]\n\nCommands:")?;
+    for (name, syntax, ..) in COMMANDS {
+        writeln!(out, "  {name} {syntax}")?;
+    }
+    writeln!(
+        out,
+        "\nShort options: -a (--all), -f (--force), -n (--no-interaction), -s (--slug), -v (--verbose)"
+    )
+}
+
+/// Runs the standalone theme scanner without a database or configuration for an explicit path.
+///
+/// ```no_run
+/// let ready = oxshelf::cli::theme_preflight(
+///     &["--preflight".into(), "themes/example".into()],
+///     std::path::Path::new("."),
+///     std::io::stdout(),
+/// )?;
+/// # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+/// ```
+pub fn theme_preflight(args: &[String], root: &Path, out: impl Write) -> Result<bool> {
+    crate::theme_migrate::run(args, None, root, out)
+}
+
+struct Console<'a> {
+    input: &'a mut (dyn BufRead + Send),
+    out: &'a mut (dyn Write + Send),
+    err: &'a mut (dyn Write + Send),
+}
+
+impl Console<'_> {
+    fn prompt(&mut self, label: &str) -> Result<String> {
+        writeln!(self.err, "{label}")?;
+        self.err.flush()?;
+        let mut answer = String::new();
+        self.input.read_line(&mut answer)?;
+        Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    fn confirm(&mut self, args: &Args<'_>, prompt: &str) -> Result<bool> {
+        Ok(args.has("force") || args.has("no-interaction") || self.ask_confirmation(prompt)?)
+    }
+
+    fn ask_confirmation(&mut self, prompt: &str) -> Result<bool> {
+        Ok(matches!(
+            self.prompt(prompt)?.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ))
+    }
+}
+
+struct Context<'a> {
+    config: &'a OxShelfConfig,
+    root: &'a Path,
+    pool: &'a MySqlPool,
+    repo: Repository,
+}
+
+impl Context<'_> {
+    fn table(&self, name: &str) -> String {
+        format!("`{}{name}`", self.config.table_prefix().as_str())
+    }
+
+    async fn admin(&self) -> Result<UserContext> {
+        let (roles, users, pivot) = (self.table("roles"), self.table("users"), self.table("role_user"));
+        let id: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT u.id FROM {users} u JOIN {pivot} p ON p.user_id=u.id JOIN {roles} r ON r.id=p.role_id
+             WHERE r.system_name='admin' AND u.system_name IS NULL ORDER BY u.id LIMIT 1"
+        )))
+        .fetch_optional(self.pool)
+        .await?
+        .ok_or_else(|| invalid("no administrator found; run bookstack:create-admin"))?;
+        let admin = self.repo.user_context(id).await?;
+        if !admin.is_admin() {
+            return Err(invalid("administrator membership changed; retry the command"));
+        }
+        Ok(admin)
+    }
+
+    async fn single_user(&self, args: &Args<'_>) -> Result<u32> {
+        let filter = args.selector(&["id", "email"])?;
+        let users = self.table("users");
+        let value = args.value(filter).unwrap_or_default();
+        let id: Option<u32> = if filter == "id" {
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM {users} WHERE id=? AND system_name IS NULL"
+            )))
+            .bind(parse_id(value)?)
+            .fetch_optional(self.pool)
+            .await?
+        } else {
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM {users} WHERE email=? AND system_name IS NULL"
+            )))
+            .bind(value)
+            .fetch_optional(self.pool)
+            .await?
+        };
+        id.ok_or_else(|| invalid("user not found"))
+    }
+
+    fn check_connection(&self, args: &Args<'_>) -> Result<()> {
+        if let Some(name) = args.value("database")
+            && name != self.config.get("DB_CONNECTION").unwrap_or("mysql")
+        {
+            return Err(invalid(
+                "--database must name the configured connection (mysql or mariadb)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn parse_id(value: &str) -> Result<u32> {
+    value
+        .parse()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| invalid("expected a positive numeric ID"))
+}
+
+/// Runs a command with injected streams, configuration and optional database pool.
+///
+/// Pass a pool for maintenance commands to test the same runner against an isolated
+/// namespace. Without one, maintenance commands connect without migrating anything.
+/// Returns the command exit code. Argument, I/O, and database failures return errors.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// let cfg = oxshelf_core::config::OxShelfConfig::load(".env")?;
+/// let code = oxshelf::cli::run(&["--help".into()], &cfg, std::path::Path::new("."), None,
+///     &mut std::io::empty(), &mut std::io::stdout(), &mut std::io::stderr()).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run(
+    arguments: &[String],
+    config: &OxShelfConfig,
+    root: &Path,
+    pool: Option<&MySqlPool>,
+    input: &mut (dyn BufRead + Send),
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> Result<u8> {
+    let (command, rest) = arguments
+        .split_first()
+        .map_or(("serve", &[][..]), |(command, rest)| (command.as_str(), rest));
+    if matches!(command, "help" | "--help" | "-h") && rest.is_empty() {
+        help(out)?;
+        return Ok(0);
+    }
+    let spec = COMMANDS
+        .iter()
+        .find(|row| row.0 == command)
+        .ok_or_else(|| invalid("unknown command; run oxshelf --help"))?;
+    if matches!(rest, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+        writeln!(out, "Usage: oxshelf {} {}", spec.0, spec.1)?;
+        return Ok(0);
+    }
+    if command == "theme-migrate" {
+        return Ok(u8::from(!crate::theme_migrate::run(
+            rest,
+            Some(config),
+            root,
+            out,
+        )?));
+    }
+    let args = Args::parse(spec, rest)?;
+    let mut console = Console { input, out, err };
+    if command == "bookstack:install-module" {
+        return module::install(config, root, &args, &mut console).await;
+    }
+    if command == "serve" {
+        return Err(invalid("invoke the oxshelf executable to serve HTTP"));
+    }
+    let owned;
+    let pool = if let Some(pool) = pool {
+        pool
+    } else {
+        owned = config.connect_pool().await?;
+        &owned
+    };
+    let repo = Repository::new(pool.clone(), config.table_prefix().clone())
+        .with_auth_options(config)
+        .with_content_options(ContentOptions::from_config(config));
+    let ctx = Context {
+        config,
+        root,
+        pool,
+        repo,
+    };
+
+    match command {
+        "migrate" | "reindex-search" => {
+            let baseline = schema::migrate(pool, config.table_prefix()).await?;
+            schema::migrate_oxshelf(pool, config.table_prefix()).await?;
+            if command == "migrate" {
+                writeln!(console.out, "{baseline:?}")?;
+            } else {
+                SearchIndex::backfill(&ctx.repo).await?;
+                writeln!(console.out, "Search index rebuilt.")?;
+            }
+        }
+        "oxshelf:migrate-from-bookstack" => return upgrade::run(&ctx, &args, &mut console).await,
+        "bookstack:assign-sort-rule" => return assign_sort(&ctx, &args, &mut console).await,
+        "bookstack:cleanup-images" => {
+            if args.has("force")
+                && !args.has("no-interaction")
+                && !console.ask_confirmation("Delete unused images? Ensure you have a backup. [y/N]")?
+            {
+                return Ok(0);
+            }
+            let disks = MediaStorage::new(config, root)?;
+            let images = ImageService::new(&ctx.repo, &disks);
+            let paths = images
+                .cleanup_unused_images(!args.has("all"), !args.has("force"))
+                .await?;
+            if args.has("verbose") {
+                for path in &paths {
+                    writeln!(console.out, "{path:?}")?;
+                }
+            }
+            if args.has("force") {
+                writeln!(console.out, "{} image(s) deleted.", paths.len())?;
+            } else {
+                writeln!(
+                    console.out,
+                    "Dry run. {} unused image(s). Run with --force to delete.",
+                    paths.len()
+                )?;
+            }
+        }
+        "bookstack:clear-activity" | "bookstack:clear-revisions" | "bookstack:clear-views" => {
+            database::clear(&ctx, command, args.has("all"), console.out).await?;
+        }
+        "bookstack:copy-shelf-permissions" => return copy_shelves(&ctx, &args, &mut console).await,
+        "bookstack:create-admin" => return create_admin(&ctx, &args, &mut console).await,
+        "bookstack:delete-users" => {
+            if !console.confirm(&args, "Delete all non-admin, non-system users? [y/N]")? {
+                return Ok(0);
+            }
+            let admin = ctx.admin().await?;
+            let users = ctx.table("users");
+            let mut last = 0u32;
+            let mut count = 0;
+            loop {
+                let ids: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT id FROM {users} WHERE id>? AND system_name IS NULL ORDER BY id LIMIT 100"
+                )))
+                .bind(last)
+                .fetch_all(pool)
+                .await?;
+                let final_batch = ids.len() < 100;
+                for id in ids {
+                    if ctx.repo.delete_non_admin_user(&admin, id).await? {
+                        count += 1;
+                    }
+                    last = id;
+                }
+                if final_batch {
+                    break;
+                }
+            }
+            writeln!(console.out, "Deleted {count} user(s).")?;
+        }
+        "bookstack:refresh-avatar" => return refresh_avatar(&ctx, &args, &mut console).await,
+        "bookstack:reset-mfa" => {
+            let id = ctx.single_user(&args).await?;
+            if !console.confirm(&args, &format!("Reset all MFA methods for user {id}? [y/N]"))? {
+                return Ok(1);
+            }
+            ctx.repo.reset_user_mfa(&ctx.admin().await?, id).await?;
+            crate::web::invalidate_file_sessions(config, root, id)?;
+            writeln!(console.out, "User MFA methods have been reset.")?;
+        }
+        "bookstack:update-url" => return database::update_url(&ctx, &args, &mut console).await,
+        "bookstack:db-utf8mb4" => {
+            ctx.check_connection(&args)?;
+            database::encoding_sql(&ctx, console.out).await?;
+        }
+        _ if command.starts_with("bookstack:regenerate-") => {
+            ctx.check_connection(&args)?;
+            rebuild(
+                &ctx,
+                command.trim_start_matches("bookstack:regenerate-"),
+                console.out,
+            )
+            .await?;
+        }
+        _ => return Err(invalid("unknown command")),
+    }
+    Ok(0)
+}
+
+async fn rebuild(ctx: &Context<'_>, index: &str, out: &mut (dyn Write + Send)) -> Result<()> {
+    writeln!(out, "Rebuilding {index}…")?;
+    out.flush()?;
+    match index {
+        "permissions" => JointPermissionBuilder::new(&ctx.repo).rebuild_for_all().await?,
+        "references" => {
+            ReferenceStore::new(&ctx.repo)
+                .regenerate(&ctx.admin().await?, &CrossLinkParser::from_config(ctx.config))
+                .await?
+        }
+        "search" => {
+            SearchIndex::backfill_with_progress(&ctx.repo, |processed| {
+                writeln!(out, "Processed {processed} entities.")?;
+                out.flush()
+            })
+            .await?
+        }
+        _ => return Err(invalid("unknown index")),
+    }
+    writeln!(out, "Rebuilt {index}.")?;
+    Ok(())
+}
+
+async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<'_>) -> Result<u8> {
+    let initial = args.has("initial");
+    let generate = args.has("generate-password");
+    if generate && args.has("password") {
+        return Err(invalid(
+            "--password and --generate-password are mutually exclusive",
+        ));
+    }
+    let mut detail = |key, initial_default: Option<&str>, query| -> Result<String> {
+        if let Some(value) = args.value(key).or(initial_default) {
+            return Ok(value.to_owned());
+        }
+        if args.has("no-interaction") {
+            return Err(invalid("required administrator details are missing"));
+        }
+        console.prompt(query)
+    };
+    let email = detail(
+        "email",
+        initial.then_some("admin@example.com"),
+        "Email address for the new admin:",
+    )?;
+    let name = detail("name", initial.then_some("Admin"), "Name for the new admin:")?;
+    let external = args.value("external-auth-id");
+    let password = if generate {
+        Some(Alphanumeric.sample_string(&mut rand::rng(), 32))
+    } else if args.has("password") || external.is_none() {
+        Some(detail(
+            "password",
+            None,
+            "Password for the new admin (8–71 UTF-8 bytes):",
+        )?)
+    } else {
+        None
+    };
+    if name.trim().chars().count() < 2 || email.trim().chars().count() < 5 {
+        return Err(invalid(
+            "provide an email address and a name of at least two characters",
+        ));
+    }
+    if ctx
+        .repo
+        .provision_admin(&name, &email, password.as_deref(), external, initial)
+        .await?
+        .is_none()
+    {
+        writeln!(
+            console.err,
+            "Non-default admin already exists. Skipping account creation."
+        )?;
+        return Ok(2);
+    }
+    if generate {
+        writeln!(console.out, "{}", password.as_deref().unwrap_or_default())?;
+    } else {
+        writeln!(console.out, "Admin account configured.")?;
+    }
+    Ok(0)
+}
+
+async fn assign_sort(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<'_>) -> Result<u8> {
+    let rules = SortRules::new(&ctx.repo);
+    let id = args.pos.first().copied().unwrap_or("0");
+    if id == "0" {
+        writeln!(console.out, "Available sort rules:")?;
+        for rule in rules.list().await? {
+            writeln!(console.out, "{}: {}", rule.id, rule.name)?;
+        }
+        return Ok(1);
+    }
+    let rule = rules.get(parse_id(id)?).await?;
+    let selector = args.selector(&["all-books", "books-without-sort", "books-with-sort"])?;
+    let existing = args.value("books-with-sort").map(parse_id).transpose()?;
+    if !console.confirm(
+        args,
+        &format!("Assign sort rule {} to the selected books? [y/N]", rule.id),
+    )? {
+        return Ok(1);
+    }
+    let admin = ctx.admin().await?;
+    let entities = ctx.table("entities");
+    let containers = ctx.table("entity_container_data");
+    let sorter = BookSorter::new(&ctx.repo);
+    let mut last = 0u64;
+    let mut count = 0;
+    loop {
+        let ids: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT e.id FROM {entities} e JOIN {containers} c ON c.entity_id=e.id AND c.entity_type=e.type
+             WHERE e.type='book' AND e.deleted_at IS NULL AND e.id>? AND
+             (? OR (? AND c.sort_rule_id IS NULL) OR c.sort_rule_id=?) ORDER BY e.id LIMIT 10"
+        )))
+        .bind(last)
+        .bind(selector == "all-books")
+        .bind(selector == "books-without-sort")
+        .bind(existing)
+        .fetch_all(ctx.pool)
+        .await?;
+        if ids.is_empty() {
+            break;
+        }
+        for book in ids {
+            sorter.update(&admin, book, &[], Some(rule.id)).await?;
+            last = book;
+            count += 1;
+        }
+    }
+    writeln!(console.out, "Sort applied to {count} book(s).")?;
+    Ok(0)
+}
+
+async fn copy_shelves(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<'_>) -> Result<u8> {
+    let selector = args.selector(&["slug", "all"])?;
+    if selector == "all" && !console.confirm(args, "Copy permissions from all shelves? Books on multiple shelves take the last shelf's permissions. [y/N]")? { return Ok(0); }
+    let admin = ctx.admin().await?;
+    let updater = PermissionsUpdater::new(&ctx.repo);
+    let entities = ctx.table("entities");
+    let ids: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM {entities} WHERE type='bookshelf' AND deleted_at IS NULL AND (? OR slug=?) ORDER BY id"
+    ))).bind(selector == "all").bind(args.value("slug")).fetch_all(ctx.pool).await?;
+    for &id in &ids {
+        updater.copy_shelf_permissions_to_books(&admin, id).await?;
+    }
+    writeln!(console.out, "Permissions copied for {} shelf/shelves.", ids.len())?;
+    Ok(0)
+}
+
+async fn refresh_avatar(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<'_>) -> Result<u8> {
+    let template = ctx
+        .config
+        .avatar_url()
+        .ok_or_else(|| invalid("avatar fetching is disabled"))?;
+    let selector = args.selector(&["id", "email", "all", "users-without-avatars"])?;
+    let users = ctx.table("users");
+    let images = ctx.table("images");
+    let selected = match selector {
+        "id" | "email" => Some(ctx.single_user(args).await?),
+        _ => None,
+    };
+    let records: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT u.id,u.email FROM {users} u LEFT JOIN {images} i ON i.id=u.image_id AND i.type='user'
+         WHERE u.system_name IS NULL AND (? OR (? AND i.id IS NULL) OR u.id=?) ORDER BY u.id"
+    )))
+    .bind(selector == "all")
+    .bind(selector == "users-without-avatars")
+    .bind(selected)
+    .fetch_all(ctx.pool)
+    .await?;
+    writeln!(
+        console.out,
+        "{} user(s) found to update avatars for.",
+        records.len()
+    )?;
+    if !args.has("force") {
+        writeln!(
+            console.out,
+            "Dry run. Run with --force to fetch and replace avatars."
+        )?;
+        return Ok(0);
+    }
+    if !records.is_empty()
+        && !args.has("no-interaction")
+        && !console.ask_confirmation("Fetch and replace avatars for the selected users? [y/N]")?
+    {
+        return Ok(0);
+    }
+    let disks = MediaStorage::new(ctx.config, ctx.root)?;
+    let service = ImageService::new(&ctx.repo, &disks);
+    let mut failed = false;
+    for (id, email) in records {
+        match service
+            .refresh_user_avatar(ctx.config, template, id, &email)
+            .await
+        {
+            Ok(()) => writeln!(console.out, "Updated avatar for user {id}.")?,
+            Err(_) => {
+                writeln!(console.err, "Avatar not updated for user {id}.")?;
+                failed = true;
+            }
+        }
+    }
+    Ok(u8::from(failed))
+}

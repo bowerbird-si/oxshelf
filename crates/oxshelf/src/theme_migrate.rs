@@ -9,7 +9,12 @@ use std::{
 
 const USAGE: &str = "usage: oxshelf theme-migrate --preflight [path] [--json]";
 
-pub fn run(args: &[String], mut out: impl Write) -> Result<bool, Box<dyn std::error::Error>> {
+pub fn run(
+    args: &[String],
+    config: Option<&OxShelfConfig>,
+    root: &Path,
+    mut out: impl Write,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let mut preflight = false;
     let mut json = false;
     let mut path = None;
@@ -25,29 +30,21 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<bool, Box<dyn std::er
         return Err(io::Error::other(USAGE).into());
     }
     let path = match path {
-        Some(path) => path,
+        Some(path) => root.join(path),
         None => {
-            let config = OxShelfConfig::load(".env")?;
-            active_theme_path(Path::new("."), config.get("APP_THEME"))?
+            let loaded;
+            let config = match config {
+                Some(config) => config,
+                None => {
+                    loaded = OxShelfConfig::load(root.join(".env"))?;
+                    &loaded
+                }
+            };
+            active_theme_path(root, config.get("APP_THEME"))?
                 .ok_or_else(|| io::Error::other("Set APP_THEME or pass a theme directory to --preflight."))?
         }
     };
-    let report = ThemePreflight::scan_with_registry(
-        &path,
-        &|file, source| {
-            if file.file_name().is_some_and(|name| name == "oxshelf-theme.json") {
-                oxshelf_views::ThemeViews::parse_manifest(source.as_bytes())
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            } else {
-                oxshelf_views::check_theme_template(source).map_err(|error| error.to_string())
-            }
-        },
-        |modules| {
-            oxshelf_views::validate_theme_registry(Path::new("."), &path, modules)
-                .map_err(|error| error.to_string())
-        },
-    );
+    let report = scan(root, &path);
     if json {
         serde_json::to_writer_pretty(&mut out, &report)?;
         writeln!(out)?;
@@ -67,4 +64,22 @@ pub fn run(args: &[String], mut out: impl Write) -> Result<bool, Box<dyn std::er
         }
     }
     Ok(report.is_ready())
+}
+
+pub fn scan(root: &Path, path: &Path) -> ThemePreflight {
+    ThemePreflight::scan_with_registry(
+        path,
+        &|file, source| {
+            if file.file_name().is_some_and(|name| name == "oxshelf-theme.json") {
+                oxshelf_views::ThemeViews::parse_manifest(source.as_bytes())
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            } else {
+                oxshelf_views::check_theme_template(source).map_err(|error| error.to_string())
+            }
+        },
+        |modules| {
+            oxshelf_views::validate_theme_registry(root, path, modules).map_err(|error| error.to_string())
+        },
+    )
 }

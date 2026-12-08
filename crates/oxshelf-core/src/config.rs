@@ -24,6 +24,11 @@ pub enum ConfigError {
     /// The named setting has an invalid value.
     #[error("invalid {0}")]
     Invalid(&'static str),
+    /// The configured driver is outside the v1 database scope.
+    #[error(
+        "unsupported DB_CONNECTION: OxShelf v1 supports MySQL and MariaDB only; PostgreSQL and SQLite are deferred to v2"
+    )]
+    DatabaseDriver,
     /// The database table prefix was invalid.
     #[error(transparent)]
     Prefix(#[from] InvalidPrefix),
@@ -200,6 +205,8 @@ const DEFAULT_SESSION_COOKIE_NAME: &str = "oxshelf_session";
 /// ```
 pub struct OxShelfConfig {
     values: BTreeMap<String, String>,
+    allow_robots: Option<bool>,
+    avatar_url: Option<String>,
     app_url: Url,
     mount_path: String,
     prefix: TablePrefix,
@@ -269,6 +276,29 @@ impl OxShelfConfig {
         }
         let values = &scrubbed.0;
         let get = |key: &str| values.get(key).map(String::as_str);
+        if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
+            return Err(ConfigError::DatabaseDriver);
+        }
+        let allow_robots = get("ALLOW_ROBOTS")
+            .map(|value| bool_setting(Some(value), "ALLOW_ROBOTS", false))
+            .transpose()?;
+        let avatar_fetch = bool_setting(get("AVATAR_FETCH"), "AVATAR_FETCH", true)?;
+        let disable_services = bool_setting(
+            get("DISABLE_EXTERNAL_SERVICES"),
+            "DISABLE_EXTERNAL_SERVICES",
+            false,
+        )?;
+        let avatar_url = if avatar_fetch {
+            match get("AVATAR_URL") {
+                Some(value) => enabled_setting(Some(value.trim())).map(str::to_owned),
+                None if !disable_services => {
+                    Some("https://www.gravatar.com/avatar/${hash}?s=${size}&d=identicon".into())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut app_url = Url::parse(get("APP_URL").unwrap_or("http://localhost"))
             .map_err(|_| ConfigError::Invalid("APP_URL"))?;
         if !matches!(app_url.scheme(), "http" | "https")
@@ -404,6 +434,8 @@ impl OxShelfConfig {
         // The typed, zeroizing wrappers above now own the only copies of the M5 secrets.
         let values = scrubbed.take_without_secrets();
         Ok(Self {
+            allow_robots,
+            avatar_url,
             drawio,
             app_timezone,
             display_timezone,
@@ -436,6 +468,28 @@ impl OxShelfConfig {
             image_storage,
             attachment_storage,
         })
+    }
+
+    /// Returns the crawler override, or `None` to follow site visibility.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("ALLOW_ROBOTS", "(false)")])?;
+    /// assert_eq!(config.allow_robots(), Some(false));
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub const fn allow_robots(&self) -> Option<bool> {
+        self.allow_robots
+    }
+
+    /// Returns the external avatar URL template if fetching is enabled.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local"), ("AVATAR_URL", "false")])?;
+    /// assert_eq!(config.avatar_url(), None);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn avatar_url(&self) -> Option<&str> {
+        self.avatar_url.as_deref()
     }
 
     /// Validated OAuth and MCP server settings.
@@ -715,6 +769,20 @@ impl OxShelfConfig {
     /// ```
     pub async fn connect(&self) -> Result<MySqlConnection, sqlx::Error> {
         MySqlConnection::connect_with(&self.database_options()).await
+    }
+
+    /// Opens a pool without installing or upgrading any schema.
+    ///
+    /// ```no_run
+    /// # async fn example(config: &oxshelf_core::config::OxShelfConfig) -> Result<(), sqlx::Error> {
+    /// let pool = config.connect_pool().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect_pool(&self) -> Result<sqlx::MySqlPool, sqlx::Error> {
+        sqlx::mysql::MySqlPoolOptions::new()
+            .connect_with(self.database_options())
+            .await
     }
 
     pub(crate) fn database_options(&self) -> MySqlConnectOptions {

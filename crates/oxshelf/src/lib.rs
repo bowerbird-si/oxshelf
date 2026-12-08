@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod cli;
+mod theme_migrate;
 mod web;
 pub use web::{WebApp, web_router};
 

@@ -8,6 +8,13 @@ const TOKEN_SCOPES: &str = "2026_12_08_000004_add_mcp_token_scopes";
 const GRANT_IDENTITIES: &str = "2026_12_08_000004_create_mcp_grant_identities_table";
 const ATTRIBUTION: &str = "2026_12_08_000003_create_mcp_attribution_tables";
 
+pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
+    (
+        &[PERMISSION, OAUTH, ATTRIBUTION, GRANT_IDENTITIES, TOKEN_SCOPES],
+        PERMISSION,
+    )
+}
+
 pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> sqlx::Result<()> {
     let ledger = prefix.table("oxshelf_migrations");
     sqlx::query(AssertSqlSafe(format!(

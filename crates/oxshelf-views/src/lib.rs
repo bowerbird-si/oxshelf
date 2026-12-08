@@ -11,7 +11,7 @@ mod theme_views;
 
 pub use theme_views::ThemeViews;
 
-pub use files::{PublicAsset, resolve_public_asset, resolve_theme_asset};
+pub use files::{PublicAsset, confined_file, resolve_public_asset, resolve_theme_asset};
 pub use icons::IconRegistry;
 use loader::{ConfinedLoader, EntryKind};
 use oxblade::{

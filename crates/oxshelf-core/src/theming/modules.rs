@@ -78,8 +78,8 @@ pub enum ThemeModuleError {
 }
 
 #[derive(Deserialize)]
-struct Manifest {
-    name: String,
+pub(super) struct Manifest {
+    pub(super) name: String,
     description: String,
     version: String,
 }
@@ -155,7 +155,7 @@ fn load_module(
     }))
 }
 
-fn read_manifest(path: &Path, contents: &str) -> Result<Manifest, ThemeModuleError> {
+pub(super) fn read_manifest(path: &Path, contents: &str) -> Result<Manifest, ThemeModuleError> {
     let json_error = |source| ThemeModuleError::Json {
         path: path.to_owned(),
         source,
@@ -243,7 +243,7 @@ fn entries(dir: &OwnedFd, kind: FileType) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
-fn read_file(dir: &OwnedFd, name: &OsStr) -> io::Result<String> {
+pub(super) fn read_file(dir: &OwnedFd, name: &OsStr) -> io::Result<String> {
     let mut file = File::from(fs::openat(dir, name, FILE_FLAGS, Mode::empty())?);
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
