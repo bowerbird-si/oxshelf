@@ -147,29 +147,29 @@ pub struct Approval {
 ///
 /// ```
 /// use oxshelf_core::mcp::store::PendingAction;
-/// let decision = PendingAction::Deny;
+/// let decision = PendingAction::<()>::Deny;
 /// assert!(matches!(decision, PendingAction::Deny));
 /// ```
-pub enum PendingAction {
+pub enum PendingAction<Display> {
     /// An approval attempt. The account is checked even when it must review the identity again.
     Approve {
         /// The account and freshly classified identity.
         approval: Approval,
-        /// Whether the submitted form showed this exact identity.
-        identity_confirmed: bool,
+        /// Fresh display to return when the submitted form did not show this exact identity.
+        redisplay: Option<Display>,
     },
     /// Consume the request without issuing a grant or code.
     Deny,
 }
 
 /// The outcome of checking a browser approval.
-pub struct PendingDecision {
+pub struct PendingDecision<Display> {
     /// The request whose callback is still registered.
     pub pending: Pending,
     /// The grant and internal authorization code ID, absent on denial.
     pub approved: Option<(Grant, u64)>,
-    /// Current client to display when no decision was consumed.
-    pub redisplay: Option<Client>,
+    /// Display classified under the lock when no decision was consumed.
+    pub redisplay: Option<Display>,
 }
 
 /// A user-approved connection.

@@ -129,10 +129,10 @@ async fn approve(
         Some("browser-state")
     );
     let (grant, _) = store
-        .decide_pending(&pending, NOW, |_, _| {
-            Ok(PendingAction::Approve {
+        .decide_pending(&pending, NOW, |_, _, _| {
+            Ok(PendingAction::<()>::Approve {
                 approval: approval(user, code),
-                identity_confirmed: true,
+                redisplay: None,
             })
         })
         .await?
@@ -233,9 +233,9 @@ async fn cimd_conflicts_and_callback_removal_fail_closed() -> Result {
         assert!(attempted.redirect_uris.is_empty());
         assert!(
             store
-                .decide_pending(&pending, NOW, |_, _| Err(sqlx::Error::Protocol(
-                    "invalid callback reached decision".into()
-                )))
+                .decide_pending(&pending, NOW, |_, _, _| Err::<PendingAction<()>, _>(
+                    sqlx::Error::Protocol("invalid callback reached decision".into())
+                ))
                 .await?
                 .is_none()
         );
@@ -773,10 +773,10 @@ async fn aged_registration_survives_pruning_during_a_live_consent() -> Result {
         assert_eq!(prune().await?.clients, 0);
         assert!(store.client_by_id(&client_id).await?.is_some());
 
-        let decide = store.decide_pending(&pending, NOW, |_, _| {
-            Ok(PendingAction::Approve {
+        let decide = store.decide_pending(&pending, NOW, |_, _, _| {
+            Ok(PendingAction::<()>::Approve {
                 approval: approval(1, "aged-client-code"),
-                identity_confirmed: true,
+                redisplay: None,
             })
         });
         let (pruned, decided) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -789,4 +789,129 @@ async fn aged_registration_survives_pruning_during_a_live_consent() -> Result {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn pruning_releases_orphan_locks_before_waiting_on_another_client() -> Result {
+    use sqlx::Connection;
+
+    for orphan_first in [true, false] {
+        live(move |f, _| async move {
+            f.install_oxshelf().await?;
+            let store = f.repo.mcp_oauth();
+            let aged = NOW - Duration::days(31);
+            let mut ids = [
+                store
+                    .insert_dcr_client(&metadata("aged-a", &[CALLBACK]), aged)
+                    .await?,
+                store
+                    .insert_dcr_client(&metadata("aged-b", &[CALLBACK]), aged)
+                    .await?,
+            ];
+            ids.sort();
+            let [orphan, approving] = if orphan_first {
+                ids
+            } else {
+                let [a, b] = ids;
+                [b, a]
+            };
+            let pending = store
+                .insert_pending(
+                    &approving,
+                    &auth(&["mcp:read"]),
+                    None,
+                    NOW + Duration::minutes(5),
+                    NOW,
+                )
+                .await?;
+            let url = std::env::var("TEST_MYSQL_URL")?;
+            let mut observer = sqlx::MySqlConnection::connect(&url).await?;
+            let mut blocker = sqlx::MySqlConnection::connect(&url).await?;
+            let clients = f.table("mcp_oauth_clients");
+
+            // Block consent on the client before it can lock the pending row.
+            // Otherwise pruning may wait on the expiry scan instead of the client.
+            let mut gate = blocker.begin().await?;
+            let _: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM {clients} WHERE id=? FOR UPDATE"
+            )))
+            .bind(&approving)
+            .fetch_one(&mut *gate)
+            .await?;
+            let writer_f = f.clone();
+            let writer_pending = pending.clone();
+            let writer = tokio::spawn(async move {
+                writer_f
+                    .repo
+                    .mcp_oauth()
+                    .decide_pending(&writer_pending, NOW, |_, _, _| {
+                        Ok(PendingAction::<()>::Approve {
+                            approval: approval(1, "first-grant-code"),
+                            redisplay: None,
+                        })
+                    })
+                    .await
+            });
+            wait_for_query(
+                &mut observer,
+                &format!("SELECT * FROM {clients} WHERE id=%FOR UPDATE"),
+            )
+            .await?;
+
+            let check_interleaving = async {
+                wait_for_query(
+                    &mut observer,
+                    &format!("SELECT id FROM {clients} WHERE id=%FOR UPDATE"),
+                )
+                .await?;
+                let visible: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT EXISTS(SELECT 1 FROM {clients} WHERE id=?)"
+                )))
+                .bind(&orphan)
+                .fetch_one(&mut observer)
+                .await?;
+                // For the first ordering, the orphan must already be gone even
+                // though pruning is still blocked on the approving client.
+                assert_eq!(visible, !orphan_first);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            };
+            let (pruned, observed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(store.prune_expired(NOW, 90, Duration::days(7)), async {
+                    let result = check_interleaving.await;
+                    gate.commit().await?;
+                    result
+                })
+            })
+            .await?;
+            observed?;
+            assert_eq!(pruned?.clients, 1);
+            let (grant, _) = writer
+                .await??
+                .and_then(|decision| decision.approved)
+                .ok_or("approval failed")?;
+            assert_eq!(grant.client_id, approving);
+            assert!(store.client_by_id(&orphan).await?.is_none());
+            assert!(store.client_by_id(&approving).await?.is_some());
+            assert!(store.find_live_pending(&pending, NOW).await?.is_none());
+            assert_eq!(count(&f, "mcp_grants").await?, 1);
+            assert_eq!(count(&f, "mcp_authorization_codes").await?, 1);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_query(observer: &mut sqlx::MySqlConnection, pattern: &str) -> Result {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE ID<>CONNECTION_ID() AND TIME>=1 AND INFO LIKE ?)"
+            ).bind(pattern).fetch_one(&mut *observer).await? {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await??;
+    Ok(())
 }

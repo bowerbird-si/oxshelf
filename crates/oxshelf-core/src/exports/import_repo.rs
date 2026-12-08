@@ -300,7 +300,7 @@ impl<'a> ImportRepo<'a> {
         use tokio::io::AsyncReadExt;
         ensure_import(actor)?;
         let mut tx = self.repo.pool.begin().await.map_err(DomainError::from)?;
-        self.repo.lock_domain(&mut tx).await?;
+        self.repo.lock_domain(&mut tx).await.map_err(DomainError::from)?;
         let table = self.repo.prefix.table("imports");
         let (path, name): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT path,name FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"

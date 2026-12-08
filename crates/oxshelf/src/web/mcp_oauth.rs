@@ -799,16 +799,11 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         client
     };
     let path = format!("/oauth/approve/{id}");
-    let wiki_name = req
-        .ctx
-        .settings
-        .get("app-name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     if !post {
+        let wiki_name = SettingsRepo::new(&req.app.repo).get("app-name").await?;
         let app = display(
             &req.app.config,
-            wiki_name,
+            wiki_name.as_str().unwrap_or_default(),
             &client,
             &pending.authorization.redirect_uri,
         );
@@ -837,7 +832,7 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         _ => return Err(Problem::bad("Choose an approval decision.")),
     };
     let decided = store
-        .decide_pending(id, now, |pending, client| {
+        .decide_pending(id, now, |pending, client, wiki_name| {
             let Some(code) = code.as_ref() else {
                 return Ok(PendingAction::Deny);
             };
@@ -853,16 +848,16 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
                     nonce == Some(snapshot.nonce.as_str()) && snapshot.matches(pending, &app)
                 });
             Ok(PendingAction::Approve {
-                identity_confirmed,
                 approval: Approval {
                     user_id: actor.id(),
                     security_epoch: req.session.security_epoch,
                     mfa_verified: req.session.mfa_verified_for(actor.id()),
                     identity: app.identity(),
-                    family: app.family,
+                    family: app.family.clone(),
                     code_hash: Digest::of(code.expose()),
                     expires_at: now + Span::seconds(cfg.code_ttl_seconds.into()),
                 },
+                redisplay: (!identity_confirmed).then_some(app),
             })
         })
         .await;
@@ -888,13 +883,7 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         }
         Err(_) => return Err(Problem::unavailable()),
     };
-    if let Some(client) = decided.redisplay {
-        let app = display(
-            &req.app.config,
-            wiki_name,
-            &client,
-            &decided.pending.authorization.redirect_uri,
-        );
+    if let Some(app) = decided.redisplay {
         return render_consent(req, &decided.pending, app, true).await;
     }
     req.session

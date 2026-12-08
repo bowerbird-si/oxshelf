@@ -1746,6 +1746,96 @@ async fn changed_cimd_identity_requires_a_fresh_confirmation() -> Result {
 }
 
 #[tokio::test]
+async fn wiki_rename_between_get_and_post_requires_fresh_consent() -> Result {
+    wiki_rename_requires_fresh_consent(false).await
+}
+
+#[tokio::test]
+async fn wiki_rename_during_metadata_refresh_requires_fresh_consent() -> Result {
+    wiki_rename_requires_fresh_consent(true).await
+}
+
+async fn wiki_rename_requires_fresh_consent(in_flight: bool) -> Result {
+    use oxshelf_core::{mcp::McpClientVerdict, settings::SettingsRepo};
+
+    live(move |f| async move {
+        const NAME: &str = "Example Knowledge Hub";
+        let s = Server::start(&f, "", &[("MCP_OAUTH_METADATA_CACHE_HOURS", "1")]).await?;
+        let mut browser = s.browser();
+        browser.login(EMAIL).await?;
+        s.document(AGENT, NAME, CALLBACK);
+        let pending = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
+        let path = location(&pending)?;
+        let pending_id = path.rsplit('/').next().ok_or("missing request id")?;
+        let form = browser.get(path).await?.text().await?;
+        assert!(form.contains(&format!("{NAME} · agent.example.test · Unreviewed")));
+        let fields = approve_fields(&form)?;
+        let settings = SettingsRepo::new(&f.repo);
+        let reply = if in_flight {
+            age_cimd(&f).await?;
+            let admin = f.repo.user_context(1).await?;
+            let pause = Arc::new(FetchPause::default());
+            *s.documents.pause.lock().await = Some(pause.clone());
+            let rename = async {
+                tokio::time::timeout(Duration::from_secs(5), pause.started.notified()).await?;
+                let renamed = settings
+                    .update_application_settings(&admin, "general", &[("app-name", json!(NAME))])
+                    .await;
+                pause.resume.notify_one();
+                renamed?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            };
+            let (reply, renamed) = tokio::join!(browser.post(path, &fields), rename);
+            renamed?;
+            reply?
+        } else {
+            settings.set("app-name", &json!(NAME)).await?;
+            browser.post(path, &fields).await?
+        };
+
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!reply.headers().contains_key(header::LOCATION));
+        let updated = reply.text().await?;
+        assert!(updated.contains(&format!("{NAME} · agent.example.test · Lookalike")));
+        assert!(updated.contains(&format!("uses a name similar to {NAME}")));
+        assert!(updated.contains("Review them and confirm again"));
+        let store = f.repo.mcp_oauth();
+        assert!(
+            store
+                .find_live_pending(pending_id, time::OffsetDateTime::now_utc())
+                .await?
+                .is_some()
+        );
+        assert!(store.connections(1).await?.is_empty());
+        let codes = f.table("mcp_authorization_codes");
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {codes}")))
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(count, 0);
+
+        let approved = browser.post(path, &approve_fields(&updated)?).await?;
+        assert!(param(&Url::parse(location(&approved)?)?, "code")?.starts_with("oxshelf_ac_"));
+        assert!(
+            store
+                .find_live_pending(pending_id, time::OffsetDateTime::now_utc())
+                .await?
+                .is_none()
+        );
+        let connections = store.connections(1).await?;
+        assert_eq!(connections.len(), 1);
+        let identity = connections[0]
+            .identity
+            .as_ref()
+            .ok_or("missing approved identity")?;
+        assert_eq!(identity.client_name, NAME);
+        assert_eq!(identity.client_host, "agent.example.test");
+        assert_eq!(identity.client_verdict, McpClientVerdict::Lookalike);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn legacy_callback_evidence_matches_between_connections_and_revision_attribution() -> Result {
     use oxshelf_core::mcp::McpClientVerdict;
 

@@ -11,7 +11,9 @@ use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
 
-use crate::{DomainError, DomainResult, permissions::Permission, repository::Repository};
+use crate::{
+    DomainError, DomainResult, permissions::Permission, repository::Repository, settings::SettingsRepo,
+};
 
 const CLIENT: &str = "mcp_oauth_clients";
 const GRANT: &str = "mcp_grants";
@@ -297,15 +299,17 @@ impl McpOAuthStore<'_> {
     ///
     /// Denial consumes the request, while redisplay or an error leaves it untouched.
     /// Approval also requires a live, eligible account and a current session epoch.
-    pub async fn decide_pending(
+    /// The callback receives the effective wiki name under the same lock as consent.
+    pub async fn decide_pending<Display>(
         &self,
         id: &str,
         now: OffsetDateTime,
-        decide: impl FnOnce(&Pending, &Client) -> sqlx::Result<PendingAction>,
-    ) -> DomainResult<Option<PendingDecision>> {
+        decide: impl FnOnce(&Pending, &Client, &str) -> sqlx::Result<PendingAction<Display>>,
+    ) -> DomainResult<Option<PendingDecision<Display>>> {
         let mut tx = self.repo.pool.begin().await?;
-        // Serialize with role changes and MFA reset before taking OAuth row locks.
+        // Serialize with role changes, MFA reset and wiki renames before taking OAuth row locks.
         self.repo.lock_domain(&mut tx).await?;
+        let wiki_name = SettingsRepo::new(self.repo).get_on(&mut tx, "app-name").await?;
         let table = self.table(PENDING);
         let client_id: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT mcp_oauth_client_id FROM {table} WHERE id=? AND expires_at>?"
@@ -334,19 +338,16 @@ impl McpOAuthStore<'_> {
             return Ok(None);
         };
         let result = if matches_callback(&client, &pending.authorization) {
-            let approved = match decide(&pending, &client)? {
-                PendingAction::Approve {
-                    approval,
-                    identity_confirmed,
-                } => {
+            let approved = match decide(&pending, &client, wiki_name.as_str().unwrap_or_default())? {
+                PendingAction::Approve { approval, redisplay } => {
                     // The domain lock serializes account locks here with MFA reset and deletion.
                     self.check_approver(&mut tx, &approval).await?;
-                    if !identity_confirmed {
+                    if redisplay.is_some() {
                         tx.rollback().await?;
                         return Ok(Some(PendingDecision {
                             pending,
                             approved: None,
-                            redisplay: Some(client),
+                            redisplay,
                         }));
                     }
                     let grant = self.reuse_grant(&mut tx, &pending, &approval, now).await?;
@@ -1035,25 +1036,85 @@ impl McpOAuthStore<'_> {
         let cutoff = now.saturating_sub(Duration::days(retention_days.into()));
         let mut counts = Pruned::default();
         for (sql, params, count) in [
-            (format!("DELETE FROM {pending} WHERE expires_at<=?"), vec![now], &mut counts.pending),
-            (format!("DELETE FROM {tokens} WHERE (access_expires_at<=? AND
-                      (refresh_expires_at IS NULL OR refresh_expires_at<=?))"),
-             vec![cutoff, cutoff], &mut counts.tokens),
-            (format!("DELETE FROM {codes} WHERE expires_at<=? AND NOT EXISTS
-                      (SELECT 1 FROM {tokens} t WHERE t.mcp_authorization_code_id={codes}.id)"),
-             vec![now], &mut counts.codes),
-            (format!("DELETE FROM {grants} WHERE revoked_at<=?"), vec![cutoff], &mut counts.grants),
-            (format!("DELETE FROM {clients} WHERE
-                      ((registration='dcr' AND created_at<=?) OR (registration='cimd' AND metadata_fetched_at<=?))
-                      AND NOT EXISTS (SELECT 1 FROM {grants} g WHERE g.mcp_oauth_client_id={clients}.id FOR UPDATE)
-                      AND NOT EXISTS (SELECT 1 FROM {pending} p WHERE p.mcp_oauth_client_id={clients}.id FOR UPDATE)"),
-             vec![now.saturating_sub(Duration::days(30)), now.saturating_sub(cimd_retention)], &mut counts.clients),
+            (
+                format!("DELETE FROM {pending} WHERE expires_at<=?"),
+                vec![now],
+                &mut counts.pending,
+            ),
+            (
+                format!(
+                    "DELETE FROM {tokens} WHERE (access_expires_at<=? AND
+                      (refresh_expires_at IS NULL OR refresh_expires_at<=?))"
+                ),
+                vec![cutoff, cutoff],
+                &mut counts.tokens,
+            ),
+            (
+                format!(
+                    "DELETE FROM {codes} WHERE expires_at<=? AND NOT EXISTS
+                      (SELECT 1 FROM {tokens} t WHERE t.mcp_authorization_code_id={codes}.id)"
+                ),
+                vec![now],
+                &mut counts.codes,
+            ),
+            (
+                format!("DELETE FROM {grants} WHERE revoked_at<=?"),
+                vec![cutoff],
+                &mut counts.grants,
+            ),
         ] {
             let mut query = sqlx::query(AssertSqlSafe(sql));
             for param in params {
                 query = query.bind(param);
             }
             *count = query.execute(&self.repo.pool).await?.rows_affected();
+        }
+        let dcr_cutoff = now.saturating_sub(Duration::days(30));
+        let cimd_cutoff = now.saturating_sub(cimd_retention);
+        let aged =
+            "(registration='dcr' AND created_at<=?) OR (registration='cimd' AND metadata_fetched_at<=?)";
+        let candidates: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {clients} WHERE {aged} ORDER BY id"
+        )))
+        .bind(dcr_cutoff)
+        .bind(cimd_cutoff)
+        .fetch_all(&self.repo.pool)
+        .await?;
+        for id in candidates {
+            // Lock in the same order as consent, and release child-index gap
+            // locks before waiting on a different client.
+            let mut tx = self.repo.pool.begin().await?;
+            let eligible: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM {clients} WHERE id=? AND ({aged}) FOR UPDATE"
+            )))
+            .bind(&id)
+            .bind(dcr_cutoff)
+            .bind(cimd_cutoff)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if eligible.is_some() {
+                let mut in_use = false;
+                for child in [&grants, &pending] {
+                    let exists: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT 1 FROM {child} WHERE mcp_oauth_client_id=? LIMIT 1 FOR UPDATE"
+                    )))
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if exists.is_some() {
+                        in_use = true;
+                        break;
+                    }
+                }
+                if !in_use {
+                    counts.clients += sqlx::query(AssertSqlSafe(format!("DELETE FROM {clients} WHERE id=?")))
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                }
+            }
+            tx.commit().await?;
         }
         Ok(counts)
     }

@@ -192,9 +192,15 @@ impl<'a> SettingsRepo<'a> {
 
     /// Writes a value in BookStack's string or JSON array encoding.
     pub async fn set(&self, key: &str, value: &Value) -> sqlx::Result<()> {
-        self.set_on(&mut *self.0.pool.acquire().await?, key, value).await
+        let mut tx = self.0.pool.begin().await?;
+        // Serialize app-name changes with consent, including equivalent keys
+        // under the settings table's collation.
+        self.0.lock_domain(&mut tx).await?;
+        self.set_on(&mut tx, key, value).await?;
+        tx.commit().await
     }
 
+    // The caller must hold the domain lock when writing app-name.
     pub(crate) async fn set_on(
         &self,
         db: &mut MySqlConnection,
@@ -226,10 +232,17 @@ impl<'a> SettingsRepo<'a> {
 
     /// Removes an explicit setting so its default applies again.
     pub async fn remove(&self, key: &str) -> sqlx::Result<()> {
+        let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
+        self.remove_on(&mut tx, key).await?;
+        tx.commit().await
+    }
+
+    async fn remove_on(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<()> {
         let table = self.0.prefix.table("settings");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
             .bind(key)
-            .execute(&self.0.pool)
+            .execute(db)
             .await?;
         Ok(())
     }
@@ -287,12 +300,18 @@ impl<'a> SettingsRepo<'a> {
 
     /// Writes a persisted user setting.
     pub async fn set_user(&self, id: u32, key: &str, value: &str) -> sqlx::Result<()> {
-        self.set(&format!("user:{id}:{key}"), &json!(value)).await
+        self.set_on(
+            &mut *self.0.pool.acquire().await?,
+            &format!("user:{id}:{key}"),
+            &json!(value),
+        )
+        .await
     }
 
     /// Removes a persisted user setting.
     pub async fn remove_user(&self, id: u32, key: &str) -> sqlx::Result<()> {
-        self.remove(&format!("user:{id}:{key}")).await
+        self.remove_on(&mut *self.0.pool.acquire().await?, &format!("user:{id}:{key}"))
+            .await
     }
 }
 
@@ -328,6 +347,7 @@ impl SettingsRepo<'_> {
         };
         actor.require(Permission::SettingsManage)?;
         let mut tx = self.0.pool.begin().await?;
+        self.0.lock_domain(&mut tx).await?;
         for (key, value) in changes {
             self.set_on(&mut tx, key, value).await?;
         }

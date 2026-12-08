@@ -116,7 +116,7 @@ impl Repository {
 impl Repository {
     // All hierarchy, membership and grant changes share a lock. BookStack's schema has
     // no unique composite slug constraint, so a read-check-write requires serialization.
-    pub(crate) async fn lock_domain(&self, db: &mut MySqlConnection) -> DomainResult<()> {
+    pub(crate) async fn lock_domain(&self, db: &mut MySqlConnection) -> sqlx::Result<()> {
         let roles = self.prefix.table("roles");
         sqlx::query_scalar::<_, u32>(AssertSqlSafe(format!(
             "SELECT id FROM {roles} WHERE system_name=? FOR UPDATE"

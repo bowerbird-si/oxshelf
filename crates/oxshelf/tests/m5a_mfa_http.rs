@@ -1476,6 +1476,31 @@ async fn mfa_confirmations_cannot_restore_factors_after_reset() -> Result {
                 assert!(matches!(stale, Err(MfaError::StaleSession)));
                 assert!(mfa.list_methods_for_user(1).await?.is_empty());
 
+                // Leave the pending browser's file intact so confirmation sees
+                // the new epoch during actor resolution, before any writer lock.
+                if pending {
+                    let mut browser = server.client();
+                    // This independent browser has its own login rate-limit bucket.
+                    browser.peer.set_ip(Ipv4Addr::new(198, 51, 100, 43).into());
+                    let (login, _, _) = browser.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?;
+                    login.status(302);
+                    assert_eq!(login.location()?, login_location);
+                    let generated = browser.get(&generate).await?;
+                    let code = setup_code(&generated, method)?;
+                    let fields: Vec<_> = code.as_deref().map(|code| ("code", code)).into_iter().collect();
+                    let before = browser.session_id()?.to_owned();
+                    let csrf = generated.token()?;
+                    f.repo.reset_user_mfa(&admin, 1).await?;
+                    let reply = browser.post_form(&confirm, csrf, None, &fields).await?;
+                    reply.status(302);
+                    assert_eq!(reply.location()?, "/login");
+                    assert_ne!(browser.session_id()?, before);
+                    assert!(!server.storage.path().join(before).exists());
+                    assert!(mfa.list_methods_for_user(1).await?.is_empty());
+                    assert_ne!(browser.get("/login").await?.token()?, csrf);
+                    browser.post_form(&confirm, csrf, None, &fields).await?.status(419);
+                }
+
                 // Reset wins after the HTTP request has authenticated. Hold the
                 // domain row, observe confirmation queue on it, then commit the
                 // reset's epoch change while holding the same account lock.
@@ -1485,6 +1510,7 @@ async fn mfa_confirmations_cannot_restore_factors_after_reset() -> Result {
                 let code = setup_code(&generated, method)?;
                 let fields: Vec<_> = code.as_deref().map(|code| ("code", code)).into_iter().collect();
                 let before = browser.session_id()?.to_owned();
+                let current = f.repo.session_candidate(1).await?.ok_or("missing account")?.security_epoch();
                 let mut reset = f.pool.begin().await?;
                 let _: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
                     "SELECT id FROM {roles} WHERE system_name='admin' FOR UPDATE"

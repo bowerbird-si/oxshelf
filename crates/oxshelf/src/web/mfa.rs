@@ -86,9 +86,8 @@ async fn active_pending_user(req: &mut WebRequest<'_>) -> Result<Option<(UserCon
     {
         return Ok(Some((user, fp)));
     }
-    req.session.mfa.clear_pending_login();
-    req.session.mfa_setup_totp_secret = None;
-    req.session.mfa_setup_backup_codes = None;
+    req.session = Session::default();
+    req.sign_in(None);
     Ok(None)
 }
 
