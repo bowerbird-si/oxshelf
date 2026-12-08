@@ -244,7 +244,7 @@ impl FileCache {
                     "refusing non-regular bounded cache entry",
                 ));
             }
-            if !is_sha1_hex(&name) {
+            if !is_lower_sha1_hex(&name) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unexpected file in bounded cache namespace",
@@ -340,6 +340,11 @@ fn is_two_hex(name: &std::ffi::OsStr) -> bool {
 fn is_sha1_hex(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_lower_sha1_hex(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
 }
 
 fn ttl_expiry(ttl: Duration) -> u64 {
@@ -579,7 +584,7 @@ impl CacheStore for FileCache {
                             "refusing non-regular bounded cache entry",
                         ));
                     }
-                    if !is_sha1_hex(&item.file_name()) {
+                    if !is_lower_sha1_hex(&item.file_name()) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "unexpected file in bounded cache namespace",
@@ -1680,6 +1685,27 @@ mod tests {
         };
         assert_eq!(tmp_prune_err.kind(), io::ErrorKind::InvalidData);
         fs::remove_file(&stray_tmp)?;
+
+        // Uppercase/mixed-case 40-hex filename inside a bounded namespace fails closed without deletion.
+        let upper_hex = dir
+            .path()
+            .join(BOUNDED_DIR)
+            .join("saml2_acs")
+            .join("A".repeat(40));
+        fs::write(&upper_hex, b"0000000001expired")?;
+        let Err(upper_put_err) =
+            worker2.put_bounded("saml2_acs", "next", b"v", Duration::from_secs(60), 4, 100)
+        else {
+            return Err(io::Error::other("uppercase hex file must fail closed on put"));
+        };
+        assert_eq!(upper_put_err.kind(), io::ErrorKind::InvalidData);
+        assert!(upper_hex.exists());
+        let Err(upper_prune_err) = worker2.prune_expired() else {
+            return Err(io::Error::other("uppercase hex file must fail closed on prune"));
+        };
+        assert_eq!(upper_prune_err.kind(), io::ErrorKind::InvalidData);
+        assert!(upper_hex.exists());
+        fs::remove_file(&upper_hex)?;
 
         // Ancestor symlink under cache root is refused for put_bounded and prune_expired.
         #[cfg(unix)]
