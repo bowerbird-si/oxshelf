@@ -1179,7 +1179,7 @@ impl ImageService<'_> {
         // explicit boundary). CAST keeps case-insensitive collations byte-exact on paths.
         let drawing = "CONCAT('[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(', q.double_quote,
             '0*', i.id, q.double_quote, '|', q.single_quote, '0*', i.id, q.single_quote,
-            '|0*', i.id, '([[:space:]>/]|$))')";
+            '|0*', i.id, '([[:space:]>/]|&gt;|&#0*62;|&#[xX]0*3[eE];|$))')";
         let used = |alias: &str| {
             format!(
                 "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.html AS BINARY))>0 OR

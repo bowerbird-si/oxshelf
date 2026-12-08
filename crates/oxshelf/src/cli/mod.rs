@@ -238,31 +238,41 @@ impl Console<'_> {
         Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
     }
 
-    async fn read_password(&mut self, prompt: &str) -> Result<PasswordRead> {
+    async fn read_password(
+        &mut self,
+        prompt: &str,
+        #[cfg(unix)] signals: Option<&mut UnixSignals>,
+    ) -> Result<PasswordRead> {
         if !self.terminal_stdin {
             return Ok(PasswordRead::Entered(self.prompt(prompt)?));
         }
         #[cfg(unix)]
         {
-            use tokio::{
-                io::{AsyncBufReadExt, BufReader},
-                signal::unix::{SignalKind, signal},
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut local_signals;
+            let signals = match signals {
+                Some(signals) => signals,
+                None => {
+                    local_signals = UnixSignals::install()?;
+                    &mut local_signals
+                }
             };
-            // Register signal handlers before disabling echo so Ctrl-C / SIGTERM
-            // always unwind through the drop guard and restore terminal state.
-            let mut sigint = signal(SignalKind::interrupt())?;
-            let mut sigterm = signal(SignalKind::terminate())?;
-            let echo = TerminalEcho::disable()?;
+            let mut echo = TerminalEcho::disable()?;
             writeln!(self.err, "{prompt}")?;
             self.err.flush()?;
             let mut reader = BufReader::new(tokio::io::stdin());
             let mut answer = String::new();
             let result = tokio::select! {
                 line = reader.read_line(&mut answer) => {
-                    line.map(|_| PasswordRead::Entered(answer.trim_end_matches(['\r', '\n']).to_owned()))
+                    match line {
+                        Ok(_) => {
+                            echo.keep_input();
+                            Ok(PasswordRead::Entered(answer.trim_end_matches(['\r', '\n']).to_owned()))
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
-                _ = sigint.recv() => Ok(PasswordRead::Interrupted(130)),
-                _ = sigterm.recv() => Ok(PasswordRead::Interrupted(143)),
+                code = signals.interrupted() => Ok(PasswordRead::Interrupted(code)),
             };
             drop(echo);
             let _ = writeln!(self.err);
@@ -294,7 +304,34 @@ enum PasswordRead {
 }
 
 #[cfg(unix)]
-struct TerminalEcho(rustix::termios::Termios);
+struct UnixSignals {
+    sigint: tokio::signal::unix::Signal,
+    sigterm: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl UnixSignals {
+    fn install() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            sigint: signal(SignalKind::interrupt())?,
+            sigterm: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn interrupted(&mut self) -> u8 {
+        tokio::select! {
+            _ = self.sigint.recv() => 130,
+            _ = self.sigterm.recv() => 143,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct TerminalEcho {
+    original: rustix::termios::Termios,
+    flush_input: bool,
+}
 
 #[cfg(unix)]
 impl TerminalEcho {
@@ -305,7 +342,14 @@ impl TerminalEcho {
         let mut hidden = original.clone();
         hidden.local_modes.remove(LocalModes::ECHO | LocalModes::ECHONL);
         tcsetattr(&stdin, OptionalActions::Now, &hidden)?;
-        Ok(Self(original))
+        Ok(Self {
+            original,
+            flush_input: true,
+        })
+    }
+
+    fn keep_input(&mut self) {
+        self.flush_input = false;
     }
 }
 
@@ -313,8 +357,14 @@ impl TerminalEcho {
 impl Drop for TerminalEcho {
     fn drop(&mut self) {
         use rustix::termios::{OptionalActions, tcsetattr};
+        let action = if self.flush_input {
+            // Discard any partially typed password queued in the TTY input buffer.
+            OptionalActions::Flush
+        } else {
+            OptionalActions::Now
+        };
         // Retry on a signal interrupt so even an early I/O error restores echo.
-        while tcsetattr(io::stdin(), OptionalActions::Now, &self.0) == Err(rustix::io::Errno::INTR) {}
+        while tcsetattr(io::stdin(), action, &self.original) == Err(rustix::io::Errno::INTR) {}
     }
 }
 
@@ -657,6 +707,19 @@ async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
     )?;
     let name = detail("name", initial.then_some("Admin"), "Name for the new admin:")?;
     let external = args.value("external-auth-id");
+    #[cfg(unix)]
+    let mut signals = if console.terminal_stdin
+        && !generate
+        && args.value("password").is_none()
+        && external.is_none()
+        && !args.has("no-interaction")
+    {
+        // Keep SIGINT/SIGTERM handling active from password entry through DB commit
+        // because tokio's Unix signal handlers remain installed for process lifetime.
+        Some(UnixSignals::install()?)
+    } else {
+        None
+    };
     let password = if generate {
         Some(Alphanumeric.sample_string(&mut rand::rng(), 32))
     } else if let Some(password) = args.value("password") {
@@ -667,7 +730,11 @@ async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
         return Err(invalid("required administrator details are missing"));
     } else {
         match console
-            .read_password("Password for the new admin (at least 8 characters, at most 71 UTF-8 bytes):")
+            .read_password(
+                "Password for the new admin (at least 8 characters, at most 71 UTF-8 bytes):",
+                #[cfg(unix)]
+                signals.as_mut(),
+            )
             .await?
         {
             PasswordRead::Entered(value) => Some(value),
@@ -680,12 +747,24 @@ async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
             "provide an email address and a name of at least two characters",
         ));
     }
-    if ctx
-        .repo
-        .provision_admin(&name, &email, password.as_deref(), external, initial)
-        .await?
-        .is_none()
-    {
+    let provisioned = {
+        #[cfg(unix)]
+        if let Some(signals) = signals.as_mut() {
+            tokio::select! {
+                result = ctx.repo.provision_admin(&name, &email, password.as_deref(), external, initial) => result?,
+                code = signals.interrupted() => return Ok(code),
+            }
+        } else {
+            ctx.repo
+                .provision_admin(&name, &email, password.as_deref(), external, initial)
+                .await?
+        }
+        #[cfg(not(unix))]
+        ctx.repo
+            .provision_admin(&name, &email, password.as_deref(), external, initial)
+            .await?
+    };
+    if provisioned.is_none() {
         writeln!(
             console.err,
             "Non-default admin already exists. Skipping account creation."

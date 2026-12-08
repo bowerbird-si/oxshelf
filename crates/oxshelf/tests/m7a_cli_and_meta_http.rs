@@ -720,30 +720,36 @@ async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
         let database = urlencoding_component(url.path().trim_start_matches('/'))?;
         let port = url.port().unwrap_or(3306).to_string();
         let typed = "terminal-passphrase-9!";
-        let output = std::process::Command::new("python3")
-            .arg("-c")
-            .arg(include_str!("support/admin_password_pty.py"))
-            .arg(env!("CARGO_BIN_EXE_oxshelf"))
-            .env("OXSHELF_PTY_PASSWORD", typed)
-            .env("DB_CONNECTION", "mysql")
-            .env_remove("DB_SOCKET")
-            .env(
-                "DB_HOST",
-                url.host_str()
-                    .ok_or_else(|| io::Error::other("no test DB host"))?,
-            )
-            .env("DB_PORT", port)
-            .env("DB_USERNAME", user)
-            .env("DB_PASSWORD", password)
-            .env("DB_DATABASE", database)
-            .env("DB_TABLE_PREFIX", config.table_prefix().as_str())
-            .env("BCRYPT_ROUNDS", "4")
-            .env("APP_URL", "https://wiki.example.test")
-            .current_dir(root.path())
-            .output()?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| io::Error::other("no test DB host"))?
+            .to_owned();
+        let prefix = config.table_prefix().as_str().to_owned();
+        let root_dir = root.path().to_path_buf();
+        let run_pty_mode = move |mode: &str| -> Result<std::process::Output> {
+            Ok(std::process::Command::new("python3")
+                .arg("-c")
+                .arg(include_str!("support/admin_password_pty.py"))
+                .arg(env!("CARGO_BIN_EXE_oxshelf"))
+                .arg(mode)
+                .env("OXSHELF_PTY_PASSWORD", typed)
+                .env("DB_CONNECTION", "mysql")
+                .env_remove("DB_SOCKET")
+                .env("DB_HOST", &host)
+                .env("DB_PORT", &port)
+                .env("DB_USERNAME", &user)
+                .env("DB_PASSWORD", &password)
+                .env("DB_DATABASE", &database)
+                .env("DB_TABLE_PREFIX", &prefix)
+                .env("BCRYPT_ROUNDS", "4")
+                .env("APP_URL", "https://wiki.example.test")
+                .current_dir(&root_dir)
+                .output()?)
+        };
+        let output = run_pty_mode("prompt_and_normal")?;
         assert!(
             output.status.success(),
-            "PTY test failed: {}",
+            "PTY prompt/normal test failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
@@ -752,13 +758,41 @@ async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
                 .windows(b"Admin account configured.".len())
                 .any(|line| line == b"Admin account configured.")
         );
-        let interrupted: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {} WHERE email='interrupted@example.test'",
+        for absent in ["interrupted@example.test", "sigterm@example.test"] {
+            let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {} WHERE email=?",
+                f.table("users")
+            )))
+            .bind(absent)
+            .fetch_one(&f.pool)
+            .await?;
+            assert_eq!(count, 0, "{absent} should not be created when interrupted");
+        }
+        // Hold the domain lock so create-admin blocks inside provision_admin after password entry,
+        // then verify Ctrl-C still terminates it cleanly without creating the account.
+        let mut locker = f.pool.begin().await?;
+        let _: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {} WHERE system_name='admin' FOR UPDATE",
+            f.table("roles")
+        )))
+        .fetch_one(&mut *locker)
+        .await?;
+        let locked_output = tokio::task::spawn_blocking(move || run_pty_mode("locked_provisioning"))
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))??;
+        locker.rollback().await?;
+        assert!(
+            locked_output.status.success(),
+            "PTY locked-provisioning interrupt test failed: {}",
+            String::from_utf8_lossy(&locked_output.stderr)
+        );
+        let locked_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {} WHERE email='locked-interrupt@example.test'",
             f.table("users")
         )))
         .fetch_one(&f.pool)
         .await?;
-        assert_eq!(interrupted, 0);
+        assert_eq!(locked_count, 0);
         assert!(
             !output
                 .stdout
@@ -1027,10 +1061,21 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
         exec(&f, format!("INSERT INTO {} (page_id,name,html,text,slug,book_slug,markdown,revision_number) VALUES (1,'','history.png','','','','',1)", f.table("page_revisions"))).await?;
         let folder = root.path().join("storage/uploads/images/gallery");
         std::fs::create_dir_all(&folder)?;
-        for (name, kind) in [("current","gallery"), ("history","gallery"), ("unused","drawio"), ("book","cover_book"), ("shelf","cover_bookshelf"), ("user","user"), ("system","system")] {
-            sqlx::query(AssertSqlSafe(format!("INSERT INTO {} (name,path,url,type,uploaded_to) VALUES (?,?,?, ?,1)", f.table("images"))))
+        let mut base_ids = std::collections::BTreeMap::new();
+        for (name, kind) in [
+            ("current", "gallery"),
+            ("history", "gallery"),
+            ("unused", "drawio"),
+            ("book", "cover_book"),
+            ("shelf", "cover_bookshelf"),
+            ("user", "user"),
+            ("system", "system"),
+            ("book-desc-gallery", "gallery"),
+        ] {
+            let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {} (name,path,url,type,uploaded_to) VALUES (?,?,?, ?,1)", f.table("images"))))
                 .bind(name).bind(format!("/uploads/images/gallery/{name}.png")).bind(format!("https://wiki.example.test/images/{name}.png"))
-                .bind(kind).execute(&f.pool).await?;
+                .bind(kind).execute(&f.pool).await?.last_insert_id();
+            base_ids.insert(name, id);
             std::fs::write(folder.join(format!("{name}.png")), b"fixture")?;
         }
         let users = f.table("users");
@@ -1046,6 +1091,8 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
             "chapter-desc-drawing",
             "unquoted-page-drawing",
             "unquoted-nearby-drawing",
+            "escaped-unquoted-rev-drawing",
+            "escaped-unquoted-nearby-drawing",
         ] {
             let id = sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to) VALUES (?,?,?,'drawio',1)"
@@ -1068,7 +1115,10 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {containers} SET description_html=? WHERE entity_type='book' AND entity_id=1"
         )))
-        .bind(format!(r#"<div drawio-diagram="{}"><img src="/preview"></div>"#, drawings[4]))
+        .bind(format!(
+            r#"<div drawio-diagram="{}"><img src="/preview"></div><img src="/uploads/images/gallery/book-desc-gallery.png">"#,
+            drawings[4]
+        ))
         .execute(&f.pool)
         .await?;
         sqlx::query(AssertSqlSafe(format!(
@@ -1087,33 +1137,73 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
             .execute(&f.pool).await?;
         let revisions = f.table("page_revisions");
         sqlx::query(AssertSqlSafe(format!("UPDATE {revisions} SET markdown=? WHERE page_id=1")))
-            .bind(format!("<div drawio-diagram='{}'><img src='/preview'></div>", drawings[1]))
+            .bind(format!(
+                "<div drawio-diagram='{}'><img src='/preview'></div> &lt;div drawio-diagram={}&gt; &lt;div drawio-diagram={}0&gt;",
+                drawings[1], drawings[8], drawings[9]
+            ))
             .execute(&f.pool).await?;
         let (_, output, _) = command(&f, &config, root.path(), &["bookstack:cleanup-images", "-v"], "").await?;
         assert!(output.contains("unused.png"));
         assert!(output.contains("nearby-drawing.png"));
         assert!(output.contains("unquoted-nearby-drawing.png"));
+        assert!(output.contains("escaped-unquoted-nearby-drawing.png"));
         assert!(!output.contains("history.png"));
         assert!(!output.contains("revision-drawing.png"));
+        assert!(!output.contains("escaped-unquoted-rev-drawing.png"));
+        assert!(!output.contains("book-desc-gallery.png"));
         assert!(!output.contains("book-desc-drawing.png"));
         assert!(!output.contains("chapter-desc-drawing.png"));
         assert!(!output.contains("unquoted-page-drawing.png"));
-        assert_eq!(count(&f, "images").await?, 15);
+        assert_eq!(count(&f, "images").await?, 18);
         assert_eq!(command(&f, &config, root.path(), &["bookstack:cleanup-images", "-f", "-n"], "").await?.0, 0);
-        assert!(!folder.join("unused.png").exists());
-        assert!(!folder.join("nearby-drawing.png").exists());
-        assert!(!folder.join("unquoted-nearby-drawing.png").exists());
-        assert_eq!(count(&f, "images").await?, 12);
+        for removed in [
+            "unused",
+            "nearby-drawing",
+            "unquoted-nearby-drawing",
+            "escaped-unquoted-nearby-drawing",
+        ] {
+            assert!(!folder.join(format!("{removed}.png")).exists(), "{removed}.png should be deleted");
+        }
+        let after_force: std::collections::BTreeSet<u64> = sqlx::query_scalar::<_, u32>(AssertSqlSafe(format!(
+            "SELECT id FROM {images} ORDER BY id"
+        )))
+        .fetch_all(&f.pool)
+        .await?
+        .into_iter()
+        .map(u64::from)
+        .collect();
+        let expected_after_force: std::collections::BTreeSet<u64> = [
+            base_ids["current"],
+            base_ids["history"],
+            base_ids["book"],
+            base_ids["shelf"],
+            base_ids["user"],
+            base_ids["system"],
+            base_ids["book-desc-gallery"],
+            drawings[0],
+            drawings[1],
+            drawings[2],
+            drawings[4],
+            drawings[5],
+            drawings[6],
+            drawings[8],
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(after_force, expected_after_force);
         assert!(folder.join("revision-drawing.png").is_file());
+        assert!(folder.join("escaped-unquoted-rev-drawing.png").is_file());
         assert_eq!(command(&f, &config, root.path(), &["bookstack:cleanup-images", "-a", "-f", "-n"], "").await?.0, 0);
         assert!(!folder.join("history.png").exists());
         assert!(!folder.join("revision-drawing.png").exists());
+        assert!(!folder.join("escaped-unquoted-rev-drawing.png").exists());
         for name in [
             "current",
             "book",
             "shelf",
             "user",
             "system",
+            "book-desc-gallery",
             "current-drawing",
             "encoded-drawing",
             "book-desc-drawing",
@@ -1122,7 +1212,30 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
         ] {
             assert!(folder.join(format!("{name}.png")).is_file(), "expected {name}.png to survive");
         }
-        assert_eq!(count(&f, "images").await?, 10);
+        let after_all: std::collections::BTreeSet<u64> = sqlx::query_scalar::<_, u32>(AssertSqlSafe(format!(
+            "SELECT id FROM {images} ORDER BY id"
+        )))
+        .fetch_all(&f.pool)
+        .await?
+        .into_iter()
+        .map(u64::from)
+        .collect();
+        let expected_after_all: std::collections::BTreeSet<u64> = [
+            base_ids["current"],
+            base_ids["book"],
+            base_ids["shelf"],
+            base_ids["user"],
+            base_ids["system"],
+            base_ids["book-desc-gallery"],
+            drawings[0],
+            drawings[2],
+            drawings[4],
+            drawings[5],
+            drawings[6],
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(after_all, expected_after_all);
         Ok(())
     }).await
 }
