@@ -148,7 +148,7 @@ impl AuditLog {
         };
         let query = QueryParams::parse(query_string.as_bytes()).map_err(framework_error)?;
         let actor = request.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
-        let data = m3c::audit_data(&request.app.repo, actor, &query)
+        let data = m3c::audit_data(&request.app.repo, actor, &query, &request.view.locale)
             .await
             .map_err(framework_error)?;
         let mut ctx = request.view;
@@ -255,6 +255,8 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
             wire.update_uri = Some(update);
             wire.script_uri = Some(script);
             wire.csp = true;
+            // Preserve the audit component markup used before Oxwire 0.1.
+            wire.inject_morph_markers = false;
             wire.payload.max_body_bytes = Some(MAX_BODY);
             wire.bind = BindMode::Session;
             wire.component_locations.clear();
@@ -390,7 +392,7 @@ pub(super) async fn mount(req: &mut WebRequest<'_>) -> Result<Response> {
     if !can_view(req.actor()?) {
         return Err(super::forbidden());
     }
-    let mut data = json!({"audit_shell": true});
+    let mut data = json!({"audit_shell": true, "page_title": "Audit Log"});
     super::m4c_themes::apply_layout(req, "settings.audit", &mut data);
     let shell = req.app.views.render("settings.audit", data, &req.ctx);
     let slot = format!(r#"<div data-audit-mount="{}"></div>"#, req.ctx.csp_nonce);
@@ -398,7 +400,7 @@ pub(super) async fn mount(req: &mut WebRequest<'_>) -> Result<Response> {
         if req.app.theme.root.is_some() {
             // A whole-page theme override predating the component may not
             // use the audit fragment or its mount slot. Keep its original GET.
-            let mut data = m3c::audit_data(&req.app.repo, req.member()?, &req.query).await?;
+            let mut data = m3c::audit_data(&req.app.repo, req.member()?, &req.query, &req.ctx.locale).await?;
             data["list_options"]["sort_control"]["audit_wire"] = Value::Bool(false);
             return req.render("settings.audit", data);
         }

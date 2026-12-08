@@ -483,15 +483,17 @@ impl ViewEngine {
             .collect();
         let blocks = loader.adjacent.blocks.clone();
         let builder = Environment::builder(loader)
-            .options(Options {
-                limits: Limits {
-                    depth: 32,
-                    output: 4 * 1024 * 1024,
-                    iterations: 20_000,
-                    expansion: 20_000,
-                },
-                double_encode: true,
-            })
+            .options(
+                Options::default()
+                    .with_limits(
+                        Limits::default()
+                            .with_depth(32)
+                            .with_output(4 * 1024 * 1024)
+                            .with_iterations(20_000)
+                            .with_expansion(20_000),
+                    )
+                    .with_double_encode(true),
+            )
             .work_limit(32 * 1024 * 1024)
             .translator(catalogs);
         Ok(Self {
@@ -622,20 +624,21 @@ impl ViewEngine {
         context.insert("has_old_input".into(), Value::Bool(!req.old_input.0.is_empty()));
         let mut session = values(&req.session);
         session.insert("_token".into(), Value::string(req.csrf_token.as_str()));
-        let request = RequestContext {
-            locale: Some(locale.to_owned()),
-            session,
-            old_input: values(&req.old_input.0),
-            errors: values(&req.errors),
-            context,
-            user: req.user.as_ref().map(|_| user),
-            abilities: req
-                .permissions
-                .iter()
-                .map(|(key, allowed)| (key.clone(), *allowed))
-                .collect(),
-            ..Default::default()
-        };
+        let mut request = RequestContext::default()
+            .with_locale(locale)
+            .with_session(session)
+            .with_old_input(values(&req.old_input.0))
+            .with_errors(values(&req.errors))
+            .with_context(context)
+            .with_abilities(
+                req.permissions
+                    .iter()
+                    .map(|(key, allowed)| (key.clone(), *allowed))
+                    .collect(),
+            );
+        if req.user.is_some() {
+            request = request.with_user(user);
+        }
         let mut metadata = ValueMap::new();
         metadata.insert("csp_nonce".into(), Value::string(req.csp_nonce.as_str()));
         metadata.insert("locale".into(), Value::Json(&locale_data));

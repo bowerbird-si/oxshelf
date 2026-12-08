@@ -785,6 +785,7 @@ async fn legacy_audit_theme_overrides_keep_the_authorized_get() -> Result {
         let path = "/settings/audit?event=page_create";
         let html = markup(h.get(path, Some(MEMBER), "").await?).await?;
         assert!(html.contains("Theme audit: page_create"));
+        assert!(html.contains("<title>Audit Log | "));
         assert!(!html.contains("wire:snapshot"));
         h.add_reader(&f).await?;
         assert_eq!(

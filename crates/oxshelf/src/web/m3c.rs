@@ -143,6 +143,7 @@ pub(super) async fn audit_data(
     repo: &Repository,
     actor: &oxshelf_core::auth::UserContext,
     query_params: &super::QueryParams,
+    locale: &str,
 ) -> Result<Value> {
     let path = "/settings/audit";
     let query = |key| query_params.text(key);
@@ -174,7 +175,7 @@ pub(super) async fn audit_data(
         if let Some(info) = profiles.get(&user.id)
             && let Some(map) = view.as_object_mut()
         {
-            admin::apply_profile_info(map, info, &now, &req.ctx.locale);
+            admin::apply_profile_info(map, info, &now, locale);
         }
         view
     };

@@ -2684,8 +2684,8 @@ dependencies = [
  "cap-std",
  "laravel-rust",
  "laravel-rust-markdown-core",
- "oxblade",
- "oxblade-laravel",
+ "oxblade 0.3.5",
+ "oxblade-laravel 0.3.5",
  "rustix",
  "sha2 0.11.3",
  "uuid",
@@ -3621,18 +3621,37 @@ dependencies = [
  "inventory",
  "jiff 1.1.0",
  "laravel-rust-format-core",
- "oxblade-macros",
+ "oxblade-macros 0.3.5",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "oxblade-icons"
-version = "0.2.0"
+name = "oxblade"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "477fadd54df2c054c37ac4d988f2202c4a76793e7833d4b120322e04d444b173"
+checksum = "faac3322a89579961e181f259fb725a5eb00b9b35f64a4e71313860a78a3e56b"
 dependencies = [
- "oxblade",
+ "blake3",
+ "indexmap",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust-format-core",
+ "oxblade-macros 0.4.3",
+ "pcre2",
+ "regex",
+ "serde",
+ "serde_json",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "oxblade-icons"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62aafeb3bf9e0ffe599b889ee9d0f70448c4baf021c2df699e985600bf264ba6"
+dependencies = [
+ "oxblade 0.4.3",
  "serde",
 ]
 
@@ -3648,7 +3667,24 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "laravel-vite-rust",
- "oxblade",
+ "oxblade 0.3.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxblade-laravel"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3604e3db502c738a047324cb10ac3d8b38a3de9312277d65dff8c87ddb8be134"
+dependencies = [
+ "axum",
+ "blake3",
+ "http-body-util",
+ "laravel-rust",
+ "laravel-rust-core",
+ "laravel-vite-rust",
+ "oxblade 0.4.3",
  "serde",
  "serde_json",
 ]
@@ -3658,6 +3694,19 @@ name = "oxblade-macros"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edcb4cf1a7a5a558a13e049baf014c17388537b5f4bbcd9cc4bf85992844481c"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "oxblade-macros"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "629628be2323fefc2aefea9a488b70123cc33682eec9c35c640caca5456b66bf"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3684,6 +3733,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-format-core",
  "laravel-rust-google2fa-core",
+ "laravel-rust-http",
  "laravel-rust-image",
  "laravel-rust-ldap-core",
  "laravel-rust-mcp-oauth",
@@ -3696,11 +3746,13 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "oxblade-laravel 0.4.3",
  "oxshelf-cache",
  "oxshelf-core",
  "oxshelf-lang",
  "oxshelf-mail",
  "oxshelf-views",
+ "oxwire",
  "percent-encoding",
  "rand 0.10.4",
  "reqwest",
@@ -3799,7 +3851,7 @@ dependencies = [
 name = "oxshelf-lang"
 version = "0.1.1"
 dependencies = [
- "oxblade",
+ "oxblade 0.4.3",
  "regex",
  "tempfile",
 ]
@@ -3820,7 +3872,7 @@ dependencies = [
 name = "oxshelf-views"
 version = "0.1.1"
 dependencies = [
- "oxblade",
+ "oxblade 0.4.3",
  "oxblade-icons",
  "oxshelf-core",
  "oxshelf-lang",
@@ -3830,6 +3882,71 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "oxwire"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6b8dd2a152c3b38ea8d7617a3916ba51752b19dbb640c77d6d2d8305eb7cfcc"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "form_urlencoded",
+ "futures-util",
+ "heck",
+ "hex",
+ "indexmap",
+ "inventory",
+ "jiff 1.1.0",
+ "laravel-rust",
+ "laravel-rust-http",
+ "matchit",
+ "mime",
+ "oxblade 0.4.3",
+ "oxblade-laravel 0.4.3",
+ "oxwire-core",
+ "oxwire-macros",
+ "percent-encoding",
+ "proc-macro2",
+ "rand 0.10.4",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "syn 3.0.10",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "oxwire-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "759a7fa05f3d239c19f08d702ce63fae7516d4c37236bf6b45e8a9e99f2fa9f1"
+dependencies = [
+ "hkdf",
+ "hmac",
+ "indexmap",
+ "jiff 1.1.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "oxwire-macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "318e860fef42e661a349c6c7a21db336cc7f689f8413325527bea26d52f66721"
+dependencies = [
+ "heck",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -6190,6 +6307,12 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

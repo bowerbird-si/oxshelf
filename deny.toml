@@ -54,5 +54,3 @@ skip = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Temporary pre-release pin until oxwire 0.1.0 is published (GIN-3093).
-allow-git = ["https://github.com/bowerbird-si/oxwire"]

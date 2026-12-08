@@ -664,8 +664,7 @@ fn page_show_expands_the_current_chapter_in_book_navigation() -> Result<(), oxsh
 }
 
 #[test]
-fn oxblade_icons_blade_directive_and_component_render_on_oxblade_034()
--> Result<(), Box<dyn std::error::Error>> {
+fn oxblade_icons_blade_directive_and_component_render() -> Result<(), Box<dyn std::error::Error>> {
     use oxshelf_views::RenderRequestContext;
     use serde_json::json;
     use std::fs;

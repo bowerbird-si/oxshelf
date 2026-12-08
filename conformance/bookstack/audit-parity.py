@@ -356,7 +356,12 @@ def run_static_audit(repo_root: Path, report: AuditReport) -> None:
 
     # 9. Verify every layout-extending direct .render("...") passes page_title
     # (Skip helper-built maps where page_title is populated before calling .render)
-    prepopulated_title_views = {"api-docs.index", "home.default", "home.specific-page", "pages.show"}
+    prepopulated_title_views = {
+        "api-docs.index", "home.default", "home.specific-page", "pages.show",
+        # Audit shell and legacy theme fallback supply titles through their view data.
+        # Both rendered titles are asserted in the MySQL HTTP tests.
+        "settings.audit",
+    }
     missing_titles: list[str] = []
     for rs in sorted(web_root.rglob("*.rs")):
         text = rs.read_text(encoding="utf-8")

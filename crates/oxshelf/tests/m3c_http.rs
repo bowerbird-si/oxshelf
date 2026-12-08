@@ -1083,6 +1083,7 @@ async fn audit_wire_preserves_deep_links_and_updates_filters_sort_and_page() -> 
         let path = "/settings/audit?event=book_create&event=page_create&user=1&date_from=2000-01-01&date_to=2099-12-31&ip=203.0.&sort=type&order=asc&page=2";
         let html = h.html(path).await?;
         assert!(html.contains("Audit fixture 100"));
+        assert!(html.contains("<title>Audit Log | "));
         assert!(!html.contains("Audit fixture 000") && !html.contains("Audit book fixture"));
         assert!(html.contains("203.0.x.x") && !html.contains("203.0.113.42"));
         let effects: Value = serde_json::from_str(&wire_attr(&html, "wire:effects")?)?;
@@ -1130,7 +1131,7 @@ async fn audit_wire_preserves_deep_links_and_updates_filters_sort_and_page() -> 
 #[tokio::test]
 async fn audit_wire_rechecks_both_permissions_before_updates() -> Result {
     live(|f| async move {
-        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("BCRYPT_ROUNDS", "4")])?;
         let repo = f.repo.clone().with_auth_options(&config);
         let admin = repo.user_context(1).await?;
         let mut role = RoleInput {
