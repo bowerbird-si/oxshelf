@@ -292,7 +292,73 @@ This document describes the security boundaries, threats, and mitigations for `o
     - LDAP dumps show binary attributes as their length and never include `LDAP_PASS`.
     - OxShelf logs a startup warning whenever any dump flag is on.
 
-## 4. Residual risks and non-goals (M5 scope)
+### T25. MCP confused-deputy, scope escalation, and BookStack permission bypass (M6)
+
+- **Risk:**
+  - An AI assistant holding a read-only token attempts to mutate or delete wiki content, or an initial 401 challenge coaxes a client into requesting broad write/delete scopes by default.
+  - A user who holds `access-api` or whose `access-mcp` permission, email confirmation, or MFA compliance was revoked continues calling MCP tools with an existing Bearer token.
+  - An MCP tool leaks private books, restricted chapters, another user's draft page, or historical page revisions to a user who holds `PageViewAll` without `RevisionViewAll`.
+- **Mitigation:**
+  - **Least-privilege 401 challenge:** Unauthenticated `POST /mcp` returns `401` with `WWW-Authenticate: Bearer resource_metadata="...", scope="mcp:read offline_access"` — never advertising `mcp:write` or `mcp:delete`.
+  - **Explicit opt-in scopes:** Every `tools/call` enforces its required scope (`mcp:read`, `mcp:write`, or `mcp:delete`) before executing the tool; missing scopes return HTTP `403` with `error="insufficient_scope"` and the exact missing scope.
+  - **Live eligibility on every request:** Bearer verification reads from the database writer and enforces `!actor.is_guest()`, `email_confirmed`, `Permission::AccessMcp`, and live `mfa_enforced` role compliance on every request; revoking `access-mcp`, confirming revocation, or deleting the user takes effect immediately.
+  - **Exact BookStack permission parity:** Every tool delegates to OxShelf's visibility-checked `Repository` queries (`JointPermission` / `PermissionApplicator`). `list_page_revisions`, `get_page_revision`, and `restore_page_revision` separately require `Permission::RevisionViewAll` in addition to `PageView`.
+
+### T26. OAuth 2.1 client impersonation, look-alike phishing, clickjacking, and callback hijacking (M6)
+
+- **Risk:**
+  - An unreviewed or malicious MCP client registers via DCR/CIMD claiming to be "Claude", "ChatGPT", "C-l-a-u-d-e", "OxShelf", or the wiki's `APP_NAME` (including Unicode confusable characters) to phish approval.
+  - An attacker frames `/oauth/approve/{id}` to clickjack consent, or tampers with `redirect_uri` / removes a callback from a CIMD document mid-approval to divert authorization codes.
+  - Errors before client and callback verification redirect to attacker-controlled URIs.
+- **Mitigation:**
+  - **Verified identity & look-alike defense:** Approval uses `laravel-rust-mcp-oauth::protocol::known_clients::identify` and `names::lookalike_of` (Unicode confusable folding + protected names `"OxShelf"`, `"BookStack"`, `APP_NAME`, and built-in known clients) to classify apps as `Verified`, `LocalProgram`, `Unreviewed`, or `Lookalike`, showing explicit cancel warnings for look-alikes and labeling local/unreviewed claims separately.
+  - **Exact callback & transaction re-checks:** `redirect_uri` must match a registered callback exactly (`redirect_uri::matches`); invalid client/callback errors render a local problem page without redirecting. Both `decide_pending` and `exchange_code` lock the client row and re-verify the callback is still registered inside the transaction; concurrent CIMD refreshes intersect callbacks when versions conflict.
+  - **Browser & CSRF defenses:** `/oauth/approve/{id}` requires OxShelf's full login + MFA gate, protects POST decisions with OxShelf's CSRF token, limits approvals per account (`MCP_OAUTH_APPROVALS_PER_HOUR`), emits `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Cache-Control: private, no-store`, and `Referrer-Policy: same-origin`, and includes RFC 9207 `iss` on callback redirects.
+
+### T27. Authorization code replay, refresh token theft, and database credential exposure (M6)
+
+- **Risk:**
+  - Stolen authorization codes or rotated refresh tokens are replayed to mint unauthorized sessions, or a database read leak exposes live Bearer tokens.
+  - An admin MFA reset invalidates browser sessions while leaving an attacker's MCP OAuth grants alive.
+  - A transient database outage returning `401` forces legitimate clients to drop valid tokens.
+- **Mitigation:**
+  - **PKCE S256 & single-use codes:** PKCE S256 is mandatory; codes live 5 minutes, bind client + redirect URI + challenge + resource + scopes, and a second exchange revokes every token issued from that code.
+  - **Rotating refresh tokens with replay detection:** Every refresh rotates the token pair; reuse outside the configured retry grace window (`MCP_OAUTH_REFRESH_GRACE`, default 120 s) revokes the entire grant and all its tokens.
+  - **Digest-only storage & revocation:** 256-bit prefixed tokens (`oxshelf_at_`, `oxshelf_rt_`, `oxshelf_ac_`) are stored only as SHA-256 hex digests and redacted in `Debug`/logs. RFC 7009 `/oauth/revoke` requires matching `client_id` + live token; `/my-account/auth` lets users revoke connections immediately; admin MFA reset revokes all active MCP grants for the target user; DB outages on `/mcp` return `503` + `Retry-After: 5`.
+
+### T28. CIMD SSRF and DNS rebinding against `/mcp` (M6)
+
+- **Risk:**
+  - Attacker-supplied `client_id` metadata URLs probe internal services, private IPs, or non-443 ports, or flood outbound fetches.
+  - Malicious web pages in a user's browser issue cross-origin or DNS-rebound requests to a local/intranet `/mcp` endpoint.
+- **Mitigation:**
+  - **Hardened CIMD fetching:** Per-IP authorization rate limiting (`MCP_OAUTH_AUTHORIZATIONS_PER_HOUR`) runs before any fetch. Metadata fetches use `laravel-rust-mcp-oauth::fetch::HttpDocuments` (HTTPS port 443 only, public IPs only checked post-DNS with pinned socket connections, zero redirects, zero proxies/cookies, 5 s timeout, 10 KiB cap).
+  - **Origin & preflight defense:** `/mcp` rejects any request carrying a browser `Origin` header other than `APP_URL`'s origin or `MCP_ALLOWED_ORIGINS`, answers `OPTIONS` cleanly with strict CORS only for allowed origins, and advertises URLs solely from `APP_URL` (never request `Host`).
+
+### T29. Silent overwrites by autonomous agents (M6)
+
+- **Risk:**
+  - An agent reads a page, reasons for several seconds while a human or another agent edits the page, and writes stale content back, silently clobbering the concurrent edit.
+- **Mitigation:**
+  - **Mandatory optimistic concurrency:** `update_page` and `restore_page_revision` require `expected_revision_count` and verify `page.revision_count == expected` under `lock_domain` before writing. Mismatches abort with `DomainError::Conflict` and return the current `revision_count` and `updated_at` without modifying the page or appending a revision.
+
+### T30. Client/agent attribution spoofing and audit evasion (M6)
+
+- **Risk:**
+  - An untrusted MCP client passes a forged `"by Claude"` changelog summary, or registers an unverified client named `"Claude"`, to disguise automated edits in revision history or the audit log.
+  - Revoking a grant erases historical proof of which agent performed past edits.
+- **Mitigation:**
+  - **Server-derived immutable attribution:** Revision and activity attribution rows (`{prefix}mcp_revision_attributions`, `{prefix}mcp_activity_attributions`) are populated exclusively via task-local `McpAttribution` from the verified grant and client record, independent of tool arguments.
+  - **Trust-level labeling & retention:** Attribution records store `client_verdict`, `client_host`, `client_name`, `client_id`, and `client_family`, explicitly marking non-verified/look-alike clients as unverified with their host. `grant_id` uses `ON DELETE SET NULL` so historical `"by <agent> on behalf of <user>"` records survive grant revocation and pruning.
+
+### T31. Prompt injection and data exfiltration bounds in MCP tool responses (M6)
+
+- **Risk:**
+  - Malicious wiki content instructs an agent to exfiltrate private wiki pages, read arbitrary files/URLs, or exhaust memory via unbounded search/list responses.
+- **Mitigation:**
+  - **Bounded read-only projections:** All MCP list/search tools enforce hard pagination limits (max 50 items per page) and BookStack's visibility filters; no MCP tool performs arbitrary outbound HTTP fetches or filesystem reads; all HTML/Markdown inputs pass through OxShelf's existing HTML purifier (`ContentOptions::prepare`).
+
+## 4. Residual risks and non-goals (M6 scope)
 
 - M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`.
 - M5 (T19–T24, ADR 0009) covers TOTP and backup-code MFA, OIDC, Socialite, LDAP, SAML2 and group sync. Residual M5 risks:
@@ -301,5 +367,8 @@ This document describes the security boundaries, threats, and mitigations for `o
   - `*_AUTO_REGISTER` registers independently of `registration-enabled`.
   - Providers that expose no email-verified signal keep BookStack's operator-trusted email semantics.
   - Group sync can grant `admin` by name match unless operators set a distinct `external_auth_id`.
-- M6 will extend this threat model for the OAuth 2.1 MCP server.
+- M6 (T25–T31, ADR 0010) covers the OAuth 2.1 MCP server, `access-mcp` permission, explicit scopes, optimistic `revision_count` conflict checks, and revision/activity client attribution. Residual M6 risks:
+  - Additive OxShelf tables (`oxshelf_migrations`, `mcp_*`) and the `access-mcp` permission are one-way relative to BookStack `v26.09.3`.
+  - When an operator enables `MCP_OAUTH_DCR=true` or `MCP_OAUTH_CIMD=true`, users can still choose to approve an unreviewed client despite the approval page warning; operators who want strict allowlisting can disable DCR/CIMD or revoke `access-mcp`.
+  - Prompt injection inside wiki content can still influence an authorized user's agent within the scopes and permissions the user explicitly approved; least-privilege `mcp:read` defaults and opt-in `mcp:write`/`mcp:delete` bound the blast radius.
 - Operators remain responsible for TLS termination at the reverse proxy, database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, `ALLOWED_SSR_HOSTS` scoping in internal networks, configuring trusted executables if `EXPORT_PDF_COMMAND`/`WKHTMLTOPDF` is opted into, filesystem permissions on `themes/` and storage directories, keeping `APP_KEY` secret and stable (it protects `mfa_values` and the SAML2 handoff), trusting their configured identity providers and directory servers, and leaving every `*_DUMP_USER_DETAILS` / `LDAP_DUMP_USER_GROUPS` flag off in production.
