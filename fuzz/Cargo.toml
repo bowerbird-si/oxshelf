@@ -87,3 +87,10 @@ path = "fuzz_targets/url_mount_confinement.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "svg_sanitizer"
+path = "fuzz_targets/svg_sanitizer.rs"
+test = false
+doc = false
+bench = false

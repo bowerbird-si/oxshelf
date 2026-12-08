@@ -4,7 +4,7 @@ Configure OxShelf with BookStack-compatible `.env` keys and process environment 
 
 OxShelf reads `<OXSHELF_DATA_DIR>/.env` (if present) and merges the process environment on top so process variables always override `.env`. Missing `.env` files are allowed for environment-only deployments; malformed `.env` files fail startup with `ConfigError::Dotenv`.
 
-Boolean settings use strict parsing: `true`, `(true)`, or `1` enables a flag; `false`, `(false)`, or `0` disables it; any other value returns `ConfigError::Invalid("<KEY>")`. Secret values (`APP_KEY`, `DB_PASSWORD`, `MAIL_PASSWORD`, `LDAP_PASS`, `OIDC_CLIENT_SECRET`, `SAML2_SP_x509_KEY`, `SAML2_ONELOGIN_OVERRIDES`, Socialite `*_APP_SECRET`, and `OTEL_EXPORTER_OTLP_*HEADERS`) are redacted in `Debug` output and never printed in error messages.
+Startup-validated boolean settings accept `true`, `(true)`, or `1` to enable a flag and `false`, `(false)`, or `0` to disable it, rejecting any other string with `ConfigError::Invalid("<KEY>")`. Four runtime-evaluated flags follow BookStack's lax evaluation instead of failing startup: `SESSION_SECURE_COOKIE`, `APP_DEFAULT_DARK_MODE`, and `ALLOW_CONTENT_SCRIPTS` evaluate unrecognized strings as `false`, while `APP_CONTENT_FILTERING` treats `""`, `false`, `(false)`, or `0` as disabled and otherwise enables write filtering (passing letter flags such as `j`, `h`, `f`, `a` to CSP and revision-diff filters). Secret values (`APP_KEY`, `DB_PASSWORD`, `MAIL_PASSWORD`, `LDAP_PASS`, `OIDC_CLIENT_SECRET`, `SAML2_SP_x509_KEY`, `SAML2_ONELOGIN_OVERRIDES`, Socialite `*_APP_SECRET`, and `OTEL_EXPORTER_OTLP_*HEADERS`) are redacted in `Debug` output and never printed in error messages.
 
 ## Core application and URL mount
 
@@ -42,6 +42,8 @@ Boolean settings use strict parsing: `true`, `(true)`, or `1` enables a flag; `f
 | `DB_USERNAME` | `bookstack` | Database account username. |
 | `DB_PASSWORD` | empty | Database account password. |
 | `DB_TABLE_PREFIX` | empty | ASCII letters, digits, and `_` only, sized so the longest prefixed foreign-key identifier (`permission_role_permission_id_foreign`) fits within MySQL's 64-byte identifier limit. Invalid values return `ConfigError::Prefix(InvalidPrefix)`. |
+| `DB_SSL_MODE` | `verify_ca` when `DB_SSL_CA`/`MYSQL_ATTR_SSL_CA` is set, else `preferred` | MySQL/MariaDB transport security mode: `disabled`, `preferred`, `required`, `verify_ca`, or `verify_identity` (case-insensitive, `-` and `_` accepted). Set `verify_identity` (or `verify_ca`) on remote networks; `preferred` permits plaintext fallback. `disabled` cannot be combined with a CA path. Invalid values return `ConfigError::Invalid("DB_SSL_MODE")`. |
+| `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA` | unset | Path to a PEM CA certificate bundle used to verify the MySQL/MariaDB server certificate (`DB_SSL_CA` takes precedence over BookStack's `MYSQL_ATTR_SSL_CA`). Setting a CA path without `DB_SSL_MODE` defaults TLS mode to `verify_ca`. |
 
 ## Listener, data directory, cache, sessions, and logs
 
@@ -97,10 +99,10 @@ OxShelf accepts both BookStack's legacy key names and Laravel's newer names. No 
 | --- | --- | --- |
 | `DRAWIO` | `https://embed.diagrams.net/?embed=1&proto=json&spin=1&configure=1` (unless `DISABLE_EXTERNAL_SERVICES=true`) | Set to `false`/`0` to disable draw.io, `true`/`1` for the default embed URL, or a custom `http://`/`https://` embed URL without credentials. |
 | `REVISION_LIMIT` | `100` | Maximum stored revisions per page before pruning (up to 10 excess rows pruned per version save). `0` makes all rows eligible; `false` or `(false)` disables pruning. |
-| `APP_CONTENT_FILTERING` | enabled (`j`, `f`, `h`) | Controls HTML sanitization (`laravel-rust-purifier`) and revision diff filtering. Set `false`/`0` to disable default write filtering, or pass BookStack filter flags such as `j` (scripts/JS). |
-| `ALLOW_CONTENT_SCRIPTS` | `false` | Legacy BookStack toggle checked when `APP_CONTENT_FILTERING` is unset. |
+| `APP_CONTENT_FILTERING` | enabled (`jhfa`) | Controls HTML sanitization (`laravel-rust-purifier`), CSP `script-src`/`object-src`, and revision-diff filtering. `false`, `(false)`, `0`, or empty disables write-path purification (preserving input HTML verbatim); letter flags control CSP (`j`) and revision-diff (`j`, `h`, `f`, `a`) filtering. |
+| `ALLOW_CONTENT_SCRIPTS` | `false` | Legacy BookStack toggle checked only when `APP_CONTENT_FILTERING` is unset. `true`/`(true)`/`1` omits CSP `script-src`/`object-src` and disables revision-diff filtering; unrecognized values evaluate as `false`. |
 | `ALLOWED_IFRAME_SOURCES` | `https://*.draw.io https://*.youtube.com https://*.youtube-nocookie.com https://*.vimeo.com` | Space-separated CSP `frame-src` allowlist (or `*`). Unsafe tokens and directive separators are dropped. |
-| `ALLOWED_IFRAME_HOSTS` | unset | Space-separated CSP `frame-ancestors` host allowlist when embedding OxShelf inside external frames. |
+| `ALLOWED_IFRAME_HOSTS` | unset | Space-separated CSP `frame-ancestors` host allowlist when embedding OxShelf inside external frames. Configuring external hosts omits `X-Frame-Options: SAMEORIGIN` on dynamic pages (OAuth consent pages always enforce `frame-ancestors 'none'` and `X-Frame-Options: DENY`). |
 | `ALLOWED_IMAGE_SOURCES` | `http: https:` | Space-separated CSP `img-src` sources. |
 | `ALLOWED_STYLE_SOURCES` | `unsafe-inline http: https:` | Space-separated CSP `style-src` sources (per-request nonce is added when `unsafe-inline` is absent). |
 | `ALLOWED_DEFAULT_SOURCES` | unset | Optional CSP `default-src` fallback list (`'self'`, `'none'`, `data:`, `blob:`, or host sources). |
@@ -180,7 +182,7 @@ Supported driver prefixes `<P>`: `GOOGLE`, `GITHUB`, `FACEBOOK`, `SLACK`, `TWITT
 | `LDAP_DN` / `LDAP_PASS` | unset | Bind DN and password for the system search account (anonymous bind when both are unset). |
 | `LDAP_BASE_DN` | unset | Search base DN for user lookups. |
 | `LDAP_USER_FILTER` | `(&(uid={user}))` | Filter template (`{user}` and `${user}` are full-byte hex-escaped per RFC 4515). |
-| `LDAP_VERSION` | unset | Optional LDAP protocol version (`2` or `3`). |
+| `LDAP_VERSION` | `3` (effective default when unset) | OxShelf is **LDAPv3-only**. Leave unset or set to `3`; setting `LDAP_VERSION=2` is rejected when establishing an LDAP connection. |
 | `LDAP_ID_ATTRIBUTE` | `uid` | Attribute mapped to `users.external_auth_id` (prefix with `BIN;` for binary attributes such as `BIN;objectGUID`). |
 | `LDAP_EMAIL_ATTRIBUTE` | `mail` | Email attribute name. |
 | `LDAP_DISPLAY_NAME_ATTRIBUTE` | `cn` | `|`-separated attribute list joined for display names. |
@@ -208,7 +210,7 @@ Supported driver prefixes `<P>`: `GOOGLE`, `GITHUB`, `FACEBOOK`, `SLACK`, `TWITT
 | `SAML2_USER_TO_GROUPS` | `false` | Enables `GroupSyncService` on SAML login. |
 | `SAML2_GROUP_ATTRIBUTE` | `group` | Array-valued assertion attribute containing group names. |
 | `SAML2_REMOVE_FROM_GROUPS` | `false` | Detaches unmatched roles on login. |
-| `SAML2_ONELOGIN_OVERRIDES` | unset | JSON allowlist (`strict`, `debug`, `baseurl`, `sp`, `idp`, `security`). Unknown keys, `strict: false`, `security.wantXMLValidation: false`, and fingerprint-only certs fail with `ConfigError::Invalid("SAML2_ONELOGIN_OVERRIDES")`. |
+| `SAML2_ONELOGIN_OVERRIDES` | unset | JSON allowlist (`strict`, `debug`, `baseurl`, `sp`, `idp`, `security`). Unknown keys, `strict: false`, `security.wantXMLValidation: false`, `security.wantNameId: false`, encrypted assertion/NameID flags (`wantAssertionsEncrypted`, `nameIdEncrypted`, `wantNameIdEncrypted`), and fingerprint-only certs are rejected (config parse fails with `ConfigError::Invalid("SAML2_ONELOGIN_OVERRIDES")` or SAML client setup fails closed). |
 | `SAML2_DUMP_USER_DETAILS` | `false` | Debug-only dump after XML signature validation; logs a startup warning. |
 
 ## MCP OAuth 2.1 server

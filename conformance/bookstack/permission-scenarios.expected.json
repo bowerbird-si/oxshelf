@@ -1,0 +1,1206 @@
+{
+    "generated_by": {
+        "generator": "conformance/bookstack/regenerate-baseline.sh",
+        "php": "8.4.28",
+        "packages": {
+            "bookstackapp/bookstack": "26.09.3"
+        },
+        "upstream": {
+            "repository": "github.com/BookStackApp/BookStack",
+            "version": "v26.09.3",
+            "commit": "bf680915b6dbaf93eee5234ec72dc33bc5abafbf"
+        }
+    },
+    "scenarios": {
+        "entity_role::test_01_explicit_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_02_explicit_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_03_same_level_conflicting": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Role B",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_20_inherit_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_21_inherit_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_22_same_level_conflict_inherit": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Role B",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_30_child_inherit_override_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_31_child_inherit_override_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_40_multi_role_inherit_conflict_override_deny": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Role B",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_41_multi_role_inherit_conflict_retain_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Role B",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_50_role_override_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_51_role_override_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_60_inherited_role_override_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_61_inherited_role_override_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_62_inherited_role_override_deny_on_own": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_70_multi_role_inheriting_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    1,
+                    false
+                ],
+                [
+                    "Role B",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_71_multi_role_inheriting_deny_on_own": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    0,
+                    true
+                ],
+                [
+                    "Role B",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_75_multi_role_inherited_deny_via_parent": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    1,
+                    false
+                ],
+                [
+                    "Role B",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_76_multi_role_inherited_deny_via_parent_on_own": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    0,
+                    true
+                ],
+                [
+                    "Role B",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "entity_role::test_80_fallback_override_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_81_fallback_override_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    false
+                ],
+                [
+                    "Public",
+                    1,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_84_fallback_override_allow_multi_role": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Role B",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_85_fallback_override_deny_multi_role": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    false
+                ],
+                [
+                    "Public",
+                    1,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Role B",
+                    1,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_86_fallback_override_allow_inherit": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_87_fallback_override_deny_inherit": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    false
+                ],
+                [
+                    "Public",
+                    1,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_88_fallback_override_allow_multi_role_inherit": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    3,
+                    false
+                ],
+                [
+                    "Role B",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_89_fallback_override_deny_multi_role_inherit": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    false
+                ],
+                [
+                    "Public",
+                    1,
+                    false
+                ],
+                [
+                    "Role A",
+                    2,
+                    false
+                ],
+                [
+                    "Role B",
+                    1,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_90_fallback_overrides_parent_entity_role_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "entity_role::test_91_fallback_overrides_parent_entity_role_inherit": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    0,
+                    false
+                ],
+                [
+                    "Public",
+                    0,
+                    false
+                ],
+                [
+                    "Role A",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    0,
+                    false
+                ]
+            ]
+        },
+        "role_content::test_01_allow": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    1,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "role_content::test_02_deny": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "role_content::test_10_allow_on_own_with_own": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    0,
+                    true
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "role_content::test_11_deny_on_other_with_own": {
+            "func_view": false,
+            "query_view": false,
+            "expected_visible": false,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    0,
+                    true
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "role_content::test_20_multiple_role_conflicting_all": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    1,
+                    false
+                ],
+                [
+                    "Role B",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        },
+        "role_content::test_21_multiple_role_conflicting_own": {
+            "func_view": true,
+            "query_view": true,
+            "expected_visible": true,
+            "joint_statuses": [
+                [
+                    "Admin",
+                    3,
+                    true
+                ],
+                [
+                    "Editor",
+                    1,
+                    true
+                ],
+                [
+                    "Public",
+                    1,
+                    true
+                ],
+                [
+                    "Role A",
+                    0,
+                    true
+                ],
+                [
+                    "Role B",
+                    0,
+                    false
+                ],
+                [
+                    "Viewer",
+                    1,
+                    true
+                ]
+            ]
+        }
+    }
+}

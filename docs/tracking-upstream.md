@@ -6,25 +6,27 @@ OxShelf tracks [BookStack](https://github.com/BookStackApp/BookStack) at an exac
 
 ## How BookStack `v26.09.3` is pinned
 
-The upstream pin (`v26.09.3`, commit `bf680915b6dbaf93eee5234ec72dc33bc5abafbf`, PHP `8.4`, `bookstackapp/bookstack 26.09.3`) lives in five checked-in locations:
+The upstream pin (`v26.09.3`, commit `bf680915b6dbaf93eee5234ec72dc33bc5abafbf`, PHP `8.4`, `bookstackapp/bookstack 26.09.3`) lives in six checked-in locations:
 
 | File | What it pins |
 | --- | --- |
-| [`parity.toml`](../parity.toml) | Upstream package, version, commit SHA, digest-pinned `php:8.4-cli-bookworm` environment, regeneration command, fixture count (`35`), and all 17 ability rows (`16` covered, `1` diverged). |
+| [`parity.toml`](../parity.toml) | Upstream package, version, commit SHA, digest-pinned `php:8.4-cli-bookworm` environment, regeneration command and outputs, fixture count (`35`), and the granular upstream ability matrix. |
 | `crates/oxshelf-core/src/schema.rs` | `BOOKSTACK_TAG` (`v26.09.3`), `BOOKSTACK_COMMIT`, and embedded `01-schema.sql`, `02-seed.sql`, and `bookstack-ledger.txt` (41 tables, 103 migrations). |
 | `conformance/bookstack/Dockerfile` | Builds the PHP oracle image `oxshelf-bookstack-oracle:v26.09.3` and verifies `git rev-parse HEAD` equals `bf680915b6dbaf93eee5234ec72dc33bc5abafbf`. |
-| `conformance/bookstack/regenerate-baseline.sh` | Default `KIT_UPSTREAM_COMMIT` used when capturing `01-schema.sql`, `02-seed.sql`, and `bookstack-ledger.txt`. |
+| `conformance/bookstack/regenerate-baseline.sh` | Default `KIT_UPSTREAM_COMMIT` (and `parity.toml` `version` lookup) passed to `capture-baseline.php` and `run-permission-scenarios.php --with-provenance`. |
+| `conformance/bookstack/capture-baseline.php` & `run-permission-scenarios.php` | Derive SQL header and JSON `generated_by` provenance from `KIT_UPSTREAM_VERSION` / `KIT_UPSTREAM_COMMIT`, with fallback constants that should track the pinned tag and SHA for standalone runs. |
 | `scripts/verify-assets.sh` | Pinned commit used to compare all 62 TinyMCE files, 7 `public/dist/` bundles, and 11 root images byte for byte. |
 
-See [`conformance/bookstack/README.md`](../conformance/bookstack/README.md) for oracle harness details.
+See [`conformance/README.md`](../conformance/README.md) for the fixture counting rule and [`conformance/bookstack/README.md`](../conformance/bookstack/README.md) for oracle harness details.
 
 ## Regenerating baseline fixtures and validating parity
 
-`conformance/bookstack/regenerate-baseline.sh` boots a disposable MariaDB instance inside the pinned PHP 8.4 environment, downloads the pinned BookStack commit, installs Composer dependencies, runs `php artisan migrate --force`, and invokes `conformance/bookstack/capture-baseline.php` to write:
+`conformance/bookstack/regenerate-baseline.sh` boots a disposable MariaDB instance inside the pinned PHP 8.4 environment, downloads the pinned BookStack commit, installs Composer dependencies, runs `php artisan migrate --force`, invokes `conformance/bookstack/capture-baseline.php`, and executes `conformance/bookstack/run-permission-scenarios.php --with-provenance` to write all four tracked parity outputs:
 
 - `crates/oxshelf-core/migrations/01-schema.sql`
 - `crates/oxshelf-core/migrations/02-seed.sql`
 - `crates/oxshelf-core/migrations/bookstack-ledger.txt`
+- `conformance/bookstack/permission-scenarios.expected.json` (all 35 PHP-executed permission scenarios with `generated_by` provenance)
 
 The capture script normalizes per-install timestamps, replaces the seed `instance-id`, keeps reserved placeholder addresses, and disables the seeded admin password. Never run `capture-baseline.php` against a real BookStack instance.
 
@@ -62,7 +64,7 @@ conformance/bookstack/rehearse-upgrade.sh mariadb
 conformance/bookstack/rehearse-upgrade.sh mysql
 ```
 
-The deterministic Rust integration suite in `crates/oxshelf/tests/m7_upgrade_rehearsal_mysql.rs` also replays this contract in CI against live MySQL/MariaDB.
+The deterministic Rust integration suite in `crates/oxshelf/tests/m7_upgrade_rehearsal_mysql.rs` replays this contract in package CI against the MySQL 8.4 service configured in [`kit.toml`](../kit.toml) (and `crates/oxshelf-core/tests/permission_scenarios.rs` verifies all 35 scenarios against `conformance/bookstack/permission-scenarios.expected.json`). Run `conformance/bookstack/rehearse-upgrade.sh mariadb` and `conformance/bookstack/rehearse-upgrade.sh mysql` manually for live two-engine PHP-to-Rust upgrade rehearsals across both MariaDB 10.6 and MySQL 8.0.
 
 ## Verifying unmodified frontend and TinyMCE bundles
 
@@ -79,8 +81,8 @@ The script archives the pinned commit into a temporary directory, checks the exa
 Follow this sequence when advancing OxShelf from `v26.09.3` to a newer BookStack release tag:
 
 1. **Inspect upstream changes:** Diff BookStack between `bf680915b6dbaf93eee5234ec72dc33bc5abafbf` and the target tag commit, checking `database/migrations/`, `app/Permissions/`, `app/Config/`, `resources/views/`, `lang/`, `public/libs/tinymce/`, `resources/js/`, `resources/sass/`, and `routes/`.
-2. **Update the upstream pins:** Update the tag and 40-character commit SHA in [`parity.toml`](../parity.toml) (`[upstream]` and `[environment.packages]`), `crates/oxshelf-core/src/schema.rs` (`BOOKSTACK_TAG`, `BOOKSTACK_COMMIT`), `conformance/bookstack/Dockerfile`, `conformance/bookstack/regenerate-baseline.sh`, and `scripts/verify-assets.sh`.
-3. **Regenerate database baseline files:** Run `./scripts/kit parity check` (or invoke `conformance/bookstack/regenerate-baseline.sh` inside the pinned PHP container) and inspect the diff in `crates/oxshelf-core/migrations/01-schema.sql`, `02-seed.sql`, and `bookstack-ledger.txt`.
+2. **Update the upstream pins:** Update the tag and 40-character commit SHA in [`parity.toml`](../parity.toml) (`[upstream]` and `[environment.packages]`), `crates/oxshelf-core/src/schema.rs` (`BOOKSTACK_TAG`, `BOOKSTACK_COMMIT`), `conformance/bookstack/Dockerfile`, `conformance/bookstack/regenerate-baseline.sh`, the standalone fallback constants in `conformance/bookstack/capture-baseline.php` and `conformance/bookstack/run-permission-scenarios.php`, and `scripts/verify-assets.sh`.
+3. **Regenerate database baseline and permission fixtures:** Run `./scripts/kit parity regenerate` (or `./scripts/kit parity check` once committed) and inspect the diff in `crates/oxshelf-core/migrations/01-schema.sql`, `02-seed.sql`, `bookstack-ledger.txt`, and `conformance/bookstack/permission-scenarios.expected.json`.
 4. **Update assets, locales, and views:** Rebuild BookStack's production assets (`npm ci && npm run production`) into `crates/oxshelf/public/`, refresh `crates/oxshelf/lang/` JSON catalogs and `crates/oxshelf/resources/views/` `.blade.html` templates where upstream changed, and update `crates/oxshelf/NOTICE` and `crates/oxshelf/LICENSES/` if third-party frontend licenses changed.
 5. **Verify assets byte for byte:** Run `scripts/verify-assets.sh /path/to/BookStack`.
 6. **Port behavior changes and update API docs:** Implement any new routes, settings, or permission changes in `oxshelf-core` and `oxshelf`, updating `crates/oxshelf/src/web/api/admin/docs-*.json` and `parity.toml` abilities if needed.

@@ -5,7 +5,16 @@ set -eu
 
 dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$dir/../.." && pwd)
+upstream_repo=${KIT_UPSTREAM_REPOSITORY:-github.com/BookStackApp/BookStack}
 upstream_commit=${KIT_UPSTREAM_COMMIT:-bf680915b6dbaf93eee5234ec72dc33bc5abafbf}
+upstream_version=${KIT_UPSTREAM_VERSION:-$(php -r '
+$text = @file_get_contents($argv[1]);
+if ($text !== false && preg_match("/^\\[upstream\\].*?^version\\s*=\\s*\"([^\"]+)\"/ms", $text, $m)) {
+    echo $m[1];
+} else {
+    echo "v26.09.3";
+}
+' "$root/parity.toml")}
 scratch=$(mktemp -d)
 chmod 755 "$scratch"
 db_pid=""
@@ -100,9 +109,20 @@ tar -xzf "$scratch/bookstack.tar.gz" --strip-components=1 -C "$bookstack_dir"
 
 (
     cd "$bookstack_dir"
-    COMPOSER_ALLOW_SUPERUSER=1 composer install \
-        --no-dev --no-interaction --no-scripts --prefer-dist \
-        --ignore-platform-req=ext-gd --ignore-platform-req=ext-zip >/dev/null
+    attempt=1
+    while :; do
+        if COMPOSER_ALLOW_SUPERUSER=1 composer install \
+            --no-dev --no-interaction --no-scripts --prefer-dist \
+            --ignore-platform-req=ext-gd --ignore-platform-req=ext-zip >/dev/null; then
+            break
+        fi
+        if [ "$attempt" -ge 3 ]; then
+            echo "composer install failed after 3 attempts" >&2
+            exit 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
     APP_ENV=testing \
     APP_DEBUG=false \
     APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
@@ -115,9 +135,30 @@ tar -xzf "$scratch/bookstack.tar.gz" --strip-components=1 -C "$bookstack_dir"
     php artisan migrate --force >/dev/null
 )
 
+KIT_UPSTREAM_REPOSITORY="$upstream_repo" \
+KIT_UPSTREAM_VERSION="$upstream_version" \
+KIT_UPSTREAM_COMMIT="$upstream_commit" \
 DB_HOST=127.0.0.1 \
 DB_PORT="$port" \
 DB_DATABASE=bookstack \
 DB_USERNAME=oracle \
 DB_PASSWORD=fixture-oracle \
 php "$dir/capture-baseline.php" "$root/crates/oxshelf-core/migrations"
+
+BOOKSTACK_DIR="$bookstack_dir" \
+KIT_UPSTREAM_REPOSITORY="$upstream_repo" \
+KIT_UPSTREAM_VERSION="$upstream_version" \
+KIT_UPSTREAM_COMMIT="$upstream_commit" \
+APP_ENV=testing \
+APP_DEBUG=false \
+APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+APP_URL=http://localhost \
+CACHE_DRIVER=array \
+SESSION_DRIVER=array \
+DB_HOST=127.0.0.1 \
+DB_PORT="$port" \
+DB_DATABASE=bookstack \
+DB_USERNAME=oracle \
+DB_PASSWORD=fixture-oracle \
+php "$dir/run-permission-scenarios.php" --with-provenance \
+    > "$root/conformance/bookstack/permission-scenarios.expected.json"

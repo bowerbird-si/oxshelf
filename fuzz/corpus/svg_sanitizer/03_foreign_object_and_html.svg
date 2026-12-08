@@ -1,0 +1,1 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><foreignObject width="100" height="100"><div xmlns="http://www.w3.org/1999/xhtml"><script>bad()</script></div></foreignObject><use xlink:href="https://evil.invalid/a.svg#x"/><circle cx="10" cy="10" r="5"/></svg>

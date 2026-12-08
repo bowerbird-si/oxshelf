@@ -15,7 +15,9 @@ use Tests\Helpers\EntityProvider;
 use Tests\Helpers\PermissionsProvider;
 use Tests\Helpers\UserRoleProvider;
 
-chdir('/bookstack');
+$bookstackDir = getenv('BOOKSTACK_DIR') ?: '/bookstack';
+$withProvenance = in_array('--with-provenance', array_slice($argv, 1), true);
+chdir($bookstackDir);
 require 'vendor/autoload.php';
 require 'tests/Helpers/EntityProvider.php';
 require 'tests/Helpers/UserRoleProvider.php';
@@ -174,7 +176,30 @@ try {
         }
     }
     ksort($report, SORT_STRING);
-    echo json_encode($report, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), "\n";
+    if ($withProvenance) {
+        $upstreamRepo = getenv('KIT_UPSTREAM_REPOSITORY') ?: 'github.com/BookStackApp/BookStack';
+        $upstreamVersion = getenv('KIT_UPSTREAM_VERSION') ?: 'v26.09.3';
+        $upstreamCommit = getenv('KIT_UPSTREAM_COMMIT') ?: 'bf680915b6dbaf93eee5234ec72dc33bc5abafbf';
+        $packageVersion = ltrim($upstreamVersion, 'v');
+        $payload = [
+            'generated_by' => [
+                'generator' => 'conformance/bookstack/regenerate-baseline.sh',
+                'php' => PHP_VERSION,
+                'packages' => [
+                    'bookstackapp/bookstack' => $packageVersion,
+                ],
+                'upstream' => [
+                    'repository' => $upstreamRepo,
+                    'version' => $upstreamVersion,
+                    'commit' => $upstreamCommit,
+                ],
+            ],
+            'scenarios' => $report,
+        ];
+        echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), "\n";
+    } else {
+        echo json_encode($report, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), "\n";
+    }
 } catch (Throwable $e) {
     fwrite(STDERR, (string) $e . "\n");
     exit(1);

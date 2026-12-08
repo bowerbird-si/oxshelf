@@ -19,7 +19,9 @@ $ledger = $pdo->query('SELECT migration FROM migrations ORDER BY id')->fetchAll(
 if (count($tables) !== 41 || count($ledger) !== 103) {
     throw new RuntimeException('Expected 41 tables and 103 migrations on the pinned tag');
 }
-$header = "-- Source: BookStack v26.09.3 (bf680915b6dbaf93eee5234ec72dc33bc5abafbf), MIT. See NOTICE.\n";
+$upstreamVersion = getenv('KIT_UPSTREAM_VERSION') ?: 'v26.09.3';
+$upstreamCommit = getenv('KIT_UPSTREAM_COMMIT') ?: 'bf680915b6dbaf93eee5234ec72dc33bc5abafbf';
+$header = "-- Source: BookStack $upstreamVersion ($upstreamCommit), MIT. See NOTICE.\n";
 $ddl = [];
 foreach ($tables as $table) {
     $create = $pdo->query("SHOW CREATE TABLE `$table`")->fetch(PDO::FETCH_NUM)[1];

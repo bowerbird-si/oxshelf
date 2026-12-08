@@ -1,6 +1,9 @@
 //! BookStack environment mapping without changing the process environment.
 
-use sqlx::{Connection, MySqlConnection, mysql::MySqlConnectOptions};
+use sqlx::{
+    Connection, MySqlConnection,
+    mysql::{MySqlConnectOptions, MySqlSslMode},
+};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -16,6 +19,52 @@ pub use m5::*;
 #[path = "config_otel.rs"]
 mod telemetry;
 pub use telemetry::{OtelConfig, OtelSampler};
+
+/// TLS transport verification mode for MySQL and MariaDB connections.
+///
+/// Configured via `DB_SSL_MODE` (`disabled`, `preferred`, `required`,
+/// `verify_ca`/`verify-ca`, or `verify_identity`/`verify-identity`). Defaults
+/// to `VerifyCa` when `DB_SSL_CA` or `MYSQL_ATTR_SSL_CA` is set without an
+/// explicit `DB_SSL_MODE`, and to `Preferred` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbSslMode {
+    /// Connect without TLS.
+    Disabled,
+    /// Negotiate TLS when offered by the server, falling back to plaintext otherwise.
+    Preferred,
+    /// Require TLS without verifying the server certificate.
+    Required,
+    /// Require TLS and verify the server certificate against configured CA roots.
+    VerifyCa,
+    /// Require TLS and verify both the CA chain and server hostname.
+    VerifyIdentity,
+}
+
+impl DbSslMode {
+    fn parse(raw: Option<&str>, has_ca: bool) -> Result<Self, ConfigError> {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(if has_ca { Self::VerifyCa } else { Self::Preferred });
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "preferred" => Ok(Self::Preferred),
+            "required" => Ok(Self::Required),
+            "verify_ca" | "verify-ca" => Ok(Self::VerifyCa),
+            "verify_identity" | "verify-identity" => Ok(Self::VerifyIdentity),
+            _ => Err(ConfigError::Invalid("DB_SSL_MODE")),
+        }
+    }
+
+    fn into_sqlx(self) -> MySqlSslMode {
+        match self {
+            Self::Disabled => MySqlSslMode::Disabled,
+            Self::Preferred => MySqlSslMode::Preferred,
+            Self::Required => MySqlSslMode::Required,
+            Self::VerifyCa => MySqlSslMode::VerifyCa,
+            Self::VerifyIdentity => MySqlSslMode::VerifyIdentity,
+        }
+    }
+}
 
 /// Errors in supported BookStack settings. Values are omitted from diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -244,6 +293,8 @@ pub struct OxShelfConfig {
     social: SocialConfig,
     mcp: crate::mcp::McpConfig,
     otel: OtelConfig,
+    db_ssl_mode: DbSslMode,
+    db_ssl_ca: Option<PathBuf>,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -380,6 +431,23 @@ impl OxShelfConfig {
             .ok()
             .filter(|port| *port > 0)
             .ok_or(ConfigError::Invalid("DB_PORT"))?;
+        let db_ssl_ca = match get("DB_SSL_CA")
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| ("DB_SSL_CA", value))
+            .or_else(|| {
+                get("MYSQL_ATTR_SSL_CA")
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| ("MYSQL_ATTR_SSL_CA", value))
+            }) {
+            Some((key, raw)) => {
+                if raw.chars().any(char::is_control) {
+                    return Err(ConfigError::Invalid(key));
+                }
+                Some(PathBuf::from(raw.trim()))
+            }
+            None => None,
+        };
+        let db_ssl_mode = DbSslMode::parse(get("DB_SSL_MODE"), db_ssl_ca.is_some())?;
         if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
             return Err(ConfigError::Invalid("DB_CONNECTION"));
         }
@@ -515,6 +583,8 @@ impl OxShelfConfig {
             prefix,
             db_host,
             db_port,
+            db_ssl_mode,
+            db_ssl_ca,
             file_upload_limit_bytes,
             upload_spool_limit_bytes,
             image_storage,
@@ -661,6 +731,16 @@ impl OxShelfConfig {
     /// Whether guest locale negotiation is enabled (default true).
     pub fn auto_lang_public(&self) -> bool {
         self.auto_lang_public
+    }
+
+    /// Configured MySQL/MariaDB TLS mode (`DB_SSL_MODE`).
+    pub fn db_ssl_mode(&self) -> DbSslMode {
+        self.db_ssl_mode
+    }
+
+    /// Configured custom MySQL/MariaDB CA bundle path (`DB_SSL_CA` or `MYSQL_ATTR_SSL_CA`).
+    pub fn db_ssl_ca(&self) -> Option<&Path> {
+        self.db_ssl_ca.as_deref()
     }
 
     /// Configured primary authentication method (`AUTH_METHOD`, default `standard`).
@@ -855,14 +935,18 @@ impl OxShelfConfig {
     }
 
     pub(crate) fn database_options(&self) -> MySqlConnectOptions {
-        let options = MySqlConnectOptions::new()
+        let mut options = MySqlConnectOptions::new()
             .host(&self.db_host)
             .port(self.db_port)
             .database(self.get("DB_DATABASE").unwrap_or("bookstack"))
             .username(self.get("DB_USERNAME").unwrap_or("bookstack"))
             .password(self.get("DB_PASSWORD").unwrap_or_default())
             .charset("utf8mb4")
-            .collation("utf8mb4_unicode_ci");
+            .collation("utf8mb4_unicode_ci")
+            .ssl_mode(self.db_ssl_mode.into_sqlx());
+        if let Some(ca) = &self.db_ssl_ca {
+            options = options.ssl_ca(ca);
+        }
         match self.get("DB_SOCKET").filter(|value| !value.is_empty()) {
             Some(socket) => options.socket(socket),
             None => options,
@@ -1797,5 +1881,55 @@ mod m5_tests {
             };
             assert_eq!(resolved.origin(), cfg.app_url().origin());
         }
+    }
+
+    #[test]
+    fn database_ssl_mode_and_ca_defaults_and_validation() -> Result<(), ConfigError> {
+        let default_cfg = OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
+        assert_eq!(default_cfg.db_ssl_mode(), DbSslMode::Preferred);
+        assert!(default_cfg.db_ssl_ca().is_none());
+
+        let ca_default = OxShelfConfig::from_pairs([
+            ("APP_ENV", "local"),
+            ("MYSQL_ATTR_SSL_CA", "/etc/ssl/certs/db-ca.pem"),
+        ])?;
+        assert_eq!(ca_default.db_ssl_mode(), DbSslMode::VerifyCa);
+        assert_eq!(
+            ca_default.db_ssl_ca(),
+            Some(Path::new("/etc/ssl/certs/db-ca.pem"))
+        );
+
+        let verify_id = OxShelfConfig::from_pairs([
+            ("APP_ENV", "local"),
+            ("DB_SSL_MODE", "verify-identity"),
+            ("DB_SSL_CA", "/etc/ssl/certs/preferred.pem"),
+            ("MYSQL_ATTR_SSL_CA", "/etc/ssl/certs/fallback.pem"),
+        ])?;
+        assert_eq!(verify_id.db_ssl_mode(), DbSslMode::VerifyIdentity);
+        assert_eq!(
+            verify_id.db_ssl_ca(),
+            Some(Path::new("/etc/ssl/certs/preferred.pem"))
+        );
+
+        for (raw, expected) in [
+            ("disabled", DbSslMode::Disabled),
+            ("preferred", DbSslMode::Preferred),
+            ("required", DbSslMode::Required),
+            ("verify_ca", DbSslMode::VerifyCa),
+            ("verify_identity", DbSslMode::VerifyIdentity),
+        ] {
+            let cfg = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_SSL_MODE", raw)])?;
+            assert_eq!(cfg.db_ssl_mode(), expected);
+        }
+
+        assert!(matches!(
+            OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_SSL_MODE", "relaxed")]),
+            Err(ConfigError::Invalid("DB_SSL_MODE"))
+        ));
+        assert!(matches!(
+            OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_SSL_CA", "/tmp/bad\ncrt")]),
+            Err(ConfigError::Invalid("DB_SSL_CA"))
+        ));
+        Ok(())
     }
 }

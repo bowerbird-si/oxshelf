@@ -204,22 +204,42 @@ ENTRYPOINT ["/opt/app/oxshelf"]
 CMD ["serve"]
 DOCKERFILE
 
-# 2. Prepare host volume owned by UID/GID 65532
+# 2. Prepare host volume and a container-specific .env owned by UID/GID 65532
+#    Use a DB_HOST reachable from the container network (not 127.0.0.1 unless using --network host),
+#    and keep OXSHELF_LISTEN=0.0.0.0:8080 so Docker's published port reaches OxShelf.
 mkdir -p /srv/oxshelf-data
-chown 65532:65532 /srv/oxshelf-data
+cat >/srv/oxshelf-data/.env <<'EOF'
+APP_ENV=production
+APP_URL=https://wiki.example.test
+APP_KEY=base64:<32-byte-base64-key>
+APP_TIMEZONE=UTC
+
+DB_CONNECTION=mysql
+DB_HOST=mariadb.internal
+DB_PORT=3306
+DB_DATABASE=oxshelf
+DB_USERNAME=oxshelf
+DB_PASSWORD=<strong-password>
+DB_SSL_MODE=verify_identity
+DB_SSL_CA=/data/db-ca.pem
+
+OXSHELF_LISTEN=0.0.0.0:8080
+EOF
+chmod 0600 /srv/oxshelf-data/.env
+chown -R 65532:65532 /srv/oxshelf-data
 
 # 3. Initialize schema and admin account, then start the container
-docker run --rm -v /srv/oxshelf-data:/data --env-file /srv/oxshelf-data/.env \
+#    OxShelf automatically reads /data/.env from OXSHELF_DATA_DIR=/data.
+docker run --rm -v /srv/oxshelf-data:/data \
   oxshelf:local migrate
 
-docker run --rm -it -v /srv/oxshelf-data:/data --env-file /srv/oxshelf-data/.env \
+docker run --rm -it -v /srv/oxshelf-data:/data \
   oxshelf:local bookstack:create-admin
 
 docker run -d --name oxshelf \
   -p 127.0.0.1:8080:8080 \
   -v /srv/oxshelf-data:/data \
-  --env-file /srv/oxshelf-data/.env \
   oxshelf:local
 ```
 
-**How it works and pitfalls:** Because the binary embeds all read-only assets, `/data` holds only your `.env`, `storage/`, `public/uploads/`, and optional `themes/`. Keep `/srv/oxshelf-data` writable by `65532:65532` and avoid symlinks inside `/data` so Unix `O_NOFOLLOW` confinement checks pass. Because `HEALTHCHECK` invokes `/opt/app/oxshelf --healthcheck`, no `curl` or shell is needed in the container image.
+**How it works and pitfalls:** Because the binary embeds all read-only assets, `/data` holds only your `.env`, `storage/`, `public/uploads/`, optional `themes/`, and any CA bundle such as `/data/db-ca.pem`. Do not blindly reuse a host `.env` that sets `DB_HOST=127.0.0.1` or `OXSHELF_LISTEN=127.0.0.1:8080`: inside a bridged container, `127.0.0.1` refers to the container's own loopback interface, so neither a host database nor Docker's `-p 127.0.0.1:8080:8080` port mapping will connect. Keep `/srv/oxshelf-data` and `/srv/oxshelf-data/.env` owned by `65532:65532` (`0600` on `.env`) and avoid symlinks inside `/data` so Unix `O_NOFOLLOW` confinement checks pass. Because `HEALTHCHECK` invokes `/opt/app/oxshelf --healthcheck` (which normalizes `0.0.0.0:8080` to `127.0.0.1:8080` internally), no `curl` or shell is needed in the container image.

@@ -534,3 +534,41 @@ pub fn url_mount_confinement(data: &[u8]) {
 
     let _ = csp_sources(input, &["'self'"]);
 }
+
+/// Exercises the export passive-SVG sanitizer (`oxshelf_core::exports::svg::sanitize`)
+/// and asserts that no active markup, DTDs, foreign objects, or remote URLs survive.
+pub fn svg_sanitizer(data: &[u8]) {
+    if data.len() > 256 * 1024 {
+        return;
+    }
+    if let Some(clean) = crate::exports::sanitize_svg(data) {
+        assert!(clean.len() <= 1024 * 1024);
+        let text = match std::str::from_utf8(&clean) {
+            Ok(text) => text,
+            Err(error) => panic!("sanitized SVG is not valid UTF-8: {error}"),
+        };
+        assert!(text.starts_with("<svg"));
+        assert!(text.ends_with("</svg>"));
+        let lower = text.to_ascii_lowercase();
+        for forbidden in [
+            "<script",
+            "<!doctype",
+            "<!entity",
+            "<foreignobject",
+            "javascript:",
+            "onload=",
+            "onerror=",
+            "href=\"http://",
+            "href=\"https://",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "sanitized SVG retained forbidden token {forbidden:?}: {text}"
+            );
+        }
+        assert!(
+            roxmltree::Document::parse(text).is_ok(),
+            "sanitized SVG must remain well-formed XML"
+        );
+    }
+}

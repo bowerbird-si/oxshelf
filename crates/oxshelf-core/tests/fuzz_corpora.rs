@@ -19,7 +19,7 @@ use oxshelf_core::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const EXPECTED_TARGETS: [&str; 10] = [
+const EXPECTED_TARGETS: [&str; 11] = [
     "mfa_legacy_envelope",
     "search_options",
     "page_includes",
@@ -30,6 +30,7 @@ const EXPECTED_TARGETS: [&str; 10] = [
     "ssr_url_validator",
     "group_sync_matching",
     "url_mount_confinement",
+    "svg_sanitizer",
 ];
 
 fn fuzz_root() -> PathBuf {
@@ -212,6 +213,14 @@ fn replay_group_sync_matching_corpus() -> TestResult {
 fn replay_url_mount_confinement_corpus() -> TestResult {
     for (_name, data) in load_corpus("url_mount_confinement")? {
         fuzzing::url_mount_confinement(&data);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_svg_sanitizer_corpus() -> TestResult {
+    for (_name, data) in load_corpus("svg_sanitizer")? {
+        fuzzing::svg_sanitizer(&data);
     }
     Ok(())
 }

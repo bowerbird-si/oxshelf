@@ -7,7 +7,7 @@ const MAX_BYTES: usize = 1024 * 1024;
 
 /// No DTD, foreign content, executable markup, CSS, or subresource loads survive.
 /// Keep the passive geometry, text, gradients and local paint references.
-pub(super) fn sanitize(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn sanitize(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() > MAX_BYTES {
         return None;
     }

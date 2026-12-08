@@ -24,6 +24,7 @@ outputs = [
     "crates/oxshelf-core/migrations/01-schema.sql",
     "crates/oxshelf-core/migrations/02-seed.sql",
     "crates/oxshelf-core/migrations/bookstack-ledger.txt",
+    "conformance/bookstack/permission-scenarios.expected.json",
 ]
 
 [fixtures]
@@ -36,7 +37,7 @@ verified = 2026-12-08
 
 [[ability]]
 id = "db.schema.mysql_mariadb"
-upstream = "41-table BookStack v26.09.3 MySQL/MariaDB schema, composite PKs, DB_TABLE_PREFIX, and migration ledger"
+upstream = "41-table BookStack v26.09.3 MySQL/MariaDB schema, composite PKs, DB_TABLE_PREFIX, and 103-row migration ledger"
 status = "covered"
 tests = [
     "crates/oxshelf-core/tests/mysql.rs::baseline_and_repositories",
@@ -45,7 +46,7 @@ tests = [
 core = true
 
 [[ability]]
-id = "entities.crud_slugs_revisions_trash"
+id = "entities.shelves_books_chapters_pages"
 upstream = "Unified shelves, books, chapters, pages, slug history, permalinks, drafts, revisions, and recycle bin"
 status = "covered"
 tests = [
@@ -58,11 +59,16 @@ core = true
 
 [[ability]]
 id = "permissions.joint_permissions"
-upstream = "EntityRolePermissions & RoleContentPermissions (35 upstream BookStack scenarios) and JointPermissionBuilder"
+upstream = "EntityRolePermissions (29 scenarios), RoleContentPermissions (6 scenarios), and JointPermissionBuilder"
 status = "covered"
 tests = [
+    "crates/oxshelf-core/tests/permission_scenarios.rs::committed_php_permission_fixture_has_35_scenarios_and_provenance",
     "crates/oxshelf-core/tests/domain_mysql.rs::entities_history_links_and_permissions",
     "crates/oxshelf/tests/web_crud_mysql.rs::permissions_hide_canonical_historical_and_permalink_routes",
+    "conformance/bookstack/permission-scenarios.expected.json#entity_role::test_01_explicit_allow",
+    "conformance/bookstack/permission-scenarios.expected.json#entity_role::test_91_fallback_overrides_parent_entity_role_inherit",
+    "conformance/bookstack/permission-scenarios.expected.json#role_content::test_01_allow",
+    "conformance/bookstack/permission-scenarios.expected.json#role_content::test_21_multiple_role_conflicting_own",
 ]
 core = true
 
@@ -123,13 +129,26 @@ tests = [
 core = true
 
 [[ability]]
-id = "api.rest_tokens_docs"
-upstream = "BookStack REST API endpoints, session-over-token auth precedence, ListingResponseBuilder, API tokens, and /api/docs"
+id = "api.rest_content_and_tokens"
+upstream = "BookStack REST API content/search/tag endpoints, session-over-token precedence, ListingResponseBuilder, API tokens, and /api/docs"
 status = "covered"
 tests = [
     "crates/oxshelf-core/tests/m3_base_mysql.rs::api_token_crud_masks_secrets_and_notifies_after_commit",
+    "crates/oxshelf/tests/m3_base_http.rs::session_precedence_and_exact_token_failures",
     "crates/oxshelf/tests/m3a_api_content_http.rs::shelf_book_chapter_and_page_routes",
+    "crates/oxshelf/tests/m3a_api_content_http.rs::media_and_comment_routes",
+    "crates/oxshelf/tests/m3b_api_admin_http.rs::docs_and_token_ui_follow_the_mount_and_show_the_secret_once",
+]
+core = true
+
+[[ability]]
+id = "api.rest_admin"
+upstream = "BookStack REST API admin endpoints (/api/roles, /api/users, /api/content-permissions, /api/recycle-bin, /api/system, /api/audit-log)"
+status = "covered"
+tests = [
     "crates/oxshelf/tests/m3b_api_admin_http.rs::roles_and_users_list_validate_and_apply_partial_changes",
+    "crates/oxshelf/tests/m3b_api_admin_http.rs::content_permissions_and_recycle_bin_keep_domain_guards",
+    "crates/oxshelf/tests/m3b_api_admin_http.rs::search_and_tag_aggregates_enforce_visibility_and_scope",
 ]
 core = true
 
@@ -145,24 +164,42 @@ tests = [
 core = true
 
 [[ability]]
-id = "exports.html_md_plain_pdf_zip_import"
-upstream = "HTML, Markdown, plaintext, pure-Rust PDF (plus EXPORT_PDF_COMMAND hook), portable ZIP export/import, and visual HTML diffs"
+id = "exports.html_md_plain_pdf_zip"
+upstream = "HTML, Markdown, plaintext, PDF (built-in engine plus EXPORT_PDF_COMMAND/WKHTMLTOPDF), and portable ZIP exports"
 status = "covered"
 tests = [
     "crates/oxshelf/tests/m4a_exports_http.rs::all_thirty_routes_and_download_contracts",
+    "crates/oxshelf/tests/m4a_exports_http.rs::secure_images_zip_links_and_offline_command_assets",
+]
+core = true
+
+[[ability]]
+id = "imports.portable_zip_and_visual_diff"
+upstream = "Portable ZIP import web/API routes and visual HTML revision diffs"
+status = "covered"
+tests = [
     "crates/oxshelf/tests/m4b_import_htmldiff_http.rs::portable_import_round_trips_book_chapter_and_page",
     "crates/oxshelf/tests/m4b_import_htmldiff_http.rs::visual_revision_diff_filters_legacy_html",
 ]
 core = true
 
 [[ability]]
-id = "themes.visual_locales_viewblocks"
-upstream = "53 locales with Accept-Language auto-detection, Visual Theme System, modules, ViewBlock layouts, and theme-migrate preflight"
+id = "locales.translations"
+upstream = "53 locales with Accept-Language auto-detection and per-user locale preference"
 status = "covered"
 tests = [
     "crates/oxshelf/tests/m4c_locales_themes_http.rs::guest_negotiation_and_member_preference_localize_html_and_editor",
+]
+core = true
+
+[[ability]]
+id = "themes.visual_and_viewblocks"
+upstream = "Visual Theme System overrides, modules, CSP headers, and ViewBlock home layouts"
+status = "covered"
+tests = [
     "crates/oxshelf/tests/m4c_locales_themes_http.rs::theme_precedence_assets_and_head_nonces",
     "crates/oxshelf/tests/m4c_locales_themes_http.rs::member_layout_editor_moves_and_resets_blocks_with_csrf",
+    "crates/oxshelf/tests/m4c_locales_themes_http.rs::csp_sources_and_settings_categories",
 ]
 core = true
 
@@ -185,35 +222,114 @@ tests = [
 core = true
 
 [[ability]]
-id = "access.sso_oidc_socialite_ldap_saml2"
-upstream = "OIDC, all 10 Socialite drivers, LDAP, SAML2, and GroupSyncService role mapping"
+id = "access.sso.oidc"
+upstream = "OpenID Connect discovery, PKCE, ID token verification, userinfo, and RP-initiated logout"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m5b_oidc_social_http.rs::oidc_full_login_discovery_caching_pkce_basic_auth_claims_and_logout",
+    "crates/oxshelf/tests/m5b_oidc_social_http.rs::oidc_security_rejections_and_discovery_hardening",
+]
+core = true
+
+[[ability]]
+id = "access.sso.socialite"
+upstream = "All 10 Socialite OAuth drivers (Google, GitHub, Facebook, Slack, Twitter, Azure, Okta, GitLab, Twitch, Discord)"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m5b_oidc_social_http.rs::socialite_all_ten_drivers_end_to_end",
+    "crates/oxshelf/tests/m5b_oidc_social_http.rs::socialite_matrix_errors_csrf_escaping_register_hardening_and_ui",
+]
+core = true
+
+[[ability]]
+id = "access.sso.ldap"
+upstream = "LDAPv3 authentication over StartTLS/LDAPS, BIN; external IDs, recursive group lookups, and avatar thumbnails"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::ldap_full_login_hex_filter_bin_id_email_needed_and_no_email_linking",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::ldap_recursive_groups_cycles_sync_and_debug_dumps",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::ldap_thumbnails_and_mfa_handoff",
+]
+core = true
+
+[[ability]]
+id = "access.sso.ldap_v2"
+upstream = "LDAP_VERSION=2 protocol and unencrypted ldap:// without StartTLS"
+status = "diverged"
+reason = "OxShelf enforces LDAPv3 with mandatory StartTLS or LDAPS; LDAP_VERSION=2 and plaintext ldap:// (LDAP_START_TLS=false) fail closed."
+tests = [
+    "crates/oxshelf-core/src/access/ldap.rs::connection_config_enforces_tls_bind_and_version_invariants",
+]
+core = false
+
+[[ability]]
+id = "access.sso.saml2"
+upstream = "SAML 2.0 SP/IdP-initiated login, metadata autoload, XML signature verification, ACS handoff, and SLO"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::saml2_sp_initiated_login_acs_handoff_replay_cache_and_views",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::saml2_security_rejections_and_idp_initiated_login",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::saml2_slo_raw_query_adfs_lowercase_and_relay_state",
+]
+core = true
+
+[[ability]]
+id = "access.sso.saml2_encrypted"
+upstream = "SAML 2.0 XML encryption (wantAssertionsEncrypted, nameIdEncrypted, wantNameIdEncrypted), SHA-1 signatures, and non-strict overrides"
+status = "diverged"
+reason = "OxShelf supports signed SAML 2.0 responses and assertions using SHA-256+ with strict XML validation, and deliberately rejects encrypted assertions, encrypted NameIDs, SHA-1 signatures, and strict:false / wantXMLValidation:false overrides."
+core = false
+
+[[ability]]
+id = "access.sso.group_sync"
+upstream = "GroupSyncService role mapping across OIDC, LDAP, and SAML 2.0"
 status = "covered"
 tests = [
     "crates/oxshelf-core/tests/m5_base_access_mysql.rs::group_sync_escaped_commas_strict_equality_detach_and_default_role",
-    "crates/oxshelf/tests/m5b_oidc_social_http.rs::oidc_full_login_discovery_caching_pkce_basic_auth_claims_and_logout",
-    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::ldap_full_login_hex_filter_bin_id_email_needed_and_no_email_linking",
-    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::saml2_sp_initiated_login_acs_handoff_replay_cache_and_views",
+    "crates/oxshelf/tests/m5b_oidc_social_http.rs::oidc_group_sync_mfa_handoff_and_avatar_ssrf_hardening",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::saml2_dump_autoload_ssrf_overrides_group_sync_and_mfa_handoff",
 ]
 core = true
 
 [[ability]]
-id = "cli.bookstack_maintenance_and_utility_routes"
-upstream = "All 16 bookstack:* maintenance commands, /status, /robots.txt, /manifest.json, /opensearch.xml, /licenses, and upgrade CLI"
+id = "web.utility_routes"
+upstream = "Utility endpoints: /status, /robots.txt, /manifest.json, /opensearch.xml, and /licenses"
 status = "covered"
 tests = [
     "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::metadata_is_mount_aware_escaped_and_stateless",
-    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::upgrade_dry_run_audits_mfa_and_apply_seeds_mcp_only_once",
-    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avatars",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::robots_tri_state",
 ]
 core = true
 
 [[ability]]
-id = "mcp.oauth2_server"
-upstream = "Built-in OAuth 2.1 MCP server (/mcp) with access-mcp permission, explicit scopes, and client attribution"
+id = "cli.bookstack_commands.data_cleanup"
+upstream = "Maintenance commands: bookstack:clear-activity, clear-revisions, clear-views, cleanup-images, and delete-users"
 status = "covered"
 tests = [
-    "crates/oxshelf-core/tests/m6_base_mcp_mysql.rs::additive_upgrade_seeds_once_and_leaves_bookstack_ledger_intact",
-    "crates/oxshelf/tests/m6_mcp_http.rs::oauth_and_mcp_sdk_interoperate_at_root",
-    "crates/oxshelf/tests/m6_mcp_http.rs::oauth_and_mcp_sdk_interoperate_under_mount",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::clear_commands_cascade_and_honor_revision_selection",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avatars",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::create_admin_for_both_seeds_and_delete_only_non_admin_users",
 ]
-core = false
+core = true
+
+[[ability]]
+id = "cli.bookstack_commands.admin_and_users"
+upstream = "Maintenance commands: bookstack:create-admin, bookstack:reset-mfa, and bookstack:refresh-avatar"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::create_admin_for_both_seeds_and_delete_only_non_admin_users",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::reset_mfa_bumps_epoch_revokes_grant_and_clears_session",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::avatar_fetch_is_opt_in_per_run_and_replaces_the_old_files",
+]
+core = true
+
+[[ability]]
+id = "cli.bookstack_commands.content_and_indexes"
+upstream = "Maintenance commands: assign-sort-rule, copy-shelf-permissions, regenerate-permissions/references/search, update-url, db-utf8mb4, and install-module"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::sort_and_shelf_commands_follow_composite_entity_keys_and_rebuild_indexes",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::url_updates_literal_html_markdown_and_json_and_emits_safe_encoding_sql",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::module_install_rejects_bad_entries_and_never_uses_symlink_directories",
+]
+core = true

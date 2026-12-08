@@ -9,7 +9,7 @@ use oxshelf_core::{
     roles::RoleInput,
     users::UserInput,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
@@ -71,7 +71,7 @@ pub(super) struct Scenario {
     pub visible: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Observation {
     pub func_view: bool,
     pub query_view: bool,

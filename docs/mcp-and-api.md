@@ -10,7 +10,7 @@ OxShelf implements BookStack v26.09.3's REST API surface: 60 core content, colla
 
 `/api/*` follows BookStack's exact session-over-token precedence:
 
-1. **Session cookie first (GET-only):** If the request sends the configured `SESSION_COOKIE_NAME` cookie (default `oxshelf_session`), OxShelf authenticates via that session and ignores any `Authorization` header. Duplicate session cookies with the same name are rejected as ambiguous. The signed-in user must have app access and `Permission::AccessApi` (`access-api`), and **only `GET` requests are allowed** over session cookies — every non-`GET` method fails with HTTP `403` (`ApiAuthError::CookieGetOnly`: `"Only GET requests are allowed when using the API with cookie-based authentication"`) before any `_method` override is evaluated.
+1. **Session cookie first (GET-only):** If the request sends the configured `SESSION_COOKIE_NAME` cookie (default `oxshelf_session`), OxShelf authenticates via that session and ignores any `Authorization` header. Duplicate session cookies with the same name are rejected as ambiguous. The signed-in user must have app access and `Permission::AccessApi` (`access-api`), and **only `GET` requests are allowed** over session cookies — non-`GET` methods fail before any `_method` override is evaluated with HTTP `403` (`ApiAuthError::CookieGetOnly`: `"Only GET requests are allowed when using the API with cookie-based authentication"`), except that cookie-authenticated `HEAD` on a ZIP export route (`/api/{books,chapters,pages}/{id}/export/zip`) returns HTTP `401` (`Unauthorized`) matching BookStack's token-required ZIP export guard.
 2. **API token authentication:** Without a session cookie, send `Authorization: Token <token_id>:<secret>`:
    ```sh
    curl -H "Authorization: Token <token-id>:<token-secret>" \
@@ -22,7 +22,7 @@ OxShelf implements BookStack v26.09.3's REST API surface: 60 core content, colla
 ### Rate limiting and error envelope
 
 - `API_REQUESTS_PER_MIN` (default `180`) enforces per-authenticated-user sliding-window throttling, emitting `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and (on `429 Too Many Requests`) `Retry-After`.
-- Every `/api/*` failure returns BookStack's JSON envelope:
+- `/api/*` failures return BookStack's JSON envelope (with one browser-compatibility exception: permission denial on `/api/imports*` redirects with HTTP `302` to `<mount>/` unless the client's highest-priority `Accept` media type requests JSON, i.e. `/json` or `+json`):
   ```json
   {
     "error": {

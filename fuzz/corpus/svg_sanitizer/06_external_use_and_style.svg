@@ -1,0 +1,1 @@
+<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.invalid/x.css");</style><image href="https://evil.invalid/p.png" width="10" height="10"/><path d="M0 0 L10 10" stroke="#000"/></svg>
