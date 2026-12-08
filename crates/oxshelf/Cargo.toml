@@ -76,7 +76,6 @@ laravel-rust-oidc-core.workspace = true
 laravel-rust-saml2-core.workspace = true
 laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
-oxblade.workspace = true
 oxblade-laravel = "0.3.5"
 oxwire.workspace = true
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }

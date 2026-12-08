@@ -8,7 +8,9 @@ use laravel::{Application, config::Env};
 use laravel_http::session::SessionSeed;
 use oxshelf_core::{auth::UserContext, permissions::Permission};
 use oxshelf_views::RenderRequestContext;
-use oxwire::{BindMode, Cx, GuardCx, OxwireConfig, OxwireServiceProvider};
+use oxwire::{
+    BindMode, Cx, GuardCx, OxwireConfig, OxwireServiceProvider, RenderRuntime, RenderView, ReplayExtension,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ const PAGE: &str = "/settings/audit";
 pub(super) const UPDATE: &str = "/settings/audit/update";
 pub(super) const SCRIPT: &str = "/settings/audit/livewire.csp.min.js";
 pub(super) const MAX_BODY: usize = 1024 * 1024;
-const ALLOWED: &str = "oxshelf_audit_allowed";
+const BINDING: &str = "_oxwire_bind";
 const URL_FIELDS: [&str; 8] = [
     "event",
     "user",
@@ -58,10 +60,17 @@ fn can_view(actor: &UserContext) -> bool {
     !actor.is_guest() && actor.has(Permission::SettingsManage) && actor.has(Permission::UsersManage)
 }
 
+#[derive(Clone)]
+struct AuditAccess(bool);
+
+impl ReplayExtension for AuditAccess {}
+
 async fn guard(cx: &mut GuardCx) -> oxwire::Result<()> {
-    // Replay preserves the Laravel session, not arbitrary Axum extensions. This
-    // value is freshly seeded by OxShelf on both GET and POST, never by the client.
-    if cx.request().session()?.get::<bool>(ALLOWED) == Some(true) {
+    if cx
+        .request()
+        .extension::<AuditAccess>()
+        .is_some_and(|access| access.0)
+    {
         Ok(())
     } else {
         Err(laravel::abort(403))
@@ -71,21 +80,21 @@ async fn guard(cx: &mut GuardCx) -> oxwire::Result<()> {
 #[oxwire::component(name = "audit-log", view = "audit-wire::component", guard = guard)]
 #[derive(Default, Deserialize, Serialize)]
 struct AuditLog {
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     event: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     user: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     date_from: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     date_to: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     ip: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     sort: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     order: String,
-    #[url(history, except = "")]
+    #[url(raw, history, except = "")]
     page: String,
     #[locked]
     extra_query: String,
@@ -105,16 +114,6 @@ impl AuditLog {
     async fn mount(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let request: AuditRequest = cx.extract().await?;
         let query = QueryParams::parse(request.raw_query.as_bytes()).map_err(framework_error)?;
-        // OxShelf's query keys are literal and last-wins. Read the original
-        // strings, not Livewire's JSON/PHP-style coercions (e.g. "true" → "1").
-        self.event = query.text("event").to_owned();
-        self.user = query.text("user").to_owned();
-        self.date_from = query.text("date_from").to_owned();
-        self.date_to = query.text("date_to").to_owned();
-        self.ip = query.text("ip").to_owned();
-        self.sort = query.text("sort").to_owned();
-        self.order = query.text("order").to_owned();
-        self.page = query.text("page").to_owned();
         self.extra_query = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(query.iter().filter(|(key, _)| !URL_FIELDS.contains(key)))
             .finish();
@@ -172,7 +171,10 @@ impl AuditLog {
                 eprintln!("OxShelf audit view: {error}");
                 laravel::abort(500)
             })?;
-        Ok(json!({"markup": markup}))
+        cx.select_view(
+            RenderView::named("audit-wire::component").with_html("markup", laravel::view::Html::raw(markup)),
+        );
+        Ok(Value::Null)
     }
 
     pub fn apply_filters(&mut self) {
@@ -241,23 +243,9 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
         ]))
         .with_providers(|providers| {
             providers.add(oxblade_laravel::BladeServiceProvider::new(|_| {
-                oxblade_laravel::BladeEngine::new().extend(|builder| {
-                    // Only the rendered component view supplies this argument. The
-                    // OxShelf engine escapes audit row data before it crosses here.
-                    builder.helper(
-                        "audit_markup",
-                        Arc::new(|args| {
-                            Ok(oxblade::value::Value::html(
-                                args.first()
-                                    .and_then(oxblade::value::Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                            ))
-                        }),
-                    )
-                })
+                oxblade_laravel::BladeEngine::new()
             }));
-            providers.add(OxwireServiceProvider::default());
+            providers.add(OxwireServiceProvider::default().replay_extension::<AuditAccess>());
         })
         .with_config(move |config, _| {
             config.app.url = url.to_string();
@@ -314,35 +302,35 @@ async fn serve(app: Arc<WebApp>, request: Request) -> Result<Response> {
     if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
         return serve_on_runtime(app, request).await;
     }
-    // Oxwire renders Blade through block_in_place. An embedding caller (including
-    // OxShelf's current-thread HTTP fixtures) may not provide that Tokio runtime.
-    static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
-        std::sync::OnceLock::new();
-    let runtime = RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-        })
-        .as_ref()
-        .map_err(|_| Failure::Internal)?;
+    // Current-thread callers share a runtime so mount and updates can reuse
+    // the same booted router, signing key and render admission pool.
+    static RUNTIME: std::sync::LazyLock<std::io::Result<RenderRuntime>> = std::sync::LazyLock::new(|| {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2).enable_all();
+        oxwire::build_runtime(builder, 512)
+    });
+    let runtime = RUNTIME.as_ref().map_err(|_| Failure::Internal)?;
     runtime
         .spawn(serve_on_runtime(app, request))
         .await
         .map_err(|_| Failure::Internal)?
 }
 
-fn inner_request(app: &WebApp, method: Method, path: &str, body: Body) -> Result<Request> {
+fn inner_request(app: &WebApp, method: Method, path: &str, query: &str, body: Body) -> Result<Request> {
     let origin = app
         .config
         .url(&[])
         .map_err(|_| Failure::Internal)?
         .origin()
         .ascii_serialization();
+    let mut uri = format!("{origin}{}", app.location(path));
+    if !query.is_empty() {
+        uri.push('?');
+        uri.push_str(query);
+    }
     Request::builder()
         .method(method)
-        .uri(format!("{origin}{}", app.location(path)))
+        .uri(uri)
         .body(body)
         .map_err(|_| Failure::Internal)
 }
@@ -355,17 +343,24 @@ async fn forward(
 ) -> Result<Response> {
     let mount = screen.is_some();
     let method = if mount { Method::GET } else { Method::POST };
-    let mut request = inner_request(req.app, method, path, body)?;
+    let query = if mount { req.raw_query.as_str() } else { "" };
+    let mut request = inner_request(req.app, method, path, query, body)?;
     for name in ["accept", "content-type", "x-csrf-token", "x-livewire"] {
         if let Some(value) = req.headers.get(name) {
             request.headers_mut().insert(name, value.clone());
         }
     }
     let actor = req.actor.clone();
-    let mut seed = req.session.audit_wire.clone();
+    let mut seed = serde_json::Map::new();
     seed.insert("_token".into(), json!(req.session.csrf));
-    seed.insert(ALLOWED.into(), json!(actor.as_ref().is_some_and(can_view)));
+    if let Some(binding) = req.session.audit_wire.get(BINDING).and_then(Value::as_str) {
+        seed.insert(BINDING.into(), json!(binding));
+    }
     request.extensions_mut().insert(SessionSeed(seed));
+    // Replay receives only this decision from the current authenticated request.
+    request
+        .extensions_mut()
+        .insert(AuditAccess(actor.as_ref().is_some_and(can_view)));
     if let Some(ip) = req.client_ip {
         request
             .extensions_mut()
@@ -381,11 +376,12 @@ async fn forward(
 
     let mut response = serve(req.app.clone(), request).await?;
     if let Some(session) = response.extensions_mut().remove::<laravel::session::Session>() {
-        let mut attributes = session.all();
-        attributes.remove("_token");
-        attributes.remove(ALLOWED);
-        attributes.remove("_previous");
-        req.session.audit_wire = attributes;
+        req.session.audit_wire.clear();
+        if let Some(binding) = session.get::<String>(BINDING) {
+            req.session
+                .audit_wire
+                .insert(BINDING.into(), Value::String(binding));
+        }
     }
     Ok(response)
 }
@@ -432,8 +428,8 @@ pub(super) async fn update(req: &mut WebRequest<'_>) -> Result<Response> {
     forward(req, UPDATE, None, Body::from(body)).await
 }
 
-pub(super) async fn script(app: &Arc<WebApp>, method: Method) -> Response {
-    match inner_request(app, method, SCRIPT, Body::empty()) {
+pub(super) async fn script(app: &Arc<WebApp>, method: Method, query: &str) -> Response {
+    match inner_request(app, method, SCRIPT, query, Body::empty()) {
         Ok(request) => serve(app.clone(), request)
             .await
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),

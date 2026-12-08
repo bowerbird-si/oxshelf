@@ -21,7 +21,7 @@ laravel-rust-socialite-providers-core = "0.1"
 axum = "0.8"
 dotenvy = "0.15"
 laravel-rust = { version = "0.2", default-features = false, features = ["opentelemetry"] }
-oxwire = { version = "0.1.0", git = "https://github.com/bowerbird-si/oxwire", rev = "3789eea5a2340514a8be68caa650e9d6bccc3020" }
+oxwire = { version = "0.1.0", git = "https://github.com/bowerbird-si/oxwire", rev = "142c8e6a16708bce47f4a31b54dfede98433ddec" }
 oxblade = { version = "0.3.5", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"

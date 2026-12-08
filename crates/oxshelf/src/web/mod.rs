@@ -1149,7 +1149,7 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         headers(&mut response, &nonce, false, &app.config);
         response
     } else if path == audit_wire::SCRIPT && (parts.method == Method::GET || head) {
-        let mut response = audit_wire::script(&app, parts.method.clone()).await;
+        let mut response = audit_wire::script(&app, parts.method.clone(), &raw_query_str).await;
         headers(&mut response, &nonce, false, &app.config);
         response
     } else if (parts.method == Method::GET || head)
