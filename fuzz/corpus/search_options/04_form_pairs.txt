@@ -1,0 +1,8 @@
+search=vite v1.2
+types[]=page
+types[]=book
+exact[]=citation
+tags[]=env!=prod
+filters[created_after]=0
+filters[is_template]=true
+extras=-{in_title:draft}

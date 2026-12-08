@@ -1,0 +1,6 @@
+https://wiki.example.test/kb
+/kb/books/guide?view=list
+books
+guide
+page
+intro

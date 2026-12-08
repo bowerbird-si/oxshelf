@@ -10,7 +10,7 @@ mod links;
 mod store;
 
 pub use includes::PageIncludeParser;
-pub use links::CrossLinkParser;
+pub use links::{CrossLinkParser, CrossLinkTarget};
 pub use store::{ReferenceStore, ReferenceUpdater};
 
 pub(crate) use includes::blank_include_tags;

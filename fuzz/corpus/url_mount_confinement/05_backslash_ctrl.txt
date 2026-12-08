@@ -1,0 +1,5 @@
+https://wiki.example.test/kb
+/kb/\evil
+books
+line
+inject

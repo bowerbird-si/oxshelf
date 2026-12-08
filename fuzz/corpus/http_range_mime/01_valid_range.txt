@@ -1,0 +1,4 @@
+bytes=0-127
+"fixture-etag"
+report.pdf
+1024

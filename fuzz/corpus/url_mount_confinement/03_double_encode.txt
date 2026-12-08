@@ -1,0 +1,4 @@
+https://wiki.example.test/kb
+/kb/%252e%252e/outside
+%2e%2e
+%2f

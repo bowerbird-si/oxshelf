@@ -107,24 +107,27 @@ impl SsrUrlValidator {
         Self::new(config.allowed_ssr_hosts(), config.allow_internal_ssr())
     }
 
-    /// Resolves once and returns the canonical URL and the exact vetted sockets.
-    pub async fn validate(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
-        self.validate_with_scheme(input, false).await
+    /// Returns `true` when `ip` is a globally routable public IP address outside private,
+    /// loopback, link-local, CGNAT, documentation, multicast, and IPv4-mapped IPv6 ranges.
+    ///
+    /// ```
+    /// use std::net::IpAddr;
+    /// use oxshelf_core::ssr::SsrUrlValidator;
+    /// assert!(!SsrUrlValidator::is_public_ip("127.0.0.1".parse::<IpAddr>()?));
+    /// assert!(SsrUrlValidator::is_public_ip("93.184.216.34".parse::<IpAddr>()?));
+    /// # Ok::<(), std::net::AddrParseError>(())
+    /// ```
+    pub fn is_public_ip(ip: IpAddr) -> bool {
+        is_public(ip)
     }
 
-    /// Resolves once, requiring strictly the `https` scheme, and returns the canonical URL and
-    /// the exact vetted sockets.
-    pub async fn validate_https(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
-        self.validate_with_scheme(input, true).await
-    }
-
-    async fn validate_with_scheme(
-        &self,
-        input: &str,
-        https_only: bool,
-    ) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+    /// Validates URL syntax, scheme, port, and configured host patterns without performing DNS.
+    ///
+    /// Returns the parsed URL and a flag indicating whether an explicit non-wildcard host rule
+    /// matched the URL's host.
+    pub fn validate_url_pattern(&self, input: &str, https_only: bool) -> Result<(Url, bool), SsrError> {
         let url = Url::parse(input.trim()).map_err(|_| SsrError::Url)?;
-        let host = url.host().ok_or(SsrError::Url)?;
+        let _ = url.host().ok_or(SsrError::Url)?;
         let scheme_ok = if https_only {
             url.scheme() == "https"
         } else {
@@ -133,7 +136,7 @@ impl SsrUrlValidator {
         if !scheme_ok {
             return Err(SsrError::Url);
         }
-        let port = url.port_or_known_default().ok_or(SsrError::Url)?;
+        let _ = url.port_or_known_default().ok_or(SsrError::Url)?;
         let mut matched_url = url.clone();
         let _ = matched_url.set_password(None);
         let _ = matched_url.set_username("");
@@ -150,6 +153,61 @@ impl SsrUrlValidator {
         if !allowed {
             return Err(SsrError::Pattern);
         }
+        Ok((url, explicit))
+    }
+
+    /// Validates URL syntax, configured host patterns, and a caller-supplied list of resolved IP
+    /// addresses without performing network DNS queries.
+    pub fn validate_url_with_ips(
+        &self,
+        input: &str,
+        https_only: bool,
+        resolved_ips: &[IpAddr],
+    ) -> Result<Url, SsrError> {
+        let (url, explicit) = self.validate_url_pattern(input, https_only)?;
+        let literal_ip = match url.host() {
+            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+            _ => None,
+        };
+        let ips: &[IpAddr] = match literal_ip {
+            Some(ref ip) => std::slice::from_ref(ip),
+            None => resolved_ips,
+        };
+        if ips.is_empty() {
+            return Err(SsrError::Dns);
+        }
+        if !self.allow_internal && !explicit && ips.iter().any(|ip| !is_public(*ip)) {
+            return Err(SsrError::Address);
+        }
+        Ok(url)
+    }
+
+    /// Resolves a redirect `Location` header relative to `current`, enforcing HTTPS-only rules
+    /// and stripping credentials when crossing origins.
+    pub fn resolve_redirect(current: &Url, location: &str, https_only: bool) -> Result<Url, SsrError> {
+        resolve_redirect_url(current, location, https_only)
+    }
+
+    /// Resolves once and returns the canonical URL and the exact vetted sockets.
+    pub async fn validate(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+        self.validate_with_scheme(input, false).await
+    }
+
+    /// Resolves once, requiring strictly the `https` scheme, and returns the canonical URL and
+    /// the exact vetted sockets.
+    pub async fn validate_https(&self, input: &str) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+        self.validate_with_scheme(input, true).await
+    }
+
+    async fn validate_with_scheme(
+        &self,
+        input: &str,
+        https_only: bool,
+    ) -> Result<(Url, Vec<SocketAddr>), SsrError> {
+        let (url, explicit) = self.validate_url_pattern(input, https_only)?;
+        let host = url.host().ok_or(SsrError::Url)?;
+        let port = url.port_or_known_default().ok_or(SsrError::Url)?;
         let sockets: Vec<_> = match host {
             Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
             Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],

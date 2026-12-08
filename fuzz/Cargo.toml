@@ -1,0 +1,91 @@
+[package]
+name = "oxshelf-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxshelf-core = { path = "../crates/oxshelf-core" }
+sqlx = { version = "0.9", default-features = false, features = ["mysql"] }
+url = "2"
+
+# Keep the fuzz crate out of the main workspace.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "mfa_legacy_envelope"
+path = "fuzz_targets/mfa_legacy_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search_options"
+path = "fuzz_targets/search_options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page_includes"
+path = "fuzz_targets/page_includes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cross_links"
+path = "fuzz_targets/cross_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip_import_reader"
+path = "fuzz_targets/zip_import_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_range_mime"
+path = "fuzz_targets/http_range_mime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "listing_query"
+path = "fuzz_targets/listing_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssr_url_validator"
+path = "fuzz_targets/ssr_url_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_sync_matching"
+path = "fuzz_targets/group_sync_matching.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url_mount_confinement"
+path = "fuzz_targets/url_mount_confinement.rs"
+test = false
+doc = false
+bench = false

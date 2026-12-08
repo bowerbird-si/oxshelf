@@ -6,17 +6,27 @@ use regex::Regex;
 use std::{collections::HashMap, ops::Range, sync::LazyLock};
 use url::Url;
 
+/// A recognized internal wiki link destination (entity slug path or `/link/{id}` permalink).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Target {
+pub enum CrossLinkTarget {
+    /// A `/link/{id}` page permalink.
     Permalink(u64),
+    /// A `/shelves/{slug}` bookshelf URL.
     Shelf(String),
+    /// A `/books/{slug}` book URL.
     Book(String),
+    /// A `/books/{book}/{chapter|page}/{slug}` child entity URL.
     Child {
+        /// Parent book slug.
         book: String,
+        /// Child entity kind (`EntityType::Chapter` or `EntityType::Page`).
         kind: EntityType,
+        /// Child entity slug.
         slug: String,
     },
 }
+
+pub(super) type Target = CrossLinkTarget;
 
 impl Target {
     pub(super) fn identity(self) -> Self {
@@ -98,6 +108,40 @@ impl CrossLinkParser {
             .into_iter()
             .filter(|href| self.parse(href).is_some())
             .collect()
+    }
+
+    /// Parses a single `href` into a normalized internal link target, if it stays within this app.
+    ///
+    /// ```
+    /// use oxshelf_core::references::{CrossLinkParser, CrossLinkTarget};
+    /// let parser = CrossLinkParser::default();
+    /// assert_eq!(parser.parse_target("/link/42#top"), Some(CrossLinkTarget::Permalink(42)));
+    /// ```
+    pub fn parse_target(&self, href: &str) -> Option<CrossLinkTarget> {
+        self.target(href)
+    }
+
+    /// Rewrites matching internal anchor `href` attributes in an HTML fragment.
+    ///
+    /// Returns `None` when no anchor required rewriting.
+    pub fn rewrite_html_links(
+        &self,
+        html: &str,
+        paths: &HashMap<CrossLinkTarget, CrossLinkTarget>,
+    ) -> Option<String> {
+        self.rewrite_html(html, paths)
+    }
+
+    /// Rewrites matching internal Markdown links, autolinks, reference definitions, and inline HTML
+    /// anchors while preserving code blocks and spans verbatim.
+    ///
+    /// Returns `None` when no destination required rewriting.
+    pub fn rewrite_markdown_links(
+        &self,
+        markdown: &str,
+        paths: &HashMap<CrossLinkTarget, CrossLinkTarget>,
+    ) -> Option<String> {
+        self.rewrite_markdown(markdown, paths)
     }
 
     pub(super) fn target(&self, href: &str) -> Option<Target> {

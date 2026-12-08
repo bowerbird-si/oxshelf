@@ -510,51 +510,15 @@ async fn session_actor(repo: &Repository, session: &Session) -> Result<Option<Us
 }
 
 fn relative<'a>(mount: &str, path: &'a str) -> Option<&'a str> {
-    let suffix = path.strip_prefix(mount)?;
-    if suffix.is_empty() {
-        Some("/")
-    } else if suffix.starts_with('/') {
-        Some(suffix)
-    } else {
-        None
-    }
+    oxshelf_core::config::relative_mount_path(mount, path)
 }
 
 fn decode_path(path: &str) -> Option<String> {
-    let decoded = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
-    if decoded.contains(['\\', '%', '?', '#'])
-        || decoded.contains("//")
-        || decoded.chars().any(char::is_control)
-        || decoded.split('/').any(|p| matches!(p, "." | ".."))
-        || path.split('/').count() != decoded.split('/').count()
-    {
-        return None;
-    }
-    Some(decoded.into_owned())
+    oxshelf_core::config::decode_confined_path(path)
 }
 
 fn intended(mount: &str, url: &str) -> Option<String> {
-    if !url.starts_with('/')
-        || url.starts_with("//")
-        || url.contains(['\\', '#'])
-        || url.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let raw = url.split('?').next()?;
-    let path = decode_path(relative(mount, raw)?)?;
-    let all = percent_encoding::percent_decode_str(url).decode_utf8().ok()?;
-    if all.contains(['\\', '%'])
-        || all.chars().any(char::is_control)
-        || path.contains("..")
-        || matches!(
-            path.split('/').nth(1),
-            Some("login" | "logout" | "register" | "password" | "mfa" | "oidc" | "saml2")
-        )
-    {
-        return None;
-    }
-    Some(url.into())
+    oxshelf_core::config::confine_redirect_target(mount, url)
 }
 
 type Result<T> = std::result::Result<T, Failure>;

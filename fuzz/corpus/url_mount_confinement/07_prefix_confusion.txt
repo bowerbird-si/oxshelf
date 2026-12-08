@@ -1,0 +1,3 @@
+https://wiki.example.test/kb
+/kbc/books
+books

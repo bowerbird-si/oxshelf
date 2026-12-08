@@ -1,0 +1,4 @@
+https://wiki.example.test/kb
+//evil.example/kb/books
+..
+.

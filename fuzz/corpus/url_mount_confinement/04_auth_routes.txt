@@ -1,0 +1,3 @@
+https://wiki.example.test/kb
+/kb/%6cogin?next=/kb
+login

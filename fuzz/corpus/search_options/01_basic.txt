@@ -1,0 +1,1 @@
+wiki -"obsolete manual" [status=ready] {type:page}

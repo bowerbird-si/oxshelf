@@ -48,6 +48,40 @@ impl<'a> PageIncludeParser<'a> {
         blank_include_tags(text)
     }
 
+    /// Expands include tags in an HTML fragment using an in-memory map of pre-fetched page HTML,
+    /// bounded by `limit` output bytes, returning the expanded fragment and any uncached target IDs.
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use oxshelf_core::references::PageIncludeParser;
+    /// let cache = HashMap::from([(2, Some("<p>Included</p>".into()))]);
+    /// let (html, needed) = PageIncludeParser::render_fragment("<p>{{@2}}</p>", 1, &cache, 4096)?;
+    /// assert!(needed.is_empty());
+    /// assert!(html.contains("Included"));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn render_fragment(
+        html: &str,
+        page_id: u64,
+        fetched: &HashMap<u64, Option<String>>,
+        limit: usize,
+    ) -> io::Result<(String, Vec<u64>)> {
+        render_fragment(html, page_id, fetched, limit)
+    }
+
+    /// Generates missing bookmark IDs and deduplicates colliding element `id` attributes,
+    /// bounded by `limit` serialized output bytes.
+    ///
+    /// ```
+    /// use oxshelf_core::references::PageIncludeParser;
+    /// let repaired = PageIncludeParser::repair_ids(r#"<p id="a">1</p><p id="a">2</p>"#, 4096)?;
+    /// assert!(repaired.contains(r#"id="a-1""#));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn repair_ids(html: &str, limit: usize) -> io::Result<String> {
+        repair_ids(html, limit)
+    }
+
     /// Renders a page for the REST API, including oversized imported pages.
     ///
     /// For example, an imported page over the purifier limit renders in purified fragments.
@@ -295,7 +329,7 @@ fn render_fragment(
         requested: HashSet::new(),
         ancestry: vec![page_id],
         budget: limit,
-        parse_budget: MAX_INCLUDED_BYTES,
+        parse_budget: limit.min(MAX_INCLUDED_BYTES),
     };
     if html.len() > MAX_INCLUDED_BYTES {
         return Err(io::Error::other("include input limit"));

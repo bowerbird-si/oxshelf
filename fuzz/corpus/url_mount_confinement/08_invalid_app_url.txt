@@ -1,0 +1,3 @@
+https://user:pass@wiki.example.test/kb?q=1#f
+https://outside.example/kb
+foo

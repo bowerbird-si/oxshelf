@@ -1,0 +1,1 @@
+count=10&offset=5&sort=-name&filter[id:gt]=3&filter[name:like]=%25guide%25

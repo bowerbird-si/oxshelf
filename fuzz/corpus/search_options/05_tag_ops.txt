@@ -1,0 +1,4 @@
+priority>=10
+status!=archived
+name like %book%
+score<=0

@@ -1,0 +1,4 @@
+bytes=-64
+Sun, 06 Nov 1994 08:49:37 GMT
+Café 2026.png
+512

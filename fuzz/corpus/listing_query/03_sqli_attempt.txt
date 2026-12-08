@@ -1,0 +1,1 @@
+sort=-id;DROP TABLE users&filter[id:eq]=' OR 1=1 --&filter[secret:eq]=1&count=999999&offset=-50

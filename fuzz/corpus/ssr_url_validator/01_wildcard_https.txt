@@ -1,0 +1,3 @@
+https://*.example.com
+https://hooks.example.com/v1/event?a=1#f
+https://hooks.example.com/v2

@@ -813,6 +813,86 @@ fn iframe_sources(value: Option<&str>) -> Vec<String> {
     csp_sources(value.unwrap_or(DEFAULT), &[])
 }
 
+/// Strips a configured router `mount` prefix from a request path on a segment boundary.
+///
+/// Returns `None` when `path` does not fall inside `mount`.
+///
+/// ```
+/// use oxshelf_core::config::relative_mount_path;
+/// assert_eq!(relative_mount_path("/kb", "/kb"), Some("/"));
+/// assert_eq!(relative_mount_path("/kb", "/kb/books"), Some("/books"));
+/// assert_eq!(relative_mount_path("/kb", "/kbc"), None);
+/// ```
+pub fn relative_mount_path<'a>(mount: &str, path: &'a str) -> Option<&'a str> {
+    let suffix = path.strip_prefix(mount)?;
+    if suffix.is_empty() {
+        Some("/")
+    } else if suffix.starts_with('/') {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
+/// Percent-decodes a mount-relative path while rejecting encoded slashes, backslashes,
+/// double-encoding (`%`), query/fragment delimiters, control characters, empty segments (`//`),
+/// and `.` / `..` traversal segments.
+///
+/// ```
+/// use oxshelf_core::config::decode_confined_path;
+/// assert_eq!(decode_confined_path("/books/guide").as_deref(), Some("/books/guide"));
+/// assert_eq!(decode_confined_path("/books/%2e%2e/secret"), None);
+/// ```
+pub fn decode_confined_path(path: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8().ok()?;
+    if decoded.contains(['\\', '%', '?', '#'])
+        || decoded.contains("//")
+        || decoded.chars().any(char::is_control)
+        || decoded.split('/').any(|p| matches!(p, "." | ".."))
+        || path.split('/').count() != decoded.split('/').count()
+    {
+        return None;
+    }
+    Some(decoded.into_owned())
+}
+
+/// Validates a same-origin redirect target (`intended` / `_return`) so it stays strictly inside
+/// `mount`, contains no scheme/protocol-relative host, backslash, fragment, control characters,
+/// double-encoding, or traversal segments, and does not redirect back into auth routes.
+///
+/// ```
+/// use oxshelf_core::config::confine_redirect_target;
+/// assert_eq!(
+///     confine_redirect_target("/kb", "/kb/books/guide?view=list").as_deref(),
+///     Some("/kb/books/guide?view=list")
+/// );
+/// assert_eq!(confine_redirect_target("/kb", "//evil.example/kb"), None);
+/// assert_eq!(confine_redirect_target("/kb", "/kb/login"), None);
+/// ```
+pub fn confine_redirect_target(mount: &str, url: &str) -> Option<String> {
+    if !url.starts_with('/')
+        || url.starts_with("//")
+        || url.contains(['\\', '#'])
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let raw = url.split('?').next()?;
+    let path = decode_confined_path(relative_mount_path(mount, raw)?)?;
+    let all = percent_encoding::percent_decode_str(url).decode_utf8().ok()?;
+    if all.contains(['\\', '%'])
+        || all.chars().any(char::is_control)
+        || path.contains("..")
+        || matches!(
+            path.split('/').nth(1),
+            Some("login" | "logout" | "register" | "password" | "mfa" | "oidc" | "saml2")
+        )
+    {
+        return None;
+    }
+    Some(url.into())
+}
+
 /// Filters a CSP source list to hosts, HTTP(S) schemes and context-specific safe keywords.
 pub fn csp_sources(value: &str, keywords: &[&str]) -> Vec<String> {
     static HOST_SOURCE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {

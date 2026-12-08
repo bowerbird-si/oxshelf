@@ -297,6 +297,16 @@ impl SearchOptions {
             self.filters.len(),
         ]
     }
+
+    /// Splits a raw tag filter expression into `(name, sql_operator, value)`.
+    ///
+    /// ```
+    /// use oxshelf_core::search::SearchOptions;
+    /// assert_eq!(SearchOptions::parse_tag_filter("priority>=2"), ("priority", ">=", "2"));
+    /// ```
+    pub fn parse_tag_filter(tag: &str) -> (&str, &'static str, &str) {
+        tag_parts(tag)
+    }
 }
 
 impl fmt::Display for SearchOptions {

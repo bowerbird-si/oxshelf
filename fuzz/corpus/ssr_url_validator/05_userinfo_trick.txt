@@ -1,0 +1,3 @@
+https://allowed.example.com
+https://allowed.example.com@127.0.0.1/hook
+//evil.example/path

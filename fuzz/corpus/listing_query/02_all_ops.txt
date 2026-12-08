@@ -1,0 +1,1 @@
+filter[id:eq]=1&filter[id:ne]=2&filter[id:gt]=3&filter[id:lt]=4&filter[id:gte]=5&filter[id:lte]=6&filter[id:like]=7%25&filter[id:unknown]=x
