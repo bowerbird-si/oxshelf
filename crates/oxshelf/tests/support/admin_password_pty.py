@@ -80,14 +80,20 @@ def run_pty(exe, email, name, mode, password):
                     return log
 
                 if mode == "sigint_provisioning":
-                    # Submit password so read_password returns and provision_admin blocks on DB lock.
+                    # Submit password so read_password returns and provision_admin reaches the DB lock.
                     os.write(master, password + b"\n")
                     while not (termios.tcgetattr(slave)[3] & termios.ECHO):
                         if time.monotonic() > deadline:
                             raise RuntimeError("terminal echo was not restored after password entry")
                         time.sleep(0.02)
-                    # Let provision_admin hash and reach the blocked DB lock, then send Ctrl-C.
-                    time.sleep(0.25)
+                    # Wait until the parent observes the child blocked on the held DB lock.
+                    signal_gate = os.environ["OXSHELF_PTY_SIGNAL_GATE"]
+                    while not os.path.exists(signal_gate):
+                        if child.poll() is not None:
+                            raise RuntimeError(f"create-admin exited before DB lock wait: {child.returncode}")
+                        if time.monotonic() > deadline:
+                            raise RuntimeError("timed out waiting for parent to observe DB lock wait")
+                        time.sleep(0.02)
                     assert child.poll() is None, "create-admin should still be waiting on DB lock"
                     os.write(master, b"\x03")
                     status = child.wait(timeout=5)

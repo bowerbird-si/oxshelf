@@ -750,10 +750,21 @@ async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
     let provisioned = {
         #[cfg(unix)]
         if let Some(signals) = signals.as_mut() {
-            tokio::select! {
-                result = ctx.repo.provision_admin(&name, &email, password.as_deref(), external, initial) => result?,
+            // Allow interruption during hashing, lock waits, and pre-commit queries,
+            // then check once more before committing and await COMMIT without cancelling.
+            let prepared = tokio::select! {
+                result = ctx.repo.prepare_provision_admin(&name, &email, password.as_deref(), external, initial) => result?,
                 code = signals.interrupted() => return Ok(code),
+            };
+            tokio::select! {
+                biased;
+                code = signals.interrupted() => {
+                    let _ = prepared.rollback().await;
+                    return Ok(code);
+                }
+                _ = std::future::ready(()) => {}
             }
+            prepared.commit().await?
         } else {
             ctx.repo
                 .provision_admin(&name, &email, password.as_deref(), external, initial)

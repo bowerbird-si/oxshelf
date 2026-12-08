@@ -495,6 +495,32 @@ impl Repository {
         external: Option<&str>,
         initial: bool,
     ) -> DomainResult<Option<u32>> {
+        self.prepare_provision_admin(name, email, password, external, initial)
+            .await?
+            .commit()
+            .await
+    }
+
+    /// Executes administrator provisioning up to, but not including, the final `COMMIT`.
+    ///
+    /// Interactive CLI callers can cancel this future safely before `commit()` is
+    /// invoked, then await `commit()` to completion so an interrupt during `COMMIT`
+    /// never reports cancellation after creating the account.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<Option<u32>> {
+    /// let prepared = repo.prepare_provision_admin("Admin", "admin@example.test", None, Some("sso-id"), true).await?;
+    /// prepared.commit().await
+    /// # }
+    /// ```
+    pub async fn prepare_provision_admin(
+        &self,
+        name: &str,
+        email: &str,
+        password: Option<&str>,
+        external: Option<&str>,
+        initial: bool,
+    ) -> DomainResult<PreparedAdminProvision> {
         validate(name, email)?;
         if let Some(external) = external {
             validate_external_auth_id(external, false)?;
@@ -539,7 +565,11 @@ impl Repository {
                 {
                     seed = Some((id, email));
                 } else {
-                    return Ok(None);
+                    tx.rollback().await?;
+                    return Ok(PreparedAdminProvision {
+                        tx: None,
+                        user_id: None,
+                    });
                 }
             }
         }
@@ -584,8 +614,10 @@ impl Repository {
         };
         self.save_user_metadata(&mut tx, id, Some(external.unwrap_or_default()), None)
             .await?;
-        tx.commit().await?;
-        Ok(Some(id))
+        Ok(PreparedAdminProvision {
+            tx: Some(tx),
+            user_id: Some(id),
+        })
     }
 
     /// Deletes only non-system, non-admin users, checking membership under the deletion lock.
@@ -1029,6 +1061,42 @@ impl Repository {
         .bind(search)
         .fetch_all(&self.pool)
         .await?)
+    }
+}
+
+/// Uncommitted administrator provisioning transaction ready for commit or rollback.
+pub struct PreparedAdminProvision {
+    tx: Option<sqlx::Transaction<'static, sqlx::MySql>>,
+    user_id: Option<u32>,
+}
+
+impl PreparedAdminProvision {
+    /// Commits the prepared administrator transaction and returns the created or updated user ID.
+    ///
+    /// ```no_run
+    /// # async fn example(prepared: oxshelf_core::users::PreparedAdminProvision) -> oxshelf_core::DomainResult<Option<u32>> {
+    /// prepared.commit().await
+    /// # }
+    /// ```
+    pub async fn commit(mut self) -> DomainResult<Option<u32>> {
+        if let Some(tx) = self.tx.take() {
+            tx.commit().await?;
+        }
+        Ok(self.user_id)
+    }
+
+    /// Rolls back the prepared administrator transaction without creating or updating an account.
+    ///
+    /// ```no_run
+    /// # async fn example(prepared: oxshelf_core::users::PreparedAdminProvision) -> oxshelf_core::DomainResult<()> {
+    /// prepared.rollback().await
+    /// # }
+    /// ```
+    pub async fn rollback(mut self) -> DomainResult<()> {
+        if let Some(tx) = self.tx.take() {
+            tx.rollback().await?;
+        }
+        Ok(())
     }
 }
 

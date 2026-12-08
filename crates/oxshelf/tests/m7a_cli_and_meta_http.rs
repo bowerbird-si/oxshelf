@@ -726,6 +726,8 @@ async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
             .to_owned();
         let prefix = config.table_prefix().as_str().to_owned();
         let root_dir = root.path().to_path_buf();
+        let signal_gate = root.path().join("db-lock-observed");
+        let signal_gate_env = signal_gate.clone();
         let run_pty_mode = move |mode: &str| -> Result<std::process::Output> {
             Ok(std::process::Command::new("python3")
                 .arg("-c")
@@ -733,6 +735,7 @@ async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
                 .arg(env!("CARGO_BIN_EXE_oxshelf"))
                 .arg(mode)
                 .env("OXSHELF_PTY_PASSWORD", typed)
+                .env("OXSHELF_PTY_SIGNAL_GATE", &signal_gate_env)
                 .env("DB_CONNECTION", "mysql")
                 .env_remove("DB_SOCKET")
                 .env("DB_HOST", &host)
@@ -769,15 +772,42 @@ async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
             assert_eq!(count, 0, "{absent} should not be created when interrupted");
         }
         // Hold the domain lock so create-admin blocks inside provision_admin after password entry,
-        // then verify Ctrl-C still terminates it cleanly without creating the account.
+        // wait until the DB actually shows the child blocked on that lock, then trigger Ctrl-C.
         let mut locker = f.pool.begin().await?;
+        let locker_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+            .fetch_one(&mut *locker)
+            .await?;
+        let roles_table = f.table("roles");
         let _: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {} WHERE system_name='admin' FOR UPDATE",
-            f.table("roles")
+            "SELECT id FROM {roles_table} WHERE system_name='admin' FOR UPDATE"
         )))
         .fetch_one(&mut *locker)
         .await?;
-        let locked_output = tokio::task::spawn_blocking(move || run_pty_mode("locked_provisioning"))
+        let locked_task = tokio::task::spawn_blocking(move || run_pty_mode("locked_provisioning"));
+        let wait_pattern = format!("SELECT id FROM {roles_table} WHERE system_name=%FOR UPDATE");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut observed_wait = false;
+        while tokio::time::Instant::now() < deadline {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST
+                 WHERE ID <> ? AND ID <> CONNECTION_ID() AND INFO LIKE ?)",
+            )
+            .bind(locker_id)
+            .bind(&wait_pattern)
+            .fetch_one(&f.pool)
+            .await?;
+            if waiting {
+                observed_wait = true;
+                std::fs::write(&signal_gate, b"go")?;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            observed_wait,
+            "timed out waiting for create-admin to block on {roles_table} FOR UPDATE"
+        );
+        let locked_output = locked_task
             .await
             .map_err(|error| io::Error::other(error.to_string()))??;
         locker.rollback().await?;
@@ -1116,7 +1146,7 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
             "UPDATE {containers} SET description_html=? WHERE entity_type='book' AND entity_id=1"
         )))
         .bind(format!(
-            r#"<div drawio-diagram="{}"><img src="/preview"></div><img src="/uploads/images/gallery/book-desc-gallery.png">"#,
+            r#"<div drawio-diagram="{}"><img src="/preview"></div><img src="book-desc-gallery.png">"#,
             drawings[4]
         ))
         .execute(&f.pool)
