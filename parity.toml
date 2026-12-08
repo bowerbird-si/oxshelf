@@ -1,0 +1,218 @@
+# The PHP parity contract for this port. Format: the kit's parity/README.md.
+# Validate with `scripts/kit parity validate`; the README's parity table is generated from it.
+schema = 1
+
+[upstream]
+package = "github.com/BookStackApp/BookStack"
+version = "v26.09.3"
+commit = "bf680915b6dbaf93eee5234ec72dc33bc5abafbf"
+license = "MIT"
+url = "https://github.com/BookStackApp/BookStack"
+
+[environment]
+# The normative PHP environment, pinned by digest.
+image = "php:8.4-cli-bookworm@sha256:93a0fed307238c5645ccff9d4b87625bd5b96fdfa987e243dab531fd6140bac8"
+php = "8.4"
+
+[environment.packages]
+"bookstackapp/bookstack" = "26.09.3"
+
+[regenerate]
+command = "conformance/bookstack/check-permissions.sh"
+outputs = [
+    "crates/oxshelf-core/migrations/01-schema.sql",
+    "crates/oxshelf-core/migrations/02-seed.sql",
+    "crates/oxshelf-core/migrations/bookstack-ledger.txt",
+]
+
+[fixtures]
+count = 35
+source = "self"
+
+[parity]
+level = "full"
+verified = 2026-12-08
+
+[[ability]]
+id = "db.schema.mysql_mariadb"
+upstream = "41-table BookStack v26.09.3 MySQL/MariaDB schema, composite PKs, DB_TABLE_PREFIX, and migration ledger"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/mysql.rs::baseline_and_repositories",
+    "crates/oxshelf/tests/m7_upgrade_rehearsal_mysql.rs::sequential_bookstack_to_oxshelf_upgrade_rehearsal",
+]
+core = true
+
+[[ability]]
+id = "entities.crud_slugs_revisions_trash"
+upstream = "Unified shelves, books, chapters, pages, slug history, permalinks, drafts, revisions, and recycle bin"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/domain_mysql.rs::entities_history_links_and_permissions",
+    "crates/oxshelf-core/tests/domain_mysql.rs::templates_drafts_revisions_restore_and_prune",
+    "crates/oxshelf-core/tests/domain_mysql.rs::recycle_bin_homepage_guard_cascade_and_cleanup",
+    "crates/oxshelf/tests/web_crud_mysql.rs::shelf_book_chapter_page_revisions_and_recycle_bin",
+]
+core = true
+
+[[ability]]
+id = "permissions.joint_permissions"
+upstream = "EntityRolePermissions & RoleContentPermissions (35 upstream BookStack scenarios) and JointPermissionBuilder"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/domain_mysql.rs::entities_history_links_and_permissions",
+    "crates/oxshelf/tests/web_crud_mysql.rs::permissions_hide_canonical_historical_and_permalink_routes",
+]
+core = true
+
+[[ability]]
+id = "auth.standard_roles_users_settings"
+upstream = "$2y$ bcrypt auth, registration, email confirmation, password resets, invites, roles, users, and settings"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/domain_mysql.rs::account_roles_tokens_and_settings",
+    "crates/oxshelf/tests/web_crud_mysql.rs::authentication_rotation_csrf_and_intended_url",
+    "crates/oxshelf/tests/web_crud_mysql.rs::roles_users_settings_and_account_forms",
+]
+core = true
+
+[[ability]]
+id = "editors.wysiwyg_markdown_tinymce_drawio"
+upstream = "Lexical WYSIWYG, legacy TinyMCE static bundle, CodeMirror 6 Markdown, draw.io, and HTML/Markdown switching"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m2d_editors_integration_mysql.rs::markdown_extensions_and_purification",
+    "crates/oxshelf-core/tests/m2d_editors_integration_mysql.rs::editor_switch_modes_and_drawio_config_fail_closed",
+    "crates/oxshelf/tests/m2_base_http.rs::mounted_tinymce_assets_match_the_vendored_bundle",
+    "crates/oxshelf/tests/m2d_http.rs::editors_help_and_own_draft_ajax_contract",
+]
+core = true
+
+[[ability]]
+id = "search.fulltext_includes_references"
+upstream = "search_terms inverted index, advanced query syntax, {{@id}} page includes, and cross-link references"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m2a_search_references_mysql.rs::search_index_lifecycle_ranking_permissions_and_backfill",
+    "crates/oxshelf-core/tests/m2a_search_references_mysql.rs::page_includes_are_recursive_branch_local_and_permission_filtered",
+    "crates/oxshelf-core/tests/m2a_search_references_mysql.rs::reference_graph_rewrites_book_children_markdown_and_copy_mapping",
+    "crates/oxshelf/tests/m2a_http.rs::search_ajax_advanced_form_and_page_view_obey_guest_visibility",
+]
+core = true
+
+[[ability]]
+id = "media.images_attachments_storage"
+upstream = "Four image storage modes including local_secure_restricted, thumbnails, attachments, MIME sniffing, and Range streaming"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m2c_media_attachments_mysql.rs::restricted_images_follow_owning_type_and_draft_visibility",
+    "crates/oxshelf-core/tests/m2c_media_attachments_mysql.rs::image_and_attachment_lifecycles_use_confined_disks_and_checked_ownership",
+]
+core = true
+
+[[ability]]
+id = "collaboration.comments_tags_sorting"
+upstream = "Nested comments, @mentions, tags, templates, favourites, manual sorting, and book sort rules"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m2b_collab_sorting_mysql.rs::tags_replace_atomically_and_suggestions_count_only_visible_rows",
+    "crates/oxshelf-core/tests/m2b_collab_sorting_mysql.rs::sort_rule_roundtrip_runs_each_stable_pass_and_handles_assignments",
+    "crates/oxshelf/tests/m2b_http.rs::mounted_comments_return_the_expected_fragments_and_no_script",
+]
+core = true
+
+[[ability]]
+id = "api.rest_tokens_docs"
+upstream = "BookStack REST API endpoints, session-over-token auth precedence, ListingResponseBuilder, API tokens, and /api/docs"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m3_base_mysql.rs::api_token_crud_masks_secrets_and_notifies_after_commit",
+    "crates/oxshelf/tests/m3a_api_content_http.rs::shelf_book_chapter_and_page_routes",
+    "crates/oxshelf/tests/m3b_api_admin_http.rs::roles_and_users_list_validate_and_apply_partial_changes",
+]
+core = true
+
+[[ability]]
+id = "audit.webhooks_watches_notifications"
+upstream = "Audit log with IP_ADDRESS_PRECISION masking, DNS-pinned webhooks, watches, and queued SMTP/Sendmail notifications"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m3c_webhooks_notifications_mysql.rs::resolver_rules_allow_explicit_hosts_and_deny_nonpublic_addresses",
+    "crates/oxshelf-core/tests/m3c_webhooks_notifications_mysql.rs::watches_override_ancestors_and_reenable_after_parent_ignore",
+    "crates/oxshelf/tests/m3c_http.rs::api_activity_audit_hook_and_notification_share_the_committed_event",
+]
+core = true
+
+[[ability]]
+id = "exports.html_md_plain_pdf_zip_import"
+upstream = "HTML, Markdown, plaintext, pure-Rust PDF (plus EXPORT_PDF_COMMAND hook), portable ZIP export/import, and visual HTML diffs"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m4a_exports_http.rs::all_thirty_routes_and_download_contracts",
+    "crates/oxshelf/tests/m4b_import_htmldiff_http.rs::portable_import_round_trips_book_chapter_and_page",
+    "crates/oxshelf/tests/m4b_import_htmldiff_http.rs::visual_revision_diff_filters_legacy_html",
+]
+core = true
+
+[[ability]]
+id = "themes.visual_locales_viewblocks"
+upstream = "53 locales with Accept-Language auto-detection, Visual Theme System, modules, ViewBlock layouts, and theme-migrate preflight"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m4c_locales_themes_http.rs::guest_negotiation_and_member_preference_localize_html_and_editor",
+    "crates/oxshelf/tests/m4c_locales_themes_http.rs::theme_precedence_assets_and_head_nonces",
+    "crates/oxshelf/tests/m4c_locales_themes_http.rs::member_layout_editor_moves_and_resets_blocks_with_csrf",
+]
+core = true
+
+[[ability]]
+id = "themes.logical_php_hooks"
+upstream = "Logical Theme System PHP functions.php execution"
+status = "diverged"
+reason = "OxShelf does not embed a PHP runtime; visual themes, oxshelf-theme.json hooks, and typed Rust ThemeHooks replace PHP functions.php, and theme-migrate --preflight flags any PHP hooks."
+core = false
+
+[[ability]]
+id = "access.mfa_totp_backup_codes"
+upstream = "TOTP and backup-code MFA with role enforcement and one-way legacy BookStack mfa_values migration"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m5_base_access_mysql.rs::mfa_legacy_bookstack_fixtures_upgrade_and_replay_protection",
+    "crates/oxshelf/tests/m5a_mfa_http.rs::totp_enrollment_login_dual_rotation_replay_rejection_and_views",
+    "crates/oxshelf/tests/m5a_mfa_http.rs::legacy_bookstack_totp_verifies_and_upgrades_one_way_to_v1",
+]
+core = true
+
+[[ability]]
+id = "access.sso_oidc_socialite_ldap_saml2"
+upstream = "OIDC, all 10 Socialite drivers, LDAP, SAML2, and GroupSyncService role mapping"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m5_base_access_mysql.rs::group_sync_escaped_commas_strict_equality_detach_and_default_role",
+    "crates/oxshelf/tests/m5b_oidc_social_http.rs::oidc_full_login_discovery_caching_pkce_basic_auth_claims_and_logout",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::ldap_full_login_hex_filter_bin_id_email_needed_and_no_email_linking",
+    "crates/oxshelf/tests/m5c_ldap_saml2_http.rs::saml2_sp_initiated_login_acs_handoff_replay_cache_and_views",
+]
+core = true
+
+[[ability]]
+id = "cli.bookstack_maintenance_and_utility_routes"
+upstream = "All 16 bookstack:* maintenance commands, /status, /robots.txt, /manifest.json, /opensearch.xml, /licenses, and upgrade CLI"
+status = "covered"
+tests = [
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::metadata_is_mount_aware_escaped_and_stateless",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::upgrade_dry_run_audits_mfa_and_apply_seeds_mcp_only_once",
+    "crates/oxshelf/tests/m7a_cli_and_meta_http.rs::cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avatars",
+]
+core = true
+
+[[ability]]
+id = "mcp.oauth2_server"
+upstream = "Built-in OAuth 2.1 MCP server (/mcp) with access-mcp permission, explicit scopes, and client attribution"
+status = "covered"
+tests = [
+    "crates/oxshelf-core/tests/m6_base_mcp_mysql.rs::additive_upgrade_seeds_once_and_leaves_bookstack_ledger_intact",
+    "crates/oxshelf/tests/m6_mcp_http.rs::oauth_and_mcp_sdk_interoperate_at_root",
+    "crates/oxshelf/tests/m6_mcp_http.rs::oauth_and_mcp_sdk_interoperate_under_mount",
+]
+core = false

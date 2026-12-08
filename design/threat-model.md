@@ -397,7 +397,30 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Mitigation:**
   - All 10 untrusted parser boundaries have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
 
-## 4. Residual risks and non-goals (M7 scope)
+### T36. Embedded runtime asset extraction tampering and path escape (M8)
+
+- **Risk:**
+  - Extracting the single-binary embedded BookStack runtime archive (`lang/`, `resources/`, `public/`) into a shared temporary location could allow symlink/TOCTOU hijacking by local unprivileged processes, path traversal out of the staging root, or resource exhaustion if archive bounds were unchecked.
+- **Mitigation:**
+  - `oxshelf::RuntimeAssets` extracts only into a freshly created process-private `0700` directory (`tempfile::Builder`), validates every archive member is a normalized relative regular file under `lang/`, `resources/`, or `public/` (rejecting absolute paths, `..`, backslashes, NUL bytes, symlinks, and device entries), enforces hard entry-count and total-byte caps, writes files with `0600` permissions, and removes the temporary staging directory on drop. Operator-owned `.env`, `storage/`, `public/uploads/`, and `themes/` remain strictly under `data_dir` (`OXSHELF_DATA_DIR` or `.`).
+
+### T37. OpenTelemetry header leakage and endpoint SSRF/misconfiguration (M8)
+
+- **Risk:**
+  - `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` often carry API keys or bearer tokens; printing them in `Debug` logs or startup errors would leak collector credentials. Accepting arbitrary schemes or credential-bearing URLs in `OTEL_EXPORTER_OTLP_*ENDPOINT` could misroute telemetry or expose secrets in URLs.
+- **Mitigation:**
+  - `OtelConfig` redacts header values in `Debug`, disables export completely (zero outbound traffic) unless an explicit `http://` or `https://` endpoint is configured and neither `OTEL_SDK_DISABLED=true` nor `OTEL_TRACES_EXPORTER=none` is set, rejects embedded userinfo/passwords or non-HTTP(S) schemes in OTLP endpoints, and validates `OTEL_TRACES_SAMPLER` names and `[0.0, 1.0]` ratios at startup.
+
+### T38. Span PII/secret disclosure and `--healthcheck` target abuse (M8)
+
+- **Risk:**
+  - HTTP request tracing spans recording raw query strings, `Cookie` / `Authorization` headers, or request bodies would exfiltrate session tokens, API keys, password reset tokens, or OAuth authorization codes into external trace collectors.
+  - A `--healthcheck` command accepting arbitrary `OXSHELF_LISTEN` targets could be tricked into probing non-local hosts.
+- **Mitigation:**
+  - OxShelf's HTTP tracing middleware records only `http.request.method`, `url.path` (without query strings), and `http.response.status_code`, omits `/status` liveness probes, and never records headers, cookies, query values, or bodies.
+  - `--healthcheck` resolves `OXSHELF_LISTEN` strictly to a loopback socket address (rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`, and rejecting any non-loopback address), disables redirects, and enforces a bounded 3-second timeout.
+
+## 4. Residual risks and non-goals (M8 / v1 release scope)
 
 - M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`.
 - M5 (T19–T24, ADR 0009) covers TOTP and backup-code MFA, OIDC, Socialite, LDAP, SAML2 and group sync. Residual M5 risks:

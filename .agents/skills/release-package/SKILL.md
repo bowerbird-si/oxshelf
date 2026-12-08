@@ -62,6 +62,8 @@ review for a first release and for 1.0.
 Run `scripts/kit release` to see the proposed version and changelog. On the release branch,
 run `scripts/kit release --apply` to update the manifests and changelog. Review the draft,
 including **Breaking:** markers and before-and-after migration examples for breaking changes.
+It also updates the supported-versions table in `SECURITY.md`. When the release starts a new minor or
+major line, set the previous line's end date by hand (the `versioning` skill).
 In the same pull request:
 
 - set `[package] status` to `alpha`, `beta` or `stable` for the first release. The dated changelog
@@ -114,7 +116,8 @@ Verify adds the executable and bundled files to `/opt/app` and exports the OCI i
 publishing job uses checksum-pinned ORAS to copy the image and push its attestation to GHCR. It
 refuses to overwrite a different version-tag digest.
 GHCR does not offer a conditional tag write. Do not write the same tag outside this workflow.
-Link the GHCR package to the repository and set its visibility to public after the first push.
+The first push creates a private GHCR package: an organisation owner links it to the repository and
+sets it to public once. `scripts/kit release --setup` checks that anyone can pull it.
 
 Recovery uses the original crate bundle, binary archives and OCI layout. It checks every enabled
 channel, including the image's GHCR attestation. It can finish a missing upload, image push or
@@ -143,9 +146,11 @@ python3 -I "$KIT_DIR/bin/kit" --root "$PACKAGE_DIR" release bootstrap \
 ```
 
 Bootstrap downloads the exact receipt named by the annotated tag and checks its ZIP
-digest against the tag. It checks that Verify and Tag succeeded in the run attempt recorded
-in the receipt and verifies the approved crate names and archive bytes before opening the
-token file. Pass `--artifacts DIRECTORY` to use a local copy of the crate
+digest against the tag. It requires a successful Verify job and a completed Tag job in the
+attempt recorded in the receipt. A Tag job that failed after creating the verified tag is
+accepted only if the receipt preparation and upload steps succeeded, the tag claim step
+completed with success or failure, and the original receipt and bundle still pass all checks. Bootstrap verifies
+the approved crate names and archive bytes before opening the token file. Pass `--artifacts DIRECTORY` to use a local copy of the crate
 bundle. For a mixed workspace, bootstrap publishes new crates whose dependencies are
 available. The workflow uploads existing crates with their trusted publishers. Alternate
 bootstrap and workflow retries if dependencies cross between the two groups. Configure
@@ -160,8 +165,9 @@ verified commit. If `main` moved anyway after the tag, finish with recovery (bel
 Use **Re-run all jobs** before a tag is claimed if Verify and Tag ran in different attempts.
 Once a tag exists, it can only be reused with the same commit, receipt ID and digest. Bootstrap
 new crates from the original run. Use **Re-run failed jobs** after bootstrap to retain the
-successful Verify and Tag outputs for downstream retries or further bootstrap passes. Prepare a new version if the
-tag's receipt expires or is deleted.
+successful Verify and Tag outputs for downstream retries or further bootstrap passes. If Tag failed
+after creating all required tags, use recovery instead. Prepare a new version if the tag's receipt
+expires or is deleted.
 If a crate uploaded and the GitHub release has yet to finalize, a retry skips that crate
 after the index confirms the checksum and the version is available. Finalize can resume a
 draft with matching notes and assets.
@@ -177,21 +183,29 @@ port tracker entry; don't open that pull request from a package session.
 
 ## Recover a stopped release
 
-Use recovery when the tagged commit is in the current `main` history, every package version
-is published, and the GitHub release is missing. If `release.yml` lacks the `recover` input,
-run the newer kit's `bin/kit upgrade` from the package directory and merge the changes to
-`main`. Then run:
+Use recovery to finish a release when all required annotated tags exist and the tagged
+commit is in the current `main` history. This includes a Tag job that failed after creating
+those tags. Upgrade to a kit and release workflow that support this recovery path and merge
+the changes to `main` if needed. Then run:
 
 ```sh
 gh workflow run release.yml --ref main -f version=X.Y.Z -f recover=true
 ```
 
-Recovery needs the original run's tag receipt. Rust also needs the retained verified crate
-bundle and matching registry checksums. Go needs all recorded module versions on the public proxy.
+Recovery requires a successful Verify job and a completed Tag job (success or failure) in the
+same original run attempt. If Tag failed, the job's step metadata must show successful
+receipt preparation and upload and a completed claim step with success or failure. Each
+tag must bind the original receipt by artifact ID and SHA-256.
+Rust also needs the retained verified crate bundle. Recovery checks published versions against
+their verified checksums and uploads only the missing versions of existing crates through trusted
+publishing. New crate names still need bootstrap from the original run. If that run pinned a kit
+that requires Tag to succeed, its pinned bootstrap command cannot bootstrap a failed Tag job.
+
+Go needs all recorded module versions on the public proxy.
 Each version must resolve to the tagged commit, using the proxy origin or, when origin fields
 are missing, the checksum database's module ZIP hash. The clean consumer must also build.
 
-Recovery creates no tags and uploads no crates. For library releases, it stops if the GitHub release
+Recovery creates no tags. For library releases, it stops if the GitHub release
 is a draft or prerelease. A published stable release with matching notes and assets is a no-op after GitHub CLI
 verifies provenance for every asset digest. It accepts SLSA build provenance for the tagged commit
 or recovery provenance that matches the original receipt. An empty attestation lookup or a missing

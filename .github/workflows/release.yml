@@ -13,7 +13,7 @@ on:
         required: false
         type: string
       recover:
-        description: Finish an existing tagged release whose packages are already published.
+        description: Finish a release from existing verified tags.
         type: boolean
         default: false
 
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 env:
-  KIT_SHA: 58d5ddf4e363465e2fab70f4f7cf2a3f63d8c8e8 # kit-v0.3.3
+  KIT_SHA: 56437ad8a04597c528b4e889b280136941912660 # kit-v0.3.10
   VERSION: ${{ inputs.version }}
   RELEASE_CRATE: ${{ inputs.crate }}
 
@@ -41,6 +41,10 @@ jobs:
       digest: ${{ steps.verify.outputs.digest }}
       artifact: ${{ steps.artifact.outputs.artifact-id }}
       zip-digest: ${{ steps.artifact.outputs.artifact-digest }}
+      binaries-artifact: ${{ steps.binaries.outputs.artifact-id }}
+      binaries-zip-digest: ${{ steps.binaries.outputs.artifact-digest }}
+      image-artifact: ${{ steps.image.outputs.artifact-id }}
+      image-zip-digest: ${{ steps.image.outputs.artifact-digest }}
     steps:
       - name: Check out the package
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,6 +67,8 @@ jobs:
           rustup toolchain install "$rust_version" --profile minimal
       - name: Verify the release
         id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I kit/bin/kit --root package release verify --version "$VERSION" --crate "$RELEASE_CRATE" \
             --artifacts "$RUNNER_TEMP/release-artifacts"
@@ -72,6 +78,24 @@ jobs:
         with:
           name: release-${{ github.run_attempt }}-${{ steps.verify.outputs.digest }}
           path: ${{ runner.temp }}/release-artifacts/
+          if-no-files-found: error
+      - name: Upload the verified binary archives
+        id: binaries
+        if: steps.verify.outputs.binaries == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-binaries-${{ github.run_attempt }}-${{ steps.verify.outputs.digest }}
+          path: ${{ runner.temp }}/release-artifacts-binaries/
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload the verified OCI layout
+        id: image
+        if: steps.verify.outputs.image == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-image-${{ github.run_attempt }}-${{ steps.verify.outputs.digest }}
+          path: ${{ runner.temp }}/release-artifacts-image/
+          compression-level: 0
           if-no-files-found: error
 
   tag:
@@ -111,6 +135,10 @@ jobs:
       - name: Prepare the tag receipt
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_BINARIES_ARTIFACT: ${{ needs.verify.outputs.binaries-artifact }}
+          APP_BINARIES_ZIP_DIGEST: ${{ needs.verify.outputs.binaries-zip-digest }}
+          APP_IMAGE_ARTIFACT: ${{ needs.verify.outputs.image-artifact }}
+          APP_IMAGE_ZIP_DIGEST: ${{ needs.verify.outputs.image-zip-digest }}
         run: |
           python3 -I kit/bin/kit --root package release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage prepare-tag \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
@@ -133,8 +161,11 @@ jobs:
           python3 -I kit/bin/kit --root package release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage tag --commit "$VERIFIED_COMMIT"
 
   upload:
-    if: inputs.recover == false
-    needs: [verify, tag]
+    needs: [verify, tag, recover]
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.recover && needs.recover.result == 'success' && needs.recover.outputs.upload == 'true') ||
+       (!inputs.recover && needs.verify.result == 'success' && needs.tag.result == 'success'))
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -143,14 +174,24 @@ jobs:
       contents: read
       id-token: write
     env:
-      RECEIPT_ARTIFACT: ${{ needs.tag.outputs.receipt }}
-      RECEIPT_DIGEST: ${{ needs.tag.outputs.receipt-digest }}
-      TAG_ATTEMPT: ${{ needs.tag.outputs.attempt }}
-      VERIFIED_ARTIFACT: ${{ needs.verify.outputs.artifact }}
-      VERIFIED_ZIP_DIGEST: ${{ needs.verify.outputs.zip-digest }}
-      VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
-      VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+      RECOVER: ${{ inputs.recover }}
+      VERIFIED_RUN_ID: ${{ needs.recover.outputs.run-id }}
+      RECEIPT_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.receipt || needs.tag.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ inputs.recover && needs.recover.outputs.receipt-digest || needs.tag.outputs.receipt-digest }}
+      VERIFIED_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.artifact || needs.verify.outputs.artifact }}
+      VERIFIED_ZIP_DIGEST: ${{ inputs.recover && needs.recover.outputs.zip-digest || needs.verify.outputs.zip-digest }}
+      TAG_ATTEMPT: ${{ inputs.recover && needs.recover.outputs.attempt || needs.tag.outputs.attempt }}
+      VERIFIED_COMMIT: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+      VERIFIED_DIGEST: ${{ inputs.recover && needs.recover.outputs.digest || needs.verify.outputs.digest }}
     steps:
+      - name: Check out the tagged package for recovery
+        if: inputs.recover
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.recover.outputs.commit }}
+          path: package
+          fetch-depth: 0
+          persist-credentials: false
       - name: Check out the pinned kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,7 +204,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -I kit/bin/kit release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry-check \
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--root package release publish --recover)
+          else mode+=(release publish); fi
+          python3 -I kit/bin/kit "${mode[@]}" --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry-check \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
             --receipt "$RUNNER_TEMP/tag-receipt/receipt.json"
       - name: Request a short-lived crates.io token
@@ -175,8 +219,12 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           KIT_GITHUB_READ_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ inputs.recover && github.token || '' }}
         run: |
-          python3 -I kit/bin/kit release publish --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry \
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--root package release publish --recover)
+          else mode+=(release publish); fi
+          python3 -I kit/bin/kit "${mode[@]}" --version "$VERSION" --crate "$RELEASE_CRATE" --stage registry \
             --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
             --receipt "$RUNNER_TEMP/tag-receipt/receipt.json"
 
@@ -184,12 +232,17 @@ jobs:
     if: inputs.recover && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    environment: release
     permissions:
-      contents: read
+      # The releases API hides drafts from read-only tokens.
+      contents: write
       actions: read
       attestations: read
+      packages: read
     outputs:
       finalize: ${{ steps.recover.outputs.finalize }}
+      upload: ${{ steps.recover.outputs.upload }}
+      image: ${{ steps.recover.outputs.image }}
       commit: ${{ steps.recover.outputs.commit }}
       run-id: ${{ steps.recover.outputs.run_id }}
       attempt: ${{ steps.recover.outputs.attempt }}
@@ -213,18 +266,104 @@ jobs:
           ref: ${{ env.KIT_SHA }}
           path: kit
           persist-credentials: false
-      - name: Check the release receipt and published packages
+      - name: Check the release receipt and registry state
         id: recover
         env:
           GH_TOKEN: ${{ github.token }}
           KIT_GITHUB_READ_TOKEN: ${{ github.token }}
         run: python3 -I kit/bin/kit --root package release recover --version "$VERSION" --crate "$RELEASE_CRATE"
 
-  finalize:
+  push-image:
     needs: [verify, tag, upload, recover]
     if: >-
       always() && !cancelled() &&
-      ((inputs.recover && needs.recover.result == 'success' && needs.recover.outputs.finalize == 'true') ||
+      ((inputs.recover && needs.recover.result == 'success' &&
+        needs.recover.outputs.finalize == 'true' && needs.recover.outputs.image == 'true' &&
+        ((needs.recover.outputs.upload == 'true' && needs.upload.result == 'success') ||
+         (needs.recover.outputs.upload == 'false' && needs.upload.result == 'skipped'))) ||
+       (inputs.recover == false && needs.verify.result == 'success' && needs.tag.result == 'success' &&
+        needs.upload.result == 'success' && needs.verify.outputs.image-artifact != ''))
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      RECOVER: ${{ inputs.recover }}
+      VERIFIED_RUN_ID: ${{ needs.recover.outputs.run-id }}
+      RECEIPT_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.receipt || needs.tag.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ inputs.recover && needs.recover.outputs.receipt-digest || needs.tag.outputs.receipt-digest }}
+      VERIFIED_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.artifact || needs.verify.outputs.artifact }}
+      VERIFIED_ZIP_DIGEST: ${{ inputs.recover && needs.recover.outputs.zip-digest || needs.verify.outputs.zip-digest }}
+      TAG_ATTEMPT: ${{ inputs.recover && needs.recover.outputs.attempt || needs.tag.outputs.attempt }}
+      VERIFIED_COMMIT: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+      VERIFIED_DIGEST: ${{ inputs.recover && needs.recover.outputs.digest || needs.verify.outputs.digest }}
+    steps:
+      - name: Check out the package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.recover && needs.recover.outputs.commit || needs.verify.outputs.commit }}
+          path: package
+          fetch-depth: ${{ inputs.recover && '0' || '1' }}
+          persist-credentials: false
+      - name: Check out the pinned kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowerbird-si/package-kit
+          ref: ${{ env.KIT_SHA }}
+          path: kit
+          persist-credentials: false
+      - name: Publish the verified OCI image
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --stage image \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts"
+      - name: Sign the OCI image
+        id: sign
+        if: inputs.recover == false
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.image_name }}
+          subject-digest: ${{ steps.image.outputs.image_digest }}
+          create-storage-record: false
+      - name: Sign the recovered OCI image
+        id: sign-recovery
+        if: inputs.recover
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.image_name }}
+          subject-digest: ${{ steps.image.outputs.image_digest }}
+          create-storage-record: false
+          predicate-type: https://github.com/bowerbird-si/package-kit/attestations/release-recovery/v1
+          predicate-path: ${{ steps.image.outputs.predicate }}
+      - name: Push the image attestation to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.sign.outputs.bundle-path || steps.sign-recovery.outputs.bundle-path }}
+        run: |
+          mode=()
+          if [[ "$RECOVER" == true ]]; then mode+=(--recover); fi
+          python3 -I kit/bin/kit --root package release publish "${mode[@]}" --version "$VERSION" --stage image-attest \
+            --commit "$VERIFIED_COMMIT" --digest "$VERIFIED_DIGEST" --artifacts "$RUNNER_TEMP/release-artifacts" \
+            --attestation "$BUNDLE"
+
+  finalize:
+    needs: [verify, tag, upload, recover, push-image]
+    if: >-
+      always() && !cancelled() &&
+      ((!(inputs.recover && needs.recover.outputs.image == 'true') &&
+        !(!inputs.recover && needs.verify.outputs.image-artifact != '')) || needs.push-image.result == 'success') &&
+      ((inputs.recover && needs.recover.result == 'success' && needs.recover.outputs.finalize == 'true' &&
+        ((needs.recover.outputs.upload == 'true' && needs.upload.result == 'success') ||
+         (needs.recover.outputs.upload == 'false' && needs.upload.result == 'skipped'))) ||
        (inputs.recover == false && needs.verify.result == 'success' &&
         needs.tag.result == 'success' && needs.upload.result == 'success'))
     environment: release
@@ -234,12 +373,13 @@ jobs:
       actions: read
       contents: write
       attestations: write
+      packages: read
       id-token: write
     env:
       RECOVER: ${{ inputs.recover }}
       VERIFIED_RUN_ID: ${{ needs.recover.outputs.run-id }}
-      RECEIPT_ARTIFACT: ${{ needs.recover.outputs.receipt }}
-      RECEIPT_DIGEST: ${{ needs.recover.outputs.receipt-digest }}
+      RECEIPT_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.receipt || needs.tag.outputs.receipt }}
+      RECEIPT_DIGEST: ${{ inputs.recover && needs.recover.outputs.receipt-digest || needs.tag.outputs.receipt-digest }}
       VERIFIED_ARTIFACT: ${{ inputs.recover && needs.recover.outputs.artifact || needs.verify.outputs.artifact }}
       VERIFIED_ZIP_DIGEST: ${{ inputs.recover && needs.recover.outputs.zip-digest || needs.verify.outputs.zip-digest }}
       TAG_ATTEMPT: ${{ inputs.recover && needs.recover.outputs.attempt || needs.tag.outputs.attempt }}
@@ -279,6 +419,18 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release-artifacts/*.crate
+          predicate-type: https://github.com/bowerbird-si/package-kit/attestations/release-recovery/v1
+          predicate-path: ${{ steps.prepare.outputs.predicate }}
+      - name: Attest the binary archives
+        if: inputs.recover == false && steps.prepare.outputs.binary_checksums != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.prepare.outputs.binary_checksums }}
+      - name: Attest the recovered binary archives
+        if: inputs.recover && steps.prepare.outputs.binary_checksums != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.prepare.outputs.binary_checksums }}
           predicate-type: https://github.com/bowerbird-si/package-kit/attestations/release-recovery/v1
           predicate-path: ${{ steps.prepare.outputs.predicate }}
       - name: Publish the GitHub release

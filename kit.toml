@@ -2,21 +2,27 @@
 # `kit upgrade` updates [kit]; the rest is yours. Reference: the kit's README.
 
 [kit]
-version = "0.3.3"
-commit = "58d5ddf4e363465e2fab70f4f7cf2a3f63d8c8e8"
+version = "0.3.10"
+commit = "56437ad8a04597c528b4e889b280136941912660"
 
 [package]
 name = "oxshelf"
 slug = "oxshelf"
 language = "rust"
-kind = "original"
-description = "Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack. Community package, not affiliated with Laravel."
+kind = "app-port"
+description = "Rust port of github.com/BookStackApp/BookStack: self-hosted knowledge base and wiki built on Laravel for Rust. Community package, not affiliated with Laravel."
 status = "pre-release"          # pre-release until the first release, then alpha | beta | stable
 laravel = true
 maintenance = "active"          # active | maintenance | unmaintained
 security_sensitive = true
 trust_line = false              # the maintainers' decision; shows the trust line in the README
 used_in_bowerbird = false       # true only when Bowerbird runs it
+
+[app]
+bin = "oxshelf"
+binaries = true
+image = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
 [readme]
 listed = false                  # true once the package's listing on oss.bowerbird.si is approved; the site lists only packages with true
