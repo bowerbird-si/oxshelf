@@ -300,9 +300,7 @@ impl Browser<'_> {
             html.contains("value=\"approve\""),
             "signed-in account cannot approve"
         );
-        let result = self
-            .post(pending, &[("_token", csrf(&html)?), ("decision", "approve")])
-            .await?;
+        let result = self.post(pending, &approve_fields(&html)?).await?;
         assert_approval(&result, "no-referrer");
         Ok(Url::parse(location(&result)?)?)
     }
@@ -327,6 +325,18 @@ fn csrf(html: &str) -> Result<&str> {
         .and_then(|(_, tail)| tail.split_once('"'))
         .ok_or("missing CSRF input")?
         .0)
+}
+
+fn approve_fields(html: &str) -> Result<[(&str, &str); 3]> {
+    let (_, value) = html
+        .split_once("name=\"consent_nonce\" value=\"")
+        .ok_or("missing consent nonce")?;
+    let (nonce, _) = value.split_once('"').ok_or("unterminated consent nonce")?;
+    Ok([
+        ("_token", csrf(html)?),
+        ("consent_nonce", nonce),
+        ("decision", "approve"),
+    ])
 }
 
 fn location(response: &Response) -> Result<&str> {
@@ -911,9 +921,7 @@ async fn consent_enforces_mfa_csrf_verdicts_switch_deny_and_per_account_limit() 
             pending
         );
         let html = b.get(pending).await?.text().await?;
-        let limited = b
-            .post(pending, &[("_token", csrf(&html)?), ("decision", "approve")])
-            .await?;
+        let limited = b.post(pending, &approve_fields(&html)?).await?;
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_approval(&limited, "same-origin");
         Ok(())
@@ -1209,9 +1217,7 @@ async fn cimd_cache_removes_callbacks_and_limits_before_fetching() -> Result {
         b.login(EMAIL).await?;
         let html = b.get(path).await?.text().await?;
         s.document(AGENT, "Example", "https://replacement.example.test/callback");
-        let removed = b
-            .post(path, &[("_token", csrf(&html)?), ("decision", "approve")])
-            .await?;
+        let removed = b.post(path, &approve_fields(&html)?).await?;
         assert_eq!(removed.status(), StatusCode::BAD_REQUEST);
         assert!(!removed.headers().contains_key(header::LOCATION));
         assert!(
@@ -1385,7 +1391,7 @@ async fn mfa_reset_invalidates_an_approval_paused_after_browser_authentication()
         let pending = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
         let path = location(&pending)?;
         let form = b.get(path).await?.text().await?;
-        let fields = [("_token", csrf(&form)?), ("decision", "approve")];
+        let fields = approve_fields(&form)?;
 
         age_cimd(&f).await?;
         let pause = Arc::new(FetchPause::default());
@@ -1493,16 +1499,12 @@ async fn cimd_consent_fetch_budget_is_shared_across_accounts_and_methods() -> Re
         let a_form = a.get(first).await?.text().await?;
         let b_form = b.get(second).await?.text().await?;
         age_cimd(&f).await?;
-        let approved = a
-            .post(first, &[("_token", csrf(&a_form)?), ("decision", "approve")])
-            .await?;
+        let approved = a.post(first, &approve_fields(&a_form)?).await?;
         assert!(param(&Url::parse(location(&approved)?)?, "code")?.starts_with("oxshelf_ac_"));
         assert_eq!(s.documents.fetches.load(Ordering::Relaxed), 2);
 
         age_cimd(&f).await?;
-        let denied = b
-            .post(second, &[("_token", csrf(&b_form)?), ("decision", "approve")])
-            .await?;
+        let denied = b.post(second, &approve_fields(&b_form)?).await?;
         assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!denied.headers().contains_key(header::LOCATION));
         assert_eq!(b.get(second).await?.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1676,4 +1678,130 @@ async fn verified_dcr_consent_identity_survives_registry_changes_and_labels_only
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn changed_cimd_identity_requires_a_fresh_confirmation() -> Result {
+    use oxshelf_core::mcp::McpClientVerdict;
+
+    live(|f| async move {
+        let s = Server::start(&f, "", &[("MCP_OAUTH_METADATA_CACHE_HOURS", "1")]).await?;
+        let mut b = s.browser();
+        b.login(EMAIL).await?;
+        s.document(AGENT, "Test agent", CALLBACK);
+        let pending = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
+        let path = location(&pending)?;
+        let form = b.get(path).await?.text().await?;
+        assert!(form.contains("Test agent · agent.example.test · Unreviewed"));
+        let old_fields = approve_fields(&form)?;
+
+        age_cimd(&f).await?;
+        s.document(AGENT, "OxShelf", CALLBACK);
+        let redisplayed = b.post(path, &old_fields).await?;
+        assert_eq!(redisplayed.status(), StatusCode::OK);
+        assert!(!redisplayed.headers().contains_key(header::LOCATION));
+        let updated = redisplayed.text().await?;
+        assert!(updated.contains("OxShelf · agent.example.test · Lookalike"));
+        assert!(updated.contains("uses a name similar to OxShelf"));
+        assert!(updated.contains("Review them and confirm again"));
+        assert!(f.repo.mcp_oauth().connections(1).await?.is_empty());
+        let codes = f.table("mcp_authorization_codes");
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {codes}")))
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(count, 0);
+
+        // A form from the original tab cannot use the snapshot saved by redisplay.
+        assert_eq!(b.post(path, &old_fields).await?.status(), StatusCode::OK);
+        let approved = b.post(path, &approve_fields(&updated)?).await?;
+        let callback = Url::parse(location(&approved)?)?;
+        assert!(param(&callback, "code")?.starts_with("oxshelf_ac_"));
+        let grants = f.repo.mcp_oauth().connections(1).await?;
+        assert_eq!(grants.len(), 1);
+        let identity = grants[0].identity.as_ref().ok_or("missing approved identity")?;
+        assert_eq!(identity.client_name, "OxShelf");
+        assert_eq!(identity.client_host, "agent.example.test");
+        assert_eq!(identity.client_verdict, McpClientVerdict::Lookalike);
+        let next = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
+        let next = location(&next)?;
+        // A CSRF-valid approval sent without a prior GET also needs redisplay.
+        let unsighted = b
+            .post(next, &[("_token", csrf(&updated)?), ("decision", "approve")])
+            .await?;
+        assert_eq!(unsighted.status(), StatusCode::OK);
+        assert!(unsighted.text().await?.contains("Lookalike"));
+
+        // Metadata can change again, but the user can always decline.
+        age_cimd(&f).await?;
+        s.document(AGENT, "Different agent", CALLBACK);
+        let denied = b
+            .post(next, &[("_token", csrf(&updated)?), ("decision", "deny")])
+            .await?;
+        assert_eq!(param(&Url::parse(location(&denied)?)?, "error")?, "access_denied");
+        assert_eq!(b.get(next).await?.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(f.repo.mcp_oauth().connections(1).await?.len(), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn legacy_callback_evidence_matches_between_connections_and_revision_attribution() -> Result {
+    use oxshelf_core::mcp::McpClientVerdict;
+
+    const KNOWN_CALLBACK: &str = "https://claude.com/api/mcp/auth_callback";
+    live(|f| async move {
+        let s = Server::start(&f, "", &[]).await?;
+        let mut b = s.browser();
+        b.login(EMAIL).await?;
+        let client = s.register("Claude", KNOWN_CALLBACK).await?;
+        let token = tokens(&s, &mut b, &client, KNOWN_CALLBACK, Some("mcp:read mcp:write")).await?;
+        let access = string(&token, "access_token")?;
+        let store = f.repo.mcp_oauth();
+        let grant = store.connections(1).await?.pop().ok_or("missing grant")?.grant;
+        let identities = f.table("mcp_grant_identities");
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {identities} WHERE grant_id=?")))
+            .bind(&grant.id).execute(&f.pool).await?;
+
+        let book = number(&s.tool(access, "create_book", json!({"name":"Legacy book"})).await?, "id")?;
+        let human = f.repo.user_context(1).await?;
+        for callback in [Some(KNOWN_CALLBACK), None] {
+            if callback.is_none() {
+                let codes = f.table("mcp_authorization_codes");
+                // Even a case-only path change is a distinct, ambiguous callback.
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {codes} (mcp_grant_id, code_hash, redirect_uri, code_challenge, scopes, expires_at)
+                     SELECT mcp_grant_id, SHA2('legacy-second-code', 256), ?, code_challenge, scopes, expires_at
+                     FROM {codes} WHERE mcp_grant_id=?"
+                )))
+                .bind("https://claude.com/api/mcp/AUTH_callback")
+                .bind(&grant.id).execute(&f.pool).await?;
+            }
+            let connection = store.connections(1).await?.pop().ok_or("missing legacy connection")?;
+            assert!(connection.identity.is_none());
+            assert_eq!(connection.redirect_uri.as_deref(), callback);
+
+            let created = s.tool(access, "create_page", json!({
+                "book_id":book,"name":format!("Legacy page {}", callback.is_some()),"html":"<p>Agent text</p>"
+            })).await?;
+            let history = s.tool(access,"list_page_revisions",json!({"page_id":number(&created, "id")?})).await?;
+            let rev_id = number(&history["items"][0], "id")?;
+            let attribution = f.repo.revision_attribution(u32::try_from(rev_id)?).await?
+                .ok_or("missing legacy revision attribution")?;
+            assert_eq!(attribution.client_name, "Claude");
+            if callback.is_some() {
+                assert_eq!(attribution.client_verdict, McpClientVerdict::Verified);
+                assert_eq!(attribution.client_host, "claude.com");
+            } else {
+                assert_ne!(attribution.client_verdict, McpClientVerdict::Verified);
+                assert_eq!(attribution.client_host, "Local application");
+            }
+            let label = attribution.format_actor_label(&human.user().name);
+            let page = b.get(&s.url("/my-account/auth")).await?.text().await?;
+            // HTML-escape the single quotes in a possible unreviewed claim.
+            let escaped = label.replace('\'', "&#039;");
+            assert!(page.contains(&label) || page.contains(&escaped), "missing connection label {label}");
+        }
+        Ok(())
+    }).await
 }

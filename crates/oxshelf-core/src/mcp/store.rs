@@ -6,7 +6,7 @@ pub use records::*;
 
 use laravel_rust_mcp_oauth::protocol::{pkce, redirect_uri, secret};
 use sqlx::{AssertSqlSafe, MySqlConnection, types::Json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
 use ulid::Ulid;
@@ -256,6 +256,11 @@ impl McpOAuthStore<'_> {
     ) -> sqlx::Result<String> {
         let id = Ulid::from(rand::random::<u128>()).to_string();
         let table = self.table(PENDING);
+        let mut tx = self.repo.pool.begin().await?;
+        // Acquire the parent before inserting the pending child, as pruning does.
+        self.client_on(&mut tx, client, true)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (id, mcp_oauth_client_id, redirect_uri, code_challenge, resource,
              scopes, state, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -270,8 +275,9 @@ impl McpOAuthStore<'_> {
         .bind(expires_at)
         .bind(now)
         .bind(now)
-        .execute(&self.repo.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -287,20 +293,36 @@ impl McpOAuthStore<'_> {
         .await
     }
 
-    /// Consumes a pending request once, refusing to redirect to a removed callback.
+    /// Locks a pending request for decision, refusing to redirect to a removed callback.
     ///
-    /// Return `Ok(None)` from the decision to deny the request, or an error to leave it untouched.
+    /// Denial consumes the request, while redisplay or an error leaves it untouched.
     /// Approval also requires a live, eligible account and a current session epoch.
     pub async fn decide_pending(
         &self,
         id: &str,
         now: OffsetDateTime,
-        decide: impl FnOnce(&Pending, &Client) -> sqlx::Result<Option<Approval>>,
+        decide: impl FnOnce(&Pending, &Client) -> sqlx::Result<PendingAction>,
     ) -> DomainResult<Option<PendingDecision>> {
         let mut tx = self.repo.pool.begin().await?;
         // Serialize with role changes and MFA reset before taking OAuth row locks.
         self.repo.lock_domain(&mut tx).await?;
         let table = self.table(PENDING);
+        let client_id: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT mcp_oauth_client_id FROM {table} WHERE id=? AND expires_at>?"
+        )))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(client_id) = client_id else {
+            return Ok(None);
+        };
+        // Registration pruning locks the client before checking its children.
+        // Lock the client first, then revalidate the request with a current read.
+        let Some(client) = self.client_on(&mut tx, &client_id, true).await? else {
+            // The client's FK cascade also removes its pending requests.
+            return Ok(None);
+        };
         let pending: Option<Pending> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND expires_at>? FOR UPDATE"
         )))
@@ -308,23 +330,38 @@ impl McpOAuthStore<'_> {
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(pending) = pending else {
+        let Some(pending) = pending.filter(|pending| pending.client_id == client.id) else {
             return Ok(None);
         };
-        let client = self.client_on(&mut tx, &pending.client_id, true).await?;
-        let result = if let Some(client) = client.filter(|c| matches_callback(c, &pending.authorization)) {
+        let result = if matches_callback(&client, &pending.authorization) {
             let approved = match decide(&pending, &client)? {
-                Some(approval) => {
+                PendingAction::Approve {
+                    approval,
+                    identity_confirmed,
+                } => {
+                    // The domain lock serializes account locks here with MFA reset and deletion.
                     self.check_approver(&mut tx, &approval).await?;
+                    if !identity_confirmed {
+                        tx.rollback().await?;
+                        return Ok(Some(PendingDecision {
+                            pending,
+                            approved: None,
+                            redisplay: Some(client),
+                        }));
+                    }
                     let grant = self.reuse_grant(&mut tx, &pending, &approval, now).await?;
                     let code = self
                         .insert_code(&mut tx, &grant.id, &pending.authorization, &approval, now)
                         .await?;
                     Some((grant, code))
                 }
-                None => None,
+                PendingAction::Deny => None,
             };
-            Some(PendingDecision { pending, approved })
+            Some(PendingDecision {
+                pending,
+                approved,
+                redisplay: None,
+            })
         } else {
             None
         };
@@ -372,6 +409,32 @@ impl McpOAuthStore<'_> {
         .bind(grant)
         .fetch_optional(db)
         .await
+    }
+
+    // Both account listing and bearer attribution use the same byte-exact,
+    // grant-wide evidence. Never pick an arbitrary callback from a mixed set.
+    async fn legacy_callbacks_on(
+        &self,
+        db: &mut MySqlConnection,
+        user_id: u32,
+        grant_id: Option<&str>,
+    ) -> sqlx::Result<BTreeMap<String, String>> {
+        let grants = self.table(GRANT);
+        let codes = self.table(CODE);
+        let identities = self.table(IDENTITY);
+        let only_grant = if grant_id.is_some() { "AND g.id=?" } else { "" };
+        let mut query = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT g.id, MIN(c.redirect_uri) FROM {grants} g
+             JOIN {codes} c ON c.mcp_grant_id=g.id
+             LEFT JOIN {identities} i ON i.grant_id=g.id
+             WHERE g.user_id=? AND i.grant_id IS NULL {only_grant}
+             GROUP BY g.id HAVING COUNT(DISTINCT CAST(c.redirect_uri AS BINARY))=1"
+        )))
+        .bind(user_id);
+        if let Some(id) = grant_id {
+            query = query.bind(id);
+        }
+        Ok(query.fetch_all(db).await?.into_iter().collect())
     }
 
     async fn reuse_grant(
@@ -477,20 +540,44 @@ impl McpOAuthStore<'_> {
         now: OffsetDateTime,
         issue: impl FnOnce(&Code, &Grant, &Client) -> Option<TokenPair>,
     ) -> sqlx::Result<CodeExchange> {
-        let mut tx = self.repo.pool.begin().await?;
         let table = self.table(CODE);
+        let grants = self.table(GRANT);
+        let hint: Option<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT c.mcp_grant_id, g.mcp_oauth_client_id FROM {table} c
+             JOIN {grants} g ON g.id=c.mcp_grant_id WHERE c.code_hash=?"
+        )))
+        .bind(hash.as_str())
+        .fetch_optional(&self.repo.pool)
+        .await?;
+        let Some((grant_id, client_id)) = hint else {
+            return Ok(CodeExchange::Missing);
+        };
+        let mut tx = self.repo.pool.begin().await?;
+        // Use the same client -> grant -> code -> token order as consent and FK cascades.
+        // Lock the actual client, not the one asserted in the token request.
+        let Some(client) = self.client_on(&mut tx, &client_id, true).await? else {
+            return Ok(CodeExchange::Missing);
+        };
+        let grant: Option<Grant> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {grants} WHERE id=? FOR UPDATE"
+        )))
+        .bind(&grant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(grant) = grant.filter(|grant| grant.client_id == client.id) else {
+            return Ok(CodeExchange::Missing);
+        };
         let code: Option<Code> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE code_hash=? FOR UPDATE"
         )))
         .bind(hash.as_str())
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(mut code) = code else {
+        let Some(mut code) = code.filter(|code| code.grant_id == grant.id) else {
             return Ok(CodeExchange::Missing);
         };
         if code.used_at.is_some() {
-            // Serialize with refresh: otherwise a successor could be inserted after this sweep.
-            self.active_grant(&mut tx, &code.grant_id).await?;
+            // The grant lock serializes with refresh so it cannot insert a successor after the sweep.
             let tokens = self.table(TOKEN);
             sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {tokens} SET revoked_at=?, updated_at=? WHERE mcp_authorization_code_id=? AND revoked_at IS NULL"
@@ -508,50 +595,29 @@ impl McpOAuthStore<'_> {
         .execute(&mut *tx)
         .await?;
         code.used_at = Some(now);
-        let result = if code.expires_at > now
+        let pair = if grant.revoked_at.is_none()
+            && client.client_id.as_bytes() == proof.client_id.as_bytes()
+            && code.expires_at > now
             && code.authorization.redirect_uri.as_bytes() == proof.redirect_uri.as_bytes()
+            && matches_callback(&client, &code.authorization)
             && pkce::verify(proof.verifier, &code.authorization.code_challenge)
         {
-            self.issue_code(&mut tx, &code, proof.client_id, now, issue)
-                .await?
+            issue(&code, &grant, &client)
+        } else {
+            None
+        };
+        let result = if let Some(pair) =
+            pair.and_then(|mut pair| bind_scopes(&mut pair, &code.authorization.scopes).then_some(pair))
+        {
+            CodeExchange::Issued(
+                self.insert_pair(&mut tx, &grant.id, Some(code.id), &pair, now)
+                    .await?,
+            )
         } else {
             CodeExchange::Rejected
         };
         tx.commit().await?;
         Ok(result)
-    }
-
-    async fn issue_code(
-        &self,
-        db: &mut MySqlConnection,
-        code: &Code,
-        public_id: &str,
-        now: OffsetDateTime,
-        issue: impl FnOnce(&Code, &Grant, &Client) -> Option<TokenPair>,
-    ) -> sqlx::Result<CodeExchange> {
-        let Some(client) = self
-            .public_client_on(db, public_id, true)
-            .await?
-            .filter(|client| matches_callback(client, &code.authorization))
-        else {
-            return Ok(CodeExchange::Rejected);
-        };
-        let Some(grant) = self
-            .active_grant(db, &code.grant_id)
-            .await?
-            .filter(|g| g.client_id == client.id)
-        else {
-            return Ok(CodeExchange::Rejected);
-        };
-        let Some(mut pair) = issue(code, &grant, &client) else {
-            return Ok(CodeExchange::Rejected);
-        };
-        if !bind_scopes(&mut pair, &code.authorization.scopes) {
-            return Ok(CodeExchange::Rejected);
-        }
-        Ok(CodeExchange::Issued(
-            self.insert_pair(db, &grant.id, Some(code.id), &pair, now).await?,
-        ))
     }
 
     async fn active_grant(&self, db: &mut MySqlConnection, id: &str) -> sqlx::Result<Option<Grant>> {
@@ -632,8 +698,14 @@ impl McpOAuthStore<'_> {
             return Ok(RefreshExchange::Rejected);
         };
         let mut tx = self.repo.pool.begin().await?;
-        // A successor's foreign key also needs a code lock. Acquire it before
-        // the grant, in the same order used by exchange/replay.
+        let Some(grant) = self
+            .active_grant(&mut tx, &observed.grant_id)
+            .await?
+            .filter(|grant| grant.client_id == client_id && offline(&grant.scopes))
+        else {
+            return Ok(RefreshExchange::Rejected);
+        };
+        // A successor's FK needs a code lock before the token lock.
         if let Some(code_id) = observed.code_id {
             let codes = self.table(CODE);
             sqlx::query(AssertSqlSafe(format!(
@@ -644,7 +716,7 @@ impl McpOAuthStore<'_> {
             .await?;
         }
         let result = self
-            .rotate_on(&mut tx, &observed, client_id, now, refresh_grace_seconds, issue)
+            .rotate_on(&mut tx, &observed, &grant, now, refresh_grace_seconds, issue)
             .await?;
         tx.commit().await?;
         Ok(result)
@@ -654,18 +726,11 @@ impl McpOAuthStore<'_> {
         &self,
         db: &mut MySqlConnection,
         observed: &Token,
-        client_id: &str,
+        grant: &Grant,
         now: OffsetDateTime,
         grace: u32,
         issue: impl FnOnce(&Token, &Grant) -> Option<TokenPair>,
     ) -> sqlx::Result<RefreshExchange> {
-        let Some(grant) = self
-            .active_grant(db, &observed.grant_id)
-            .await?
-            .filter(|grant| grant.client_id == client_id && offline(&grant.scopes))
-        else {
-            return Ok(RefreshExchange::Rejected);
-        };
         let Some(mut token) = self.token_on(db, observed.id).await? else {
             return Ok(RefreshExchange::Rejected);
         };
@@ -710,7 +775,7 @@ impl McpOAuthStore<'_> {
             None
         };
         let available = token.scopes.as_deref().unwrap_or(&grant.scopes);
-        let Some(mut pair) = issue(&token, &grant) else {
+        let Some(mut pair) = issue(&token, grant) else {
             return Ok(RefreshExchange::Rejected);
         };
         if !bind_scopes(&mut pair, available) {
@@ -795,6 +860,13 @@ impl McpOAuthStore<'_> {
             .await?;
         }
         let identity = self.identity_on(&mut tx, &grant.id).await?;
+        let redirect_uri = if identity.is_none() {
+            self.legacy_callbacks_on(&mut tx, grant.user_id, Some(&grant.id))
+                .await?
+                .remove(&grant.id)
+        } else {
+            None
+        };
         let touch_grant = due(grant.last_used_at, now);
         let touch_client = due(client.last_used_at, now);
         if touch_grant {
@@ -805,17 +877,6 @@ impl McpOAuthStore<'_> {
         if touch_client {
             self.touch_client(&client.id, now).await?;
         }
-        let redirect_uri = if let Some(id) = token.code_id {
-            let codes = self.table(CODE);
-            sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT redirect_uri FROM {codes} WHERE id=?"
-            )))
-            .bind(id)
-            .fetch_optional(&self.repo.pool)
-            .await?
-        } else {
-            None
-        };
         let scopes = token.scopes.unwrap_or_else(|| grant.scopes.clone());
         Ok(Some(AuthenticatedMcpGrant {
             grant,
@@ -939,11 +1000,13 @@ impl McpOAuthStore<'_> {
             "SELECT * FROM {table} WHERE user_id=? ORDER BY revoked_at IS NOT NULL, COALESCE(last_used_at, created_at) DESC, id"
         )))
         .bind(user_id).fetch_all(&mut *tx).await?;
+        let mut callbacks = self.legacy_callbacks_on(&mut tx, user_id, None).await?;
         let mut connections = Vec::with_capacity(grants.len());
         for grant in grants {
             if let Some(client) = self.client_on(&mut tx, &grant.client_id, false).await? {
                 let identity = self.identity_on(&mut tx, &grant.id).await?;
                 connections.push(Connection {
+                    redirect_uri: callbacks.remove(&grant.id),
                     grant,
                     client,
                     identity,

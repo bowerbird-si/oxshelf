@@ -9,6 +9,9 @@
     <main>
         <h1>Connect an app to OxShelf</h1>
         <p>{{ php::echo(app.name) }} · {{ php::echo(app.host) }} · {{ php::echo(app.verdict) }}</p>
+        @if (php::boolval(changed))
+            <p role="alert">The app’s details may have changed. Review them and confirm again if you still want to connect.</p>
+        @endif
         @if (app.verdict == 'Lookalike')
             <p role="alert">This unverified app uses a name similar to {{ php::echo(app.imitates) }}. Deny unless you know and trust this app.</p>
         @elseif (app.verdict == 'LocalProgram')
@@ -32,6 +35,7 @@
             {!! csrf_field() !!}
             @if (php::boolval(account))
                 @if (php::boolval(can_approve))
+                    <input type="hidden" name="consent_nonce" value="{{ php::echo(consent_nonce) }}">
                     <button name="decision" value="approve">Connect</button>
                 @endif
                 <button name="decision" value="deny">Deny</button>

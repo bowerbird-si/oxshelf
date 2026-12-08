@@ -467,7 +467,7 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     .unwrap_or_default();
                 repo.mcp_oauth().connections(id).await?.into_iter().map(|connection| {
                     let display = super::mcp_oauth::attribution(
-                        &req.app.config, origin_name, &connection.client, &connection.grant, connection.identity.as_ref(), None,
+                        &req.app.config, origin_name, &connection.client, &connection.grant, connection.identity.as_ref(), connection.redirect_uri.as_deref(),
                     );
                     json!({
                         "client_host": display.client_host,

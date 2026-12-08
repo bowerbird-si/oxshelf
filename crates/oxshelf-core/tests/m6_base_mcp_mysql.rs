@@ -13,8 +13,8 @@ use oxshelf_core::{
     mcp::{
         McpAttribution, McpClientVerdict, McpOAuthStore,
         store::{
-            Approval, Authorization, ClientMetadata, CodeExchange, CodeProof, Digest, Grant, RefreshExchange,
-            TokenPair,
+            Approval, Authorization, ClientMetadata, CodeExchange, CodeProof, Digest, Grant, PendingAction,
+            RefreshExchange, TokenPair,
         },
         with_mcp_attribution,
     },
@@ -129,7 +129,12 @@ async fn approve(
         Some("browser-state")
     );
     let (grant, _) = store
-        .decide_pending(&pending, NOW, |_, _| Ok(Some(approval(user, code))))
+        .decide_pending(&pending, NOW, |_, _| {
+            Ok(PendingAction::Approve {
+                approval: approval(user, code),
+                identity_confirmed: true,
+            })
+        })
         .await?
         .and_then(|decision| decision.approved)
         .ok_or("approval failed")?;
@@ -741,4 +746,47 @@ async fn repository_boot_installs_and_reopens_a_fresh_namespace() -> Result {
     .await;
     f.cleanup().await?;
     result
+}
+
+#[tokio::test]
+async fn aged_registration_survives_pruning_during_a_live_consent() -> Result {
+    live(|f, _| async move {
+        f.install_oxshelf().await?;
+        let store = f.repo.mcp_oauth();
+        let client_id = store
+            .insert_dcr_client(
+                &metadata("old-unconnected-client", &[CALLBACK]),
+                NOW - Duration::days(31),
+            )
+            .await?;
+        let pending = store
+            .insert_pending(
+                &client_id,
+                &auth(&["mcp:read"]),
+                None,
+                NOW + Duration::minutes(5),
+                NOW,
+            )
+            .await?;
+        assert_eq!(count(&f, "mcp_grants").await?, 0);
+        let prune = || store.prune_expired(NOW, 90, Duration::days(7));
+        assert_eq!(prune().await?.clients, 0);
+        assert!(store.client_by_id(&client_id).await?.is_some());
+
+        let decide = store.decide_pending(&pending, NOW, |_, _| {
+            Ok(PendingAction::Approve {
+                approval: approval(1, "aged-client-code"),
+                identity_confirmed: true,
+            })
+        });
+        let (pruned, decided) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(prune(), decide)
+        })
+        .await?;
+        assert_eq!(pruned?.clients, 0);
+        assert!(decided?.and_then(|decision| decision.approved).is_some());
+        assert!(store.find_live_pending(&pending, NOW).await?.is_none());
+        Ok(())
+    })
+    .await
 }

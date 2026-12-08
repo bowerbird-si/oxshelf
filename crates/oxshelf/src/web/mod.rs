@@ -386,6 +386,8 @@ struct Session {
     #[serde(default)]
     mfa_setup_backup_codes: Option<String>,
     #[serde(default)]
+    mcp_consent: Vec<mcp_oauth::ConsentSnapshot>,
+    #[serde(default)]
     oidc_state: Option<String>,
     #[serde(default)]
     oidc_pkce_code: Option<String>,
@@ -726,6 +728,7 @@ impl WebRequest<'_> {
         self.session.context_bookshelf_id = None;
         self.session.page_editor = None;
         self.session.api_token_context = None;
+        self.session.mcp_consent.clear();
         self.session
             .flash
             .retain(|key, _| !key.starts_with(api_tokens_web::SECRET_PREFIX));

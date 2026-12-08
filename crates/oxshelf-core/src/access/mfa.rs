@@ -118,6 +118,9 @@ pub enum MfaError {
     /// Concurrent row update conflicted during compare-and-swap.
     #[error("concurrent MFA state update")]
     ConcurrentModification,
+    /// The account no longer exists or its security epoch has changed.
+    #[error("MFA enrollment session is stale")]
+    StaleSession,
     /// Database error.
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
@@ -855,10 +858,37 @@ impl<'a> MfaValueRepo<'a> {
         secret: &str,
         last_step: Option<u64>,
     ) -> Result<(), MfaError> {
+        self.upsert_totp_for_epoch(app_key, user_id, secret, last_step, None)
+            .await
+    }
+
+    /// Enrolls TOTP if the account still has the authenticated session's security epoch.
+    /// Pass `None` only for a trusted caller without a browser session.
+    ///
+    /// ```no_run
+    /// # async fn enroll(
+    /// #     repo: &oxshelf_core::repository::Repository, key: &oxshelf_core::config::AppKey,
+    /// #     user_id: u32, security_epoch: u64, secret: &str, step: u64,
+    /// # ) -> Result<(), oxshelf_core::access::mfa::MfaError> {
+    /// use oxshelf_core::access::mfa::MfaValueRepo;
+    /// MfaValueRepo::new(repo)
+    ///     .upsert_totp_for_epoch(Some(key), user_id, secret, Some(step), Some(security_epoch))
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn upsert_totp_for_epoch(
+        &self,
+        app_key: Option<&AppKey>,
+        user_id: u32,
+        secret: &str,
+        last_step: Option<u64>,
+        expected_security_epoch: Option<u64>,
+    ) -> Result<(), MfaError> {
         let key = app_key.ok_or(MfaError::EncryptionUnavailable)?;
         let record = TotpRecord::new(secret, last_step)?;
         let ciphertext = AppKeyEncrypter::new(key).encrypt_totp_v1(user_id, &record)?;
-        self.upsert_raw(user_id, MfaMethod::Totp, &ciphertext).await
+        self.upsert_raw(user_id, MfaMethod::Totp, &ciphertext, expected_security_epoch)
+            .await
     }
 
     /// Upserts a user's backup-code set in OxShelf v1 format, deduplicating any repeated entries.
@@ -868,17 +898,66 @@ impl<'a> MfaValueRepo<'a> {
         user_id: u32,
         codes: &[String],
     ) -> Result<(), MfaError> {
+        self.upsert_backup_codes_for_epoch(app_key, user_id, codes, None)
+            .await
+    }
+
+    /// Enrolls recovery codes if the account still has the authenticated session's security epoch.
+    /// Pass `None` only for a trusted caller without a browser session.
+    ///
+    /// ```no_run
+    /// # async fn enroll(
+    /// #     repo: &oxshelf_core::repository::Repository, key: &oxshelf_core::config::AppKey,
+    /// #     user_id: u32, security_epoch: u64, codes: &[String],
+    /// # ) -> Result<(), oxshelf_core::access::mfa::MfaError> {
+    /// use oxshelf_core::access::mfa::MfaValueRepo;
+    /// MfaValueRepo::new(repo)
+    ///     .upsert_backup_codes_for_epoch(Some(key), user_id, codes, Some(security_epoch))
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn upsert_backup_codes_for_epoch(
+        &self,
+        app_key: Option<&AppKey>,
+        user_id: u32,
+        codes: &[String],
+        expected_security_epoch: Option<u64>,
+    ) -> Result<(), MfaError> {
         let key = app_key.ok_or(MfaError::EncryptionUnavailable)?;
         validate_backup_codes(codes)?;
         let record = BackupCodesRecord::new(BackupCodeService::deduplicate(codes))?;
         let ciphertext = AppKeyEncrypter::new(key).encrypt_backup_codes_v1(user_id, &record)?;
-        self.upsert_raw(user_id, MfaMethod::BackupCodes, &ciphertext)
-            .await
+        self.upsert_raw(
+            user_id,
+            MfaMethod::BackupCodes,
+            &ciphertext,
+            expected_security_epoch,
+        )
+        .await
     }
 
-    async fn upsert_raw(&self, user_id: u32, method: MfaMethod, ciphertext: &str) -> Result<(), MfaError> {
+    async fn upsert_raw(
+        &self,
+        user_id: u32,
+        method: MfaMethod,
+        ciphertext: &str,
+        expected_security_epoch: Option<u64>,
+    ) -> Result<(), MfaError> {
         let table = self.0.prefix.table("mfa_values");
         let mut tx = self.0.pool.begin().await?;
+        // Match reset_user_mfa: domain, account, then enrollment rows.
+        self.0.lock_domain(&mut tx).await?;
+        match self.0.lock_account(&mut tx, user_id).await {
+            Err(DomainError::NotFound | DomainError::Forbidden) => return Err(MfaError::StaleSession),
+            result => {
+                result?;
+            }
+        }
+        if let Some(expected) = expected_security_epoch
+            && self.0.security_epoch_on(&mut tx, user_id).await? != expected
+        {
+            return Err(MfaError::StaleSession);
+        }
         let existing: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE user_id=? AND method=? ORDER BY id LIMIT 1 FOR UPDATE"
         )))
@@ -1134,7 +1213,7 @@ impl<'a> MfaValueRepo<'a> {
 /// Partial-login state held in the server-side session while awaiting MFA or email confirmation.
 ///
 /// Mirrors BookStack's `auth-login-last-attempted` (1-hour TTL) and binds to the M1
-/// credential fingerprint so password changes invalidate pending logins.
+/// credential fingerprint and security epoch so password changes and MFA resets invalidate pending logins.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PendingLogin {
     /// Account ID that passed first-factor authentication.
@@ -1145,6 +1224,9 @@ pub struct PendingLogin {
     pub started_at: i64,
     /// M1 credential fingerprint bound to the session secret.
     pub credential_fingerprint: String,
+    /// Account security epoch at first-factor authentication.
+    #[serde(default)]
+    pub security_epoch: u64,
 }
 
 impl PendingLogin {
@@ -1832,6 +1914,7 @@ mod tests {
             method: "oidc".into(),
             started_at: 10_000,
             credential_fingerprint: "fp-secret".into(),
+            security_epoch: 0,
         };
         assert!(!format!("{pending:?}").contains("fp-secret"));
         assert_eq!(
@@ -1856,6 +1939,7 @@ mod tests {
             method: "oidc".into(),
             started_at: 13_000,
             credential_fingerprint: "fp-secret".into(),
+            security_epoch: 0,
         });
         state.rebind_fingerprint(5, "fp-secret", "fp-rotated");
         assert!(state.is_verified_for(5, "fp-rotated"));

@@ -17,7 +17,7 @@ use oxshelf_core::{
         McpAttribution, McpClientVerdict, McpConfig, SUPPORTED_SCOPES,
         store::{
             Approval, Authorization, Client, ClientMetadata, CodeExchange, CodeProof, Digest, Grant,
-            GrantIdentity, RefreshExchange, TokenPair,
+            GrantIdentity, Pending, PendingAction, RefreshExchange, TokenPair,
         },
         urls,
     },
@@ -653,6 +653,87 @@ impl AppDisplay {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct ConsentSnapshot {
+    pending_id: String,
+    client_id: String,
+    redirect_uri: String,
+    identity: GrantIdentity,
+    family: String,
+    imitates: Option<String>,
+    nonce: String,
+}
+
+impl ConsentSnapshot {
+    fn matches(&self, pending: &Pending, app: &AppDisplay) -> bool {
+        self.pending_id == pending.id
+            && self.client_id == pending.client_id
+            && self.redirect_uri == pending.authorization.redirect_uri
+            && self.identity == app.identity()
+            && self.family == app.family
+            && self.imitates == app.imitates
+    }
+}
+
+async fn render_consent(
+    req: &mut WebRequest<'_>,
+    pending: &Pending,
+    app: AppDisplay,
+    changed: bool,
+) -> OAuthResult<Response> {
+    let member = req.actor.as_ref().filter(|actor| !actor.is_guest());
+    let can_approve = match member {
+        Some(actor) => eligible(&req.app.repo, actor)
+            .await
+            .map_err(|_| Problem::unavailable())?,
+        None => false,
+    };
+    let nonce = if can_approve {
+        let snapshots = &mut req.session.mcp_consent;
+        // A form from an older tab must not approve a newer snapshot.
+        let nonce = snapshots
+            .iter()
+            .find(|snapshot| snapshot.matches(pending, &app))
+            .map_or_else(token, |snapshot| snapshot.nonce.clone());
+        snapshots.retain(|snapshot| snapshot.pending_id != pending.id);
+        snapshots.push(ConsentSnapshot {
+            pending_id: pending.id.clone(),
+            client_id: pending.client_id.clone(),
+            redirect_uri: pending.authorization.redirect_uri.clone(),
+            identity: app.identity(),
+            family: app.family.clone(),
+            imitates: app.imitates.clone(),
+            nonce: nonce.clone(),
+        });
+        if snapshots.len() > 8 {
+            snapshots.drain(..snapshots.len() - 8);
+        }
+        Some(nonce)
+    } else {
+        None
+    };
+    let scopes = pending
+        .authorization
+        .scopes
+        .iter()
+        .map(|scope| {
+            let description = match scope.as_str() {
+                "mcp:read" => "Read wiki content you can see.",
+                "mcp:write" => "Create and edit wiki content using your permissions.",
+                "mcp:delete" => "Delete wiki content using your permissions.",
+                "offline_access" => "Keep access when you are away.",
+                _ => "",
+            };
+            json!({"name": scope, "description": description})
+        })
+        .collect::<Vec<_>>();
+    req.render("mcp.approve", json!({
+        "app": app, "scopes": scopes, "can_approve": can_approve, "changed": changed, "consent_nonce": nonce,
+        "action": req.app.location(&format!("/oauth/approve/{}", pending.id)),
+        "account": member.map(|actor| &actor.user().name),
+    })).map_err(|_| Problem::unavailable())
+}
+
 pub(super) fn attribution(
     config: &OxShelfConfig,
     wiki_name: &str,
@@ -708,6 +789,7 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         .filter(|client| client_matches(client, &pending.authorization.redirect_uri))
         .ok_or_else(expired)?;
     // Refresh stale metadata for signed-in viewers; anonymous viewers only use the cache.
+    let decision = req.form.get("decision").unwrap_or_default();
     let client = if member.is_some() && client.registration == "cimd" {
         resolve_client(req.app, req.client_ip, &client.client_id)
             .await?
@@ -730,37 +812,12 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
             &client,
             &pending.authorization.redirect_uri,
         );
-        let can_approve = match member {
-            Some(actor) => eligible(&req.app.repo, actor)
-                .await
-                .map_err(|_| Problem::unavailable())?,
-            None => false,
-        };
-        let scopes = pending
-            .authorization
-            .scopes
-            .iter()
-            .map(|scope| {
-                let description = match scope.as_str() {
-                    "mcp:read" => "Read wiki content you can see.",
-                    "mcp:write" => "Create and edit wiki content using your permissions.",
-                    "mcp:delete" => "Delete wiki content using your permissions.",
-                    "offline_access" => "Keep access when you are away.",
-                    _ => "",
-                };
-                json!({"name": scope, "description": description})
-            })
-            .collect::<Vec<_>>();
-        return req.render("mcp.approve", json!({
-            "app": app, "scopes": scopes, "can_approve": can_approve, "action": req.app.location(&path),
-            "account": member.map(|actor| &actor.user().name),
-        })).map_err(|_| Problem::unavailable());
+        return render_consent(req, &pending, app, false).await;
     }
     let sign_in = |req: &mut WebRequest<'_>| {
         req.session.intended = Some(req.app.location(&path));
         req.redirect("/login")
     };
-    let decision = req.form.get("decision").unwrap_or_default();
     let Some(actor) = member else {
         return if decision == "sign_in" || req.rotate {
             Ok(sign_in(req))
@@ -781,14 +838,23 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
     };
     let decided = store
         .decide_pending(id, now, |pending, client| {
-            Ok(code.as_ref().map(|code| {
-                let app = display(
-                    &req.app.config,
-                    wiki_name,
-                    client,
-                    &pending.authorization.redirect_uri,
-                );
-                Approval {
+            let Some(code) = code.as_ref() else {
+                return Ok(PendingAction::Deny);
+            };
+            let app = display(
+                &req.app.config,
+                wiki_name,
+                client,
+                &pending.authorization.redirect_uri,
+            );
+            let nonce = req.form.get("consent_nonce");
+            let identity_confirmed =
+                req.session.mcp_consent.iter().any(|snapshot| {
+                    nonce == Some(snapshot.nonce.as_str()) && snapshot.matches(pending, &app)
+                });
+            Ok(PendingAction::Approve {
+                identity_confirmed,
+                approval: Approval {
                     user_id: actor.id(),
                     security_epoch: req.session.security_epoch,
                     mfa_verified: req.session.mfa_verified_for(actor.id()),
@@ -796,12 +862,18 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
                     family: app.family,
                     code_hash: Digest::of(code.expose()),
                     expires_at: now + Span::seconds(cfg.code_ttl_seconds.into()),
-                }
-            }))
+                },
+            })
         })
         .await;
     let decided = match decided {
-        Ok(decided) => decided.ok_or_else(expired)?,
+        Ok(Some(decided)) => decided,
+        Ok(None) => {
+            req.session
+                .mcp_consent
+                .retain(|snapshot| snapshot.pending_id != id);
+            return Err(expired());
+        }
         Err(DomainError::StaleSession) => {
             req.session = Session::default();
             req.sign_in(None);
@@ -816,6 +888,18 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         }
         Err(_) => return Err(Problem::unavailable()),
     };
+    if let Some(client) = decided.redisplay {
+        let app = display(
+            &req.app.config,
+            wiki_name,
+            &client,
+            &decided.pending.authorization.redirect_uri,
+        );
+        return render_consent(req, &decided.pending, app, true).await;
+    }
+    req.session
+        .mcp_consent
+        .retain(|snapshot| snapshot.pending_id != id);
     let urls = urls(&req.app.config);
     let callback = Callback {
         uri: &decided.pending.authorization.redirect_uri,

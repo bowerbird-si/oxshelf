@@ -1427,3 +1427,112 @@ async fn ordinary_web_session_save_does_not_resurrect_invalidated_session() -> R
     })
     .await
 }
+
+#[tokio::test]
+async fn mfa_confirmations_cannot_restore_factors_after_reset() -> Result {
+    use oxshelf_core::access::mfa::{BackupCodeService, MfaError};
+    use sqlx::Connection;
+
+    live(|f| async move {
+        let server = Server::start(&f, "", Some(FIXTURE_KEY)).await?;
+        let roles = f.table("roles");
+        let account = f.table("users");
+        let settings = f.table("settings");
+        let mfa = MfaValueRepo::new(&f.repo);
+        let admin = f.repo.user_context(1).await?;
+        let key = AppKey::parse(FIXTURE_KEY)?;
+        let mut observer = sqlx::MySqlConnection::connect(&std::env::var("TEST_MYSQL_URL")?).await?;
+
+        for pending in [false, true] {
+            sqlx::query(AssertSqlSafe(format!("UPDATE {roles} SET mfa_enforced=? WHERE system_name='admin'")))
+                .bind(pending).execute(&f.pool).await?;
+            for method in MfaMethod::ALL {
+                let mut browser = server.client();
+                let generate = format!("/mfa/{}/generate", method.as_str());
+                let confirm = format!("/mfa/{}/confirm", method.as_str());
+                let login_location = if pending { "/mfa/setup" } else { "/" };
+                let epoch = f.repo.session_candidate(1).await?.ok_or("missing account")?.security_epoch();
+
+                // Confirmation wins: real admin reset clears the new enrollment and advances the epoch.
+                assert_eq!(browser.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?.0.location()?, login_location);
+                let generated = browser.get(&generate).await?;
+                let code = setup_code(&generated, method)?;
+                let fields: Vec<_> = code.as_deref().map(|code| ("code", code)).into_iter().collect();
+                let reply = browser.post_form(&confirm, generated.token()?, None, &fields).await?;
+                assert_eq!(reply.location()?, if pending { "/login" } else { "/mfa/setup" });
+                assert_eq!(mfa.list_methods_for_user(1).await?, [method]);
+                f.repo.reset_user_mfa(&admin, 1).await?;
+                assert!(mfa.list_methods_for_user(1).await?.is_empty());
+                let current = f.repo.session_candidate(1).await?.ok_or("missing reset account")?.security_epoch();
+                assert_eq!(current, epoch + 1);
+                let stale = match method {
+                    MfaMethod::Totp => mfa.upsert_totp_for_epoch(
+                        Some(&key), 1, "JBSWY3DPEHPK3PXP", None, Some(epoch)
+                    ).await,
+                    MfaMethod::BackupCodes => mfa.upsert_backup_codes_for_epoch(
+                        Some(&key), 1, &BackupCodeService::generate_new_set(), Some(epoch)
+                    ).await,
+                };
+                assert!(matches!(stale, Err(MfaError::StaleSession)));
+                assert!(mfa.list_methods_for_user(1).await?.is_empty());
+
+                // Reset wins after the HTTP request has authenticated. Hold the
+                // domain row, observe confirmation queue on it, then commit the
+                // reset's epoch change while holding the same account lock.
+                let mut browser = server.client();
+                assert_eq!(browser.login_step1(ADMIN_EMAIL, ADMIN_PASS).await?.0.location()?, login_location);
+                let generated = browser.get(&generate).await?;
+                let code = setup_code(&generated, method)?;
+                let fields: Vec<_> = code.as_deref().map(|code| ("code", code)).into_iter().collect();
+                let before = browser.session_id()?.to_owned();
+                let mut reset = f.pool.begin().await?;
+                let _: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT id FROM {roles} WHERE system_name='admin' FOR UPDATE"
+                ))).fetch_one(&mut *reset).await?;
+                let reset_first = async {
+                    let lock_query = format!("SELECT id FROM {roles} WHERE system_name=%FOR UPDATE");
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if sqlx::query_scalar::<_, bool>(
+                                "SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST WHERE ID<>CONNECTION_ID() AND INFO LIKE ?)"
+                            ).bind(&lock_query).fetch_one(&mut observer).await? {
+                                return Ok::<_, sqlx::Error>(());
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }).await??;
+                    let _: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT id FROM {account} WHERE id=1 FOR UPDATE"
+                    ))).fetch_one(&mut *reset).await?;
+                    let advanced = sqlx::query(AssertSqlSafe(format!(
+                        "UPDATE {settings} SET value=? WHERE setting_key='user:1:security_epoch'"
+                    )))
+                    .bind((current + 1).to_string()).execute(&mut *reset).await?;
+                    assert_eq!(advanced.rows_affected(), 1);
+                    reset.commit().await?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                };
+                let (reply, reset_result) = tokio::join!(
+                    browser.post_form(&confirm, generated.token()?, None, &fields),
+                    reset_first
+                );
+                reset_result?;
+                assert_eq!(reply?.location()?, "/login");
+                assert_ne!(browser.session_id()?, before);
+                assert!(mfa.list_methods_for_user(1).await?.is_empty());
+                assert_eq!(browser.get(&generate).await?.location()?, "/login");
+            }
+        }
+        Ok(())
+    }).await
+}
+
+fn setup_code(generated: &Reply, method: MfaMethod) -> Result<Option<String>> {
+    generated.status(200);
+    if method == MfaMethod::Totp {
+        let secret = secret_from_otpauth(&generated.totp_uri()?)?;
+        Ok(Some(Google2Fa::new().oath_totp(&secret, current_totp_step()?)?))
+    } else {
+        Ok(None)
+    }
+}

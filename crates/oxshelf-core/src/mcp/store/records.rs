@@ -114,7 +114,7 @@ pub struct Pending {
 /// };
 /// assert_eq!(identity.client_host, "agent.example.test");
 /// ```
-#[derive(Clone, Debug, Eq, PartialEq, FromRow)]
+#[derive(Clone, Debug, Eq, PartialEq, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct GrantIdentity {
     /// Verified name or self-asserted display name.
     pub client_name: String,
@@ -143,12 +143,33 @@ pub struct Approval {
     pub expires_at: OffsetDateTime,
 }
 
-/// A consumed browser approval.
+/// The caller's decision for the currently locked client and authorization.
+///
+/// ```
+/// use oxshelf_core::mcp::store::PendingAction;
+/// let decision = PendingAction::Deny;
+/// assert!(matches!(decision, PendingAction::Deny));
+/// ```
+pub enum PendingAction {
+    /// An approval attempt. The account is checked even when it must review the identity again.
+    Approve {
+        /// The account and freshly classified identity.
+        approval: Approval,
+        /// Whether the submitted form showed this exact identity.
+        identity_confirmed: bool,
+    },
+    /// Consume the request without issuing a grant or code.
+    Deny,
+}
+
+/// The outcome of checking a browser approval.
 pub struct PendingDecision {
     /// The request whose callback is still registered.
     pub pending: Pending,
     /// The grant and internal authorization code ID, absent on denial.
     pub approved: Option<(Grant, u64)>,
+    /// Current client to display when no decision was consumed.
+    pub redisplay: Option<Client>,
 }
 
 /// A user-approved connection.
@@ -184,7 +205,7 @@ pub struct AuthenticatedMcpGrant {
     pub identity: Option<GrantIdentity>,
     /// Effective scopes of this access token, which may be narrower than the grant.
     pub scopes: Vec<String>,
-    /// Callback selected during the authorization that issued this token.
+    /// The sole retained callback, if unambiguous and the grant has no identity snapshot.
     pub redirect_uri: Option<String>,
 }
 
@@ -196,6 +217,8 @@ pub struct Connection {
     pub client: Client,
     /// Consent-time identity, absent for grants created before snapshotting.
     pub identity: Option<GrantIdentity>,
+    /// The sole retained callback, if unambiguous and the grant has no identity snapshot.
+    pub redirect_uri: Option<String>,
 }
 
 /// A code row, without the stored digest.

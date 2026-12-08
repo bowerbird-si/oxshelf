@@ -491,6 +491,7 @@ impl<'a> LoginService<'a> {
                 method: method.to_owned(),
                 started_at: now_unix,
                 credential_fingerprint: fingerprint,
+                security_epoch: user.security_epoch(),
             };
             let rotation = state.start_pending_login(pending.clone());
             return Ok(LoginOutcome::Stopped {
@@ -530,7 +531,7 @@ impl<'a> LoginService<'a> {
         let current_fp = user
             .session_fingerprint(session_key)
             .ok_or(AccessError::PendingLoginMismatch)?;
-        if !pending.matches_user(user_id, &current_fp) {
+        if pending.security_epoch != user.security_epoch() || !pending.matches_user(user_id, &current_fp) {
             return Err(AccessError::PendingLoginMismatch);
         }
         // Preserve the epoch of the candidate that matched the pending login, even

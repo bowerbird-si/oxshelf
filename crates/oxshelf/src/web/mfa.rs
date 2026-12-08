@@ -81,6 +81,7 @@ async fn active_pending_user(req: &mut WebRequest<'_>) -> Result<Option<(UserCon
         .as_ref()
         .and_then(|user| user.session_fingerprint(req.session.csrf.as_bytes()));
     if let (Some(user), Some(fp)) = (candidate, current_fp)
+        && pending.security_epoch == user.security_epoch()
         && pending.matches_user(user.id(), &fp)
     {
         return Ok(Some((user, fp)));
@@ -91,16 +92,18 @@ async fn active_pending_user(req: &mut WebRequest<'_>) -> Result<Option<(UserCon
     Ok(None)
 }
 
-async fn resolve_mfa_setup_actor(req: &mut WebRequest<'_>) -> Result<Option<(UserContext, bool)>> {
+async fn resolve_mfa_setup_actor(req: &mut WebRequest<'_>) -> Result<Option<(UserContext, bool, u64)>> {
     if let Some(member) = signed_in_member(req) {
-        return Ok(Some((member.clone(), true)));
+        return Ok(Some((member.clone(), true, req.session.security_epoch)));
     }
     if let Some((pending_user, _)) = active_pending_user(req).await?
         && MfaSession::new(&req.app.repo)
             .is_pending_mfa_setup(pending_user.id())
             .await?
     {
-        return Ok(Some((pending_user, false)));
+        // The candidate was matched against the epoch captured in PendingLogin.
+        let epoch = pending_user.security_epoch();
+        return Ok(Some((pending_user, false, epoch)));
     }
     Ok(None)
 }
@@ -293,12 +296,19 @@ pub(super) fn finish_login_outcome_with_confirmation(
     }
 }
 
-async fn complete_mfa_enrollment(
+async fn finish_mfa_enrollment(
     req: &mut WebRequest<'_>,
     user: &UserContext,
     is_logged_in: bool,
     method: MfaMethod,
+    result: std::result::Result<(), MfaError>,
 ) -> Result<Response> {
+    if let Err(MfaError::StaleSession) = result {
+        req.session = Session::default();
+        req.sign_in(None);
+        return Ok(req.redirect("/login"));
+    }
+    result?;
     req.app
         .repo
         .audit_mfa_method(
@@ -361,7 +371,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
 
     match path {
         ["mfa", "setup"] if get => {
-            let Some((user, _)) = resolve_mfa_setup_actor(req).await? else {
+            let Some((user, _, _)) = resolve_mfa_setup_actor(req).await? else {
                 return Ok(req.redirect("/login"));
             };
             let _key = require_app_key(req.app)?;
@@ -377,7 +387,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             )
         }
         ["mfa", "totp", "generate"] if get => {
-            let Some((user, _)) = resolve_mfa_setup_actor(req).await? else {
+            let Some((user, _, _)) = resolve_mfa_setup_actor(req).await? else {
                 return Ok(req.redirect("/login"));
             };
             let key = require_app_key(req.app)?;
@@ -414,7 +424,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             )
         }
         ["mfa", "totp", "confirm"] if post => {
-            let Some((user, is_logged_in)) = resolve_mfa_setup_actor(req).await? else {
+            let Some((user, is_logged_in, epoch)) = resolve_mfa_setup_actor(req).await? else {
                 return Ok(req.redirect("/login"));
             };
             let key = require_app_key(req.app)?;
@@ -438,14 +448,14 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 let msg = translate(req, "validation.totp", &[]);
                 return Ok(req.validation("/mfa/totp/generate", "code", &msg, &[]));
             };
-            MfaValueRepo::new(&req.app.repo)
-                .upsert_totp(Some(key), user.id(), &secret, Some(matched_step))
-                .await?;
+            let result = MfaValueRepo::new(&req.app.repo)
+                .upsert_totp_for_epoch(Some(key), user.id(), &secret, Some(matched_step), Some(epoch))
+                .await;
             req.session.mfa_setup_totp_secret = None;
-            complete_mfa_enrollment(req, &user, is_logged_in, MfaMethod::Totp).await
+            finish_mfa_enrollment(req, &user, is_logged_in, MfaMethod::Totp, result).await
         }
         ["mfa", "backup_codes", "generate"] if get => {
-            let Some((user, _)) = resolve_mfa_setup_actor(req).await? else {
+            let Some((user, _, _)) = resolve_mfa_setup_actor(req).await? else {
                 return Ok(req.redirect("/login"));
             };
             let key = require_app_key(req.app)?;
@@ -466,7 +476,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             )
         }
         ["mfa", "backup_codes", "confirm"] if post => {
-            let Some((user, is_logged_in)) = resolve_mfa_setup_actor(req).await? else {
+            let Some((user, is_logged_in, epoch)) = resolve_mfa_setup_actor(req).await? else {
                 return Ok(req.redirect("/login"));
             };
             let key = require_app_key(req.app)?;
@@ -481,10 +491,10 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             let record = AppKeyEncrypter::new(key)
                 .decrypt_setup_backup_codes(user.id(), &sealed)
                 .map_err(Failure::from)?;
-            MfaValueRepo::new(&req.app.repo)
-                .upsert_backup_codes(Some(key), user.id(), record.codes())
-                .await?;
-            complete_mfa_enrollment(req, &user, is_logged_in, MfaMethod::BackupCodes).await
+            let result = MfaValueRepo::new(&req.app.repo)
+                .upsert_backup_codes_for_epoch(Some(key), user.id(), record.codes(), Some(epoch))
+                .await;
+            finish_mfa_enrollment(req, &user, is_logged_in, MfaMethod::BackupCodes, result).await
         }
         ["mfa", "verify"] if get => {
             if signed_in_member(req).is_some() {

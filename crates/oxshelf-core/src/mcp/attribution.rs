@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, future::Future};
 use crate::repository::Repository;
 
 /// The trust classification of an authenticated MCP client.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum McpClientVerdict {
     /// A recognized client identity, not merely a matching display name.
     Verified,
