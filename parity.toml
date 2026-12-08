@@ -18,7 +18,7 @@ php = "8.4"
 "bookstackapp/bookstack" = "26.09.3"
 
 [regenerate]
-setup = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends mariadb-server unzip >/dev/null && docker-php-ext-install -j4 pdo_mysql >/dev/null && curl -fsSL https://getcomposer.org/download/2.8.12/composer.phar -o /usr/local/bin/composer && echo 'f446ea719708bb85fcbf4ef18def5d0515f1f9b4d703f6d820c9c1656e10a2f2  /usr/local/bin/composer' | sha256sum -c - >/dev/null && chmod +x /usr/local/bin/composer"
+setup = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git mariadb-server unzip >/dev/null && docker-php-ext-install -j4 pdo_mysql >/dev/null && curl -fsSL https://getcomposer.org/download/2.8.12/composer.phar -o /usr/local/bin/composer && echo 'f446ea719708bb85fcbf4ef18def5d0515f1f9b4d703f6d820c9c1656e10a2f2  /usr/local/bin/composer' | sha256sum -c - >/dev/null && chmod +x /usr/local/bin/composer"
 command = "conformance/bookstack/regenerate-baseline.sh"
 outputs = [
     "crates/oxshelf-core/migrations/01-schema.sql",

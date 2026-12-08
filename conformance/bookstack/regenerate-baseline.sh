@@ -109,10 +109,16 @@ tar -xzf "$scratch/bookstack.tar.gz" --strip-components=1 -C "$bookstack_dir"
 
 (
     cd "$bookstack_dir"
+    # Codeberg's Forgejo archive API intermittently times out on ZIP downloads while
+    # smart-HTTP git clone of the exact composer.lock commit succeeds reliably.
+    composer_home="$scratch/composer-home"
+    mkdir -p "$composer_home"
+    printf '{"config":{"preferred-install":{"ssddanbrown/htmldiff":"source","*":"dist"}}}\n' \
+        >"$composer_home/config.json"
     attempt=1
     while :; do
-        if COMPOSER_ALLOW_SUPERUSER=1 composer install \
-            --no-dev --no-interaction --no-scripts --prefer-dist \
+        if COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_HOME="$composer_home" composer install \
+            --no-dev --no-interaction --no-scripts \
             --ignore-platform-req=ext-gd --ignore-platform-req=ext-zip >/dev/null; then
             break
         fi
