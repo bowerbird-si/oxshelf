@@ -11,8 +11,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 oxshelf-core = { path = "../crates/oxshelf-core" }
-sqlx = { version = "0.9", default-features = false, features = ["mysql"] }
-url = "2"
 
 # Keep the fuzz crate out of the main workspace.
 [workspace]

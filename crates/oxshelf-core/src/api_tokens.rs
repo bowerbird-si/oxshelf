@@ -376,7 +376,7 @@ impl<'a> ApiTokenRepo<'a> {
 
     /// Resolves `Authorization: Token id:secret` to an authorized current principal.
     pub async fn authenticate_header(&self, header: Option<&str>) -> Result<UserContext, ApiAuthError> {
-        self.authenticate_header_at(header, Timestamp::now()).await
+        self.authenticate_header_with_clock(header, Timestamp::now).await
     }
 
     /// Resolves `Authorization: Token id:secret` at an explicit UTC timestamp `now`, evaluating
@@ -385,6 +385,14 @@ impl<'a> ApiTokenRepo<'a> {
         &self,
         header: Option<&str>,
         now: Timestamp,
+    ) -> Result<UserContext, ApiAuthError> {
+        self.authenticate_header_with_clock(header, move || now).await
+    }
+
+    async fn authenticate_header_with_clock(
+        &self,
+        header: Option<&str>,
+        clock: impl FnOnce() -> Timestamp,
     ) -> Result<UserContext, ApiAuthError> {
         let (id, secret) = parse_header(header)?;
         let table = self.0.prefix.table("api_tokens");
@@ -410,7 +418,7 @@ impl<'a> ApiTokenRepo<'a> {
         if !valid {
             return Err(ApiAuthError::IncorrectSecret);
         }
-        let today = sql_date(local_date(now, &self.0.app_timezone)).ok_or(ApiAuthError::Internal)?;
+        let today = sql_date(local_date(clock(), &self.0.app_timezone)).ok_or(ApiAuthError::Internal)?;
         if expires_at <= today {
             return Err(ApiAuthError::Expired);
         }

@@ -6,7 +6,8 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 fixture="$root/conformance/bookstack"
 cd "$root"
 
-case "${1:-mariadb}" in
+db_engine="${1:-mariadb}"
+case "$db_engine" in
   mariadb) db_image=mariadb:10.6 ;;
   mysql) db_image=mysql:8.0 ;;
   *) echo 'Usage: rehearse-upgrade.sh [mariadb|mysql]' >&2; exit 2 ;;
@@ -93,13 +94,19 @@ FLUSH PRIVILEGES;
 SQL
 chmod 0644 "$work/init.sql"
 
+extra_db_args=()
+if [[ "$db_engine" == mysql ]]; then
+  # Confine the rehearsal listener strictly to loopback classic MySQL (no X Plugin port).
+  extra_db_args=(--mysqlx=0)
+fi
+
 echo "Starting disposable $db_image on 127.0.0.1:$db_port (--network host)..." >&2
 docker run --detach --name "$db" --label "$label" --network host \
   --env MYSQL_ROOT_PASSWORD=rehearsal-root \
   --tmpfs /var/lib/mysql:rw,size=512m \
   --mount "type=bind,source=$work/init.sql,target=/docker-entrypoint-initdb.d/init.sql,readonly" \
   "$db_image" \
-  --bind-address=127.0.0.1 --port="$db_port" \
+  --bind-address=127.0.0.1 --port="$db_port" "${extra_db_args[@]}" \
   --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
 
 deadline=$((SECONDS + 180))

@@ -5,18 +5,7 @@
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
-use oxshelf_core::exports::ZipExportReader;
-
-const UPLOAD_LIMIT: u64 = 32 * 1024;
 
 fuzz_target!(|data: &[u8]| {
-    if data.len() > 64 * 1024 {
-        return;
-    }
-    if let Ok(reader) = ZipExportReader::validate(data, UPLOAD_LIMIT) {
-        let count = usize::from(reader.data.book.is_some())
-            + usize::from(reader.data.chapter.is_some())
-            + usize::from(reader.data.page.is_some());
-        assert_eq!(count, 1);
-    }
+    let _ = oxshelf_core::fuzzing::zip_import_reader(data);
 });

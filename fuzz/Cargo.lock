@@ -3526,8 +3526,6 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "oxshelf-core",
- "sqlx",
- "url",
 ]
 
 [[package]]

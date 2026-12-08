@@ -157,30 +157,37 @@ impl SsrUrlValidator {
     }
 
     /// Validates URL syntax, configured host patterns, and a caller-supplied list of resolved IP
-    /// addresses without performing network DNS queries.
+    /// Validates a URL and a supplied set of resolved IP addresses without performing
+    /// network DNS queries, sharing the exact resolved-socket checks used by live requests.
     pub fn validate_url_with_ips(
         &self,
         input: &str,
         https_only: bool,
         resolved_ips: &[IpAddr],
-    ) -> Result<Url, SsrError> {
+    ) -> Result<(Url, Vec<SocketAddr>), SsrError> {
         let (url, explicit) = self.validate_url_pattern(input, https_only)?;
-        let literal_ip = match url.host() {
-            Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-            Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-            _ => None,
+        let port = url.port_or_known_default().ok_or(SsrError::Url)?;
+        let sockets = match url.host().ok_or(SsrError::Url)? {
+            Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
+            Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
+            Host::Domain(_) => resolved_ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
         };
-        let ips: &[IpAddr] = match literal_ip {
-            Some(ref ip) => std::slice::from_ref(ip),
-            None => resolved_ips,
-        };
-        if ips.is_empty() {
+        let sockets = self.check_resolved_addrs(explicit, sockets)?;
+        Ok((url, sockets))
+    }
+
+    fn check_resolved_addrs(
+        &self,
+        explicit: bool,
+        sockets: Vec<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, SsrError> {
+        if sockets.is_empty() {
             return Err(SsrError::Dns);
         }
-        if !self.allow_internal && !explicit && ips.iter().any(|ip| !is_public(*ip)) {
+        if !self.allow_internal && !explicit && sockets.iter().any(|socket| !is_public(socket.ip())) {
             return Err(SsrError::Address);
         }
-        Ok(url)
+        Ok(sockets)
     }
 
     /// Resolves a redirect `Location` header relative to `current`, enforcing HTTPS-only rules
@@ -219,12 +226,7 @@ impl SsrUrlValidator {
                     .collect()
             }
         };
-        if sockets.is_empty() {
-            return Err(SsrError::Dns);
-        }
-        if !self.allow_internal && !explicit && sockets.iter().any(|socket| !is_public(socket.ip())) {
-            return Err(SsrError::Address);
-        }
+        let sockets = self.check_resolved_addrs(explicit, sockets)?;
         Ok((url, sockets))
     }
 
@@ -654,5 +656,36 @@ mod tests {
         assert_eq!(body, b"<EntityDescriptor/>");
         assert_eq!(ok_hops.load(Ordering::SeqCst), 2);
         Ok(())
+    }
+
+    #[test]
+    fn shared_resolved_socket_check_rejects_empty_and_mixed_answers_and_retains_exact_sockets() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let wildcard = SsrUrlValidator::new("*", false);
+        let public_v4 = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let public_v6 = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        assert!(matches!(
+            wildcard.validate_url_with_ips("https://hooks.example.test/cb", true, &[]),
+            Err(SsrError::Dns)
+        ));
+        assert!(matches!(
+            wildcard.validate_url_with_ips("https://hooks.example.test/cb", true, &[public_v4, loopback]),
+            Err(SsrError::Address)
+        ));
+
+        let Ok((url, sockets)) = wildcard.validate_url_with_ips(
+            "https://hooks.example.test:8443/cb",
+            true,
+            &[public_v4, public_v6],
+        ) else {
+            panic!("expected valid public resolved sockets");
+        };
+        assert_eq!(url.as_str(), "https://hooks.example.test:8443/cb");
+        assert_eq!(
+            sockets,
+            vec![SocketAddr::new(public_v4, 8443), SocketAddr::new(public_v6, 8443),]
+        );
     }
 }

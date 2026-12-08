@@ -22,6 +22,7 @@ pub mod collaboration;
 pub mod editors;
 pub mod entities;
 pub mod exports;
+pub mod fuzzing;
 pub mod hooks;
 pub mod markdown;
 pub mod mcp;

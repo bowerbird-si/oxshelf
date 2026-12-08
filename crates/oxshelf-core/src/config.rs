@@ -312,10 +312,17 @@ impl OxShelfConfig {
         }
         let mcp = crate::mcp::McpConfig::parse(get)?;
         mcp.validate_https(app_url.as_str(), get("APP_ENV").unwrap_or("production"))?;
-        let mount_path = app_url.path().trim_end_matches('/').to_owned();
+        let raw_path = app_url.path();
+        let mount_path = raw_path.trim_end_matches('/').to_owned();
         if !mount_path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+            || raw_path.contains("//")
+            || (!mount_path.is_empty()
+                && mount_path
+                    .split('/')
+                    .skip(1)
+                    .any(|segment| segment.is_empty() || matches!(segment, "." | "..")))
         {
             return Err(ConfigError::Invalid("APP_URL mount path"));
         }
@@ -1670,5 +1677,44 @@ mod m5_tests {
             ("LDAP_SERVER", "ldaps://dir.example.test:636"),
         ]);
         assert!(matches!(ldaps_default, Ok(ref cfg) if !cfg.ldap().start_tls));
+    }
+
+    #[test]
+    fn app_url_mount_rejects_empty_segments_and_keeps_login_redirect_same_origin() {
+        for bad in [
+            "https://wiki.example.test//evil.test",
+            "https://wiki.example.test//evil.test/kb",
+            "https://wiki.example.test//",
+            "https://wiki.example.test/wiki//sub",
+            "https://wiki.example.test/wiki//",
+        ] {
+            assert!(
+                matches!(
+                    OxShelfConfig::from_pairs([("APP_ENV", "local"), ("APP_URL", bad)]),
+                    Err(ConfigError::Invalid("APP_URL mount path"))
+                ),
+                "expected APP_URL mount rejection for {bad}"
+            );
+        }
+
+        for good in [
+            "https://wiki.example.test",
+            "https://wiki.example.test/",
+            "https://wiki.example.test/wiki",
+            "https://wiki.example.test/wiki/",
+            "https://wiki.example.test/org/docs",
+            "https://wiki.example.test/org/docs/",
+        ] {
+            let Ok(cfg) = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("APP_URL", good)]) else {
+                panic!("expected valid APP_URL {good}");
+            };
+            let login_location = format!("{}/login", cfg.mount_path());
+            assert!(login_location.starts_with('/'));
+            assert!(!login_location.starts_with("//"));
+            let Ok(resolved) = cfg.app_url().join(&login_location) else {
+                panic!("failed to join {login_location} onto {}", cfg.app_url());
+            };
+            assert_eq!(resolved.origin(), cfg.app_url().origin());
+        }
     }
 }
