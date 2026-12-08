@@ -145,7 +145,7 @@ impl<'a> PdfGenerator<'a> {
     async fn prepare(&self, html: &str, inline: bool) -> Result<assets::Prepared, PdfExportError> {
         tokio::time::timeout(
             Duration::from_secs(15),
-            assets::prepare(html, self.formatter, self.asset_root, inline),
+            assets::prepare(html, self.formatter, self.root, self.asset_root, inline),
         )
         .await
         .map_err(|_| PdfExportError::Timeout)?

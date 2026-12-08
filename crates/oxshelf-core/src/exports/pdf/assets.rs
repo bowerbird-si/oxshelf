@@ -48,6 +48,7 @@ pub(super) async fn prepare(
     html: &str,
     formatter: &ExportFormatter<'_>,
     root: &Path,
+    asset_root: &Path,
     inline: bool,
 ) -> Result<Prepared, PdfExportError> {
     let app = app_base(formatter.config).ok_or(PdfExportError::Render)?;
@@ -55,6 +56,7 @@ pub(super) async fn prepare(
         app: app.clone(),
         formatter,
         root,
+        asset_root,
         inline,
         validator: SsrUrlValidator::new(formatter.config.allowed_ssr_hosts(), false),
         remote: formatter.config.allow_untrusted_server_fetching() && !inline,
@@ -343,6 +345,7 @@ struct Assets<'a> {
     app: Url,
     formatter: &'a ExportFormatter<'a>,
     root: &'a Path,
+    asset_root: &'a Path,
     inline: bool,
     remote: bool,
     validator: SsrUrlValidator,
@@ -500,10 +503,16 @@ impl Assets<'_> {
             }
             let path = format!("public/{path}");
             let root = self.root.to_path_buf();
-            let bytes = tokio::task::spawn_blocking(move || read_confined(&root, &path, cap))
-                .await
-                .ok()?
-                .ok()?;
+            let asset_root = self.asset_root.to_path_buf();
+            let bytes = tokio::task::spawn_blocking(move || match read_confined(&root, &path, cap) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound && asset_root != root => {
+                    read_confined(&asset_root, &path, cap)
+                }
+                other => other,
+            })
+            .await
+            .ok()?
+            .ok()?;
             (bytes, url)
         } else if self.remote {
             tokio::time::timeout(Duration::from_secs(3), self.get(url, cap))
@@ -719,7 +728,7 @@ mod tests {
         let formatter = ExportFormatter::new(&repo, &actor, &disks, &config);
         let html = r#"<html><head><link rel="stylesheet" href="/theme.css"><link rel="stylesheet" href="//denied.invalid/other.css"></head><body background="file:///private"><img src="/dot.png"><img src="http://denied.invalid/remote.png"><p style="background:u\72l('file:///private');width:1px">Text</p></body></html>"#;
         for inline in [false, true] {
-            let prepared = prepare(html, &formatter, root, inline).await?;
+            let prepared = prepare(html, &formatter, root, root, inline).await?;
             for denied in ["denied.invalid", "file://", "<link"] {
                 assert!(!prepared.html.contains(denied), "{denied}: {}", prepared.html);
             }
