@@ -1,7 +1,7 @@
 <div class="dropdown-search" components="dropdown dropdown-search user-select"
      option:dropdown-search:url="/search/users/select"
 >
-    <input refs="user-select@input" type="hidden" name="{{ php::echo(name) }}" value="{{ php::echo(user.id ?? '') }}" @if(audit_wire ?? false) wire:model.change.live="user" @endif>
+    <input refs="user-select@input" type="hidden" name="{{ php::echo(name) }}" value="{{ php::echo(user.id ?? '') }}"@if(audit_wire ?? false) wire:model.change.live="{{ php::echo(name) }}"@endif>
     <div refs="dropdown@toggle"
          class="dropdown-search-toggle-select  input-base"
          aria-haspopup="true" aria-expanded="false" tabindex="0">

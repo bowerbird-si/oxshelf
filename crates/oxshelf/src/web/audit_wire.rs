@@ -223,6 +223,8 @@ async fn host(request: laravel::http::Request) -> oxwire::Result<oxwire::PageVie
 
 async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
     let url = app.config.url(&[])?;
+    // Multi-worker deployments must set the same APP_KEY so snapshot HMAC keys
+    // match across workers. The random fallback is for a single worker only.
     let key = app
         .config
         .app_key()
@@ -389,6 +391,9 @@ async fn forward(
 }
 
 pub(super) async fn mount(req: &mut WebRequest<'_>) -> Result<Response> {
+    if !can_view(req.actor()?) {
+        return Err(super::forbidden());
+    }
     let mut data = json!({"audit_shell": true});
     super::m4c_themes::apply_layout(req, "settings.audit", &mut data);
     let shell = req.app.views.render("settings.audit", data, &req.ctx);
@@ -420,6 +425,9 @@ pub(super) async fn mount(req: &mut WebRequest<'_>) -> Result<Response> {
 }
 
 pub(super) async fn update(req: &mut WebRequest<'_>) -> Result<Response> {
+    if !can_view(req.actor()?) {
+        return Err(super::forbidden());
+    }
     let body = req.audit_wire_body.take().ok_or(Failure::Internal)?;
     forward(req, UPDATE, None, Body::from(body)).await
 }

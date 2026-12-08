@@ -1,4 +1,4 @@
-<input type="text" id="{{ php::echo(name) }}" name="{{ php::echo(name) }}" @if(audit_wire ?? false) wire:model="ip" @endif
+<input type="text" id="{{ php::echo(name) }}" name="{{ php::echo(name) }}"@if(audit_wire ?? false) wire:model="{{ php::echo(name) }}"@endif
        @if(errors.has(name)) class="text-neg" @endif
        @if(isset(maxlength)) maxlength="{{ php::echo(maxlength) }}" @endif
        @if(isset(placeholder)) placeholder="{{php::echo(placeholder)}}" @endif

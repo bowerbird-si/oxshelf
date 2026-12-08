@@ -1520,9 +1520,6 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
             .await
             .unwrap_or_else(|| Err(missing()));
     }
-    if segments == ["settings", "audit", "update"] {
-        return m3c::dispatch(req, segments).await;
-    }
     if req.actor.is_none() {
         if ajax {
             return Ok((

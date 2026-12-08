@@ -66,6 +66,8 @@ printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)"
 
 `APP_KEY` is required for MFA enrollment and verification and for SAML2 ACS handoffs. Leaving `APP_ENV` unset or empty defaults to `production`, which enforces `https://` on `APP_URL` unless `MCP_ENABLED=false`.
 
+For multi-worker deployments, set the same `APP_KEY` on every worker so they can verify each other's audit snapshots. The random fallback only works with a single worker.
+
 ## First boot
 
 Point `OXSHELF_DATA_DIR` at your deployment directory (or run from that directory, since `OXSHELF_DATA_DIR` defaults to `.`), initialize the database schema, create an administrator account, and start the server:

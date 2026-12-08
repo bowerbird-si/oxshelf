@@ -1179,6 +1179,135 @@ async fn audit_wire_rechecks_both_permissions_before_updates() -> Result {
 }
 
 #[tokio::test]
+async fn audit_wire_requires_an_actor_even_with_valid_csrf() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "").await?;
+        let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
+        let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
+        store.write(
+            SESSION,
+            &serde_json::to_vec(&json!({"csrf": CSRF, "flash": {}, "old": {}, "errors": {}}))?,
+        )?;
+
+        let update = || {
+            audit_update(
+                &h,
+                &h.cookie,
+                CSRF,
+                &snapshot,
+                json!({}),
+                audit_call("apply_filters", json!([])),
+            )
+        };
+        let body = contents(update().await?, StatusCode::UNAUTHORIZED).await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)?,
+            json!({"message": "Unauthenticated"})
+        );
+
+        SettingsRepo::new(&f.repo).set("app-public", &json!(true)).await?;
+        contents(update().await?, StatusCode::FORBIDDEN).await?;
+        contents(
+            h.web(Method::GET, "/settings/audit", &[]).await?,
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn audit_wire_rejects_sessions_invalidated_during_actor_lookup() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "").await?;
+        let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
+        for cause in ["fingerprint mismatch", "password change", "MFA enforcement"] {
+            h.sign_in_as(&f, 1).await?;
+            let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
+            match cause {
+                "fingerprint mismatch" => {
+                    let bytes = store.read(SESSION)?.ok_or("missing session")?;
+                    let mut session: Value = serde_json::from_slice(&bytes)?;
+                    session["fingerprint"] = json!("invalid fingerprint");
+                    store.write(SESSION, &serde_json::to_vec(&session)?)?;
+                }
+                "password change" => {
+                    let users = f.table("users");
+                    sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET password=? WHERE id=1")))
+                        .bind(bcrypt::hash("changed fixture password", 4)?)
+                        .execute(&f.pool)
+                        .await?;
+                }
+                "MFA enforcement" => {
+                    let roles = f.table("roles");
+                    let memberships = f.table("role_user");
+                    sqlx::query(AssertSqlSafe(format!(
+                        "UPDATE {roles} SET mfa_enforced=1 WHERE id IN (SELECT role_id FROM {memberships} WHERE user_id=1)"
+                    )))
+                    .execute(&f.pool)
+                    .await?;
+                }
+                _ => unreachable!(),
+            }
+            let response = audit_update(
+                &h,
+                &h.cookie,
+                CSRF,
+                &snapshot,
+                json!({}),
+                audit_call("apply_filters", json!([])),
+            )
+            .await?;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{cause}");
+            let body = contents(response, StatusCode::UNAUTHORIZED).await?;
+            assert_eq!(serde_json::from_str::<Value>(&body)?, json!({"message": "Unauthenticated"}), "{cause}");
+            assert!(store.read(SESSION)?.is_none(), "{cause}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn shared_form_inputs_remain_unbound_on_book_screens() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "").await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Shared form fixture",
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let create = h.html("/create-book").await?;
+        let name_field = create
+            .split('<')
+            .filter_map(|tag| tag.split_once('>').map(|(attributes, _)| attributes))
+            .find(|tag| tag.starts_with(r#"input type="text" id="name" name="name""#))
+            .ok_or("missing book name input")?;
+        assert!(name_field.split_whitespace().any(|attr| attr == "autofocus"));
+        assert!(!name_field.contains("wire:"));
+
+        let permissions = h
+            .html(&format!("/books/{}/permissions", book.entity.slug))
+            .await?;
+        assert!(
+            permissions
+                .contains(r#"<input refs="user-select@input" type="hidden" name="owned_by" value="1">"#)
+        );
+        assert!(!permissions.contains("wire:model"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn audit_wire_checks_csrf_and_expires_snapshots_when_sessions_change() -> Result {
     live(|f| async move {
         let h = Harness::new(&f, "").await?;
