@@ -120,9 +120,14 @@ pub struct RevisionMeta {
     pub is_markdown: bool,
 }
 
-fn check_revision_count(expected: Option<u32>, actual: u32) -> DomainResult<()> {
+fn check_revision_count(expected: Option<u32>, page: &Page) -> DomainResult<()> {
+    let actual = page.revision_count;
     if let Some(expected) = expected.filter(|&expected| expected != actual) {
-        return Err(DomainError::RevisionConflict { expected, actual });
+        return Err(DomainError::RevisionConflict {
+            expected,
+            actual,
+            updated_at: page.entity.updated_at,
+        });
     }
     Ok(())
 }
@@ -576,7 +581,7 @@ impl Repository {
         if page.draft && api.is_none() {
             return Err(DomainError::Invalid("page is not published"));
         }
-        check_revision_count(input.expected_revision_count, page.revision_count)?;
+        check_revision_count(input.expected_revision_count, &page)?;
         let mut editor = input.editor;
         if let Some((parent, priority)) = api {
             let current = page
@@ -1000,7 +1005,7 @@ impl Repository {
         let current = self
             .editable_page(&mut tx, actor, page, Permission::Update)
             .await?;
-        check_revision_count(expected_revision_count, current.revision_count)?;
+        check_revision_count(expected_revision_count, &current)?;
         let old = self.revision_on(&mut tx, page, revision, "version").await?;
         let summary = format!(
             "Restored from revision {revision} ({})",

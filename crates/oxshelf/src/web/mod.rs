@@ -10,6 +10,9 @@ mod m3c;
 mod m4a_exports;
 mod m4b_imports;
 mod m4c_themes;
+mod mcp;
+mod mcp_oauth;
+mod mcp_tools;
 mod mfa;
 mod oidc;
 mod saml2;
@@ -83,6 +86,9 @@ pub struct WebApp {
     locks: [tokio::sync::Mutex<()>; 64],
     session_io: Arc<tokio::sync::RwLock<()>>,
     next_gc: std::sync::Mutex<Instant>,
+    mcp_documents: Arc<dyn mcp_oauth::DocumentSource>,
+    mcp_limits: std::sync::Mutex<mcp_oauth::Limits>,
+    next_mcp_gc: std::sync::Mutex<Instant>,
     next_cache_gc: std::sync::Mutex<Instant>,
     auth_limits: std::sync::Mutex<auth::Limits>,
     mfa_limits: std::sync::Mutex<oxshelf_core::access::mfa::MfaVerificationLimiter>,
@@ -118,6 +124,8 @@ impl WebApp {
         services: Services,
         root: &Path,
     ) -> std::result::Result<Self, ViewError> {
+        let mcp_documents =
+            laravel_rust_mcp_oauth::fetch::HttpDocuments::new().map_err(std::io::Error::other)?;
         let theme = m4c_themes::ActiveTheme::load(&config, root)?;
         let views = ViewEngine::with_theme_modules(root, theme.root.as_deref(), &theme.module_roots)?;
         let secure = config.url(&[]).is_ok_and(|url| url.scheme() == "https")
@@ -171,6 +179,9 @@ impl WebApp {
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             session_io: Default::default(),
             next_gc: std::sync::Mutex::new(Instant::now()),
+            mcp_documents: Arc::new(mcp_oauth::ErasedDocuments(Arc::new(mcp_documents))),
+            mcp_limits: Default::default(),
+            next_mcp_gc: std::sync::Mutex::new(Instant::now() + Duration::from_secs(600)),
             next_cache_gc: std::sync::Mutex::new(Instant::now()),
             auth_limits: Default::default(),
             mfa_limits: Default::default(),
@@ -227,6 +238,25 @@ impl WebApp {
     pub fn with_saml2_acs_limits(mut self, max_entries: usize, max_bytes: usize) -> Self {
         self.saml2_acs_max_entries = max_entries;
         self.saml2_acs_max_bytes = max_bytes;
+        self
+    }
+
+    /// Replaces the hardened HTTP metadata fetcher, for example with canned documents in tests.
+    ///
+    /// The published OAuth crate's `Documents` trait is not object-safe, so this method
+    /// accepts an `Arc<D>` and erases the concrete fetcher internally.
+    ///
+    /// ```
+    /// # fn example(app: oxshelf::WebApp) -> oxshelf::WebApp {
+    /// use laravel_rust_mcp_oauth::fetch::FakeDocuments;
+    /// app.with_mcp_documents(std::sync::Arc::new(FakeDocuments::default()))
+    /// # }
+    /// ```
+    pub fn with_mcp_documents<D: laravel_rust_mcp_oauth::fetch::Documents + 'static>(
+        mut self,
+        documents: Arc<D>,
+    ) -> Self {
+        self.mcp_documents = Arc::new(mcp_oauth::ErasedDocuments(documents));
         self
     }
 
@@ -309,6 +339,7 @@ pub fn web_router(state: WebApp) -> Router {
                     eprintln!("OxShelf job queue could not be processed");
                 }
                 maybe_spawn_cache_gc(&app);
+                mcp_oauth::maybe_prune(&app);
             }
         });
     }
@@ -882,7 +913,9 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
         ("referrer-policy", "same-origin"),
         ("x-frame-options", "SAMEORIGIN"),
     ] {
-        h.insert(name, HeaderValue::from_static(value));
+        if name != "referrer-policy" || !h.contains_key(name) {
+            h.insert(name, HeaderValue::from_static(value));
+        }
     }
     if dynamic {
         h.insert(
@@ -980,6 +1013,7 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
         });
     }
     maybe_spawn_cache_gc(&app);
+    mcp_oauth::maybe_prune(&app);
     let ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -990,6 +1024,9 @@ async fn serve(State(app): State<Arc<WebApp>>, request: Request) -> Response {
 
 async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    if let Some(response) = mcp_oauth::discovery(&app, &parts) {
+        return response;
+    }
     let head = parts.method == Method::HEAD;
     let nonce = STANDARD_NO_PAD.encode(rand::rng().random::<[u8; 24]>());
     let Some(relative_path) = relative(app.mount(), parts.uri.path()) else {
@@ -1007,6 +1044,22 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         headers(&mut response, &nonce, true, &app.config);
         return response;
     };
+    if path.trim_end_matches('/') == "/mcp" {
+        return mcp::serve(&app, parts, body).await;
+    }
+    let approval = path.starts_with("/oauth/approve/");
+    if path == "/oauth" || path.starts_with("/oauth/") {
+        if !app.config.mcp().enabled {
+            let mut response = StatusCode::NOT_FOUND.into_response();
+            if approval {
+                mcp_oauth::approval_headers(&mut response);
+            }
+            return response;
+        }
+        if !approval {
+            return mcp_oauth::serve(&app, &path, parts, body).await;
+        }
+    }
     if api::is_path(&path) && path.trim_end_matches('/') != "/api" {
         let mut response = api::serve(&app, path.trim_end_matches('/'), parts, body).await;
         if head {
@@ -1036,17 +1089,26 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
                 Err(Failure::Status(status)) => {
                     let mut response = status.into_response();
                     headers(&mut response, &nonce, true, &app.config);
+                    if approval {
+                        mcp_oauth::approval_headers(&mut response);
+                    }
                     return response;
                 }
                 Err(_) => {
                     let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     headers(&mut response, &nonce, true, &app.config);
+                    if approval {
+                        mcp_oauth::approval_headers(&mut response);
+                    }
                     return response;
                 }
             }
         };
         let mut response = dynamic(&app, &path, parts, body, nonce.clone(), query, raw_query_str).await;
         headers(&mut response, &nonce, true, &app.config);
+        if approval {
+            mcp_oauth::approval_headers(&mut response);
+        }
         response
     };
     if head {
@@ -1094,7 +1156,11 @@ async fn dynamic(
     let method = parsed.effective_method(parts.method);
     // Match route methods before session and CSRF middleware, including form overrides.
     let segments: Vec<_> = path.trim_matches('/').split('/').collect();
-    let allow = if api_docs::matches_route(&segments) && !matches!(method, Method::GET | Method::HEAD) {
+    let allow = if matches!(segments.as_slice(), ["oauth", "approve", _])
+        && !matches!(method, Method::GET | Method::HEAD | Method::POST)
+    {
+        Some("GET, HEAD, POST")
+    } else if api_docs::matches_route(&segments) && !matches!(method, Method::GET | Method::HEAD) {
         Some("GET, HEAD")
     } else if let ["api-tokens", route @ ..] = segments.as_slice() {
         api_tokens_web::disallowed_method(route, &method)
@@ -1321,6 +1387,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         .split('/')
         .collect();
     let segments = if segments == [""] { &[][..] } else { &segments[..] };
+    if segments.first() == Some(&"oauth") {
+        return mcp_oauth::approval(req, segments).await;
+    }
     if segments.first() == Some(&"oidc") {
         return oidc::dispatch(req, segments).await;
     }

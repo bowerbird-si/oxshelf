@@ -381,6 +381,46 @@ impl<'a> CommentRepo<'a> {
         Ok(comments)
     }
 
+    /// Lists a bounded page of published comments for a page the actor can view.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let comments = oxshelf_core::collaboration::CommentRepo::new(repo);
+    /// let first = comments.list_page(actor, 1, 25, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_page(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        limit: u32,
+        offset: u64,
+    ) -> DomainResult<Vec<Comment>> {
+        let mut tx = self.0.pool.begin().await?;
+        let row = self.0.page_on(&mut tx, page).await?;
+        if row.draft
+            || !PermissionApplicator::new(self.0, actor)
+                .check_on(&mut tx, &row.entity, Permission::View)
+                .await?
+        {
+            return Err(DomainError::NotFound);
+        }
+        let mut rows: Vec<Comment> = sqlx::query_as(AssertSqlSafe(
+            self.select("c.commentable_id=? ORDER BY c.local_id,c.id LIMIT ? OFFSET ?"),
+        ))
+        .bind(page)
+        .bind(limit.min(51))
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in &mut rows {
+            row.safe_html = sanitize(&row.safe_html)?;
+        }
+        tx.commit().await?;
+        Ok(rows)
+    }
+
     /// Loads a visible published comment and optionally its immediate replies.
     pub async fn api_read(
         &self,

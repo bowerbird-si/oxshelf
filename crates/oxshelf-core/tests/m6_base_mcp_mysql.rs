@@ -80,6 +80,7 @@ fn proof(client_id: &str) -> CodeProof<'_> {
 
 fn pair(label: &str, now: OffsetDateTime) -> TokenPair {
     TokenPair {
+        scopes: None,
         access_hash: Digest::of(&format!("access-{label}")),
         access_expires_at: now + Duration::hours(1),
         refresh: Some((Digest::of(&format!("refresh-{label}")), now + Duration::days(180))),
@@ -167,7 +168,7 @@ async fn additive_upgrade_seeds_once_and_leaves_bookstack_ledger_intact() -> Res
         assert!(!roles("access-mcp").fetch_all(&f.pool).await?.contains(&3));
         assert_eq!(migrate(&f.pool, &prefix).await?, Baseline::Existing);
         assert_eq!(count(&f, "migrations").await?, 103);
-        assert_eq!(count(&f, "oxshelf_migrations").await?, 3);
+        assert_eq!(count(&f, "oxshelf_migrations").await?, 4);
         Ok(())
     }).await
 }
@@ -662,9 +663,9 @@ async fn revision_checks_and_attribution_are_atomic_and_retained() -> Result {
         let activities = count(&f, "activities").await?;
         let revisions = count(&f, "page_revisions").await?;
         assert!(matches!(repo.update_page(&admin, id, &input).await,
-            Err(DomainError::RevisionConflict { expected, actual }) if expected == page.revision_count && actual == edited.revision_count));
+            Err(DomainError::RevisionConflict { expected, actual, .. }) if expected == page.revision_count && actual == edited.revision_count));
         assert!(matches!(repo.restore_revision_checked(&admin, id, initial, Some(page.revision_count)).await,
-            Err(DomainError::RevisionConflict { expected, actual }) if expected == page.revision_count && actual == edited.revision_count));
+            Err(DomainError::RevisionConflict { expected, actual, .. }) if expected == page.revision_count && actual == edited.revision_count));
         let missing = McpAttribution { grant_id: Some("not-a-grant".to_owned()), ..attr.clone() };
         assert!(with_mcp_attribution(missing, repo.restore_revision_checked(&admin, id, initial, Some(edited.revision_count))).await.is_err());
         assert_eq!(count(&f, "activities").await?, activities);
@@ -713,7 +714,7 @@ async fn repository_boot_installs_and_reopens_a_fresh_namespace() -> Result {
                 .has(oxshelf_core::permissions::Permission::AccessMcp)
         );
         assert_eq!(count(&f, "migrations").await?, 103);
-        assert_eq!(count(&f, "oxshelf_migrations").await?, 3);
+        assert_eq!(count(&f, "oxshelf_migrations").await?, 4);
         assert_eq!(Repository::boot(&config).await?.1, Baseline::Existing);
         Ok(())
     }

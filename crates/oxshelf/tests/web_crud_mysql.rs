@@ -142,6 +142,7 @@ impl Browser {
         let mailbox = Arc::new(TestMail::default());
         services.mail = Box::new(TestMailAdapter(mailbox.clone()));
         let table = fixture.table("users");
+        fixture.install_oxshelf().await?;
         let hash = bcrypt_fixture()?;
         assert!(hash.starts_with("$2y$"));
         sqlx::query(AssertSqlSafe(format!(

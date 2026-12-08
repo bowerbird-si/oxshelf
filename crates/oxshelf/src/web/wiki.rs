@@ -1630,9 +1630,18 @@ async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) 
         )
         .await?;
     let pager = pagination(req, rows.len() > PAGE_SIZE as usize);
+    let shown = rows.iter().take(PAGE_SIZE as usize);
+    let attribution = repo
+        .revision_attributions(&shown.clone().map(|row| row.id).collect::<Vec<_>>())
+        .await?;
     let mut values = Vec::new();
-    for row in rows.iter().take(PAGE_SIZE as usize) {
-        values.push(rev_view(req, row, &page, &path).await?);
+    for row in shown {
+        let mut value = rev_view(req, row, &page, &path).await?;
+        if let Some(attr) = attribution.get(&row.id) {
+            let author = value["created_by"]["name"].as_str().unwrap_or("Deleted user");
+            value["mcp_attribution"] = json!(attr.format_actor_label(author));
+        }
+        values.push(value);
     }
     req.render(
         "pages.revisions",

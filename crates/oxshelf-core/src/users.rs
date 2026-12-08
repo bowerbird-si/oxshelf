@@ -602,7 +602,7 @@ impl Repository {
 
     /// Resets all MFA methods for `id`, enforcing `users-manage` and the administrator guard.
     ///
-    /// Deletes all `mfa_values` and database `sessions` rows for `id` and records `user_mfa_reset`.
+    /// Deletes all MFA methods and database sessions, revokes MCP grants, and records the reset.
     /// Callers using file sessions must also invalidate the target user's other file sessions.
     pub async fn reset_user_mfa(&self, actor: &UserContext, id: u32) -> DomainResult<User> {
         actor.require(Permission::UsersManage)?;
@@ -619,6 +619,9 @@ impl Repository {
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {sessions} WHERE user_id=?")))
             .bind(id)
             .execute(&mut *tx)
+            .await?;
+        self.mcp_oauth()
+            .revoke_all_for_user_on(&mut tx, id, time::OffsetDateTime::now_utc())
             .await?;
         let mut event = self
             .record_activity_with_ip(

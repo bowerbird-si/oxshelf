@@ -122,6 +122,7 @@ impl Harness {
         let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
         services.mail = mail;
         services.sessions = Box::new(FileSessions::new(dir.path(), Duration::from_secs(3600)));
+        fixture.install_oxshelf().await?;
         let app = web_router(WebApp::new(config, repo.clone(), services, root)?);
         let harness = Self {
             app,

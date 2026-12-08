@@ -42,6 +42,12 @@ impl Fixture {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub async fn install_oxshelf(&self) -> Result {
+        oxshelf_core::schema::migrate_oxshelf(&self.pool, &self.prefix).await?;
+        Ok(())
+    }
+
     pub fn table(&self, name: &'static str) -> String {
         format!("`{}{name}`", self.prefix.as_str())
     }

@@ -153,13 +153,40 @@ impl<'a> SearchRunner<'a> {
         page: u32,
         count: u32,
     ) -> DomainResult<SearchPage> {
-        self.run_inner(options, scope, Some((page, count)), false, Preview::Context)
+        let count = count.clamp(1, 1000);
+        self.run_offset(
+            options,
+            scope,
+            u64::from(page.saturating_sub(1)) * u64::from(count),
+            count,
+        )
+        .await
+    }
+
+    /// Fetches visible matches using a row offset rather than a page number.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::search::{SearchOptions, SearchRunner, SearchScope};
+    /// let result = SearchRunner::new(repo, actor)
+    ///     .run_offset(&SearchOptions::parse("wiki", true), SearchScope::All, 20, 10).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run_offset(
+        &self,
+        options: &SearchOptions,
+        scope: SearchScope,
+        offset: u64,
+        count: u32,
+    ) -> DomainResult<SearchPage> {
+        self.run_inner(options, scope, Some((offset, count)), false, Preview::Context)
             .await
     }
 
     /// Finds the most viewed entities of the selected types, for the empty entity selector.
     pub async fn popular(&self, options: &SearchOptions) -> DomainResult<SearchPage> {
-        self.run_inner(options, SearchScope::All, Some((1, 20)), true, Preview::Ordinary)
+        self.run_inner(options, SearchScope::All, Some((0, 20)), true, Preview::Ordinary)
             .await
     }
 
@@ -172,7 +199,7 @@ impl<'a> SearchRunner<'a> {
     /// # }
     /// ```
     pub async fn fragment(&self, options: &SearchOptions, scope: SearchScope) -> DomainResult<SearchPage> {
-        self.run_inner(options, scope, Some((1, 20)), false, Preview::Ordinary)
+        self.run_inner(options, scope, Some((0, 20)), false, Preview::Ordinary)
             .await
     }
 
@@ -185,7 +212,7 @@ impl<'a> SearchRunner<'a> {
     /// # }
     /// ```
     pub async fn suggest(&self, options: &SearchOptions) -> DomainResult<SearchPage> {
-        self.run_inner(options, SearchScope::All, Some((1, 5)), false, Preview::Metadata)
+        self.run_inner(options, SearchScope::All, Some((0, 5)), false, Preview::Metadata)
             .await
     }
 
@@ -360,7 +387,7 @@ impl<'a> SearchRunner<'a> {
         &self,
         options: &SearchOptions,
         scope: SearchScope,
-        pagination: Option<(u32, u32)>,
+        pagination: Option<(u64, u32)>,
         popular: bool,
         preview: Preview,
     ) -> DomainResult<SearchPage> {
@@ -472,12 +499,12 @@ impl<'a> SearchRunner<'a> {
             _ => q.push("e.updated_at DESC,"),
         };
         q.push("e.id ASC,e.type ASC");
-        if let Some((page, count)) = pagination {
+        if let Some((offset, count)) = pagination {
             let count = u64::from(count.clamp(1, 1000));
             q.push(" LIMIT ")
                 .push_bind(count)
                 .push(" OFFSET ")
-                .push_bind(u64::from(page.saturating_sub(1)) * count);
+                .push_bind(offset);
         }
         let mut results: Vec<SearchResult> = q.build_query_as().fetch_all(&self.repo.pool).await?;
         if preview != Preview::Metadata {

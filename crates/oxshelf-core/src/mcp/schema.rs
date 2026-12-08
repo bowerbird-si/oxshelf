@@ -4,6 +4,7 @@ use crate::schema::TablePrefix;
 
 const PERMISSION: &str = "2026_12_08_000001_add_access_mcp_permission";
 const OAUTH: &str = "2026_12_08_000002_create_mcp_oauth_tables";
+const TOKEN_SCOPES: &str = "2026_12_08_000004_add_mcp_token_scopes";
 const ATTRIBUTION: &str = "2026_12_08_000003_create_mcp_attribution_tables";
 
 pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> sqlx::Result<()> {
@@ -64,6 +65,27 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         }
         sqlx::query(AssertSqlSafe(record.as_str()))
             .bind(name)
+            .execute(&mut *db)
+            .await?;
+    }
+    if !applied.iter().any(|name| name == TOKEN_SCOPES) {
+        let table = prefix.table("mcp_tokens");
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+             WHERE table_schema=DATABASE() AND table_name=? AND column_name='scopes')",
+        )
+        .bind(table.trim_matches('`'))
+        .fetch_one(&mut *db)
+        .await?;
+        if !exists {
+            sqlx::query(AssertSqlSafe(format!(
+                "ALTER TABLE {table} ADD COLUMN scopes JSON NULL"
+            )))
+            .execute(&mut *db)
+            .await?;
+        }
+        sqlx::query(AssertSqlSafe(record.as_str()))
+            .bind(TOKEN_SCOPES)
             .execute(&mut *db)
             .await?;
     }

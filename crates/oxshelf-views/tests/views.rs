@@ -2,13 +2,15 @@
 use oxshelf_views::ViewEngine;
 use std::path::Path;
 
+const BASE_VIEW_COUNT: usize = 319;
+
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
 #[test]
 fn all_views_compile() -> Result<(), oxshelf_views::ViewError> {
-    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, 317);
+    assert_eq!(ViewEngine::new(root(), None)?.compile_all()?, BASE_VIEW_COUNT);
     Ok(())
 }
 
@@ -282,7 +284,7 @@ fn theme_overrides_base_view_icon_and_catalog() -> Result<(), Box<dyn std::error
     )?;
     fs::write(theme.path().join("lang/en/common.json"), r#"{"save":"Keep"}"#)?;
     let engine = ViewEngine::new(root(), Some(theme.path()))?;
-    assert_eq!(engine.compile_all()?, 318);
+    assert_eq!(engine.compile_all()?, BASE_VIEW_COUNT + 1);
     let html = engine.render("errors.404", json!({}), &RenderRequestContext::default())?;
     assert!(html.contains("Keep"));
     assert!(html.contains("viewBox=\"0 0 42 42\""));

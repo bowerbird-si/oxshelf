@@ -70,6 +70,7 @@ impl Server {
         .execute(&fixture.pool)
         .await?;
 
+        fixture.install_oxshelf().await?;
         Ok(Self {
             router: web_router(WebApp::new(config, fixture.repo.clone(), services, root)?),
             storage,
@@ -1166,6 +1167,7 @@ async fn admin_mfa_reset_blocks_concurrent_rotating_session_persistence() -> Res
         .execute(&f.pool)
         .await?;
 
+        f.install_oxshelf().await?;
         let server = Server {
             router: web_router(WebApp::new(config, f.repo.clone(), services, root)?),
             storage,
@@ -1386,6 +1388,7 @@ async fn ordinary_web_session_save_does_not_resurrect_invalidated_session() -> R
         .execute(&f.pool)
         .await?;
 
+        f.install_oxshelf().await?;
         let server = Server {
             router: web_router(WebApp::new(config, f.repo.clone(), services, root)?),
             storage,

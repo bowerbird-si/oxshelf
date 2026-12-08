@@ -152,6 +152,10 @@ pub struct AuthenticatedMcpGrant {
     pub grant: Grant,
     /// Client registration, used for server-derived attribution.
     pub client: Client,
+    /// Effective scopes of this access token, which may be narrower than the grant.
+    pub scopes: Vec<String>,
+    /// Callback selected during the authorization that issued this token.
+    pub redirect_uri: Option<String>,
 }
 
 /// A connected application shown to the account owner, active or revoked.
@@ -198,6 +202,8 @@ pub struct TokenPair {
     pub access_expires_at: OffsetDateTime,
     /// Optional refresh digest and expiry, only with offline consent.
     pub refresh: Option<(Digest, OffsetDateTime)>,
+    /// A subset of the issuing scopes, or `None` to retain the available scopes.
+    pub scopes: Option<Vec<String>>,
 }
 
 /// A stored token row. Credential digests are inaccessible to callers.
@@ -211,6 +217,9 @@ pub struct Token {
     /// The code that started this token chain, if present.
     #[sqlx(rename = "mcp_authorization_code_id")]
     pub code_id: Option<u64>,
+    /// Token-specific scopes. Legacy rows inherit the grant's scopes.
+    #[sqlx(json(nullable))]
+    pub scopes: Option<Vec<String>>,
     pub(super) access_hash: String,
     pub(super) refresh_hash: Option<String>,
     /// Access expiry.

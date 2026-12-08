@@ -454,13 +454,48 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 user["api_tokens"] = json!(super::api_tokens_web::listing(req, id).await?);
             }
             let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
+            let mcp_connections = if req.app.config.mcp().enabled {
+                let origin_name = req
+                    .ctx
+                    .settings
+                    .get("app-name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                repo.mcp_oauth().connections(id).await?.into_iter().map(|connection| {
+                    let display = super::mcp_oauth::attribution(
+                        &req.app.config, origin_name, &connection.client, None, &connection.grant.id,
+                    );
+                    json!({
+                        "client_host": display.client_host,
+                        "label": display.format_actor_label(&member.user().name),
+                        "scopes": connection.grant.scopes.join(" "),
+                        "revoked": connection.grant.revoked_at.is_some(),
+                        "revoke_url": req.app.location(&format!("/my-account/mcp-connections/{}/revoke", connection.grant.id)),
+                    })
+                }).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             req.render(
                 "users.account.auth",
                 json!({
                     "category":"auth","mfa_methods":mfa_methods,"auth_method":auth_method,"active_social_drivers":super::social::active_drivers_map(req.app),
-                    "token_user":user,
+                    "token_user":user,"mcp_enabled":req.app.config.mcp().enabled,"mcp_connections":mcp_connections,
                 }),
             )
+        }
+        ["mcp-connections", grant_id, "revoke"] if req.app.config.mcp().enabled => {
+            if req.method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            if !repo
+                .mcp_oauth()
+                .revoke_grant(grant_id, id, time::OffsetDateTime::now_utc())
+                .await?
+            {
+                return Err(missing());
+            }
+            Ok(req.redirect("/my-account/auth#mcp-connections"))
         }
         ["profile" | "interface"] if req.method == Method::PUT => {
             let destination = format!("/my-account/{}", path[0]);

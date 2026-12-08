@@ -486,10 +486,10 @@ impl McpOAuthStore<'_> {
         else {
             return Ok(CodeExchange::Rejected);
         };
-        let Some(pair) = issue(code, &grant, &client) else {
+        let Some(mut pair) = issue(code, &grant, &client) else {
             return Ok(CodeExchange::Rejected);
         };
-        if pair.refresh.is_some() && !offline(&code.authorization.scopes) {
+        if !bind_scopes(&mut pair, &code.authorization.scopes) {
             return Ok(CodeExchange::Rejected);
         }
         Ok(CodeExchange::Issued(
@@ -518,7 +518,7 @@ impl McpOAuthStore<'_> {
         let table = self.table(TOKEN);
         Ok(sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (mcp_grant_id, mcp_authorization_code_id, access_hash, access_expires_at,
-             refresh_hash, refresh_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+             refresh_hash, refresh_expires_at, scopes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(grant)
         .bind(code)
@@ -526,6 +526,7 @@ impl McpOAuthStore<'_> {
         .bind(pair.access_expires_at)
         .bind(pair.refresh.as_ref().map(|(hash, _)| hash.as_str()))
         .bind(pair.refresh.as_ref().map(|(_, expiry)| *expiry))
+        .bind(pair.scopes.as_ref().map(Json))
         .bind(now)
         .bind(now)
         .execute(db)
@@ -608,20 +609,19 @@ impl McpOAuthStore<'_> {
         else {
             return Ok(RefreshExchange::Rejected);
         };
-        let Some(token) = self.token_on(db, observed.id).await? else {
+        let Some(mut token) = self.token_on(db, observed.id).await? else {
             return Ok(RefreshExchange::Rejected);
         };
-        if token.refresh_expires_at.is_none_or(|expires| expires <= now) {
+        if token.refresh_expires_at.is_none_or(|expires| expires <= now)
+            || !offline(token.scopes.as_deref().unwrap_or(&grant.scopes))
+        {
             return Ok(RefreshExchange::Rejected);
         }
         if token.rotated_at != observed.rotated_at || token.replaced_by_id != observed.replaced_by_id {
             return Ok(RefreshExchange::Contended);
         }
-        let Some(pair) = issue(&token, &grant) else {
-            return Ok(RefreshExchange::Rejected);
-        };
         let table = self.table(TOKEN);
-        if let Some(rotated) = token.rotated_at {
+        let successor = if let Some(rotated) = token.rotated_at {
             let elapsed = now - rotated;
             let within = elapsed >= Duration::ZERO && elapsed <= Duration::seconds(grace.into());
             let unused = if within && let Some(id) = token.replaced_by_id {
@@ -638,11 +638,29 @@ impl McpOAuthStore<'_> {
                 self.revoke_locked(db, &grant.id, now).await?;
                 return Ok(RefreshExchange::Replayed);
             };
-            self.revoke_token(db, successor.id, now).await?;
+            // Retries cannot undo narrowing performed by the first rotation.
+            let mut scopes = token.scopes.take().unwrap_or_else(|| grant.scopes.clone());
+            if let Some(next) = &successor.scopes {
+                scopes.retain(|scope| next.contains(scope));
+            }
+            token.scopes = Some(scopes);
+            Some(successor.id)
         } else if token.revoked_at.is_some() {
             // A code replay can revoke a token without rotating it. It must not mint a successor.
             self.revoke_locked(db, &grant.id, now).await?;
             return Ok(RefreshExchange::Replayed);
+        } else {
+            None
+        };
+        let available = token.scopes.as_deref().unwrap_or(&grant.scopes);
+        let Some(mut pair) = issue(&token, &grant) else {
+            return Ok(RefreshExchange::Rejected);
+        };
+        if !bind_scopes(&mut pair, available) {
+            return Ok(RefreshExchange::Rejected);
+        }
+        if let Some(successor) = successor {
+            self.revoke_token(db, successor, now).await?;
         } else {
             sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {table} SET rotated_at=?, revoked_at=? WHERE id=?"
@@ -729,7 +747,24 @@ impl McpOAuthStore<'_> {
         if touch_client {
             self.touch_client(&client.id, now).await?;
         }
-        Ok(Some(AuthenticatedMcpGrant { grant, client }))
+        let redirect_uri = if let Some(id) = token.code_id {
+            let codes = self.table(CODE);
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT redirect_uri FROM {codes} WHERE id=?"
+            )))
+            .bind(id)
+            .fetch_optional(&self.repo.pool)
+            .await?
+        } else {
+            None
+        };
+        let scopes = token.scopes.unwrap_or_else(|| grant.scopes.clone());
+        Ok(Some(AuthenticatedMcpGrant {
+            grant,
+            client,
+            scopes,
+            redirect_uri,
+        }))
     }
 
     /// Revokes an active grant and all its tokens, only for the owning account.
@@ -754,17 +789,27 @@ impl McpOAuthStore<'_> {
     /// Revokes all active grants for an account and returns the number revoked.
     pub async fn revoke_all_for_user(&self, user_id: u32, now: OffsetDateTime) -> sqlx::Result<u64> {
         let mut tx = self.repo.pool.begin().await?;
+        let count = self.revoke_all_for_user_on(&mut tx, user_id, now).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    pub(crate) async fn revoke_all_for_user_on(
+        &self,
+        db: &mut MySqlConnection,
+        user_id: u32,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<u64> {
         let table = self.table(GRANT);
         let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE user_id=? AND revoked_at IS NULL ORDER BY id FOR UPDATE"
         )))
         .bind(user_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *db)
         .await?;
         for id in &ids {
-            self.revoke_locked(&mut tx, id, now).await?;
+            self.revoke_locked(db, id, now).await?;
         }
-        tx.commit().await?;
         Ok(ids.len() as u64)
     }
 
@@ -923,4 +968,9 @@ fn live_access(token: &Token, now: OffsetDateTime) -> bool {
 
 fn hash_eq(stored: &str, digest: &Digest) -> bool {
     bool::from(stored.as_bytes().ct_eq(digest.as_str().as_bytes()))
+}
+
+fn bind_scopes(pair: &mut TokenPair, available: &[String]) -> bool {
+    let scopes = pair.scopes.get_or_insert_with(|| available.to_vec());
+    scopes.iter().all(|scope| available.contains(scope)) && (pair.refresh.is_none() || offline(scopes))
 }

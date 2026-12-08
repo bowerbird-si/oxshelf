@@ -32,6 +32,7 @@ url.workspace = true
 time = { workspace = true, features = ["formatting"] }
 unicode-normalization = "0.1"
 laravel-rust.workspace = true
+laravel-rust-mcp-oauth.workspace = true
 laravel-rust-format-core = { version = "0.1.7", features = ["carbon-locale-all"] }
 laravel-rust-qrcode = { version = "0.1", default-features = false }
 laravel-rust-ldap-core.workspace = true
@@ -49,6 +50,8 @@ tempfile.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["form", "json"] }
+rmcp = { version = "3.12", default-features = false, features = ["auth", "client", "transport-streamable-http-client-reqwest"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 crc32fast = "1"
 hex = "0.4"

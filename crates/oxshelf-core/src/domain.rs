@@ -38,6 +38,8 @@ pub enum DomainError {
         expected: u32,
         /// The current revision count, read under the domain lock.
         actual: u32,
+        /// The last page update time, read under the same lock.
+        updated_at: Option<time::OffsetDateTime>,
     },
     /// Rejected or unprocessable HTML.
     #[error("HTML purification failed")]

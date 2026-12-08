@@ -72,6 +72,9 @@ Three constraints shape the design:
      and `{prefix}mcp_activity_attributions` (`activity_id INT UNSIGNED PRIMARY KEY` FK ->
      `{prefix}activities(id) ON DELETE CASCADE`), each storing `grant_id` (`ON DELETE SET NULL`),
      `client_id`, `client_name`, `client_host`, `client_family`, `client_verdict`, and `created_at`.
+  4. `2026_12_08_000004_add_mcp_token_scopes` (M6a): adds a nullable scope cap to OxShelf's
+     token rows. A narrowed refresh and its successors retain that cap, including grace-window
+     retries. Old rows with no cap inherit the original grant's scopes.
 - Existing BookStack tables (`page_revisions`, `activities`, `entities`) are never altered, avoiding
   table-copy DDL locks on large upgrades and preserving 100% compatibility with M0–M5 queries.
 
@@ -131,6 +134,7 @@ Three constraints shape the design:
   including `"OxShelf"`, `"BookStack"`, `APP_NAME`), sends `Content-Security-Policy: frame-ancestors 'none'`,
   `X-Frame-Options: DENY`, `Cache-Control: private, no-store`, `Referrer-Policy: same-origin`, and
   protects POST decisions (`approve`/`deny`/`switch`) with OxShelf's global CSRF token.
+  Callback redirects carry RFC 9207 `iss` and use `Referrer-Policy: no-referrer`.
 - Account connection management at `<mount>/my-account/auth` lists active and recently revoked MCP
   grants and allows instant one-click revocation. Admin MFA reset (`DELETE /settings/users/{id}/mfa`)
   also revokes all active MCP grants for the target user, matching session invalidation.
@@ -141,8 +145,8 @@ Three constraints shape the design:
 - Inside `Repository::update_page_with_location` (and revision restore), after acquiring
   `lock_domain` and locking the page row, if `expected_revision_count` is `Some(expected)` and
   `page.revision_count != expected`, the transaction aborts with
-  `DomainError::Conflict { expected, actual: page.revision_count }` without modifying the page or
-  writing a revision.
+  `DomainError::RevisionConflict` with the expected and actual counts and the locked page's update
+  time, without modifying the page or writing a revision.
 - The MCP `update_page` and `restore_page_revision` tools require `expected_revision_count` (from a
   prior `get_page` call) and return a structured conflict error containing `current_revision_count`,
   `updated_at`, and `page_id` so the agent must re-read before retrying.

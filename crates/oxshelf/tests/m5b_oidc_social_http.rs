@@ -1057,6 +1057,7 @@ impl Server {
         .execute(&fixture.pool)
         .await?;
 
+        fixture.install_oxshelf().await?;
         let mut app = WebApp::new(config, fixture.repo.clone(), services, root)?;
         if let Some(idp) = oidc_idp {
             app = app.with_oidc_transport(Arc::new(AxumOidcTransport { router: idp.router() }));

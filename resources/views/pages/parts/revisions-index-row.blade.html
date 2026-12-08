@@ -15,6 +15,9 @@
             @endif
             <div>
                 @if(php::boolval(revision.created_by)) {{ php::echo(revision.created_by.name) }} @else {{ php::echo(trans('common.deleted_user')) }} @endif
+                @if(php::boolval(revision.mcp_attribution ?? ''))
+                    <div class="text-small">{{ php::echo(revision.mcp_attribution) }}</div>
+                @endif
                 <br>
                 <div class="text-muted">
                     <small>{{ php::echo(revision.created_at_absolute) }}</small>

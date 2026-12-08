@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Connect an app - OxShelf</title>
+</head>
+<body>
+    <main>
+        <h1>Connect an app to OxShelf</h1>
+        <p>{{ php::echo(app.name) }} · {{ php::echo(app.host) }} · {{ php::echo(app.verdict) }}</p>
+        @if (app.verdict == 'Lookalike')
+            <p role="alert">This unverified app uses a name similar to {{ php::echo(app.imitates) }}. Deny unless you know and trust this app.</p>
+        @elseif (app.verdict == 'LocalProgram')
+            <p>This program runs on your device. OxShelf cannot verify the program installed there.</p>
+        @elseif (app.verdict == 'Unreviewed')
+            <p>OxShelf has not verified this app. Only connect apps you trust.</p>
+        @endif
+        @if (php::boolval(account))
+            <p>Signed in as {{ php::echo(account) }}.</p>
+            <h2>Requested access</h2>
+            <ul>
+                @foreach(scope in scopes)
+                    <li><code>{{ php::echo(scope.name) }}</code> – {{ php::echo(scope.description) }}</li>
+                @endforeach
+            </ul>
+            @if (!php::boolval(can_approve))
+                <p>This account cannot approve the connection.</p>
+            @endif
+        @endif
+        <form method="post" action="{{ php::echo(action) }}">
+            {!! csrf_field() !!}
+            @if (php::boolval(account))
+                @if (php::boolval(can_approve))
+                    <button name="decision" value="approve">Connect</button>
+                @endif
+                <button name="decision" value="deny">Deny</button>
+                <button name="decision" value="switch">Switch account</button>
+            @else
+                <button name="decision" value="sign_in">Sign In</button>
+            @endif
+        </form>
+    </main>
+</body>
+</html>

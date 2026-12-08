@@ -86,6 +86,31 @@
         </section>
     @endif
 
+    @if(php::boolval(mcp_enabled))
+        <section id="mcp-connections" class="card content-wrap auto-height">
+            <h2 class="list-heading">Connected MCP apps</h2>
+            @if(mcp_connections.len() == 0)
+                <p>No MCP apps have been connected to this account.</p>
+            @endif
+            @foreach(connection in mcp_connections)
+                <div class="flex-container-row items-center justify-space-between py-xs">
+                    <div>
+                        <div>{{ php::echo(connection.label) }}</div>
+                        <small class="text-muted">{{ php::echo(connection.scopes) }}</small>
+                    </div>
+                    @if(php::boolval(connection.revoked))
+                        <small>Revoked</small>
+                    @else
+                        <form method="post" action="{{ php::echo(connection.revoke_url) }}">
+                            {!! csrf_field() !!}
+                            <button class="button small outline" type="submit">Revoke</button>
+                        </form>
+                    @endif
+                </div>
+            @endforeach
+        </section>
+    @endif
+
     @if(php::boolval(user_can(context('permissions'), permission('AccessApi'))))
         @include('users.api-tokens.parts.list', { user: token_user, token_context: 'my-account' })
     @endif
