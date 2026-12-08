@@ -2,6 +2,7 @@ mod admin;
 mod api;
 mod api_docs;
 mod api_tokens_web;
+mod audit_wire;
 mod auth;
 mod input;
 mod ldap;
@@ -81,6 +82,7 @@ pub struct WebApp {
     views: ViewEngine,
     public: PathBuf,
     theme: m4c_themes::ActiveTheme,
+    audit_wire: tokio::sync::OnceCell<Router>,
     root: PathBuf,
     media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
@@ -179,6 +181,7 @@ impl WebApp {
             services,
             views,
             theme,
+            audit_wire: Default::default(),
             public: assets.root().join("public"),
             root: root.to_path_buf(),
             secure,
@@ -382,6 +385,8 @@ fn maybe_spawn_cache_gc(app: &Arc<WebApp>) {
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
     csrf: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    audit_wire: Map<String, Value>,
     user_id: Option<u32>,
     #[serde(default)]
     security_epoch: u64,
@@ -590,6 +595,7 @@ struct WebRequest<'a> {
     form: Fields,
     // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
+    audit_wire_body: Option<Bytes>,
     files: Vec<UploadedFile>,
     _upload_permit: Option<UploadPermit>,
     headers: &'a HeaderMap,
@@ -706,6 +712,7 @@ impl WebRequest<'_> {
     fn sign_in(&mut self, actor: Option<&UserContext>) {
         self.rotate = true;
         self.session.csrf = token();
+        self.session.audit_wire.clear();
         self.session.user_id = actor.map(UserContext::id);
         self.session.security_epoch = actor.map_or(0, UserContext::security_epoch);
         self.session.context_bookshelf_id = None;
@@ -1141,6 +1148,10 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         let mut response = m4c_themes::public_asset(&app.theme, asset_path, &parts.method).await;
         headers(&mut response, &nonce, false, &app.config);
         response
+    } else if path == audit_wire::SCRIPT && (parts.method == Method::GET || head) {
+        let mut response = audit_wire::script(&app, parts.method.clone()).await;
+        headers(&mut response, &nonce, false, &app.config);
+        response
     } else if (parts.method == Method::GET || head)
         && let Some(mut response) = meta::dispatch(&app, &path, &parts.headers, &nonce)
             .await
@@ -1196,12 +1207,28 @@ async fn dynamic(
     query: QueryParams,
     raw_query: String,
 ) -> Response {
-    let ajax = path.starts_with("/ajax/");
+    let wire = path.trim_end_matches('/') == audit_wire::UPDATE;
+    let ajax = wire || path.starts_with("/ajax/");
     let changing = matches!(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    let parsed = if changing {
+    let mut audit_wire_body = None;
+    let parsed = if wire && parts.method == Method::POST {
+        // Keep the original Livewire envelope so Oxwire can enforce its own
+        // decoding limits and snapshot verification after global CSRF.
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            axum::body::to_bytes(body, audit_wire::MAX_BODY),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => audit_wire_body = Some(bytes),
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        }
+        ParsedBody::default()
+    } else if changing {
         match input::parse_body(
             &parts.headers,
             body,
@@ -1270,6 +1297,7 @@ async fn dynamic(
         ..Default::default()
     });
     if changing {
+        let wire_token = audit_wire_body.as_ref().and_then(audit_wire::token);
         let from_form = parsed.is_form.then(|| parsed.form.get("_token")).flatten();
         let from_header = parts
             .headers
@@ -1277,6 +1305,7 @@ async fn dynamic(
             .and_then(|value| value.to_str().ok());
         if fresh
             || !from_form
+                .or(wire_token.as_deref())
                 .or(from_header)
                 .is_some_and(|value| bool::from(session.csrf.as_bytes().ct_eq(value.as_bytes())))
         {
@@ -1344,6 +1373,7 @@ async fn dynamic(
         ctx,
         form: parsed.form,
         json_body: parsed.json_body,
+        audit_wire_body,
         files: parsed.files,
         _upload_permit: parsed.upload_permit,
         headers: &parts.headers,
@@ -1489,6 +1519,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         return m2::dispatch(req, segments)
             .await
             .unwrap_or_else(|| Err(missing()));
+    }
+    if segments == ["settings", "audit", "update"] {
+        return m3c::dispatch(req, segments).await;
     }
     if req.actor.is_none() {
         if ajax {

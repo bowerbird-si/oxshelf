@@ -5,128 +5,132 @@
 
         @include('settings.parts.navbar', { selected: 'audit' })
 
-        <div class="card content-wrap auto-height">
-            <h1 class="list-heading">{{ php::echo(trans('settings.audit')) }}</h1>
-            <p class="text-muted">{{ php::echo(trans('settings.audit_desc')) }}</p>
+        @if(audit_shell ?? false)
+            <div data-audit-mount="{{ csp_nonce }}"></div>
+        @else
+            @fragment('audit-log')
+                <div class="card content-wrap auto-height">
+                    <h1 class="list-heading">{{ php::echo(trans('settings.audit')) }}</h1>
+                    <p class="text-muted">{{ php::echo(trans('settings.audit_desc')) }}</p>
 
-            <form action="{{ php::echo(url(context('app_url'), '/settings/audit')) }}" method="get"
-                  class="flex-container-row wrap justify-flex-start gap-x-m gap-y-xs">
+                    <form action="{{ php::echo(url(context('app_url'), '/settings/audit')) }}" method="get" wire:submit="apply_filters"
+                          class="flex-container-row wrap justify-flex-start gap-x-m gap-y-xs">
 
-                @foreach((key, val) in context('query'))
-                        @if(key == 'order' || key == 'sort')
-                    <input type="hidden" name="{{ php::echo(key) }}" value="{{ php::echo(val) }}">
-                                        @endif
-                    @endforeach
+                        @foreach((key, val) in context('query'))
+                                @if(key == 'order' || key == 'sort')
+                            <input type="hidden" name="{{ php::echo(key) }}" value="{{ php::echo(val) }}">
+                                                @endif
+                            @endforeach
 
-                <div component="dropdown" class="list-sort-type dropdown-container relative">
-                    <label for="">{{ php::echo(trans('settings.audit_event_filter')) }}</label>
-                    <button refs="dropdown@toggle"
-                            type="button"
-                            aria-haspopup="true"
-                            aria-expanded="false"
-                            aria-label="{{ php::echo(trans('common.sort_options')) }}"
-                            class="input-base text-left">{{ php::echo(if php::boolval(php::offset_get(filters, 'event')) { php::offset_get(filters, 'event') } else { trans('settings.audit_event_filter_no_filter') }) }}</button>
-                    <ul refs="dropdown@menu" class="dropdown-menu">
-                        <li @if([php::offset_get(filters, 'event')].contains_strict('')) class="active" @endif><a
-                                    href="{{ php::echo(url(context('app_url'), audit_filter_all_url)) }}"
-                                    class="text-item">{{ php::echo(trans('settings.audit_event_filter_no_filter')) }}</a></li>
-                        @foreach(type in activity_types)
-                            <li @if([type].contains_strict(php::offset_get(filters, 'event'))) class="active" @endif><a
-                                        href="{{ php::echo(url(context('app_url'), php::offset_get(audit_filter_urls ?? {}, type))) }}"
-                                        class="text-item">{{ php::echo(type) }}</a></li>
+                        <div component="dropdown" class="list-sort-type dropdown-container relative">
+                            <label for="">{{ php::echo(trans('settings.audit_event_filter')) }}</label>
+                            <button refs="dropdown@toggle"
+                                    type="button"
+                                    aria-haspopup="true"
+                                    aria-expanded="false"
+                                    aria-label="{{ php::echo(trans('common.sort_options')) }}"
+                                    class="input-base text-left">{{ php::echo(if php::boolval(php::offset_get(filters, 'event')) { php::offset_get(filters, 'event') } else { trans('settings.audit_event_filter_no_filter') }) }}</button>
+                            <ul refs="dropdown@menu" class="dropdown-menu">
+                                <li @if([php::offset_get(filters, 'event')].contains_strict('')) class="active" @endif><a
+                                            href="{{ php::echo(url(context('app_url'), audit_filter_all_url)) }}" wire:click.prevent="select_event('')"
+                                            class="text-item">{{ php::echo(trans('settings.audit_event_filter_no_filter')) }}</a></li>
+                                @foreach(type in activity_types)
+                                    <li @if([type].contains_strict(php::offset_get(filters, 'event'))) class="active" @endif><a
+                                                href="{{ php::echo(url(context('app_url'), php::offset_get(audit_filter_urls ?? {}, type))) }}"
+                                                wire:click.prevent="select_event('{{ type }}')" class="text-item">{{ php::echo(type) }}</a></li>
+                                @endforeach
+                            </ul>
+                        </div>
+
+                        @if(!(php::offset_empty(filters ?? None, 'event')))
+                            <input type="hidden" name="event" value="{{ php::echo(php::offset_get(filters, 'event')) }}">
+                        @endif
+
+                        @foreach(filter_key in ['date_from', 'date_to'])
+                            <div>
+                                <label for="audit_filter_{{ filter_key }}">{{ php::echo(trans('settings.audit_' + filter_key)) }}</label>
+                                <input id="audit_filter_{{ filter_key }}"
+                                       wire:model.change.live="{{ filter_key }}"
+                                       type="date"
+                                       name="{{ filter_key }}"
+                                       value="{{ php::echo(php::offset_coalesce(filters ?? None, filter_key) ?? '') }}">
+                            </div>
                         @endforeach
-                    </ul>
-                </div>
 
-                @if(!(php::offset_empty(filters ?? None, 'event')))
-                    <input type="hidden" name="event" value="{{ php::echo(php::offset_get(filters, 'event')) }}">
-                @endif
-
-                @foreach(filter_key in ['date_from', 'date_to'])
-                    <div class=>
-                        <label for="audit_filter_{{ filter_key }}">{{ php::echo(trans('settings.audit_' + filter_key)) }}</label>
-                        <input id="audit_filter_{{ filter_key }}"
-                               component="submit-on-change"
-                               type="date"
-                               name="{{ filter_key }}"
-                               value="{{ php::echo(php::offset_coalesce(filters ?? None, filter_key) ?? '') }}">
-                    </div>
-                @endforeach
-
-                <div class="form-group"
-                     component="submit-on-change"
-                     option:submit-on-change:filter='[name="user"]'>
-                    <label for="owner">{{ php::echo(trans('settings.audit_table_user')) }}</label>
-                    @include('form.user-select', { user: filtered_user, name: 'user' })
-                </div>
-
-
-                <div class="form-group">
-                    <label for="ip">{{ php::echo(trans('settings.audit_table_ip')) }}</label>
-                    @include('form.text', { name: 'ip', model: filters })
-                    <input type="submit" style="display: none">
-                </div>
-            </form>
-
-            <hr class="mt-m mb-s">
-
-            <div class="flex-container-row justify-space-between items-center wrap">
-                <div class="flex-2 min-width-xl">@include('common.pagination', { pagination: activities_pagination ?? {} })</div>
-                <div class="flex-none min-width-m py-m">
-                    @include('common.sort', list_options.sort_control)
-                </div>
-            </div>
-
-            <div class="item-list">
-                <div class="item-list-row flex-container-row items-center bold hide-under-m">
-                    <div class="flex-2 px-m py-xs flex-container-row items-center">{{ php::echo(trans('settings.audit_table_user')) }}</div>
-                    <div class="flex-2 px-m py-xs">{{ php::echo(trans('settings.audit_table_event')) }}</div>
-                    <div class="flex-3 px-m py-xs">{{ php::echo(trans('settings.audit_table_related')) }}</div>
-                    <div class="flex-container-row flex-3">
-                        <div class="flex px-m py-xs">{{ php::echo(trans('settings.audit_table_ip')) }}</div>
-                        <div class="flex-2 px-m py-xs text-right">{{ php::echo(trans('settings.audit_table_date')) }}</div>
-                    </div>
-                </div>
-                @foreach(activity in activities)
-                    <div class="item-list-row flex-container-row items-center wrap py-xxs">
-                        <div class="flex-2 px-m py-xxs flex-container-row items-center min-width-m">
-                            @if(php::boolval(activity.user) && activity.user.created_at <= activity.created_at)
-                                @include('settings.parts.table-user', { user: activity.user })
-                            @else
-                                [ID: {{ php::echo(activity.user_id) }}] {{ php::echo(trans('common.deleted_user')) }}
-                            @endif
+                        <div class="form-group">
+                            <label for="owner">{{ php::echo(trans('settings.audit_table_user')) }}</label>
+                            @include('form.user-select', { user: filtered_user, name: 'user', audit_wire: true })
                         </div>
-                        <div class="flex-2 px-m py-xxs min-width-m"><strong
-                                    class="mr-xs hide-over-m">{{ php::echo(trans('settings.audit_table_event')) }}
-                                :</strong> {{ php::echo(activity.type) }}</div>
-                        <div class="flex-3 px-m py-xxs min-width-l">
-                            @if(isset(activity.loggable.type))
-                                @include('entities.icon-link', { entity: activity.loggable })
-                            @elseif(php::boolval(activity.detail) && php::boolval(activity.is_for_entity))
-                                <div>
-                                    {{ php::echo(trans('settings.audit_deleted_item')) }} <br>
-                                    {{ php::echo(trans('settings.audit_deleted_item_name', { name: activity.detail })) }}
+
+
+                        <div class="form-group">
+                            <label for="ip">{{ php::echo(trans('settings.audit_table_ip')) }}</label>
+                            @include('form.text', { name: 'ip', model: filters, audit_wire: true })
+                            <input type="submit" style="display: none">
+                        </div>
+                    </form>
+
+                    <hr class="mt-m mb-s">
+
+                    <div class="flex-container-row justify-space-between items-center wrap">
+                        <div class="flex-2 min-width-xl">@include('common.pagination', { pagination: activities_pagination ?? {}, audit_wire: true })</div>
+                        <div class="flex-none min-width-m py-m">
+                            @include('common.sort', list_options.sort_control)
+                        </div>
+                    </div>
+
+                    <div class="item-list">
+                        <div class="item-list-row flex-container-row items-center bold hide-under-m">
+                            <div class="flex-2 px-m py-xs flex-container-row items-center">{{ php::echo(trans('settings.audit_table_user')) }}</div>
+                            <div class="flex-2 px-m py-xs">{{ php::echo(trans('settings.audit_table_event')) }}</div>
+                            <div class="flex-3 px-m py-xs">{{ php::echo(trans('settings.audit_table_related')) }}</div>
+                            <div class="flex-container-row flex-3">
+                                <div class="flex px-m py-xs">{{ php::echo(trans('settings.audit_table_ip')) }}</div>
+                                <div class="flex-2 px-m py-xs text-right">{{ php::echo(trans('settings.audit_table_date')) }}</div>
+                            </div>
+                        </div>
+                        @foreach(activity in activities)
+                            <div class="item-list-row flex-container-row items-center wrap py-xxs">
+                                <div class="flex-2 px-m py-xxs flex-container-row items-center min-width-m">
+                                    @if(php::boolval(activity.user) && activity.user.created_at <= activity.created_at)
+                                        @include('settings.parts.table-user', { user: activity.user })
+                                    @else
+                                        [ID: {{ php::echo(activity.user_id) }}] {{ php::echo(trans('common.deleted_user')) }}
+                                    @endif
                                 </div>
-                            @elseif(php::boolval(activity.detail))
-                                <div>{{ php::echo(activity.detail) }}</div>
-                            @endif
-                        </div>
-                        <div class="flex-container-row flex-3 min-width-m">
-                            <div class="flex-2 px-m py-xxs min-width-xs break-text"><strong
-                                        class="mr-xs hide-over-m">{{ php::echo(trans('settings.audit_table_ip')) }}
-                                    :<br></strong> {{ php::echo(activity.ip) }}</div>
-                            <div class="flex-3 px-m py-xxs text-m-right min-width-xs"><strong
-                                        class="mr-xs hide-over-m">{{ php::echo(trans('settings.audit_table_date')) }}
-                                    :<br></strong> {{ php::echo(activity.created_at_absolute) }}</div>
-                        </div>
+                                <div class="flex-2 px-m py-xxs min-width-m"><strong
+                                            class="mr-xs hide-over-m">{{ php::echo(trans('settings.audit_table_event')) }}
+                                        :</strong> {{ php::echo(activity.type) }}</div>
+                                <div class="flex-3 px-m py-xxs min-width-l">
+                                    @if(isset(activity.loggable.type))
+                                        @include('entities.icon-link', { entity: activity.loggable })
+                                    @elseif(php::boolval(activity.detail) && php::boolval(activity.is_for_entity))
+                                        <div>
+                                            {{ php::echo(trans('settings.audit_deleted_item')) }} <br>
+                                            {{ php::echo(trans('settings.audit_deleted_item_name', { name: activity.detail })) }}
+                                        </div>
+                                    @elseif(php::boolval(activity.detail))
+                                        <div>{{ php::echo(activity.detail) }}</div>
+                                    @endif
+                                </div>
+                                <div class="flex-container-row flex-3 min-width-m">
+                                    <div class="flex-2 px-m py-xxs min-width-xs break-text"><strong
+                                                class="mr-xs hide-over-m">{{ php::echo(trans('settings.audit_table_ip')) }}
+                                            :<br></strong> {{ php::echo(activity.ip) }}</div>
+                                    <div class="flex-3 px-m py-xxs text-m-right min-width-xs"><strong
+                                                class="mr-xs hide-over-m">{{ php::echo(trans('settings.audit_table_date')) }}
+                                            :<br></strong> {{ php::echo(activity.created_at_absolute) }}</div>
+                                </div>
+                            </div>
+                        @endforeach
                     </div>
-                @endforeach
-            </div>
 
-            <div class="py-m">
-                @include('common.pagination', { pagination: activities_pagination ?? {} })
-            </div>
-        </div>
+                    <div class="py-m">
+                        @include('common.pagination', { pagination: activities_pagination ?? {}, audit_wire: true })
+                    </div>
+                </div>
+            @endfragment
+        @endif
 
     </div>
 @stop

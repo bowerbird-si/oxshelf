@@ -526,6 +526,37 @@ impl ViewEngine {
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```
     pub fn render(&self, view: &str, data: Json, req: &RenderRequestContext) -> Result<String, ViewError> {
+        self.render_view(view, data, req, None)
+    }
+
+    /// Renders a named Blade fragment with the same theme, translations and request state as a page.
+    ///
+    /// ```no_run
+    /// # let engine = oxshelf_views::ViewEngine::new(".", None)?;
+    /// let request = oxshelf_views::RenderRequestContext::default();
+    /// let data = serde_json::json!({"filters": {}, "activities": [], "activity_types": [],
+    ///     "list_options": {"sort_control": {"options": {"created_at": "Date"}}}});
+    /// let card = engine.render_fragment("settings.audit", "audit-log", data, &request)?;
+    /// assert!(card.contains("item-list"));
+    /// # Ok::<(), oxshelf_views::ViewError>(())
+    /// ```
+    pub fn render_fragment(
+        &self,
+        view: &str,
+        fragment: &str,
+        data: Json,
+        req: &RenderRequestContext,
+    ) -> Result<String, ViewError> {
+        self.render_view(view, data, req, Some(fragment))
+    }
+
+    fn render_view(
+        &self,
+        view: &str,
+        data: Json,
+        req: &RenderRequestContext,
+        fragment: Option<&str>,
+    ) -> Result<String, ViewError> {
         let data = data.as_object().ok_or(ViewError::Data)?;
         let locale = if req.locale.is_empty() {
             "en"
@@ -620,7 +651,7 @@ impl ViewEngine {
             &format!("{}{view}", theme_views::UNWRAPPED),
             [values(data), metadata],
             &request,
-            None,
+            fragment,
         )?)
     }
 

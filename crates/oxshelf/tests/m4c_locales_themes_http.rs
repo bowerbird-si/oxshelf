@@ -769,3 +769,29 @@ async fn home_only_queries_visible_blocks_and_localizes_collapsed_activity() -> 
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn legacy_audit_theme_overrides_keep_the_authorized_get() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, false).await?;
+        write(
+            &h.temp.path().join("themes/test"),
+            "settings/audit.blade.html",
+            r#"@extends('layouts.simple')
+@section('body')
+<p>Theme audit: {{ filters.event }}</p>
+@stop"#,
+        )?;
+        let path = "/settings/audit?event=page_create";
+        let html = markup(h.get(path, Some(MEMBER), "").await?).await?;
+        assert!(html.contains("Theme audit: page_create"));
+        assert!(!html.contains("wire:snapshot"));
+        h.add_reader(&f).await?;
+        assert_eq!(
+            h.get(path, Some(READER), "").await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        Ok(())
+    })
+    .await
+}

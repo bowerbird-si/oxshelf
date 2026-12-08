@@ -999,3 +999,309 @@ async fn rejected_notification_insert_rolls_back_activity_mutation_and_webhook_j
     })
     .await
 }
+
+fn wire_attr(html: &str, name: &str) -> Result<String> {
+    let (_, tail) = html
+        .split_once(&format!(" {name}=\""))
+        .ok_or("missing attribute")?;
+    let (value, _) = tail.split_once('"').ok_or("unterminated attribute")?;
+    Ok(value
+        .replace("&#039;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&"))
+}
+
+async fn audit_update(
+    h: &Harness,
+    cookie: &str,
+    csrf: &str,
+    snapshot: &str,
+    updates: Value,
+    calls: Value,
+) -> Result<Response<Body>> {
+    let payload =
+        json!({"_token": csrf, "components": [{"snapshot":snapshot,"updates":updates,"calls":calls}]})
+            .to_string();
+    h.send(
+        Method::POST,
+        "/settings/audit/update",
+        &[
+            ("cookie", cookie),
+            ("content-type", "application/json"),
+            ("x-livewire", ""),
+        ],
+        payload,
+    )
+    .await
+}
+
+fn audit_call(method: &str, params: Value) -> Value {
+    json!([{"method":method,"params":params}])
+}
+
+async fn audit_commit(h: &Harness, snapshot: &str, updates: Value, calls: Value) -> Result<(String, String)> {
+    let response = audit_update(h, &h.cookie, CSRF, snapshot, updates, calls).await?;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let payload: Value = serde_json::from_str(&contents(response, StatusCode::OK).await?)?;
+    let component = &payload["components"][0];
+    Ok((
+        component["snapshot"]
+            .as_str()
+            .ok_or("missing next snapshot")?
+            .to_owned(),
+        component["effects"]["html"]
+            .as_str()
+            .ok_or("missing update HTML")?
+            .to_owned(),
+    ))
+}
+
+#[tokio::test]
+async fn audit_wire_preserves_deep_links_and_updates_filters_sort_and_page() -> Result {
+    live(|f| async move {
+        use oxshelf_core::activity::{ActivityDetail, with_request_ip};
+
+        let h = Harness::new(&f, "").await?;
+        let mut db = f.pool.begin().await?;
+        with_request_ip(Some("203.0.113.42".parse()?), 2, async {
+            for number in 0..101 {
+                f.repo.record_activity_with_ip(
+                    &mut db, 1, "page_create", ActivityDetail::Text(format!("Audit fixture {number:03}")), None
+                ).await?;
+            }
+            f.repo.record_activity_with_ip(
+                &mut db, 1, "book_create", ActivityDetail::Text("Audit book fixture".into()), None
+            ).await?;
+            Ok::<_, sqlx::Error>(())
+        }).await?;
+        db.commit().await?;
+
+        let path = "/settings/audit?event=book_create&event=page_create&user=1&date_from=2000-01-01&date_to=2099-12-31&ip=203.0.&sort=type&order=asc&page=2";
+        let html = h.html(path).await?;
+        assert!(html.contains("Audit fixture 100"));
+        assert!(!html.contains("Audit fixture 000") && !html.contains("Audit book fixture"));
+        assert!(html.contains("203.0.x.x") && !html.contains("203.0.113.42"));
+        let effects: Value = serde_json::from_str(&wire_attr(&html, "wire:effects")?)?;
+        let snapshot = wire_attr(&html, "wire:snapshot")?;
+        let mounted: Value = serde_json::from_str(&snapshot)?;
+        for (key, value) in [
+            ("event","page_create"), ("user","1"), ("date_from","2000-01-01"), ("date_to","2099-12-31"),
+            ("ip","203.0."), ("sort","type"), ("order","asc"), ("page","2"),
+        ] {
+            assert_eq!(mounted["data"][key], value, "{key}");
+            assert_eq!(effects["url"][key]["use"], "push", "{key}");
+        }
+        assert!(html.contains("wire:model.change.live=\"user\""));
+        assert!(html.contains("wire:model=\"ip\""));
+
+        let literal = h.html("/settings/audit?event=page_create&user=true").await?;
+        assert!(!literal.contains("Audit fixture 000"));
+        let literal_snapshot = wire_attr(&literal, "wire:snapshot")?;
+        assert_eq!(serde_json::from_str::<Value>(&literal_snapshot)?["data"]["user"], "true");
+        let (_, literal_update) = audit_commit(&h, &literal_snapshot, json!({}), audit_call("go_to_page", json!([1]))).await?;
+        assert!(!literal_update.contains("Audit fixture 000"));
+
+        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("go_to_page", json!([1]))).await?;
+        assert!(html.contains("Audit fixture 000") && !html.contains("Audit fixture 100"));
+        assert!(html.contains("203.0.x.x") && !html.contains("203.0.113.42"));
+
+        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("toggle_order", json!([]))).await?;
+        assert!(html.contains("Audit fixture 100") && !html.contains("Audit fixture 000"));
+        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("select_sort", json!(["created_at"]))).await?;
+        assert!(html.contains("Audit fixture 100") && !html.contains("Audit fixture 000"));
+        let sorted: Value = serde_json::from_str(&snapshot)?;
+        assert_eq!(sorted["data"]["sort"], "created_at");
+        assert_eq!(sorted["data"]["order"], "desc");
+
+        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("select_event", json!(["book_create"]))).await?;
+        assert!(html.contains("Audit book fixture") && !html.contains("Audit fixture 100"));
+        let (snapshot, html) = audit_commit(&h, &snapshot, json!({"ip":"198.51."}), audit_call("apply_filters", json!([]))).await?;
+        assert!(!html.contains("Audit book fixture"));
+        let (_, html) = audit_commit(&h, &snapshot, json!({"ip":"203.0.","user":"2"}), json!([])).await?;
+        assert!(!html.contains("Audit book fixture"));
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn audit_wire_rechecks_both_permissions_before_updates() -> Result {
+    live(|f| async move {
+        let config = OxShelfConfig::from_pairs([("BCRYPT_ROUNDS", "4")])?;
+        let repo = f.repo.clone().with_auth_options(&config);
+        let admin = repo.user_context(1).await?;
+        let mut role = RoleInput {
+            name: "Audit reviewer",
+            permissions: &[Permission::SettingsManage, Permission::UsersManage],
+            ..Default::default()
+        };
+        let role_id = repo.create_role(&admin, &role).await?.id;
+        let user = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Audit reviewer",
+                    email: "audit-reviewer@example.test",
+                    password: Some("fixture-only password"),
+                    role_ids: &[role_id],
+                },
+            )
+            .await?;
+        let h = Harness::new(&f, "").await?;
+        h.sign_in_as(&f, user.id).await?;
+        let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
+
+        for grants in [&[Permission::UsersManage][..], &[Permission::SettingsManage][..]] {
+            role.permissions = grants;
+            repo.update_role(&admin, role_id, &role).await?;
+            let response = audit_update(
+                &h,
+                &h.cookie,
+                CSRF,
+                &snapshot,
+                json!({}),
+                audit_call("apply_filters", json!([])),
+            )
+            .await?;
+            let body = contents(response, StatusCode::FORBIDDEN).await?;
+            assert!(!body.contains("wire:snapshot") && !body.contains("\"components\""));
+            assert_eq!(
+                h.web(Method::GET, "/settings/audit", &[]).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn audit_wire_checks_csrf_and_expires_snapshots_when_sessions_change() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "").await?;
+        let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
+        let calls = audit_call("apply_filters", json!([]));
+        assert_eq!(
+            audit_update(&h, &h.cookie, "wrong", &snapshot, json!({}), calls.clone())
+                .await?
+                .status()
+                .as_u16(),
+            419
+        );
+
+        // A second authenticated session with the same user and even the same
+        // CSRF token cannot use a snapshot from the original session.
+        let other_id = "cccccccccccccccccccccccccccccccccccccccc";
+        let (name, _) = h.cookie.split_once('=').ok_or("cookie name")?;
+        let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
+        let admin = f.repo.session_user(1).await?.ok_or("missing session user")?;
+        store.write(
+            other_id,
+            &serde_json::to_vec(&json!({
+                "csrf":CSRF,"user_id":1,"fingerprint":admin.session_fingerprint(CSRF.as_bytes()),"flash":{},"old":{},"errors":{}
+            }))?,
+        )?;
+        let other_cookie = format!("{name}={other_id}");
+        let other = h
+            .send(
+                Method::GET,
+                "/settings/audit",
+                &[("cookie", &other_cookie)],
+                String::new(),
+            )
+            .await?;
+        contents(other, StatusCode::OK).await?;
+        assert_eq!(
+            audit_update(&h, &other_cookie, CSRF, &snapshot, json!({}), calls.clone())
+                .await?
+                .status()
+                .as_u16(),
+            419
+        );
+
+        assert_eq!(
+            h.web(Method::POST, "/logout", &[]).await?.status(),
+            StatusCode::FOUND
+        );
+        assert!(store.read(SESSION)?.is_none());
+        assert_eq!(
+            audit_update(&h, &h.cookie, CSRF, &snapshot, json!({}), calls)
+                .await?
+                .status()
+                .as_u16(),
+            419
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn audit_wire_serves_only_the_mounted_csp_client_with_the_response_nonce() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f, "").await?;
+        let response = h.web(Method::GET, "/settings/audit", &[]).await?;
+        let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()?
+            .to_owned();
+        let script_policy = csp
+            .split("; ")
+            .find(|rule| rule.starts_with("script-src "))
+            .ok_or("missing script-src")?;
+        let nonce = script_policy
+            .split_once("'nonce-")
+            .and_then(|(_, tail)| tail.split_once('\''))
+            .ok_or("missing script nonce")?
+            .0;
+        assert_eq!(
+            script_policy,
+            format!("script-src http: https: 'nonce-{nonce}' 'strict-dynamic'")
+        );
+        let html = contents(response, StatusCode::OK).await?;
+        let mut wire_scripts = 0;
+        for tag in html.split("<script").skip(1) {
+            let (attrs, rest) = tag.split_once('>').ok_or("invalid script tag")?;
+            assert!(attrs.contains("src=\"") && attrs.contains(&format!("nonce=\"{nonce}\"")));
+            assert!(rest.starts_with("</script>"), "unexpected inline script");
+            if attrs.contains("/wiki/settings/audit/livewire.csp.min.js") {
+                wire_scripts += 1;
+                assert!(attrs.contains("integrity=\"sha384-"));
+                assert!(
+                    attrs.contains("data-update-uri=\"https://example.test/wiki/settings/audit/update\"")
+                );
+                assert!(
+                    attrs
+                        .contains("data-module-url=\"https://example.test/wiki/settings/audit/wire-assets\"")
+                );
+            }
+        }
+        assert_eq!(wire_scripts, 1);
+        assert!(!html.contains(" onclick=") && !html.contains(" onchange=") && !html.contains(" onsubmit="));
+        let asset = h
+            .send(
+                Method::GET,
+                "/settings/audit/livewire.csp.min.js",
+                &[],
+                String::new(),
+            )
+            .await?;
+        assert!(contents(asset, StatusCode::OK).await?.contains("the CSP build"));
+        for path in [
+            "/settings/audit",
+            "/settings/audit/update",
+            "/settings/audit/livewire.csp.min.js",
+        ] {
+            let response = h
+                .router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        Ok(())
+    })
+    .await
+}

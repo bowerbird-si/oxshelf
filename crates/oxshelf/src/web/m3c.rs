@@ -65,6 +65,7 @@ impl ActivityQueue {
 pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
     match path {
         ["settings", "audit" | "webhooks"] => Some("GET, HEAD"),
+        ["settings", "audit", "update"] => Some("POST"),
         ["settings", "webhooks", "create"] => Some("GET, HEAD, POST"),
         ["settings", "webhooks", id] if id.parse::<u32>().is_ok() => Some("GET, HEAD, PUT, DELETE"),
         ["settings", "webhooks", id, "delete"] if id.parse::<u32>().is_ok() => Some("GET, HEAD"),
@@ -79,7 +80,8 @@ pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'stat
 
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
-        ["settings", "audit"] => audit(req).await,
+        ["settings", "audit"] => super::audit_wire::mount(req).await,
+        ["settings", "audit", "update"] => super::audit_wire::update(req).await,
         ["settings", "webhooks", rest @ ..] => webhooks(req, rest).await,
         ["my-account", "notifications"] => account(req).await,
         _ => Err(missing()),
@@ -94,9 +96,9 @@ fn page(req: &WebRequest<'_>) -> u32 {
         .clamp(1, 1_000_000)
 }
 
-fn link(req: &WebRequest<'_>, path: &str, set: (&str, &str)) -> String {
+fn link(query_params: &super::QueryParams, path: &str, set: (&str, &str)) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
-    for (field, value) in req.query.iter() {
+    for (field, value) in query_params.iter() {
         if field != "page" && field != set.0 {
             query.append_pair(field, value);
         }
@@ -119,8 +121,8 @@ fn pagination(req: &WebRequest<'_>, path: &str, more: bool) -> Value {
     }
     json!({
         "links":[{"label":page,"active":true}],
-        "previous": (page>1).then(||link(req,path,("page",&(page-1).to_string()))),
-        "next": more.then(||link(req,path,("page",&(page+1).to_string())))
+        "previous": (page>1).then(||link(&req.query,path,("page",&(page-1).to_string()))),
+        "next": more.then(||link(&req.query,path,("page",&(page+1).to_string())))
     })
 }
 
@@ -137,11 +139,13 @@ async fn entity_view(repo: &Repository, row: &Entity) -> Result<Value> {
     ))
 }
 
-async fn audit(req: &WebRequest<'_>) -> Result<Response> {
-    let actor = req.member()?;
-    let repo = &req.app.repo;
+pub(super) async fn audit_data(
+    repo: &Repository,
+    actor: &oxshelf_core::auth::UserContext,
+    query_params: &super::QueryParams,
+) -> Result<Value> {
     let path = "/settings/audit";
-    let query = |key| req.query.text(key);
+    let query = |key| query_params.text(key);
     let filters = AuditFilters {
         event: query("event"),
         user: query("user"),
@@ -150,8 +154,9 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
         ip: query("ip"),
         by_type: query("sort") == "type",
         ascending: query("order") == "asc",
-        page: page(req),
+        page: query("page").parse::<u32>().unwrap_or(1).clamp(1, 1_000_000),
     };
+    let page = filters.page;
     let sort = if filters.by_type { "type" } else { "created_at" };
     let order = if filters.ascending { "asc" } else { "desc" };
     let (rows, more) = repo.audit_page(actor, filters).await?;
@@ -210,14 +215,30 @@ async fn audit(req: &WebRequest<'_>) -> Result<Response> {
     let types = ActivityType::all();
     let urls: serde_json::Map<_, _> = types
         .iter()
-        .map(|event| ((*event).to_owned(), json!(link(req, path, ("event", event)))))
+        .map(|event| {
+            (
+                (*event).to_owned(),
+                json!(link(query_params, path, ("event", event))),
+            )
+        })
         .collect();
-    req.render("settings.audit", json!({
-        "activities":activity,"activities_pagination":pagination(req,path,more),
+    let pagination = if page == 1 && !more {
+        json!({})
+    } else {
+        json!({
+            "links": [{"label": page, "active": true}],
+            "previous": (page > 1).then(|| link(query_params, path, ("page", &(page - 1).to_string()))),
+            "previous_page": page - 1,
+            "next": more.then(|| link(query_params, path, ("page", &(page + 1).to_string()))),
+            "next_page": page + 1,
+        })
+    };
+    Ok(json!({
+        "activities":activity,"activities_pagination":pagination,
         "filters":{"event":query("event"),"user":query("user"),"date_from":query("date_from"),"date_to":query("date_to"),"ip":query("ip")},
-        "filtered_user":filtered_user,"activity_types":types,"audit_filter_all_url":link(req,path,("event","")),"audit_filter_urls":urls,
+        "filtered_user":filtered_user,"activity_types":types,"audit_filter_all_url":link(query_params,path,("event","")),"audit_filter_urls":urls,
         "page_title":"Audit Log",
-        "list_options":{"sort_control":{"type":"audit","sort":sort,"order":order,"use_query":true,"options":{"created_at":"Date","type":"Event"}}}
+        "list_options":{"sort_control":{"type":"audit","sort":sort,"order":order,"use_query":true,"audit_wire":true,"options":{"created_at":"Date","type":"Event"}}}
     }))
 }
 

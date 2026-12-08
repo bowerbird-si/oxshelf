@@ -1,6 +1,6 @@
 @let(selected_sort = if php::offset_isset(options, sort ?? '') { sort } else { first_key(options) })
 @let(order = if order == 'desc' { 'desc' } else { 'asc' })
-<div component="list-sort-control" class="list-sort-container">
+<div @if(!(audit_wire ?? false)) component="list-sort-control" @endif class="list-sort-container">
     <div class="list-sort-label">{{ php::echo(trans('common.sort')) }}</div>
     <form refs="list-sort-control@form"
           @if(php::boolval(use_query ?? false))
@@ -29,18 +29,18 @@
 
         <div class="list-sort">
             <div component="dropdown" class="list-sort-type dropdown-container">
-                <button refs="dropdown@toggle"
+                <button refs="dropdown@toggle" @if(audit_wire ?? false) type="button" @endif
                         aria-haspopup="true"
                         aria-expanded="false"
                         aria-label="{{ php::echo(trans('common.sort_options')) }}"
                         class="list-sort-toggle">{{ php::echo(php::offset_get(options, selected_sort)) }}</button>
                 <ul refs="dropdown@menu list-sort-control@menu" class="dropdown-menu" role="menu">
                     @foreach((key, label) in options)
-                        <li @if([key].contains_strict(selected_sort)) class="active" @endif><a href="#" data-sort-value="{{php::echo(key)}}" role="menuitem" class="text-item">{{ php::echo(label) }}</a></li>
+                        <li @if([key].contains_strict(selected_sort)) class="active" @endif><a href="#" data-sort-value="{{php::echo(key)}}" @if(audit_wire ?? false) wire:click.prevent="select_sort('{{ key }}')" @endif role="menuitem" class="text-item">{{ php::echo(label) }}</a></li>
                     @endforeach
                 </ul>
             </div>
-            <button class="list-sort-dir" type="button" data-sort-dir
+            <button class="list-sort-dir" type="button" data-sort-dir @if(audit_wire ?? false) wire:click="toggle_order" @endif
                     aria-label="{{ php::echo(trans('common.sort_direction_toggle')) }} - {{ php::echo(if [order].contains_strict('asc') { trans('common.sort_ascending') } else { trans('common.sort_descending') }) }}" tabindex="0">
                 @icon(if [order].contains_strict('desc') { 'sort-up' } else { 'sort-down' })
             </button>

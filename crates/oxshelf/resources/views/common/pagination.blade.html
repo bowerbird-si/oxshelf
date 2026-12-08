@@ -1,7 +1,7 @@
 @if(php::boolval(pagination.links ?? []))
     <ul class="pagination">
         @if(isset(pagination.previous))
-            <li><a href="{{ url(context('app_url'), pagination.previous) }}" rel="prev">&laquo;</a></li>
+            <li><a href="{{ url(context('app_url'), pagination.previous) }}" rel="prev" @if(audit_wire ?? false) wire:click.prevent="go_to_page({{ pagination.previous_page }})" @endif>&laquo;</a></li>
         @else
             <li class="disabled"><span>&laquo;</span></li>
         @endif
@@ -15,7 +15,7 @@
             @endif
         @endforeach
         @if(isset(pagination.next))
-            <li><a href="{{ url(context('app_url'), pagination.next) }}" rel="next">&raquo;</a></li>
+            <li><a href="{{ url(context('app_url'), pagination.next) }}" rel="next" @if(audit_wire ?? false) wire:click.prevent="go_to_page({{ pagination.next_page }})" @endif>&raquo;</a></li>
         @else
             <li class="disabled"><span>&raquo;</span></li>
         @endif
