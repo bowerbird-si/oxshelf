@@ -1,20 +1,31 @@
 [package]
 name = "oxshelf"
-description = "Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack. Community package, not affiliated with Laravel."
+description = "Rust port of github.com/BookStackApp/BookStack: Self-hosted knowledge base and wiki built on Laravel for Rust. Community package, not affiliated with Laravel."
 documentation = "https://docs.rs/oxshelf"
 readme = "README.md"
-keywords = ["oxshelf", "laravel"]
+keywords = ["oxshelf", "laravel", "bookstack", "bookstackapp"]
 categories = ["web-programming"]
-include = ["src/**", "examples/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+include = ["src/**", "build.rs", "examples/**", "lang/**", "resources/**", "public/**", "LICENSES/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "MIT AND Apache-2.0 AND BSD-2-Clause AND ISC"
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[package.metadata.kit]
+smoke-args = ["--version"]
+
+[build-dependencies]
+flate2 = "1"
+
 [dependencies]
+flate2 = "1"
+tracing = "0.1"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 axum.workspace = true
 base64 = "0.22"
 encoding_rs = "0.8"
@@ -54,6 +65,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 rustix = { version = "1", default-features = false, features = ["termios"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
+tracing-subscriber = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json"] }
 rmcp = { version = "3.12", default-features = false, features = ["auth", "client", "transport-streamable-http-client-reqwest"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

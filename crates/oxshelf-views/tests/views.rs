@@ -5,7 +5,7 @@ use std::path::Path;
 const BASE_VIEW_COUNT: usize = 319;
 
 fn root() -> &'static Path {
-    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../oxshelf"))
 }
 
 #[test]

@@ -44,7 +44,7 @@ use sqlx::AssertSqlSafe;
 use tower::ServiceExt;
 use url::form_urlencoded;
 
-const SOURCE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const SOURCE_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const APP_URL: &str = "http://127.0.0.1:8080";
 const APP_KEY: &str = "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 const TOTP_SECRET: &str = "JBSWY3DPEHPK3PXP";

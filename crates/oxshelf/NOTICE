@@ -1,1 +1,47 @@
-../../NOTICE
+github.com/BookStackApp/BookStack
+BookStack v26.09.3 (bf680915b6dbaf93eee5234ec72dc33bc5abafbf)
+
+The MIT License (MIT)
+
+Copyright (c) 2015-2026, Dan Brown and the BookStack project contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+BookStack frontend assets and inline icons
+-----------------------------------------
+Paths in this section are relative to the oxshelf crate (crates/oxshelf in
+the source repository).
+The copies in public/dist were reproduced from the pinned BookStack source
+using its unmodified npm production build. The JavaScript bundle dependencies
+and their license texts are in resources/licenses/bookstack-dist-js.txt.
+BookStack's adapted Lexical code is MIT-licensed, copyright Meta Platforms,
+Inc. and affiliates (resources/licenses/lexical.txt). The Sass reset by Eric
+Meyer is public domain.
+
+The legacy TinyMCE bundle is copied unmodified from the pinned BookStack
+source. Its license is in public/libs/tinymce/license.txt.
+
+BookStack uses Google Material Icons (copyright 2020 Google LLC), distributed
+under the Apache License, Version 2.0 (resources/licenses/material-icons.txt).
+
+Additional license texts shipped with the oxshelf crate:
+
+- Apache-2.0 (Google Material Icons and idb-keyval): LICENSES/Apache-2.0.txt
+- BSD-2-Clause (entities): LICENSES/BSD-2-Clause.txt
+- ISC (markdown-it-task-lists): LICENSES/ISC.txt

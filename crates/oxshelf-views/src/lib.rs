@@ -290,7 +290,7 @@ pub fn validate_theme_registry(root: &Path, theme: &Path, modules: &[PathBuf]) -
 /// A reusable renderer for BookStack layouts, partials and pages.
 ///
 /// ```no_run
-/// let engine = oxshelf_views::ViewEngine::new(".", None)?;
+/// let engine = oxshelf_views::ViewEngine::new("crates/oxshelf", None)?;
 /// assert!(engine.compile_all()? > 0);
 /// # Ok::<(), oxshelf_views::ViewError>(())
 /// ```
@@ -344,7 +344,7 @@ impl ViewEngine {
     /// read-only deployment tree to prevent concurrent changes between check and open.
     ///
     /// ```no_run
-    /// let engine = oxshelf_views::ViewEngine::new(".", Some(std::path::Path::new("themes/custom")))?;
+    /// let engine = oxshelf_views::ViewEngine::new("crates/oxshelf", Some(std::path::Path::new("themes/custom")))?;
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```
     pub fn new(root: impl AsRef<Path>, theme: Option<&Path>) -> Result<Self, ViewError> {
@@ -391,7 +391,7 @@ impl ViewEngine {
     /// Builds the renderer with a Rust-configured adjacent-include registry instead of a manifest.
     ///
     /// ```no_run
-    /// let views = oxshelf_views::ViewEngine::with_theme_views(".", None, &[], Default::default())?;
+    /// let views = oxshelf_views::ViewEngine::with_theme_views("crates/oxshelf", None, &[], Default::default())?;
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```
     pub fn with_theme_views(
@@ -519,7 +519,7 @@ impl ViewEngine {
     /// Values passed to raw HTML slots must be sanitized or otherwise trusted before rendering.
     ///
     /// ```no_run
-    /// # let engine = oxshelf_views::ViewEngine::new(".", None)?;
+    /// # let engine = oxshelf_views::ViewEngine::new("crates/oxshelf", None)?;
     /// let request = oxshelf_views::RenderRequestContext { csrf_token: "token".into(), ..Default::default() };
     /// let html = engine.render("errors.404", serde_json::json!({}), &request)?;
     /// assert!(html.contains("Page Not Found"));
@@ -628,7 +628,7 @@ impl ViewEngine {
     /// Reports every malformed file and rejects unresolved migration placeholders.
     ///
     /// ```no_run
-    /// # let engine = oxshelf_views::ViewEngine::new(".", None)?;
+    /// # let engine = oxshelf_views::ViewEngine::new("crates/oxshelf", None)?;
     /// println!("Compiled {} views", engine.compile_all()?);
     /// # Ok::<(), oxshelf_views::ViewError>(())
     /// ```

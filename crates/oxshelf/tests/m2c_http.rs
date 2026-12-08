@@ -33,7 +33,7 @@ use sqlx::AssertSqlSafe;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SESSION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const READER_SESSION: &str = "cccccccccccccccccccccccccccccccccccccccc";

@@ -235,7 +235,7 @@ fn licenses(app: &WebApp) -> Response {
     ] {
         let mut contents = String::new();
         let limit = 2 * 1024 * 1024;
-        let result = oxshelf_views::confined_file(&app.root, path)
+        let result = oxshelf_views::confined_file(app.services.assets.root(), path)
             .and_then(|file| file.take(limit + 1).read_to_string(&mut contents));
         match result {
             Ok(size) if size as u64 <= limit => {}
@@ -243,6 +243,13 @@ fn licenses(app: &WebApp) -> Response {
                 if path == "public/libs/tinymce/license.txt" && error.kind() == io::ErrorKind::NotFound =>
             {
                 continue;
+            }
+            // The crate's notices are compiled separately from the three asset trees.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && path == "LICENSE" => {
+                contents = include_str!("../../LICENSE").to_owned();
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && path == "NOTICE" => {
+                contents = include_str!("../../NOTICE").to_owned();
             }
             _ => return StatusCode::NOT_FOUND.into_response(),
         }

@@ -131,7 +131,9 @@ impl WebApp {
         let mcp_documents =
             laravel_rust_mcp_oauth::fetch::HttpDocuments::new().map_err(std::io::Error::other)?;
         let theme = m4c_themes::ActiveTheme::load(&config, root)?;
-        let views = ViewEngine::with_theme_modules(root, theme.root.as_deref(), &theme.module_roots)?;
+        let assets = services.assets.clone();
+        let views =
+            ViewEngine::with_theme_modules(assets.root(), theme.root.as_deref(), &theme.module_roots)?;
         let secure = config.url(&[]).is_ok_and(|url| url.scheme() == "https")
             || config
                 .get("SESSION_SECURE_COOKIE")
@@ -153,7 +155,7 @@ impl WebApp {
             wake: Default::default(),
             config: config.clone(),
             lang: oxshelf_lang::Catalogs::load_layered(
-                root.join("lang"),
+                assets.root().join("lang"),
                 theme.lang_roots().iter().map(PathBuf::as_path),
                 config.get("APP_LANG").unwrap_or("en"),
             )?,
@@ -177,7 +179,7 @@ impl WebApp {
             services,
             views,
             theme,
-            public: root.join("public"),
+            public: assets.root().join("public"),
             root: root.to_path_buf(),
             secure,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -347,7 +349,12 @@ pub fn web_router(state: WebApp) -> Router {
             }
         });
     }
-    state.manual_queue_router()
+    let status_path: Arc<str> = Arc::from(state.location("/status"));
+    state
+        .manual_queue_router()
+        .layer(axum::middleware::from_fn(move |request, next| {
+            crate::telemetry::trace_request(status_path.clone(), request, next)
+        }))
 }
 
 fn maybe_spawn_cache_gc(app: &Arc<WebApp>) {

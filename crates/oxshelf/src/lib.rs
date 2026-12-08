@@ -2,7 +2,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod assets;
 pub mod cli;
+mod telemetry;
+pub use assets::RuntimeAssets;
+pub use telemetry::init_telemetry;
 mod theme_migrate;
 mod web;
 pub use web::{WebApp, web_router};
@@ -17,7 +21,7 @@ use oxshelf_core::{
 use oxshelf_lang::Catalogs;
 use oxshelf_mail::{MailConfig, MailTransport};
 use std::path::Path;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 /// Package version compiled into this binary.
 ///
@@ -30,6 +34,8 @@ pub fn version() -> &'static str {
 
 /// Configured application services.
 pub struct Services {
+    /// Read-only runtime assets, shared with the web application.
+    pub assets: Arc<RuntimeAssets>,
     /// Loaded translations for the application and its active theme.
     pub translations: Catalogs,
     /// Configured application cache.
@@ -55,7 +61,8 @@ impl Services {
             return Err(ConfigError::Invalid("APP_THEME").into());
         }
         let theme_path = theme.map(|theme| root.join("themes").join(theme).join("lang"));
-        let translations = Catalogs::load(root.join("lang"), theme_path.as_deref(), locale)?;
+        let assets = RuntimeAssets::resolve(root)?;
+        let translations = Catalogs::load(assets.root().join("lang"), theme_path.as_deref(), locale)?;
         let cache: Box<dyn CacheStore> = match config.get("CACHE_DRIVER").unwrap_or("file") {
             "file" => Box::new(FileCache::new(root.join("storage/framework/cache/data"))),
             "array" => Box::new(MemoryCache::default()),
@@ -78,6 +85,7 @@ impl Services {
         ));
         let mail = MailConfig::from_env(|key| config.get(key)).and_then(|cfg| cfg.transport())?;
         Ok(Self {
+            assets,
             translations,
             cache,
             sessions,

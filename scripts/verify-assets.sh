@@ -11,6 +11,7 @@ if [ "$#" -gt 1 ] || [ -z "${1:-${BOOKSTACK_ROOT:-}}" ]; then
 fi
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 upstream=$(CDPATH='' cd -- "${1:-$BOOKSTACK_ROOT}" && pwd)
+assets="$root/crates/oxshelf"
 commit=bf680915b6dbaf93eee5234ec72dc33bc5abafbf
 reference=$(mktemp -d)
 trap 'rm -rf "$reference"' EXIT
@@ -26,7 +27,7 @@ for name in pinned checkout vendored; do
     case "$name" in
         pinned) tree="$reference/$tinymce" ;;
         checkout) tree="$upstream/$tinymce" ;;
-        vendored) tree="$root/$tinymce" ;;
+        vendored) tree="$assets/$tinymce" ;;
     esac
     (
         test ! -L "$tree"
@@ -44,7 +45,7 @@ for name in checkout vendored; do
 done
 while IFS= read -r file; do
     cmp "$reference/$tinymce/$file" "$upstream/$tinymce/$file"
-    cmp "$reference/$tinymce/$file" "$root/$tinymce/$file"
+    cmp "$reference/$tinymce/$file" "$assets/$tinymce/$file"
 done < "$reference/pinned.regular"
 
 (
@@ -56,9 +57,9 @@ done < "$reference/pinned.regular"
 # Sass and esbuild also build source maps. BookStack does not ship them in
 # the pinned tree, so only verify the release files we actually distribute.
 for file in app.js styles.css export-styles.css wysiwyg.js markdown.js code.js legacy-modes.js; do
-    cmp "$reference/public/dist/$file" "$root/public/dist/$file"
+    cmp "$reference/public/dist/$file" "$assets/public/dist/$file"
 done
 for file in book_default_cover.png icon.ico icon.png icon-32.png icon-64.png icon-128.png icon-180.png loading.gif loading_error.png logo.png user_avatar.png; do
-    cmp "$reference/public/$file" "$root/public/$file"
+    cmp "$reference/public/$file" "$assets/public/$file"
 done
 echo "BookStack v26.09.3 bundles, root images and all 62 TinyMCE files match byte for byte."

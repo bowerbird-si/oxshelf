@@ -16,7 +16,7 @@ pub use oxblade::translate::Number;
 ///
 /// ```
 /// use oxshelf_lang::{Catalogs, Translator};
-/// let catalogs = Catalogs::load("lang", None, "en")?;
+/// let catalogs = Catalogs::load("crates/oxshelf/lang", None, "en")?;
 /// assert_eq!(catalogs.translate("Hello :name", &[("name", "Sam")], None), "Hello Sam");
 /// # Ok::<(), oxblade::error::Error>(())
 /// ```
@@ -52,7 +52,7 @@ impl Catalogs {
     /// ```no_run
     /// use std::path::Path;
     /// let catalogs = oxshelf_lang::Catalogs::load_layered(
-    ///     "lang", [Path::new("themes/example/modules/one/lang"), Path::new("themes/example/lang")], "en",
+    ///     "crates/oxshelf/lang", [Path::new("themes/example/modules/one/lang"), Path::new("themes/example/lang")], "en",
     /// )?;
     /// # Ok::<(), oxblade::error::Error>(())
     /// ```

@@ -1,9 +1,9 @@
 [package]
 name = "oxshelf-mail"
-description = "Mail transport adapters for OxShelf. Community package, not affiliated with Laravel."
+description = "Rust port of github.com/BookStackApp/BookStack: Mail transport adapters for OxShelf. Community package, not affiliated with Laravel."
 documentation = "https://docs.rs/oxshelf-mail"
 readme = "README.md"
-keywords = ["oxshelf", "laravel"]
+keywords = ["oxshelf", "laravel", "bookstack", "bookstackapp"]
 categories = ["web-programming"]
 version.workspace = true
 edition.workspace = true

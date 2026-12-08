@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tower::ServiceExt;
 
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const APP: &str = "https://example.test/wiki";
 
 struct App {

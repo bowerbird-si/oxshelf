@@ -21,7 +21,7 @@ use std::{
 };
 use tower::ServiceExt;
 
-const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const APP: &str = "https://example.test/wiki";
 const CSRF: &str = "0123456789012345678901234567890123456789";
 

@@ -1,7 +1,7 @@
 # oxshelf
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/oxshelf/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/oxshelf/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/oxshelf/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2035%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/oxshelf/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/oxshelf/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/oxshelf/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2035%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT AND Apache-2.0 AND BSD-2-Clause AND ISC](https://img.shields.io/badge/licence-MIT%20AND%20Apache--2.0%20AND%20BSD--2--Clause%20AND%20ISC-blue?style=flat)](#status-and-licence)
 <!-- /kit:badges -->
 
 Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackApp/BookStack): self-hosted knowledge base and wiki built on Laravel for Rust.
@@ -79,7 +79,7 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/oxshe
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-460 tests · 35 PHP fixtures · 10 fuzz targets (counted by `kit readme`)
+474 tests · 35 PHP fixtures · 10 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -106,6 +106,17 @@ The database baseline and differential oracle come from [BookStack v26.09.3](htt
 
 ## Status and licence
 
+<!-- kit:licence -->
+Licence: `MIT AND Apache-2.0 AND BSD-2-Clause AND ISC`. The [MIT licence](LICENSE) covers the code.
+
+- `oxshelf`: `MIT AND Apache-2.0 AND BSD-2-Clause AND ISC`. See [NOTICE](https://github.com/bowerbird-si/oxshelf/blob/main/crates/oxshelf/NOTICE) and [LICENSES/](https://github.com/bowerbird-si/oxshelf/tree/main/crates/oxshelf/LICENSES/) for bundled data.
+- `oxshelf-cache`: `MIT`.
+- `oxshelf-core`: `MIT`.
+- `oxshelf-lang`: `MIT`.
+- `oxshelf-mail`: `MIT`.
+- `oxshelf-views`: `MIT`.
+<!-- /kit:licence -->
+
 Community package, not affiliated with Laravel.
 
-Maintenance status: active. MIT licensed, see [LICENSE](LICENSE).
+Maintenance status: active.

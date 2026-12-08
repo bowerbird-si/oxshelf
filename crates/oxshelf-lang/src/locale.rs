@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn pinned_catalog_set_and_rtl_locales() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxshelf/lang");
         assert_eq!(LocaleManager::locale_map().len(), 53);
         for (app, iso) in LocaleManager::locale_map() {
             assert!(root.join(app).join("editor.json").is_file(), "{app}");

@@ -198,7 +198,10 @@ impl<'a> Args<'a> {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn help(mut out: impl Write) -> io::Result<()> {
-    writeln!(out, "Usage: oxshelf <command> [options]\n\nCommands:")?;
+    writeln!(
+        out,
+        "Usage: oxshelf <command> [options]\n\nOptions:\n  --version, -V   Print the version\n  --healthcheck   Probe the local server's /status endpoint\n\nCommands:"
+    )?;
     for (name, syntax, ..) in COMMANDS {
         writeln!(out, "  {name} {syntax}")?;
     }

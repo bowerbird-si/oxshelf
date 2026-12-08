@@ -200,7 +200,7 @@ pub(super) async fn generate(
     let doc = formatter.load(key, format).await?;
     let bytes = match format {
         ExportFormat::Html | ExportFormat::Pdf => {
-            let pdf = PdfGenerator::new(&formatter, &app.root);
+            let pdf = PdfGenerator::new(&formatter, &app.root).with_asset_root(app.services.assets.root());
             let (view, mut data) = formatter.view(&doc).await?;
             let context = export_context(app, actor, ctx).await?;
             data["format"] = json!(format.extension());

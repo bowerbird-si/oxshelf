@@ -10,7 +10,7 @@ use std::{
 /// SVG registry over trusted BookStack and optional theme directories.
 ///
 /// ```no_run
-/// let icons = oxshelf_views::IconRegistry::new("resources/icons", None)?;
+/// let icons = oxshelf_views::IconRegistry::new("crates/oxshelf/resources/icons", None)?;
 /// assert!(icons.render("auth/google", Default::default())?.contains("<svg"));
 /// # Ok::<(), oxblade_icons::Error>(())
 /// ```
@@ -21,7 +21,7 @@ impl IconRegistry {
     /// Registers the base icon folder and an optional theme override folder.
     ///
     /// ```
-    /// let icons = oxshelf_views::IconRegistry::new("resources/icons", None)?;
+    /// let icons = oxshelf_views::IconRegistry::new("crates/oxshelf/resources/icons", None)?;
     /// assert!(icons.render("../icon", Default::default()).is_err());
     /// # Ok::<(), oxblade_icons::Error>(())
     /// ```
@@ -64,7 +64,7 @@ impl IconRegistry {
     /// Renders the named icon with the BookStack defaults and optional extra attributes.
     ///
     /// ```no_run
-    /// # let icons = oxshelf_views::IconRegistry::new("resources/icons", None)?;
+    /// # let icons = oxshelf_views::IconRegistry::new("crates/oxshelf/resources/icons", None)?;
     /// let html = icons.render("page", oxblade_icons::Attributes::new().set("class", "text-page"))?;
     /// assert!(html.contains("text-page"));
     /// # Ok::<(), oxblade_icons::Error>(())

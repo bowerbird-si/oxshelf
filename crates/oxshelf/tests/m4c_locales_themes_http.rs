@@ -24,7 +24,7 @@ use sqlx::AssertSqlSafe;
 use std::{fs, path::Path, time::Duration};
 use tower::ServiceExt;
 
-const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 const CSRF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MEMBER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const READER: &str = "dddddddddddddddddddddddddddddddddddddddd";

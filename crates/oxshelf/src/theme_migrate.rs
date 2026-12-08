@@ -79,7 +79,9 @@ pub fn scan(root: &Path, path: &Path) -> ThemePreflight {
             }
         },
         |modules| {
-            oxshelf_views::validate_theme_registry(root, path, modules).map_err(|error| error.to_string())
+            let assets = crate::RuntimeAssets::resolve(root).map_err(|error| error.to_string())?;
+            oxshelf_views::validate_theme_registry(assets.root(), path, modules)
+                .map_err(|error| error.to_string())
         },
     )
 }

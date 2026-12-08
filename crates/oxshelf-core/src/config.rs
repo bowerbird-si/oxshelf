@@ -13,6 +13,9 @@ use crate::schema::{InvalidPrefix, TablePrefix};
 #[path = "config_m5.rs"]
 mod m5;
 pub use m5::*;
+#[path = "config_otel.rs"]
+mod telemetry;
+pub use telemetry::{OtelConfig, OtelSampler};
 
 /// Errors in supported BookStack settings. Values are omitted from diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -152,7 +155,7 @@ pub const M5_SECRET_KEYS: [&str; 15] = [
     "DISCORD_APP_SECRET",
 ];
 
-/// Raw settings map that zeroizes [`M5_SECRET_KEYS`] values when dropped.
+/// Raw settings map that zeroizes authentication secrets and collector headers when dropped.
 struct ScrubSecrets(BTreeMap<String, String>);
 
 impl ScrubSecrets {
@@ -162,7 +165,10 @@ impl ScrubSecrets {
     }
 
     fn scrub(&mut self) {
-        for key in M5_SECRET_KEYS {
+        for key in M5_SECRET_KEYS
+            .into_iter()
+            .chain(["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"])
+        {
             if let Some(mut value) = self.0.remove(key) {
                 zeroize::Zeroize::zeroize(&mut value);
             }
@@ -237,6 +243,7 @@ pub struct OxShelfConfig {
     oidc: OidcConfig,
     social: SocialConfig,
     mcp: crate::mcp::McpConfig,
+    otel: OtelConfig,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -473,8 +480,9 @@ impl OxShelfConfig {
         let saml2 = Saml2Config::parse(get)?;
         let oidc = OidcConfig::parse(get)?;
         let social = SocialConfig::parse(get, &app_url)?;
+        let otel = OtelConfig::parse(get)?;
         let iframe_sources = iframe_sources(get("ALLOWED_IFRAME_SOURCES"));
-        // The typed, zeroizing wrappers above now own the only copies of the M5 secrets.
+        // The typed, zeroizing wrappers above now own the only copies of these secrets.
         let values = scrubbed.take_without_secrets();
         Ok(Self {
             allow_robots,
@@ -499,6 +507,7 @@ impl OxShelfConfig {
             oidc,
             social,
             mcp,
+            otel,
             iframe_sources,
             values,
             app_url,
@@ -722,6 +731,17 @@ impl OxShelfConfig {
     /// ```
     pub fn drawio(&self) -> Option<&Url> {
         self.drawio.as_ref()
+    }
+
+    /// Returns the validated OpenTelemetry trace configuration.
+    ///
+    /// ```
+    /// let config = oxshelf_core::config::OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
+    /// assert!(config.otel().endpoint.is_none());
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn otel(&self) -> &OtelConfig {
+        &self.otel
     }
 
     /// Reads a BookStack dotenv file with process environment overrides.

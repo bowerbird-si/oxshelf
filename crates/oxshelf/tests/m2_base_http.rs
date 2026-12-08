@@ -200,7 +200,11 @@ async fn mounted_tinymce_assets_match_the_vendored_bundle() -> Result {
         );
         assert_eq!(
             to_bytes(response.into_body(), 2 * MIB).await?.as_ref(),
-            std::fs::read(Path::new(ROOT).join("public/libs/tinymce").join(name))?,
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("public/libs/tinymce")
+                    .join(name)
+            )?,
         );
     }
     for path in [

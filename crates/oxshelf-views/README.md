@@ -32,6 +32,6 @@ files and may override views, icons and catalogs.
   administrator content, and flash/old input is rendered as escaped text.
 - The production bundles are byte-identical to BookStack v26.09.3. Rebuild and
   compare them with `scripts/verify-assets.sh /path/to/bookstack-checkout`.
-  Licenses for the upstream `/licenses` URL are in `resources/licenses`.
+  Licenses for the upstream `/licenses` URL are in `../oxshelf/resources/licenses`.
   Serve that route in the application and use the bundled Lexical editor or
-  Markdown. The legacy TinyMCE distribution is intentionally not shipped.
+  Markdown. The application also ships the upstream legacy TinyMCE distribution.

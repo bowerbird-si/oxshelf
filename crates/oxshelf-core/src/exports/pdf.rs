@@ -49,12 +49,29 @@ pub enum PdfExportError {
 pub struct PdfGenerator<'a> {
     formatter: &'a ExportFormatter<'a>,
     root: &'a Path,
+    asset_root: &'a Path,
 }
 
 impl<'a> PdfGenerator<'a> {
     /// Uses the project root for deployment assets, fonts and the wkhtmltopdf override.
     pub fn new(formatter: &'a ExportFormatter<'a>, root: &'a Path) -> Self {
-        Self { formatter, root }
+        Self {
+            formatter,
+            root,
+            asset_root: root,
+        }
+    }
+
+    /// Reads static `public/` assets from a separate root, leaving fonts and operator tools in the data directory.
+    ///
+    /// ```
+    /// # fn example<'a>(pdf: oxshelf_core::exports::PdfGenerator<'a>, assets: &'a std::path::Path) {
+    /// let pdf = pdf.with_asset_root(assets);
+    /// # }
+    /// ```
+    pub fn with_asset_root(mut self, root: &'a Path) -> Self {
+        self.asset_root = root;
+        self
     }
 
     /// The active BookStack engine key used by the export layout.
@@ -128,7 +145,7 @@ impl<'a> PdfGenerator<'a> {
     async fn prepare(&self, html: &str, inline: bool) -> Result<assets::Prepared, PdfExportError> {
         tokio::time::timeout(
             Duration::from_secs(15),
-            assets::prepare(html, self.formatter, self.root, inline),
+            assets::prepare(html, self.formatter, self.asset_root, inline),
         )
         .await
         .map_err(|_| PdfExportError::Timeout)?

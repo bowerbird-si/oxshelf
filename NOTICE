@@ -25,6 +25,8 @@ SOFTWARE.
 
 BookStack frontend assets and inline icons
 -----------------------------------------
+Paths in this section are relative to the oxshelf crate (crates/oxshelf in
+the source repository).
 The copies in public/dist were reproduced from the pinned BookStack source
 using its unmodified npm production build. The JavaScript bundle dependencies
 and their license texts are in resources/licenses/bookstack-dist-js.txt.
@@ -37,3 +39,9 @@ source. Its license is in public/libs/tinymce/license.txt.
 
 BookStack uses Google Material Icons (copyright 2020 Google LLC), distributed
 under the Apache License, Version 2.0 (resources/licenses/material-icons.txt).
+
+Additional license texts shipped with the oxshelf crate:
+
+- Apache-2.0 (Google Material Icons and idb-keyval): LICENSES/Apache-2.0.txt
+- BSD-2-Clause (entities): LICENSES/BSD-2-Clause.txt
+- ISC (markdown-it-task-lists): LICENSES/ISC.txt

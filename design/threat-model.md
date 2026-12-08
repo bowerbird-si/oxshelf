@@ -417,7 +417,7 @@ This document describes the security boundaries, threats, and mitigations for `o
   - HTTP request tracing spans recording raw query strings, `Cookie` / `Authorization` headers, or request bodies would exfiltrate session tokens, API keys, password reset tokens, or OAuth authorization codes into external trace collectors.
   - A `--healthcheck` command accepting arbitrary `OXSHELF_LISTEN` targets could be tricked into probing non-local hosts.
 - **Mitigation:**
-  - OxShelf's HTTP tracing middleware records only `http.request.method`, `url.path` (without query strings), and `http.response.status_code`, omits `/status` liveness probes, and never records headers, cookies, query values, or bodies.
+  - OxShelf's HTTP tracing middleware records only `http.request.method`, `url.path` (without query strings), and `http.response.status_code`, omits `/status` liveness probes, redacts the credential segments of reset, invitation, confirmation, and OAuth approval URLs, and never records headers, cookies, query values, or bodies.
   - `--healthcheck` resolves `OXSHELF_LISTEN` strictly to a loopback socket address (rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`, and rejecting any non-loopback address), disables redirects, and enforces a bounded 3-second timeout.
 
 ## 4. Residual risks and non-goals (M8 / v1 release scope)

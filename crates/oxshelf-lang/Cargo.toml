@@ -1,9 +1,9 @@
 [package]
 name = "oxshelf-lang"
-description = "JSON catalogs and locale fallback for OxShelf. Community package, not affiliated with Laravel."
+description = "Rust port of github.com/BookStackApp/BookStack: JSON catalogs and locale fallback for OxShelf. Community package, not affiliated with Laravel."
 documentation = "https://docs.rs/oxshelf-lang"
 readme = "README.md"
-keywords = ["oxshelf", "laravel"]
+keywords = ["oxshelf", "laravel", "bookstack", "bookstackapp"]
 categories = ["web-programming"]
 version.workspace = true
 edition.workspace = true

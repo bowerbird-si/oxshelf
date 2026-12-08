@@ -25,9 +25,9 @@ To ship OxShelf v1 (`v0.1.0`) as a standalone application across `cargo install 
 
 2. **Self-contained single-binary runtime asset bundle (`crates/oxshelf`):**
    - Move `lang/`, `resources/`, and `public/` into `crates/oxshelf/` so `cargo package -p oxshelf` includes all plain-text auditable runtime assets directly in `oxshelf-0.1.0.crate` (~3.1 MiB, well within crates.io's 10 MiB limit) without committing binary archives to Git.
-   - Compile a deterministic gzipped tar archive of `lang/`, `resources/`, and `public/` in `crates/oxshelf/build.rs` (pure Rust `flate2`, sorted paths, zero mtime/uid/gid, `#![forbid(unsafe_code)]`) into `$OUT_DIR/runtime-assets.tar.gz` and embed it with `include_bytes!`.
+   - Compile a deterministic gzipped binary archive of `lang/`, `resources/`, and `public/` in `crates/oxshelf/build.rs` (pure Rust `flate2`, sorted paths, zero mtime and fixed OS marker, `#![forbid(unsafe_code)]`) into `$OUT_DIR/runtime-assets.bin.gz` and embed it with `include_bytes!`.
    - Introduce `oxshelf::RuntimeAssets`:
-     - When `data_dir` already contains `resources/views`, `resources/icons`, `lang`, and `public`, read directly from `data_dir` (zero extraction overhead in checkouts and tests).
+     - When `data_dir` already contains `resources/views`, `resources/icons`, `lang`, and `public/dist`, read directly from `data_dir` (zero extraction overhead in checkouts and tests).
      - Otherwise, extract the compiled-in archive once at startup into a process-private `0700` temporary directory (verifying relative paths, no `..`, regular files only, entry count and uncompressed size caps) and keep the guard alive for the lifetime of `Services` / `WebApp`.
      - Keep all operator-owned state (`.env`, `storage/`, `public/uploads/`, `themes/`) under `data_dir` (`OXSHELF_DATA_DIR` or `.`), cleanly separated from read-only built-in assets.
    - Declare `license = "MIT AND Apache-2.0 AND BSD-2-Clause AND ISC"` on `crates/oxshelf`, shipping regular `crates/oxshelf/LICENSES/{Apache-2.0,BSD-2-Clause,ISC}.txt` and `crates/oxshelf/NOTICE` while keeping library crates (`oxshelf-core`, `oxshelf-views`, `oxshelf-lang`, `oxshelf-cache`, `oxshelf-mail`) as `MIT`.

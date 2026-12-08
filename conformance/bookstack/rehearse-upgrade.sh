@@ -128,7 +128,7 @@ mkdir -p "$work/app/storage/uploads/images" \
   "$work/app/storage/framework/views" \
   "$work/app/storage/logs" \
   "$work/php-cache"
-cp -a "$root/lang" "$root/resources" "$root/public" "$root/LICENSE" "$root/NOTICE" "$work/app/"
+# The installed binary supplies the built-in assets. Only deployment state lives here.
 
 app_key="base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 app_url="http://127.0.0.1:$app_port"

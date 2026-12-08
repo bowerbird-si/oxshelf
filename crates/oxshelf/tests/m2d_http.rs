@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use tower::ServiceExt;
 
-const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ADMIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const EDITOR: &str = "cccccccccccccccccccccccccccccccccccccccc";
