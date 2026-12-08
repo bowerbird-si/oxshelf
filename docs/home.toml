@@ -1,0 +1,67 @@
+# The package's home page on oss.bowerbird.si (the docs site reads it at a pinned commit).
+# The docs overview is docs/index.md. Keep every claim and example in step with the README.
+
+tagline = "A self-hosted knowledge base and wiki compatible with BookStack v26.09.3."
+lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust. It opens existing MySQL 8.0+ or MariaDB 10.6+ BookStack databases, embeds all frontend assets, templates, icons, and 53 locales in a single executable, and adds an OAuth 2.1 MCP server and OpenTelemetry tracing."
+install = "cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf"
+
+[[feature]]
+title = "Keep existing BookStack data"
+text = "Opens existing BookStack v26.09.3 MySQL 8.0+ and MariaDB 10.6+ databases with DB_TABLE_PREFIX, composite entity keys, $2y$ bcrypt passwords, and one-way legacy MFA migration."
+
+[[feature]]
+title = "Wiki editors, search, and media"
+text = "Ships Lexical WYSIWYG, legacy TinyMCE, CodeMirror 6 Markdown, draw.io, search_terms indexing, page includes, cross-link references, comments with @mentions, tags, sort rules, and all four storage modes."
+
+[[feature]]
+title = "REST API, exports, themes, and 53 locales"
+text = "Provides BookStack REST API routes, /api/docs, audit logging, DNS-pinned webhooks, queued notifications, HTML/PDF/Markdown/plaintext/ZIP exports, ZIP import, visual themes, ViewBlocks, and 53 locales."
+
+[[feature]]
+title = "Enterprise MFA and SSO"
+text = "Supports TOTP and backup-code MFA with role enforcement, OIDC, all 10 Socialite drivers, encrypted StartTLS/LDAPS LDAP, SAML 2.0, and GroupSyncService role mapping through one login gate."
+
+[[feature]]
+title = "Built-in OAuth 2.1 MCP server"
+text = "Exposes /mcp with a dedicated access-mcp permission, read-only default scopes, opt-in mcp:write and mcp:delete, optimistic revision_count conflict checks, and immutable client attribution."
+
+[[feature]]
+title = "Single binary and OpenTelemetry"
+text = "Embeds views, icons, locales, and JS/CSS bundles in one executable, ships all 16 bookstack:* commands plus oxshelf:migrate-from-bookstack, and exports OTLP/HTTP traces when configured."
+
+[[example]]
+title = "Boot a local wiki from source"
+text = "Clone the repository, configure a local .env for MySQL 8.0+ or MariaDB 10.6+, initialize the schema, create an administrator, and start the HTTP server."
+lang = "sh"
+code = """
+git clone https://github.com/bowerbird-si/oxshelf.git
+cd oxshelf
+cargo run --locked -p oxshelf -- migrate
+cargo run --locked -p oxshelf -- bookstack:create-admin
+cargo run --locked -p oxshelf -- serve
+"""
+
+[[example]]
+title = "Audit an existing BookStack database"
+text = "Run a read-only dry run to verify database version, collations, migration ledger, APP_KEY MFA decryption, access-mcp seeding, and active theme preflight before cutover."
+lang = "sh"
+code = """
+oxshelf oxshelf:migrate-from-bookstack --dry-run --json
+oxshelf theme-migrate --preflight
+"""
+
+[[example]]
+title = "Build mounted URLs in Rust"
+text = "Parse BookStack-compatible settings and build a mount-confined status URL without opening a database connection (crates/oxshelf/examples/quickstart.rs)."
+lang = "rust"
+code = """
+//! Configures OxShelf and shows the health URL without opening a DB connection.
+
+use oxshelf_core::config::OxShelfConfig;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = OxShelfConfig::from_pairs([("APP_URL", "https://wiki.example.test/kb")])?;
+    println!("OxShelf {} at {}", oxshelf::version(), config.url(&["status"])?);
+    Ok(())
+}
+"""
