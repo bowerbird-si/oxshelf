@@ -178,15 +178,9 @@ fn merged_registry_rejects_duplicate_ids_and_missing_templates() -> Result {
         );
     }
     let deployment = tempfile::tempdir()?;
-    let built_in = deployment.path().join("resources/views/common");
-    fs::create_dir_all(&built_in)?;
-    for dir in ["resources/icons", "lang", "public/dist"] {
-        fs::create_dir_all(deployment.path().join(dir))?;
-    }
-    fs::write(built_in.join("fallback.blade.html"), "Built-in fallback")?;
     fs::write(
         theme.join("oxshelf-theme.json"),
-        manifest("second", "common.fallback").to_string(),
+        manifest("second", "common.sort").to_string(),
     )?;
     let output = command()
         .current_dir(deployment.path())
