@@ -1558,10 +1558,11 @@ async fn tag_activity_and_attribution_commit_together_and_database_failure_is_50
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].1.as_deref(), Some(client.as_str()));
 
-        let trigger = f.table("fail_tag_attr");
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE TRIGGER {trigger} BEFORE INSERT ON {attributions} FOR EACH ROW
-             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected attribution write failure'"
+        // Block further attribution inserts after the committed baseline row using DDL supported
+        // on both MariaDB 10.6 and MySQL 8.4 over the non-prepared SQL protocol.
+        let baseline_activity_id = committed[0].0;
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE {attributions} ADD CHECK (activity_id <= {baseline_activity_id})"
         )))
         .execute(&f.pool)
         .await?;
