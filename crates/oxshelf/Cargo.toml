@@ -31,6 +31,7 @@ subtle = "2"
 url.workspace = true
 time = { workspace = true, features = ["formatting"] }
 unicode-normalization = "0.1"
+unicode-width = "0.2"
 laravel-rust.workspace = true
 laravel-rust-mcp-oauth.workspace = true
 laravel-rust-format-core = { version = "0.1.7", features = ["carbon-locale-all"] }
@@ -48,6 +49,9 @@ oxshelf-views = { path = "../oxshelf-views", version = "0.1.0" }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tempfile.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["termios"] }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["form", "json"] }

@@ -1,7 +1,8 @@
 use super::{Args, Console, Context, Result, invalid};
 use oxshelf_core::schema;
+use serde_json::Value;
 use sqlx::AssertSqlSafe;
-use std::{fmt::Write as _, io::Write};
+use std::io::Write;
 use url::Url;
 
 pub(super) async fn clear(
@@ -34,7 +35,6 @@ const URL_COLUMNS: &[(&str, &[&str])] = &[
     ("entity_container_data", &["description_html"]),
     ("page_revisions", &["html", "text", "markdown"]),
     ("images", &["url"]),
-    ("settings", &["value"]),
     ("comments", &["html"]),
 ];
 
@@ -44,7 +44,9 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
     };
     for value in [old, new] {
         if !(value.starts_with("https://") || value.starts_with("http://"))
-            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+            || value
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
             || Url::parse(value).is_err()
         {
             return Err(invalid(
@@ -74,23 +76,12 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
             changes.push((name, col, changed));
         }
     }
-    let table = ctx.table("settings");
-    let old_json = php_json_fragment(old)?;
-    let new_json = php_json_fragment(new)?;
-    let changed = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {table} SET value=REPLACE(value, ?, ?) WHERE LOCATE(CAST(? AS BINARY), CAST(value AS BINARY)) > 0"
-    )))
-    .bind(&old_json)
-    .bind(new_json)
-    .bind(&old_json)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let changed = update_settings(ctx, &mut tx, old, new).await?;
     tx.commit().await?;
     for (table, col, count) in changes {
         writeln!(console.out, "Updated {count} row(s) in {table}.{col}.")?;
     }
-    writeln!(console.out, "Updated {changed} JSON-escaped setting(s).")?;
+    writeln!(console.out, "Updated {changed} setting(s).")?;
     if ctx.config.url(&[])?.as_str().trim_end_matches('/') != new.trim_end_matches('/') {
         writeln!(
             console.err,
@@ -100,22 +91,79 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
     Ok(0)
 }
 
-fn php_json_fragment(value: &str) -> Result<String> {
-    let encoded = serde_json::to_string(value)?;
-    let mut output = String::new();
-    for unit in encoded
-        .strip_prefix('"')
-        .and_then(|body| body.strip_suffix('"'))
-        .unwrap_or_default()
-        .encode_utf16()
-    {
-        match unit {
-            47 => output.push_str("\\/"),
-            0..=127 => output.push(char::from(unit as u8)),
-            _ => write!(output, "\\u{unit:04x}")?,
+async fn update_settings(
+    ctx: &Context<'_>,
+    tx: &mut sqlx::MySqlConnection,
+    old: &str,
+    new: &str,
+) -> Result<u64> {
+    let table = ctx.table("settings");
+    let select = format!(
+        "SELECT setting_key, value, type FROM {table}
+         WHERE (? IS NULL OR setting_key > ?) ORDER BY setting_key LIMIT 100 FOR UPDATE"
+    );
+    let update_json = format!("UPDATE {table} SET value=? WHERE setting_key=?");
+    let update_plain = format!("UPDATE {table} SET value=REPLACE(value, ?, ?) WHERE setting_key=?");
+    let mut last = None::<String>;
+    let mut changed = 0;
+    loop {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(AssertSqlSafe(select.as_str()))
+            .bind(last.as_deref())
+            .bind(last.as_deref())
+            .fetch_all(&mut *tx)
+            .await?;
+        if rows.is_empty() {
+            return Ok(changed);
+        }
+        for (key, value, kind) in rows {
+            match serde_json::from_str::<Value>(&value) {
+                Ok(mut json) => {
+                    if replace_json_strings(&mut json, old, new) {
+                        changed += sqlx::query(AssertSqlSafe(update_json.as_str()))
+                            .bind(serde_json::to_string(&json)?)
+                            .bind(&key)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected();
+                    }
+                }
+                Err(_) if kind == "array" => {
+                    return Err(invalid("invalid JSON in an array setting; no URLs were updated"));
+                }
+                Err(_) if value.contains(old) => {
+                    changed += sqlx::query(AssertSqlSafe(update_plain.as_str()))
+                        .bind(old)
+                        .bind(new)
+                        .bind(&key)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                }
+                Err(_) => {}
+            }
+            last = Some(key);
         }
     }
-    Ok(output)
+}
+
+fn replace_json_strings(value: &mut Value, old: &str, new: &str) -> bool {
+    match value {
+        Value::String(value) if old != new && value.contains(old) => {
+            *value = value.replace(old, new);
+            true
+        }
+        Value::Array(values) => replace_json_children(values.iter_mut(), old, new),
+        Value::Object(values) => replace_json_children(values.values_mut(), old, new),
+        _ => false,
+    }
+}
+
+fn replace_json_children<'a>(values: impl Iterator<Item = &'a mut Value>, old: &str, new: &str) -> bool {
+    let mut changed = false;
+    for value in values {
+        changed |= replace_json_strings(value, old, new);
+    }
+    changed
 }
 
 fn quote(s: &str) -> String {

@@ -25,6 +25,9 @@ struct BaselineAudit {
     migration_count: usize,
     ledger_matches: bool,
     binary_collation: bool,
+    version: String,
+    required_mcp_collation: Option<&'static str>,
+    mcp_collation_available: bool,
 }
 
 impl BaselineAudit {
@@ -32,6 +35,8 @@ impl BaselineAudit {
         self.baseline_table_count == schema::table_names().count()
             && self.ledger_matches
             && self.binary_collation
+            && self.required_mcp_collation.is_some()
+            && self.mcp_collation_available
     }
 }
 
@@ -62,13 +67,28 @@ async fn baseline(ctx: &Context<'_>) -> Result<BaselineAudit> {
     .fetch_optional(ctx.pool)
     .await?
     .flatten();
+    let (version, required_mcp_collation, mcp_collation_available) =
+        schema::check_oauth_database(&mut *ctx.pool.acquire().await?).await?;
     Ok(BaselineAudit {
         tables,
         baseline_table_count,
         migration_count,
         ledger_matches,
         binary_collation: collation.as_deref() == Some("utf8mb4_bin"),
+        version,
+        required_mcp_collation,
+        mcp_collation_available,
     })
+}
+
+async fn apply_baseline(ctx: &Context<'_>, baseline: &BaselineAudit) -> Result<()> {
+    if !baseline.compatible() {
+        return Err(invalid(
+            "BookStack baseline does not match: verify engine version (MySQL 8.0+ or MariaDB 10.6+), MCP binary collation, table prefix, migration ledger and users.external_auth_id collation",
+        ));
+    }
+    schema::migrate_oxshelf(ctx.pool, ctx.config.table_prefix()).await?;
+    Ok(())
 }
 
 async fn mfa_audit(ctx: &Context<'_>, present: bool) -> Result<MfaAudit> {
@@ -130,7 +150,7 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
     }
     let prefix = ctx.config.table_prefix().as_str();
     let baseline = baseline(ctx).await?;
-    let version: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(ctx.pool).await?;
+    let version = &baseline.version;
     let mfa_report = mfa_audit(ctx, baseline.tables.contains(&format!("{prefix}mfa_values"))).await?;
     if mfa_report.unreadable_rows > 0 {
         writeln!(
@@ -149,12 +169,7 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
         .map(|path| crate::theme_migrate::scan(ctx.root, path));
 
     if apply {
-        if !baseline.compatible() {
-            return Err(invalid(
-                "BookStack baseline does not match: verify table prefix, migration ledger and users.external_auth_id collation",
-            ));
-        }
-        schema::migrate_oxshelf(ctx.pool, ctx.config.table_prefix()).await?;
+        apply_baseline(ctx, &baseline).await?;
         if args.has("rebuild-indexes") {
             for index in ["permissions", "references", "search"] {
                 rebuild(ctx, index, console.err).await?;
@@ -228,6 +243,8 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
             "expected_table_count": schema::table_names().count(), "migration_count": baseline.migration_count,
             "expected_migration_count": schema::migration_names().count(), "ledger_matches": baseline.ledger_matches,
             "external_auth_id_utf8mb4_bin": baseline.binary_collation,
+            "required_mcp_collation": baseline.required_mcp_collation,
+            "mcp_collation_available": baseline.mcp_collation_available,
         },
         "mfa_values": mfa_report,
         "oxshelf_migrations": { "ledger_present": present, "applied": applied, "pending": pending, "access_mcp_seed_roles": eligible },
@@ -255,6 +272,11 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
             schema::migration_names().count(),
             baseline.ledger_matches,
             baseline.binary_collation
+        )?;
+        writeln!(
+            console.out,
+            "Required MCP collation: {:?}. Available: {}.",
+            baseline.required_mcp_collation, baseline.mcp_collation_available
         )?;
         writeln!(
             console.out,
@@ -287,4 +309,76 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+#[path = "../../../oxshelf-core/tests/common/mod.rs"]
+mod live_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxshelf_core::config::OxShelfConfig;
+
+    #[tokio::test]
+    async fn incompatible_engine_or_collation_never_writes_permission_rows_or_ledger() -> Result<()> {
+        live_fixture::live(|f| async move {
+            let root = tempfile::tempdir()?;
+            let users = f.table("users");
+            let prefix = users.trim_matches('`').trim_end_matches("users");
+            let config = OxShelfConfig::from_pairs([
+                ("DB_TABLE_PREFIX", prefix),
+                ("APP_URL", "https://wiki.example.test"),
+            ])?;
+            let ctx = Context {
+                config: &config,
+                root: root.path(),
+                pool: &f.pool,
+                repo: f.repo.clone(),
+            };
+            let permissions = f.table("role_permissions");
+            let pivot = f.table("permission_role");
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT IGNORE INTO {pivot} (role_id,permission_id)
+                 SELECT 1,id FROM {permissions} WHERE name='access-api'"
+            )))
+            .execute(&f.pool)
+            .await?;
+            let snapshot = || async {
+                let rows = sqlx::query_as::<_, (u32, String)>(AssertSqlSafe(format!(
+                    "SELECT id,name FROM {permissions} ORDER BY id"
+                )))
+                .fetch_all(&f.pool)
+                .await?;
+                let grants = sqlx::query_as::<_, (u32, u32)>(AssertSqlSafe(format!(
+                    "SELECT role_id,permission_id FROM {pivot} ORDER BY role_id,permission_id"
+                )))
+                .fetch_all(&f.pool)
+                .await?;
+                let ledger: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables
+                     WHERE table_schema=DATABASE() AND table_name=?)",
+                )
+                .bind(format!("{prefix}oxshelf_migrations"))
+                .fetch_one(&f.pool)
+                .await?;
+                Ok::<_, sqlx::Error>((rows, grants, ledger))
+            };
+            let before = snapshot().await?;
+            assert!(!before.2);
+            for missing_collation in [false, true] {
+                let mut audit = baseline(&ctx).await?;
+                assert!(audit.compatible());
+                audit.mcp_collation_available = !missing_collation;
+                if !missing_collation {
+                    audit.version = "10.5.29-MariaDB".into();
+                    audit.required_mcp_collation = None;
+                }
+                assert!(apply_baseline(&ctx, &audit).await.is_err());
+                assert_eq!(snapshot().await?, before);
+            }
+            Ok(())
+        })
+        .await
+    }
 }

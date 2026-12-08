@@ -132,11 +132,22 @@ async fn metadata_is_mount_aware_escaped_and_stateless() -> Result {
         let unchanged = br#"{"csrf":"fixture","user_id":null}"#;
         sessions.write(&id, unchanged)?;
 
-        for (mount, url) in [
-            ("", "https://wiki.example.test"),
-            ("/wiki", "https://wiki.example.test/wiki"),
+        for (mount, url, dark) in [
+            ("", "https://wiki.example.test", false),
+            ("/wiki", "https://wiki.example.test/wiki", true),
         ] {
-            let router = router(&f, config(&f, &[("APP_URL", url)])?, temp.path(), None)?;
+            let router = router(
+                &f,
+                config(
+                    &f,
+                    &[
+                        ("APP_URL", url),
+                        ("APP_DEFAULT_DARK_MODE", if dark { "true" } else { "false" }),
+                    ],
+                )?,
+                temp.path(),
+                None,
+            )?;
             let (code, h, body) = get_response(&router, &format!("{mount}/status")).await?;
             assert_eq!(code, StatusCode::OK);
             assert_eq!(h[header::CACHE_CONTROL], "no-store");
@@ -146,7 +157,7 @@ async fn metadata_is_mount_aware_escaped_and_stateless() -> Result {
                 json!({"database": true,"cache": true,"session": true})
             );
             settings.set("app-name", &json!("É<&>0123456789世界tag")).await?;
-            settings.set("app-dark-mode", &json!(true)).await?;
+            settings.set("app-dark-mode", &json!(!dark)).await?;
             settings.set("app-color-dark", &json!("#123456")).await?;
             settings
                 .set("app-icon-32", &json!("/uploads/test.png?a=1&b=2"))
@@ -157,8 +168,11 @@ async fn metadata_is_mount_aware_escaped_and_stateless() -> Result {
             let manifest: Value = serde_json::from_str(&body)?;
             assert_eq!(manifest["scope"], format!("{mount}/"));
             assert_eq!(manifest["start_url"], "./");
-            assert_eq!(manifest["background_color"], "#111111");
-            assert_eq!(manifest["theme_color"], "#123456");
+            assert_eq!(
+                manifest["background_color"],
+                if dark { "#111111" } else { "#F2F2F2" }
+            );
+            assert_eq!(manifest["theme_color"], if dark { "#123456" } else { "#206ea7" });
             assert_eq!(manifest["launch_handler"]["client_mode"], "focus-existing");
             assert_eq!(manifest["icons"].as_array().map(Vec::len), Some(6));
             assert_eq!(
@@ -172,7 +186,7 @@ async fn metadata_is_mount_aware_escaped_and_stateless() -> Result {
                 h[header::CONTENT_TYPE],
                 "application/opensearchdescription+xml; charset=utf-8"
             );
-            assert!(body.contains("<ShortName>É&lt;&amp;&gt;0123456789世界</ShortName>"));
+            assert!(body.contains("<ShortName>É&lt;&amp;&gt;0123456789世</ShortName>"));
             assert!(body.contains("<Description>Search É&lt;&amp;&gt;"));
             assert_eq!(body.matches("<Image ").count(), 5);
             assert!(body.contains("a=1&amp;b=2"));
@@ -205,6 +219,33 @@ async fn metadata_is_mount_aware_escaped_and_stateless() -> Result {
             serde_json::from_str::<Value>(&body)?,
             json!({"database": true,"cache": false,"session": false})
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn concurrent_status_requests_do_not_accumulate_file_cache_shards() -> Result {
+    live(|f| async move {
+        let temp = tempfile::tempdir()?;
+        let cache = temp.path().join("cache");
+        let sess = temp.path().join("sessions");
+        let router = router(&f, config(&f, &[])?, &sess, Some(&cache))?;
+        assert_eq!(get_response(&router, "/status").await?.0, StatusCode::OK);
+        let directories = || -> Result<Vec<_>> {
+            let mut paths = std::fs::read_dir(&cache)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()?;
+            paths.sort();
+            Ok(paths)
+        };
+        let initial = directories()?;
+        let results =
+            futures_util::future::try_join_all((0..64).map(|_| get_response(&router, "/status"))).await?;
+        assert!(results.iter().all(|(code, _, _)| *code == StatusCode::OK));
+        assert_eq!(directories()?, initial);
+        assert!(!cache.join("_bounded").exists());
+        assert!(initial.iter().all(|path| !path.is_dir()));
         Ok(())
     })
     .await
@@ -425,6 +466,184 @@ async fn create_admin_for_both_seeds_and_delete_only_non_admin_users() -> Result
 }
 
 #[tokio::test]
+async fn external_id_only_admins_can_establish_sessions_and_keep_passwords_private() -> Result {
+    live(|f| async move {
+        f.install_oxshelf().await?;
+        let config = config(&f, &[])?;
+        let temp = tempfile::tempdir()?;
+        for (extra, email, external) in [
+            (Some("--initial"), "initial-admin@example.test", "initial-sso"),
+            (None, "fresh-admin@example.test", "fresh-sso"),
+        ] {
+            let email_arg = format!("--email={email}");
+            let external_arg = format!("--external-auth-id={external}");
+            let mut args = vec![
+                "bookstack:create-admin",
+                &email_arg,
+                &external_arg,
+                "--name=External Admin",
+                "-n",
+            ];
+            args.extend(extra);
+            let (code, out, err) = command(&f, &config, temp.path(), &args, "").await?;
+            assert_eq!(code, 0);
+            assert_eq!(out, "Admin account configured.\n");
+            assert!(err.is_empty());
+            let (id, hash, external_id): (u32, String, String) = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT id,password,external_auth_id FROM {} WHERE email=?",
+                f.table("users")
+            )))
+            .bind(email)
+            .fetch_one(&f.pool)
+            .await?;
+            assert_eq!(id == 1, extra.is_some());
+            assert_eq!(external_id, external);
+            assert!(hash.starts_with("$2"));
+            let candidate = f.repo.session_candidate(id).await?;
+            assert!(candidate.is_some_and(|user| user.is_admin()));
+        }
+        let (code, output, _) = command(
+            &f,
+            &config,
+            temp.path(),
+            &[
+                "bookstack:create-admin",
+                "--email=generated-admin@example.test",
+                "--name=Generated Admin",
+                "--external-auth-id=generated-sso",
+                "--generate-password",
+                "-n",
+            ],
+            "",
+        )
+        .await?;
+        assert_eq!(code, 0);
+        assert_eq!(output.trim_end().len(), 32);
+        assert!(
+            f.repo
+                .verify_standard_credentials("generated-admin@example.test", output.trim_end())
+                .await?
+                .is_some()
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn create_admin_enforces_character_minimum_and_utf8_byte_maximum() -> Result {
+    live(|f| async move {
+        f.install_oxshelf().await?;
+        let config = config(&f, &[])?;
+        let root = tempfile::tempdir()?;
+        for (index, password, valid) in [
+            ("seven", "界".repeat(7), false),
+            ("eight", "界".repeat(8), true),
+            ("at-max", format!("{}xy", "界".repeat(23)), true),
+            ("over-max", "界".repeat(24), false),
+        ] {
+            let email = format!("{index}@example.test");
+            let result = command(
+                &f,
+                &config,
+                root.path(),
+                &[
+                    "bookstack:create-admin",
+                    "--name=Multibyte Admin",
+                    &format!("--email={email}"),
+                    &format!("--password={password}"),
+                    "-n",
+                ],
+                "",
+            )
+            .await;
+            if valid {
+                assert_eq!(result?.0, 0);
+                assert!(
+                    f.repo
+                        .verify_standard_credentials(&email, &password)
+                        .await?
+                        .is_some()
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
+    live(|f| async move {
+        f.install_oxshelf().await?;
+        let root = tempfile::tempdir()?;
+        let config = config(&f, &[])?;
+        let url = url::Url::parse(&std::env::var("TEST_MYSQL_URL")?)?;
+        let user = urlencoding_component(url.username())?;
+        let password = urlencoding_component(url.password().unwrap_or_default())?;
+        let database = urlencoding_component(url.path().trim_start_matches('/'))?;
+        let port = url.port().unwrap_or(3306).to_string();
+        let typed = "terminal-passphrase-9!";
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(include_str!("support/admin_password_pty.py"))
+            .arg(env!("CARGO_BIN_EXE_oxshelf"))
+            .env("OXSHELF_PTY_PASSWORD", typed)
+            .env("DB_CONNECTION", "mysql")
+            .env_remove("DB_SOCKET")
+            .env(
+                "DB_HOST",
+                url.host_str()
+                    .ok_or_else(|| io::Error::other("no test DB host"))?,
+            )
+            .env("DB_PORT", port)
+            .env("DB_USERNAME", user)
+            .env("DB_PASSWORD", password)
+            .env("DB_DATABASE", database)
+            .env("DB_TABLE_PREFIX", config.table_prefix().as_str())
+            .env("BCRYPT_ROUNDS", "4")
+            .env("APP_URL", "https://wiki.example.test")
+            .current_dir(root.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "PTY test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output
+                .stdout
+                .windows(b"Admin account configured.".len())
+                .any(|line| line == b"Admin account configured.")
+        );
+        assert!(
+            !output
+                .stdout
+                .windows(typed.len())
+                .any(|line| line == typed.as_bytes())
+        );
+        assert!(
+            f.repo
+                .verify_standard_credentials("terminal@example.test", typed)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(unix)]
+fn urlencoding_component(encoded: &str) -> Result<String> {
+    Ok(percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()?
+        .into_owned())
+}
+
+#[tokio::test]
 async fn reset_mfa_bumps_epoch_revokes_grant_and_clears_session() -> Result {
     live(|f| async move {
         f.install_oxshelf().await?;
@@ -506,6 +725,20 @@ async fn url_updates_literal_html_markdown_and_json_and_emits_safe_encoding_sql(
         let settings = f.table("settings");
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {settings} (setting_key,value,type) VALUES ('url-audit',?,'array')")))
             .bind(r#"["https:\/\/old.example.test\/wiki"]"#).execute(&f.pool).await?;
+        for (key, value, kind) in [
+            ("php-url", r#"{"nested":["https:\/\/old.example.test\/wiki\/logo.png"]}"#, "array"),
+            ("rust-url", r#"{"nested":["https://old.example.test/wiki/logo.png"]}"#, "string"),
+            ("plain-url", "https://old.example.test/wiki/logo.png", "string"),
+        ] {
+            sqlx::query(AssertSqlSafe(format!("INSERT INTO {settings} (setting_key,value,type) VALUES (?,?,?)")))
+                .bind(key).bind(value).bind(kind).execute(&f.pool).await?;
+        }
+        for invalid in ["https://bad.example.test/\"url", "https://bad.example.test/\\url",
+            "https://bad.example.test/ url", "https://bad.example.test/\x1f", "https://bad.example.test/\x7f"] {
+            for (from, to) in [(old, invalid), (invalid, new)] {
+                assert!(command(&f, &config, dir.path(), &["bookstack:update-url", from, to, "-f"], "").await.is_err());
+            }
+        }
         let (code, _, warn) = command(&f, &config, dir.path(), &["bookstack:update-url", old, new, "-f"], "").await?;
         assert_eq!(code, 0);
         assert!(warn.contains("APP_URL differs"));
@@ -518,6 +751,15 @@ async fn url_updates_literal_html_markdown_and_json_and_emits_safe_encoding_sql(
         }
         let actual: String = sqlx::query_scalar(AssertSqlSafe(format!("SELECT value FROM {settings} WHERE setting_key='url-audit'"))).fetch_one(&f.pool).await?;
         assert_eq!(serde_json::from_str::<Value>(&actual)?, json!([new]));
+        for (key, is_json) in [("php-url", true), ("rust-url", true), ("plain-url", false)] {
+            let value: String = sqlx::query_scalar(AssertSqlSafe(format!("SELECT value FROM {settings} WHERE setting_key=?")))
+                .bind(key).fetch_one(&f.pool).await?;
+            if is_json {
+                assert_eq!(serde_json::from_str::<Value>(&value)?, json!({"nested":[format!("{new}/logo.png")]}));
+            } else {
+                assert_eq!(value, format!("{new}/logo.png"));
+            }
+        }
         let (code, ddl, _) = command(&f, &config, dir.path(), &["bookstack:db-utf8mb4", "--database=mysql"], "").await?;
         assert_eq!(code, 0);
         assert!(ddl.contains(&format!("ALTER TABLE {} CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\nALTER TABLE {} MODIFY COLUMN external_auth_id varchar(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", f.table("users"), f.table("users"))));
@@ -630,7 +872,7 @@ async fn sort_and_shelf_commands_follow_composite_entity_keys_and_rebuild_indexe
 }
 
 #[tokio::test]
-async fn cleanup_preserves_used_images_and_all_non_gallery_types() -> Result {
+async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avatars() -> Result {
     live(|f| async move {
         f.install_oxshelf().await?;
         let root = tempfile::tempdir()?;
@@ -645,19 +887,90 @@ async fn cleanup_preserves_used_images_and_all_non_gallery_types() -> Result {
                 .bind(kind).execute(&f.pool).await?;
             std::fs::write(folder.join(format!("{name}.png")), b"fixture")?;
         }
+        let users = f.table("users");
+        let images = f.table("images");
+        exec(&f, format!("UPDATE {users} SET image_id=(SELECT id FROM {images} WHERE name='user') WHERE id=1")).await?;
+        let mut drawings = Vec::new();
+        for name in ["current-drawing", "revision-drawing", "encoded-drawing", "nearby-drawing"] {
+            let id = sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {images} (name,path,url,type,uploaded_to) VALUES (?,?,?,'drawio',1)"
+            )))
+                .bind(name).bind(format!("/uploads/images/gallery/{name}.png")).bind("https://wiki.example.test/preview")
+                .execute(&f.pool).await?.last_insert_id();
+            drawings.push(id);
+            std::fs::write(folder.join(format!("{name}.png")), b"fixture")?;
+        }
+        let pages = f.table("entity_page_data");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET html=CONCAT(html, ?), markdown=? WHERE page_id=1")))
+            .bind(format!(r#"<div drawio-diagram="{}"><img src="/preview"></div>"#, drawings[0]))
+            .bind(format!("&lt;div drawio-diagram=&#x22;{}&quot;&gt; <img drawio-diagram='{}0'>", drawings[2], drawings[3]))
+            .execute(&f.pool).await?;
+        let revisions = f.table("page_revisions");
+        sqlx::query(AssertSqlSafe(format!("UPDATE {revisions} SET markdown=? WHERE page_id=1")))
+            .bind(format!("<div drawio-diagram='{}'><img src='/preview'></div>", drawings[1]))
+            .execute(&f.pool).await?;
         let (_, output, _) = command(&f, &config, root.path(), &["bookstack:cleanup-images", "-v"], "").await?;
         assert!(output.contains("unused.png"));
+        assert!(output.contains("nearby-drawing.png"));
         assert!(!output.contains("history.png"));
-        assert_eq!(count(&f, "images").await?, 7);
+        assert!(!output.contains("revision-drawing.png"));
+        assert_eq!(count(&f, "images").await?, 11);
         assert_eq!(command(&f, &config, root.path(), &["bookstack:cleanup-images", "-f", "-n"], "").await?.0, 0);
         assert!(!folder.join("unused.png").exists());
-        assert_eq!(count(&f, "images").await?, 6);
+        assert!(!folder.join("nearby-drawing.png").exists());
+        assert_eq!(count(&f, "images").await?, 9);
+        assert!(folder.join("revision-drawing.png").is_file());
         assert_eq!(command(&f, &config, root.path(), &["bookstack:cleanup-images", "-a", "-f", "-n"], "").await?.0, 0);
         assert!(!folder.join("history.png").exists());
-        for name in ["current", "book", "shelf", "user", "system"] { assert!(folder.join(format!("{name}.png")).is_file()); }
-        assert_eq!(count(&f, "images").await?, 5);
+        assert!(!folder.join("revision-drawing.png").exists());
+        for name in ["current", "book", "shelf", "user", "system", "current-drawing", "encoded-drawing"] {
+            assert!(folder.join(format!("{name}.png")).is_file());
+        }
+        assert_eq!(count(&f, "images").await?, 7);
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn image_cleanup_retries_remaining_rows_and_files_after_a_storage_failure() -> Result {
+    live(|f| async move {
+        let root = tempfile::tempdir()?;
+        let config = config(&f, &[])?;
+        let folder = root.path().join("public/uploads/images/gallery");
+        let thumbs = folder.join("thumbs-150-150");
+        std::fs::create_dir_all(&thumbs)?;
+        for name in ["first.png", "second.png", "third.png"] {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {} (name,path,url,type) VALUES (?,?,'','gallery')",
+                f.table("images")
+            )))
+            .bind(name)
+            .bind(format!("/uploads/images/gallery/{name}"))
+            .execute(&f.pool)
+            .await?;
+            std::fs::write(folder.join(name), b"original")?;
+            std::fs::write(thumbs.join(name), b"thumbnail")?;
+        }
+        let blocked = folder.join("second.png");
+        let moved = root.path().join("temporary-backup");
+        std::fs::rename(&blocked, &moved)?;
+        std::fs::create_dir(&blocked)?;
+        let args = ["bookstack:cleanup-images", "--force", "-n"];
+        assert!(command(&f, &config, root.path(), &args, "").await.is_err());
+        assert_eq!(count(&f, "images").await?, 2);
+        assert!(!folder.join("first.png").exists());
+        assert!(!thumbs.join("first.png").exists());
+        assert!(folder.join("third.png").is_file());
+        assert!(thumbs.join("third.png").is_file());
+        std::fs::remove_dir(&blocked)?;
+        std::fs::rename(&moved, &blocked)?;
+        assert_eq!(command(&f, &config, root.path(), &args, "").await?.0, 0);
+        assert_eq!(count(&f, "images").await?, 0);
+        assert_eq!(std::fs::read_dir(&thumbs)?.count(), 0);
+        assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -706,17 +1019,44 @@ async fn avatar_fetch_is_opt_in_per_run_and_replaces_the_old_files() -> Result {
                 .await?;
             let old = root.path().join("public").join(old.trim_start_matches('/'));
             assert!(old.is_file());
-            assert_eq!(command(&f, &config, root.path(), &args, "").await?.0, 0);
-            let current: String = sqlx::query_scalar(AssertSqlSafe(query))
-                .fetch_one(&f.pool)
-                .await?;
-            assert!(
-                root.path()
-                    .join("public")
-                    .join(current.trim_start_matches('/'))
-                    .is_file()
+            let saved = root.path().join("temporary-backup");
+            std::fs::rename(&old, &saved)?;
+            std::fs::create_dir(&old)?;
+            let (code, out, err) = command(&f, &config, root.path(), &args, "").await?;
+            assert_eq!(code, 0);
+            assert!(out.contains("Updated avatar for user 1"));
+            assert!(err.contains("Old avatar cleanup pending"));
+            assert_eq!(count(&f, "images").await?, 2);
+            let current: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT i.path FROM {images} i JOIN {} u ON u.image_id=i.id WHERE u.id=1",
+                f.table("users")
+            )))
+            .fetch_one(&f.pool)
+            .await?;
+            let current = root.path().join("public").join(current.trim_start_matches('/'));
+            assert_ne!(current, old);
+            assert!(current.is_file());
+            std::fs::remove_dir(&old)?;
+            std::fs::rename(&saved, &old)?;
+            assert_eq!(
+                command(
+                    &f,
+                    &config,
+                    root.path(),
+                    &["bookstack:cleanup-images", "--force", "-n"],
+                    ""
+                )
+                .await?
+                .0,
+                0
             );
             assert!(!old.exists());
+            let old_thumb = old.with_file_name("thumbs-150-150").join(
+                old.file_name()
+                    .ok_or_else(|| io::Error::other("no old avatar filename"))?,
+            );
+            assert!(!old_thumb.exists());
+            assert!(current.is_file());
             assert_eq!(count(&f, "images").await?, 1);
             Ok(())
         }

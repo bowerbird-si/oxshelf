@@ -24,15 +24,22 @@ async fn status(app: &WebApp) -> Response {
     let database = app.repo.has_migration_ledger().await;
     let id = token();
     let payload = id.as_bytes();
-    let key = format!("status_test_{id}");
+    const NAMESPACE: &str = "status_probe";
+    const MAX_PROBES: usize = 1024;
     let cache_store = &app.services.cache;
-    let cache = cache_store.put(&key, payload, Duration::from_secs(60)).is_ok()
+    let cache = cache_store
+        .put_bounded(
+            NAMESPACE,
+            &id,
+            payload,
+            Duration::from_secs(60),
+            MAX_PROBES,
+            MAX_PROBES * 40,
+        )
+        .is_ok_and(|stored| stored)
         && cache_store
-            .pull(&key)
+            .pull_bounded(NAMESPACE, &id)
             .is_ok_and(|value| value.as_deref() == Some(payload));
-    if !cache {
-        let _ = cache_store.forget(&key);
-    }
     let _guard = app.session_io.read().await;
     let sessions = &app.services.sessions;
     let checked = sessions.write(&id, payload).is_ok()
@@ -113,11 +120,7 @@ async fn icons(app: &WebApp) -> Result<Vec<(u16, String)>, Failure> {
 async fn manifest(app: &WebApp) -> Result<Response, Failure> {
     let settings = SettingsRepo::new(&app.repo);
     let name = settings.get("app-name").await?;
-    let dark = settings
-        .get_with_default("app-dark-mode", settings.get_user(0, "dark-mode-enabled").await?)
-        .await?
-        .as_bool()
-        .unwrap_or(false);
+    let dark = app.config.default_dark_mode();
     let color = settings
         .get(if dark { "app-color-dark" } else { "app-color" })
         .await?;
@@ -165,7 +168,16 @@ async fn opensearch(app: &WebApp, headers: &HeaderMap) -> Result<Response, Failu
     use std::fmt::Write as _;
     let name = SettingsRepo::new(&app.repo).get("app-name").await?;
     let name = name.as_str().unwrap_or("BookStack");
-    let short: String = name.chars().take(16).collect();
+    // mb_strimwidth counts individual code points rather than grapheme clusters.
+    use unicode_width::UnicodeWidthChar as _;
+    let mut width = 0;
+    let short: String = name
+        .chars()
+        .take_while(|ch| {
+            width += ch.width().unwrap_or(1).max(1);
+            width <= 16
+        })
+        .collect();
     let accepted = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|value| value.to_str().ok());

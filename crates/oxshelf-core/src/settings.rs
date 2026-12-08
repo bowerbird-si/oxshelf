@@ -80,10 +80,7 @@ impl Repository {
             .filter_map(|(key, env)| {
                 let value = config.get(env)?;
                 let value = if key == "dark-mode-enabled" {
-                    json!(matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "true" | "(true)" | "1"
-                    ))
+                    json!(config.default_dark_mode())
                 } else {
                     coerce(value, "string", default_value(key))
                 };

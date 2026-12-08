@@ -25,17 +25,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = OxShelfConfig::load(".env")?;
     if !(arguments.is_empty() || matches!(arguments.as_slice(), [command] if command == "serve")) {
-        let code = oxshelf::cli::run(
-            &arguments,
-            &config,
-            Path::new("."),
-            None,
-            &mut io::BufReader::new(io::stdin()),
-            &mut io::stdout(),
-            &mut io::stderr(),
-        )
-        .await
-        .map_err(io::Error::other)?;
+        let code = oxshelf::cli::run_stdio(&arguments, &config, Path::new("."))
+            .await
+            .map_err(io::Error::other)?;
         if code != 0 {
             std::process::exit(i32::from(code));
         }

@@ -12,6 +12,7 @@ use crate::{
     repository::Repository,
     settings::SettingsRepo,
 };
+use rand::distr::{Alphanumeric, SampleString};
 use sqlx::{AssertSqlSafe, MySqlConnection};
 use std::collections::BTreeSet;
 
@@ -477,7 +478,8 @@ impl Repository {
     /// Creates a confirmed operator-managed administrator under the account-domain lock.
     ///
     /// In initial mode, replaces the recognized seeded administrator or returns `None`
-    /// if a non-default administrator already exists. This trusts the local caller.
+    /// if a non-default administrator already exists. With only an external ID, hashes
+    /// an undisclosed random password so external sign-in can establish a session.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
@@ -499,7 +501,10 @@ impl Repository {
         }
         let hash = match password {
             Some(password) => self.hash_in_background(password).await?,
-            None if external.is_some() => "!".into(),
+            None if external.is_some() => {
+                let password = Alphanumeric.sample_string(&mut rand::rng(), 32);
+                self.hash_in_background(&password).await?
+            }
             None => {
                 return Err(DomainError::Invalid(
                     "provide a password or external authentication ID",
@@ -761,6 +766,13 @@ impl Repository {
         self.lock_domain(&mut tx).await?;
         let user = self.lock_account(&mut tx, id).await?;
         self.guard_admin(&mut tx, id, None, actor).await?;
+        let epoch = self.security_epoch_on(&mut tx, id).await?;
+        let epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
+        crate::settings::SettingsRepo::new(self)
+            .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(epoch))
+            .await?;
         let mfa_values = self.prefix.table("mfa_values");
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {mfa_values} WHERE user_id=?")))
             .bind(id)
@@ -770,13 +782,6 @@ impl Repository {
         sqlx::query(AssertSqlSafe(format!("DELETE FROM {sessions} WHERE user_id=?")))
             .bind(id)
             .execute(&mut *tx)
-            .await?;
-        let epoch = self.security_epoch_on(&mut tx, id).await?;
-        let epoch = epoch
-            .checked_add(1)
-            .ok_or_else(|| sqlx::Error::Protocol("security epoch overflow".into()))?;
-        crate::settings::SettingsRepo::new(self)
-            .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(epoch))
             .await?;
         self.mcp_oauth()
             .revoke_all_for_user_on(&mut tx, id, time::OffsetDateTime::now_utc())

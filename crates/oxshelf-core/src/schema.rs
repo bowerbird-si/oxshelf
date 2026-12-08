@@ -62,6 +62,54 @@ pub enum Engine {
     MariaDb,
 }
 
+fn supported_oauth_collation(version: &str) -> Option<&'static str> {
+    let mariadb = version.to_ascii_lowercase().contains("mariadb");
+    let version = if mariadb {
+        version.strip_prefix("5.5.5-").unwrap_or(version)
+    } else {
+        version
+    };
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    match (mariadb, major, minor) {
+        (true, major, minor) if (major, minor) >= (10, 6) => Some("utf8mb4_nopad_bin"),
+        (false, 8.., _) => Some("utf8mb4_0900_bin"),
+        _ => None,
+    }
+}
+
+/// Checks the server version and the availability of the binary collation required by MCP OAuth.
+///
+/// Returns the reported version, the required collation (absent for unsupported versions),
+/// and whether the server provides that collation. This check is read-only.
+///
+/// ```no_run
+/// # async fn example(db: &mut sqlx::MySqlConnection) -> sqlx::Result<()> {
+/// let (version, required, available) = oxshelf_core::schema::check_oauth_database(db).await?;
+/// println!("{version}: {required:?} available={available}");
+/// # Ok(())
+/// # }
+/// ```
+pub async fn check_oauth_database(
+    db: &mut MySqlConnection,
+) -> sqlx::Result<(String, Option<&'static str>, bool)> {
+    let version: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&mut *db).await?;
+    let required = supported_oauth_collation(&version);
+    let available = if let Some(collation) = required {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.COLLATIONS
+             WHERE COLLATION_NAME=? AND CHARACTER_SET_NAME='utf8mb4')",
+        )
+        .bind(collation)
+        .fetch_one(db)
+        .await?
+    } else {
+        false
+    };
+    Ok((version, required, available))
+}
+
 /// Renders the 41 `CREATE TABLE IF NOT EXISTS` statements for an engine.
 ///
 /// Use [`migrate`] for guarded creation and transactional seeding.
@@ -261,5 +309,28 @@ mod tests {
         assert!(!mysql.contains("`last_error` text NOT NULL DEFAULT '',"));
         assert!(TablePrefix::new(&"a".repeat(64)).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod oauth_database_tests {
+    use super::supported_oauth_collation;
+
+    #[test]
+    fn version_gate_selects_the_engine_specific_binary_collation() {
+        for version in [
+            "5.7.44-log",
+            "10.5.29-MariaDB",
+            "5.5.5-10.5.29-MariaDB",
+            "unknown",
+        ] {
+            assert_eq!(supported_oauth_collation(version), None, "{version}");
+        }
+        for version in ["8.0.36", "8.4.3", "9.0.1"] {
+            assert_eq!(supported_oauth_collation(version), Some("utf8mb4_0900_bin"));
+        }
+        for version in ["10.6.1-MariaDB", "5.5.5-10.6.1-MariaDB", "11.8.2-MariaDB"] {
+            assert_eq!(supported_oauth_collation(version), Some("utf8mb4_nopad_bin"));
+        }
     }
 }

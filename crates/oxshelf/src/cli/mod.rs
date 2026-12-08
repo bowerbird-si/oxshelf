@@ -224,6 +224,7 @@ pub fn theme_preflight(args: &[String], root: &Path, out: impl Write) -> Result<
 
 struct Console<'a> {
     input: &'a mut (dyn BufRead + Send),
+    terminal_stdin: bool,
     out: &'a mut (dyn Write + Send),
     err: &'a mut (dyn Write + Send),
 }
@@ -237,6 +238,25 @@ impl Console<'_> {
         Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
     }
 
+    fn read_password(&mut self, prompt: &str) -> Result<String> {
+        if !self.terminal_stdin {
+            return self.prompt(prompt);
+        }
+        #[cfg(unix)]
+        {
+            let echo = TerminalEcho::disable()?;
+            let answer = self.prompt(prompt);
+            drop(echo);
+            writeln!(self.err)?;
+            self.err.flush()?;
+            answer
+        }
+        #[cfg(not(unix))]
+        Err(invalid(
+            "hidden terminal input is unsupported; pass a password non-interactively",
+        ))
+    }
+
     fn confirm(&mut self, args: &Args<'_>, prompt: &str) -> Result<bool> {
         Ok(args.has("force") || args.has("no-interaction") || self.ask_confirmation(prompt)?)
     }
@@ -246,6 +266,31 @@ impl Console<'_> {
             self.prompt(prompt)?.trim().to_ascii_lowercase().as_str(),
             "y" | "yes"
         ))
+    }
+}
+
+#[cfg(unix)]
+struct TerminalEcho(rustix::termios::Termios);
+
+#[cfg(unix)]
+impl TerminalEcho {
+    fn disable() -> io::Result<Self> {
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+        let stdin = io::stdin();
+        let original = tcgetattr(&stdin)?;
+        let mut hidden = original.clone();
+        hidden.local_modes.remove(LocalModes::ECHO | LocalModes::ECHONL);
+        tcsetattr(&stdin, OptionalActions::Now, &hidden)?;
+        Ok(Self(original))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalEcho {
+    fn drop(&mut self) {
+        use rustix::termios::{OptionalActions, tcsetattr};
+        // Retry on a signal interrupt so even an early I/O error restores echo.
+        while tcsetattr(io::stdin(), OptionalActions::Now, &self.0) == Err(rustix::io::Errno::INTR) {}
     }
 }
 
@@ -342,11 +387,61 @@ pub async fn run(
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> Result<u8> {
+    run_console(
+        arguments,
+        config,
+        root,
+        pool,
+        Console {
+            input,
+            out,
+            err,
+            terminal_stdin: false,
+        },
+    )
+    .await
+}
+
+/// Runs a maintenance command using standard streams, hiding interactive passwords on Unix terminals.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// let cfg = oxshelf_core::config::OxShelfConfig::load(".env")?;
+/// oxshelf::cli::run_stdio(&["bookstack:create-admin".into()], &cfg, std::path::Path::new(".")).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_stdio(arguments: &[String], config: &OxShelfConfig, root: &Path) -> Result<u8> {
+    use std::io::IsTerminal as _;
+    let stdin = io::stdin();
+    let terminal_stdin = stdin.is_terminal();
+    run_console(
+        arguments,
+        config,
+        root,
+        None,
+        Console {
+            input: &mut io::BufReader::new(stdin),
+            out: &mut io::stdout(),
+            err: &mut io::stderr(),
+            terminal_stdin,
+        },
+    )
+    .await
+}
+
+async fn run_console(
+    arguments: &[String],
+    config: &OxShelfConfig,
+    root: &Path,
+    pool: Option<&MySqlPool>,
+    mut console: Console<'_>,
+) -> Result<u8> {
     let (command, rest) = arguments
         .split_first()
         .map_or(("serve", &[][..]), |(command, rest)| (command.as_str(), rest));
     if matches!(command, "help" | "--help" | "-h") && rest.is_empty() {
-        help(out)?;
+        help(&mut console.out)?;
         return Ok(0);
     }
     let spec = COMMANDS
@@ -354,7 +449,7 @@ pub async fn run(
         .find(|row| row.0 == command)
         .ok_or_else(|| invalid("unknown command; run oxshelf --help"))?;
     if matches!(rest, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
-        writeln!(out, "Usage: oxshelf {} {}", spec.0, spec.1)?;
+        writeln!(console.out, "Usage: oxshelf {} {}", spec.0, spec.1)?;
         return Ok(0);
     }
     if command == "theme-migrate" {
@@ -362,11 +457,10 @@ pub async fn run(
             rest,
             Some(config),
             root,
-            out,
+            &mut console.out,
         )?));
     }
     let args = Args::parse(spec, rest)?;
-    let mut console = Console { input, out, err };
     if command == "bookstack:install-module" {
         return module::install(config, root, &args, &mut console).await;
     }
@@ -539,17 +633,20 @@ async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
     )?;
     let name = detail("name", initial.then_some("Admin"), "Name for the new admin:")?;
     let external = args.value("external-auth-id");
-    let password = if generate {
-        Some(Alphanumeric.sample_string(&mut rand::rng(), 32))
-    } else if args.has("password") || external.is_none() {
-        Some(detail(
-            "password",
-            None,
-            "Password for the new admin (8–71 UTF-8 bytes):",
-        )?)
-    } else {
-        None
-    };
+    let password =
+        if generate {
+            Some(Alphanumeric.sample_string(&mut rand::rng(), 32))
+        } else if let Some(password) = args.value("password") {
+            Some(password.to_owned())
+        } else if external.is_some() {
+            None
+        } else if args.has("no-interaction") {
+            return Err(invalid("required administrator details are missing"));
+        } else {
+            Some(console.read_password(
+                "Password for the new admin (at least 8 characters, at most 71 UTF-8 bytes):",
+            )?)
+        };
     if name.trim().chars().count() < 2 || email.trim().chars().count() < 5 {
         return Err(invalid(
             "provide an email address and a name of at least two characters",
@@ -688,7 +785,15 @@ async fn refresh_avatar(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
             .refresh_user_avatar(ctx.config, template, id, &email)
             .await
         {
-            Ok(()) => writeln!(console.out, "Updated avatar for user {id}.")?,
+            Ok(pending) => {
+                writeln!(console.out, "Updated avatar for user {id}.")?;
+                if pending {
+                    writeln!(
+                        console.err,
+                        "Old avatar cleanup pending for user {id}. Retry with bookstack:cleanup-images --force."
+                    )?;
+                }
+            }
             Err(_) => {
                 writeln!(console.err, "Avatar not updated for user {id}.")?;
                 failed = true;

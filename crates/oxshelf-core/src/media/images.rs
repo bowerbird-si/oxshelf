@@ -1157,11 +1157,11 @@ impl ImageService<'_> {
         Ok(old)
     }
 
-    /// Finds or removes unreferenced gallery and draw.io images for a trusted operator.
+    /// Finds or removes unreferenced gallery and draw.io images and unused user avatars.
     ///
     /// The dry run never opens image storage for writing. When deleting, the usage
-    /// check and row removal share the domain lock, and path ownership is checked
-    /// before removing the file and generated renditions.
+    /// check and row removal share the domain lock. A path with another owner is
+    /// preserved, and a failed storage deletion leaves the row available for retry.
     ///
     /// ```no_run
     /// # async fn example(service: &oxshelf_core::media::ImageService<'_>) -> oxshelf_core::DomainResult<()> {
@@ -1173,15 +1173,30 @@ impl ImageService<'_> {
         let images = self.repo.prefix.table("images");
         let pages = self.repo.prefix.table("entity_page_data");
         let history = self.repo.prefix.table("page_revisions");
+        let users = self.repo.prefix.table("users");
+        // Match whole numeric attributes, including HTML-escaped quotes in Markdown.
+        // CAST keeps case-insensitive SQL collations from conflating stored path bytes.
+        let used = |alias: &str| {
+            let drawing = "CONCAT('[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(', q.double_quote,
+                '0*', i.id, q.double_quote, '|', q.single_quote, '0*', i.id, q.single_quote, ')')";
+            format!(
+                "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.html AS BINARY))>0 OR
+                 LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.markdown AS BINARY))>0 OR
+                 (i.type='drawio' AND ({alias}.html REGEXP {drawing} OR {alias}.markdown REGEXP {drawing}))"
+            )
+        };
+        let current = used("p");
+        let revision = used("h");
         let query = format!(
-            "SELECT id,path FROM {images} i WHERE i.id>? AND i.type IN ('gallery','drawio')
-             AND NOT EXISTS (SELECT 1 FROM {pages} p WHERE
-                LOCATE(SUBSTRING_INDEX(i.path, '/', -1), p.html)>0 OR
-                LOCATE(SUBSTRING_INDEX(i.path, '/', -1), p.markdown)>0)
-             AND (NOT ? OR NOT EXISTS (SELECT 1 FROM {history} h WHERE
-                LOCATE(SUBSTRING_INDEX(i.path, '/', -1), h.html)>0 OR
-                LOCATE(SUBSTRING_INDEX(i.path, '/', -1), h.markdown)>0))
-             ORDER BY id LIMIT 100"
+            r#"SELECT i.id,i.path FROM {images} i CROSS JOIN (
+                SELECT '("|&quot;|&#0*34;|&#[xX]0*22;)' AS double_quote,
+                       '(''|&apos;|&#0*39;|&#[xX]0*27;)' AS single_quote
+             ) q WHERE i.id>? AND (
+                i.type IN ('gallery','drawio') OR (i.type='user' AND
+                    NOT EXISTS (SELECT 1 FROM {users} u WHERE u.image_id=i.id)))
+             AND NOT EXISTS (SELECT 1 FROM {pages} p WHERE {current})
+             AND (NOT ? OR NOT EXISTS (SELECT 1 FROM {history} h WHERE {revision}))
+             ORDER BY i.id LIMIT 100"#
         );
         let _mutation = if dry_run {
             None
@@ -1201,35 +1216,50 @@ impl ImageService<'_> {
                 .fetch_all(&mut *tx)
                 .await?;
             let final_batch = candidates.len() < 100;
-            let mut owned_paths = Vec::new();
             for (id, path) in candidates {
                 last = id;
                 if !dry_run {
-                    if matches!(self.path_owner_on(&mut *tx, &path).await?, PathOwner::Unique(owner) if owner.id == id)
-                    {
-                        owned_paths.push(path.clone());
+                    if let Err(error) = self.delete_owned_image_files_on(&mut tx, id, &path).await {
+                        // Keep the failed row and all later rows. Already removed files
+                        // must not be reported as still present on the next run.
+                        tx.commit().await?;
+                        return Err(error);
                     }
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {images} WHERE id=? AND type IN ('gallery','drawio')"
-                    )))
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 paths.push(path);
             }
             tx.commit().await?;
-            for path in owned_paths {
-                self.cleanup_deleted(&path).await?;
-            }
             if final_batch {
-                break;
+                return Ok(paths);
             }
         }
-        Ok(paths)
+    }
+
+    async fn delete_owned_image_files_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: u32,
+        path: &str,
+    ) -> DomainResult<()> {
+        if matches!(self.path_owner_on(&mut *db, path).await?, PathOwner::Unique(owner) if owner.id == id) {
+            for rendition in self.disks.image_rendition_paths(path).await? {
+                if matches!(self.path_owner_on(&mut *db, &rendition).await?, PathOwner::None) {
+                    self.disks.delete(Disk::Image, &rendition).await?;
+                }
+            }
+            self.disks.delete(Disk::Image, path).await?;
+        }
+        Ok(())
     }
 
     /// Fetches, validates and atomically replaces a user's avatar for a trusted operator.
+    ///
+    /// Returns true if the new avatar is live but old files need a cleanup retry.
+    /// The old image row is retained for the next forced image cleanup.
     ///
     /// ```no_run
     /// # async fn example(service: &oxshelf_core::media::ImageService<'_>, config: &oxshelf_core::config::OxShelfConfig) -> oxshelf_core::DomainResult<()> {
@@ -1245,7 +1275,7 @@ impl ImageService<'_> {
         template: &str,
         user_id: u32,
         email: &str,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<bool> {
         use md5::{Digest, Md5};
         let email = email.trim().to_ascii_lowercase();
         let hash = hex::encode(Md5::digest(email.as_bytes()));
@@ -1258,8 +1288,8 @@ impl ImageService<'_> {
             .get_bytes(&endpoint, raster::MAX_BYTES, std::time::Duration::from_secs(5), 2)
             .await
             .map_err(|_| DomainError::Invalid("avatar fetch failed"))?;
-        self.install_user_avatar(user_id, data, true).await?;
-        Ok(())
+        let (_, cleanup_pending) = self.install_user_avatar(user_id, data, true).await?;
+        Ok(cleanup_pending)
     }
 
     /// Returns `true` if `user_id` already has a stored `user` avatar image.
@@ -1285,7 +1315,8 @@ impl ImageService<'_> {
     /// Enforces `WebSafeMimeSniffer` allowlisting plus `laravel-rust-image` decoding under M2
     /// dimension, pixel, and size caps, rejecting SVG/HTML/polyglot payloads.
     pub async fn assign_user_avatar(&self, user_id: u32, data: Vec<u8>) -> DomainResult<Option<ImageRecord>> {
-        self.install_user_avatar(user_id, data, false).await
+        let (image, _) = self.install_user_avatar(user_id, data, false).await?;
+        Ok(image)
     }
 
     async fn install_user_avatar(
@@ -1293,7 +1324,7 @@ impl ImageService<'_> {
         user_id: u32,
         data: Vec<u8>,
         replace: bool,
-    ) -> DomainResult<Option<ImageRecord>> {
+    ) -> DomainResult<(Option<ImageRecord>, bool)> {
         let sniffed = crate::attachments::sniff_prefix(&data);
         let ext = match sniffed.mime {
             "image/png" => "png",
@@ -1316,8 +1347,7 @@ impl ImageService<'_> {
 
         let _mutation = self.disks.image_mutation.lock().await;
         let mut created = Vec::new();
-        let mut old_path: Option<String> = None;
-        let result: DomainResult<Option<u32>> = async {
+        let result: DomainResult<Option<(ImageRecord, i32)>> = async {
             let mut tx = self.repo.pool.begin().await?;
             self.repo.lock_domain(&mut tx).await?;
             let users = self.repo.prefix.table("users");
@@ -1363,34 +1393,47 @@ impl ImageService<'_> {
                 .bind(user_id)
                 .execute(&mut *tx)
                 .await?;
-            if replace && current_image_id > 0 {
-                old_path = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT i.path FROM {images} i WHERE i.id=? AND i.type='user'
-                     AND NOT EXISTS(SELECT 1 FROM {users} u WHERE u.image_id=i.id) FOR UPDATE"
-                ))).bind(current_image_id).fetch_optional(&mut *tx).await?;
-                if old_path.is_some() {
-                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=? AND type='user'")))
-                        .bind(current_image_id).execute(&mut *tx).await?;
-                }
-            }
+            let row = self.row_on(&mut tx, image_id, false).await?;
             tx.commit().await?;
-            Ok(Some(image_id))
+            Ok(Some((row, current_image_id)))
         }
         .await;
 
         match result {
-            Ok(Some(id)) => {
-                if let Some(path) = old_path {
-                    self.cleanup_deleted(&path).await?;
-                }
-                Ok(Some(self.row(id).await?))
+            Ok(Some((image, old))) => {
+                let pending =
+                    replace && old > 0 && self.cleanup_old_avatar(old.unsigned_abs()).await.is_err();
+                Ok((Some(image), pending))
             }
-            Ok(None) => Ok(None),
+            Ok(None) => Ok((None, false)),
             Err(error) => {
                 self.clean_created(&created).await;
                 Err(error)
             }
         }
+    }
+
+    async fn cleanup_old_avatar(&self, id: u32) -> DomainResult<()> {
+        let images = self.repo.prefix.table("images");
+        let users = self.repo.prefix.table("users");
+        let mut tx = self.repo.pool.begin().await?;
+        self.repo.lock_domain(&mut tx).await?;
+        let path: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT path FROM {images} i WHERE i.id=? AND i.type='user'
+             AND NOT EXISTS (SELECT 1 FROM {users} u WHERE u.image_id=i.id)"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(path) = path {
+            self.delete_owned_image_files_on(&mut tx, id, &path).await?;
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn cleanup_replaced_cover(&self, key: EntityKey, id: u32) -> DomainResult<()> {

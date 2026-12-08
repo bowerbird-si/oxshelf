@@ -3614,6 +3614,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3625,6 +3626,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "unicode-normalization",
+ "unicode-width",
  "url",
  "zip",
 ]

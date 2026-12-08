@@ -16,6 +16,12 @@ pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
 }
 
 pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> sqlx::Result<()> {
+    let (_, required, available) = crate::schema::check_oauth_database(db).await?;
+    let collation = required.filter(|_| available).ok_or_else(|| {
+        sqlx::Error::Protocol(
+            "OxShelf migrations require MySQL 8.0+ or MariaDB 10.6+ with the MCP binary collation".into(),
+        )
+    })?;
     let ledger = prefix.table("oxshelf_migrations");
     sqlx::query(AssertSqlSafe(format!(
         "CREATE TABLE IF NOT EXISTS {ledger} (migration VARCHAR(191) PRIMARY KEY,
@@ -52,12 +58,6 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         tx.commit().await?;
     }
 
-    let version: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&mut *db).await?;
-    let collation = if version.contains("MariaDB") {
-        "utf8mb4_nopad_bin"
-    } else {
-        "utf8mb4_0900_bin"
-    };
     // DDL auto-commits. A failed/interrupted batch can restart at the first missing table.
     for (name, ddl) in [
         (OAUTH, OAUTH_DDL),

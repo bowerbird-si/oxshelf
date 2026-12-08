@@ -600,6 +600,12 @@ impl OxShelfConfig {
         self.allow_untrusted_server_fetching
     }
 
+    /// Default color mode for guests and users without a saved preference.
+    pub fn default_dark_mode(&self) -> bool {
+        self.get("APP_DEFAULT_DARK_MODE")
+            .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "(true)" | "1"))
+    }
+
     /// Whether guest locale negotiation is enabled (default true).
     pub fn auto_lang_public(&self) -> bool {
         self.auto_lang_public
