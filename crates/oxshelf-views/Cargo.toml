@@ -16,8 +16,8 @@ authors.workspace = true
 [dependencies]
 oxblade.workspace = true
 oxblade-icons = { version = "0.2", features = ["blade"] }
-oxshelf-core = { path = "../oxshelf-core", version = "0.1.0" }
-oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.0" }
+oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }
+oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.1" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true

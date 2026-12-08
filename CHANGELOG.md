@@ -6,6 +6,38 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Added
+
+- **Automated BookStack v26.09.3 parity audit tooling (`conformance/bookstack/`):** Added a pinned
+  343-route manifest (`routes.expected.json`), 21 static template/translation/CSS/route invariants
+  (`audit-parity.py`), live crawler and BookStack oracle differential checks (`check-parity.sh`),
+  and end-to-end MySQL regression tests (`parity_audit_mysql.rs`).
+- **Missing BookStack web views and endpoints:** Added full styled Blade templates for `/tags`,
+  `/licenses`, and `403 Forbidden`, wired `/my-account/shortcuts`, `/my-account/delete`,
+  `DELETE /my-account`, `/settings/maintenance/cleanup-images`,
+  `/settings/maintenance/send-test-email`, `/settings/roles/delete/{id}` user migration, and
+  customization logo/icon uploads with live `/favicon.ico` serving.
+
+### Fixed
+
+- **BookStack UI and layout parity:** Removed duplicate page/chapter/book headings and duplicate
+  book-tree sidebars, seeded all 16 BookStack default CSS color settings, populated entity excerpts,
+  cover URLs, real user avatars across audit/collaboration/profile views, draft flags in the
+  recycle bin, and persisted shelf view and webhook/user/role sort preferences.
+- **Transactional media and upload integrity:** Made book/shelf cover uploads, admin user creation
+  and edits, and self-profile updates (including language and avatar) atomic with post-commit
+  cleanup and uncertain-commit ownership reconciliation; enforced pre-decode authorization checks,
+  shelf-only book membership invariants, and >100 per-page listing pagination (`lists-page-count-*`
+  up to 1000).
+- **System image cleanup and favicon/metadata accuracy:** Captured superseded logo/icon references
+  inside the settings transaction, enforced byte-exact lookup and HTML5/JSON-decoded reference
+  checks across `app-custom-head` and `app-footer-links`, queued deferred or failed system-image
+  cleanups for `bookstack:cleanup-images` retry, encoded custom app icons as PNG, fixed origin and
+  mount-boundary matching (including percent-encoded local paths and `Cache-Control: no-cache`),
+  and aligned `/manifest.json` and `/opensearch.xml` icon MIME types and sizes with served assets.
+
 ## [0.1.0] - 2026-12-08
 
 First alpha release of OxShelf, a self-hosted knowledge base and wiki built on Laravel for Rust
