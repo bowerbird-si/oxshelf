@@ -31,6 +31,14 @@ pub enum DomainError {
     /// Invalid input or an action blocked by a domain invariant.
     #[error("{0}")]
     Invalid(&'static str),
+    /// A page changed after the caller last read it.
+    #[error("page revision conflict: expected {expected}, found {actual}")]
+    RevisionConflict {
+        /// The revision count supplied by the caller.
+        expected: u32,
+        /// The current revision count, read under the domain lock.
+        actual: u32,
+    },
     /// Rejected or unprocessable HTML.
     #[error("HTML purification failed")]
     Html(#[from] laravel_rust_purifier::PurifierError),

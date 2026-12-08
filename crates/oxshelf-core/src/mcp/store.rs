@@ -1,0 +1,926 @@
+//! Writer-backed OAuth persistence. Only SHA-256 digests cross the SQL boundary.
+
+mod records;
+
+pub use records::*;
+
+use laravel_rust_mcp_oauth::protocol::{pkce, redirect_uri, secret};
+use sqlx::{AssertSqlSafe, MySqlConnection, types::Json};
+use std::collections::BTreeSet;
+use subtle::ConstantTimeEq;
+use time::{Duration, OffsetDateTime};
+use ulid::Ulid;
+
+use crate::repository::Repository;
+
+const CLIENT: &str = "mcp_oauth_clients";
+const GRANT: &str = "mcp_grants";
+const PENDING: &str = "mcp_authorization_requests";
+const CODE: &str = "mcp_authorization_codes";
+const TOKEN: &str = "mcp_tokens";
+const USAGE_INTERVAL: Duration = Duration::minutes(5);
+const STORED_TICK: Duration = Duration::microseconds(1);
+
+/// OAuth operations over the same writer and namespace as the wiki repository.
+///
+/// ```
+/// use oxshelf_core::{mcp::McpOAuthStore, repository::Repository};
+/// fn oauth(repo: &Repository) -> McpOAuthStore<'_> {
+///     repo.mcp_oauth()
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub struct McpOAuthStore<'a> {
+    repo: &'a Repository,
+}
+
+impl Repository {
+    /// Returns an OAuth store over this repository's writer.
+    pub fn mcp_oauth(&self) -> McpOAuthStore<'_> {
+        McpOAuthStore { repo: self }
+    }
+}
+
+impl McpOAuthStore<'_> {
+    fn table(self, suffix: &str) -> String {
+        self.repo.prefix.table(suffix)
+    }
+
+    /// Looks up a registration by its byte-exact public identifier.
+    pub async fn find_client(&self, id: &str) -> sqlx::Result<Option<Client>> {
+        self.public_client_on(&mut *self.repo.pool.acquire().await?, id, false)
+            .await
+    }
+
+    /// Looks up a registration by its internal ID.
+    pub async fn client_by_id(&self, id: &str) -> sqlx::Result<Option<Client>> {
+        self.client_on(&mut *self.repo.pool.acquire().await?, id, false)
+            .await
+    }
+
+    async fn public_client_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: &str,
+        lock: bool,
+    ) -> sqlx::Result<Option<Client>> {
+        let table = self.table(CLIENT);
+        let lock = if lock { " FOR UPDATE" } else { "" };
+        Ok(sqlx::query_as::<_, Client>(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE client_id=? AND OCTET_LENGTH(client_id)=OCTET_LENGTH(?){lock}"
+        )))
+        .bind(id)
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .filter(|client| client.client_id.as_bytes() == id.as_bytes()))
+    }
+
+    async fn client_on(
+        &self,
+        db: &mut MySqlConnection,
+        id: &str,
+        lock: bool,
+    ) -> sqlx::Result<Option<Client>> {
+        let table = self.table(CLIENT);
+        let lock = if lock { " FOR UPDATE" } else { "" };
+        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?{lock}")))
+            .bind(id)
+            .fetch_optional(db)
+            .await
+    }
+
+    /// Inserts a registration or refreshes it using the observation from before the fetch.
+    ///
+    /// If another fetch or invalidation changed the version, only callbacks present
+    /// in both documents survive. A DCR registration cannot be overwritten by CIMD.
+    pub async fn upsert_or_refresh_cimd_client(
+        &self,
+        observed: Option<&Client>,
+        metadata: &ClientMetadata,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<Option<Client>> {
+        let mut tx = self.repo.pool.begin().await?;
+        // A no-op duplicate-key update serializes first-time writers too. Unlike
+        // INSERT IGNORE it does not hide data or constraint errors.
+        let inserted = self
+            .insert_client(&mut tx, metadata, Registration::Cimd, now)
+            .await?;
+        let current = self.public_client_on(&mut tx, &metadata.client_id, true).await?;
+        let Some(mut client) = current.filter(|client| client.registration == "cimd") else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        if client.id != inserted {
+            let previous = client.metadata_fetched_at;
+            if observed.is_some_and(|seen| seen.id == client.id && seen.metadata_fetched_at == previous) {
+                client.name.clone_from(&metadata.name);
+                client.client_uri.clone_from(&metadata.client_uri);
+                client.logo_uri.clone_from(&metadata.logo_uri);
+                client.redirect_uris.clone_from(&metadata.redirect_uris);
+                client.family.clone_from(&metadata.family);
+            } else {
+                client
+                    .redirect_uris
+                    .retain(|uri| metadata.redirect_uris.contains(uri));
+            }
+            client.metadata_fetched_at = Some(next_version(previous, now));
+            self.write_metadata(&mut tx, &client, now).await?;
+        }
+        let stored = self.client_on(&mut tx, &client.id, false).await?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Clears callbacks, creating a tombstone if the identifier has not yet been registered.
+    pub async fn invalidate_cimd_client(&self, id: &str, now: OffsetDateTime) -> sqlx::Result<()> {
+        let mut tx = self.repo.pool.begin().await?;
+        self.insert_client(
+            &mut tx,
+            &ClientMetadata {
+                client_id: id.to_owned(),
+                name: None,
+                client_uri: None,
+                logo_uri: None,
+                redirect_uris: Vec::new(),
+                family: "other".to_owned(),
+            },
+            Registration::Cimd,
+            now,
+        )
+        .await?;
+        if let Some(mut client) = self
+            .public_client_on(&mut tx, id, true)
+            .await?
+            .filter(|client| client.registration == "cimd")
+        {
+            client.redirect_uris.clear();
+            client.metadata_fetched_at = Some(next_version(client.metadata_fetched_at, now));
+            self.write_metadata(&mut tx, &client, now).await?;
+        }
+        tx.commit().await
+    }
+
+    async fn write_metadata(
+        &self,
+        db: &mut MySqlConnection,
+        client: &Client,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<()> {
+        let table = self.table(CLIENT);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=?, client_uri=?, logo_uri=?, redirect_uris=?, family=?,
+             metadata_fetched_at=?, updated_at=? WHERE id=?"
+        )))
+        .bind(&client.name)
+        .bind(&client.client_uri)
+        .bind(&client.logo_uri)
+        .bind(Json(&client.redirect_uris))
+        .bind(&client.family)
+        .bind(client.metadata_fetched_at)
+        .bind(now)
+        .bind(&client.id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Inserts a DCR registration. Duplicate public identifiers are rejected.
+    pub async fn insert_dcr_client(
+        &self,
+        metadata: &ClientMetadata,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<String> {
+        self.insert_client(
+            &mut *self.repo.pool.acquire().await?,
+            metadata,
+            Registration::Dcr,
+            now,
+        )
+        .await
+    }
+
+    async fn insert_client(
+        &self,
+        db: &mut MySqlConnection,
+        metadata: &ClientMetadata,
+        registration: Registration,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<String> {
+        let table = self.table(CLIENT);
+        let id = Ulid::new().to_string();
+        let (source, fetched_at, conflict) = match registration {
+            Registration::Cimd => ("cimd", Some(now), " ON DUPLICATE KEY UPDATE id=id"),
+            Registration::Dcr => ("dcr", None, ""),
+        };
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (id, client_id, registration, name, client_uri, logo_uri, redirect_uris,
+             family, metadata_fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?){conflict}"
+        )))
+        .bind(&id).bind(&metadata.client_id).bind(source).bind(&metadata.name).bind(&metadata.client_uri)
+        .bind(&metadata.logo_uri).bind(Json(&metadata.redirect_uris)).bind(&metadata.family)
+        .bind(fetched_at).bind(now).bind(now).execute(db).await?;
+        Ok(id)
+    }
+
+    /// Records client use, writing at most once in a five-minute window.
+    pub async fn touch_client(&self, id: &str, now: OffsetDateTime) -> sqlx::Result<()> {
+        self.touch_usage(&mut *self.repo.pool.acquire().await?, CLIENT, id, now)
+            .await
+    }
+
+    async fn touch_usage(
+        &self,
+        db: &mut MySqlConnection,
+        suffix: &'static str,
+        id: &str,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<()> {
+        let table = self.table(suffix);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET last_used_at=?, updated_at=? WHERE id=? AND (last_used_at IS NULL OR last_used_at<=?)"
+        )))
+        .bind(now).bind(now).bind(id).bind(now.saturating_sub(USAGE_INTERVAL)).execute(db).await?;
+        Ok(())
+    }
+
+    /// Inserts a short-lived request with an unpredictable approval ID.
+    pub async fn insert_pending(
+        &self,
+        client: &str,
+        authorization: &Authorization,
+        state: Option<&str>,
+        expires_at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<String> {
+        let id = Ulid::from(rand::random::<u128>()).to_string();
+        let table = self.table(PENDING);
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (id, mcp_oauth_client_id, redirect_uri, code_challenge, resource,
+             scopes, state, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )))
+        .bind(&id)
+        .bind(client)
+        .bind(&authorization.redirect_uri)
+        .bind(&authorization.code_challenge)
+        .bind(&authorization.resource)
+        .bind(Json(&authorization.scopes))
+        .bind(state)
+        .bind(expires_at)
+        .bind(now)
+        .bind(now)
+        .execute(&self.repo.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Reads an unexpired pending request from the writer.
+    pub async fn find_live_pending(&self, id: &str, now: OffsetDateTime) -> sqlx::Result<Option<Pending>> {
+        let table = self.table(PENDING);
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id=? AND expires_at>?"
+        )))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&self.repo.pool)
+        .await
+    }
+
+    /// Consumes a pending request once, refusing to redirect to a removed callback.
+    ///
+    /// Return `Ok(None)` from the decision to deny the request, or an error to leave it untouched.
+    pub async fn decide_pending(
+        &self,
+        id: &str,
+        now: OffsetDateTime,
+        decide: impl FnOnce(&Pending, &Client) -> sqlx::Result<Option<Approval>>,
+    ) -> sqlx::Result<Option<PendingDecision>> {
+        let mut tx = self.repo.pool.begin().await?;
+        let table = self.table(PENDING);
+        let pending: Option<Pending> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id=? AND expires_at>? FOR UPDATE"
+        )))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        let client = self.client_on(&mut tx, &pending.client_id, true).await?;
+        let result = if let Some(client) = client.filter(|c| matches_callback(c, &pending.authorization)) {
+            let approved = match decide(&pending, &client)? {
+                Some(approval) => {
+                    let grant = self.reuse_grant(&mut tx, &pending, &approval, now).await?;
+                    let code = self
+                        .insert_code(&mut tx, &grant.id, &pending.authorization, &approval, now)
+                        .await?;
+                    Some((grant, code))
+                }
+                None => None,
+            };
+            Some(PendingDecision { pending, approved })
+        } else {
+            None
+        };
+        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn reuse_grant(
+        &self,
+        db: &mut MySqlConnection,
+        pending: &Pending,
+        approval: &Approval,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<Grant> {
+        let grants = self.table(GRANT);
+        let scopes = &pending.authorization.scopes;
+        // The client lock serializes approvals even when no active grant exists.
+        let candidates: Vec<Grant> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {grants} WHERE user_id=? AND mcp_oauth_client_id=? AND revoked_at IS NULL
+             ORDER BY id FOR UPDATE"
+        )))
+        .bind(approval.user_id)
+        .bind(&pending.client_id)
+        .fetch_all(&mut *db)
+        .await?;
+        let set: BTreeSet<_> = scopes.iter().collect();
+        if let Some(grant) = candidates
+            .into_iter()
+            .find(|grant| grant.scopes.iter().collect::<BTreeSet<_>>() == set)
+        {
+            return Ok(grant);
+        }
+        let id = Ulid::new().to_string();
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {grants} (id, mcp_oauth_client_id, user_id, scopes, family, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )))
+        .bind(&id)
+        .bind(&pending.client_id)
+        .bind(approval.user_id)
+        .bind(Json(scopes))
+        .bind(&approval.family)
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await?;
+        Ok(Grant {
+            id,
+            user_id: approval.user_id,
+            client_id: pending.client_id.clone(),
+            scopes: scopes.clone(),
+            family: approval.family.clone(),
+            created_at: Some(now),
+            last_used_at: None,
+            revoked_at: None,
+        })
+    }
+
+    async fn insert_code(
+        &self,
+        db: &mut MySqlConnection,
+        grant: &str,
+        auth: &Authorization,
+        approval: &Approval,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<u64> {
+        let table = self.table(CODE);
+        Ok(sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (mcp_grant_id, code_hash, redirect_uri, code_challenge, resource, scopes,
+             expires_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)"
+        )))
+        .bind(grant)
+        .bind(approval.code_hash.as_str())
+        .bind(&auth.redirect_uri)
+        .bind(&auth.code_challenge)
+        .bind(&auth.resource)
+        .bind(Json(&auth.scopes))
+        .bind(approval.expires_at)
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await?
+        .last_insert_id())
+    }
+
+    /// Spends a code once, validating the public client, callback and PKCE S256.
+    ///
+    /// The caller validates resource/scope policy and supplies the hashed token pair in
+    /// `issue`. Rejections spend the code, while a database failure rolls back the exchange.
+    pub async fn exchange_code(
+        &self,
+        hash: &Digest,
+        proof: CodeProof<'_>,
+        now: OffsetDateTime,
+        issue: impl FnOnce(&Code, &Grant, &Client) -> Option<TokenPair>,
+    ) -> sqlx::Result<CodeExchange> {
+        let mut tx = self.repo.pool.begin().await?;
+        let table = self.table(CODE);
+        let code: Option<Code> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE code_hash=? FOR UPDATE"
+        )))
+        .bind(hash.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(mut code) = code else {
+            return Ok(CodeExchange::Missing);
+        };
+        if code.used_at.is_some() {
+            // Serialize with refresh: otherwise a successor could be inserted after this sweep.
+            self.active_grant(&mut tx, &code.grant_id).await?;
+            let tokens = self.table(TOKEN);
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {tokens} SET revoked_at=?, updated_at=? WHERE mcp_authorization_code_id=? AND revoked_at IS NULL"
+            )))
+            .bind(now).bind(now).bind(code.id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(CodeExchange::Replayed);
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET used_at=?, updated_at=? WHERE id=?"
+        )))
+        .bind(now)
+        .bind(now)
+        .bind(code.id)
+        .execute(&mut *tx)
+        .await?;
+        code.used_at = Some(now);
+        let result = if code.expires_at > now
+            && code.authorization.redirect_uri.as_bytes() == proof.redirect_uri.as_bytes()
+            && pkce::verify(proof.verifier, &code.authorization.code_challenge)
+        {
+            self.issue_code(&mut tx, &code, proof.client_id, now, issue)
+                .await?
+        } else {
+            CodeExchange::Rejected
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn issue_code(
+        &self,
+        db: &mut MySqlConnection,
+        code: &Code,
+        public_id: &str,
+        now: OffsetDateTime,
+        issue: impl FnOnce(&Code, &Grant, &Client) -> Option<TokenPair>,
+    ) -> sqlx::Result<CodeExchange> {
+        let Some(client) = self
+            .public_client_on(db, public_id, true)
+            .await?
+            .filter(|client| matches_callback(client, &code.authorization))
+        else {
+            return Ok(CodeExchange::Rejected);
+        };
+        let Some(grant) = self
+            .active_grant(db, &code.grant_id)
+            .await?
+            .filter(|g| g.client_id == client.id)
+        else {
+            return Ok(CodeExchange::Rejected);
+        };
+        let Some(pair) = issue(code, &grant, &client) else {
+            return Ok(CodeExchange::Rejected);
+        };
+        if pair.refresh.is_some() && !offline(&code.authorization.scopes) {
+            return Ok(CodeExchange::Rejected);
+        }
+        Ok(CodeExchange::Issued(
+            self.insert_pair(db, &grant.id, Some(code.id), &pair, now).await?,
+        ))
+    }
+
+    async fn active_grant(&self, db: &mut MySqlConnection, id: &str) -> sqlx::Result<Option<Grant>> {
+        let table = self.table(GRANT);
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id=? AND revoked_at IS NULL FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+    }
+
+    async fn insert_pair(
+        &self,
+        db: &mut MySqlConnection,
+        grant: &str,
+        code: Option<u64>,
+        pair: &TokenPair,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<u64> {
+        let table = self.table(TOKEN);
+        Ok(sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (mcp_grant_id, mcp_authorization_code_id, access_hash, access_expires_at,
+             refresh_hash, refresh_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        )))
+        .bind(grant)
+        .bind(code)
+        .bind(pair.access_hash.as_str())
+        .bind(pair.access_expires_at)
+        .bind(pair.refresh.as_ref().map(|(hash, _)| hash.as_str()))
+        .bind(pair.refresh.as_ref().map(|(_, expiry)| *expiry))
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await?
+        .last_insert_id())
+    }
+
+    async fn token_for_digest(&self, digest: &Digest, field: TokenLookup) -> sqlx::Result<Option<Token>> {
+        let table = self.table(TOKEN);
+        let predicate = match field {
+            TokenLookup::Access => "access_hash=?",
+            TokenLookup::Refresh => "refresh_hash=?",
+            TokenLookup::Either => "access_hash=? OR refresh_hash=?",
+        };
+        let mut query = sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE {predicate}")))
+            .bind(digest.as_str());
+        if matches!(field, TokenLookup::Either) {
+            query = query.bind(digest.as_str());
+        }
+        query.fetch_optional(&self.repo.pool).await
+    }
+
+    async fn token_on(&self, db: &mut MySqlConnection, id: u64) -> sqlx::Result<Option<Token>> {
+        let table = self.table(TOKEN);
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE id=? FOR UPDATE"
+        )))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+    }
+
+    /// Exchanges a refresh token while serializing rotation and revocation on its grant.
+    ///
+    /// The callback validates requested resource and scope without doing external I/O.
+    /// A retry inside the grace interval can replace a successor only if it was never used.
+    pub async fn rotate_refresh(
+        &self,
+        digest: &Digest,
+        client_id: &str,
+        now: OffsetDateTime,
+        refresh_grace_seconds: u32,
+        issue: impl FnOnce(&Token, &Grant) -> Option<TokenPair>,
+    ) -> sqlx::Result<RefreshExchange> {
+        let Some(observed) = self.token_for_digest(digest, TokenLookup::Refresh).await? else {
+            return Ok(RefreshExchange::Rejected);
+        };
+        let mut tx = self.repo.pool.begin().await?;
+        // A successor's foreign key also needs a code lock. Acquire it before
+        // the grant, in the same order used by exchange/replay.
+        if let Some(code_id) = observed.code_id {
+            let codes = self.table(CODE);
+            sqlx::query(AssertSqlSafe(format!(
+                "SELECT id FROM {codes} WHERE id=? FOR UPDATE"
+            )))
+            .bind(code_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
+        let result = self
+            .rotate_on(&mut tx, &observed, client_id, now, refresh_grace_seconds, issue)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn rotate_on(
+        &self,
+        db: &mut MySqlConnection,
+        observed: &Token,
+        client_id: &str,
+        now: OffsetDateTime,
+        grace: u32,
+        issue: impl FnOnce(&Token, &Grant) -> Option<TokenPair>,
+    ) -> sqlx::Result<RefreshExchange> {
+        let Some(grant) = self
+            .active_grant(db, &observed.grant_id)
+            .await?
+            .filter(|grant| grant.client_id == client_id && offline(&grant.scopes))
+        else {
+            return Ok(RefreshExchange::Rejected);
+        };
+        let Some(token) = self.token_on(db, observed.id).await? else {
+            return Ok(RefreshExchange::Rejected);
+        };
+        if token.refresh_expires_at.is_none_or(|expires| expires <= now) {
+            return Ok(RefreshExchange::Rejected);
+        }
+        if token.rotated_at != observed.rotated_at || token.replaced_by_id != observed.replaced_by_id {
+            return Ok(RefreshExchange::Contended);
+        }
+        let Some(pair) = issue(&token, &grant) else {
+            return Ok(RefreshExchange::Rejected);
+        };
+        let table = self.table(TOKEN);
+        if let Some(rotated) = token.rotated_at {
+            let elapsed = now - rotated;
+            let within = elapsed >= Duration::ZERO && elapsed <= Duration::seconds(grace.into());
+            let unused = if within && let Some(id) = token.replaced_by_id {
+                self.token_on(db, id).await?.filter(|next| {
+                    next.grant_id == grant.id
+                        && next.revoked_at.is_none()
+                        && next.rotated_at.is_none()
+                        && next.updated_at == next.created_at
+                })
+            } else {
+                None
+            };
+            let Some(successor) = unused else {
+                self.revoke_locked(db, &grant.id, now).await?;
+                return Ok(RefreshExchange::Replayed);
+            };
+            self.revoke_token(db, successor.id, now).await?;
+        } else if token.revoked_at.is_some() {
+            // A code replay can revoke a token without rotating it. It must not mint a successor.
+            self.revoke_locked(db, &grant.id, now).await?;
+            return Ok(RefreshExchange::Replayed);
+        } else {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET rotated_at=?, revoked_at=? WHERE id=?"
+            )))
+            .bind(now)
+            .bind(now)
+            .bind(token.id)
+            .execute(&mut *db)
+            .await?;
+        }
+        let id = self.insert_pair(db, &grant.id, token.code_id, &pair, now).await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET replaced_by_id=?, updated_at=? WHERE id=?"
+        )))
+        .bind(id)
+        .bind(now)
+        .bind(token.id)
+        .execute(db)
+        .await?;
+        Ok(RefreshExchange::Issued(id))
+    }
+
+    async fn revoke_token(&self, db: &mut MySqlConnection, id: u64, now: OffsetDateTime) -> sqlx::Result<()> {
+        let table = self.table(TOKEN);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET revoked_at=?, updated_at=? WHERE id=?"
+        )))
+        .bind(now)
+        .bind(now)
+        .bind(id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Authenticates a live access token and marks its first use for refresh replay detection.
+    ///
+    /// The caller must enforce live account eligibility and tool scopes before using the grant.
+    pub async fn authenticate_access_token(
+        &self,
+        presented: &str,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<Option<AuthenticatedMcpGrant>> {
+        if !secret::fits(presented) {
+            return Ok(None);
+        }
+        let digest = Digest::of(presented);
+        let Some(hint) = self.token_for_digest(&digest, TokenLookup::Access).await? else {
+            return Ok(None);
+        };
+        let mut tx = self.repo.pool.begin().await?;
+        let Some(grant) = self.active_grant(&mut tx, &hint.grant_id).await? else {
+            return Ok(None);
+        };
+        let Some(token) = self
+            .token_on(&mut tx, hint.id)
+            .await?
+            .filter(|token| live_access(token, now) && hash_eq(&token.access_hash, &digest))
+        else {
+            return Ok(None);
+        };
+        let Some(client) = self.client_on(&mut tx, &grant.client_id, false).await? else {
+            return Ok(None);
+        };
+        // Mark even when usage for this grant was just touched by a previous access token.
+        if token.updated_at == token.created_at {
+            let updated = next_version(token.created_at, now);
+            let tokens = self.table(TOKEN);
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {tokens} SET updated_at=? WHERE id=?"
+            )))
+            .bind(updated)
+            .bind(token.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let touch_grant = due(grant.last_used_at, now);
+        let touch_client = due(client.last_used_at, now);
+        if touch_grant {
+            self.touch_usage(&mut tx, GRANT, &grant.id, now).await?;
+        }
+        tx.commit().await?;
+        // Never acquire a client write lock while holding a grant lock.
+        if touch_client {
+            self.touch_client(&client.id, now).await?;
+        }
+        Ok(Some(AuthenticatedMcpGrant { grant, client }))
+    }
+
+    /// Revokes an active grant and all its tokens, only for the owning account.
+    pub async fn revoke_grant(
+        &self,
+        grant_id: &str,
+        user_id: u32,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<bool> {
+        let mut tx = self.repo.pool.begin().await?;
+        let owns = self
+            .active_grant(&mut tx, grant_id)
+            .await?
+            .is_some_and(|g| g.user_id == user_id);
+        if owns {
+            self.revoke_locked(&mut tx, grant_id, now).await?;
+        }
+        tx.commit().await?;
+        Ok(owns)
+    }
+
+    /// Revokes all active grants for an account and returns the number revoked.
+    pub async fn revoke_all_for_user(&self, user_id: u32, now: OffsetDateTime) -> sqlx::Result<u64> {
+        let mut tx = self.repo.pool.begin().await?;
+        let table = self.table(GRANT);
+        let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE user_id=? AND revoked_at IS NULL ORDER BY id FOR UPDATE"
+        )))
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &ids {
+            self.revoke_locked(&mut tx, id, now).await?;
+        }
+        tx.commit().await?;
+        Ok(ids.len() as u64)
+    }
+
+    /// Applies RFC 7009 revocation only to a live credential owned by this internal client ID.
+    ///
+    /// A route must return the same response for a missing token, a client mismatch and a revocation.
+    pub async fn revoke_live_token_grant(
+        &self,
+        digest: &Digest,
+        client_internal_id: &str,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<()> {
+        let Some(hint) = self.token_for_digest(digest, TokenLookup::Either).await? else {
+            return Ok(());
+        };
+        let mut tx = self.repo.pool.begin().await?;
+        if self
+            .active_grant(&mut tx, &hint.grant_id)
+            .await?
+            .is_some_and(|grant| grant.client_id == client_internal_id)
+            && self.token_on(&mut tx, hint.id).await?.is_some_and(|token| {
+                token.revoked_at.is_none()
+                    && ((token.access_expires_at > now && hash_eq(&token.access_hash, digest))
+                        || (token.refresh_expires_at.is_some_and(|expiry| expiry > now)
+                            && token
+                                .refresh_hash
+                                .as_deref()
+                                .is_some_and(|hash| hash_eq(hash, digest))))
+            })
+        {
+            self.revoke_locked(&mut tx, &hint.grant_id, now).await?;
+        }
+        tx.commit().await
+    }
+
+    async fn revoke_locked(
+        &self,
+        db: &mut MySqlConnection,
+        grant: &str,
+        now: OffsetDateTime,
+    ) -> sqlx::Result<()> {
+        let table = self.table(GRANT);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET revoked_at=?, updated_at=? WHERE id=?"
+        )))
+        .bind(now)
+        .bind(now)
+        .bind(grant)
+        .execute(&mut *db)
+        .await?;
+        let table = self.table(TOKEN);
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET revoked_at=?, updated_at=? WHERE mcp_grant_id=? AND revoked_at IS NULL"
+        )))
+        .bind(now)
+        .bind(now)
+        .bind(grant)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Lists an account's active and retained revoked connections.
+    pub async fn connections(&self, user_id: u32) -> sqlx::Result<Vec<Connection>> {
+        let mut tx = self.repo.pool.begin().await?;
+        let table = self.table(GRANT);
+        let grants: Vec<Grant> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE user_id=? ORDER BY revoked_at IS NOT NULL, COALESCE(last_used_at, created_at) DESC, id"
+        )))
+        .bind(user_id).fetch_all(&mut *tx).await?;
+        let mut connections = Vec::with_capacity(grants.len());
+        for grant in grants {
+            if let Some(client) = self.client_on(&mut tx, &grant.client_id, false).await? {
+                connections.push(Connection { grant, client });
+            }
+        }
+        tx.commit().await?;
+        Ok(connections)
+    }
+
+    /// Prunes expired approvals/codes, retained tokens and grants, and unused registrations.
+    ///
+    /// A code with live descendants is kept so code replay can still revoke them.
+    /// Active grants are never pruned based on age. Counts exclude FK cascades.
+    pub async fn prune_expired(
+        &self,
+        now: OffsetDateTime,
+        retention_days: u32,
+        cimd_retention: Duration,
+    ) -> sqlx::Result<Pruned> {
+        let pending = self.table(PENDING);
+        let codes = self.table(CODE);
+        let tokens = self.table(TOKEN);
+        let grants = self.table(GRANT);
+        let clients = self.table(CLIENT);
+        let cutoff = now.saturating_sub(Duration::days(retention_days.into()));
+        let mut counts = Pruned::default();
+        for (sql, params, count) in [
+            (format!("DELETE FROM {pending} WHERE expires_at<=?"), vec![now], &mut counts.pending),
+            (format!("DELETE FROM {tokens} WHERE (access_expires_at<=? AND
+                      (refresh_expires_at IS NULL OR refresh_expires_at<=?))"),
+             vec![cutoff, cutoff], &mut counts.tokens),
+            (format!("DELETE FROM {codes} WHERE expires_at<=? AND NOT EXISTS
+                      (SELECT 1 FROM {tokens} t WHERE t.mcp_authorization_code_id={codes}.id)"),
+             vec![now], &mut counts.codes),
+            (format!("DELETE FROM {grants} WHERE revoked_at<=?"), vec![cutoff], &mut counts.grants),
+            (format!("DELETE FROM {clients} WHERE
+                      ((registration='dcr' AND created_at<=?) OR (registration='cimd' AND metadata_fetched_at<=?))
+                      AND NOT EXISTS (SELECT 1 FROM {grants} g WHERE g.mcp_oauth_client_id={clients}.id FOR UPDATE)
+                      AND NOT EXISTS (SELECT 1 FROM {pending} p WHERE p.mcp_oauth_client_id={clients}.id FOR UPDATE)"),
+             vec![now.saturating_sub(Duration::days(30)), now.saturating_sub(cimd_retention)], &mut counts.clients),
+        ] {
+            let mut query = sqlx::query(AssertSqlSafe(sql));
+            for param in params {
+                query = query.bind(param);
+            }
+            *count = query.execute(&self.repo.pool).await?.rows_affected();
+        }
+        Ok(counts)
+    }
+}
+
+enum Registration {
+    Cimd,
+    Dcr,
+}
+
+enum TokenLookup {
+    Access,
+    Refresh,
+    Either,
+}
+
+fn matches_callback(client: &Client, auth: &Authorization) -> bool {
+    client
+        .redirect_uris
+        .iter()
+        .any(|registered| redirect_uri::matches(registered, &auth.redirect_uri))
+}
+
+fn offline(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "offline_access")
+}
+
+fn due(last: Option<OffsetDateTime>, now: OffsetDateTime) -> bool {
+    last.is_none_or(|last| last <= now.saturating_sub(USAGE_INTERVAL))
+}
+
+fn next_version(previous: Option<OffsetDateTime>, now: OffsetDateTime) -> OffsetDateTime {
+    previous.map_or(now, |previous| now.max(previous.saturating_add(STORED_TICK)))
+}
+
+fn live_access(token: &Token, now: OffsetDateTime) -> bool {
+    token.revoked_at.is_none() && token.access_expires_at > now
+}
+
+fn hash_eq(stored: &str, digest: &Digest) -> bool {
+    bool::from(stored.as_bytes().ct_eq(digest.as_str().as_bytes()))
+}

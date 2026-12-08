@@ -168,6 +168,7 @@
   "role_manage_own_entity_permissions": "Manage permissions on own book, chapter & pages",
   "role_manage_page_templates": "Manage page templates",
   "role_access_api": "Access system API",
+  "role_access_mcp": "Access MCP server",
   "role_manage_settings": "Manage app settings",
   "role_export_content": "Export content",
   "role_import_content": "Import content",

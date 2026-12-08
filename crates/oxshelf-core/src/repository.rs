@@ -52,6 +52,7 @@ impl Repository {
             .connect_with(config.database_options())
             .await?;
         let baseline = schema::migrate(&pool, config.table_prefix()).await?;
+        schema::migrate_oxshelf(&pool, config.table_prefix()).await?;
         Ok((
             Self::new(pool, config.table_prefix().clone())
                 .with_content_options(crate::entities::ContentOptions::from_config(config))

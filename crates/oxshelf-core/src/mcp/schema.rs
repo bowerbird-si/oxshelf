@@ -1,0 +1,150 @@
+use sqlx::{AssertSqlSafe, Connection, MySqlConnection};
+
+use crate::schema::TablePrefix;
+
+const PERMISSION: &str = "2026_12_08_000001_add_access_mcp_permission";
+const OAUTH: &str = "2026_12_08_000002_create_mcp_oauth_tables";
+const ATTRIBUTION: &str = "2026_12_08_000003_create_mcp_attribution_tables";
+
+pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> sqlx::Result<()> {
+    let ledger = prefix.table("oxshelf_migrations");
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE IF NOT EXISTS {ledger} (migration VARCHAR(191) PRIMARY KEY,
+         applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"
+    )))
+    .execute(&mut *db)
+    .await?;
+    let applied: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT migration FROM {ledger}")))
+        .fetch_all(&mut *db)
+        .await?;
+    let record = format!("INSERT INTO {ledger} (migration) VALUES (?)");
+    if !applied.iter().any(|name| name == PERMISSION) {
+        let permissions = prefix.table("role_permissions");
+        let pivot = prefix.table("permission_role");
+        let mut tx = db.begin().await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT IGNORE INTO {permissions} (name, created_at, updated_at) VALUES ('access-mcp', NOW(), NOW())"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT IGNORE INTO {pivot} (permission_id, role_id)
+             SELECT mcp.id, rp.role_id FROM {pivot} rp
+             JOIN {permissions} api ON api.id=rp.permission_id
+             JOIN {permissions} mcp ON mcp.name='access-mcp'
+             WHERE api.name='access-api'"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(AssertSqlSafe(record.as_str()))
+            .bind(PERMISSION)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+
+    let version: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&mut *db).await?;
+    let collation = if version.contains("MariaDB") {
+        "utf8mb4_nopad_bin"
+    } else {
+        "utf8mb4_0900_bin"
+    };
+    // DDL auto-commits. A failed/interrupted batch can restart at the first missing table.
+    for (name, ddl) in [(OAUTH, OAUTH_DDL), (ATTRIBUTION, ATTRIBUTION_DDL)] {
+        if applied.iter().any(|applied| applied == name) {
+            continue;
+        }
+        for table in ddl {
+            let sql = table.replace("__P__", prefix.as_str());
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE TABLE IF NOT EXISTS {sql} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={collation}"
+            )))
+            .execute(&mut *db)
+            .await?;
+        }
+        sqlx::query(AssertSqlSafe(record.as_str()))
+            .bind(name)
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
+}
+
+// Explicit defaults prevent older MariaDB's implicit ON UPDATE behavior
+// for the first non-null TIMESTAMP column. Usage and rotation must not move expiry.
+const OAUTH_DDL: &[&str] = &[
+    "`__P__mcp_oauth_clients` (
+        id CHAR(26) PRIMARY KEY, client_id VARCHAR(512) NOT NULL,
+        registration VARCHAR(8) NOT NULL, name VARCHAR(120), client_uri VARCHAR(512),
+        logo_uri VARCHAR(512), redirect_uris JSON NOT NULL, family VARCHAR(32) NOT NULL,
+        metadata_fetched_at TIMESTAMP(6) NULL, last_used_at TIMESTAMP(6) NULL,
+        created_at TIMESTAMP(6) NULL, updated_at TIMESTAMP(6) NULL,
+        UNIQUE KEY `__P__mcp_client_id_unique` (client_id)
+    )",
+    "`__P__mcp_grants` (
+        id CHAR(26) PRIMARY KEY, mcp_oauth_client_id CHAR(26) NOT NULL, user_id INT UNSIGNED NOT NULL,
+        scopes JSON NOT NULL, family VARCHAR(32) NOT NULL, last_used_at TIMESTAMP(6) NULL,
+        revoked_at TIMESTAMP(6) NULL, created_at TIMESTAMP(6) NULL, updated_at TIMESTAMP(6) NULL,
+        KEY `__P__mcp_grant_user_revoked_idx` (user_id, revoked_at),
+        CONSTRAINT `__P__mcp_grant_client_fk` FOREIGN KEY (mcp_oauth_client_id)
+            REFERENCES `__P__mcp_oauth_clients` (id) ON DELETE CASCADE,
+        CONSTRAINT `__P__mcp_grant_user_fk` FOREIGN KEY (user_id)
+            REFERENCES `__P__users` (id) ON DELETE CASCADE
+    )",
+    "`__P__mcp_authorization_requests` (
+        id CHAR(26) PRIMARY KEY, mcp_oauth_client_id CHAR(26) NOT NULL,
+        redirect_uri TEXT NOT NULL, state TEXT, code_challenge VARCHAR(128) NOT NULL,
+        scopes JSON NOT NULL, resource VARCHAR(512), expires_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        created_at TIMESTAMP(6) NULL, updated_at TIMESTAMP(6) NULL,
+        KEY `__P__mcp_request_expiry_idx` (expires_at),
+        CONSTRAINT `__P__mcp_request_client_fk` FOREIGN KEY (mcp_oauth_client_id)
+            REFERENCES `__P__mcp_oauth_clients` (id) ON DELETE CASCADE
+    )",
+    "`__P__mcp_authorization_codes` (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, code_hash CHAR(64) NOT NULL,
+        mcp_grant_id CHAR(26) NOT NULL, redirect_uri TEXT NOT NULL, code_challenge VARCHAR(128) NOT NULL,
+        resource VARCHAR(512), scopes JSON NOT NULL, expires_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        used_at TIMESTAMP(6) NULL, created_at TIMESTAMP(6) NULL, updated_at TIMESTAMP(6) NULL,
+        UNIQUE KEY `__P__mcp_code_hash_unique` (code_hash),
+        KEY `__P__mcp_code_expiry_idx` (expires_at),
+        CONSTRAINT `__P__mcp_code_grant_fk` FOREIGN KEY (mcp_grant_id)
+            REFERENCES `__P__mcp_grants` (id) ON DELETE CASCADE
+    )",
+    "`__P__mcp_tokens` (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, mcp_grant_id CHAR(26) NOT NULL,
+        mcp_authorization_code_id BIGINT UNSIGNED, access_hash CHAR(64) NOT NULL,
+        access_expires_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), refresh_hash CHAR(64), refresh_expires_at TIMESTAMP(6) NULL,
+        replaced_by_id BIGINT UNSIGNED, rotated_at TIMESTAMP(6) NULL, revoked_at TIMESTAMP(6) NULL,
+        created_at TIMESTAMP(6) NULL, updated_at TIMESTAMP(6) NULL,
+        UNIQUE KEY `__P__mcp_token_access_unique` (access_hash),
+        UNIQUE KEY `__P__mcp_token_refresh_unique` (refresh_hash),
+        KEY `__P__mcp_token_expiry_idx` (refresh_expires_at),
+        CONSTRAINT `__P__mcp_token_grant_fk` FOREIGN KEY (mcp_grant_id)
+            REFERENCES `__P__mcp_grants` (id) ON DELETE CASCADE,
+        CONSTRAINT `__P__mcp_token_code_fk` FOREIGN KEY (mcp_authorization_code_id)
+            REFERENCES `__P__mcp_authorization_codes` (id) ON DELETE SET NULL
+    )",
+];
+
+const ATTRIBUTION_DDL: &[&str] = &[
+    "`__P__mcp_revision_attributions` (
+        revision_id INT UNSIGNED PRIMARY KEY, grant_id CHAR(26),
+        client_id VARCHAR(512) NOT NULL, client_name VARCHAR(120) NOT NULL,
+        client_host VARCHAR(255) NOT NULL DEFAULT '', client_family VARCHAR(32) NOT NULL,
+        client_verdict VARCHAR(24) NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT `__P__mcp_revision_attribution_fk` FOREIGN KEY (revision_id)
+            REFERENCES `__P__page_revisions` (id) ON DELETE CASCADE,
+        CONSTRAINT `__P__mcp_revision_grant_fk` FOREIGN KEY (grant_id)
+            REFERENCES `__P__mcp_grants` (id) ON DELETE SET NULL
+    )",
+    "`__P__mcp_activity_attributions` (
+        activity_id INT UNSIGNED PRIMARY KEY, grant_id CHAR(26),
+        client_id VARCHAR(512) NOT NULL, client_name VARCHAR(120) NOT NULL,
+        client_host VARCHAR(255) NOT NULL DEFAULT '', client_family VARCHAR(32) NOT NULL,
+        client_verdict VARCHAR(24) NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT `__P__mcp_activity_attribution_fk` FOREIGN KEY (activity_id)
+            REFERENCES `__P__activities` (id) ON DELETE CASCADE,
+        CONSTRAINT `__P__mcp_activity_grant_fk` FOREIGN KEY (grant_id)
+            REFERENCES `__P__mcp_grants` (id) ON DELETE SET NULL
+    )",
+];

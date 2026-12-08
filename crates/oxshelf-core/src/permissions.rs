@@ -103,6 +103,7 @@ permission_names! {
     BookshelfDeleteOwn => "bookshelf-delete-own",
     TemplatesManage => "templates-manage",
     AccessApi => "access-api",
+    AccessMcp => "access-mcp",
     ContentExport => "content-export",
     EditorChange => "editor-change",
     ReceiveNotifications => "receive-notifications",

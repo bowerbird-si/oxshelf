@@ -229,6 +229,7 @@ pub struct OxShelfConfig {
     saml2: Saml2Config,
     oidc: OidcConfig,
     social: SocialConfig,
+    mcp: crate::mcp::McpConfig,
 }
 
 impl fmt::Debug for OxShelfConfig {
@@ -262,6 +263,10 @@ impl OxShelfConfig {
             || app_url.fragment().is_some()
         {
             return Err(ConfigError::Invalid("APP_URL"));
+        }
+        let mcp = crate::mcp::McpConfig::parse(get)?;
+        if get("APP_ENV") == Some("production") {
+            mcp.validate_https(app_url.as_str(), "production")?;
         }
         let mount_path = app_url.path().trim_end_matches('/').to_owned();
         if !mount_path
@@ -404,6 +409,7 @@ impl OxShelfConfig {
             saml2,
             oidc,
             social,
+            mcp,
             iframe_sources,
             values,
             app_url,
@@ -416,6 +422,15 @@ impl OxShelfConfig {
             image_storage,
             attachment_storage,
         })
+    }
+
+    /// Validated OAuth and MCP server settings.
+    pub fn mcp(&self) -> &crate::mcp::McpConfig {
+        &self.mcp
+    }
+
+    pub(crate) fn app_url(&self) -> &Url {
+        &self.app_url
     }
 
     /// Validated application time zone for calendar dates, UTC by default.

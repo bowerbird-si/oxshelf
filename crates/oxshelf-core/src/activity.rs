@@ -328,10 +328,13 @@ impl Repository {
             .map(str::to_owned)
             .or_else(|| AUDIT_IP.try_with(Clone::clone).ok())
             .unwrap_or_default();
-        Ok(sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())")))
+        let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())")))
             .bind(event).bind(detail).bind(actor).bind(ip)
             .bind(target.map(|target| target.0)).bind(target.map(|target| target.1))
-            .execute(db).await?.last_insert_id())
+            .execute(&mut *db).await?.last_insert_id();
+        self.insert_mcp_attribution(db, crate::mcp::attribution::Target::Activity, id)
+            .await?;
+        Ok(id)
     }
 }
 

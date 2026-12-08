@@ -24,6 +24,7 @@ pub mod entities;
 pub mod exports;
 pub mod hooks;
 pub mod markdown;
+pub mod mcp;
 pub mod permissions;
 pub mod references;
 pub mod revisions;

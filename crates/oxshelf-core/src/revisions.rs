@@ -33,6 +33,8 @@ pub struct PageInput<'a> {
     pub template: Option<bool>,
     /// Replacement tags when supplied, including an explicit empty list.
     pub tags: Option<Vec<crate::collaboration::Tag>>,
+    /// Rejects an update if another writer has changed the revision count.
+    pub expected_revision_count: Option<u32>,
 }
 
 /// Selects an editor for content supplied by an API request or portable import.
@@ -116,6 +118,13 @@ pub struct RevisionMeta {
     pub revision_number: i32,
     /// Whether the historical content was authored as Markdown.
     pub is_markdown: bool,
+}
+
+fn check_revision_count(expected: Option<u32>, actual: u32) -> DomainResult<()> {
+    if let Some(expected) = expected.filter(|&expected| expected != actual) {
+        return Err(DomainError::RevisionConflict { expected, actual });
+    }
+    Ok(())
 }
 
 fn key(id: u64) -> EntityKey {
@@ -567,6 +576,7 @@ impl Repository {
         if page.draft && api.is_none() {
             return Err(DomainError::Invalid("page is not published"));
         }
+        check_revision_count(input.expected_revision_count, page.revision_count)?;
         let mut editor = input.editor;
         if let Some((parent, priority)) = api {
             let current = page
@@ -783,6 +793,8 @@ impl Repository {
         let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (page_id,name,html,text,created_by,created_at,updated_at,slug,book_slug,type,markdown,summary,revision_number) VALUES (?,?,?,?,?,NOW(),NOW(),?,?,?,?,?,?)")))
             .bind(page.entity.key.id).bind(&page.entity.name).bind(&page.html).bind(&page.text).bind(actor).bind(&page.entity.slug).bind(book)
             .bind(kind).bind(&page.markdown).bind(summary).bind(number).execute(&mut *db).await?.last_insert_id();
+        self.insert_mcp_attribution(db, crate::mcp::attribution::Target::Revision, id)
+            .await?;
         if kind == "version" {
             self.prune_revisions(db, page.entity.key.id).await?;
         }
@@ -969,12 +981,26 @@ impl Repository {
         page: u64,
         revision: u32,
     ) -> DomainResult<Page> {
+        self.restore_revision_checked(actor, page, revision, None).await
+    }
+
+    /// Restores a version only if the optional revision count still matches.
+    ///
+    /// Requires revision history access and permission to view and update the page.
+    pub async fn restore_revision_checked(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        revision: u32,
+        expected_revision_count: Option<u32>,
+    ) -> DomainResult<Page> {
         actor.require(Permission::RevisionViewAll)?;
         let mut tx = self.pool.begin().await?;
         self.lock_domain(&mut tx).await?;
         let current = self
             .editable_page(&mut tx, actor, page, Permission::Update)
             .await?;
+        check_revision_count(expected_revision_count, current.revision_count)?;
         let old = self.revision_on(&mut tx, page, revision, "version").await?;
         let summary = format!(
             "Restored from revision {revision} ({})",

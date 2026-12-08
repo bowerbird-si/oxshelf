@@ -117,6 +117,7 @@ fn input<'a>(req: &'a WebRequest<'_>) -> Result<PageInput<'a>> {
         editor: fields.get("editor"),
         template: fields.get("template").map(checked),
         tags: super::m2::collaboration::tags_input(req)?,
+        expected_revision_count: None,
     })
 }
 

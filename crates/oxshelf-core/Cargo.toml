@@ -19,6 +19,8 @@ oxshelf-mail = { path = "../oxshelf-mail", version = "0.1.0" }
 bcrypt = "0.19"
 deunicode = "1"
 laravel-rust-htmldiff.workspace = true
+laravel-rust-mcp-oauth.workspace = true
+ulid = "1"
 laravel-rust-purifier = "0.1"
 laravel-rust-markdown = "0.1"
 laravel-rust-html-to-markdown = "0.1"

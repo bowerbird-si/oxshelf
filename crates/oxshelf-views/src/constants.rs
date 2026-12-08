@@ -7,6 +7,7 @@ pub(crate) fn permission(key: &str) -> &str {
         "Update" => "update",
         "Delete" => "delete",
         "AccessApi" => "access-api",
+        "AccessMcp" => "access-mcp",
         "ContentExport" => "content-export",
         "ContentImport" => "content-import",
         "EditorChange" => "editor-change",

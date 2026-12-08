@@ -1,6 +1,7 @@
 //! Fresh-install SQL and read-only recognition of the pinned BookStack baseline.
 
-use sqlx::{AssertSqlSafe, Connection, MySqlConnection, MySqlPool};
+use sqlx::pool::PoolConnection;
+use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool};
 use std::collections::BTreeSet;
 
 /// BookStack tag used to produce the baseline.
@@ -105,6 +106,23 @@ pub enum MigrationError {
 /// restore the database or use an empty namespace. Existing databases are
 /// recognized by table presence and migration ledger, not altered or upgraded.
 pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
+    let mut conn = migration_lock(pool, prefix).await?;
+    migrate_locked(&mut conn, prefix).await
+}
+
+/// Applies OxShelf-only additions without changing the BookStack migration ledger.
+///
+/// Run after [migrate] on the same pool and prefix.
+pub async fn migrate_oxshelf(pool: &MySqlPool, prefix: &TablePrefix) -> Result<(), MigrationError> {
+    let mut conn = migration_lock(pool, prefix).await?;
+    crate::mcp::schema::migrate(&mut conn, prefix).await?;
+    Ok(())
+}
+
+async fn migration_lock(
+    pool: &MySqlPool,
+    prefix: &TablePrefix,
+) -> Result<PoolConnection<MySql>, MigrationError> {
     let mut conn = pool.acquire().await?;
     // The server releases the advisory lock when the connection closes, even
     // if this future is cancelled with a transaction in progress.
@@ -117,7 +135,7 @@ pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline,
     if locked != Some(1) {
         return Err(MigrationError::Locked);
     }
-    migrate_locked(&mut conn, prefix).await
+    Ok(conn)
 }
 
 async fn migrate_locked(
