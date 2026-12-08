@@ -46,7 +46,7 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
         if !(value.starts_with("https://") || value.starts_with("http://"))
             || value
                 .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
             || Url::parse(value).is_err()
         {
             return Err(invalid(

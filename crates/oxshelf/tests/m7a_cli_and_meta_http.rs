@@ -6,10 +6,11 @@ mod common;
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
     routing::get,
 };
 use common::{Fixture, Result, live};
+use laravel_rust_ldap_core::{LdapEntry, MockTransport};
 use oxshelf::{Services, WebApp, cli, web_router};
 use oxshelf_cache::{FileCache, FileSessions, SessionStore};
 use oxshelf_core::{
@@ -25,9 +26,11 @@ use sqlx::AssertSqlSafe;
 use std::{
     io::{self, Write},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 use tower::ServiceExt;
+use url::form_urlencoded;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -469,23 +472,80 @@ async fn create_admin_for_both_seeds_and_delete_only_non_admin_users() -> Result
 async fn external_id_only_admins_can_establish_sessions_and_keep_passwords_private() -> Result {
     live(|f| async move {
         f.install_oxshelf().await?;
-        let config = config(&f, &[])?;
+        let base_config = config(&f, &[])?;
         let temp = tempfile::tempdir()?;
-        for (extra, email, external) in [
-            (Some("--initial"), "initial-admin@example.test", "initial-sso"),
-            (None, "fresh-admin@example.test", "fresh-sso"),
+        let ldap_config = config(
+            &f,
+            &[
+                ("AUTH_METHOD", "ldap"),
+                ("LDAP_SERVER", "ldaps://ldap.example.test"),
+                ("LDAP_BASE_DN", "dc=example,dc=test"),
+                ("LDAP_USER_FILTER", "(&(uid={user}))"),
+                ("LDAP_ID_ATTRIBUTE", "uid"),
+                ("LDAP_EMAIL_ATTRIBUTE", "mail"),
+                ("LDAP_DISPLAY_NAME_ATTRIBUTE", "cn"),
+            ],
+        )?;
+        let transport = Arc::new(
+            MockTransport::new()
+                .with_allow_anonymous(true)
+                .with_credential("uid=initial-sso,dc=example,dc=test", "initial-ldap-secret")
+                .with_credential("uid=fresh-sso,dc=example,dc=test", "fresh-ldap-secret")
+                .with_search_result(
+                    r"(&(uid=\69\6e\69\74\69\61\6c\2d\73\73\6f))",
+                    vec![
+                        LdapEntry::new("uid=initial-sso,dc=example,dc=test")
+                            .with_attr("uid", ["initial-sso"])
+                            .with_attr("mail", ["initial-admin@example.test"])
+                            .with_attr("cn", ["Initial External Admin"]),
+                    ],
+                )
+                .with_search_result(
+                    r"(&(uid=\66\72\65\73\68\2d\73\73\6f))",
+                    vec![
+                        LdapEntry::new("uid=fresh-sso,dc=example,dc=test")
+                            .with_attr("uid", ["fresh-sso"])
+                            .with_attr("mail", ["fresh-admin@example.test"])
+                            .with_attr("cn", ["Fresh External Admin"]),
+                    ],
+                ),
+        );
+        let root = Path::new(ROOT);
+        let mut services =
+            Services::load(&ldap_config, root).map_err(|error| io::Error::other(error.to_string()))?;
+        services.sessions = Box::new(FileSessions::new(temp.path(), Duration::from_secs(60)));
+        let app = web_router(
+            WebApp::new(ldap_config, f.repo.clone(), services, root)?.with_ldap_transport(transport),
+        );
+
+        for (extra, email, name, external, ldap_pass) in [
+            (
+                Some("--initial"),
+                "initial-admin@example.test",
+                "Initial External Admin",
+                "initial-sso",
+                "initial-ldap-secret",
+            ),
+            (
+                None,
+                "fresh-admin@example.test",
+                "Fresh External Admin",
+                "fresh-sso",
+                "fresh-ldap-secret",
+            ),
         ] {
             let email_arg = format!("--email={email}");
+            let name_arg = format!("--name={name}");
             let external_arg = format!("--external-auth-id={external}");
             let mut args = vec![
                 "bookstack:create-admin",
                 &email_arg,
                 &external_arg,
-                "--name=External Admin",
+                &name_arg,
                 "-n",
             ];
             args.extend(extra);
-            let (code, out, err) = command(&f, &config, temp.path(), &args, "").await?;
+            let (code, out, err) = command(&f, &base_config, temp.path(), &args, "").await?;
             assert_eq!(code, 0);
             assert_eq!(out, "Admin account configured.\n");
             assert!(err.is_empty());
@@ -499,12 +559,61 @@ async fn external_id_only_admins_can_establish_sessions_and_keep_passwords_priva
             assert_eq!(id == 1, extra.is_some());
             assert_eq!(external_id, external);
             assert!(hash.starts_with("$2"));
-            let candidate = f.repo.session_candidate(id).await?;
-            assert!(candidate.is_some_and(|user| user.is_admin()));
+
+            // Exercise the full external HTTP login flow and access an admin-only route.
+            let login_page = app
+                .clone()
+                .oneshot(Request::builder().uri("/login").body(Body::empty())?)
+                .await?;
+            assert_eq!(login_page.status(), StatusCode::OK);
+            let guest_cookie = session_cookie(login_page.headers())?;
+            let login_html =
+                String::from_utf8(to_bytes(login_page.into_body(), 3 * 1024 * 1024).await?.to_vec())?;
+            let csrf = extract_csrf(&login_html)?;
+            let form_body = form_urlencoded::Serializer::new(String::new())
+                .append_pair("_token", &csrf)
+                .append_pair("username", external)
+                .append_pair("password", ldap_pass)
+                .finish();
+            let post_login = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/login")
+                        .header(header::COOKIE, &guest_cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(form_body))?,
+                )
+                .await?;
+            assert_eq!(post_login.status(), StatusCode::FOUND);
+            assert_eq!(post_login.headers()[header::LOCATION], "/");
+            let auth_cookie = session_cookie(post_login.headers())?;
+            assert_ne!(auth_cookie, guest_cookie);
+            let users_page = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/settings/users")
+                        .header(header::COOKIE, &auth_cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(users_page.status(), StatusCode::OK);
+            let users_html =
+                String::from_utf8(to_bytes(users_page.into_body(), 3 * 1024 * 1024).await?.to_vec())?;
+            assert!(
+                users_html.contains(name),
+                "expected admin name in /settings/users"
+            );
+            assert!(
+                users_html.contains(email),
+                "expected admin email in /settings/users"
+            );
         }
         let (code, output, _) = command(
             &f,
-            &config,
+            &base_config,
             temp.path(),
             &[
                 "bookstack:create-admin",
@@ -528,6 +637,30 @@ async fn external_id_only_admins_can_establish_sessions_and_keep_passwords_priva
         Ok(())
     })
     .await
+}
+
+fn session_cookie(headers: &axum::http::HeaderMap) -> Result<String> {
+    for value in headers.get_all(header::SET_COOKIE) {
+        let text = value.to_str()?;
+        if let Some(pair) = text.split(';').next()
+            && pair.starts_with("oxshelf_session=")
+        {
+            return Ok(pair.to_owned());
+        }
+    }
+    Err(io::Error::other("missing oxshelf_session cookie").into())
+}
+
+fn extract_csrf(html: &str) -> Result<String> {
+    let needle = r#"name="_token" value=""#;
+    let start = html
+        .find(needle)
+        .ok_or_else(|| io::Error::other("missing CSRF input"))?
+        + needle.len();
+    let end = html[start..]
+        .find('"')
+        .ok_or_else(|| io::Error::other("unterminated CSRF input"))?;
+    Ok(html[start..start + end].to_owned())
 }
 
 #[tokio::test]
@@ -619,6 +752,13 @@ async fn create_admin_reads_a_password_on_a_real_pty_without_echo() -> Result {
                 .windows(b"Admin account configured.".len())
                 .any(|line| line == b"Admin account configured.")
         );
+        let interrupted: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {} WHERE email='interrupted@example.test'",
+            f.table("users")
+        )))
+        .fetch_one(&f.pool)
+        .await?;
+        assert_eq!(interrupted, 0);
         assert!(
             !output
                 .stdout
@@ -710,7 +850,7 @@ async fn url_updates_literal_html_markdown_and_json_and_emits_safe_encoding_sql(
         let dir = tempfile::tempdir()?;
         let config = config(&f, &[])?;
         let old = "https://old.example.test/wiki";
-        let new = "https://new.example.test/wiki/it's";
+        let new = "https://new.example.test/wiki/docs";
         sample_book(&f, old).await?;
         let values = [
             ("attachments", "path", "INSERT INTO @ (name,path,extension,uploaded_to,external,`order`) VALUES ('file',?,'',1,1,0)"),
@@ -733,8 +873,14 @@ async fn url_updates_literal_html_markdown_and_json_and_emits_safe_encoding_sql(
             sqlx::query(AssertSqlSafe(format!("INSERT INTO {settings} (setting_key,value,type) VALUES (?,?,?)")))
                 .bind(key).bind(value).bind(kind).execute(&f.pool).await?;
         }
-        for invalid in ["https://bad.example.test/\"url", "https://bad.example.test/\\url",
-            "https://bad.example.test/ url", "https://bad.example.test/\x1f", "https://bad.example.test/\x7f"] {
+        for invalid in [
+            "https://bad.example.test/\"url",
+            "https://bad.example.test/it's",
+            "https://bad.example.test/\\url",
+            "https://bad.example.test/ url",
+            "https://bad.example.test/\x1f",
+            "https://bad.example.test/\x7f",
+        ] {
             for (from, to) in [(old, invalid), (invalid, new)] {
                 assert!(command(&f, &config, dir.path(), &["bookstack:update-url", from, to, "-f"], "").await.is_err());
             }
@@ -891,7 +1037,16 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
         let images = f.table("images");
         exec(&f, format!("UPDATE {users} SET image_id=(SELECT id FROM {images} WHERE name='user') WHERE id=1")).await?;
         let mut drawings = Vec::new();
-        for name in ["current-drawing", "revision-drawing", "encoded-drawing", "nearby-drawing"] {
+        for name in [
+            "current-drawing",
+            "revision-drawing",
+            "encoded-drawing",
+            "nearby-drawing",
+            "book-desc-drawing",
+            "chapter-desc-drawing",
+            "unquoted-page-drawing",
+            "unquoted-nearby-drawing",
+        ] {
             let id = sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to) VALUES (?,?,?,'drawio',1)"
             )))
@@ -900,9 +1055,34 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
             drawings.push(id);
             std::fs::write(folder.join(format!("{name}.png")), b"fixture")?;
         }
+        exec(
+            &f,
+            format!(
+                "INSERT INTO {} (id,type,name,slug,book_id,priority,created_by,updated_by,owned_by)
+                 VALUES (1,'chapter','Chapter','chapter',1,0,1,1,1)",
+                f.table("entities")
+            ),
+        )
+        .await?;
+        let containers = f.table("entity_container_data");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {containers} SET description_html=? WHERE entity_type='book' AND entity_id=1"
+        )))
+        .bind(format!(r#"<div drawio-diagram="{}"><img src="/preview"></div>"#, drawings[4]))
+        .execute(&f.pool)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {containers} (entity_id,entity_type,description,description_html) VALUES (1,'chapter','',?)"
+        )))
+        .bind(format!("<div drawio-diagram={}><img src=/preview></div>", drawings[5]))
+        .execute(&f.pool)
+        .await?;
         let pages = f.table("entity_page_data");
         sqlx::query(AssertSqlSafe(format!("UPDATE {pages} SET html=CONCAT(html, ?), markdown=? WHERE page_id=1")))
-            .bind(format!(r#"<div drawio-diagram="{}"><img src="/preview"></div>"#, drawings[0]))
+            .bind(format!(
+                r#"<div drawio-diagram="{}"><img src="/preview"></div><div drawio-diagram={} class="d"><img src="/p"></div><div drawio-diagram={}0></div>"#,
+                drawings[0], drawings[6], drawings[7]
+            ))
             .bind(format!("&lt;div drawio-diagram=&#x22;{}&quot;&gt; <img drawio-diagram='{}0'>", drawings[2], drawings[3]))
             .execute(&f.pool).await?;
         let revisions = f.table("page_revisions");
@@ -912,21 +1092,37 @@ async fn cleanup_preserves_image_ids_in_pages_and_revisions_and_referenced_avata
         let (_, output, _) = command(&f, &config, root.path(), &["bookstack:cleanup-images", "-v"], "").await?;
         assert!(output.contains("unused.png"));
         assert!(output.contains("nearby-drawing.png"));
+        assert!(output.contains("unquoted-nearby-drawing.png"));
         assert!(!output.contains("history.png"));
         assert!(!output.contains("revision-drawing.png"));
-        assert_eq!(count(&f, "images").await?, 11);
+        assert!(!output.contains("book-desc-drawing.png"));
+        assert!(!output.contains("chapter-desc-drawing.png"));
+        assert!(!output.contains("unquoted-page-drawing.png"));
+        assert_eq!(count(&f, "images").await?, 15);
         assert_eq!(command(&f, &config, root.path(), &["bookstack:cleanup-images", "-f", "-n"], "").await?.0, 0);
         assert!(!folder.join("unused.png").exists());
         assert!(!folder.join("nearby-drawing.png").exists());
-        assert_eq!(count(&f, "images").await?, 9);
+        assert!(!folder.join("unquoted-nearby-drawing.png").exists());
+        assert_eq!(count(&f, "images").await?, 12);
         assert!(folder.join("revision-drawing.png").is_file());
         assert_eq!(command(&f, &config, root.path(), &["bookstack:cleanup-images", "-a", "-f", "-n"], "").await?.0, 0);
         assert!(!folder.join("history.png").exists());
         assert!(!folder.join("revision-drawing.png").exists());
-        for name in ["current", "book", "shelf", "user", "system", "current-drawing", "encoded-drawing"] {
-            assert!(folder.join(format!("{name}.png")).is_file());
+        for name in [
+            "current",
+            "book",
+            "shelf",
+            "user",
+            "system",
+            "current-drawing",
+            "encoded-drawing",
+            "book-desc-drawing",
+            "chapter-desc-drawing",
+            "unquoted-page-drawing",
+        ] {
+            assert!(folder.join(format!("{name}.png")).is_file(), "expected {name}.png to survive");
         }
-        assert_eq!(count(&f, "images").await?, 7);
+        assert_eq!(count(&f, "images").await?, 10);
         Ok(())
     }).await
 }

@@ -1172,19 +1172,25 @@ impl ImageService<'_> {
     pub async fn cleanup_unused_images(&self, revisions: bool, dry_run: bool) -> DomainResult<Vec<String>> {
         let images = self.repo.prefix.table("images");
         let pages = self.repo.prefix.table("entity_page_data");
+        let containers = self.repo.prefix.table("entity_container_data");
         let history = self.repo.prefix.table("page_revisions");
         let users = self.repo.prefix.table("users");
-        // Match whole numeric attributes, including HTML-escaped quotes in Markdown.
-        // CAST keeps case-insensitive SQL collations from conflating stored path bytes.
+        // Match whole numeric attributes (quoted, HTML-escaped, or unquoted with an
+        // explicit boundary). CAST keeps case-insensitive collations byte-exact on paths.
+        let drawing = "CONCAT('[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(', q.double_quote,
+            '0*', i.id, q.double_quote, '|', q.single_quote, '0*', i.id, q.single_quote,
+            '|0*', i.id, '([[:space:]>/]|$))')";
         let used = |alias: &str| {
-            let drawing = "CONCAT('[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(', q.double_quote,
-                '0*', i.id, q.double_quote, '|', q.single_quote, '0*', i.id, q.single_quote, ')')";
             format!(
                 "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.html AS BINARY))>0 OR
                  LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.markdown AS BINARY))>0 OR
                  (i.type='drawio' AND ({alias}.html REGEXP {drawing} OR {alias}.markdown REGEXP {drawing}))"
             )
         };
+        let container_used = format!(
+            "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST(c.description_html AS BINARY))>0 OR
+             (i.type='drawio' AND c.description_html REGEXP {drawing})"
+        );
         let current = used("p");
         let revision = used("h");
         let query = format!(
@@ -1195,6 +1201,7 @@ impl ImageService<'_> {
                 i.type IN ('gallery','drawio') OR (i.type='user' AND
                     NOT EXISTS (SELECT 1 FROM {users} u WHERE u.image_id=i.id)))
              AND NOT EXISTS (SELECT 1 FROM {pages} p WHERE {current})
+             AND NOT EXISTS (SELECT 1 FROM {containers} c WHERE {container_used})
              AND (NOT ? OR NOT EXISTS (SELECT 1 FROM {history} h WHERE {revision}))
              ORDER BY i.id LIMIT 100"#
         );

@@ -238,18 +238,36 @@ impl Console<'_> {
         Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
     }
 
-    fn read_password(&mut self, prompt: &str) -> Result<String> {
+    async fn read_password(&mut self, prompt: &str) -> Result<PasswordRead> {
         if !self.terminal_stdin {
-            return self.prompt(prompt);
+            return Ok(PasswordRead::Entered(self.prompt(prompt)?));
         }
         #[cfg(unix)]
         {
+            use tokio::{
+                io::{AsyncBufReadExt, BufReader},
+                signal::unix::{SignalKind, signal},
+            };
+            // Register signal handlers before disabling echo so Ctrl-C / SIGTERM
+            // always unwind through the drop guard and restore terminal state.
+            let mut sigint = signal(SignalKind::interrupt())?;
+            let mut sigterm = signal(SignalKind::terminate())?;
             let echo = TerminalEcho::disable()?;
-            let answer = self.prompt(prompt);
-            drop(echo);
-            writeln!(self.err)?;
+            writeln!(self.err, "{prompt}")?;
             self.err.flush()?;
-            answer
+            let mut reader = BufReader::new(tokio::io::stdin());
+            let mut answer = String::new();
+            let result = tokio::select! {
+                line = reader.read_line(&mut answer) => {
+                    line.map(|_| PasswordRead::Entered(answer.trim_end_matches(['\r', '\n']).to_owned()))
+                }
+                _ = sigint.recv() => Ok(PasswordRead::Interrupted(130)),
+                _ = sigterm.recv() => Ok(PasswordRead::Interrupted(143)),
+            };
+            drop(echo);
+            let _ = writeln!(self.err);
+            let _ = self.err.flush();
+            Ok(result?)
         }
         #[cfg(not(unix))]
         Err(invalid(
@@ -267,6 +285,12 @@ impl Console<'_> {
             "y" | "yes"
         ))
     }
+}
+
+enum PasswordRead {
+    Entered(String),
+    #[cfg(unix)]
+    Interrupted(u8),
 }
 
 #[cfg(unix)]
@@ -633,20 +657,24 @@ async fn create_admin(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
     )?;
     let name = detail("name", initial.then_some("Admin"), "Name for the new admin:")?;
     let external = args.value("external-auth-id");
-    let password =
-        if generate {
-            Some(Alphanumeric.sample_string(&mut rand::rng(), 32))
-        } else if let Some(password) = args.value("password") {
-            Some(password.to_owned())
-        } else if external.is_some() {
-            None
-        } else if args.has("no-interaction") {
-            return Err(invalid("required administrator details are missing"));
-        } else {
-            Some(console.read_password(
-                "Password for the new admin (at least 8 characters, at most 71 UTF-8 bytes):",
-            )?)
-        };
+    let password = if generate {
+        Some(Alphanumeric.sample_string(&mut rand::rng(), 32))
+    } else if let Some(password) = args.value("password") {
+        Some(password.to_owned())
+    } else if external.is_some() {
+        None
+    } else if args.has("no-interaction") {
+        return Err(invalid("required administrator details are missing"));
+    } else {
+        match console
+            .read_password("Password for the new admin (at least 8 characters, at most 71 UTF-8 bytes):")
+            .await?
+        {
+            PasswordRead::Entered(value) => Some(value),
+            #[cfg(unix)]
+            PasswordRead::Interrupted(code) => return Ok(code),
+        }
+    };
     if name.trim().chars().count() < 2 || email.trim().chars().count() < 5 {
         return Err(invalid(
             "provide an email address and a name of at least two characters",
