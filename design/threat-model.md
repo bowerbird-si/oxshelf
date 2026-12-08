@@ -358,7 +358,46 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Mitigation:**
   - **Bounded read-only projections:** All MCP list/search tools enforce hard pagination limits (max 50 items per page) and BookStack's visibility filters; no MCP tool performs arbitrary outbound HTTP fetches or filesystem reads; all HTML/Markdown inputs pass through OxShelf's existing HTML purifier (`ContentOptions::prepare`).
 
-## 4. Residual risks and non-goals (M6 scope)
+### T32. Maintenance CLI SQL/collation downgrade, Zip Slip, SSRF, and MFA reset bypass (M7)
+
+- **Risk:**
+  - `bookstack:update-url` interpolating URLs into raw SQL or ignoring `DB_TABLE_PREFIX` could corrupt or inject SQL into the database.
+  - `bookstack:db-utf8mb4` blindly emitting `CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci` on `users` or `mcp_*` tables would silently downgrade `users.external_auth_id` (`utf8mb4_bin`) and OAuth binary identifiers (`utf8mb4_nopad_bin` / `utf8mb4_0900_bin`), breaking exact-byte SSO/OAuth isolation.
+  - `bookstack:reset-mfa` deleting only `mfa_values` without bumping `user:{id}:security_epoch` or revoking MCP grants would allow in-flight browser sessions, concurrent MFA enrollments, or OAuth tokens to survive an emergency CLI reset.
+  - `bookstack:install-module` fetching untrusted URLs or extracting untrusted ZIP archives could trigger SSRF, Zip Slip path traversal, symlink escape, decompression bombs, or silent reliance on unexecuted PHP `functions.php`.
+  - `bookstack:refresh-avatar` fetching unvalidated avatar URLs could trigger SSRF or store polyglot files; `bookstack:create-admin` or `oxshelf:migrate-from-bookstack` could print plaintext credentials or `APP_KEY`/MFA secrets to stdout/logs.
+- **Mitigation:**
+  - `bookstack:update-url` validates `http://`/`https://` schemes, uses parameterized `REPLACE(col, ?, ?)` exclusively, and honors `DB_TABLE_PREFIX`.
+  - `bookstack:db-utf8mb4` backtick-escapes identifiers, preserves `users.external_auth_id` as `utf8mb4_bin` immediately after `users` conversion, and excludes binary-collated `mcp_*` tables.
+  - `bookstack:reset-mfa` uses the exact domain-locked `reset_user_mfa` transaction (`lock_domain` → `users FOR UPDATE` → `security_epoch` bump → `mfa_values` delete → active MCP grant revocation → `user_mfa_reset` audit). `bookstack:clear-activity` uses transactional `DELETE` so `mcp_activity_attributions` cascades cleanly.
+  - `bookstack:install-module` enforces `https://` + DNS-pinned `SsrUrlValidator`, strict ZIP validation (rejecting `..`, absolute paths, backslashes, NUL, symlinks, entry/decompressed byte caps), confined `O_NOFOLLOW` extraction under `themes/<APP_THEME>/modules/`, and explicit PHP-only warnings.
+  - `bookstack:refresh-avatar` uses DNS-pinned `SsrUrlValidator` and `laravel-rust-image` decoding; `bookstack:create-admin` enforces 8..=71-byte passwords and only prints a password when `--generate-password` is requested; `oxshelf:migrate-from-bookstack` never outputs secrets, passwords, or decrypted MFA values.
+
+### T33. BookStack → OxShelf upgrade corruption, prefix/ID collisions, and legacy MFA data loss (M7)
+
+- **Risk:**
+  - Running OxShelf against a misconfigured or partially migrated BookStack database (wrong `DB_TABLE_PREFIX`, wrong `APP_KEY`, missing tables, unsupported Postgres/SQLite driver) could fail mid-upgrade, misattribute overlapping numeric entity IDs across `bookshelf`/`book`/`chapter`/`page`, leak `local_secure_restricted` images, or silently break legacy MFA enrollments.
+- **Mitigation:**
+  - `oxshelf:migrate-from-bookstack` defaults to read-only `--dry-run`, rejects non-MySQL/MariaDB engines clearly, verifies all 41 baseline tables + 103-row `migrations` ledger + `users.external_auth_id` binary collation, audits legacy vs `v1` vs unreadable `mfa_values` rows against `APP_KEY` before `--apply`, and executes additive `{prefix}oxshelf_migrations` idempotently without modifying BookStack's 41 tables.
+  - End-to-end sequential upgrade rehearsal tests (both live PHP `oxshelf-bookstack-oracle:v26.09.3` and CI Rust suite) verify `DB_TABLE_PREFIX`, overlapping IDs, non-UTC timezones, `local_secure_restricted` image authorization, legacy MFA login + one-way `v1` rewrite, and one-time `access-mcp` seeding.
+
+### T34. Utility endpoint information disclosure, XML injection, and session pollution (M7)
+
+- **Risk:**
+  - `GET /status` could leak internal database/cache error details or create an unbounded number of stray session files on every load-balancer probe.
+  - `GET /opensearch.xml` could allow XML injection via `app-name` or `app-icon*` settings; `GET /manifest.json` could mutate visitor session history; `GET /licenses` could follow symlinks or emit inline scripts violating CSP.
+- **Mitigation:**
+  - `GET /status` returns only boolean flags `{"database", "cache", "session"}` with `Cache-Control: no-store` (never error messages), cleans up its ephemeral cache key and ephemeral session probe file immediately without sending `Set-Cookie`, and bypasses normal visitor session creation.
+  - `GET /opensearch.xml` XML-escapes every interpolated setting and URL; `GET /manifest.json` runs statelessly without starting a session; `GET /robots.txt` defaults closed (`Disallow: /`) unless `ALLOW_ROBOTS=true` or `app-public=true`; `GET /licenses` reads files strictly via confined `O_NOFOLLOW` paths with CSP nonces.
+
+### T35. Untrusted parser panics, DoS, and memory exhaustion (M7)
+
+- **Risk:**
+  - Crafted inputs reaching OxShelf's custom parsers (legacy Laravel MFA envelopes, search queries, `{{@id}}` page includes, cross-links, ZIP import archives, HTTP `Range`/MIME headers, REST listing queries, SSR URL allowlist patterns, IdP group-sync strings, and URL/redirect confinement helpers) could trigger panics, quadratic backtracking, or unbounded allocations.
+- **Mitigation:**
+  - All 10 untrusted parser boundaries have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
+
+## 4. Residual risks and non-goals (M7 scope)
 
 - M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`.
 - M5 (T19–T24, ADR 0009) covers TOTP and backup-code MFA, OIDC, Socialite, LDAP, SAML2 and group sync. Residual M5 risks:
