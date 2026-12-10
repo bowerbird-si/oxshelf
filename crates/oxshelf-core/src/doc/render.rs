@@ -580,8 +580,12 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
                 && !children_have_symbol_boundary(&node.children)
                 && !node.children.iter().any(symbol_needs_html_in_markdown)
                 && node.children.iter().all(|n| {
-                    n.kind != Text
-                        || (!n.text.starts_with(char::is_whitespace) && !n.text.contains(['\n', '\r']))
+                    matches!(n.kind, IncludeTag | Wikilink)
+                        || (n.kind == Text
+                            && n.marks.is_empty()
+                            && !n.text.starts_with(char::is_whitespace)
+                            && !n.text.ends_with(char::is_whitespace)
+                            && !n.text.contains(['\n', '\r']))
                 }) =>
         {
             if node.kind == Heading {
@@ -592,7 +596,8 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
             }
             for child in &node.children {
                 match child.kind {
-                    Text if child.marks.is_empty() => {
+                    IncludeTag | Wikilink => symbol(out, child, false)?,
+                    _ => {
                         for c in child.text.chars() {
                             if c.is_ascii_punctuation() && !matches!(c, '&' | '<' | '>') {
                                 out.write_char('\\')?;
@@ -605,8 +610,6 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
                             }
                         }
                     }
-                    IncludeTag | Wikilink => symbol(out, child, false)?,
-                    _ => html(out, child, true, false, SplitTrailing::default())?,
                 }
             }
             Ok(())

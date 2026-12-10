@@ -210,19 +210,167 @@ fn blocked_html_tag(name: &str) -> Option<&'static str> {
         .find(|tag| name.eq_ignore_ascii_case(tag))
 }
 
+fn raw_text_html_tag(name: &str) -> Option<&'static str> {
+    ["script", "style", "textarea", "title", "xmp", "plaintext"]
+        .into_iter()
+        .find(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+/// Rejects tag-dense or comment-dense HTML before `Document::fragment` builds
+/// an arena that would greatly exceed `MAX_NODES`.
+fn html_tag_budget_fits(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    let mut in_comment = false;
+    let mut in_bogus_comment = false;
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+    let mut raw_text: Option<&'static str> = None;
+    let mut open_or_comment = 0usize;
+    let mut close_tags = 0usize;
+
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i..].starts_with(b"-->") {
+                in_comment = false;
+                i += 3;
+            } else if bytes[i..].starts_with(b"--!>") {
+                in_comment = false;
+                i += 4;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_bogus_comment {
+            if bytes[i] == b'>' {
+                in_bogus_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if let Some(q) = quote {
+                if bytes[i] == q {
+                    quote = None;
+                }
+            } else if matches!(bytes[i], b'"' | b'\'') {
+                quote = Some(bytes[i]);
+            } else if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(active_raw) = raw_text {
+            if active_raw != "plaintext" && bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'/') {
+                let name_start = i + 2;
+                let mut name_end = name_start;
+                while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+                    name_end += 1;
+                }
+                let valid_delim = bytes
+                    .get(name_end)
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+                if valid_delim && html[name_start..name_end].eq_ignore_ascii_case(active_raw) {
+                    close_tags += 1;
+                    if close_tags > MAX_NODES {
+                        return false;
+                    }
+                    raw_text = None;
+                    in_tag = true;
+                    i = name_end;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            open_or_comment += 1;
+            if open_or_comment > MAX_NODES {
+                return false;
+            }
+            i += 4;
+            if bytes.get(i) == Some(&b'>') {
+                i += 1;
+            } else if bytes[i..].starts_with(b"->") {
+                i += 2;
+            } else {
+                in_comment = true;
+            }
+            continue;
+        }
+        if bytes[i] == b'<'
+            && let Some(&next) = bytes.get(i + 1)
+        {
+            if next == b'/' {
+                if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+                    close_tags += 1;
+                    if close_tags > MAX_NODES {
+                        return false;
+                    }
+                    in_tag = true;
+                } else {
+                    open_or_comment += 1;
+                    if open_or_comment > MAX_NODES {
+                        return false;
+                    }
+                    in_bogus_comment = true;
+                }
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_alphabetic() {
+                open_or_comment += 1;
+                if open_or_comment > MAX_NODES {
+                    return false;
+                }
+                let name_start = i + 1;
+                let mut name_end = name_start;
+                while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+                    name_end += 1;
+                }
+                let valid_delim = bytes
+                    .get(name_end)
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+                if valid_delim && let Some(raw) = raw_text_html_tag(&html[name_start..name_end]) {
+                    raw_text = Some(raw);
+                }
+                in_tag = true;
+                i = name_end;
+                continue;
+            }
+            if matches!(next, b'!' | b'?') {
+                open_or_comment += 1;
+                if open_or_comment > MAX_NODES {
+                    return false;
+                }
+                in_bogus_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Wraps HTML character references that decode to `[`, `]`, `{`, or `}` outside
 /// tags, comments, and raw/code elements in the internal unforgeable escape tag
 /// so `from_html` never promotes entity-encoded brackets or braces into active
 /// wikilinks or includes.
-fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::Cow<'a, str>> {
+fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Result<std::borrow::Cow<'a, str>, &'static str> {
     if !html.contains('&') {
-        return Some(std::borrow::Cow::Borrowed(html));
+        return Ok(std::borrow::Cow::Borrowed(html));
     }
     let bytes = html.as_bytes();
     let mut out = String::new();
     let mut last = 0usize;
     let mut i = 0usize;
+    let mut wrapped = 0usize;
     let mut in_comment = false;
+    let mut in_bogus_comment = false;
     let mut in_tag = false;
     let mut quote: Option<u8> = None;
     let mut blocked: Option<&'static str> = None;
@@ -233,9 +381,19 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
             if bytes[i..].starts_with(b"-->") {
                 in_comment = false;
                 i += 3;
+            } else if bytes[i..].starts_with(b"--!>") {
+                in_comment = false;
+                i += 4;
             } else {
                 i += 1;
             }
+            continue;
+        }
+        if in_bogus_comment {
+            if bytes[i] == b'>' {
+                in_bogus_comment = false;
+            }
+            i += 1;
             continue;
         }
         if in_tag {
@@ -253,16 +411,32 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
         }
         let raw_text = matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp"));
         if !raw_text && bytes[i..].starts_with(b"<!--") {
-            in_comment = true;
             i += 4;
+            if bytes.get(i) == Some(&b'>') {
+                i += 1;
+            } else if bytes[i..].starts_with(b"->") {
+                i += 2;
+            } else {
+                in_comment = true;
+            }
             continue;
         }
         if bytes[i] == b'<'
-            && bytes
-                .get(i + 1)
-                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!'))
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
         {
-            let close = bytes[i + 1] == b'/';
+            let close = next == b'/';
+            let bogus = matches!(next, b'!' | b'?')
+                || (close && !bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic));
+            if bogus {
+                if raw_text {
+                    i += 1;
+                    continue;
+                }
+                in_bogus_comment = true;
+                i += 2;
+                continue;
+            }
             let name_start = i + 1 + usize::from(close);
             let mut name_end = name_start;
             while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
@@ -300,6 +474,10 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
             && bytes[i] == b'&'
             && let Some((len, ch)) = decode_symbol_entity(&bytes[i..])
         {
+            wrapped += 1;
+            if wrapped > MAX_NODES {
+                return Err("HTML exceeds conversion node or nesting limits");
+            }
             if out.is_empty() {
                 out.reserve(html.len() + 64);
             }
@@ -312,7 +490,7 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
             out.push_str(esc_tag);
             out.push('>');
             if out.len() > MAX_BYTES {
-                return None;
+                return Err("HTML input exceeds 2 MiB");
             }
             i += len;
             last = i;
@@ -321,10 +499,14 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
         i += 1;
     }
     if out.is_empty() {
-        Some(std::borrow::Cow::Borrowed(html))
+        Ok(std::borrow::Cow::Borrowed(html))
     } else {
         out.push_str(&html[last..]);
-        (out.len() <= MAX_BYTES).then_some(std::borrow::Cow::Owned(out))
+        if out.len() <= MAX_BYTES {
+            Ok(std::borrow::Cow::Owned(out))
+        } else {
+            Err("HTML input exceeds 2 MiB")
+        }
     }
 }
 
@@ -365,6 +547,9 @@ fn from_html_inner(
     if raw_html.len() > MAX_BYTES {
         return rejected("HTML input exceeds 2 MiB");
     }
+    if !html_tag_budget_fits(raw_html) {
+        return rejected("HTML exceeds conversion node or nesting limits");
+    }
     let owned_tag;
     let effective_tag = if let Some(tag) = escape_tag {
         Some(tag)
@@ -376,11 +561,14 @@ fn from_html_inner(
     };
     let html = match effective_tag {
         Some(tag) => match guard_html_entities(raw_html, tag) {
-            Some(guarded) => guarded,
-            None => return rejected("HTML input exceeds 2 MiB"),
+            Ok(guarded) => guarded,
+            Err(reason) => return rejected(reason),
         },
         None => std::borrow::Cow::Borrowed(raw_html),
     };
+    if matches!(html, std::borrow::Cow::Owned(_)) && !html_tag_budget_fits(html.as_ref()) {
+        return rejected("HTML exceeds conversion node or nesting limits");
+    }
     let dom = Document::fragment(html.as_ref());
     let Some(root) = dom.root().first_element_child() else {
         return result(Doc::empty(), BTreeSet::new());
@@ -531,10 +719,7 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
     let mut exceeded = false;
     let mut wrapped_escapes = false;
     let mut consume_following_bracket_at: Option<usize> = None;
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_HEADING_ATTRIBUTES;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     let parser = Parser::new_ext(markdown, options)
         .into_offset_iter()
         .enumerate()
@@ -1557,5 +1742,43 @@ mod tests {
                     .any(|w| w.message().contains("output budget"))
             );
         }
+    }
+
+    #[test]
+    fn preflight_rejects_tag_and_comment_dense_html_before_dom_parse() {
+        for payload in [
+            "<b>".repeat(MAX_NODES + 1),
+            "</p>".repeat(MAX_NODES + 1),
+            "<!-->".repeat(MAX_NODES + 1),
+            "<!---x--!>".repeat(MAX_NODES + 1),
+            "</>".repeat(MAX_NODES + 1),
+            format!("<!\">{}", "<b>".repeat(MAX_NODES + 1)),
+        ] {
+            assert!(payload.len() <= MAX_BYTES);
+            assert!(!html_tag_budget_fits(&payload));
+            let projected = from_html(&payload);
+            assert_eq!(projected.doc, Doc::empty());
+            assert!(
+                projected
+                    .warnings
+                    .iter()
+                    .any(|w| w.message().contains("node or nesting limits"))
+            );
+        }
+        let entity_flood = format!("<p>{}</p>", "&#91;".repeat(MAX_NODES + 1));
+        assert!(entity_flood.len() <= MAX_BYTES);
+        let projected = from_html(&entity_flood);
+        assert_eq!(projected.doc, Doc::empty());
+        assert!(
+            projected
+                .warnings
+                .iter()
+                .any(|w| w.message().contains("node or nesting limits"))
+        );
+
+        let quoted_lt = format!("<p><img src=\"/a.png\" alt=\"{}\"></p>", "<b>".repeat(1200));
+        assert!(html_tag_budget_fits(&quoted_lt));
+        let raw_textarea = format!("<textarea>{}</textarea><p>ok</p>", "<b>".repeat(MAX_NODES + 50));
+        assert!(html_tag_budget_fits(&raw_textarea));
     }
 }

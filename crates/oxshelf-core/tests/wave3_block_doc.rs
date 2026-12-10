@@ -174,12 +174,12 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert!(tiny_html.contains(marker), "missing {marker} in {tiny_html}");
     }
     let markdown = from_markdown(
-        "## Notes {#bkmrk-notes}\n\n- [x] résumé\n- [ ] {{@123#section}}\n\n| A | B |\n|---|---|\n| [[Guide]] | data |",
+        "<h2 id=\"bkmrk-notes\">Notes</h2>\n\n- [x] résumé\n- [ ] {{@123#section}}\n\n| A | B |\n|---|---|\n| [[Guide]] | data |",
     );
     assert!(markdown.lossless, "{:?}", markdown.warnings);
     let markdown_html = render_html(&markdown.doc)?;
     for marker in [
-        "bkmrk-notes",
+        "id=\"bkmrk-notes\"",
         "type=\"checkbox\"",
         "checked",
         "disabled",
@@ -195,6 +195,48 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     let reimport = from_html(&markdown_html);
     assert!(reimport.lossless, "{:?}", reimport.warnings);
     assert_eq!(render_html(&reimport.doc)?, markdown_html);
+
+    // Legacy BookStack Markdown does not enable Pandoc heading attributes:
+    // `## Notes {#section}` keeps `{#section}` as visible heading text, matching
+    // `oxshelf_core::markdown::markdown_to_html`.
+    let legacy_heading_md = "## Notes {#section}";
+    let live_heading_html = oxshelf_core::markdown::markdown_to_html(legacy_heading_md)?;
+    assert_eq!(live_heading_html.trim(), "<h2>Notes {#section}</h2>");
+    let imported_heading = from_markdown(legacy_heading_md);
+    assert!(imported_heading.lossless, "{:?}", imported_heading.warnings);
+    assert_eq!(render_html(&imported_heading.doc)?, live_heading_html.trim());
+    assert!(
+        imported_heading.doc.as_json()["content"][0]["attrs"]
+            .get("id")
+            .is_none()
+    );
+
+    // Formatting marks inside headings and paragraphs (e.g., bold `*draft*`)
+    // must survive Markdown roundtrip verbatim without CommonMark reparsing
+    // inline punctuation as nested emphasis.
+    let formatted_punct = validate(&root(vec![
+        json!({
+            "type": "heading",
+            "attrs": {"level": 1},
+            "content": [{"type": "text", "text": "*draft*", "marks": [{"type": "bold"}]}]
+        }),
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "_alpha_ `code` ~~old~~", "marks": [{"type": "bold"}]},
+                {"type": "text", "text": " "},
+                {"type": "wikilink", "attrs": {"target": "Guide"}}
+            ]
+        }),
+    ]))?;
+    let formatted_md = render_markdown(&formatted_punct)?;
+    let formatted_rt = from_markdown(&formatted_md);
+    assert!(formatted_rt.lossless, "{:?}", formatted_rt.warnings);
+    assert_eq!(formatted_rt.doc, formatted_punct, "{formatted_md}");
+    assert_eq!(
+        oxshelf_core::knowledge_graph::wikilink_spans(&formatted_md, true).len(),
+        1
+    );
     let lossy = from_html(
         "<p style=\"color:red\" class=\"custom\" data-foreign=\"1\"><a href=\"javasc&#x72;ipt:x\">Safe text</a></p><iframe></iframe><form></form>",
     );
