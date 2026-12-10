@@ -351,7 +351,7 @@ impl<'a> WebhookFormatter<'a> {
             if matches!(event, ActivityType::PAGE_CREATE | ActivityType::PAGE_UPDATE) {
                 let revisions = self.repo.table("page_revisions");
                 let revision: Option<crate::revisions::Revision> = crate::db::query_as(AssertSqlSafe(format!(
-                    "SELECT * FROM {revisions} WHERE page_id=? AND type='version' ORDER BY created_at DESC,id DESC LIMIT 1"
+                    "SELECT * FROM {revisions} WHERE page_id=? AND type='version' ORDER BY created_at{},id DESC LIMIT 1", self.repo.kind().desc()
                 ))).bind(row.key.id).fetch_optional(&mut *db).await?;
                 item["current_revision"] = revision.as_ref().map_or(Value::Null, revision_snapshot);
             }

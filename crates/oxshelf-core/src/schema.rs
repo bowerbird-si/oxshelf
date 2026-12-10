@@ -296,6 +296,19 @@ pub async fn migrate_db(pool: &DbPool, prefix: &TablePrefix) -> Result<Baseline,
     }
 }
 
+pub(crate) fn cutover_ddl(kind: DbKind, prefix: &TablePrefix) -> Vec<String> {
+    match kind {
+        DbKind::MySql | DbKind::MariaDb => std::iter::once(DDL.replace(MARKER, prefix.as_str()))
+            .chain(crate::mcp::schema::cutover_ddl(prefix))
+            .collect(),
+        DbKind::Postgres | DbKind::Sqlite => vec![
+            native::baseline_ddl(kind).replace(MARKER, prefix.as_str()),
+            native::ledger_ddl(kind, prefix),
+            native::additive_ddl(kind).replace(MARKER, prefix.as_str()),
+        ],
+    }
+}
+
 pub(crate) async fn create_cutover_schema(
     db: &mut crate::db::DbConn,
     prefix: &TablePrefix,

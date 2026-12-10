@@ -586,6 +586,13 @@ impl<'a> SlugHistory<'a> {
     }
 
     /// Finds the newest visible, non-draft match for the historical URL.
+    ///
+    /// ```no_run
+    /// # async fn example(history: &oxshelf_core::entities::SlugHistory<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let id = history.lookup_entity_id_using_slugs(actor, oxshelf_core::models::EntityType::Book, "old-slug", None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn lookup_entity_id_using_slugs(
         &self,
         user: &UserContext,
@@ -597,9 +604,12 @@ impl<'a> SlugHistory<'a> {
         let mut q = QueryBuilder::new(format!(
             "SELECT r.entity_id FROM (SELECT id,sluggable_id AS entity_id,sluggable_type AS entity_type,slug,parent_slug FROM {history}) r WHERE r.entity_type="
         ));
-        q.push_bind(kind.as_str()).push(" AND r.slug=").push_bind(slug);
+        q.push_bind(kind.as_str()).push(" AND ");
+        let dialect = self.0.kind();
+        dialect.slug_matches(&mut q, "r.slug", slug);
         if let Some(parent_slug) = parent_slug.filter(|s| !s.is_empty()) {
-            q.push(" AND r.parent_slug=").push_bind(parent_slug);
+            q.push(" AND ");
+            dialect.slug_matches(&mut q, "r.parent_slug", parent_slug);
         }
         PermissionApplicator::new(self.0, user).restrict_entity_relation_sql(&mut q);
         q.push(" ORDER BY r.id DESC LIMIT 1");
@@ -666,6 +676,14 @@ impl Repository {
     }
 
     /// Resolves a canonical slug within the supplied book, if applicable.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::models::EntityType;
+    /// let page = repo.visible_by_slug(actor, EntityType::Page, "Start-Here", Some(42)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn visible_by_slug(
         &self,
         actor: &UserContext,
@@ -750,7 +768,8 @@ impl Repository {
             q.push(" AND e.id=").push_bind(id);
         }
         if let Some(slug) = slug {
-            q.push(" AND e.slug=").push_bind(slug);
+            q.push(" AND ");
+            self.kind().slug_matches(&mut q, "e.slug", slug);
         }
         if let Some(book) = book {
             q.push(" AND e.book_id=").push_bind(book);
@@ -810,7 +829,11 @@ impl Repository {
         query
             .push(" ORDER BY ")
             .push(sort.0.column())
-            .push(if sort.1 { " DESC" } else { " ASC" })
+            .push(if sort.1 {
+                self.kind().desc()
+            } else {
+                self.kind().asc()
+            })
             .push(",e.id ASC LIMIT ")
             .push_bind(limit.min(1001))
             .push(" OFFSET ")
@@ -874,7 +897,9 @@ impl Repository {
         let count = count.build_query_scalar().fetch_one(&self.pool).await?;
         let mut rows = self.metadata_from("e.*,b.slug AS book_slug,FALSE AS draft,'' AS excerpt", false);
         scope(&mut rows);
-        rows.push(" ORDER BY e.created_at DESC,e.id DESC LIMIT 10");
+        rows.push(" ORDER BY e.created_at")
+            .push(self.kind().desc())
+            .push(",e.id DESC LIMIT 10");
         Ok((count, rows.build_query_as().fetch_all(&self.pool).await?))
     }
 
@@ -898,7 +923,10 @@ impl Repository {
             .push_bind(user)
             .push(" AND (e.type<>'page' OR p.draft=FALSE)");
         PermissionApplicator::new(self, actor).restrict_navigation_sql(&mut query);
-        query.push(" ORDER BY a.created_at DESC,a.id DESC LIMIT 20");
+        query
+            .push(" ORDER BY a.created_at")
+            .push(self.kind().desc())
+            .push(",a.id DESC LIMIT 20");
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 

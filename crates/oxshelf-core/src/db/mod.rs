@@ -92,6 +92,78 @@ impl DbKind {
         }
     }
 
+    // Runtime predicates also work with raw MySqlPool handles, whose server
+    // family is not known. MySQL's PAD SPACE collations cannot implement this.
+    pub(crate) fn exact_text(self, expression: &str) -> String {
+        if self.mysql_family() {
+            format!("CAST({expression} AS BINARY)")
+        } else {
+            format!("{expression} COLLATE {}", self.exact_collation())
+        }
+    }
+
+    pub(crate) const fn desc(self) -> &'static str {
+        match self {
+            Self::Postgres => " DESC NULLS LAST",
+            _ => " DESC",
+        }
+    }
+
+    pub(crate) const fn asc(self) -> &'static str {
+        match self {
+            Self::Postgres => " ASC NULLS FIRST",
+            _ => " ASC",
+        }
+    }
+
+    pub(crate) fn contains_text(
+        self,
+        query: &mut QueryBuilder,
+        column: &str,
+        needle: &str,
+        sqlite_ignore_case: bool,
+    ) {
+        // Keep MySQL's native column collation. SQLite INSTR is case-sensitive
+        // regardless of the column's collation.
+        match self {
+            Self::MySql | Self::MariaDb => {
+                query
+                    .push(format!("INSTR({column},"))
+                    .push_bind(needle)
+                    .push(")>0");
+            }
+            Self::Postgres => {
+                query
+                    .push(format!("STRPOS(LOWER({column}),LOWER("))
+                    .push_bind(needle)
+                    .push("))>0");
+            }
+            Self::Sqlite if sqlite_ignore_case => {
+                query
+                    .push(format!("INSTR(LOWER({column}),LOWER("))
+                    .push_bind(needle)
+                    .push("))>0");
+            }
+            Self::Sqlite => {
+                query
+                    .push(format!("INSTR({column},"))
+                    .push_bind(needle)
+                    .push(")>0");
+            }
+        }
+    }
+
+    pub(crate) fn slug_matches(self, query: &mut QueryBuilder, column: &str, slug: &str) {
+        if self == Self::Postgres {
+            query
+                .push(format!("LOWER({column})=LOWER("))
+                .push_bind(slug)
+                .push(")");
+        } else {
+            query.push(format!("{column}=")).push_bind(slug);
+        }
+    }
+
     pub(crate) const fn mysql_family(self) -> bool {
         matches!(self, Self::MySql | Self::MariaDb)
     }

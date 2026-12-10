@@ -24,7 +24,7 @@ pub(super) async fn create_unseeded(db: &mut DbConn, prefix: &TablePrefix) -> sq
         .await
 }
 
-fn additive_ddl(kind: DbKind) -> &'static str {
+pub(super) fn additive_ddl(kind: DbKind) -> &'static str {
     if kind == DbKind::Postgres {
         POSTGRES_ADDITIVE
     } else {
@@ -188,7 +188,10 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
 }
 
 async fn create_ledger(db: &mut DbConn, prefix: &TablePrefix) -> sqlx::Result<()> {
-    let kind = db.kind();
+    db.run_ddl(ledger_ddl(db.kind(), prefix)).await
+}
+
+pub(super) fn ledger_ddl(kind: DbKind, prefix: &TablePrefix) -> String {
     let ledger = prefix.quoted_table(kind, "oxshelf_migrations");
     let timestamp_type = if kind == DbKind::Postgres {
         "TIMESTAMPTZ"
@@ -197,10 +200,9 @@ async fn create_ledger(db: &mut DbConn, prefix: &TablePrefix) -> sqlx::Result<()
     };
     let collation = kind.exact_collation();
     let strict = if kind == DbKind::Sqlite { " STRICT" } else { "" };
-    db.run_ddl(format!(
-        "CREATE TABLE {ledger} (migration TEXT COLLATE {collation} NOT NULL PRIMARY KEY,
+    format!(
+        "CREATE TABLE {ledger} (
+             migration TEXT COLLATE {collation} NOT NULL PRIMARY KEY,
              applied_at {timestamp_type} NOT NULL DEFAULT CURRENT_TIMESTAMP){strict}"
-    ))
-    .await?;
-    Ok(())
+    )
 }

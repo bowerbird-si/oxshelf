@@ -428,7 +428,7 @@ impl<'a> NotificationManager<'a> {
     async fn debounced(&self, db: &mut DbConn, event: &ActivityEvent, key: EntityKey) -> sqlx::Result<bool> {
         let table = self.repo.table("activities");
         let prior: Option<(i32, bool)> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT user_id,COALESCE(created_at>?,FALSE) FROM {table} WHERE loggable_type='page' AND loggable_id=? AND type='page_update' AND id<? ORDER BY created_at DESC,id DESC LIMIT 1"
+            "SELECT user_id,COALESCE(created_at>?,FALSE) FROM {table} WHERE loggable_type='page' AND loggable_id=? AND type='page_update' AND id<? ORDER BY created_at{},id DESC LIMIT 1", self.repo.kind().desc()
         )))
         .bind(event.record.created_at.map(|ts| ts - time::Duration::minutes(15))).bind(key.id).bind(event.record.id).fetch_optional(&mut *db).await?;
         Ok(prior.is_some_and(|(id, recent)| id == event.record.user_id && recent))

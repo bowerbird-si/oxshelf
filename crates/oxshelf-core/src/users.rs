@@ -2,7 +2,7 @@
 
 use crate::db::DbTx;
 
-use crate::db::DbConn;
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityType},
@@ -126,7 +126,11 @@ impl Repository {
             "last_activity_at" => "last_activity_at",
             _ => "name",
         };
-        let direction = if descending { "DESC" } else { "ASC" };
+        let direction = if descending {
+            self.kind().desc()
+        } else {
+            self.kind().asc()
+        };
         let projection = if sort == "last_activity_at" {
             format!(
                 ", (SELECT MAX(a.created_at) FROM {activities} a WHERE a.user_id=u.id) AS last_activity_at"
@@ -135,7 +139,7 @@ impl Repository {
             String::new()
         };
         Ok(crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT {USER_COLUMNS}{projection} FROM {users} u ORDER BY {sort} {direction},id"
+            "SELECT {USER_COLUMNS}{projection} FROM {users} u ORDER BY {sort}{direction},id"
         )))
         .fetch_all(&self.pool)
         .await?)
@@ -1268,12 +1272,10 @@ impl Repository {
             return Err(DomainError::Forbidden);
         }
         let users = self.table("users");
-        Ok(crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT {USER_COLUMNS} FROM {users} WHERE LOCATE(?,name)>0 ORDER BY name,id LIMIT 20"
-        )))
-        .bind(search)
-        .fetch_all(&self.pool)
-        .await?)
+        let mut query = QueryBuilder::new(format!("SELECT {USER_COLUMNS} FROM {users} WHERE "));
+        self.kind().contains_text(&mut query, "name", search, true);
+        query.push(" ORDER BY name,id LIMIT 20");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 }
 

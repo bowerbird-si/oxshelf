@@ -209,7 +209,7 @@ impl Repository {
         listing_query.push_filters_for(&mut count, self.kind());
         let mut rows = self.admin_query("*", actor, listing);
         listing_query.push_filters_for(&mut rows, self.kind());
-        listing_query.push_page(&mut rows);
+        listing_query.push_page_for(&mut rows, self.kind());
         let mut tx = self.pool.begin_write().await?;
         let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
         let rows = rows.build().fetch_all(&mut *tx).await?;

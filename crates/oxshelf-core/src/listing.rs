@@ -199,13 +199,23 @@ impl ListingQuery {
     }
 
     pub(crate) fn push_filters_for(&self, query: &mut QueryBuilder, kind: DbKind) {
-        if kind.mysql_family() {
-            self.push_filters(query);
-            return;
-        }
         for filter in &self.filters {
             query.push(" AND ");
-            if filter.operator == ListingOperator::Like {
+            if filter.field.ends_with("_at") && filter.operator != ListingOperator::Like {
+                if let Some(value) = listing_timestamp(&filter.value) {
+                    query
+                        .push(filter.column)
+                        .push(filter.operator.sql())
+                        .push_bind(value);
+                } else {
+                    query.push("FALSE");
+                }
+            } else if kind.mysql_family() {
+                query
+                    .push(filter.column)
+                    .push(filter.operator.sql())
+                    .push_bind(&filter.value);
+            } else if filter.operator == ListingOperator::Like {
                 query
                     .push("LOWER(CAST(")
                     .push(filter.column)
@@ -226,7 +236,7 @@ impl ListingQuery {
                     .push(filter.operator.sql())
                     .push_bind(value);
             } else if filter.field == "id"
-                || filter.field.ends_with("_id")
+                || (filter.field.ends_with("_id") && filter.field != "external_auth_id")
                 || filter.field.ends_with("_count")
                 || matches!(
                     filter.field,
@@ -255,11 +265,9 @@ impl ListingQuery {
                 } else {
                     query.push("FALSE");
                 }
-            } else if filter.field.ends_with("_at") && kind == DbKind::Postgres {
+            } else if filter.field == "external_auth_id" {
                 query
-                    .push("CAST(")
                     .push(filter.column)
-                    .push(" AS TEXT)")
                     .push(filter.operator.sql())
                     .push_bind(&filter.value);
             } else {
@@ -276,12 +284,23 @@ impl ListingQuery {
     }
 
     /// Appends ordering, limit, and offset to the row query only.
+    ///
+    /// ```
+    /// # fn example(listing: &oxshelf_core::listing::ListingQuery) {
+    /// let mut query = oxshelf_core::db::QueryBuilder::new("SELECT id FROM books");
+    /// listing.push_page(&mut query);
+    /// # }
+    /// ```
     pub fn push_page(&self, query: &mut QueryBuilder) {
+        self.push_page_for(query, DbKind::MySql);
+    }
+
+    pub(crate) fn push_page_for(&self, query: &mut QueryBuilder, kind: DbKind) {
         if let Some(sort) = self.sort {
             query
                 .push(" ORDER BY ")
                 .push(sort.column)
-                .push(if sort.descending { " DESC" } else { " ASC" });
+                .push(if sort.descending { kind.desc() } else { kind.asc() });
         }
         query
             .push(" LIMIT ")
@@ -289,6 +308,29 @@ impl ListingQuery {
             .push(" OFFSET ")
             .push_bind(self.offset);
     }
+}
+
+fn listing_timestamp(value: &str) -> Option<time::OffsetDateTime> {
+    use time::{
+        Date, OffsetDateTime, PrimitiveDateTime, format_description::well_known::Rfc3339,
+        macros::format_description,
+    };
+    OffsetDateTime::parse(value, &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(&value.replacen(' ', "T", 1), &Rfc3339))
+        .ok()
+        .or_else(|| {
+            PrimitiveDateTime::parse(
+                value,
+                format_description!("[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]]"),
+            )
+            .ok()
+            .map(PrimitiveDateTime::assume_utc)
+        })
+        .or_else(|| {
+            Date::parse(value, format_description!("[year]-[month]-[day]"))
+                .ok()
+                .map(|date| date.midnight().assume_utc())
+        })
 }
 
 fn finite_number(value: &str) -> Option<f64> {

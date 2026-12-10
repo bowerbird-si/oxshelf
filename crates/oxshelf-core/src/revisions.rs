@@ -442,6 +442,13 @@ impl Repository {
     }
 
     /// Saves an own draft in place or upserts an actor-specific autosave on a published page.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let saved = repo.save_draft(actor, 7, &Default::default()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn save_draft(
         &self,
         actor: &UserContext,
@@ -486,7 +493,7 @@ impl Repository {
             }
             let table = self.table("page_revisions");
             let id: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
-                "SELECT id FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at DESC,id DESC LIMIT 1"
+                "SELECT id FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at{},id DESC LIMIT 1", self.kind().desc()
             )))
             .bind(page_id)
             .bind(actor.id())
@@ -859,7 +866,8 @@ impl Repository {
         };
         let table = self.table("page_revisions");
         let excess: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {table} WHERE page_id=? ORDER BY created_at DESC,id DESC LIMIT 10 OFFSET ?"
+            "SELECT id FROM {table} WHERE page_id=? ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?",
+            self.kind().desc()
         )))
         .bind(page)
         .bind(limit)
@@ -877,10 +885,20 @@ impl Repository {
     }
 
     /// Lists historical published versions of a visible page.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let history = repo.list_revisions(actor, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn list_revisions(&self, actor: &UserContext, page: u64) -> DomainResult<Vec<Revision>> {
         actor.require(Permission::RevisionViewAll)?;
         let mut query = self.visible_revisions(actor, page, "r.*");
-        query.push(" ORDER BY r.created_at DESC,r.id DESC");
+        query
+            .push(" ORDER BY r.created_at")
+            .push(self.kind().desc())
+            .push(",r.id DESC");
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -923,7 +941,9 @@ impl Repository {
         let mut query = self.visible_revisions(actor, page,
             "r.id,r.name,r.created_by,r.created_at,r.summary,r.revision_number,(LENGTH(r.markdown)>0) AS is_markdown");
         query
-            .push(" ORDER BY r.created_at DESC,r.id DESC LIMIT ")
+            .push(" ORDER BY r.created_at")
+            .push(self.kind().desc())
+            .push(",r.id DESC LIMIT ")
             .push_bind(limit.min(101))
             .push(" OFFSET ")
             .push_bind(offset);
@@ -1060,6 +1080,13 @@ impl Repository {
     }
 
     /// Removes an old published snapshot. The current snapshot is protected.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.delete_revision(actor, 7, 42).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn delete_revision(&self, actor: &UserContext, page: u64, revision: u32) -> DomainResult<()> {
         actor.require(Permission::RevisionViewAll)?;
         let mut tx = self.begin_domain().await?;
@@ -1067,7 +1094,8 @@ impl Repository {
             .await?;
         let table = self.table("page_revisions");
         let latest: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {table} WHERE page_id=? AND type=? ORDER BY created_at DESC,id DESC LIMIT 1"
+            "SELECT id FROM {table} WHERE page_id=? AND type=? ORDER BY created_at{},id DESC LIMIT 1",
+            self.kind().desc()
         )))
         .bind(page)
         .bind("version")
@@ -1179,11 +1207,12 @@ impl Repository {
         Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT COUNT(*),MIN(u.name) FROM {revisions} r LEFT JOIN {users} u ON u.id=r.created_by
              WHERE r.page_id=? AND r.type='update_draft' AND r.created_by<>?
-             AND r.updated_at>? AND r.updated_at>=CURRENT_TIMESTAMP-INTERVAL 60 MINUTE"
+             AND r.updated_at>? AND r.updated_at>=?"
         )))
         .bind(page.entity.key.id)
         .bind(actor.id())
         .bind(page.entity.updated_at)
+        .bind(time::OffsetDateTime::now_utc() - time::Duration::hours(1))
         .fetch_one(&mut *tx)
         .await?)
     }
@@ -1205,7 +1234,7 @@ impl Repository {
             .await?;
         let table = self.table("page_revisions");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at DESC,id DESC LIMIT 1"
+            "SELECT * FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at{},id DESC LIMIT 1", self.kind().desc()
         )))
         .bind(page)
         .bind(actor.id())

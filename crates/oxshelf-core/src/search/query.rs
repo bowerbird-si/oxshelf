@@ -497,18 +497,17 @@ impl<'a> SearchRunner<'a> {
         }
         self.query(&mut q, options, scope, &terms, popular, now);
         q.push(" ORDER BY ");
+        let kind = self.repo.kind();
         if !weighted.is_empty() {
-            q.push("relevance DESC,");
+            q.push("relevance").push(kind.desc()).push(",");
         }
         if let Some(ascending) = sort {
-            q.push(if ascending {
-                "last_commented ASC,"
-            } else {
-                "last_commented DESC,"
-            });
+            q.push("last_commented")
+                .push(if ascending { kind.asc() } else { kind.desc() })
+                .push(",");
         }
         if popular {
-            q.push("popularity DESC,");
+            q.push("popularity").push(kind.desc()).push(",");
         }
         match scope {
             SearchScope::SiblingType(_) => q.push("e.name ASC,"),
@@ -516,7 +515,7 @@ impl<'a> SearchRunner<'a> {
             SearchScope::BookSiblings(_) | SearchScope::Chapter(_) if terms.is_empty() => {
                 q.push("e.priority ASC,")
             }
-            _ => q.push("e.updated_at DESC,"),
+            _ => q.push("e.updated_at").push(kind.desc()).push(","),
         };
         q.push("e.id ASC,e.type ASC");
         if let Some((offset, count)) = pagination {
@@ -679,17 +678,20 @@ impl<'a> SearchRunner<'a> {
                 q.push(" AND t.name=").push_bind(name);
             }
             if !value.is_empty() {
-                q.push(" AND t.value ").push(op).push(" ");
+                q.push(" AND ");
                 if op == "LIKE" {
                     // In explicit tag patterns % and _ are intentional SQL-style
                     // wildcards. Escape the escape character, not the pattern.
-                    q.push_bind(value.replace('!', "!!")).push(" ESCAPE '!'");
+                    q.push("t.value LIKE ")
+                        .push_bind(value.replace('!', "!!"))
+                        .push(" ESCAPE '!'");
                 } else if let Ok(number) = value.parse::<f64>()
                     && number.is_finite()
                 {
-                    q.push_bind(number);
+                    numeric_tag_value(q, self.repo.kind());
+                    q.push(" ").push(op).push(" ").push_bind(number);
                 } else {
-                    q.push_bind(value);
+                    q.push("t.value ").push(op).push(" ").push_bind(value);
                 }
             }
             q.push("))");
@@ -806,6 +808,20 @@ impl<'a> SearchRunner<'a> {
             q.push("))");
         }
     }
+}
+
+// Limit stored comparisons to signed decimal values. The CASE prevents the
+// planner from evaluating a conversion on unrelated, nonnumeric rows.
+fn numeric_tag_value(q: &mut QueryBuilder, kind: crate::db::DbKind) {
+    use crate::db::DbKind;
+    let (matches, conversion) = match kind {
+        DbKind::Postgres => ("~", "CAST(t.value AS DOUBLE PRECISION)"),
+        DbKind::Sqlite => ("REGEXP", "CAST(t.value AS REAL)"),
+        DbKind::MySql | DbKind::MariaDb => ("REGEXP", "t.value + 0e0"),
+    };
+    q.push(format!(
+        "CASE WHEN t.value {matches} '^[+-]?([0-9]+([.][0-9]+)?|[.][0-9]+)$' THEN {conversion} END"
+    ));
 }
 
 fn parse_date(input: &str, now: time::PrimitiveDateTime) -> Option<time::PrimitiveDateTime> {

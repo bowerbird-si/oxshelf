@@ -318,7 +318,7 @@ pub(super) async fn fingerprint(
         hashes.push(<[u8; 32]>::from(hash.finalize()));
     }
     hashes.sort_unstable();
-    if semantic {
+    if semantic && table != "search_terms" {
         hashes.dedup();
         rows = hashes.len() as u64;
     }

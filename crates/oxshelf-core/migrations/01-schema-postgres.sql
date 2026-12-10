@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__entities" (
   PRIMARY KEY ("id","type")
 );
 CREATE INDEX IF NOT EXISTS "__PREFIX__entities_type_index" ON "__PREFIX__entities" ("type");
-CREATE INDEX IF NOT EXISTS "__PREFIX__entities_slug_index" ON "__PREFIX__entities" ("slug");
+CREATE INDEX IF NOT EXISTS "__PREFIX__entities_lower_slug_idx" ON "__PREFIX__entities" (lower("slug"));
 CREATE INDEX IF NOT EXISTS "__PREFIX__entities_book_id_index" ON "__PREFIX__entities" ("book_id");
 CREATE INDEX IF NOT EXISTS "__PREFIX__entities_chapter_id_index" ON "__PREFIX__entities" ("chapter_id");
 CREATE INDEX IF NOT EXISTS "__PREFIX__entities_updated_at_index" ON "__PREFIX__entities" ("updated_at");
@@ -395,7 +395,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__slug_history" (
 );
 CREATE INDEX IF NOT EXISTS "__PREFIX__slug_history_sluggable_type_index" ON "__PREFIX__slug_history" ("sluggable_type");
 CREATE INDEX IF NOT EXISTS "__PREFIX__slug_history_sluggable_id_index" ON "__PREFIX__slug_history" ("sluggable_id");
-CREATE INDEX IF NOT EXISTS "__PREFIX__slug_history_slug_index" ON "__PREFIX__slug_history" ("slug");
+CREATE INDEX IF NOT EXISTS "__PREFIX__history_lower_slug_idx" ON "__PREFIX__slug_history" (lower("slug"));
 CREATE INDEX IF NOT EXISTS "__PREFIX__slug_history_parent_slug_index" ON "__PREFIX__slug_history" ("parent_slug");
 
 CREATE TABLE IF NOT EXISTS "__PREFIX__social_accounts" (

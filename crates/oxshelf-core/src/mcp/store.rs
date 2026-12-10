@@ -419,14 +419,14 @@ impl McpOAuthStore<'_> {
         let grants = self.table(GRANT);
         let codes = self.table(CODE);
         let identities = self.table(IDENTITY);
-        let collation = db.kind().exact_collation();
+        let redirect = db.kind().exact_text("c.redirect_uri");
         let only_grant = if grant_id.is_some() { "AND g.id=?" } else { "" };
         let mut query = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT g.id, MIN(c.redirect_uri) FROM {grants} g
              JOIN {codes} c ON c.mcp_grant_id=g.id
              LEFT JOIN {identities} i ON i.grant_id=g.id
              WHERE g.user_id=? AND i.grant_id IS NULL {only_grant}
-             GROUP BY g.id HAVING COUNT(DISTINCT c.redirect_uri COLLATE {collation})=1"
+             GROUP BY g.id HAVING COUNT(DISTINCT {redirect})=1"
         )))
         .bind(user_id);
         if let Some(id) = grant_id {
@@ -985,11 +985,18 @@ impl McpOAuthStore<'_> {
     }
 
     /// Lists an account's active and retained revoked connections.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> sqlx::Result<()> {
+    /// let connections = repo.mcp_oauth().connections(1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn connections(&self, user_id: u32) -> sqlx::Result<Vec<Connection>> {
         let mut tx = self.repo.pool.begin_write().await?;
         let table = self.table(GRANT);
         let grants: Vec<Grant> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {table} WHERE user_id=? ORDER BY revoked_at IS NOT NULL, COALESCE(last_used_at, created_at) DESC, id"
+            "SELECT * FROM {table} WHERE user_id=? ORDER BY revoked_at IS NOT NULL, COALESCE(last_used_at, created_at){}, id", self.repo.kind().desc()
         )))
         .bind(user_id).fetch_all(&mut *tx).await?;
         let mut callbacks = self.legacy_callbacks_on(&mut tx, user_id, None).await?;

@@ -43,6 +43,13 @@ impl<'a> ViewBlockContent<'a> {
     }
 
     /// Lists the member's latest viewed entities, optionally limited to a single type.
+    ///
+    /// ```no_run
+    /// # async fn example(blocks: &oxshelf_core::theming::ViewBlockContent<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let recent = blocks.recently_viewed(None, 10).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn recently_viewed(
         &self,
         kind: Option<EntityType>,
@@ -63,11 +70,18 @@ impl<'a> ViewBlockContent<'a> {
             .push_bind(self.actor.id()).push(")");
         PermissionApplicator::new(self.repo, self.actor).restrict_navigation_sql(&mut query);
         query.push(format!(" ORDER BY (SELECT MAX(v.updated_at) FROM {views} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type AND v.user_id="))
-            .push_bind(self.actor.id()).push(") DESC, e.id DESC LIMIT ").push_bind(limit.min(20));
+            .push_bind(self.actor.id()).push(")").push(self.repo.kind().desc()).push(", e.id DESC LIMIT ").push_bind(limit.min(20));
         Ok(query.build_query_as().fetch_all(&self.repo.pool).await?)
     }
 
     /// Lists the current member's own visible page drafts, most recently updated first.
+    ///
+    /// ```no_run
+    /// # async fn example(blocks: &oxshelf_core::theming::ViewBlockContent<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let drafts = blocks.recent_drafts().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn recent_drafts(&self) -> DomainResult<Vec<EntityMeta>> {
         if self.actor.is_guest() {
             return Ok(Vec::new());
@@ -79,7 +93,10 @@ impl<'a> ViewBlockContent<'a> {
             .push(" AND e.type='page' AND p.draft=TRUE AND e.created_by=")
             .push_bind(self.actor.id());
         PermissionApplicator::new(self.repo, self.actor).restrict_navigation_sql(&mut query);
-        query.push(" ORDER BY e.updated_at DESC, e.id DESC LIMIT 6");
+        query
+            .push(" ORDER BY e.updated_at")
+            .push(self.repo.kind().desc())
+            .push(", e.id DESC LIMIT 6");
         Ok(query.build_query_as().fetch_all(&self.repo.pool).await?)
     }
 
@@ -97,6 +114,13 @@ impl<'a> ViewBlockContent<'a> {
     }
 
     /// Lists recent visible activity, globally or scoped to the target and its book descendants.
+    ///
+    /// ```no_run
+    /// # async fn example(blocks: &oxshelf_core::theming::ViewBlockContent<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let activity = blocks.activity(None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn activity(&self, scope: Option<EntityKey>) -> DomainResult<Vec<ViewBlockActivity>> {
         let mut query = self.repo.metadata_from(
             "e.*, b.slug AS book_slug, FALSE AS draft, '' AS excerpt, a.type AS event, a.created_at AS happened_at, a.user_id AS author_id", true);
@@ -118,7 +142,9 @@ impl<'a> ViewBlockContent<'a> {
         }
         PermissionApplicator::new(self.repo, self.actor).restrict_navigation_sql(&mut query);
         query
-            .push(" ORDER BY a.created_at DESC, a.id DESC LIMIT ")
+            .push(" ORDER BY a.created_at")
+            .push(self.repo.kind().desc())
+            .push(", a.id DESC LIMIT ")
             .push_bind(if scope.is_some() { 20u32 } else { 10u32 });
         Ok(query.build_query_as().fetch_all(&self.repo.pool).await?)
     }

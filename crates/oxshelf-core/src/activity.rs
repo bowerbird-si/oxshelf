@@ -387,6 +387,13 @@ pub struct AuditFilters<'a> {
 
 impl Repository {
     /// Reads one authorized audit page and indicates whether there are more rows.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let (events, more) = repo.audit_page(actor, Default::default()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn audit_page(
         &self,
         actor: &crate::auth::UserContext,
@@ -442,10 +449,11 @@ impl Repository {
                 " ORDER BY created_at"
             })
             .push(if filters.ascending {
-                " ASC,id ASC"
+                self.kind().asc()
             } else {
-                " DESC,id DESC"
+                self.kind().desc()
             })
+            .push(if filters.ascending { ",id ASC" } else { ",id DESC" })
             .push(" LIMIT 101 OFFSET ")
             .push_bind(u64::from(filters.page.saturating_sub(1)) * 100);
         let mut rows = query.build_query_as().fetch_all(&self.pool).await?;

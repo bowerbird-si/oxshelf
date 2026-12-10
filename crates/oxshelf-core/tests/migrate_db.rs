@@ -465,3 +465,126 @@ async fn semantic_mismatch_rejects_copy_and_leaves_source_intact() -> Result {
     })
     .await
 }
+
+async fn rejects_colliding_and_misattached_unique_indexes(kind: DbKind) -> Result {
+    pair(DbKind::Sqlite, kind, async |from, to| {
+        seed(from, true).await?;
+        let parser = parser()?;
+        let verify = async |mode| cutover(Some(from.endpoint()), to.endpoint(), mode, &parser).await;
+        let idx = to.table("sessions_id_unique");
+        let sessions = to.table("sessions");
+        to.execute("CREATE TABLE unrelated (id INTEGER NOT NULL)".to_owned())
+            .await?;
+        let collision = format!("CREATE UNIQUE INDEX {idx} ON unrelated (id)");
+        to.execute(collision.clone()).await?;
+        let error = verify(VERIFIED_COPY)
+            .await
+            .err()
+            .ok_or("colliding index accepted")?;
+        assert!(error.to_string().contains("sessions_id_unique"), "{error}");
+        assert!(!to.exists("sessions").await?);
+        assert!(!to.exists("oxshelf_cutover_in_progress_v1").await?);
+        let drop = format!("DROP INDEX {idx}");
+        to.execute(drop.clone()).await?;
+
+        assert_eq!(verify(VERIFIED_COPY).await?["matched"], true);
+        let mut db = to.pool.acquire().await?;
+        db.execute(sql(drop.clone())).await?;
+        for replacement in [
+            collision,
+            format!("CREATE INDEX {idx} ON {sessions} (id)"),
+            format!("CREATE UNIQUE INDEX {idx} ON {sessions} (user_id)"),
+            format!("CREATE UNIQUE INDEX {idx} ON {sessions} (id) WHERE user_id > 0"),
+        ] {
+            db.execute(sql(replacement.clone()))
+                .await
+                .map_err(|error| format!("{replacement}: {error}"))?;
+            let error = verify(Mode::VerifyOnly)
+                .await
+                .err()
+                .ok_or("invalid unique index accepted")?;
+            assert!(error.to_string().contains("sessions_id_unique"), "{error}");
+            db.execute(sql(drop.clone())).await?;
+        }
+        let error = verify(Mode::VerifyOnly)
+            .await
+            .err()
+            .ok_or("missing unique index accepted")?;
+        assert!(error.to_string().contains("sessions_id_unique"), "{error}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_rejects_colliding_and_misattached_unique_indexes() -> Result {
+    rejects_colliding_and_misattached_unique_indexes(DbKind::Sqlite).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres_rejects_colliding_and_misattached_unique_indexes() -> Result {
+    rejects_colliding_and_misattached_unique_indexes(DbKind::Postgres).await
+}
+
+#[tokio::test]
+async fn refuses_unknown_migrations_in_either_source_ledger() -> Result {
+    pair(DbKind::Sqlite, DbKind::Sqlite, async |from, to| {
+        seed(from, true).await?;
+        for (ledger, columns, values) in [
+            ("migrations", "migration,batch", "'2099_new_batch',99"),
+            ("oxshelf_migrations", "migration", "'2099_new_batch'"),
+        ] {
+            let table = from.table(ledger);
+            from.execute(format!("INSERT INTO {table} ({columns}) VALUES ({values})"))
+                .await?;
+            let error = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?)
+                .await
+                .err()
+                .ok_or("unknown migration accepted")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown applied migrations: {ledger}")),
+                "{error}"
+            );
+            assert!(!to.exists("migrations").await?);
+            from.execute(format!("DELETE FROM {table} WHERE migration='2099_new_batch'"))
+                .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn verify_only_detects_changed_scores_and_term_multiplicity() -> Result {
+    pair(DbKind::Sqlite, DbKind::Sqlite, async |from, to| {
+        seed(from, true).await?;
+        let parser = parser()?;
+        let check = async |mode| cutover(Some(from.endpoint()), to.endpoint(), mode, &parser).await;
+        assert_eq!(check(VERIFIED_COPY).await?["matched"], true);
+        let t = to.table("search_terms");
+        let row = format!("(SELECT MIN(id) FROM {t})");
+        to.execute(format!("UPDATE {t} SET score=score+1 WHERE id={row}"))
+            .await?;
+        assert_eq!(
+            check(Mode::VerifyOnly).await?["mismatches"],
+            serde_json::json!(["search_terms"])
+        );
+        to.execute(format!("UPDATE {t} SET score=score-1 WHERE id={row}"))
+            .await?;
+        assert_eq!(check(Mode::VerifyOnly).await?["matched"], true);
+        to.execute(format!(
+            "INSERT INTO {t} (term,entity_type,entity_id,score)
+                            SELECT term,entity_type,entity_id,score FROM {t} WHERE id={row}"
+        ))
+        .await?;
+        assert_eq!(
+            check(Mode::VerifyOnly).await?["mismatches"],
+            serde_json::json!(["search_terms"])
+        );
+        Ok(())
+    })
+    .await
+}

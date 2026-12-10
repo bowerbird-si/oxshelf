@@ -34,6 +34,13 @@ impl<'a> Favourites<'a> {
     }
 
     /// Lists 20 visible favourites by the member's view count, plus a lookahead row.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let favourites = oxshelf_core::collaboration::Favourites::new(repo).list(actor, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn list(&self, actor: &UserContext, offset: u64) -> DomainResult<Vec<EntityMeta>> {
         require_member(actor)?;
         let repo = self.0;
@@ -56,7 +63,9 @@ impl<'a> Favourites<'a> {
               WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)",
         );
         PermissionApplicator::new(repo, actor).restrict_navigation_sql(&mut q);
-        q.push(" ORDER BY v.hits DESC,r.added DESC LIMIT 21 OFFSET ")
+        q.push(" ORDER BY v.hits")
+            .push(repo.kind().desc())
+            .push(",r.added DESC LIMIT 21 OFFSET ")
             .push_bind(offset);
         Ok(q.build_query_as().fetch_all(&repo.pool).await?)
     }

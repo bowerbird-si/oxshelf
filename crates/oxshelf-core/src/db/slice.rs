@@ -99,12 +99,11 @@ impl DbPool {
     ) -> sqlx::Result<Option<String>> {
         let kind = self.kind();
         let table = prefix.quoted_table(kind, "mcp_oauth_clients");
-        let exact = kind.exact_collation();
         self.acquire()
             .await?
             .fetch_optional(
                 Sql::new(AssertSqlSafe(format!(
-                    "SELECT id FROM {table} WHERE client_id COLLATE {exact} = ?"
+                    "SELECT id FROM {table} WHERE client_id = ?"
                 )))
                 .bind(client_id),
             )
@@ -140,13 +139,13 @@ impl DbPool {
         let kind = self.kind();
         let roles = prefix.quoted_table(kind, "roles");
         let user_roles = prefix.quoted_table(kind, "role_user");
-        let admin_exact = kind.exact_collation();
+        let admin_exact = kind.exact_text("r.system_name");
         let mut tx = self.begin_domain(prefix).await?;
         if tx
             .fetch_optional(
                 Sql::new(AssertSqlSafe(format!(
                     "SELECT 1 FROM {user_roles} ru JOIN {roles} r ON r.id=ru.role_id
-             WHERE ru.user_id=? AND r.system_name COLLATE {admin_exact}='admin' LIMIT 1"
+             WHERE ru.user_id=? AND {admin_exact}='admin' LIMIT 1"
                 )))
                 .bind(i64::from(actor)),
             )
@@ -322,15 +321,20 @@ impl DbTx {
     pub async fn consume_oauth_code(&mut self, prefix: &TablePrefix, code_hash: &str) -> sqlx::Result<bool> {
         let kind = self.kind();
         let codes = prefix.quoted_table(kind, "mcp_authorization_codes");
-        let exact = kind.exact_collation();
+        let exact = kind.exact_text("code_hash");
+        let parameter = if kind.mysql_family() {
+            "CAST(? AS BINARY)"
+        } else {
+            "?"
+        };
         let (now, unexpired) = match kind {
             DbKind::MySql | DbKind::MariaDb => ("CURRENT_TIMESTAMP(6)", "expires_at>CURRENT_TIMESTAMP(6)"),
             DbKind::Postgres => ("clock_timestamp()", "expires_at>clock_timestamp()"),
             DbKind::Sqlite => ("CURRENT_TIMESTAMP", "julianday(expires_at)>julianday('now')"),
         };
         Ok(self.execute(Sql::new(AssertSqlSafe(format!(
-            "UPDATE {codes} SET used_at={now} WHERE code_hash COLLATE {exact}=? AND used_at IS NULL AND {unexpired}"
-        ))).bind(code_hash)).await? == 1)
+            "UPDATE {codes} SET used_at={now} WHERE code_hash=? AND {exact}={parameter} AND used_at IS NULL AND {unexpired}"
+        ))).bind(code_hash).bind(code_hash)).await? == 1)
     }
 
     /// Allocates a new ID for SQLite's composite `entities (id,type)` key.

@@ -310,6 +310,13 @@ impl<'a> ImageService<'a> {
     }
 
     /// Returns visible images, with a sentinel indicating another page of results.
+    ///
+    /// ```no_run
+    /// # async fn example(images: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let (images, more) = images.list(actor, oxshelf_core::media::PageImageKind::Gallery, oxshelf_core::media::GalleryFilter { page: 1, uploaded_to: None, filter_type: None, search: Some("diagram") }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn list(
         &self,
         actor: &UserContext,
@@ -345,9 +352,12 @@ impl<'a> ImageService<'a> {
             }
         }
         if let Some(search) = filter.search.filter(|s| !s.is_empty()) {
-            q.push(" AND INSTR(r.name, ").push_bind(search).push(")>0");
+            q.push(" AND ");
+            self.repo.kind().contains_text(&mut q, "r.name", search, false);
         }
-        q.push(" ORDER BY r.created_at DESC,r.id DESC LIMIT ")
+        q.push(" ORDER BY r.created_at")
+            .push(self.repo.kind().desc())
+            .push(",r.id DESC LIMIT ")
             .push_bind(size + 1)
             .push(" OFFSET ")
             .push_bind(offset);
@@ -854,14 +864,23 @@ impl<'a> ImageService<'a> {
     }
 
     /// Finds visible pages referencing an image URL for the delete confirmation.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext, image: &oxshelf_core::media::ImageRecord) -> oxshelf_core::DomainResult<()> {
+    /// let pages = service.usage(actor, image).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn usage(&self, actor: &UserContext, image: &ImageRecord) -> DomainResult<Vec<Entity>> {
         let e = self.repo.table("entities");
         let p = self.repo.table("entity_page_data");
         let mut q = QueryBuilder::new(format!(
             "SELECT e.* FROM {e} e JOIN {p} p ON e.id=p.page_id \
-             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND INSTR(p.html,"
+             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND "
         ));
-        q.push_bind(&image.url).push(")>0");
+        self.repo
+            .kind()
+            .contains_text(&mut q, "p.html", &image.url, false);
         PermissionApplicator::new(self.repo, actor).restrict_media_page_sql(&mut q);
         q.push(" ORDER BY e.id LIMIT 100");
         Ok(q.build_query_as().fetch_all(&self.repo.pool).await?)

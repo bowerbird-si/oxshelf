@@ -125,10 +125,20 @@ pub(crate) async fn create_unseeded(db: &mut crate::db::DbConn, prefix: &TablePr
         .await
 }
 
+pub(crate) fn cutover_ddl(prefix: &TablePrefix) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(ledger_ddl(prefix)).chain(
+        [OAUTH_DDL, ATTRIBUTION_DDL, GRANT_IDENTITIES_DDL]
+            .into_iter()
+            .flatten()
+            .map(|table| table_ddl(prefix, table, "utf8mb4_bin")),
+    )
+}
+
 fn ledger_ddl(prefix: &TablePrefix) -> String {
     let ledger = prefix.table("oxshelf_migrations");
     format!(
-        "CREATE TABLE IF NOT EXISTS {ledger} (migration VARCHAR(191) PRIMARY KEY,
+        "CREATE TABLE IF NOT EXISTS {ledger} (
+         migration VARCHAR(191) PRIMARY KEY,
          applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"
     )
 }

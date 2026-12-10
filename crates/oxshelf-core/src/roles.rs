@@ -82,12 +82,16 @@ impl Repository {
             "updated_at" => "r.updated_at",
             _ => "r.display_name",
         };
-        let direction = if descending { "DESC" } else { "ASC" };
+        let direction = if descending {
+            self.kind().desc()
+        } else {
+            self.kind().asc()
+        };
         let rows: Vec<Row> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT r.*,
                 (SELECT COUNT(*) FROM {membership} m WHERE m.role_id=r.id) AS users_count,
                 (SELECT COUNT(*) FROM {grants} p WHERE p.role_id=r.id) AS permissions_count
-             FROM {roles} r ORDER BY {sort} {direction}, r.id"
+             FROM {roles} r ORDER BY {sort}{direction}, r.id"
         )))
         .fetch_all(&self.pool)
         .await?;

@@ -11,6 +11,7 @@
 //! # }
 //! ```
 
+mod objects;
 mod rows;
 
 use std::{
@@ -55,7 +56,7 @@ const SEMANTIC: &[(&str, &[&str])] = &[
         &["role_id", "entity_type", "entity_id", "status", "owner_id"],
     ),
     ("references", &["from_id", "from_type", "to_id", "to_type"]),
-    ("search_terms", &["term", "entity_type", "entity_id"]),
+    ("search_terms", &["term", "entity_type", "entity_id", "score"]),
 ];
 
 /// What to do with the target namespace.
@@ -279,6 +280,7 @@ pub async fn cutover(
 }
 
 async fn require_empty(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
+    objects::reject_collisions(db, prefix).await?;
     if !inventory(db, prefix).await?.is_empty() {
         return Err(Error::new(
             "target namespace is not empty; use another namespace or run --abort-cleanup for a marked interrupted import",
@@ -519,15 +521,7 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<bool> {
             "source is not a complete BookStack v26.09.3 namespace",
         ));
     }
-    let applied = ledger(db, prefix, "migrations").await?;
-    let expected: BTreeSet<_> = schema::migration_names().collect();
-    if applied.len() != expected.len()
-        || applied.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected
-    {
-        return Err(Error::new(
-            "source BookStack migration ledger does not match v26.09.3",
-        ));
-    }
+    check_source_ledger(db, prefix, "migrations", schema::migration_names()).await?;
     if !tables.contains_key("oxshelf_migrations") {
         if ADDITIVE.iter().any(|t| tables.contains_key(t)) {
             return Err(Error::new(
@@ -539,14 +533,33 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<bool> {
     if ADDITIVE.iter().any(|t| tables.get(t) != Some(&true)) {
         return Err(Error::new("source has an incomplete OxShelf additive schema"));
     }
-    let applied = ledger(db, prefix, "oxshelf_migrations").await?;
     let (batches, _) = schema::additive_migrations();
-    if !batches.iter().all(|batch| applied.iter().any(|a| a == batch)) {
-        return Err(Error::new(
-            "source has incomplete OxShelf migration batches; finish upgrading it before cutover",
+    check_source_ledger(db, prefix, "oxshelf_migrations", batches.iter().copied()).await?;
+    Ok(true)
+}
+
+async fn check_source_ledger(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    table: &str,
+    expected: impl Iterator<Item = &'static str>,
+) -> Result<()> {
+    let applied = ledger(db, prefix, table).await?;
+    let expected: BTreeSet<_> = expected.collect();
+    let actual: BTreeSet<_> = applied.iter().map(String::as_str).collect();
+    if !actual.is_subset(&expected) {
+        return Err(Error::table(
+            "source ledger contains unknown applied migrations",
+            table,
         ));
     }
-    Ok(true)
+    if actual != expected || actual.len() != applied.len() {
+        return Err(Error::table(
+            "source ledger has missing or duplicate migration batches",
+            table,
+        ));
+    }
+    Ok(())
 }
 
 async fn ensure_drained(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
@@ -709,6 +722,7 @@ async fn verify(
     source_semantic: Option<&Semantics>,
     mode: &str,
 ) -> Result<Value> {
+    objects::verify_unique_keys(to, prefixes.to).await?;
     let mut authoritative = BTreeMap::new();
     let mut mismatches = Vec::new();
     let (from_id, to_id) = if upgraded {

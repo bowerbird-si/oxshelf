@@ -299,21 +299,21 @@ async fn resolve(
             return Ok(rows.into_iter().next().map(|row| row.key));
         }
         Target::Shelf(slug) => {
-            q.push("e.type='bookshelf' AND e.slug=").push_bind(slug);
+            q.push("e.type='bookshelf' AND ");
+            db.kind().slug_matches(&mut q, "e.slug", &slug);
         }
         Target::Book(slug) => {
-            q.push("e.type='book' AND e.slug=").push_bind(slug);
+            q.push("e.type='book' AND ");
+            db.kind().slug_matches(&mut q, "e.slug", &slug);
         }
         Target::Child { book, kind, slug } => {
-            q.push("e.type=")
-                .push_bind(kind.as_str())
-                .push(" AND e.slug=")
-                .push_bind(slug)
-                .push(format!(
-                    " AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND b.slug="
-                ))
-                .push_bind(book)
-                .push(")");
+            q.push("e.type=").push_bind(kind.as_str()).push(" AND ");
+            db.kind().slug_matches(&mut q, "e.slug", &slug);
+            q.push(format!(
+                " AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND "
+            ));
+            db.kind().slug_matches(&mut q, "b.slug", &book);
+            q.push(")");
         }
     }
     // Slugs can be reused while a target is trashed, and restore keeps its slug.
@@ -348,32 +348,28 @@ async fn live_rivals(
     match target {
         Target::Permalink(_) => return Ok(Vec::new()),
         Target::Shelf(slug) => {
-            q.push("e.type='bookshelf' AND e.slug=")
-                .push_bind(slug)
-                .push(" AND e.id<>")
-                .push_bind(excluded_entity.id);
+            q.push("e.type='bookshelf' AND ");
+            db.kind().slug_matches(&mut q, "e.slug", slug);
+            q.push(" AND e.id<>").push_bind(excluded_entity.id);
         }
         Target::Book(slug) => {
-            q.push("e.type='book' AND e.slug=")
-                .push_bind(slug)
-                .push(" AND e.id<>")
-                .push_bind(excluded_entity.id);
+            q.push("e.type='book' AND ");
+            db.kind().slug_matches(&mut q, "e.slug", slug);
+            q.push(" AND e.id<>").push_bind(excluded_entity.id);
         }
         Target::Child { book, kind, slug } => {
-            q.push("e.type=")
-                .push_bind(kind.as_str())
-                .push(" AND e.slug=")
-                .push_bind(slug);
+            q.push("e.type=").push_bind(kind.as_str()).push(" AND ");
+            db.kind().slug_matches(&mut q, "e.slug", slug);
             if let Some(book_id) = excluded_book {
                 q.push(" AND e.book_id<>").push_bind(book_id);
             } else {
                 q.push(" AND e.id<>").push_bind(excluded_entity.id);
             }
             q.push(format!(
-                " AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL AND b.slug="
-            ))
-            .push_bind(book)
-            .push(")");
+                " AND EXISTS (SELECT 1 FROM {e} b WHERE b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL AND "
+            ));
+            db.kind().slug_matches(&mut q, "b.slug", book);
+            q.push(")");
         }
     }
     Ok(q.build_query_as().fetch_all(&mut *db).await?)
@@ -716,7 +712,7 @@ impl ReferenceUpdater {
             if let Some(limit) = self.content.revision_limit {
                 crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {versions} WHERE id IN (SELECT id FROM
-                     (SELECT id FROM {versions} WHERE page_id=? ORDER BY created_at DESC,id DESC LIMIT 10 OFFSET ?) excess)"
+                     (SELECT id FROM {versions} WHERE page_id=? ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?) excess)", db.kind().desc()
                 ))).bind(id).bind(limit).execute(&mut *db).await?;
             }
         } else {

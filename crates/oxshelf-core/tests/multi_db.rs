@@ -11,8 +11,19 @@ use multi_engine::{Namespace, close};
 use futures_util::FutureExt;
 use oxshelf_core::{
     DomainError,
+    api_admin::AdminListing,
+    api_tokens::{ApiAuthError, ApiTokenRepo},
+    collaboration::Favourites,
+    config::OxShelfConfig,
     db::{DbConn, DbKind, DbPool, DbRow, JobLease, PageContent, Sql},
+    entities::{ContainerInput, SlugHistory},
+    media::{GalleryFilter, ImageService, MediaStorage, PageImageKind},
+    models::{EntityKey, EntityType},
+    repository::Repository,
+    revisions::PageInput,
     schema::{self, Baseline, TablePrefix},
+    search::{SearchOptions, SearchRunner, SearchScope},
+    users::UserInput,
 };
 use sqlx::AssertSqlSafe;
 use tokio::sync::Barrier;
@@ -25,6 +36,12 @@ enum Case {
     Page,
     Code,
     Jobs,
+    Editors,
+    Substrings,
+    NumericTags,
+    AdminFilters,
+    Slugs,
+    NullOrdering,
 }
 
 impl Namespace {
@@ -40,10 +57,16 @@ impl Namespace {
             }
             match case {
                 Case::Install => installation(&first, &second, &prefix).await,
-                Case::Identity => exact_identity(&first, &prefix).await,
+                Case::Identity => exact_identity(&first, &prefix, self.url.as_str()).await,
                 Case::Page => page_writers(&first, &second, &prefix).await,
                 Case::Code => code_consumers(&first, &second, &prefix).await,
                 Case::Jobs => job_workers(&first, &second, &prefix).await,
+                Case::Editors => active_editors(&first, &prefix).await,
+                Case::Substrings => substrings(&first, &prefix).await,
+                Case::NumericTags => numeric_tags(&first, &prefix).await,
+                Case::AdminFilters => admin_filters(&first, &prefix).await,
+                Case::Slugs => canonical_slugs(&first, &prefix).await,
+                Case::NullOrdering => null_ordering(&first, &prefix).await,
             }
         })
         .catch_unwind()
@@ -175,7 +198,7 @@ async fn installation(first: &DbPool, second: &DbPool, prefix: &TablePrefix) -> 
     Ok(())
 }
 
-async fn exact_identity(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+async fn exact_identity(pool: &DbPool, prefix: &TablePrefix, url: &str) -> TestResult {
     let mut db = pool.acquire().await?;
     for (id, name) in [("client1", "tok"), ("client2", "tok "), ("client3", "Tok")] {
         insert_client(&mut db, prefix, id, name).await?;
@@ -188,6 +211,49 @@ async fn exact_identity(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
         assert_eq!(pool.oauth_client_id(prefix, absent).await?, None);
     }
     assert!(insert_client(&mut db, prefix, "duplicate", "tok").await.is_err());
+
+    let table = prefix.quoted_table(pool.kind(), "api_tokens");
+    let hash = bcrypt::hash("fixture-token-secret", 4)?;
+    db.execute(sql(format!(
+        "INSERT INTO {table}(name,token_id,secret,user_id,expires_at) VALUES ('Fixture','tok',?,1,'2099-12-31')"
+    )).bind(hash.as_str())).await?;
+    // Exercise the compatibility constructor on a raw pool that has never
+    // gone through DbPool's connection setup or server-family detection.
+    let raw = if matches!(pool.kind(), DbKind::MySql | DbKind::MariaDb) {
+        Some(sqlx::MySqlPool::connect(url).await?)
+    } else {
+        None
+    };
+    let repo = match &raw {
+        Some(raw) => Repository::new(raw.clone(), prefix.clone()),
+        None => Repository::new(pool.clone(), prefix.clone()),
+    };
+    let api = ApiTokenRepo::new(&repo);
+    assert_eq!(
+        api.authenticate_header(Some("Token tok:fixture-token-secret"))
+            .await?
+            .id(),
+        1
+    );
+    for id in ["tok ", "Tok"] {
+        let header = format!("Token {id}:fixture-token-secret");
+        assert!(matches!(
+            api.authenticate_header(Some(&header)).await,
+            Err(ApiAuthError::UnknownToken)
+        ));
+    }
+    let oauth = repo.mcp_oauth();
+    for (id, name) in [("client1", "tok"), ("client2", "tok "), ("client3", "Tok")] {
+        assert_eq!(
+            oauth.find_client(name).await?.map(|client| client.id).as_deref(),
+            Some(id)
+        );
+    }
+    assert!(oauth.find_client("Tok ").await?.is_none());
+    assert!(oauth.connections(1).await?.is_empty());
+    if let Some(raw) = raw {
+        raw.close().await;
+    }
     Ok(())
 }
 
@@ -395,6 +461,376 @@ async fn job_workers(first: &DbPool, second: &DbPool, prefix: &TablePrefix) -> T
     Ok(())
 }
 
+async fn book(repo: &Repository, admin: &oxshelf_core::auth::UserContext) -> TestResult<EntityKey> {
+    Ok(repo
+        .create_book(
+            admin,
+            &ContainerInput {
+                name: "My Book",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key)
+}
+
+async fn page(
+    repo: &Repository,
+    admin: &oxshelf_core::auth::UserContext,
+    book: EntityKey,
+    name: &str,
+) -> TestResult<EntityKey> {
+    Ok(repo
+        .create_page(
+            admin,
+            book.id,
+            None,
+            &PageInput {
+                name: Some(name),
+                html: Some("<p>Published page</p>"),
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key)
+}
+
+async fn active_editors(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    use oxshelf_core::db::DbValue;
+    use time::{Duration, OffsetDateTime};
+
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let user = repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name: "Other Editor",
+                email: "editor@example.test",
+                role_ids: &[1],
+                password: None,
+            },
+        )
+        .await?;
+    let other = repo.user_context(user.id).await?;
+    let book = book(&repo, &admin).await?;
+    let page = page(&repo, &admin, book, "Published Page").await?;
+    let mut db = pool.acquire().await?;
+    let entities = prefix.quoted_table(pool.kind(), "entities");
+    let revisions = prefix.quoted_table(pool.kind(), "page_revisions");
+    let now = OffsetDateTime::now_utc();
+    db.execute(
+        sql(format!(
+            "UPDATE {entities} SET updated_at=? WHERE id=? AND type='page'"
+        ))
+        .bind(DbValue::Timestamp(now - Duration::hours(2)))
+        .bind(i64::try_from(page.id)?),
+    )
+    .await?;
+    assert_eq!(repo.active_page_editors(&admin, page.id).await?, (0, None));
+    let input = |name| PageInput {
+        name: Some(name),
+        ..Default::default()
+    };
+    repo.save_draft(&admin, page.id, &input("My draft")).await?;
+    repo.save_draft(&other, page.id, &input("Other draft")).await?;
+    repo.save_draft(&other, page.id, &input("Updated draft")).await?;
+    assert_eq!(
+        repo.active_page_editors(&admin, page.id).await?,
+        (1, Some("Other Editor".to_owned()))
+    );
+    assert_eq!(
+        repo.user_draft(&other, page.id)
+            .await?
+            .ok_or("missing autosave")?
+            .name,
+        "Updated draft"
+    );
+    assert_eq!(
+        repo.visible_entity(&admin, page)
+            .await?
+            .ok_or("missing page")?
+            .name,
+        "Published Page"
+    );
+    db.execute(
+        sql(format!(
+            "UPDATE {revisions} SET updated_at=? WHERE page_id=? AND created_by=? AND type='update_draft'"
+        ))
+        .bind(DbValue::Timestamp(now - Duration::minutes(61)))
+        .bind(i64::try_from(page.id)?)
+        .bind(i64::from(other.id())),
+    )
+    .await?;
+    assert_eq!(repo.active_page_editors(&admin, page.id).await?, (0, None));
+    Ok(())
+}
+
+async fn substrings(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    let kind = pool.kind();
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    assert_eq!(
+        repo.users_for_picker(&admin, "dMi")
+            .await?
+            .iter()
+            .map(|u| u.id)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert!(repo.users_for_picker(&admin, "%_").await?.is_empty());
+
+    let book = book(&repo, &admin).await?;
+    let page = page(&repo, &admin, book, "My Page").await?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
+    let root = tempfile::tempdir()?;
+    let disks = MediaStorage::new(&config, root.path())?;
+    let images = ImageService::new(&repo, &disks);
+    let mut db = pool.acquire().await?;
+    let table = prefix.quoted_table(kind, "images");
+    let url = "https://example.test/50%_image.png";
+    for (name, path, url) in [
+        ("Progress 50%_Image", "uploads/images/gallery/one.png", url),
+        (
+            "Progress 50XXImage",
+            "uploads/images/gallery/two.png",
+            "https://example.test/other.png",
+        ),
+    ] {
+        db.execute(
+            sql(format!(
+                "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by) VALUES (?,?,?,'gallery',?,1)"
+            ))
+            .bind(name)
+            .bind(path)
+            .bind(url)
+            .bind(i64::try_from(page.id)?),
+        )
+        .await?;
+    }
+    let filter = |search| GalleryFilter {
+        page: 1,
+        uploaded_to: None,
+        filter_type: None,
+        search: Some(search),
+    };
+    let (matches, _) = images
+        .list(&admin, PageImageKind::Gallery, filter("50%_Image"))
+        .await?;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].url, url);
+    let (lower, _) = images
+        .list(&admin, PageImageKind::Gallery, filter("50%_image"))
+        .await?;
+    assert_eq!(lower.len(), usize::from(kind != DbKind::Sqlite), "{kind:?}");
+    let pages = prefix.quoted_table(kind, "entity_page_data");
+    let set = format!("UPDATE {pages} SET html=? WHERE page_id=?");
+    db.execute(
+        sql(set.clone())
+            .bind(r#"<img src="https://example.test/50XXimage.png">"#)
+            .bind(i64::try_from(page.id)?),
+    )
+    .await?;
+    assert!(images.usage(&admin, &matches[0]).await?.is_empty());
+    let html = format!(r#"<img src="{url}">"#);
+    db.execute(sql(set).bind(html.as_str()).bind(i64::try_from(page.id)?))
+        .await?;
+    assert_eq!(
+        images
+            .usage(&admin, &matches[0])
+            .await?
+            .iter()
+            .map(|e| e.key)
+            .collect::<Vec<_>>(),
+        [page]
+    );
+    Ok(())
+}
+
+async fn numeric_tags(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let book = book(&repo, &admin).await?;
+    let high = page(&repo, &admin, book, "Priority 10").await?;
+    let low = page(&repo, &admin, book, "Priority 2").await?;
+    let text = page(&repo, &admin, book, "Priority label").await?;
+    let mut db = pool.acquire().await?;
+    let tags = prefix.quoted_table(pool.kind(), "tags");
+    let order = TablePrefix::default().quoted_table(pool.kind(), "order");
+    for (key, value) in [(high, "10"), (low, "2"), (text, "high")] {
+        db.execute(sql(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,{order}) VALUES (?,'page','priority',?,0)"))
+            .bind(i64::try_from(key.id)?).bind(value)).await?;
+    }
+    for (query, expected) in [
+        ("[priority>5]", high),
+        ("[priority<5]", low),
+        ("[priority>=10]", high),
+        ("[priority<=2]", low),
+        ("[priority=10]", high),
+        ("[priority!=10]", low),
+        ("[priority=high]", text),
+    ] {
+        let result = SearchRunner::new(&repo, &admin)
+            .run(
+                &SearchOptions::parse(query, true),
+                SearchScope::Book(book.id),
+                1,
+                10,
+            )
+            .await?;
+        assert_eq!(
+            result.results.iter().map(|r| r.entity.key).collect::<Vec<_>>(),
+            [expected],
+            "{query}"
+        );
+    }
+    Ok(())
+}
+
+async fn admin_filters(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    use oxshelf_core::db::DbValue;
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
+    let ts = time::macros::datetime!(2024-06-01 10:30:00 UTC);
+    let mut db = pool.acquire().await?;
+    for listing in [AdminListing::Users, AdminListing::Roles] {
+        let table = prefix.quoted_table(
+            pool.kind(),
+            match listing {
+                AdminListing::Users => "users",
+                _ => "roles",
+            },
+        );
+        db.execute(
+            sql(format!(
+                "UPDATE {table} SET external_auth_id='oidc-sub-abc',created_at=? WHERE id=1"
+            ))
+            .bind(DbValue::Timestamp(ts)),
+        )
+        .await?;
+        for (operator, timestamp, total) in [
+            ("filter[created_at]", "2024-06-01T10:30:00Z", 1),
+            ("filter[created_at]", "2024-06-01T12:30:00+02:00", 1),
+            ("filter[created_at]", "2024-06-01T04:30:00-06:00", 1),
+            ("filter[created_at:gt]", "2024-06-01T12:29:59+02:00", 1),
+            ("filter[created_at:gt]", "2024-06-01T12:30:00+02:00", 0),
+        ] {
+            let result = repo
+                .admin_api_listing(
+                    &admin,
+                    &config,
+                    listing,
+                    [
+                        ("filter[external_auth_id]", "oidc-sub-abc"),
+                        (operator, timestamp),
+                    ],
+                )
+                .await?;
+            assert_eq!(result.total, total, "{operator} {timestamp}");
+            if total == 1 {
+                assert_eq!(result.data[0]["id"], 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn canonical_slugs(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let book = book(&repo, &admin).await?;
+    let page = page(&repo, &admin, book, "My Page").await?;
+    for (key, slug, parent) in [(book, "My-Book", None), (page, "My-Page", Some(book.id))] {
+        let result = repo
+            .visible_by_slug(&admin, key.kind, slug, parent)
+            .await?
+            .ok_or("missing canonical slug")?;
+        assert_eq!(result.key, key);
+    }
+    let history = prefix.quoted_table(pool.kind(), "slug_history");
+    pool.acquire().await?.execute(sql(format!(
+        "INSERT INTO {history} (sluggable_type,sluggable_id,slug,parent_slug) VALUES ('page',?,'old-page','old-book')"
+    )).bind(i64::try_from(page.id)?)).await?;
+    assert_eq!(
+        SlugHistory::new(&repo)
+            .lookup_entity_id_using_slugs(&admin, EntityType::Page, "Old-Page", Some("Old-Book"))
+            .await?,
+        Some(page.id)
+    );
+    Ok(())
+}
+
+async fn null_ordering(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let book = book(&repo, &admin).await?;
+    let viewed = page(&repo, &admin, book, "Viewed and commented").await?;
+    let unviewed = page(&repo, &admin, book, "Unviewed and uncommented").await?;
+    let undated = page(&repo, &admin, book, "Commented without a timestamp").await?;
+    let mut db = pool.acquire().await?;
+    let views = prefix.quoted_table(pool.kind(), "views");
+    db.execute(
+        sql(format!(
+            "INSERT INTO {views} (user_id,viewable_id,viewable_type,views) VALUES (1,?,'page',2)"
+        ))
+        .bind(i64::try_from(viewed.id)?),
+    )
+    .await?;
+    let comments = prefix.quoted_table(pool.kind(), "comments");
+    db.execute(
+        sql(format!(
+            "INSERT INTO {comments} (commentable_id,commentable_type,content_ref,archived,created_at)
+        VALUES (?,'page','',FALSE,CURRENT_TIMESTAMP)"
+        ))
+        .bind(i64::try_from(viewed.id)?),
+    )
+    .await?;
+    db.execute(
+        sql(format!(
+            "INSERT INTO {comments} (commentable_id,commentable_type,content_ref,archived,created_at)
+            VALUES (?,'page','',FALSE,NULL)"
+        ))
+        .bind(i64::try_from(undated.id)?),
+    )
+    .await?;
+    let favourites = Favourites::new(&repo);
+    favourites.set(&admin, viewed, true).await?;
+    favourites.set(&admin, unviewed, true).await?;
+    assert_eq!(
+        favourites
+            .list(&admin, 0)
+            .await?
+            .iter()
+            .map(|e| e.entity.key)
+            .collect::<Vec<_>>(),
+        [viewed, unviewed]
+    );
+    assert_eq!(
+        favourites
+            .list(&admin, 1)
+            .await?
+            .iter()
+            .map(|e| e.entity.key)
+            .collect::<Vec<_>>(),
+        [unviewed]
+    );
+    let search = SearchRunner::new(&repo, &admin);
+    let options = SearchOptions::parse("{sort_by:last_commented}", true);
+    // BookStack excludes uncommented pages from this sort. An undated
+    // comment still qualifies, but sorts below a dated comment.
+    for (number, expected) in [(1, viewed), (2, undated)] {
+        let result = search
+            .run(&options, SearchScope::Book(book.id), number, 1)
+            .await?;
+        assert_eq!(result.total, 2);
+        assert_eq!(result.results[0].entity.key, expected);
+    }
+    Ok(())
+}
+
 macro_rules! engine_tests {
     ($(#[$attr:meta])* $module:ident, $kind:ident) => {
         mod $module {
@@ -419,6 +855,31 @@ macro_rules! engine_tests {
             $(#[$attr])*
             #[tokio::test]
             async fn jobs_have_single_winners_and_expired_leases_reclaim() -> TestResult { run(DbKind::$kind, Case::Jobs).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn published_page_autosaves_report_only_recent_editors() -> TestResult { run(DbKind::$kind, Case::Editors).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn picker_and_gallery_use_literal_substrings() -> TestResult { run(DbKind::$kind, Case::Substrings).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn numeric_tag_comparisons_ignore_text_values() -> TestResult { run(DbKind::$kind, Case::NumericTags).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn admin_filters_compare_external_ids_and_utc_instants() -> TestResult { run(DbKind::$kind, Case::AdminFilters).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn canonical_and_historical_slugs_are_case_insensitive() -> TestResult { run(DbKind::$kind, Case::Slugs).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn favourites_and_commented_search_paginate_nulls_last() -> TestResult { run(DbKind::$kind, Case::NullOrdering).await }
+
         }
     };
 }

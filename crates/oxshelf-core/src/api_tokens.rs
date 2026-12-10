@@ -418,10 +418,17 @@ impl<'a> ApiTokenRepo<'a> {
     ) -> Result<UserContext, ApiAuthError> {
         let (id, secret) = parse_header(header)?;
         let table = self.0.table("api_tokens");
-        let collation = self.0.kind().exact_collation();
+        let kind = self.0.kind();
+        let exact = kind.exact_text("token_id");
         let (user_id, hash, expires_at): (u32, String, Date) = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT user_id,secret,expires_at FROM {table} WHERE token_id COLLATE {collation}=?"
+            "SELECT user_id,secret,expires_at FROM {table} WHERE token_id=? AND {exact}={}",
+            if kind.mysql_family() {
+                "CAST(? AS BINARY)"
+            } else {
+                "?"
+            }
         )))
+        .bind(id)
         .bind(id)
         .fetch_optional(&self.0.pool)
         .await
