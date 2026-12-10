@@ -85,7 +85,7 @@ impl Repository {
     pub async fn boot(config: &OxShelfConfig) -> Result<(Self, Baseline), MigrationError> {
         // SQLx pools expose their original connect options, so keep the pool private.
         let pool = MySqlPoolOptions::new()
-            .connect_with(config.database_options())
+            .connect_with(config.database_options()?)
             .await?;
         let baseline = schema::migrate(&pool, config.table_prefix()).await?;
         schema::migrate_oxshelf(&pool, config.table_prefix()).await?;

@@ -4,9 +4,21 @@ use sqlx::pool::PoolConnection;
 use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool};
 use std::collections::BTreeSet;
 
+use crate::db::{DbBackend, DbKind, DbPool};
+
+mod native;
+
 /// BookStack tag used to produce the baseline.
+///
+/// ```
+/// assert_eq!(oxshelf_core::schema::BOOKSTACK_TAG, "v26.09.3");
+/// ```
 pub const BOOKSTACK_TAG: &str = "v26.09.3";
 /// Exact upstream Git commit used to produce the baseline.
+///
+/// ```
+/// assert_eq!(oxshelf_core::schema::BOOKSTACK_COMMIT.len(), 40);
+/// ```
 pub const BOOKSTACK_COMMIT: &str = "bf680915b6dbaf93eee5234ec72dc33bc5abafbf";
 
 const DDL: &str = include_str!("../migrations/01-schema.sql");
@@ -16,6 +28,10 @@ const MARKER: &str = "__PREFIX__";
 const MAX_PREFIXED_IDENTIFIER: usize = "permission_role_permission_id_foreign".len();
 
 /// Invalid `DB_TABLE_PREFIX`. The untrusted setting is not included in the error.
+///
+/// ```
+/// assert!(oxshelf_core::schema::TablePrefix::new("bad-prefix").is_err());
+/// ```
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("DB_TABLE_PREFIX must contain only ASCII letters, digits or underscores and fit MySQL identifiers")]
 #[non_exhaustive]
@@ -34,6 +50,10 @@ pub struct TablePrefix(String);
 
 impl TablePrefix {
     /// Validates a prefix before it can enter any identifier.
+    ///
+    /// ```
+    /// assert!(oxshelf_core::schema::TablePrefix::new("wiki_").is_ok());
+    /// ```
     pub fn new(prefix: &str) -> Result<Self, InvalidPrefix> {
         if prefix.len() + MAX_PREFIXED_IDENTIFIER > 64
             || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -44,8 +64,28 @@ impl TablePrefix {
     }
 
     /// Returns the literal prefix.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::schema::TablePrefix::default().as_str(), "");
+    /// ```
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Quotes one literal table name, including this prefix, for the selected dialect.
+    /// Embedded identifier delimiters are escaped. Pass an unqualified base name.
+    ///
+    /// ```
+    /// use oxshelf_core::{db::DbKind, schema::TablePrefix};
+    /// let prefix = TablePrefix::new("wiki_")?;
+    /// assert_eq!(prefix.quoted_table(DbKind::MariaDb, "references"), "`wiki_references`");
+    /// assert_eq!(prefix.quoted_table(DbKind::Postgres, "refs\"quoted"), "\"wiki_refs\"\"quoted\"");
+    /// # Ok::<(), oxshelf_core::schema::InvalidPrefix>(())
+    /// ```
+    pub fn quoted_table(&self, kind: DbKind, name: &str) -> String {
+        let quote = if kind.mysql_family() { "`" } else { "\"" };
+        let escaped = name.replace(quote, if kind.mysql_family() { "``" } else { "\"\"" });
+        format!("{quote}{}{escaped}{quote}", self.0)
     }
 
     pub(crate) fn table(&self, name: &str) -> String {
@@ -53,12 +93,25 @@ impl TablePrefix {
     }
 }
 
-/// Database engine whose DDL semantics the baseline follows.
+/// Database engine whose DDL semantics the MySQL-family baseline follows.
+///
+/// ```
+/// use oxshelf_core::schema::Engine;
+/// assert_ne!(Engine::MySql, Engine::MariaDb);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Engine {
     /// MySQL, which drops legacy literal text defaults in BookStack's non-strict mode.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::Engine::MySql;
+    /// ```
     MySql,
     /// MariaDB, which retains the literal text defaults.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::Engine::MariaDb;
+    /// ```
     MariaDb,
 }
 
@@ -113,6 +166,11 @@ pub async fn check_oauth_database(
 /// Renders the 41 `CREATE TABLE IF NOT EXISTS` statements for an engine.
 ///
 /// Use [`migrate`] for guarded creation and transactional seeding.
+///
+/// ```
+/// use oxshelf_core::schema::{Engine, TablePrefix, schema_sql};
+/// assert!(schema_sql(&TablePrefix::default(), Engine::MySql).contains("CREATE TABLE"));
+/// ```
 pub fn schema_sql(prefix: &TablePrefix, engine: Engine) -> String {
     let sql = DDL.replace(MARKER, prefix.as_str());
     match engine {
@@ -124,25 +182,55 @@ pub fn schema_sql(prefix: &TablePrefix, engine: Engine) -> String {
 }
 
 /// Outcome of baseline migration.
+///
+/// ```
+/// use oxshelf_core::schema::Baseline;
+/// assert_ne!(Baseline::Installed, Baseline::Existing);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Baseline {
     /// Created and seeded a fresh schema.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::Baseline::Installed;
+    /// ```
     Installed,
-    /// All baseline tables and ledger entries already existed. Nothing was written.
+    /// All baseline tables and baseline ledger entries already existed.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::Baseline::Existing;
+    /// ```
     Existing,
 }
 
 /// Baseline install or preflight failed.
+///
+/// ```
+/// let error = oxshelf_core::schema::MigrationError::Incompatible;
+/// assert!(error.to_string().contains("incompatible BookStack baseline"));
+/// ```
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MigrationError {
     /// The namespace contains some BookStack tables, but not a complete baseline.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::MigrationError::Incompatible;
+    /// ```
     #[error("incomplete or incompatible BookStack baseline; restore a snapshot or use an empty database")]
     Incompatible,
     /// A concurrent installer did not release its lock in time.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::MigrationError::Locked;
+    /// ```
     #[error("timed out acquiring the OxShelf baseline lock")]
     Locked,
     /// The database returned an error.
+    ///
+    /// ```
+    /// let _ = oxshelf_core::schema::MigrationError::from(sqlx::Error::PoolClosed);
+    /// ```
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -153,6 +241,14 @@ pub enum MigrationError {
 /// both database engines. If the install is interrupted before seed commit,
 /// restore the database or use an empty namespace. Existing databases are
 /// recognized by table presence and migration ledger, not altered or upgraded.
+///
+/// ```no_run
+/// # async fn example(pool: &sqlx::MySqlPool) -> Result<(), oxshelf_core::schema::MigrationError> {
+/// use oxshelf_core::schema::{TablePrefix, migrate};
+/// migrate(pool, &TablePrefix::default()).await?;
+/// # Ok(())
+/// # }
+/// ```
 pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
     let mut conn = migration_lock(pool, prefix).await?;
     migrate_locked(&mut conn, prefix).await
@@ -161,10 +257,43 @@ pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline,
 /// Applies OxShelf-only additions without changing the BookStack migration ledger.
 ///
 /// Run after [migrate] on the same pool and prefix.
+///
+/// ```no_run
+/// # async fn example(pool: &sqlx::MySqlPool) -> Result<(), oxshelf_core::schema::MigrationError> {
+/// use oxshelf_core::schema::{TablePrefix, migrate, migrate_oxshelf};
+/// let prefix = TablePrefix::default();
+/// migrate(pool, &prefix).await?;
+/// migrate_oxshelf(pool, &prefix).await
+/// # }
+/// ```
 pub async fn migrate_oxshelf(pool: &MySqlPool, prefix: &TablePrefix) -> Result<(), MigrationError> {
     let mut conn = migration_lock(pool, prefix).await?;
     crate::mcp::schema::migrate(&mut conn, prefix).await?;
     Ok(())
+}
+
+/// Installs or recognizes the baseline and applies the OxShelf additive ledger.
+/// Installs are serialized per namespace on server databases and per file on SQLite.
+/// Existing BookStack rows and already-recorded grants are left alone.
+///
+/// ```no_run
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use oxshelf_core::{db::{DbKind, DbPool}, schema::{migrate_db, TablePrefix}};
+/// let pool = DbPool::connect(DbKind::Sqlite, "sqlite://wiki.db?mode=rwc", 4).await?;
+/// migrate_db(&pool, &TablePrefix::new("wiki_")?).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn migrate_db(pool: &DbPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
+    match pool.backend() {
+        DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => {
+            let mut conn = migration_lock(pool, prefix).await?;
+            let result = migrate_locked(&mut conn, prefix).await?;
+            crate::mcp::schema::migrate(&mut conn, prefix).await?;
+            Ok(result)
+        }
+        DbBackend::Postgres(_) | DbBackend::Sqlite(_) => native::migrate(pool, prefix).await,
+    }
 }
 
 async fn migration_lock(

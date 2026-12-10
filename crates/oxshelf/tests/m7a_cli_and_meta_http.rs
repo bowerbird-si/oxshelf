@@ -1541,14 +1541,17 @@ async fn upgrade_dry_run_audits_mfa_and_apply_seeds_mcp_only_once() -> Result {
 
 #[test]
 fn config_and_cli_help_document_engine_scope_and_all_commands() -> Result {
-    for driver in ["pgsql", "sqlite"] {
-        let result = OxShelfConfig::from_pairs([("DB_CONNECTION", driver)]);
-        let message = result
-            .err()
-            .ok_or_else(|| io::Error::other("unsupported driver was accepted"))?
-            .to_string();
-        assert!(message.contains("v1") && message.contains("v2"));
+    for (driver, kind) in [
+        ("pgsql", oxshelf_core::db::DbKind::Postgres),
+        ("sqlite", oxshelf_core::db::DbKind::Sqlite),
+    ] {
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_CONNECTION", driver)])?;
+        assert_eq!(config.database().kind(), kind);
     }
+    assert!(matches!(
+        OxShelfConfig::from_pairs([("DB_CONNECTION", "unknown")]),
+        Err(oxshelf_core::config::ConfigError::DatabaseDriver)
+    ));
     let defaults = OxShelfConfig::from_pairs([("APP_ENV", "local")])?;
     assert_eq!(defaults.allow_robots(), None);
     assert_eq!(

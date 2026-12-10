@@ -8,6 +8,7 @@ pub mod api_admin;
 pub mod api_content;
 pub mod api_tokens;
 pub mod config;
+pub mod db;
 pub mod jobs;
 pub mod listing;
 pub mod media;

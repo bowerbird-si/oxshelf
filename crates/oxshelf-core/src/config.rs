@@ -12,7 +12,10 @@ use std::{
 };
 use url::Url;
 
-use crate::schema::{InvalidPrefix, TablePrefix};
+use crate::{
+    db::{DbKind, DbPool},
+    schema::{InvalidPrefix, TablePrefix},
+};
 #[path = "config_m5.rs"]
 mod m5;
 pub use m5::*;
@@ -76,10 +79,8 @@ pub enum ConfigError {
     /// The named setting has an invalid value.
     #[error("invalid {0}")]
     Invalid(&'static str),
-    /// The configured driver is outside the v1 database scope.
-    #[error(
-        "unsupported DB_CONNECTION: OxShelf v1 supports MySQL and MariaDB only; PostgreSQL and SQLite are deferred to v2"
-    )]
+    /// The configured driver is unknown.
+    #[error("unsupported DB_CONNECTION: expected mysql, mariadb, pgsql, postgres, postgresql, or sqlite")]
     DatabaseDriver,
     /// The database table prefix was invalid.
     #[error(transparent)]
@@ -265,6 +266,7 @@ pub struct OxShelfConfig {
     app_url: Url,
     mount_path: String,
     prefix: TablePrefix,
+    db_kind: DbKind,
     db_host: String,
     db_port: u16,
     file_upload_limit_bytes: u64,
@@ -334,9 +336,8 @@ impl OxShelfConfig {
         }
         let values = &scrubbed.0;
         let get = |key: &str| values.get(key).map(String::as_str);
-        if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
-            return Err(ConfigError::DatabaseDriver);
-        }
+        let db_kind = DbKind::from_driver(get("DB_CONNECTION").unwrap_or("mysql"))
+            .ok_or(ConfigError::DatabaseDriver)?;
         let allow_robots = get("ALLOW_ROBOTS")
             .map(|value| bool_setting(Some(value), "ALLOW_ROBOTS", false))
             .transpose()?;
@@ -422,20 +423,28 @@ impl OxShelfConfig {
         }
         app_url.set_path(&format!("{mount_path}/"));
         let prefix = TablePrefix::new(get("DB_TABLE_PREFIX").unwrap_or_default())?;
-        let (db_host, host_port) = database_host(get("DB_HOST").unwrap_or("127.0.0.1"))?;
+        let network_setting = |key| if db_kind == DbKind::Sqlite { None } else { get(key) };
+        let (db_host, host_port) = database_host(network_setting("DB_HOST").unwrap_or("127.0.0.1"))?;
         let db_host = db_host.to_owned();
         let db_port = host_port
-            .or_else(|| get("DB_PORT"))
-            .unwrap_or("3306")
+            .or_else(|| network_setting("DB_PORT"))
+            .unwrap_or(if db_kind == DbKind::Postgres {
+                "5432"
+            } else {
+                "3306"
+            })
             .parse::<u16>()
             .ok()
             .filter(|port| *port > 0)
             .ok_or(ConfigError::Invalid("DB_PORT"))?;
-        let db_ssl_ca = match get("DB_SSL_CA")
+        let db_ssl_ca = match network_setting("DB_SSL_CA")
             .filter(|value| !value.trim().is_empty())
             .map(|value| ("DB_SSL_CA", value))
             .or_else(|| {
-                get("MYSQL_ATTR_SSL_CA")
+                db_kind
+                    .mysql_family()
+                    .then(|| get("MYSQL_ATTR_SSL_CA"))
+                    .flatten()
                     .filter(|value| !value.trim().is_empty())
                     .map(|value| ("MYSQL_ATTR_SSL_CA", value))
             }) {
@@ -447,12 +456,9 @@ impl OxShelfConfig {
             }
             None => None,
         };
-        let db_ssl_mode = DbSslMode::parse(get("DB_SSL_MODE"), db_ssl_ca.is_some())?;
+        let db_ssl_mode = DbSslMode::parse(network_setting("DB_SSL_MODE"), db_ssl_ca.is_some())?;
         if db_ssl_mode == DbSslMode::Disabled && db_ssl_ca.is_some() {
             return Err(ConfigError::Invalid("DB_SSL_MODE"));
-        }
-        if !matches!(get("DB_CONNECTION"), None | Some("mysql" | "mariadb")) {
-            return Err(ConfigError::Invalid("DB_CONNECTION"));
         }
         let file_upload_limit_bytes = get("FILE_UPLOAD_SIZE_LIMIT")
             .unwrap_or("50")
@@ -584,6 +590,7 @@ impl OxShelfConfig {
             app_url,
             mount_path,
             prefix,
+            db_kind,
             db_host,
             db_port,
             db_ssl_mode,
@@ -908,7 +915,19 @@ impl OxShelfConfig {
         Ok(url)
     }
 
-    /// Opens a database connection without exposing its credential-bearing options.
+    /// Returns the selected database settings, including support for the v2 engines.
+    ///
+    /// ```
+    /// use oxshelf_core::{config::OxShelfConfig, db::DbKind};
+    /// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_CONNECTION", "sqlite")])?;
+    /// assert_eq!(config.database().kind(), DbKind::Sqlite);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub const fn database(&self) -> DatabaseConfig<'_> {
+        DatabaseConfig(self)
+    }
+
+    /// Opens a legacy MySQL-family connection without exposing its credential-bearing options.
     ///
     /// A configured `DB_SOCKET` takes precedence over TCP for the connection.
     ///
@@ -920,10 +939,11 @@ impl OxShelfConfig {
     /// # }
     /// ```
     pub async fn connect(&self) -> Result<MySqlConnection, sqlx::Error> {
-        MySqlConnection::connect_with(&self.database_options()).await
+        MySqlConnection::connect_with(&self.database_options()?).await
     }
 
-    /// Opens a pool without installing or upgrading any schema.
+    /// Opens a legacy MySQL-family pool without installing or upgrading any schema.
+    /// Use [`DatabaseConfig::connect`] for typed v2 pools.
     ///
     /// ```no_run
     /// # async fn example(config: &oxshelf_core::config::OxShelfConfig) -> Result<(), sqlx::Error> {
@@ -933,11 +953,16 @@ impl OxShelfConfig {
     /// ```
     pub async fn connect_pool(&self) -> Result<sqlx::MySqlPool, sqlx::Error> {
         sqlx::mysql::MySqlPoolOptions::new()
-            .connect_with(self.database_options())
+            .connect_with(self.database_options()?)
             .await
     }
 
-    pub(crate) fn database_options(&self) -> MySqlConnectOptions {
+    pub(crate) fn database_options(&self) -> sqlx::Result<MySqlConnectOptions> {
+        if !self.db_kind.mysql_family() {
+            return Err(sqlx::Error::Protocol(
+                "the v1 repository supports only MySQL and MariaDB; use the v2 database APIs".into(),
+            ));
+        }
         let mut options = MySqlConnectOptions::new()
             .host(&self.db_host)
             .port(self.db_port)
@@ -950,10 +975,10 @@ impl OxShelfConfig {
         if let Some(ca) = &self.db_ssl_ca {
             options = options.ssl_ca(ca);
         }
-        match self.get("DB_SOCKET").filter(|value| !value.is_empty()) {
+        Ok(match self.get("DB_SOCKET").filter(|value| !value.is_empty()) {
             Some(socket) => options.socket(socket),
             None => options,
-        }
+        })
     }
 }
 
@@ -1106,6 +1131,142 @@ fn drawio_url(value: Option<&str>, disable_external: Option<&str>) -> Result<Opt
         .ok_or(ConfigError::Invalid("DRAWIO"))
 }
 
+/// A borrowed view of the effective database connection settings.
+///
+/// ```
+/// use oxshelf_core::config::OxShelfConfig;
+/// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_CONNECTION", "pgsql")])?;
+/// assert_eq!(config.database().url()?.port(), Some(5432));
+/// # Ok::<(), oxshelf_core::config::ConfigError>(())
+/// ```
+#[derive(Clone, Copy)]
+pub struct DatabaseConfig<'a>(&'a OxShelfConfig);
+
+impl DatabaseConfig<'_> {
+    /// Returns the configured dialect.
+    ///
+    /// ```
+    /// use oxshelf_core::{config::OxShelfConfig, db::DbKind};
+    /// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_CONNECTION", "mariadb")])?;
+    /// assert_eq!(config.database().kind(), DbKind::MariaDb);
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub const fn kind(self) -> DbKind {
+        self.0.db_kind
+    }
+
+    /// Builds a SQLx connection URL. The URL can contain credentials. Do not log it.
+    ///
+    /// For SQLite, `DB_DATABASE` is a filesystem path and defaults to `oxshelf.sqlite`.
+    ///
+    /// ```
+    /// use oxshelf_core::config::OxShelfConfig;
+    /// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_CONNECTION", "postgresql"), ("DB_DATABASE", "wiki")])?;
+    /// assert_eq!(config.database().url()?.path(), "/wiki");
+    /// # Ok::<(), oxshelf_core::config::ConfigError>(())
+    /// ```
+    pub fn url(self) -> Result<Url, ConfigError> {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+        // Encode delimiter characters, including literal percent signs, while retaining
+        // readable database names and path segments. SQLx decodes components once.
+        const COMPONENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~');
+        const PATH: &percent_encoding::AsciiSet = &COMPONENT.remove(b'/');
+        let cfg = self.0;
+        if self.kind() == DbKind::Sqlite {
+            let path = cfg.get("DB_DATABASE").unwrap_or("oxshelf.sqlite");
+            if path.is_empty() || path == ":memory:" {
+                return Err(ConfigError::Invalid("DB_DATABASE"));
+            }
+            let path = utf8_percent_encode(path, PATH);
+            return Url::parse(&format!("sqlite://{path}?mode=rwc"))
+                .map_err(|_| ConfigError::Invalid("DB_DATABASE"));
+        }
+        let pg = self.kind() == DbKind::Postgres;
+        let mut url = Url::parse(if pg {
+            "postgres://localhost"
+        } else {
+            "mysql://localhost"
+        })
+        .map_err(|_| ConfigError::Invalid("DB_CONNECTION"))?;
+        let ipv6;
+        let host = if cfg.db_host.contains(':') {
+            ipv6 = format!("[{}]", cfg.db_host);
+            &ipv6
+        } else {
+            &cfg.db_host
+        };
+        url.set_host(Some(host))
+            .map_err(|_| ConfigError::Invalid("DB_HOST"))?;
+        url.set_port(Some(cfg.db_port))
+            .map_err(|()| ConfigError::Invalid("DB_PORT"))?;
+        let username =
+            utf8_percent_encode(cfg.get("DB_USERNAME").unwrap_or("bookstack"), COMPONENT).to_string();
+        url.set_username(&username)
+            .map_err(|()| ConfigError::Invalid("DB_USERNAME"))?;
+        if let Some(password) = cfg.get("DB_PASSWORD") {
+            let password = utf8_percent_encode(password, COMPONENT).to_string();
+            url.set_password(Some(&password))
+                .map_err(|()| ConfigError::Invalid("DB_PASSWORD"))?;
+        }
+        let db = utf8_percent_encode(cfg.get("DB_DATABASE").unwrap_or("bookstack"), COMPONENT);
+        url.set_path(&format!("/{db}"));
+        let (mysql_mode, pg_mode) = match cfg.db_ssl_mode {
+            DbSslMode::Disabled => ("disabled", "disable"),
+            DbSslMode::Preferred => ("preferred", "prefer"),
+            DbSslMode::Required => ("required", "require"),
+            DbSslMode::VerifyCa => ("verify_ca", "verify-ca"),
+            DbSslMode::VerifyIdentity => ("verify_identity", "verify-full"),
+        };
+        let mut query = url.query_pairs_mut();
+        if pg {
+            query.append_pair("sslmode", pg_mode);
+        } else {
+            query
+                .append_pair("ssl-mode", mysql_mode)
+                .append_pair("charset", "utf8mb4")
+                .append_pair("collation", "utf8mb4_unicode_ci");
+        }
+        if let Some(ca) = &cfg.db_ssl_ca {
+            query.append_pair(if pg { "sslrootcert" } else { "ssl-ca" }, &ca.to_string_lossy());
+        }
+        if let Some(socket) = cfg.get("DB_SOCKET").filter(|value| !value.is_empty()) {
+            query.append_pair(if pg { "host" } else { "socket" }, socket);
+        }
+        drop(query);
+        Ok(url)
+    }
+
+    /// Opens a typed pool without installing or modifying the database schema.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxshelf_core::config::OxShelfConfig;
+    /// let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("DB_CONNECTION", "sqlite")])?;
+    /// let pool = config.database().connect(4).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect(self, max_connections: u32) -> sqlx::Result<DbPool> {
+        if self.kind().mysql_family() {
+            let pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(max_connections)
+                .connect_with(self.0.database_options()?)
+                .await?;
+            DbPool::from_mysql(self.kind(), pool)
+        } else {
+            let url = self
+                .url()
+                .map_err(|error| sqlx::Error::Configuration(Box::new(error)))?;
+            DbPool::connect(self.kind(), url.as_str(), max_connections).await
+        }
+    }
+}
+
 fn database_host(value: &str) -> Result<(&str, Option<&str>), ConfigError> {
     let bad_host = ConfigError::Invalid("DB_HOST");
     if let Some(bracketed) = value.strip_prefix('[') {
@@ -1135,6 +1296,47 @@ fn database_host(value: &str) -> Result<(&str, Option<&str>), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_urls_and_legacy_connect_options() -> Result<(), Box<dyn std::error::Error>> {
+        use percent_encoding::percent_decode_str;
+        use std::str::FromStr as _;
+
+        for (driver, kind, port) in [
+            ("mysql", DbKind::MySql, 3306),
+            ("mariadb", DbKind::MariaDb, 3306),
+            ("pgsql", DbKind::Postgres, 5432),
+            ("postgres", DbKind::Postgres, 5432),
+            ("postgresql", DbKind::Postgres, 5432),
+        ] {
+            let config = OxShelfConfig::from_pairs([
+                ("APP_ENV", "local"),
+                ("DB_CONNECTION", driver),
+                ("DB_USERNAME", "wiki+app@local"),
+                ("DB_DATABASE", "wiki/archive+%"),
+            ])?;
+            let database = config.database();
+            assert_eq!(database.kind(), kind);
+            let url = database.url()?;
+            assert_eq!(url.port(), Some(port));
+            assert_eq!(
+                percent_decode_str(url.username()).decode_utf8()?,
+                "wiki+app@local"
+            );
+            assert_eq!(percent_decode_str(url.path()).decode_utf8()?, "/wiki/archive+%");
+            assert_eq!(config.database_options().is_ok(), kind.mysql_family());
+        }
+        let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "local"),
+            ("DB_CONNECTION", "sqlite"),
+            ("DB_DATABASE", "/tmp/wiki #1%?.sqlite"),
+        ])?;
+        let url = config.database().url()?;
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(url.as_str())?;
+        assert_eq!(options.get_filename(), Path::new("/tmp/wiki #1%?.sqlite"));
+        assert!(config.database_options().is_err());
+        Ok(())
+    }
 
     #[test]
     fn export_defaults_and_disabled_settings() -> Result<(), ConfigError> {
