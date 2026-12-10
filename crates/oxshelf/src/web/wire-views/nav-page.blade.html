@@ -1,0 +1,23 @@
+<li wire:key="node-page-{{ node.id }}" class="ox-tree-page">
+    <div class="ox-tree-row" @if(node.active) data-active-page @endif>
+        @if(node.has_children)
+            <button type="button" class="ox-tree-toggle" data-kind="page"
+                wire:click="toggle_page({{ node.id }})" aria-label="Toggle {{ node.name }}"
+                aria-expanded="{{ if node.expanded { 'true' } else { 'false' } }}"
+            ><x-lucide-chevron-down class="lucide-chevron-down" /></button>
+        @endif
+        <a href="{{ node.url }}" class="ox-tree-leaf ox-tree-link" data-kind="page"
+            @if(node.draft) data-draft @endif
+            @if(node.navigable) data-ox-preview-kind="page" data-ox-preview-id="{{ node.id }}" @endif
+            @if(node.active) aria-current="page" @endif
+            @if(can_navigate && node.navigable) wire:navigate @endif
+        ><span>{{ node.name }}</span></a>
+    </div>
+    @if(node.expanded)
+        <ul class="ox-tree-subpages">
+            @foreach(child in node.children)
+                @include('oxshelf-wire::nav-page', { node: child, can_navigate: can_navigate })
+            @endforeach
+        </ul>
+    @endif
+</li>

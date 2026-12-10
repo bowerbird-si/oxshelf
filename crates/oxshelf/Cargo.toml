@@ -67,6 +67,7 @@ url.workspace = true
 time = { workspace = true, features = ["formatting"] }
 unicode-normalization = "0.1"
 unicode-width = "0.2"
+dom_query = { version = "0.30", default-features = false }
 laravel-rust.workspace = true
 laravel-rust-mcp-oauth.workspace = true
 laravel-http = { package = "laravel-rust-http", version = "0.2", default-features = false }

@@ -122,6 +122,22 @@
                             </div>
                         @endif
 
+                        <div id="f-status" class="dropdown-menu">
+                            <button type="button" id="f-status-trigger" aria-haspopup="menu" aria-controls="f-status-menu"
+                                aria-expanded="false" class="btn ox-facet" data-variant="outline" data-size="sm"
+                                @if(active_status_label != '') data-active @endif
+                            >Status @if(active_status_label != '')<b>{{ active_status_label }}</b>@endif</button>
+                            <div data-popover aria-hidden="true" data-align="start">
+                                <div role="menu" id="f-status-menu" aria-labelledby="f-status-trigger">
+                                    @foreach(option in status_facets)
+                                        <button type="button" role="menuitemradio" wire:key="status-{{ option.key }}"
+                                            aria-checked="{{ if option.selected { 'true' } else { 'false' } }}"
+                                            wire:click="set_status('{{ option.key }}')">{{ option.label }}</button>
+                                    @endforeach
+                                </div>
+                            </div>
+                        </div>
+
                         @if(has_filters)
                             <button
                                 type="button"
@@ -312,7 +328,9 @@
                                                             @endforeach
                                                         </span>
                                                     </td>
-                                                    <td class="r ox-num">{{ book.page_count }}</td>
+                                                    <td class="r ox-num">{{ book.page_count }} <div class="ox-status-summary">@foreach(summary in book.workflow)
+    <span class="badge ox-status-pill" data-status="{{ summary.key }}">{{ summary.label }} · {{ summary.count }}</span>
+@endforeach</div></td>
                                                     <td>
                                                         <span class="ox-owner">
                                                             <span class="avatar {{ book.owner_hue }}" data-size="xs" data-hue>
@@ -397,7 +415,9 @@
                                             <b>{{ book.name }}</b>
                                             <p>{{ book.description }}</p>
                                             <footer>
-                                                <span class="ox-num">{{ book.page_count }} {{ if book.page_count == 1 { 'page' } else { 'pages' } }}</span>
+                                                <span class="ox-num">{{ book.page_count }} {{ if book.page_count == 1 { 'page' } else { 'pages' } }}</span><div class="ox-status-summary">@foreach(summary in book.workflow)
+    <span class="badge ox-status-pill" data-status="{{ summary.key }}">{{ summary.label }} · {{ summary.count }}</span>
+@endforeach</div>
                                                 <span>·</span>
                                                 <span>Updated {{ book.updated_relative }}</span>
                                             </footer>

@@ -54,7 +54,7 @@ fn book_url(slug: &str) -> String {
     format!("/books/{}", part(slug))
 }
 
-fn url(entity: &Entity, book_slug: &str, draft: bool) -> String {
+pub(super) fn url(entity: &Entity, book_slug: &str, draft: bool) -> String {
     match entity.key.kind {
         Shelf => format!("/shelves/{}", part(&entity.slug)),
         Book => book_url(&entity.slug),
@@ -766,6 +766,15 @@ async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
                 .await?
                 .filter(|page| !page.draft)
                 .ok_or_else(missing)?;
+            if req
+                .app
+                .repo
+                .visible_graph_entity(req.actor()?, page.entity.key)
+                .await?
+                .is_none()
+            {
+                return Err(missing());
+            }
             req.render("home.specific-page",json!({"custom_homepage":rendered_page_data(req,&page).await?,"home_view":"page","view_blocks":home_blocks(req,false).await?}))
         }
         _ => req.render(
@@ -1399,6 +1408,19 @@ async fn move_form(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Resu
     )
 }
 
+fn requested_page_parent(req: &WebRequest<'_>) -> Result<Option<u64>> {
+    req.form
+        .get("parent_page")
+        .or_else(|| req.query.get("parent_page"))
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| Failure::Invalid("Invalid parent page"))
+        })
+        .transpose()
+}
+
 async fn create_page(
     req: &WebRequest<'_>,
     book: &Entity,
@@ -1409,9 +1431,13 @@ async fn create_page(
     let parent = chapter.unwrap_or(book);
     let repo = &req.app.repo;
     require(req, parent, Permission::PageCreate).await?;
+    let page_parent = requested_page_parent(req)?;
+    let chapter_id = chapter.map(|e| e.key.id);
     if req.method == Method::POST {
         let input = input(req)?;
-        let chapter_id = chapter.map(|e| e.key.id);
+        if guest && !actor.is_guest() && page_parent.is_some() {
+            return Err(forbidden());
+        }
         if !guest {
             let switch = req
                 .form
@@ -1424,9 +1450,13 @@ async fn create_page(
                 })
                 .filter(|_| actor.has(Permission::EditorChange));
             if checked(req.form.text("save_draft")) || switch.is_some() {
-                let page = repo
-                    .create_draft_page_with_input(actor, book.key.id, chapter_id, &input)
-                    .await?;
+                let page = if let Some(id) = page_parent {
+                    repo.create_sub_page(actor, (book.key.id, chapter_id), id, &input, true)
+                        .await?
+                } else {
+                    repo.create_draft_page_with_input(actor, book.key.id, chapter_id, &input)
+                        .await?
+                };
                 let mut target = url(&page.entity, &book.slug, true);
                 if let Some(editor) = switch {
                     target.push_str("?editor=");
@@ -1435,7 +1465,10 @@ async fn create_page(
                 return Ok(req.redirect(&target));
             }
         }
-        let page = if guest {
+        let page = if let Some(id) = page_parent {
+            repo.create_sub_page(actor, (book.key.id, chapter_id), id, &input, false)
+                .await?
+        } else if guest {
             repo.create_guest_page(actor, book.key.id, chapter_id, &input)
                 .await?
         } else {
@@ -1447,6 +1480,24 @@ async fn create_page(
     if guest || !get(req) {
         return Err(method_not_allowed());
     }
+    if let Some(id) = page_parent {
+        let target = repo
+            .visible_graph_entity(actor, EntityKey::new(id, PageKind))
+            .await?
+            .filter(|entity| {
+                entity.book_id == Some(book.key.id) && entity.chapter_id.filter(|id| *id != 0) == chapter_id
+            })
+            .ok_or(Failure::Invalid(
+                "Parent must be a visible page in the same book and chapter",
+            ))?;
+        let ancestors = repo
+            .page_ancestors(actor, target.key.id)
+            .await?
+            .ok_or_else(missing)?;
+        if ancestors.len() >= usize::from(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH) {
+            return Err(Failure::Invalid("Maximum sub-page depth is 16"));
+        }
+    }
     let mut parent_view = entity_view(parent, &book.slug, false);
     let book_view = entity_view(book, "", false);
     if chapter.is_some() {
@@ -1455,7 +1506,7 @@ async fn create_page(
     if actor.is_guest() {
         return req.render(
             "pages.guest-create",
-            json!({"parent":parent_view,"page_title":"New Page"}),
+            json!({"parent":parent_view,"parent_page":page_parent,"page_title":"New Page"}),
         );
     }
     let (html, markdown) = repo
@@ -1472,7 +1523,7 @@ async fn create_page(
             "page":{"id":0,"type":"page","name":name,"html":html,"markdown":markdown,
                     "parent":parent_view,"book":book_view,"url":path,"tags":[],"attachments":[],
                 "draft":true,"template":false},
-            "editor":editor,"is_draft":true,"is_new_page":true,"is_draft_revision":false,
+            "editor":editor,"parent_page":page_parent,"is_draft":true,"is_new_page":true,"is_draft_revision":false,
             "drafts_enabled":false,"image_types":[],"page_title":name,"changelog":""
         }),
     )
@@ -1617,7 +1668,9 @@ async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]
             render_edit(req, &page).await
         }
         [] if req.method == Method::POST => {
-            let page = repo.publish_draft(actor, id, &input(req)?).await?;
+            let page = repo
+                .publish_draft_under(actor, id, &input(req)?, requested_page_parent(req)?)
+                .await?;
             req.flash("success", "Page published.");
             Ok(req.redirect(&url(&page.entity, &book.slug, false)))
         }
@@ -1743,6 +1796,9 @@ async fn published(
     action: &[&str],
 ) -> Result<Response> {
     let repo = &req.app.repo;
+    if get(req) && repo.visible_graph_entity(req.actor()?, row.key).await?.is_none() {
+        return Err(missing());
+    }
     if action == ["revisions"] && get(req) {
         return revisions_index(req, row, book).await;
     }
@@ -1786,6 +1842,23 @@ async fn published(
             add_reference_details(&mut view, PageKind, count);
             req.render("pages.show", view)
         }
+        ["parent"] if req.method == Method::POST => {
+            require(req, row, Permission::PageUpdate).await?;
+            let parent = req
+                .form
+                .get("parent_page_id")
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| {
+                    value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| Failure::Invalid("Invalid parent page"))
+                })
+                .transpose()?;
+            repo.set_page_parent(req.actor()?, row.key.id, parent).await?;
+            Ok(req.redirect(&location))
+        }
+        ["parent"] => Err(method_not_allowed()),
         ["edit"] if get(req) => render_edit(req, &page).await,
         [] if req.method == Method::PUT => {
             let page = repo.update_page(req.actor()?, row.key.id, &input(req)?).await?;
@@ -2072,6 +2145,16 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 .resolve_link(req.actor()?, number(id)?)
                 .await?
                 .ok_or_else(missing)?;
+            if !link.page.draft
+                && req
+                    .app
+                    .repo
+                    .visible_graph_entity(req.actor()?, link.page.entity.key)
+                    .await?
+                    .is_none()
+            {
+                return Err(missing());
+            }
             Ok(req.redirect(&url(&link.page.entity, &link.book_slug, link.page.draft)))
         }
         ["pages", "recently-updated"] if get(req) => {
@@ -2088,6 +2171,16 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
         ["search", "entity-selector"] if get(req) => selector(req).await,
         ["search", "users", "select"] if get(req) => admin::select_users(req).await,
+        ["ajax", action @ ("hover-preview" | "graph"), kind, id] => {
+            if !get(req) {
+                return Err(method_not_allowed());
+            }
+            if *action == "hover-preview" {
+                graph::preview(req, kind, id).await
+            } else {
+                graph::neighborhood(req, kind, id).await
+            }
+        }
         ["ajax", "page", id] => ajax_page(req, number(id)?, false).await,
         ["ajax", "page", id, "save-draft"] => ajax_page(req, number(id)?, true).await,
         ["page-revisions", "user-drafts", id] if req.method == Method::DELETE => {
@@ -2793,6 +2886,19 @@ async fn render_v2_page(
             "navigable": true,
         }));
     }
+    let ancestors = repo
+        .page_ancestors(actor, page.entity.key.id)
+        .await?
+        .ok_or_else(missing)?;
+    for parent in &ancestors {
+        breadcrumbs.push(json!({
+            "label": parent.name,
+            "url": req.app.location(&url(parent, &book.slug, false)),
+            "crumb_kind": "page",
+            "current": false,
+            "navigable": true,
+        }));
+    }
     breadcrumbs.push(json!({
         "label": page.entity.name,
         "url": req.app.location(path),
@@ -2822,19 +2928,59 @@ async fn render_v2_page(
         })
         .unwrap_or_default();
 
-    let incoming = ReferenceStore::new(repo).incoming(actor, page.entity.key).await?;
-    let backlinks: Vec<Value> = incoming
-        .into_iter()
-        .map(|(src, book_slug)| {
-            let bslug = book_slug.unwrap_or_default();
+    let mut backlinks = Vec::new();
+    for (src, book_slug) in ReferenceStore::new(repo).incoming(actor, page.entity.key).await? {
+        let bslug = book_slug.unwrap_or_default();
+        backlinks.push(json!({
+            "id": src.key.id,
+            "kind": graph::kind_name(src.key.kind),
+            "name": src.name,
+            "book_name": bslug,
+            "url": req.app.location(&url(&src, &bslug, false)),
+        }));
+    }
+    let children = repo
+        .sub_pages(actor, page.entity.key.id, false)
+        .await?
+        .unwrap_or_default();
+    let ids: Vec<_> = children.iter().map(|child| child.key.id).collect();
+    let extensions = repo.page_extensions_batch(&ids).await?;
+    let sub_pages: Vec<_> = children
+        .iter()
+        .map(|child| {
+            let status = extensions.get(&child.key.id).and_then(|ext| ext.workflow_status);
             json!({
-                "id": src.key.id,
-                "name": src.name,
-                "book_name": bslug,
-                "url": req.app.location(&url(&src, &bslug, false)),
+                "id": child.key.id,
+                "name": child.name,
+                "url": req.app.location(&url(child, &book.slug, false)),
+                "status": status.map(|value| value.as_str()),
+                "status_label": status.map(graph::status_label).unwrap_or_default(),
             })
         })
         .collect();
+    let mut new_sub_page_url = String::new();
+    if ancestors.len() < usize::from(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH) {
+        let parent = if let Some(id) = page.entity.chapter_id.filter(|id| *id != 0) {
+            repo.visible_graph_entity(actor, EntityKey::new(id, Chapter))
+                .await?
+        } else {
+            Some(book.clone())
+        };
+        if let Some(parent) = parent
+            && access(req, &parent, Permission::PageCreate).await?
+        {
+            let base = url(&parent, &book.slug, false);
+            let create = if actor.is_guest() {
+                "create-guest-page"
+            } else {
+                "create-page"
+            };
+            new_sub_page_url = req
+                .app
+                .location(&format!("{base}/{create}?parent_page={}", page.entity.key.id));
+        }
+    }
+    let html = graph::page_prose(req, page, data["html"].as_str().unwrap_or_default()).await?;
 
     let attachments: Vec<Value> = AttachmentService::new(repo, &req.app.media_storage)
         .list(actor, page.entity.key.id)
@@ -2899,7 +3045,10 @@ async fn render_v2_page(
         screen: super::wire::v2::V2Screen::Page(json!({
             "id": page.entity.key.id,
             "name": page.entity.name,
-            "html": data["html"].as_str().unwrap_or_default(),
+            "html": html,
+            "sub_pages": sub_pages,
+            "new_sub_page_url": new_sub_page_url,
+            "graph_url": req.app.location(&format!("/ajax/graph/page/{}?hops=2", page.entity.key.id)),
             "author_name": author_name,
             "author_initials": author_initials,
             "author_hue": author_hue,

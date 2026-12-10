@@ -4,10 +4,14 @@ use super::{
     WireHost, framework_error,
     v2::{V2Screen, all_visible_entities, hue_class, initials, safe_image_url},
 };
-use crate::web::wiki::relative_activity_time;
+use crate::web::{
+    graph::{status, status_choices, status_label},
+    wiki::relative_activity_time,
+};
 use oxshelf_core::{
     collaboration::TagRepo,
     entities::ListingSort,
+    knowledge_graph::WorkflowStatus,
     models::{Entity, EntityKey, EntityType},
     permissions::{Permission, PermissionApplicator},
     settings::SettingsRepo,
@@ -52,6 +56,8 @@ struct Library {
     #[url(raw, history, except = "")]
     owner: String,
     #[url(raw, history, except = "")]
+    status: String,
+    #[url(raw, history, except = "")]
     sort: String,
     #[url(raw, history, except = "")]
     order: String,
@@ -87,6 +93,9 @@ impl oxwire::Hooks for Library {
             ["owner"] => {
                 self.owner = self.owner.chars().take(24).collect();
                 self.page.clear();
+            }
+            ["status"] => {
+                self.set_status(self.status.clone());
             }
             ["tab"] => {
                 if !matches!(self.tab.as_str(), "books" | "shelves") || self.tab == self.default_tab {
@@ -131,6 +140,9 @@ impl Library {
     async fn mount(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
         let _ = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        if status(&self.status).is_none() {
+            self.status.clear();
+        }
         self.can_navigate = host.app.uses_v2_shell() && host.app.scripts_filtered();
         if self.sort.is_empty()
             && let Some(pref_sort) = host.view.preferences.get("books_sort").and_then(Value::as_str)
@@ -228,10 +240,22 @@ impl Library {
         self.page.clear();
     }
 
+    /// Filters the catalogue by an editorial workflow status, or clears the facet.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::WorkflowStatus::Verified.as_str(), "verified");
+    /// ```
+    pub fn set_status(&mut self, value: String) {
+        self.status = status(&value).map(|s| s.as_str().to_owned()).unwrap_or_default();
+        self.page.clear();
+        self.selected_books.clear();
+    }
+
     pub fn reset_filters(&mut self) {
         self.q.clear();
         self.tag.clear();
         self.owner.clear();
+        self.status.clear();
         self.page.clear();
     }
 
@@ -560,7 +584,10 @@ impl Library {
             .map(|s| json!({ "id": s.id, "name": s.name }))
             .collect();
 
-        let has_filters = !self.q.trim().is_empty() || !self.tag.is_empty() || !self.owner.is_empty();
+        let has_filters = !self.q.trim().is_empty()
+            || !self.tag.is_empty()
+            || !self.owner.is_empty()
+            || !self.status.is_empty();
         let owner_label = snapshot
             .owner_facets
             .iter()
@@ -573,10 +600,19 @@ impl Library {
         let (shell_crumb, shell_title, shell_new_url, shell_new_label) =
             self.tab_header_meta(&host, actor, active_tab);
 
+        let mut status_facets =
+            vec![json!({"key":"","label":"Any status","selected":self.status.is_empty()})];
+        status_facets.extend(status_choices().map(|value| {
+            json!({
+                "key":value.as_str(), "label":status_label(value), "selected":self.status == value.as_str(),
+            })
+        }));
         let mut view = json!({
             "active_tab": active_tab,
             "q": self.q,
             "active_tag": self.tag,
+            "active_status_label": status(&self.status).map(status_label).unwrap_or_default(),
+            "status_facets": status_facets,
             "active_owner": self.owner,
             "active_owner_label": owner_label,
             "has_filters": has_filters,
@@ -745,6 +781,10 @@ impl Library {
             .visible_book_published_page_counts(actor, &book_ids)
             .await
             .map_err(|err| framework_error(err.into()))?;
+        let mut workflow_counts = repo
+            .book_workflow_counts(actor)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
         let mut tags_by_book = TagRepo::new(repo)
             .for_entities(actor, EntityType::Book, &book_ids)
             .await
@@ -812,6 +852,7 @@ impl Library {
 
             books.push(BookRow {
                 id: bid,
+                workflow: workflow_counts.remove(&bid).unwrap_or_default(),
                 entity: b.entity.clone(),
                 name: b.entity.name.clone(),
                 monogram: initials(&b.entity.name),
@@ -923,6 +964,7 @@ impl Library {
             query: self.q.trim().to_lowercase(),
             active_tag: self.tag.to_lowercase(),
             active_owner: self.owner.parse::<u32>().ok(),
+            active_status: status(&self.status),
             sort: self.effective_sort(),
             desc: self.effective_desc(),
         })
@@ -956,6 +998,7 @@ struct PageBookMeta {
 
 struct BookRow {
     id: u64,
+    workflow: Vec<(WorkflowStatus, i64)>,
     entity: Entity,
     name: String,
     monogram: String,
@@ -1004,6 +1047,7 @@ struct LibrarySnapshot {
     query: String,
     active_tag: String,
     active_owner: Option<u32>,
+    active_status: Option<WorkflowStatus>,
     sort: &'static str,
     desc: bool,
 }
@@ -1014,6 +1058,12 @@ impl LibrarySnapshot {
             .books
             .iter()
             .filter(|b| {
+                if self
+                    .active_status
+                    .is_some_and(|status| !b.workflow.iter().any(|(value, _)| *value == status))
+                {
+                    return false;
+                }
                 if !self.query.is_empty() {
                     let hay = format!(
                         "{} {} {} {}",
@@ -1097,6 +1147,7 @@ fn book_to_json(book: &BookRow, meta: Option<&PageBookMeta>, selected: bool) -> 
         "hue": book.hue,
         "tags": book.tags,
         "page_count": book.page_count,
+        "workflow": book.workflow.iter().map(|&(s, count)| json!({"key":s.as_str(),"label":status_label(s),"count":count})).collect::<Vec<_>>(),
         "owner_name": book.owner_name,
         "owner_initials": book.owner_initials,
         "owner_hue": book.owner_hue,

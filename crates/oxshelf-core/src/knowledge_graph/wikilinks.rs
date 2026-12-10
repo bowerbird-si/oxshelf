@@ -374,3 +374,69 @@ async fn refresh_pending(db: &mut DbConn, prefix: &TablePrefix, scope: PendingSc
     }
     Ok(())
 }
+
+type VisibleResolutions = HashMap<String, VecDeque<(WikiLinkState, Option<crate::models::Entity>)>>;
+
+impl crate::repository::Repository {
+    /// Projects the wiki index for a visible page. Hidden resolutions become
+    /// unresolved entries without target metadata. Repeated occurrences
+    /// retain their individually indexed resolution in source order.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let links = repo.visible_wikilinks(viewer, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_wikilinks(
+        &self,
+        viewer: &crate::auth::UserContext,
+        source: u64,
+    ) -> DomainResult<VisibleResolutions> {
+        let mut tx = self.begin_domain().await?;
+        if self
+            .graph_entity_on(&mut tx, viewer, EntityKey::new(source, EntityType::Page))
+            .await?
+            .is_none()
+        {
+            return Ok(HashMap::new());
+        }
+        let wiki = self.table("oxshelf_wikilinks");
+        let entries: Vec<(String, String, Option<u64>)> = query_as(AssertSqlSafe(format!(
+            "SELECT raw_target,state,resolved_entity_id FROM {wiki} WHERE from_page_id=? ORDER BY id"
+        )))
+        .bind(source)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut q = QueryBuilder::new("SELECT e.*");
+        self.graph_visible_from(&mut q, viewer);
+        q.push(format!(
+            " AND e.type='page' AND EXISTS (SELECT 1 FROM {wiki} w
+            WHERE w.from_page_id="
+        ))
+        .push_bind(source)
+        .push(" AND w.state='resolved' AND w.resolved_entity_type=e.type AND w.resolved_entity_id=e.id)");
+        let visible: Vec<crate::models::Entity> = q.build_query_as().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let visible: HashMap<_, _> = visible
+            .into_iter()
+            .map(|entity| (entity.key.id, entity))
+            .collect();
+        let mut projected = VisibleResolutions::new();
+        for (raw, state, target) in entries {
+            let entity = if state == "resolved" {
+                target.and_then(|id| visible.get(&id).cloned())
+            } else {
+                None
+            };
+            let state = match state.as_str() {
+                "ambiguous" => WikiLinkState::Ambiguous,
+                "deleted" => WikiLinkState::Deleted,
+                _ if entity.is_some() => WikiLinkState::Resolved,
+                _ => WikiLinkState::Unresolved,
+            };
+            projected.entry(raw).or_default().push_back((state, entity));
+        }
+        Ok(projected)
+    }
+}

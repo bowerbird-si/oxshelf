@@ -74,31 +74,13 @@
                                                     @if(item.expanded)
                                                         <ul>
                                                             @foreach(page in item.pages)
-                                                                <li wire:key="node-page-{{ page.id }}">
-                                                                    <a
-                                                                        href="{{ page.url }}"
-                                                                        class="ox-tree-leaf"
-                                                                        data-kind="page"
-                                                                        @if(page.draft) data-draft @endif
-                                                                        @if(page.active) aria-current="page" @endif
-                                                                        @if(can_navigate && page.navigable) wire:navigate @endif
-                                                                    ><span>{{ page.name }}</span></a>
-                                                                </li>
+                                                                @include('oxshelf-wire::nav-page', { node: page, can_navigate: can_navigate })
                                                             @endforeach
                                                         </ul>
                                                     @endif
                                                 </li>
                                             @else
-                                                <li wire:key="node-{{ item.kind }}-{{ item.id }}">
-                                                    <a
-                                                        href="{{ item.url }}"
-                                                        class="ox-tree-leaf"
-                                                        data-kind="{{ item.kind }}"
-                                                        @if(item.draft) data-draft @endif
-                                                        @if(item.active) aria-current="page" @endif
-                                                        @if(can_navigate && item.navigable) wire:navigate @endif
-                                                    ><span>{{ item.name }}</span></a>
-                                                </li>
+                                                @include('oxshelf-wire::nav-page', { node: item, can_navigate: can_navigate })
                                             @endif
                                         @endforeach
                                     </ul>
@@ -158,31 +140,13 @@
                                     @if(item.expanded)
                                         <ul>
                                             @foreach(page in item.pages)
-                                                <li wire:key="node-page-{{ page.id }}">
-                                                    <a
-                                                        href="{{ page.url }}"
-                                                        class="ox-tree-leaf"
-                                                        data-kind="page"
-                                                        @if(page.draft) data-draft @endif
-                                                        @if(page.active) aria-current="page" @endif
-                                                        @if(can_navigate && page.navigable) wire:navigate @endif
-                                                    ><span>{{ page.name }}</span></a>
-                                                </li>
+                                                @include('oxshelf-wire::nav-page', { node: page, can_navigate: can_navigate })
                                             @endforeach
                                         </ul>
                                     @endif
                                 </li>
                             @else
-                                <li wire:key="node-{{ item.kind }}-{{ item.id }}">
-                                    <a
-                                        href="{{ item.url }}"
-                                        class="ox-tree-leaf"
-                                        data-kind="{{ item.kind }}"
-                                        @if(item.draft) data-draft @endif
-                                        @if(item.active) aria-current="page" @endif
-                                        @if(can_navigate && item.navigable) wire:navigate @endif
-                                    ><span>{{ item.name }}</span></a>
-                                </li>
+                                @include('oxshelf-wire::nav-page', { node: item, can_navigate: can_navigate })
                             @endif
                         @endforeach
                     </ul>

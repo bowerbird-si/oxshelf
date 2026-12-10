@@ -44,20 +44,39 @@ impl Repository {
         }
         if let Some(parent) = parent {
             let target = self
-                .graph_entity_on(&mut tx, actor, EntityKey::new(parent, EntityType::Page))
-                .await?
-                .ok_or(DomainError::Invalid("parent must be a visible published page"))?;
-            if source.book_id != target.book_id || normalized_chapter(&source) != normalized_chapter(&target)
-            {
-                return Err(DomainError::Invalid(
-                    "parent must be in the same book and chapter",
-                ));
-            }
-            access.require(&mut tx, &target, Permission::Update).await?;
+                .validate_sub_page_parent_on(
+                    &mut tx,
+                    actor,
+                    source.book_id.ok_or(DomainError::NotFound)?,
+                    normalized_chapter(&source),
+                    parent,
+                )
+                .await?;
+            access.require(&mut tx, &target, Permission::PageUpdate).await?;
         }
         self.reparent_page_on(&mut tx, page, parent).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(crate) async fn validate_sub_page_parent_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        book: u64,
+        chapter: Option<u64>,
+        parent: u64,
+    ) -> DomainResult<Entity> {
+        let target = self
+            .graph_entity_on(db, actor, EntityKey::new(parent, EntityType::Page))
+            .await?
+            .ok_or(DomainError::Invalid("parent must be a visible published page"))?;
+        if target.book_id != Some(book) || normalized_chapter(&target) != chapter {
+            return Err(DomainError::Invalid(
+                "parent must be in the same book and chapter",
+            ));
+        }
+        Ok(target)
     }
 
     /// Moves a subtree to a book or chapter, detaching its root from any old

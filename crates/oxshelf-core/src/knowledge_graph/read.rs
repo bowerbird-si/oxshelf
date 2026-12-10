@@ -24,6 +24,7 @@ use super::WorkflowStatus;
 pub struct KnowledgeGraph {
     nodes: Vec<Entity>,
     edges: Vec<(EntityKey, EntityKey)>,
+    edge_types: Vec<&'static str>,
 }
 
 impl KnowledgeGraph {
@@ -47,6 +48,16 @@ impl KnowledgeGraph {
     /// ```
     pub fn edges(&self) -> &[(EntityKey, EntityKey)] {
         &self.edges
+    }
+    /// The reference sources for each edge in the same order as [Self::edges].
+    ///
+    /// ```
+    /// # fn example(graph: &oxshelf_core::knowledge_graph::KnowledgeGraph) {
+    /// assert_eq!(graph.edges().len(), graph.edge_types().len());
+    /// # }
+    /// ```
+    pub fn edge_types(&self) -> &[&'static str] {
+        &self.edge_types
     }
 }
 
@@ -178,6 +189,51 @@ impl Repository {
         q.build_query_as().fetch_optional(db).await
     }
 
+    /// Finds an entity only if its identity is visible in the knowledge graph.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let visible = repo.visible_graph_entity(viewer, key).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_graph_entity(
+        &self,
+        viewer: &UserContext,
+        key: EntityKey,
+    ) -> DomainResult<Option<Entity>> {
+        let mut db = self.pool.acquire().await?;
+        Ok(self.graph_entity_on(&mut db, viewer, key).await?)
+    }
+
+    /// Revalidates a bounded set of page IDs before returning them to a client.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let visible = repo.visible_graph_page_ids(viewer, &[7, 11]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_graph_page_ids(
+        &self,
+        viewer: &UserContext,
+        ids: &[u64],
+    ) -> DomainResult<HashSet<u64>> {
+        let mut visible = HashSet::new();
+        for ids in ids.chunks(64) {
+            let mut q = QueryBuilder::new("SELECT e.id");
+            self.graph_visible_from(&mut q, viewer);
+            q.push(" AND e.type='page' AND e.id IN (");
+            let mut values = q.separated(",");
+            for id in ids {
+                values.push_bind(*id);
+            }
+            values.push_unseparated(")");
+            visible.extend(q.build_query_scalar::<u64>().fetch_all(&self.pool).await?);
+        }
+        Ok(visible)
+    }
+
     pub(crate) async fn graph_export_page(
         &self,
         viewer: &UserContext,
@@ -284,13 +340,50 @@ impl Repository {
     /// # }
     /// ```
     pub async fn hover_preview(&self, viewer: &UserContext, page: u64) -> DomainResult<Option<HoverPreview>> {
+        self.entity_hover_preview(viewer, EntityKey::new(page, EntityType::Page))
+            .await
+    }
+
+    /// Returns plain text and a version token for a graph-visible entity of any kind.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let preview = repo.entity_hover_preview(viewer, key).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn entity_hover_preview(
+        &self,
+        viewer: &UserContext,
+        key: EntityKey,
+    ) -> DomainResult<Option<HoverPreview>> {
         let mut tx = self.begin_domain().await?;
-        let key = EntityKey::new(page, EntityType::Page);
         let Some(entity) = self.graph_entity_on(&mut tx, viewer, key).await? else {
             return Ok(None);
         };
-        let row = self.page_on(&mut tx, page).await?;
-        let extension = self.page_extension_on(&mut tx, page).await?;
+        let mut hash = Sha256::new();
+        hash.update(b"oxshelf-hover-preview-v2\0");
+        let (text, extension) = if key.kind == EntityType::Page {
+            let row = self.page_on(&mut tx, key.id).await?;
+            let extension = self.page_extension_on(&mut tx, key.id).await?;
+            hash.update(row.revision_count.to_be_bytes());
+            hash.update(Sha256::digest(row.html.as_bytes()));
+            hash.update(Sha256::digest(row.markdown.as_bytes()));
+            hash.update(format!("{extension:?}").as_bytes());
+            (crate::entities::plain_text(&row.html), extension)
+        } else {
+            let table = self.table("entity_container_data");
+            let data: crate::models::ContainerData = query_as(AssertSqlSafe(format!(
+                "SELECT * FROM {table} WHERE entity_id=? AND entity_type=?"
+            )))
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            hash.update(Sha256::digest(data.description.as_bytes()));
+            hash.update(Sha256::digest(data.description_html.as_bytes()));
+            (data.description, None)
+        };
         let mut breadcrumbs = Vec::new();
         for (id, kind) in [
             (entity.book_id, EntityType::Book),
@@ -304,17 +397,12 @@ impl Repository {
                 breadcrumbs.push(parent);
             }
         }
-        breadcrumbs.extend(self.graph_ancestors_on(&mut tx, viewer, page).await?);
-        let mut hash = Sha256::new();
-        hash.update(b"oxshelf-hover-preview-v1\0");
-        hash.update(row.revision_count.to_be_bytes());
-        hash.update(Sha256::digest(row.html.as_bytes()));
-        hash.update(Sha256::digest(row.markdown.as_bytes()));
-        hash.update(format!("{extension:?}").as_bytes());
+        if key.kind == EntityType::Page {
+            breadcrumbs.extend(self.graph_ancestors_on(&mut tx, viewer, key.id).await?);
+        }
         for item in breadcrumbs.iter().chain(std::iter::once(&entity)) {
             self.preview_entity_version(&mut tx, &mut hash, item).await?;
         }
-        let text = crate::entities::plain_text(&row.html);
         let excerpt = text
             .split_whitespace()
             .enumerate()
@@ -396,6 +484,7 @@ impl Repository {
         let mut graph = KnowledgeGraph {
             nodes: vec![root_entity],
             edges: Vec::new(),
+            edge_types: Vec::new(),
         };
         let mut queue = VecDeque::from([(root, 0)]);
         let mut known = HashSet::from([root]);
@@ -416,15 +505,20 @@ impl Repository {
                         queue.push_back((other, depth + 1));
                     }
                 }
-                for edge in [
-                    neighbor.incoming.then_some((other, key)),
-                    neighbor.outgoing.then_some((key, other)),
+                for (edge, kind) in [
+                    (neighbor.incoming != 0).then_some(((other, key), neighbor.incoming)),
+                    (neighbor.outgoing != 0).then_some(((key, other), neighbor.outgoing)),
                 ]
                 .into_iter()
                 .flatten()
                 {
                     if edges.insert(edge) {
                         graph.edges.push(edge);
+                        graph.edge_types.push(match kind {
+                            1 => "reference",
+                            2 => "wikilink",
+                            _ => "both",
+                        });
                     }
                     if graph.edges.len() == max_edges {
                         break;
@@ -450,26 +544,26 @@ impl Repository {
         let e = self.table("entities");
         let p = self.table("entity_page_data");
         let mut q = QueryBuilder::new(format!(
-            "WITH edges AS (SELECT to_id AS id,to_type AS type,0 AS incoming,1 AS outgoing FROM {refs} WHERE from_id="
+            "WITH edges AS (SELECT to_id AS id,to_type AS type,0 AS incoming_ref,1 AS outgoing_ref,0 AS incoming_wiki,0 AS outgoing_wiki FROM {refs} WHERE from_id="
         ));
         q.push_bind(node.id)
             .push(" AND from_type=")
             .push_bind(node.kind.as_str())
             .push(format!(
-                " UNION ALL SELECT from_id,from_type,1,0 FROM {refs} WHERE to_id="
+                " UNION ALL SELECT from_id,from_type,1,0,0,0 FROM {refs} WHERE to_id="
             ))
             .push_bind(node.id)
             .push(" AND to_type=")
             .push_bind(node.kind.as_str());
-        q.push(format!(" UNION ALL SELECT from_page_id,'page',1,0 FROM {wiki} WHERE state='resolved' AND resolved_entity_id="))
+        q.push(format!(" UNION ALL SELECT from_page_id,'page',0,0,1,0 FROM {wiki} WHERE state='resolved' AND resolved_entity_id="))
             .push_bind(node.id).push(" AND resolved_entity_type=").push_bind(node.kind.as_str());
         if node.kind == EntityType::Page {
-            q.push(format!(" UNION ALL SELECT resolved_entity_id,'page',0,1 FROM {wiki} WHERE state='resolved' AND resolved_entity_type='page' AND from_page_id="))
+            q.push(format!(" UNION ALL SELECT resolved_entity_id,'page',0,0,0,1 FROM {wiki} WHERE state='resolved' AND resolved_entity_type='page' AND from_page_id="))
                 .push_bind(node.id);
         }
         q.push(format!(
-            "), peers AS (SELECT id,type,MAX(incoming) AS incoming,MAX(outgoing) AS outgoing FROM edges GROUP BY id,type)
-             SELECT e.*,peers.incoming<>0 AS incoming,peers.outgoing<>0 AS outgoing FROM peers
+            "), peers AS (SELECT id,type,MAX(incoming_ref)+2*MAX(incoming_wiki) AS incoming,MAX(outgoing_ref)+2*MAX(outgoing_wiki) AS outgoing FROM edges GROUP BY id,type)
+             SELECT e.*,peers.incoming,peers.outgoing FROM peers
              JOIN {e} e ON e.id=peers.id AND e.type=peers.type
              LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
              LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id WHERE e.deleted_at IS NULL"
@@ -482,8 +576,8 @@ impl Repository {
 
 struct Neighbor {
     entity: Entity,
-    incoming: bool,
-    outgoing: bool,
+    incoming: i64,
+    outgoing: i64,
 }
 
 crate::db::row_projection!(Neighbor { entity => (flatten), incoming, outgoing });

@@ -3749,6 +3749,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "crc32fast",
+ "dom_query",
  "encoding_rs",
  "flate2",
  "futures-util",

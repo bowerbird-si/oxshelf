@@ -54,6 +54,7 @@ impl Harness {
     }
 
     async fn new_with_url(f: &Fixture, app_url: &str) -> Result<Self> {
+        f.install_oxshelf().await?;
         let tmp = tempfile::tempdir()?;
         let config = OxShelfConfig::from_pairs([
             ("APP_ENV", "testing"),

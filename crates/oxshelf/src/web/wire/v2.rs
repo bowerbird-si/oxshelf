@@ -519,60 +519,59 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         _ => "/logout",
     };
 
-    Ok(oxwire::view(
-        "oxshelf-wire::v2-layout",
-        json!({
-            "lang": lang,
-            "dir": dir,
-            "dark": dark,
-            "full_title": full_title,
-            "app_name": app_name,
-            "app_logo": app_logo,
-            "show_app_sub": !app_name.eq_ignore_ascii_case("OxShelf"),
-            "csp_nonce": host.view.csp_nonce,
-            "csrf_token": host.view.csrf_token,
-            "policy_tag": policy_tag,
-            "can_navigate": can_navigate,
-            "v2_css_url": host.app.location("/dist/v2.css"),
-            "favicon_url": host.app.location("/favicon.ico"),
-            "shell_js_url": host.app.location("/dist/shell.js"),
-            "dark_toggle_url": host.app.location("/preferences/toggle-dark-mode"),
-            "home_url": host.app.location("/"),
-            "library_url": host.app.location("/books"),
-            "recent_url": host.app.location("/pages/recently-updated"),
-            "settings_url": host.app.location(settings_dest.unwrap_or("/my-account/profile")),
-            "login_url": host.app.location("/login"),
-            "logout_url": host.app.location(logout_path),
-            "active_nav": shell.active_nav,
-            "breadcrumbs": shell.breadcrumbs,
-            "new_url": shell.new_url.clone().unwrap_or_default(),
-            "new_label": shell.new_label,
-            "has_library_create": matches!(shell.screen, V2Screen::Library { .. }) && (can_create_book || can_create_shelf),
-            "quick_create_url": quick_create_url.unwrap_or_default(),
-            "edit_url": shell.edit_url.clone().unwrap_or_default(),
-            "is_page": matches!(shell.screen, V2Screen::Page(_)),
-            "screen_kind": screen_kind,
-            "screen": screen_data,
-            "user_name": user_name,
-            "user_initials": initials(&user_name),
-            "user_hue": hue_class(u64::from(actor.id())),
-            "user_avatar": user_avatar,
-            "user_subtitle": if is_guest { "Guest" } else if can_settings { "Admin" } else { "Member" },
-            "is_guest": is_guest,
-            "footer_links": footer_links,
-            "flash_category": flash_message.as_ref().map_or("", |(cat, _)| *cat),
-            "flash_message": flash_message.as_ref().map_or("", |(_, msg)| msg.as_str()),
-            "has_brand_css": has_brand_css,
-        }),
-    )
-    .with_html("brand_css_html", laravel::view::Html::raw(brand_css))
-    .with_html("custom_head_html", laravel::view::Html::raw(custom_head))
-    .with_html("page_body_html", laravel::view::Html::raw(page_body_html))
-    .with_html("comments_html", laravel::view::Html::raw(comments_html))
-    .with_html(
-        "archived_comments_html",
-        laravel::view::Html::raw(archived_comments_html),
-    ))
+    let mut view = json!({
+        "lang": lang,
+        "dir": dir,
+        "dark": dark,
+        "full_title": full_title,
+        "app_name": app_name,
+        "app_logo": app_logo,
+        "show_app_sub": !app_name.eq_ignore_ascii_case("OxShelf"),
+        "csp_nonce": host.view.csp_nonce,
+        "csrf_token": host.view.csrf_token,
+        "policy_tag": policy_tag,
+        "can_navigate": can_navigate,
+        "v2_css_url": host.app.location("/dist/v2.css"),
+        "favicon_url": host.app.location("/favicon.ico"),
+        "shell_js_url": host.app.location("/dist/shell.js"),
+        "dark_toggle_url": host.app.location("/preferences/toggle-dark-mode"),
+        "home_url": host.app.location("/"),
+        "library_url": host.app.location("/books"),
+        "recent_url": host.app.location("/pages/recently-updated"),
+        "settings_url": host.app.location(settings_dest.unwrap_or("/my-account/profile")),
+        "login_url": host.app.location("/login"),
+        "logout_url": host.app.location(logout_path),
+        "active_nav": shell.active_nav,
+        "breadcrumbs": shell.breadcrumbs,
+        "new_url": shell.new_url.clone().unwrap_or_default(),
+        "new_label": shell.new_label,
+        "has_library_create": matches!(shell.screen, V2Screen::Library { .. }) && (can_create_book || can_create_shelf),
+        "quick_create_url": quick_create_url.unwrap_or_default(),
+        "edit_url": shell.edit_url.clone().unwrap_or_default(),
+        "is_page": matches!(shell.screen, V2Screen::Page(_)),
+        "screen_kind": screen_kind,
+        "screen": screen_data,
+        "user_name": user_name,
+        "user_initials": initials(&user_name),
+        "user_hue": hue_class(u64::from(actor.id())),
+        "user_avatar": user_avatar,
+        "user_subtitle": if is_guest { "Guest" } else if can_settings { "Admin" } else { "Member" },
+        "is_guest": is_guest,
+        "footer_links": footer_links,
+        "flash_category": flash_message.as_ref().map_or("", |(cat, _)| *cat),
+        "flash_message": flash_message.as_ref().map_or("", |(_, msg)| msg.as_str()),
+        "has_brand_css": has_brand_css,
+    });
+    view["hover_preview_base"] = json!(host.app.location("/ajax/hover-preview/"));
+    Ok(oxwire::view("oxshelf-wire::v2-layout", view)
+        .with_html("brand_css_html", laravel::view::Html::raw(brand_css))
+        .with_html("custom_head_html", laravel::view::Html::raw(custom_head))
+        .with_html("page_body_html", laravel::view::Html::raw(page_body_html))
+        .with_html("comments_html", laravel::view::Html::raw(comments_html))
+        .with_html(
+            "archived_comments_html",
+            laravel::view::Html::raw(archived_comments_html),
+        ))
 }
 
 #[cfg(test)]

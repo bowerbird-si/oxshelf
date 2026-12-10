@@ -57,6 +57,7 @@ impl Harness {
     }
 
     async fn new_with_extra(f: &Fixture, app_url: &str, extra: &[(&str, &str)]) -> Result<Self> {
+        f.install_oxshelf().await?;
         let tmp = tempfile::tempdir()?;
         let mut pairs = vec![
             ("APP_ENV", "testing"),

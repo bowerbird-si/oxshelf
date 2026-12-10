@@ -3,6 +3,7 @@ mod api;
 mod api_docs;
 mod api_tokens_web;
 mod auth;
+mod graph;
 mod input;
 mod ldap;
 mod m2;
@@ -974,10 +975,14 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
         }
     }
     if dynamic {
-        h.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-        );
+        // Preview validators are emitted only after the viewer passes all
+        // graph visibility checks and already carry private revalidation.
+        if !h.contains_key(header::ETAG) {
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+        }
         if !h.contains_key(SHELL_POLICY_HEADER) {
             h.insert(SHELL_POLICY_HEADER, HeaderValue::from_static("legacy"));
         }

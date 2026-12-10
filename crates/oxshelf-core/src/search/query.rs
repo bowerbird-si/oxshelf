@@ -560,6 +560,7 @@ impl<'a> SearchRunner<'a> {
             permissions.restrict_entity_sql(q);
         } else {
             permissions.restrict_navigation_sql(q);
+            permissions.restrict_page_ancestors_sql(q);
         }
         permissions.restrict_drafts_sql(q);
     }

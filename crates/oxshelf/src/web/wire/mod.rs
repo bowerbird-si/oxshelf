@@ -5,6 +5,7 @@ pub(super) mod cmd_palette;
 pub(super) mod library;
 pub(super) mod nav_tree;
 pub(super) mod page_menu;
+pub(super) mod page_status;
 pub(super) mod v2;
 
 use super::{

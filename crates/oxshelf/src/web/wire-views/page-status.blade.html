@@ -1,0 +1,23 @@
+<div data-ox-component="page-status" class="ox-page-status">
+    @if(visible)
+        @if(can_edit)
+            <div class="dropdown-menu" id="ox-status">
+                <button type="button" class="btn ox-status-pill" data-size="xs" data-variant="outline" data-status="{{ status }}"
+                    id="ox-status-trigger" aria-haspopup="menu" aria-controls="ox-status-menu" aria-expanded="false"
+                    aria-label="Change page status ({{ label }})">{{ label }} <x-lucide-chevron-down /></button>
+                <div data-popover aria-hidden="true" data-align="start">
+                    <div id="ox-status-menu" role="menu" aria-labelledby="ox-status-trigger">
+                        @foreach(option in options)
+                            <button type="button" role="menuitemradio" aria-checked="{{ if option.selected { 'true' } else { 'false' } }}"
+                                wire:click="set_status('{{ option.key }}')" wire:key="status-{{ option.key }}">{{ option.label }}</button>
+                        @endforeach
+                        <button type="button" role="menuitemradio" aria-checked="{{ if status == '' { 'true' } else { 'false' } }}"
+                            wire:click="set_status('')">No status</button>
+                    </div>
+                </div>
+            </div>
+        @else
+            <span class="badge ox-status-pill" data-status="{{ status }}">{{ label }}</span>
+        @endif
+    @endif
+</div>

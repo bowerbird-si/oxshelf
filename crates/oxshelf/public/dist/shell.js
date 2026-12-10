@@ -836,3 +836,189 @@
     bootPage();
   }
 })();
+
+/* Permission-checked graph tools. API strings enter the document as text only. */
+(() => {
+  if (window.__oxGraphToolsReady) return;
+  window.__oxGraphToolsReady = true;
+
+  const selector = 'a[data-ox-preview-kind][data-ox-preview-id]';
+  const kinds = new Set(['page', 'book', 'chapter', 'shelf']);
+  const statuses = new Map([
+    ['verified', 'Verified'], ['in_review', 'In review'], ['outdated', 'Outdated'], ['draft', 'Draft'],
+  ]);
+  const cache = new Map();
+  const graphRequests = new Map();
+  let active;
+  let timer;
+  let request;
+  let popover;
+
+  function element(tag, value) {
+    const node = document.createElement(tag);
+    if (typeof value === 'string') node.textContent = value;
+    return node;
+  }
+
+  function dismiss() {
+    clearTimeout(timer);
+    request?.abort();
+    request = null;
+    if (popover) {
+      const remaining = (active.getAttribute('aria-describedby') ?? '').split(/\s+/)
+        .filter((id) => id && id !== popover.id);
+      if (remaining.length) active.setAttribute('aria-describedby', remaining.join(' '));
+      else active.removeAttribute('aria-describedby');
+      popover.remove();
+      popover = null;
+    }
+    active = null;
+  }
+
+  function showPreview(anchor, data) {
+    if (!anchor.isConnected) return;
+    const card = element('div');
+    card.id = 'ox-hover-preview';
+    card.className = 'ox-hover-preview';
+    card.setAttribute('role', 'tooltip');
+    const crumbs = data.breadcrumbs.map((crumb) => crumb.label).join(' › ');
+    if (crumbs) card.append(element('small', crumbs));
+    card.append(element('strong', data.title));
+    if (data.excerpt) card.append(element('p', data.excerpt));
+    const status = statuses.get(data.status);
+    if (status || data.updated_relative) {
+      card.append(element('small', [status, data.updated_relative].filter(Boolean).join(' · ')));
+    }
+    document.body.append(card);
+    const rect = anchor.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - card.offsetWidth - 8));
+    const top = rect.bottom + card.offsetHeight + 8 < window.innerHeight
+      ? rect.bottom + 8 : Math.max(8, rect.top - card.offsetHeight - 8);
+    card.style.left = `${left}px`;
+    card.style.top = `${top}px`;
+    const describedBy = anchor.getAttribute('aria-describedby');
+    anchor.setAttribute('aria-describedby', [describedBy, card.id].filter(Boolean).join(' '));
+    popover = card;
+  }
+
+  function schedule(anchor) {
+    if (active === anchor) return;
+    dismiss();
+    const { oxPreviewKind: kind, oxPreviewId: id } = anchor.dataset;
+    const base = document.querySelector('meta[name="ox-hover-preview"]')?.content;
+    if (!base || !kinds.has(kind) || !/^\d+$/.test(id)) return;
+    active = anchor;
+    const key = `${base}${kind}/${id}`;
+    timer = setTimeout(async () => {
+      const controller = new AbortController();
+      request = controller;
+      const saved = cache.get(key);
+      try {
+        const response = await fetch(key, {
+          cache: 'no-store', signal: controller.signal,
+          headers: saved?.etag ? { 'If-None-Match': saved.etag } : {},
+        });
+        if (controller.signal.aborted) return;
+        if (response.status === 304 && saved) {
+          showPreview(anchor, saved.data);
+        } else if (response.ok) {
+          const data = await response.json();
+          if (controller.signal.aborted) return;
+          if (!cache.has(key) && cache.size >= 128) cache.delete(cache.keys().next().value);
+          cache.set(key, { etag: response.headers.get('etag'), data });
+          showPreview(anchor, data);
+        } else {
+          cache.delete(key);
+          dismiss();
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          cache.delete(key);
+          dismiss();
+        }
+      }
+    }, 220);
+  }
+
+  function previewAnchor(event) {
+    return event.target instanceof Element ? event.target.closest(selector) : null;
+  }
+  document.addEventListener('pointerover', (event) => {
+    const anchor = previewAnchor(event);
+    if (anchor && event.pointerType !== 'touch') schedule(anchor);
+  });
+  document.addEventListener('pointerout', (event) => {
+    if (active && previewAnchor(event) === active && !active.contains(event.relatedTarget)
+        && document.activeElement !== active) dismiss();
+  });
+  document.addEventListener('focusin', (event) => {
+    const anchor = previewAnchor(event);
+    if (anchor) schedule(anchor);
+  });
+  document.addEventListener('focusout', (event) => {
+    if (active && previewAnchor(event) === active && !active.contains(event.relatedTarget)) dismiss();
+  });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape') dismiss(); });
+  window.addEventListener('resize', dismiss);
+  window.addEventListener('scroll', dismiss, { capture: true, passive: true });
+
+  function renderGraph(output, data) {
+    const key = (kind, id) => `${kind}:${id}`;
+    const nodes = new Map();
+    const list = element('ul');
+    for (const node of data.nodes) {
+      // The endpoint emits mount-relative URLs. Validate again before assigning href.
+      if (typeof node.url !== 'string' || !node.url.startsWith('/')) continue;
+      const url = new URL(node.url, location.origin);
+      if (url.origin !== location.origin) continue;
+      nodes.set(key(node.kind, node.id), node);
+      const li = element('li');
+      const anchor = element('a', node.title);
+      anchor.href = url.href;
+      anchor.dataset.oxPreviewKind = node.kind;
+      anchor.dataset.oxPreviewId = node.id;
+      li.append(anchor);
+      list.append(li);
+    }
+    const links = element('ul');
+    for (const edge of data.edges) {
+      const from = nodes.get(key(edge.from_kind, edge.from_id));
+      const to = nodes.get(key(edge.to_kind, edge.to_id));
+      if (from && to) links.append(element('li', `${from.title} → ${to.title}`));
+    }
+    const count = data.edges.length;
+    output.replaceChildren(element('small', `${count} ${count === 1 ? 'link' : 'links'} within ${data.hops} steps`), list, links);
+  }
+
+  document.addEventListener('toggle', async ({ target }) => {
+    if (!(target instanceof HTMLDetailsElement) || !target.matches('[data-ox-graph]') || target.closest('#prose')) return;
+    graphRequests.get(target)?.abort();
+    if (!target.open) {
+      graphRequests.delete(target);
+      return;
+    }
+    const output = target.querySelector('[data-ox-graph-result]');
+    if (!output) return;
+    output.textContent = 'Loading graph…';
+    const controller = new AbortController();
+    graphRequests.set(target, controller);
+    try {
+      const response = await fetch(target.dataset.oxGraph, { signal: controller.signal, cache: 'no-store' });
+      if (!response.ok) throw new Error('Graph unavailable');
+      const data = await response.json();
+      if (!controller.signal.aborted && target.isConnected) renderGraph(output, data);
+    } catch {
+      if (!controller.signal.aborted) output.textContent = 'The local graph is unavailable.';
+    } finally {
+      if (graphRequests.get(target) === controller) graphRequests.delete(target);
+    }
+  }, true);
+
+  function reset() {
+    dismiss();
+    for (const pending of graphRequests.values()) pending.abort();
+    graphRequests.clear();
+  }
+  document.addEventListener('livewire:navigate', reset);
+  window.addEventListener('popstate', reset);
+})();

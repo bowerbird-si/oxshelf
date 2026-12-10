@@ -35,6 +35,8 @@ struct NavTree {
     #[locked]
     expanded_chapters: Vec<u64>,
     #[locked]
+    expanded_pages: Vec<u64>,
+    #[locked]
     active_shelf_id: u64,
     #[locked]
     active_book_id: u64,
@@ -50,7 +52,7 @@ struct NavTree {
 impl NavTree {
     async fn mount(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
-        let _ = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         if let Some(shell) = host.v2_shell.as_ref() {
             self.can_navigate = host.app.uses_v2_shell() && host.app.scripts_filtered();
             if let Some(shelf_id) = shell.active_shelf_id {
@@ -67,6 +69,17 @@ impl NavTree {
             }
             if let Some(page_id) = shell.active_page_id {
                 self.active_page_id = page_id;
+                if let Some(parents) = host
+                    .app
+                    .repo
+                    .page_ancestors(actor, page_id)
+                    .await
+                    .map_err(|err| framework_error(err.into()))?
+                {
+                    for parent in parents {
+                        push_unique(&mut self.expanded_pages, parent.key.id);
+                    }
+                }
             }
         }
         Ok(())
@@ -84,10 +97,43 @@ impl NavTree {
         toggle_id(&mut self.expanded_chapters, chapter_id);
     }
 
-    async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
+    /// Expands or collapses a visible page with sub-pages.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH, 16);
+    /// ```
+    pub async fn toggle_page(&mut self, page_id: u64, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        let children = host
+            .app
+            .repo
+            .sub_pages(actor, page_id, false)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        if children.is_some_and(|rows| !rows.is_empty()) {
+            toggle_id(&mut self.expanded_pages, page_id);
+        }
+        Ok(())
+    }
+
+    async fn with(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
         let host: WireHost = cx.extract().await?;
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         let repo = &host.app.repo;
+        let mut candidate_pages = self.expanded_pages.clone();
+        if self.active_page_id != 0 {
+            candidate_pages.push(self.active_page_id);
+        }
+        let visible = repo
+            .visible_graph_page_ids(actor, &candidate_pages)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        self.expanded_pages.retain(|id| visible.contains(id));
+        if !visible.contains(&self.active_page_id) {
+            self.active_page_id = 0;
+        }
+
         let open_shelves: BTreeSet<u64> = self.expanded_shelves.iter().copied().collect();
         let open_books: BTreeSet<u64> = self.expanded_books.iter().copied().collect();
         let open_chapters: BTreeSet<u64> = self.expanded_chapters.iter().copied().collect();
@@ -179,52 +225,53 @@ async fn book_node(
             .visible_book_tree_meta(actor, book_id)
             .await
             .map_err(|err| framework_error(err.into()))?;
-        let mut chapter_pages: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
-        let mut visible_chapter_ids = BTreeSet::new();
-        for node in &nodes {
-            if node.entity.key.kind == EntityType::Chapter {
-                visible_chapter_ids.insert(node.entity.key.id);
-            }
-        }
+        let page_ids: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.entity.key.kind == EntityType::Page)
+            .map(|n| n.entity.key.id)
+            .collect();
+        let extensions = repo
+            .page_extensions_batch(&page_ids)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let visible_chapter_ids: BTreeSet<_> = nodes
+            .iter()
+            .filter(|n| n.entity.key.kind == EntityType::Chapter)
+            .map(|n| n.entity.key.id)
+            .collect();
+        let mut sub_pages: BTreeMap<u64, Vec<&EntityMeta>> = BTreeMap::new();
+        let mut chapter_pages: BTreeMap<u64, Vec<&EntityMeta>> = BTreeMap::new();
         for node in &nodes {
             if node.entity.key.kind != EntityType::Page {
                 continue;
             }
-            let Some(chapter_id) = node.entity.chapter_id.filter(|id| *id != 0) else {
-                continue;
-            };
-            if !visible_chapter_ids.contains(&chapter_id) {
-                continue;
+            if let Some(parent) = extensions.get(&node.entity.key.id).and_then(|e| e.parent_page_id) {
+                sub_pages.entry(parent).or_default().push(node);
+            } else if let Some(id) = node
+                .entity
+                .chapter_id
+                .filter(|id| visible_chapter_ids.contains(id))
+            {
+                chapter_pages.entry(id).or_default().push(node);
             }
-            let url = if node.draft {
-                host.app.location(&format!(
-                    "/books/{}/draft/{}",
-                    book.entity.slug, node.entity.key.id
-                ))
-            } else {
-                host.app
-                    .location(&format!("/books/{}/page/{}", book.entity.slug, node.entity.slug))
-            };
-            chapter_pages.entry(chapter_id).or_default().push(json!({
-                "id": node.entity.key.id,
-                "kind": "page",
-                "name": node.entity.name,
-                "url": url,
-                "draft": node.draft,
-                "navigable": !node.draft,
-                "active": state.active_page_id == node.entity.key.id,
-            }));
         }
-        for node in nodes {
+        let pages = PageNodes {
+            host,
+            book,
+            state,
+            children: &sub_pages,
+        };
+        for node in &nodes {
             match node.entity.key.kind {
                 EntityType::Chapter => {
                     let chapter_id = node.entity.key.id;
                     let chapter_open = open_chapters.contains(&chapter_id);
-                    let pages = if chapter_open {
-                        chapter_pages.remove(&chapter_id).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    let mut rows = Vec::new();
+                    if chapter_open {
+                        for node in chapter_pages.remove(&chapter_id).unwrap_or_default() {
+                            rows.push(pages.node(node, 0));
+                        }
+                    }
                     children.push(json!({
                         "id": chapter_id,
                         "kind": "chapter",
@@ -237,37 +284,20 @@ async fn book_node(
                         "navigable": true,
                         "expanded": chapter_open,
                         "active": state.active_chapter_id == chapter_id && state.active_page_id == 0,
-                        "pages": pages,
+                        "pages": rows,
                     }));
                 }
                 EntityType::Page => {
-                    let under_visible_chapter = node
+                    let under_chapter = node
                         .entity
                         .chapter_id
-                        .is_some_and(|cid| cid != 0 && visible_chapter_ids.contains(&cid));
-                    if under_visible_chapter {
-                        continue;
+                        .is_some_and(|id| visible_chapter_ids.contains(&id));
+                    let under_page = extensions
+                        .get(&node.entity.key.id)
+                        .is_some_and(|e| e.parent_page_id.is_some());
+                    if !under_chapter && !under_page {
+                        children.push(pages.node(node, 0));
                     }
-                    let url = if node.draft {
-                        host.app.location(&format!(
-                            "/books/{}/draft/{}",
-                            book.entity.slug, node.entity.key.id
-                        ))
-                    } else {
-                        host.app
-                            .location(&format!("/books/{}/page/{}", book.entity.slug, node.entity.slug))
-                    };
-                    children.push(json!({
-                        "id": node.entity.key.id,
-                        "kind": "page",
-                        "name": node.entity.name,
-                        "url": url,
-                        "draft": node.draft,
-                        "navigable": !node.draft,
-                        "expanded": false,
-                        "active": state.active_page_id == node.entity.key.id,
-                        "pages": [],
-                    }));
                 }
                 _ => {}
             }
@@ -282,4 +312,38 @@ async fn book_node(
         "active": state.active_book_id == book_id && state.active_chapter_id == 0 && state.active_page_id == 0,
         "children": children,
     }))
+}
+
+struct PageNodes<'a> {
+    host: &'a WireHost,
+    book: &'a EntityMeta,
+    state: &'a NavTree,
+    children: &'a BTreeMap<u64, Vec<&'a EntityMeta>>,
+}
+
+impl PageNodes<'_> {
+    fn node(&self, node: &EntityMeta, depth: u16) -> Value {
+        let id = node.entity.key.id;
+        let children = self
+            .children
+            .get(&id)
+            .filter(|_| depth < oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH);
+        let expanded = children.is_some() && self.state.expanded_pages.contains(&id);
+        let url = super::super::wiki::url(&node.entity, &self.book.entity.slug, node.draft);
+        let nested = if expanded {
+            children
+                .into_iter()
+                .flatten()
+                .map(|child| self.node(child, depth + 1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        json!({
+            "id": id, "kind": "page", "name": node.entity.name,
+            "url": self.host.app.location(&url), "draft": node.draft, "navigable": !node.draft,
+            "active": self.state.active_page_id == id,
+            "has_children": children.is_some(), "expanded": expanded, "children": nested,
+        })
+    }
 }

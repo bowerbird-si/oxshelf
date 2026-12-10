@@ -137,7 +137,11 @@ impl HtmlState {
             let close = bytes.get(1) == Some(&b'/');
             let name = &tail[1 + usize::from(close)..];
             if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-                let code_tag = ["pre", "code", "script", "style"].into_iter().find(|tag| {
+                let code_tag = [
+                    "pre", "code", "script", "style", "a", "textarea", "title", "select", "svg", "math",
+                ]
+                .into_iter()
+                .find(|tag| {
                     name.get(..tag.len()).is_some_and(|s| s.eq_ignore_ascii_case(tag))
                         && name
                             .as_bytes()
@@ -185,11 +189,26 @@ pub fn parse_wikilinks(input: &str) -> Vec<WikiLink> {
 }
 
 pub(super) fn parse(input: &str, markdown: bool) -> Vec<WikiLink> {
+    wikilink_spans(input, markdown)
+        .into_iter()
+        .map(|(_, link)| link)
+        .collect()
+}
+
+/// Locates wiki references in prose outside tags, code and escaped openers.
+///
+/// ```
+/// use oxshelf_core::knowledge_graph::wikilink_spans;
+/// assert_eq!(wikilink_spans("<p>[[Guide]]</p>", false)[0].0, 3..12);
+/// ```
+pub fn wikilink_spans(input: &str, markdown: bool) -> Vec<(std::ops::Range<usize>, WikiLink)> {
     let end = input.floor_char_boundary(input.len().min(MAX_SCAN_BYTES));
     let mut links = Vec::new();
     let mut html = HtmlState::default();
     let mut fence = None;
     for line in input[..end].split('\n') {
+        // Both slices belong to the same original string.
+        let offset = line.as_ptr() as usize - input.as_ptr() as usize;
         let bytes = line.as_bytes();
         if markdown && !html.tag && !html.comment && html.blocked.is_none() {
             let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
@@ -258,7 +277,7 @@ pub(super) fn parse(input: &str, markdown: bool) -> Vec<WikiLink> {
                     && i - start <= MAX_TARGET
                     && let Some(link) = target(&line[start..i])
                 {
-                    links.push(link);
+                    links.push((offset + start - 2..offset + i + 2, link));
                     if links.len() == MAX_LINKS {
                         return links;
                     }

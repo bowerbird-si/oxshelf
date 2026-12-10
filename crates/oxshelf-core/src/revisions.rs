@@ -208,11 +208,52 @@ impl Repository {
         chapter: Option<u64>,
         input: &PageInput<'_>,
     ) -> DomainResult<Page> {
+        self.create_initial_draft(actor, (book, chapter), input, None)
+            .await
+    }
+
+    /// Creates a sub-page draft or publishes it immediately, atomically with its parentage.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let page = repo.create_sub_page(actor, (1, None), 7, &Default::default(), false).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_sub_page(
+        &self,
+        actor: &UserContext,
+        container: (u64, Option<u64>),
+        parent: u64,
+        input: &PageInput<'_>,
+        draft: bool,
+    ) -> DomainResult<Page> {
+        if draft {
+            self.create_initial_draft(actor, container, input, Some(parent))
+                .await
+        } else {
+            self.create_initial_published(actor, container, input, None, Some(parent))
+                .await
+        }
+    }
+
+    async fn create_initial_draft(
+        &self,
+        actor: &UserContext,
+        (book, chapter): (u64, Option<u64>),
+        input: &PageInput<'_>,
+        parent: Option<u64>,
+    ) -> DomainResult<Page> {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
         let mut tx = self.begin_domain().await?;
         let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        if let Some(parent) = parent {
+            self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, parent)
+                .await?;
+            self.reparent_page_on(&mut tx, id, Some(parent)).await?;
+        }
         let mut draft = self.page_on(&mut tx, id).await?;
         self.apply_page_input(actor, &mut draft, input)?;
         self.write_page(&mut tx, actor, &draft).await?;
@@ -278,8 +319,25 @@ impl Repository {
         input: &PageInput<'_>,
         priority: Option<u32>,
     ) -> DomainResult<Page> {
+        self.create_initial_published(actor, (book, chapter), input, priority, None)
+            .await
+    }
+
+    async fn create_initial_published(
+        &self,
+        actor: &UserContext,
+        (book, chapter): (u64, Option<u64>),
+        input: &PageInput<'_>,
+        priority: Option<u32>,
+        parent: Option<u64>,
+    ) -> DomainResult<Page> {
         let mut tx = self.begin_domain().await?;
         let id = self.insert_initial_page(&mut tx, actor, book, chapter).await?;
+        if let Some(parent) = parent {
+            self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, parent)
+                .await?;
+            self.reparent_page_on(&mut tx, id, Some(parent)).await?;
+        }
         let initial = self.page_on(&mut tx, id).await?;
         let (page, activity) = self.publish_on(&mut tx, actor, initial, input, priority).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Created(key(id)))
@@ -529,6 +587,24 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<Page> {
+        self.publish_draft_under(actor, page_id, input, None).await
+    }
+
+    /// Publishes an own draft, optionally assigning a visible parent in its current container.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let page = repo.publish_draft_under(actor, 8, &Default::default(), Some(7)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn publish_draft_under(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        page_parent: Option<u64>,
+    ) -> DomainResult<Page> {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
@@ -545,6 +621,12 @@ impl Repository {
         PermissionApplicator::new(self, actor)
             .require(&mut tx, &parent, Permission::PageCreate)
             .await?;
+        let page_parent = page_parent.or(self.page_parent_on(&mut tx, page_id).await?);
+        if let Some(id) = page_parent {
+            self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, id)
+                .await?;
+            self.reparent_page_on(&mut tx, page_id, Some(id)).await?;
+        }
         let (page, activity) = self.publish_on(&mut tx, actor, page, input, None).await?;
         self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
             .await?;

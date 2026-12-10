@@ -68,7 +68,9 @@ impl<'a> ViewBlockContent<'a> {
         }
         query.push(format!(" AND EXISTS (SELECT 1 FROM {views} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type AND v.user_id="))
             .push_bind(self.actor.id()).push(")");
-        PermissionApplicator::new(self.repo, self.actor).restrict_navigation_sql(&mut query);
+        let access = PermissionApplicator::new(self.repo, self.actor);
+        access.restrict_navigation_sql(&mut query);
+        access.restrict_page_ancestors_sql(&mut query);
         query.push(format!(" ORDER BY (SELECT MAX(v.updated_at) FROM {views} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type AND v.user_id="))
             .push_bind(self.actor.id()).push(")").push(self.repo.kind().desc()).push(", e.id DESC LIMIT ").push_bind(limit.min(20));
         Ok(query.build_query_as().fetch_all(&self.repo.pool).await?)
@@ -92,7 +94,9 @@ impl<'a> ViewBlockContent<'a> {
         query
             .push(" AND e.type='page' AND p.draft=TRUE AND e.created_by=")
             .push_bind(self.actor.id());
-        PermissionApplicator::new(self.repo, self.actor).restrict_navigation_sql(&mut query);
+        let access = PermissionApplicator::new(self.repo, self.actor);
+        access.restrict_navigation_sql(&mut query);
+        access.restrict_page_ancestors_sql(&mut query);
         query
             .push(" ORDER BY e.updated_at")
             .push(self.repo.kind().desc())

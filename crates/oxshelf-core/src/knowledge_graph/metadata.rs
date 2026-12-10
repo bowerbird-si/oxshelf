@@ -356,6 +356,40 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Counts published, graph-visible pages by book and workflow status.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let counts = repo.book_workflow_counts(viewer).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn book_workflow_counts(
+        &self,
+        viewer: &UserContext,
+    ) -> DomainResult<BTreeMap<u64, Vec<(WorkflowStatus, i64)>>> {
+        let ext = self.table("oxshelf_page_extensions");
+        let mut q = QueryBuilder::new("SELECT e.book_id, x.workflow_status, COUNT(*)");
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
+        q.push(format!(" FROM {ext} x JOIN {e} e ON e.id=x.page_id AND e.type='page'
+            JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+            JOIN {p} p ON p.page_id=e.id WHERE e.deleted_at IS NULL AND x.workflow_status IS NOT NULL AND p.draft=FALSE"));
+        let access = PermissionApplicator::new(self, viewer);
+        access.restrict_navigation_sql(&mut q);
+        access.restrict_page_ancestors_sql(&mut q);
+        q.push(" GROUP BY e.book_id,x.workflow_status ORDER BY e.book_id,x.workflow_status");
+        let rows: Vec<(u64, String, i64)> = q.build_query_as().fetch_all(&self.pool).await?;
+        let mut result = BTreeMap::<_, Vec<_>>::new();
+        for (book, status, count) in rows {
+            result
+                .entry(book)
+                .or_default()
+                .push((WorkflowStatus::from_sql(&status)?, count));
+        }
+        Ok(result)
+    }
+
     fn graph_status_sql(&self, q: &mut QueryBuilder, status: WorkflowStatus) {
         let ext = self.table("oxshelf_page_extensions");
         q.push(format!(

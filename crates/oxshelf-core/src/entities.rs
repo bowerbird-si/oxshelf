@@ -827,7 +827,11 @@ impl Repository {
             .push(" AND e.type=")
             .push_bind(kind.as_str())
             .push(" AND (e.type<>'page' OR p.draft=FALSE)");
-        PermissionApplicator::new(self, actor).restrict_navigation_sql(&mut query);
+        let access = PermissionApplicator::new(self, actor);
+        access.restrict_navigation_sql(&mut query);
+        if kind == EntityType::Page {
+            access.restrict_page_ancestors_sql(&mut query);
+        }
         query
             .push(" ORDER BY ")
             .push(sort.0.column())
@@ -865,6 +869,7 @@ impl Repository {
             .push_bind(book);
         let access = PermissionApplicator::new(self, actor);
         access.restrict_navigation_sql(&mut query);
+        access.restrict_page_ancestors_sql(&mut query);
         access.restrict_drafts_sql(&mut query);
         query
             .push(" ORDER BY draft DESC,e.priority")
@@ -2439,6 +2444,7 @@ impl Repository {
             }
             sep.push_unseparated(")");
             perms.restrict_navigation_sql(&mut query);
+            perms.restrict_page_ancestors_sql(&mut query);
             query.push(" GROUP BY e.book_id");
             let rows: Vec<(u64, u64)> = query.build_query_as().fetch_all(&self.pool).await?;
             for (book_id, count) in rows {

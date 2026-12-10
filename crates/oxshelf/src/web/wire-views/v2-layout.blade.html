@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta name="ox-hover-preview" content="{{ hover_preview_base }}">
     <meta name="ox-dark-toggle" content="{{ dark_toggle_url }}">
     <meta name="ox-shell-policy" content="{{ policy_tag }}">
     <title>{{ full_title }}</title>
@@ -275,6 +276,7 @@
                                 </span>
                             @endif
                             <span id="meta-edited">Updated {{ screen.updated_relative }}</span>
+                            <oxwire:ox-page-status />
                             @if(screen.tags.len() > 0)
                                 <span class="ox-vr"></span>
                                 @foreach(tag in screen.tags)
@@ -292,6 +294,28 @@
                     </header>
 
                     <div class="typeset ox-prose" id="prose">{!! page_body_html !!}</div>
+
+                    @if(screen.sub_pages.len() > 0 || screen.new_sub_page_url != '')
+                        <section class="ox-section" aria-label="Sub-pages">
+                            <div class="ox-section-head">
+                                <h2>Sub-pages</h2>
+                                @if(screen.new_sub_page_url != '')
+                                    <a class="btn" data-size="sm" data-variant="outline" href="{{ screen.new_sub_page_url }}">New sub-page</a>
+                                @endif
+                            </div>
+                            <ul class="ox-sub-pages">
+                                @foreach(child in screen.sub_pages)
+                                    <li>
+                                        <a href="{{ child.url }}" data-ox-preview-kind="page" data-ox-preview-id="{{ child.id }}"
+                                            @if(can_navigate) wire:navigate @endif>{{ child.name }}</a>
+                                        @if(child.status_label != '')
+                                            <span class="badge ox-status-pill" data-status="{{ child.status }}">{{ child.status_label }}</span>
+                                        @endif
+                                    </li>
+                                @endforeach
+                            </ul>
+                        </section>
+                    @endif
 
                     @if(screen.attachments.len() > 0)
                         <section class="ox-section" aria-label="Attachments">
@@ -344,7 +368,7 @@
                             <ul class="ox-backlinks">
                                 @foreach(bl in screen.backlinks)
                                     <li>
-                                        <a href="{{ bl.url }}" @if(can_navigate) wire:navigate @endif>
+                                        <a href="{{ bl.url }}" data-ox-preview-kind="{{ bl.kind }}" data-ox-preview-id="{{ bl.id }}" @if(can_navigate) wire:navigate @endif>
                                             <b>{{ bl.name }}</b>
                                             @if(bl.book_name != '')
                                                 <span>{{ bl.book_name }}</span>
@@ -353,6 +377,12 @@
                                     </li>
                                 @endforeach
                             </ul>
+                        @endif
+                        @if(screen.graph_url != '')
+                            <details class="ox-local-graph" data-ox-graph="{{ screen.graph_url }}">
+                                <summary>Local graph</summary>
+                                <div data-ox-graph-result aria-live="polite"></div>
+                            </details>
                         @endif
                         @if(screen.reference_count > 0)
                             <a href="{{ screen.references_url }}" class="ox-raillink">
@@ -390,7 +420,7 @@
                                     <ul class="ox-backlinks">
                                         @foreach(bl in screen.backlinks)
                                             <li>
-                                                <a href="{{ bl.url }}" @if(can_navigate) wire:navigate @endif>
+                                                <a href="{{ bl.url }}" data-ox-preview-kind="{{ bl.kind }}" data-ox-preview-id="{{ bl.id }}" @if(can_navigate) wire:navigate @endif>
                                                     <b>{{ bl.name }}</b>
                                                     @if(bl.book_name != '')
                                                         <span>{{ bl.book_name }}</span>
@@ -400,6 +430,12 @@
                                         @endforeach
                                     </ul>
                                 @endif
+                                @if(screen.graph_url != '')
+                            <details class="ox-local-graph" data-ox-graph="{{ screen.graph_url }}">
+                                <summary>Local graph</summary>
+                                <div data-ox-graph-result aria-live="polite"></div>
+                            </details>
+                        @endif
                             </div>
                         </div>
                     </section>

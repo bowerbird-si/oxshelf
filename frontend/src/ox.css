@@ -521,3 +521,40 @@ html[data-mode=edit] .ox-edithint { display: flex; }
   html:not([data-wide]) [data-show=wide] { display: inline-flex !important; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition-duration: 0s !important; animation-duration: 0s !important; } }
+
+/* Knowledge graph and editorial workflow */
+.ox-status-pill { white-space: nowrap; border-radius: 9999px; }
+.ox-status-pill[data-status="verified"] { background: color-mix(in oklch, var(--ok) 16%, var(--background)); }
+.ox-status-pill[data-status="in_review"] { background: color-mix(in oklch, var(--brand) 13%, var(--background)); }
+.ox-status-pill[data-status="outdated"] { background: color-mix(in oklch, var(--warn) 23%, var(--background)); }
+.ox-status-pill[data-status="draft"] { background: var(--muted); }
+.ox-status-summary { display: flex; flex-wrap: wrap; gap: .25rem; }
+.ox-prose .ox-wikilink { text-decoration: underline dotted; text-underline-offset: .17em; }
+.ox-wikilink-unresolved { color: var(--muted-foreground); text-decoration: underline dotted; text-underline-offset: .17em; }
+.sidebar > nav [data-tree] .ox-tree-subpages { margin-inline-start: .65rem; padding-inline-start: .25rem; }
+.ox-tree-page .ox-tree-row > .ox-tree-leaf:first-child { padding-inline-start: 1.5rem; }
+.ox-tree-page .ox-tree-row[data-active-page] { background: var(--sidebar-accent); font-weight: 500; }
+.ox-sub-pages li { display: flex; align-items: baseline; gap: .5rem; padding-block: .3rem; }
+.ox-sub-pages a, .ox-local-graph a { color: var(--brand); text-decoration: underline; text-underline-offset: .17em; }
+.ox-local-graph { margin-block: .75rem; border-block-start: 1px solid var(--border); padding-block-start: .65rem; }
+.ox-local-graph summary { cursor: pointer; font-weight: 600; }
+.ox-local-graph ul { margin-block: .45rem; padding-inline-start: 1rem; list-style: disc; }
+.ox-local-graph li { overflow-wrap: anywhere; }
+.ox-hover-preview {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  display: grid;
+  gap: .4rem;
+  inline-size: min(20rem, calc(100vw - 1rem));
+  padding: .8rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 8px 26px rgb(0 0 0 / 18%);
+  font-size: .875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ox-hover-preview small { color: var(--muted-foreground); }
