@@ -178,6 +178,13 @@ impl<'a> TrashCan<'a> {
     }
 
     /// Loads the deleted entity, its trashed children, and any parent/parent-deletion context.
+    ///
+    /// ```no_run
+    /// # async fn example(trash: &oxshelf_core::trash::TrashCan<'_>, actor: &oxshelf_core::auth::UserContext, deletion: &oxshelf_core::trash::Deletion) -> oxshelf_core::DomainResult<()> {
+    /// let summary = trash.deletion_summary(actor, deletion).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn deletion_summary(
         &self,
         actor: &UserContext,
@@ -199,7 +206,7 @@ impl<'a> TrashCan<'a> {
         if let Some(root) = &entity {
             if root.key.kind == EntityType::Book {
                 let rows: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
-                    "SELECT * FROM {entities} WHERE book_id=? AND type IN ('chapter','page') AND deleted_at IS NOT NULL ORDER BY priority,id"
+                    "SELECT * FROM {entities} WHERE book_id=? AND type IN ('chapter','page') AND deleted_at IS NOT NULL ORDER BY priority{},id", self.0.kind().asc()
                 )))
                 .bind(root.key.id)
                 .fetch_all(&self.0.pool)
@@ -213,7 +220,7 @@ impl<'a> TrashCan<'a> {
                 }
             } else if root.key.kind == EntityType::Chapter {
                 pages = crate::db::query_as(AssertSqlSafe(format!(
-                    "SELECT * FROM {entities} WHERE chapter_id=? AND type='page' AND deleted_at IS NOT NULL ORDER BY priority,id"
+                    "SELECT * FROM {entities} WHERE chapter_id=? AND type='page' AND deleted_at IS NOT NULL ORDER BY priority{},id", self.0.kind().asc()
                 )))
                 .bind(root.key.id)
                 .fetch_all(&self.0.pool)

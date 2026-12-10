@@ -4,15 +4,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{DbConn, DbKind, Error, Result, Sql, TablePrefix, schema};
 
+#[derive(PartialEq, Eq)]
+struct KeyColumn {
+    name: String,
+    collation: Option<String>,
+    prefixed: bool,
+}
+
 #[derive(Default)]
 struct Objects {
     names: BTreeSet<String>,
-    unique: BTreeMap<(String, String), Vec<String>>,
+    unique: BTreeMap<(String, String), Vec<KeyColumn>>,
+    foreign_keys: BTreeSet<String>,
 }
 
 impl Objects {
     fn from_schema(kind: DbKind, prefix: &TablePrefix) -> Result<Self> {
         let mut objects = Self::default();
+        let mut collations = BTreeMap::new();
         for ddl in schema::cutover_ddl(kind, prefix) {
             let mut table = "";
             for line in ddl.lines().map(str::trim) {
@@ -36,6 +45,23 @@ impl Objects {
                 {
                     objects.names.insert(relation_name(kind, identifier(fields[0])));
                 } else if !line.starts_with("--") {
+                    let mut fields = line.split_whitespace();
+                    let column = fields.next().unwrap_or("");
+                    let column_type = fields.next();
+                    if kind == DbKind::Sqlite
+                        && matches!(column_type, Some("TEXT" | "INTEGER" | "REAL" | "BLOB"))
+                        && let Some(collation) = collation_clause(line)
+                    {
+                        collations.insert((relation_name(kind, table), normalize_key(column)), collation);
+                    }
+                    if kind.mysql_family()
+                        && let Some(fields) = create_fields(line, "CONSTRAINT ")
+                        && fields[1..].starts_with(&["FOREIGN", "KEY"])
+                    {
+                        objects
+                            .foreign_keys
+                            .insert(identifier(fields[0]).to_ascii_lowercase());
+                    }
                     if kind == DbKind::Postgres && line.contains(" AS IDENTITY") {
                         let column = line.split_whitespace().next().unwrap_or("");
                         objects
@@ -53,7 +79,7 @@ impl Objects {
                         let cols = if before.is_empty() {
                             key_columns(after)?
                         } else {
-                            vec![normalize_key(before.split_whitespace().next().unwrap_or(""))]
+                            vec![key_column(column)]
                         };
                         objects.unique.insert((relation_name(kind, table), name), cols);
                     } else if let Some(rest) = line.strip_prefix("UNIQUE KEY ") {
@@ -65,6 +91,18 @@ impl Objects {
                             key_columns(columns)?,
                         );
                     }
+                }
+            }
+        }
+        if kind == DbKind::Sqlite {
+            for ((table, _), columns) in &mut objects.unique {
+                for column in columns {
+                    column.collation.get_or_insert_with(|| {
+                        collations
+                            .get(&(table.clone(), column.name.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| "BINARY".to_owned())
+                    });
                 }
             }
         }
@@ -97,14 +135,27 @@ fn relation_name(kind: DbKind, name: &str) -> String {
     }
 }
 
-fn key_columns(list: &str) -> Result<Vec<String>> {
+fn key_columns(list: &str) -> Result<Vec<KeyColumn>> {
     let list = list
         .trim()
         .trim_end_matches([',', ';'])
         .strip_prefix('(')
         .and_then(|list| list.strip_suffix(')'))
         .ok_or_else(|| Error::new("invalid key column list in pinned schema"))?;
-    Ok(list.split(',').map(normalize_key).collect())
+    Ok(list.split(',').map(key_column).collect())
+}
+
+fn collation_clause(sql: &str) -> Option<String> {
+    let (_, rest) = sql.split_once(" COLLATE ")?;
+    Some(identifier(rest.split_whitespace().next()?).to_ascii_uppercase())
+}
+
+fn key_column(key: &str) -> KeyColumn {
+    KeyColumn {
+        name: normalize_key(key.split_once(" COLLATE ").map_or(key, |(column, _)| column)),
+        collation: collation_clause(key),
+        prefixed: false,
+    }
 }
 
 fn normalize_key(key: &str) -> String {
@@ -117,29 +168,39 @@ pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> 
     let kind = db.kind();
     let query = match kind {
         DbKind::Postgres => {
+            // Triggers are table-local. A trigger on a target table is covered
+            // by the table collision itself, not by the trigger's name.
             "
             SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname=current_schema()
-            UNION ALL
-            SELECT t.tgname::text FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-                JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname=current_schema() AND NOT t.tgisinternal
+
             UNION ALL
             SELECT t.typname::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
             WHERE n.nspname=current_schema() AND t.typrelid=0"
         }
         DbKind::Sqlite => "SELECT name FROM main.sqlite_schema",
-        _ => return Ok(()), // Index and constraint names are table-local in MySQL.
+        DbKind::MySql | DbKind::MariaDb => {
+            // MySQL 8 and MariaDB 10.6 scope foreign key names to the database.
+            // Unlike table-local index names, they can collide on unrelated tables.
+            "SELECT CONSTRAINT_NAME FROM information_schema.table_constraints
+             WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='FOREIGN KEY'"
+        }
     };
-    let mut required = Objects::from_schema(kind, prefix)?.names;
-    required.insert(relation_name(
-        kind,
-        &format!("{}{}", prefix.as_str(), super::MARKER),
-    ));
+    let objects = Objects::from_schema(kind, prefix)?;
+    let required = if kind.mysql_family() {
+        objects.foreign_keys
+    } else {
+        let mut names = objects.names;
+        names.insert(relation_name(
+            kind,
+            &format!("{}{}", prefix.as_str(), super::MARKER),
+        ));
+        names
+    };
     for row in db.fetch_all(Sql::new(query)).await? {
         let name = row.text(0)?;
         let name = match kind {
-            DbKind::Sqlite => name.to_ascii_lowercase(),
+            DbKind::Sqlite | DbKind::MySql | DbKind::MariaDb => name.to_ascii_lowercase(),
             _ => name.to_owned(),
         };
         if required.contains(&name) {
@@ -168,30 +229,36 @@ pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) ->
         }
         DbKind::Sqlite => {
             "
-            SELECT t.name,i.name,c.name,c.seqno FROM main.sqlite_schema t
+            SELECT t.name,CASE WHEN i.origin='pk' THEN 'PRIMARY' ELSE i.name END,c.name,c.coll,c.seqno FROM main.sqlite_schema t
                 JOIN pragma_index_list(t.name,'main') i
                 JOIN pragma_index_xinfo(i.name,'main') c
-            WHERE t.type='table' AND i.[unique]=1 AND i.partial=0 AND i.origin<>'pk' AND c.[key]=1
+            WHERE t.type='table' AND i.[unique]=1 AND i.partial=0 AND c.[key]=1
             UNION ALL
-            SELECT t.name,'PRIMARY',c.name,c.pk FROM main.sqlite_schema t
+            SELECT t.name,'PRIMARY',c.name,'BINARY',c.pk FROM main.sqlite_schema t
                 JOIN pragma_table_info(t.name,'main') c
             WHERE t.type='table' AND c.pk>0
-            ORDER BY 1,2,4"
+                AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.name,'main') i WHERE i.origin='pk')
+            ORDER BY 1,2,5"
         }
         DbKind::MySql | DbKind::MariaDb => {
             "
-            SELECT TABLE_NAME,INDEX_NAME,COLUMN_NAME FROM information_schema.statistics
-            WHERE TABLE_SCHEMA=DATABASE() AND NON_UNIQUE=0 AND SUB_PART IS NULL
+            SELECT TABLE_NAME,INDEX_NAME,COLUMN_NAME,IF(SUB_PART IS NULL,0,1) FROM information_schema.statistics
+            WHERE TABLE_SCHEMA=DATABASE() AND NON_UNIQUE=0
             ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX"
         }
     };
     let mut actual = BTreeMap::<_, Vec<_>>::new();
     for row in db.fetch_all(Sql::new(index_keys)).await? {
         let key = (relation_name(kind, row.text(0)?), row.text(1)?.to_owned());
-        actual
-            .entry(key)
-            .or_default()
-            .push(normalize_key(row.text(2).unwrap_or("")));
+        actual.entry(key).or_default().push(KeyColumn {
+            name: normalize_key(row.text(2).unwrap_or("")),
+            collation: if kind == DbKind::Sqlite {
+                row.text(3).ok().map(str::to_ascii_uppercase)
+            } else {
+                None
+            },
+            prefixed: kind.mysql_family() && row.integer(3)? != 0,
+        });
     }
     for ((table, key), columns) in Objects::from_schema(kind, prefix)?.unique {
         if actual.get(&(table.clone(), key.clone())) != Some(&columns) {

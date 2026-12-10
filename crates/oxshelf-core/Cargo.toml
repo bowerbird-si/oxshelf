@@ -50,6 +50,7 @@ html5ever = "0.40"
 hex = "0.4"
 dom_query = { version = "0.30", default-features = false }
 regex = "1"
+regex-syntax = "0.8"
 roxmltree = "0.21"
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }

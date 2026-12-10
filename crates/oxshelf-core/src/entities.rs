@@ -779,7 +779,9 @@ impl Repository {
         if kind == EntityType::Page {
             access.restrict_drafts_sql(&mut q);
         }
-        q.push(" ORDER BY e.priority, e.id");
+        q.push(" ORDER BY e.priority")
+            .push(self.kind().asc())
+            .push(",e.id");
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -864,7 +866,10 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.restrict_navigation_sql(&mut query);
         access.restrict_drafts_sql(&mut query);
-        query.push(" ORDER BY draft DESC,e.priority,e.id");
+        query
+            .push(" ORDER BY draft DESC,e.priority")
+            .push(self.kind().asc())
+            .push(",e.id");
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -1898,7 +1903,10 @@ impl Repository {
                         .push_bind(key.id);
                 }
                 access.restrict_entity_sql(&mut descendants);
-                descendants.push(" ORDER BY e.type,e.priority,e.id");
+                descendants
+                    .push(" ORDER BY e.type,e.priority")
+                    .push(self.kind().asc())
+                    .push(",e.id");
                 descendants.build_query_as().fetch_all(&mut *db).await?
             }
         };
@@ -2420,6 +2428,13 @@ impl Repository {
     }
 
     /// Lists visible chapters and pages, grouping pages under visible chapters.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let tree = repo.book_contents(actor, 1, false).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn book_contents(
         &self,
         actor: &UserContext,
@@ -2441,7 +2456,9 @@ impl Repository {
             .push_bind(book)
             .push(" AND e.deleted_at IS NULL");
         access.restrict_entity_sql(&mut ch);
-        ch.push(" ORDER BY e.priority,e.id");
+        ch.push(" ORDER BY e.priority")
+            .push(self.kind().asc())
+            .push(",e.id");
         let chapters: Vec<Chapter> = ch.build_query_as().fetch_all(&self.pool).await?;
         let mut items: Vec<_> = chapters
             .into_iter()
@@ -2475,7 +2492,10 @@ impl Repository {
         } else {
             pages.push(" AND p.draft=").push_bind(false);
         }
-        pages.push(" ORDER BY p.draft DESC,e.priority,e.id");
+        pages
+            .push(" ORDER BY p.draft DESC,e.priority")
+            .push(self.kind().asc())
+            .push(",e.id");
         let pages: Vec<Page> = pages.build_query_as().fetch_all(&self.pool).await?;
         for page in pages {
             if let Some(BookContent::Chapter(ch)) = page
@@ -2548,7 +2568,7 @@ impl Repository {
             let entities = self.table("entities");
             let membership = self.table("bookshelves_books");
             let chapters: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
-                "SELECT * FROM {entities} WHERE type='chapter' AND book_id=? ORDER BY priority,id FOR UPDATE"
+                "SELECT * FROM {entities} WHERE type='chapter' AND book_id=? ORDER BY priority{},id FOR UPDATE", self.kind().asc()
             )))
             .bind(book.key.id)
             .fetch_all(&mut *db)

@@ -24,6 +24,33 @@ const SELECT: &str =
     "r.id,r.name,r.path,r.url,r.type,r.uploaded_to,r.created_by,r.updated_by,r.created_at,r.updated_at";
 const VARIANTS: [&str; 2] = ["thumbs-150-150", "scaled-1680-"];
 
+// Bind a literal Unicode caseless substring. Spell out simple-fold
+// equivalents so SQLite's ASCII-only LOWER and server collations do not
+// disagree on which names match, or equate accented and unaccented letters.
+fn gallery_search_pattern(needle: &str) -> String {
+    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+
+    let mut pattern = String::new();
+    for letter in needle.chars() {
+        let mut folded = ClassUnicode::new([ClassUnicodeRange::new(letter, letter)]);
+        folded.case_fold_simple();
+        if folded.ranges() == [ClassUnicodeRange::new(letter, letter)] {
+            if ".^$*+?()[]{}|\\".contains(letter) {
+                pattern.push('\\');
+            }
+            pattern.push(letter);
+        } else {
+            pattern.push('[');
+            for range in folded.iter() {
+                // All nontrivial simple folds are letters, not regex syntax.
+                pattern.extend(range.start()..=range.end());
+            }
+            pattern.push(']');
+        }
+    }
+    pattern
+}
+
 /// Images that can be created through the page editor.
 #[derive(Clone, Copy)]
 pub enum PageImageKind {
@@ -177,11 +204,11 @@ impl<'a> ImageService<'a> {
         let bare = path.strip_prefix('/').unwrap_or(path);
         let rooted = format!("/{bare}");
         let table = self.repo.table("images");
-        let collation = self.repo.kind().exact_collation();
+        let path_bytes = self.repo.kind().exact_text("r.path");
         // The BookStack schema uses a case/accent-insensitive collation.
         // Disk paths are byte-exact. Ambiguous metadata must not grant access.
         let mut rows: Vec<ImageRecord> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT {SELECT} FROM {table} r WHERE path COLLATE {collation} IN (?,?) LIMIT 2"
+            "SELECT {SELECT} FROM {table} r WHERE {path_bytes} IN (?,?) LIMIT 2"
         )))
         .bind(&rooted)
         .bind(bare)
@@ -310,6 +337,7 @@ impl<'a> ImageService<'a> {
     }
 
     /// Returns visible images, with a sentinel indicating another page of results.
+    /// A search matches a literal substring of the name using Unicode simple case folding.
     ///
     /// ```no_run
     /// # async fn example(images: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
@@ -352,8 +380,13 @@ impl<'a> ImageService<'a> {
             }
         }
         if let Some(search) = filter.search.filter(|s| !s.is_empty()) {
-            q.push(" AND ");
-            self.repo.kind().contains_text(&mut q, "r.name", search, false);
+            use crate::db::DbKind;
+            q.push(match self.repo.kind() {
+                DbKind::MySql | DbKind::MariaDb => " AND r.name COLLATE utf8mb4_bin REGEXP ",
+                DbKind::Postgres => r#" AND r.name COLLATE "C" ~ "#,
+                DbKind::Sqlite => " AND r.name REGEXP ",
+            })
+            .push_bind(gallery_search_pattern(search));
         }
         q.push(" ORDER BY r.created_at")
             .push(self.repo.kind().desc())
@@ -1856,10 +1889,11 @@ impl ImageService<'_> {
             .as_deref()
             .map(|p| p.trim_start_matches('/').to_owned());
         let lock = if for_update { " FOR UPDATE" } else { "" };
-        let collation = db.kind().exact_collation();
+        let url_bytes = db.kind().exact_text("url");
+        let path_bytes = db.kind().exact_text("path");
         let rows: Vec<(u32, String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id,path,url FROM {images} \
-             WHERE type='system' AND (url COLLATE {collation}=? OR path COLLATE {collation}=? OR (? IS NOT NULL AND (path COLLATE {collation}=? OR path COLLATE {collation}=?))) \
+             WHERE type='system' AND ({url_bytes}=? OR {path_bytes}=? OR (? IS NOT NULL AND ({path_bytes}=? OR {path_bytes}=?))) \
              ORDER BY id{lock}"
         )))
         .bind(value)
@@ -1939,6 +1973,13 @@ impl ImageService<'_> {
 
     /// Removes a previously stored system image matching the given setting URL or path
     /// when no application setting still references it.
+    ///
+    /// ```no_run
+    /// # async fn example(images: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// images.delete_system_image_by_url(actor, "/uploads/images/system/logo.png").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn delete_system_image_by_url(&self, actor: &UserContext, value: &str) -> DomainResult<()> {
         actor.require(Permission::SettingsManage)?;
         if value.is_empty() || value == "none" {

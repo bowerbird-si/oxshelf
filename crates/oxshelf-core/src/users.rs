@@ -534,11 +534,11 @@ impl Repository {
         for_update: bool,
     ) -> DomainResult<Vec<User>> {
         let users = self.table("users");
-        let collation = db.kind().exact_collation();
+        let external_id_bytes = db.kind().exact_text("external_auth_id");
         let lock_clause = if for_update { " FOR UPDATE" } else { "" };
         let rows: Vec<User> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM {users} \
-             WHERE external_auth_id COLLATE {collation} = ? \
+             WHERE {external_id_bytes} = ? \
              ORDER BY id{lock_clause}"
         )))
         .bind(external_auth_id)

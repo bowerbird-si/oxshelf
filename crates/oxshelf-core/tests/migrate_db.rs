@@ -527,6 +527,96 @@ async fn postgres_rejects_colliding_and_misattached_unique_indexes() -> Result {
     rejects_colliding_and_misattached_unique_indexes(DbKind::Postgres).await
 }
 
+async fn rejects_changed_email_key(kind: DbKind) -> Result {
+    pair(DbKind::Sqlite, kind, async |from, to| {
+        seed(from, true).await?;
+        let parser = parser()?;
+        let verify = async |mode| cutover(Some(from.endpoint()), to.endpoint(), mode, &parser).await;
+        assert_eq!(verify(VERIFIED_COPY).await?["matched"], true);
+        let users = to.table("users");
+        if kind == DbKind::Sqlite {
+            let index = to.table("users_email_unique");
+            to.execute(format!("DROP INDEX {index}")).await?;
+            to.execute(format!("CREATE UNIQUE INDEX {index} ON {users} (email COLLATE BINARY)")).await?;
+        } else {
+            to.execute(format!("ALTER TABLE {users} DROP INDEX users_email_unique, ADD UNIQUE KEY users_email_unique (email,name(1))")).await?;
+        }
+        let error = verify(Mode::VerifyOnly).await.err().ok_or("changed email key accepted")?;
+        assert!(error.to_string().contains("required unique key") && error.to_string().contains("users_email_unique"), "{error}");
+        Ok(())
+    }).await
+}
+
+async fn rejects_foreign_key_collision(kind: DbKind) -> Result {
+    pair(DbKind::Sqlite, kind, async |from, to| {
+        seed(from, true).await?;
+        let name = format!("{}permission_role_permission_id_foreign", to.prefix.as_str());
+        to.execute("CREATE TABLE unrelated_parent (id INTEGER PRIMARY KEY) ENGINE=InnoDB".into()).await?;
+        to.execute(format!("CREATE TABLE unrelated (id INTEGER, CONSTRAINT {name} FOREIGN KEY (id) REFERENCES unrelated_parent(id)) ENGINE=InnoDB")).await?;
+        let error = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?)
+            .await.err().ok_or("colliding FK accepted")?;
+        let message = error.to_string();
+        assert!(message.contains("target namespace is not empty") && message.contains(&name), "{error}");
+        assert!(!to.exists("users").await?);
+        assert!(!to.exists("oxshelf_cutover_in_progress_v1").await?);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn sqlite_rejects_email_unique_index_with_wrong_collation() -> Result {
+    rejects_changed_email_key(DbKind::Sqlite).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn mysql_rejects_email_unique_index_with_prefixed_extra_column() -> Result {
+    rejects_changed_email_key(DbKind::MySql).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MARIADB_URL"]
+async fn mariadb_rejects_email_unique_index_with_prefixed_extra_column() -> Result {
+    rejects_changed_email_key(DbKind::MariaDb).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn mysql_preflight_rejects_foreign_key_owned_by_unrelated_table() -> Result {
+    rejects_foreign_key_collision(DbKind::MySql).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MARIADB_URL"]
+async fn mariadb_preflight_rejects_foreign_key_owned_by_unrelated_table() -> Result {
+    rejects_foreign_key_collision(DbKind::MariaDb).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres_preflight_accepts_table_scoped_trigger_on_unrelated_table() -> Result {
+    pair(DbKind::Sqlite, DbKind::Postgres, async |from, to| {
+        seed(from, true).await?;
+        to.execute("CREATE TABLE unrelated (id INTEGER NOT NULL)".into())
+            .await?;
+        to.execute(
+            "CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"
+                .into(),
+        )
+        .await?;
+        let trigger = to.table("users");
+        to.execute(format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON unrelated FOR EACH ROW EXECUTE FUNCTION keep_row()"
+        ))
+        .await?;
+        let result = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?).await?;
+        assert_eq!(result["matched"], true, "{result}");
+        assert!(to.exists("users").await?);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn refuses_unknown_migrations_in_either_source_ledger() -> Result {
     pair(DbKind::Sqlite, DbKind::Sqlite, async |from, to| {

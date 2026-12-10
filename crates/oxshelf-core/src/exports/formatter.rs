@@ -7,7 +7,6 @@ use crate::db::QueryBuilder;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dom_query::Document;
 use serde_json::{Value, json};
-use sqlx::AssertSqlSafe;
 use url::Url;
 
 use super::php_truthy;
@@ -153,13 +152,15 @@ impl<'a> ExportFormatter<'a> {
         let (kind, slug, parent) =
             if let Some((kind @ (EntityType::Page | EntityType::Chapter), slug)) = child {
                 let entities = self.repo.table("entities");
-                let book_id = crate::db::query_scalar(AssertSqlSafe(format!(
-                    "SELECT id FROM {entities} WHERE type='book' AND deleted_at IS NULL AND slug=?"
-                )))
-                .bind(book)
-                .fetch_optional(&self.repo.pool)
-                .await?
-                .ok_or(DomainError::NotFound)?;
+                let mut query = QueryBuilder::new(format!(
+                    "SELECT id FROM {entities} WHERE type='book' AND deleted_at IS NULL AND "
+                ));
+                self.repo.kind().slug_matches(&mut query, "slug", book);
+                let book_id = query
+                    .build_query_scalar()
+                    .fetch_optional(&self.repo.pool)
+                    .await?
+                    .ok_or(DomainError::NotFound)?;
                 (kind, slug, Some(book_id))
             } else if child.is_none() {
                 (EntityType::Book, book, None)
@@ -244,7 +245,10 @@ impl<'a> ExportFormatter<'a> {
         } else {
             query.push(" AND p.draft=FALSE");
         }
-        query.push(" ORDER BY p.draft DESC,e.priority ASC,e.id ASC");
+        query
+            .push(" ORDER BY p.draft DESC,e.priority")
+            .push(self.repo.kind().asc())
+            .push(",e.id ASC");
         Ok(query.build_query_as().fetch_all(&self.repo.pool).await?)
     }
 

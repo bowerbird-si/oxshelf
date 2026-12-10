@@ -76,8 +76,8 @@ impl DbKind {
         }
     }
 
-    /// Returns trusted SQL collation syntax for exact-byte identity comparisons.
-    /// Do not apply it to human-facing slugs, titles, or search terms.
+    /// Returns the schema collation for exact-byte identity columns.
+    /// MySQL-family collation names require the server family to be known.
     ///
     /// ```
     /// use oxshelf_core::db::DbKind;

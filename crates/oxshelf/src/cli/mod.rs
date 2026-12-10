@@ -904,7 +904,7 @@ async fn copy_shelves(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
     let updater = PermissionsUpdater::new(&ctx.repo);
     let entities = ctx.table("entities");
     let ids: Vec<u64> = query_scalar(AssertSqlSafe(format!(
-        "SELECT id FROM {entities} WHERE type='bookshelf' AND deleted_at IS NULL AND (? OR slug=?) ORDER BY id"
+        "SELECT id FROM {entities} WHERE type='bookshelf' AND deleted_at IS NULL AND (? OR LOWER(slug)=LOWER(?)) ORDER BY id"
     ))).bind(selector == "all").bind(args.value("slug")).fetch_all(ctx.pool).await?;
     for &id in &ids {
         updater.copy_shelf_permissions_to_books(&admin, id).await?;

@@ -379,11 +379,20 @@ impl Repository {
     }
 
     /// Looks up a token record by public identifier, without validating it.
+    ///
+    /// The public identifier is compared byte-for-byte, including trailing spaces.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let token = repo.api_token("public-token-id").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn api_token(&self, token_id: &str) -> sqlx::Result<Option<ApiToken>> {
         let table = self.table("api_tokens");
-        let collation = self.kind().exact_collation();
+        let token_bytes = self.kind().exact_text("token_id");
         crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT {TOKEN_COLUMNS} FROM {table} WHERE token_id COLLATE {collation} = ?"
+            "SELECT {TOKEN_COLUMNS} FROM {table} WHERE {token_bytes} = ?"
         )))
         .bind(token_id)
         .fetch_optional(&self.pool)

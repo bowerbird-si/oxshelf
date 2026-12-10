@@ -37,11 +37,19 @@ pub struct RoleInput<'a> {
 
 impl Repository {
     /// Lists roles for administration.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let roles = repo.list_roles(actor).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn list_roles(&self, actor: &UserContext) -> DomainResult<Vec<Role>> {
         actor.require(Permission::UserRolesManage)?;
         let roles = self.table("roles");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT * FROM {roles} ORDER BY display_name,id"
+            "SELECT * FROM {roles} ORDER BY display_name{},id",
+            self.kind().asc()
         )))
         .fetch_all(&self.pool)
         .await?)
@@ -454,7 +462,7 @@ impl Repository {
         }
         let table = self.table("roles");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT id,display_name,description,system_name,external_auth_id,mfa_enforced FROM {table} ORDER BY display_name,id"
+            "SELECT id,display_name,description,system_name,external_auth_id,mfa_enforced FROM {table} ORDER BY display_name{},id", self.kind().asc()
         )))
         .fetch_all(&self.pool).await?)
     }

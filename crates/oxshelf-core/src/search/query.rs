@@ -511,9 +511,9 @@ impl<'a> SearchRunner<'a> {
         }
         match scope {
             SearchScope::SiblingType(_) => q.push("e.name ASC,"),
-            SearchScope::ShelfBooks(_) => q.push("shelf_order ASC,"),
+            SearchScope::ShelfBooks(_) => q.push("shelf_order").push(kind.asc()).push(","),
             SearchScope::BookSiblings(_) | SearchScope::Chapter(_) if terms.is_empty() => {
-                q.push("e.priority ASC,")
+                q.push("e.priority").push(kind.asc()).push(",")
             }
             _ => q.push("e.updated_at").push(kind.desc()).push(","),
         };
@@ -767,9 +767,9 @@ impl<'a> SearchRunner<'a> {
                             .push(")");
                     } else {
                         let users = self.repo.table("users");
-                        q.push(format!(" AND NOT EXISTS (SELECT 1 FROM {users} u WHERE u.slug="))
-                            .push_bind(val)
-                            .push(" AND (COALESCE(")
+                        q.push(format!(" AND NOT EXISTS (SELECT 1 FROM {users} u WHERE "));
+                        self.repo.kind().slug_matches(q, "u.slug", val);
+                        q.push(" AND (COALESCE(")
                             .push(column)
                             .push(",0)")
                             .push(if not { "=" } else { "<>" })
@@ -810,18 +810,50 @@ impl<'a> SearchRunner<'a> {
     }
 }
 
-// Limit stored comparisons to signed decimal values. The CASE prevents the
-// planner from evaluating a conversion on unrelated, nonnumeric rows.
+// A syntax guard must dominate conversions in a CASE, not a separate WHERE
+// predicate that an optimizer can reorder. The appended sentinel also makes
+// engines whose $ can match before a final newline reject trailing newlines.
 fn numeric_tag_value(q: &mut QueryBuilder, kind: crate::db::DbKind) {
     use crate::db::DbKind;
-    let (matches, conversion) = match kind {
-        DbKind::Postgres => ("~", "CAST(t.value AS DOUBLE PRECISION)"),
-        DbKind::Sqlite => ("REGEXP", "CAST(t.value AS REAL)"),
-        DbKind::MySql | DbKind::MariaDb => ("REGEXP", "t.value + 0e0"),
+    const NUMBER: &str = "^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?0*[0-9]{1,3})?!$";
+    match kind {
+        DbKind::Postgres => q.push(format!(
+            "CASE WHEN (t.value || '!') ~ '{NUMBER}' THEN
+                CASE WHEN pg_input_is_valid(t.value, 'double precision') THEN CAST(t.value AS DOUBLE PRECISION)
+                     WHEN ABS(CAST(t.value AS NUMERIC)) < 1e-323 THEN CAST(0 AS DOUBLE PRECISION) END
+             END"
+        )),
+        DbKind::Sqlite => q.push(format!(
+            "CASE WHEN (t.value || '!') REGEXP '{NUMBER}' THEN
+                CASE WHEN ABS(CAST(t.value AS REAL)) <= 1.7976931348623157e308 THEN CAST(t.value AS REAL) END
+             END"
+        )),
+        DbKind::MySql | DbKind::MariaDb => {
+            // MySQL string-to-double conversion can error on overflow. Determine
+            // the scientific exponent from the digit positions, without doing
+            // arithmetic on the mantissa. Tag values have at most 191 characters.
+            let unsigned = "TRIM(LEADING '+' FROM TRIM(LEADING '-' FROM LOWER(t.value)))";
+            let mantissa = format!("SUBSTRING_INDEX({unsigned},'e',1)");
+            let digits = format!("REPLACE({mantissa},'.','')");
+            let significant = format!("TRIM(LEADING '0' FROM {digits})");
+            let exponent = format!(
+                "(CAST(CASE WHEN LOCATE('e',{unsigned})>0 THEN SUBSTRING_INDEX({unsigned},'e',-1) ELSE '0' END AS SIGNED)
+                  + CHAR_LENGTH(SUBSTRING_INDEX({mantissa},'.',1))
+                  - (CHAR_LENGTH({digits}) - CHAR_LENGTH({significant})) - 1)"
+            );
+            // First 192 significant digits of the overflow rounding boundary
+            // (2^1024 - 2^970). Stored mantissas have fewer digits, so comparing
+            // the significant digits as bytes resolves the boundary exactly.
+            const OVERFLOW: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711";
+            q.push(format!(
+                "CASE WHEN CONCAT(t.value,'!') REGEXP '{NUMBER}' THEN
+                    CASE WHEN {significant}='' OR {exponent} < -324 THEN 0e0
+                         WHEN {exponent} < 308 OR ({exponent}=308 AND CAST({significant} AS BINARY) < CAST('{OVERFLOW}' AS BINARY))
+                         THEN t.value + 0e0 END
+                 END"
+            ))
+        }
     };
-    q.push(format!(
-        "CASE WHEN t.value {matches} '^[+-]?([0-9]+([.][0-9]+)?|[.][0-9]+)$' THEN {conversion} END"
-    ));
 }
 
 fn parse_date(input: &str, now: time::PrimitiveDateTime) -> Option<time::PrimitiveDateTime> {

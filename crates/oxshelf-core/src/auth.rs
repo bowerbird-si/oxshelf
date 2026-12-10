@@ -739,10 +739,10 @@ impl Repository {
         // does not decide equality. In particular, legacy tokens are case-sensitive.
         let digest = digest(raw);
         let prefix = format!("{}%", &raw[..12]);
-        let collation = db.kind().exact_collation();
+        let token_bytes = db.kind().exact_text("t.token");
         let cutoff = time::OffsetDateTime::now_utc() - time::Duration::hours(i64::from(kind.hours()));
         let candidates: Vec<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token COLLATE {collation}=? OR t.token LIKE ?) AND (? OR u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=? ORDER BY t.id{locking}"
+            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE ({token_bytes}=? OR t.token LIKE ?) AND (? OR u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=? ORDER BY t.id{locking}"
         ))).bind(&digest).bind(prefix).bind(include_public).bind("public").bind(cutoff).fetch_all(&mut *db).await?;
         let mut matched = None;
         for (user, stored) in candidates {
@@ -1000,9 +1000,9 @@ impl Repository {
         }
         let hash = self.hash_in_background(password).await?;
         let mut tx = self.begin_domain().await?;
-        let collation = tx.kind().exact_collation();
+        let password_bytes = tx.kind().exact_text("password");
         let result = crate::db::query(AssertSqlSafe(format!(
-            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND password COLLATE {collation}=?"
+            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND {password_bytes}=?"
         )))
         .bind(hash).bind(actor.id()).bind(stored).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {

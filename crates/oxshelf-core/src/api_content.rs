@@ -401,13 +401,22 @@ impl Repository {
     }
 
     /// Returns API page metadata for the visible pages in a chapter, including the actor's drafts.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let pages = repo.api_chapter_pages(actor, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn api_chapter_pages(&self, actor: &UserContext, id: u64) -> DomainResult<Vec<Value>> {
         let resource = ContentList::Entity(EntityType::Page);
         let spec = resource.query(self);
         let mut q = spec.build(false);
         q.push(" AND e.chapter_id=").push_bind(id);
         resource.visibility(&PermissionApplicator::new(self, actor), &mut q);
-        q.push(" ORDER BY p.draft DESC,e.priority,e.id");
+        q.push(" ORDER BY p.draft DESC,e.priority")
+            .push(self.kind().asc())
+            .push(",e.id");
         Ok(q.build()
             .fetch_all(&self.pool)
             .await?

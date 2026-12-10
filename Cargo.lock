@@ -3857,6 +3857,7 @@ dependencies = [
  "quick-xml",
  "rand 0.10.4",
  "regex",
+ "regex-syntax",
  "reqwest",
  "roxmltree",
  "rustix",

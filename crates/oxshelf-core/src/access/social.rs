@@ -147,6 +147,13 @@ impl<'a> SocialAccountRepo<'a> {
     }
 
     /// Looks up a linked social account by `(driver, driver_id)` using exact byte matching on `driver_id`.
+    ///
+    /// ```no_run
+    /// # async fn example(accounts: &oxshelf_core::access::social::SocialAccountRepo<'_>) -> oxshelf_core::DomainResult<()> {
+    /// let account = accounts.find_by_driver_id("github", "123").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn find_by_driver_id(
         &self,
         driver: &str,
@@ -167,10 +174,10 @@ impl<'a> SocialAccountRepo<'a> {
             return Ok(None);
         }
         let table = self.0.table("social_accounts");
-        let collation = db.kind().exact_collation();
+        let driver_id_bytes = db.kind().exact_text("driver_id");
         let rows: Vec<SocialAccount> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, user_id, driver, driver_id, avatar, created_at, updated_at \
-             FROM {table} WHERE driver=? AND driver_id COLLATE {collation}=? ORDER BY id"
+             FROM {table} WHERE driver=? AND {driver_id_bytes}=? ORDER BY id"
         )))
         .bind(&driver)
         .bind(driver_id)

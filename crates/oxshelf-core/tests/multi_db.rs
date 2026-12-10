@@ -9,14 +9,18 @@ mod multi_engine;
 use multi_engine::{Namespace, close};
 
 use futures_util::FutureExt;
+use laravel_rust_image::Image;
 use oxshelf_core::{
     DomainError,
+    access::{RegistrationService, social::SocialAccountRepo},
     api_admin::AdminListing,
     api_tokens::{ApiAuthError, ApiTokenRepo},
+    auth::AccountToken,
     collaboration::Favourites,
     config::OxShelfConfig,
     db::{DbConn, DbKind, DbPool, DbRow, JobLease, PageContent, Sql},
     entities::{ContainerInput, SlugHistory},
+    exports::{ExportFormat, ExportFormatter},
     media::{GalleryFilter, ImageService, MediaStorage, PageImageKind},
     models::{EntityKey, EntityType},
     repository::Repository,
@@ -228,6 +232,11 @@ async fn exact_identity(pool: &DbPool, prefix: &TablePrefix, url: &str) -> TestR
         Some(raw) => Repository::new(raw.clone(), prefix.clone()),
         None => Repository::new(pool.clone(), prefix.clone()),
     };
+    let repo = repo.with_auth_options(&OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("APP_URL", "https://example.test"),
+        ("BCRYPT_ROUNDS", "4"),
+    ])?);
     let api = ApiTokenRepo::new(&repo);
     assert_eq!(
         api.authenticate_header(Some("Token tok:fixture-token-secret"))
@@ -242,6 +251,10 @@ async fn exact_identity(pool: &DbPool, prefix: &TablePrefix, url: &str) -> TestR
             Err(ApiAuthError::UnknownToken)
         ));
     }
+    assert_eq!(repo.api_token("tok").await?.map(|token| token.user_id), Some(1));
+    for id in ["tok ", "Tok"] {
+        assert!(repo.api_token(id).await?.is_none());
+    }
     let oauth = repo.mcp_oauth();
     for (id, name) in [("client1", "tok"), ("client2", "tok "), ("client3", "Tok")] {
         assert_eq!(
@@ -251,9 +264,152 @@ async fn exact_identity(pool: &DbPool, prefix: &TablePrefix, url: &str) -> TestR
     }
     assert!(oauth.find_client("Tok ").await?.is_none());
     assert!(oauth.connections(1).await?.is_empty());
+    let grants = prefix.quoted_table(pool.kind(), "mcp_grants");
+    let tokens = prefix.quoted_table(pool.kind(), "mcp_tokens");
+    db.execute(sql(format!(
+        "INSERT INTO {grants}(id,mcp_oauth_client_id,user_id,scopes,family) VALUES ('grant','client1',1,'[]','unknown')"
+    ))).await?;
+    let token = "Fixture-oauth-token";
+    let digest = laravel_rust_mcp_oauth::protocol::secret::digest(token);
+    let now = time::OffsetDateTime::now_utc();
+    db.execute(
+        sql(format!(
+            "INSERT INTO {tokens}(mcp_grant_id,access_hash,access_expires_at) VALUES ('grant',?,?)"
+        ))
+        .bind(digest.as_str())
+        .bind(oxshelf_core::db::DbValue::Timestamp(
+            now + time::Duration::days(1),
+        )),
+    )
+    .await?;
+    assert_eq!(
+        oauth
+            .authenticate_access_token(token, now)
+            .await?
+            .map(|access| access.grant.user_id),
+        Some(1)
+    );
+    for absent in ["fixture-oauth-token", "Fixture-oauth-token "] {
+        assert!(oauth.authenticate_access_token(absent, now).await?.is_none());
+    }
+    account_and_media_identity(&repo, &mut db, prefix, hash.as_str()).await?;
     if let Some(raw) = raw {
         raw.close().await;
     }
+    Ok(())
+}
+
+async fn account_and_media_identity(
+    repo: &Repository,
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    password_hash: &str,
+) -> TestResult {
+    let table = |name| prefix.quoted_table(db.kind(), name);
+    let users = table("users");
+    let social = table("social_accounts");
+    let reset = table("password_resets");
+    let images = table("images");
+    let accounts = [
+        (AccountToken::Invite, table("user_invites")),
+        (AccountToken::EmailConfirmation, table("email_confirmations")),
+    ];
+    let token = "A12345678901234567890123";
+    let lower = token.to_ascii_lowercase();
+    db.execute(
+        sql(format!(
+            "UPDATE {users} SET password=?,external_auth_id='Subject' WHERE id=1"
+        ))
+        .bind(password_hash),
+    )
+    .await?;
+    let admin = repo.user_context(1).await?;
+    repo.change_password(&admin, "fixture-token-secret", "changed-example-password")
+        .await?;
+    let updated = row(db, sql(format!("SELECT password FROM {users} WHERE id=1"))).await?;
+    assert!(bcrypt::verify("changed-example-password", updated.text(0)?)?);
+    let registration = RegistrationService::new(repo);
+    assert_eq!(
+        registration
+            .find_by_external_auth_id("Subject")
+            .await?
+            .map(|u| u.id),
+        Some(1)
+    );
+    for wrong in ["subject", "Subject "] {
+        assert!(registration.find_by_external_auth_id(wrong).await?.is_none());
+    }
+
+    db.execute(sql(format!(
+        "INSERT INTO {social} (user_id,driver,driver_id,avatar) VALUES (1,'github','Subject','')"
+    )))
+    .await?;
+    let linked = SocialAccountRepo::new(repo);
+    assert!(linked.find_by_driver_id("github", "Subject").await?.is_some());
+    for wrong in ["subject", "Subject "] {
+        assert!(linked.find_by_driver_id("github", wrong).await?.is_none());
+    }
+
+    for (kind, table) in accounts {
+        db.execute(
+            sql(format!(
+                "INSERT INTO {table} (user_id,token,created_at) VALUES (1,?,CURRENT_TIMESTAMP)"
+            ))
+            .bind(token),
+        )
+        .await?;
+        assert_eq!(repo.verify_account_token(kind, token).await?, Some(1));
+        assert_eq!(repo.verify_account_token(kind, &lower).await?, None);
+    }
+    let email = "reset@example.test";
+    let reset_hash = bcrypt::hash(token, 4)?;
+    db.execute(
+        sql(format!(
+            "INSERT INTO {reset} (email,token,created_at) VALUES (?,?,CURRENT_TIMESTAMP)"
+        ))
+        .bind(email)
+        .bind(reset_hash.as_str()),
+    )
+    .await?;
+    assert!(repo.verify_password_reset(email, token).await?);
+    assert!(!repo.verify_password_reset(email, &lower).await?);
+
+    let config = OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("STORAGE_TYPE", "local_secure_restricted"),
+    ])?;
+    let root = tempfile::tempdir()?;
+    let disks = MediaStorage::new(&config, root.path())?;
+    let service = ImageService::new(repo, &disks);
+    let path = "uploads/images/system/Exact.png";
+    let wrong = "uploads/images/system/exact.png";
+    let url = "https://example.test/uploads/images/system/Exact.png";
+    let local = root.path().join("public/uploads/images/system");
+    std::fs::create_dir_all(&local)?;
+    let png = Image::create(1, 1)?.to_png()?.into_bytes();
+    for file in ["Exact.png", "exact.png"] {
+        std::fs::write(local.join(file), &png)?;
+    }
+    db.execute(
+        sql(format!(
+            "INSERT INTO {images} (name,path,url,type,created_by) VALUES ('Fixture',?,?,'system',1)"
+        ))
+        .bind(path)
+        .bind(url),
+    )
+    .await?;
+    assert!(service.serve(Some(&admin), path).await.is_ok());
+    assert!(matches!(
+        service.serve(Some(&admin), wrong).await,
+        Err(DomainError::NotFound)
+    ));
+    service.delete_system_image_by_url(&admin, wrong).await?;
+    assert!(service.serve(Some(&admin), path).await.is_ok());
+    service.delete_system_image_by_url(&admin, url).await?;
+    assert!(matches!(
+        service.serve(Some(&admin), path).await,
+        Err(DomainError::NotFound)
+    ));
     Ok(())
 }
 
@@ -592,7 +748,7 @@ async fn substrings(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
     let table = prefix.quoted_table(kind, "images");
     let url = "https://example.test/50%_image.png";
     for (name, path, url) in [
-        ("Progress 50%_Image", "uploads/images/gallery/one.png", url),
+        ("Café [Progress] 50%_Image", "uploads/images/gallery/one.png", url),
         (
             "Progress 50XXImage",
             "uploads/images/gallery/two.png",
@@ -621,10 +777,16 @@ async fn substrings(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
         .await?;
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].url, url);
-    let (lower, _) = images
-        .list(&admin, PageImageKind::Gallery, filter("50%_image"))
+    for search in ["50%_image", "CAFÉ [pROGRESS]"] {
+        let (same, _) = images
+            .list(&admin, PageImageKind::Gallery, filter(search))
+            .await?;
+        assert_eq!(same.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), [url]);
+    }
+    let (accent_mismatch, _) = images
+        .list(&admin, PageImageKind::Gallery, filter("CAFE [Progress]"))
         .await?;
-    assert_eq!(lower.len(), usize::from(kind != DbKind::Sqlite), "{kind:?}");
+    assert!(accent_mismatch.is_empty());
     let pages = prefix.quoted_table(kind, "entity_page_data");
     let set = format!("UPDATE {pages} SET html=? WHERE page_id=?");
     db.execute(
@@ -686,6 +848,64 @@ async fn numeric_tags(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
             "{query}"
         );
     }
+    let mut expected = Vec::new();
+    let mut fraction = None;
+    for (value, matches) in [
+        ("1e2", true),
+        ("+2e+4", true),
+        ("1.5E-3", false),
+        ("1.7976931348623157e308", true),
+        ("9e999", false),
+        ("-9e999", false),
+        ("9.9e308", false),
+        ("1.7976931348623159e308", false),
+        ("1e9999", false),
+        ("Infinity", false),
+        ("NaN", false),
+        ("100\n", false),
+    ] {
+        let title = format!("Numeric edge case {:?}", value);
+        let key = page(&repo, &admin, book, &title).await?;
+        db.execute(sql(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,{order}) VALUES (?,'page','priority',?,0)"))
+            .bind(i64::try_from(key.id)?).bind(value)).await?;
+        if value == "1.5E-3" {
+            fraction = Some(key);
+        }
+        if matches {
+            expected.push(key.id);
+        }
+    }
+    let runner = SearchRunner::new(&repo, &admin);
+    let result = runner
+        .run(
+            &SearchOptions::parse("[priority>50]", true),
+            SearchScope::Book(book.id),
+            1,
+            10,
+        )
+        .await?;
+    let mut actual = result.results.iter().map(|r| r.entity.key.id).collect::<Vec<_>>();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    let result = runner
+        .run(
+            &SearchOptions::parse("[priority<0]", true),
+            SearchScope::Book(book.id),
+            1,
+            10,
+        )
+        .await?;
+    assert!(result.results.is_empty());
+    let result = runner
+        .run(
+            &SearchOptions::parse("[priority=0.0015]", true),
+            SearchScope::Book(book.id),
+            1,
+            10,
+        )
+        .await?;
+    assert_eq!(result.results.first().map(|r| r.entity.key), fraction);
+    assert_eq!(result.total, 1);
     Ok(())
 }
 
@@ -760,6 +980,33 @@ async fn canonical_slugs(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
             .await?,
         Some(page.id)
     );
+    let chapter = repo
+        .create_chapter(
+            &admin,
+            book.id,
+            &ContainerInput {
+                name: "My Chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
+    let root = tempfile::tempdir()?;
+    let disk = MediaStorage::new(&config, root.path())?;
+    let export = ExportFormatter::new(&repo, &admin, &disk, &config);
+    for (expected, slug, title) in [
+        (page, "My-Page", "My Page"),
+        (chapter, "My-Chapter", "My Chapter"),
+    ] {
+        let key = export
+            .key_for_slugs("My-BoOk", Some((expected.kind, slug)))
+            .await?;
+        assert_eq!(key, expected);
+        let doc = export.load(key, ExportFormat::Plaintext).await?;
+        assert!(export.text(&doc).await?.contains(title));
+    }
     Ok(())
 }
 
@@ -827,6 +1074,78 @@ async fn null_ordering(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
             .await?;
         assert_eq!(result.total, 2);
         assert_eq!(result.results[0].entity.key, expected);
+    }
+    let chapter = repo
+        .create_chapter(
+            &admin,
+            book.id,
+            &ContainerInput {
+                name: "Priority chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key;
+    let child_a = repo
+        .create_page(
+            &admin,
+            book.id,
+            Some(chapter.id),
+            &PageInput {
+                name: Some("Has priority"),
+                html: Some("<p>Child</p>"),
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key;
+    let child_b = repo
+        .create_page(
+            &admin,
+            book.id,
+            Some(chapter.id),
+            &PageInput {
+                name: Some("Missing priority"),
+                html: Some("<p>Child</p>"),
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key;
+    let entities = prefix.quoted_table(pool.kind(), "entities");
+    for (key, priority) in [
+        (viewed, "0"),
+        (unviewed, "NULL"),
+        (child_a, "0"),
+        (child_b, "NULL"),
+    ] {
+        db.execute(
+            sql(format!(
+                "UPDATE {entities} SET priority={priority} WHERE id=? AND type=?"
+            ))
+            .bind(i64::try_from(key.id)?)
+            .bind(key.kind.as_str()),
+        )
+        .await?;
+    }
+    let empty = SearchOptions::parse("", true);
+    for (scope, pair) in [
+        (SearchScope::BookSiblings(book.id), [unviewed, viewed]),
+        (SearchScope::Chapter(chapter.id), [child_b, child_a]),
+    ] {
+        let result = search.run(&empty, scope, 1, 10).await?;
+        assert_eq!(
+            result
+                .results
+                .iter()
+                .map(|r| r.entity.key)
+                .filter(|key| pair.contains(key))
+                .collect::<Vec<_>>(),
+            pair
+        );
     }
     Ok(())
 }

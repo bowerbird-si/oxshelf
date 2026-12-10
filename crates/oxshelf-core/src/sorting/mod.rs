@@ -303,7 +303,7 @@ impl<'a> BookSorter<'a> {
         let entities = self.0.table("entities");
         let pages = self.0.table("entity_page_data");
         let rows: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT e.* FROM {entities} e LEFT JOIN {pages} p ON p.page_id=e.id WHERE e.book_id=? AND e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=FALSE)) ORDER BY e.type DESC,e.priority,e.id"
+            "SELECT e.* FROM {entities} e LEFT JOIN {pages} p ON p.page_id=e.id WHERE e.book_id=? AND e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=FALSE)) ORDER BY e.type DESC,e.priority{},e.id", self.0.kind().asc()
         )))
         .bind(book).fetch_all(&mut *db).await?;
         let mut groups = BTreeMap::<u64, Vec<Entity>>::new();
