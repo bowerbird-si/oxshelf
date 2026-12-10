@@ -1167,6 +1167,69 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert_eq!(runs[2]["text"], " after");
     }
 
+    // Empty lists, empty tables/rows, and tables with invalid span geometry
+    // must be skipped or normalized locally with a conversion warning without
+    // wiping unrelated sibling paragraphs.
+    for (label, html, expected_warning, expected_blocks) in [
+        ("empty ul", "<p>Keep me</p><ul></ul>", "Empty HTML list", 1usize),
+        ("empty ol", "<p>Keep me</p><ol></ol>", "Empty HTML list", 1),
+        (
+            "empty task list",
+            "<p>Keep me</p><ul class=\"task-list\"></ul>",
+            "Empty HTML list",
+            1,
+        ),
+        (
+            "empty table",
+            "<p>Keep me</p><table></table>",
+            "Empty HTML table",
+            1,
+        ),
+        (
+            "table with only empty row",
+            "<p>Keep me</p><table><tr></tr></table>",
+            "Empty HTML table",
+            1,
+        ),
+        (
+            "table with empty row and valid row",
+            "<p>Keep me</p><table><tr></tr><tr><td>Cell</td></tr></table>",
+            "Empty HTML table row",
+            2,
+        ),
+        (
+            "clamped rowspan",
+            "<p>Keep me</p><table><tr><td rowspan=\"3\">Cell</td></tr></table>",
+            "table geometry",
+            2,
+        ),
+        (
+            "overlapping spans",
+            "<p>Keep me</p><table><tr><td>A</td><td rowspan=\"2\">B</td></tr><tr><td colspan=\"2\">C</td></tr></table>",
+            "table geometry",
+            1,
+        ),
+        (
+            "too many columns",
+            "<p>Keep me</p><table><tr><td colspan=\"64\">A</td><td>B</td></tr></table>",
+            "table geometry",
+            1,
+        ),
+    ] {
+        let conv = from_html(html);
+        assert!(!conv.lossless, "{label}: {:?}", conv.warnings);
+        assert!(
+            conv.warnings
+                .iter()
+                .any(|w| w.message().contains(expected_warning)),
+            "{label}: {:?}",
+            conv.warnings
+        );
+        let blocks = conv.doc.as_json()["content"].as_array().expect("doc content");
+        assert_eq!(blocks.len(), expected_blocks, "{label}: {}", conv.doc.as_json());
+        assert_eq!(blocks[0]["content"][0]["text"], "Keep me", "{label}");
+    }
+
     // A literal `[` immediately before a Wikilink must preserve the graph
     // reference in BOTH HTML and Markdown projections and roundtrip cleanly.
     let bracket_before_wiki = validate(&root(vec![

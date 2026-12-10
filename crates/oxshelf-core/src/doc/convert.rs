@@ -6,8 +6,8 @@ use super::{
     dom::{DomArena, NodeId, parse_bounded_fragment},
     schema::Doc,
     validate::{
-        MAX_BYTES, MAX_CELLS, MAX_DEPTH, MAX_MERMAID, MAX_NODES, MAX_SCENE, MAX_TEXT_NODE, include, safe_id,
-        safe_language, safe_url, validate,
+        MAX_BYTES, MAX_CELLS, MAX_DEPTH, MAX_MERMAID, MAX_NODES, MAX_SCENE, MAX_TABLE_COLS, MAX_TABLE_ROWS,
+        MAX_TEXT_NODE, include, safe_id, safe_language, safe_url, validate,
     },
 };
 
@@ -1167,6 +1167,10 @@ impl Converter<'_> {
                         let content = self.nonempty(content)?;
                         items.push(self.node(if task { "taskItem" } else { "listItem" }, flags, content)?);
                     }
+                    if items.is_empty() {
+                        self.warn("Empty HTML list cannot be represented");
+                        return Ok(vec![]);
+                    }
                     (
                         if task {
                             "taskList"
@@ -1252,7 +1256,9 @@ impl Converter<'_> {
                             continue;
                         }
                         if self.name(child, "tr") {
-                            rows.push(self.row(child)?);
+                            if let Some(row) = self.row(child)? {
+                                rows.push(row);
+                            }
                         } else if self.name(child, "tbody")
                             || self.name(child, "thead")
                             || self.name(child, "tfoot")
@@ -1263,7 +1269,9 @@ impl Converter<'_> {
                                     continue;
                                 }
                                 if self.name(row, "tr") {
-                                    rows.push(self.row(row)?);
+                                    if let Some(row) = self.row(row)? {
+                                        rows.push(row);
+                                    }
                                 } else {
                                     self.warn("Unsupported child in HTML table group");
                                 }
@@ -1271,6 +1279,13 @@ impl Converter<'_> {
                         } else {
                             self.warn("Unsupported child in HTML table");
                         }
+                    }
+                    if rows.is_empty() {
+                        self.warn("Empty HTML table cannot be represented");
+                        return Ok(vec![]);
+                    }
+                    if !self.sanitize_table_rows(&mut rows) {
+                        return Ok(vec![]);
                     }
                     ("table", rows)
                 }
@@ -1332,7 +1347,68 @@ impl Converter<'_> {
         Ok(vec![self.node(kind, attrs, children)?])
     }
 
-    fn row(&mut self, row: NodeId) -> Bounded<Emitted> {
+    fn sanitize_table_rows(&mut self, rows: &mut [Emitted]) -> bool {
+        if rows.len() > MAX_TABLE_ROWS {
+            self.warn("Unsupported HTML table geometry cannot be represented");
+            return false;
+        }
+        let row_count = rows.len();
+        let mut occupied = [0usize; MAX_TABLE_COLS];
+        for (row_idx, row) in rows.iter_mut().enumerate() {
+            let Some(cells) = row.value.get_mut("content").and_then(Value::as_array_mut) else {
+                self.warn("Unsupported HTML table geometry cannot be represented");
+                return false;
+            };
+            let mut col = 0usize;
+            for cell in cells.iter_mut() {
+                while occupied.get(col).is_some_and(|&until| until > row_idx) {
+                    col += 1;
+                }
+                let width = cell
+                    .get("attrs")
+                    .and_then(|a| a.get("colspan"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as usize;
+                let raw_height = cell
+                    .get("attrs")
+                    .and_then(|a| a.get("rowspan"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as usize;
+                let max_height = row_count - row_idx;
+                let height = if raw_height > max_height {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    if let Some(attrs) = cell.get_mut("attrs").and_then(Value::as_object_mut) {
+                        if max_height <= 1 {
+                            attrs.remove("rowspan");
+                        } else {
+                            attrs.insert("rowspan".into(), json!(max_height));
+                        }
+                        if attrs.is_empty()
+                            && let Some(obj) = cell.as_object_mut()
+                        {
+                            obj.remove("attrs");
+                        }
+                    }
+                    max_height
+                } else {
+                    raw_height
+                };
+                let Some(span) = occupied.get_mut(col..col + width) else {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    return false;
+                };
+                if span.iter().any(|&until| until > row_idx) {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    return false;
+                }
+                span.fill(row_idx + height);
+                col += width;
+            }
+        }
+        true
+    }
+
+    fn row(&mut self, row: NodeId) -> Bounded<Option<Emitted>> {
         self.attrs(row, &[], |_| false);
         let mut cells = Vec::new();
         for &cell in self.arena.children(row) {
@@ -1356,7 +1432,11 @@ impl Converter<'_> {
             let children = self.nonempty(children)?;
             cells.push(self.node(kind, attrs, children)?);
         }
-        self.node("tableRow", Attrs::new(), cells)
+        if cells.is_empty() {
+            self.warn("Empty HTML table row cannot be represented");
+            return Ok(None);
+        }
+        Ok(Some(self.node("tableRow", Attrs::new(), cells)?))
     }
 
     fn integer(&mut self, n: NodeId, attrs: &mut Attrs, key: &str, max: u64) -> Bounded<()> {
