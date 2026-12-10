@@ -16,15 +16,17 @@ use oxshelf_core::{
     api_admin::AdminListing,
     api_tokens::{ApiAuthError, ApiTokenRepo},
     auth::AccountToken,
-    collaboration::Favourites,
+    collaboration::{Favourites, Tag, TagRepo},
     config::OxShelfConfig,
     db::{DbConn, DbKind, DbPool, DbRow, JobLease, PageContent, Sql},
     entities::{ContainerInput, SlugHistory},
     exports::{ExportFormat, ExportFormatter},
     media::{GalleryFilter, ImageService, MediaStorage, PageImageKind},
     models::{EntityKey, EntityType},
+    permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
     repository::Repository,
     revisions::PageInput,
+    roles::RoleInput,
     schema::{self, Baseline, TablePrefix},
     search::{SearchOptions, SearchRunner, SearchScope},
     users::UserInput,
@@ -46,6 +48,7 @@ enum Case {
     AdminFilters,
     Slugs,
     NullOrdering,
+    NavBatches,
 }
 
 impl Namespace {
@@ -71,6 +74,7 @@ impl Namespace {
                 Case::AdminFilters => admin_filters(&first, &prefix).await,
                 Case::Slugs => canonical_slugs(&first, &prefix).await,
                 Case::NullOrdering => null_ordering(&first, &prefix).await,
+                Case::NavBatches => navigable_batches(&first, &prefix).await,
             }
         })
         .catch_unwind()
@@ -1196,6 +1200,191 @@ async fn null_ordering(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
     Ok(())
 }
 
+async fn navigable_batches(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let role = repo
+        .create_role(
+            &admin,
+            &RoleInput {
+                name: "Limited Reader",
+                permissions: &[
+                    Permission::BookshelfViewAll,
+                    Permission::BookViewAll,
+                    Permission::ChapterViewAll,
+                    Permission::PageViewAll,
+                ],
+                ..Default::default()
+            },
+        )
+        .await?;
+    let reader_user = repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name: "Jane Van Placeholder",
+                email: "jane-nav-batch@example.test",
+                password: Some("password123456"),
+                role_ids: &[role.id],
+            },
+        )
+        .await?;
+    let shelf = repo
+        .create_shelf(
+            &admin,
+            &ContainerInput {
+                name: "Core Shelf",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let visible_book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Visible Book",
+                tags: Some(vec![Tag {
+                    name: "public".into(),
+                    value: "v2".into(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let hidden_book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Hidden Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    repo.attach_shelf_book(&admin, shelf.entity.key.id, visible_book.entity.key.id)
+        .await?;
+    repo.attach_shelf_book(&admin, shelf.entity.key.id, hidden_book.entity.key.id)
+        .await?;
+    repo.create_page(
+        &admin,
+        visible_book.entity.key.id,
+        None,
+        &PageInput {
+            name: Some("Published Page"),
+            html: Some("<p>Live</p>"),
+            tags: Some(vec![Tag {
+                name: "ops".into(),
+                value: String::new(),
+            }]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let _draft = repo
+        .create_draft_page(&admin, visible_book.entity.key.id, None)
+        .await?;
+    let hidden_page = repo
+        .create_page(
+            &admin,
+            hidden_book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Hidden Book Page"),
+                html: Some("<p>Secret</p>"),
+                tags: Some(vec![Tag {
+                    name: "secret-tag".into(),
+                    value: "hidden".into(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    PermissionsUpdater::new(&repo)
+        .update_entity_permissions(
+            &admin,
+            hidden_book.entity.key,
+            &[
+                EntityPermissionRule {
+                    role_id: 1,
+                    view: true,
+                    create: true,
+                    update: true,
+                    delete: true,
+                },
+                EntityPermissionRule {
+                    role_id: 0,
+                    view: false,
+                    create: false,
+                    update: false,
+                    delete: false,
+                },
+            ],
+            None,
+        )
+        .await?;
+    // Grant direct view on hidden_page while parent hidden_book remains denied.
+    PermissionsUpdater::new(&repo)
+        .update_entity_permissions(
+            &admin,
+            hidden_page.entity.key,
+            &[EntityPermissionRule {
+                role_id: role.id,
+                view: true,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    let reader = repo.user_context(reader_user.id).await?;
+    let links = repo
+        .visible_shelf_book_links(&reader, &[shelf.entity.key.id, shelf.entity.key.id])
+        .await?;
+    assert_eq!(
+        links.get(&shelf.entity.key.id),
+        Some(&vec![visible_book.entity.key.id]),
+        "visible_shelf_book_links must return deduplicated visible book IDs only"
+    );
+
+    let counts = repo
+        .visible_book_published_page_counts(&reader, &[visible_book.entity.key.id, hidden_book.entity.key.id])
+        .await?;
+    assert_eq!(counts.get(&visible_book.entity.key.id), Some(&1));
+    assert_eq!(counts.get(&hidden_book.entity.key.id), None);
+
+    let tags_repo = TagRepo::new(&repo);
+    let book_tags = tags_repo
+        .for_entities(&reader, EntityType::Book, &[visible_book.entity.key.id])
+        .await?;
+    assert_eq!(
+        book_tags.get(&visible_book.entity.key.id),
+        Some(&vec![Tag {
+            name: "public".into(),
+            value: "v2".into(),
+        }])
+    );
+
+    let nav_tags = tags_repo
+        .list_navigable_with_counts(&reader, "", "", true, true, 0)
+        .await?;
+    assert!(nav_tags.iter().any(|t| t.name == "public" && t.book_count == 1));
+    assert!(nav_tags.iter().any(|t| t.name == "ops" && t.page_count == 1));
+    assert!(
+        !nav_tags.iter().any(|t| t.name == "secret-tag"),
+        "navigable tag counts must exclude pages whose parent book is hidden"
+    );
+
+    let batch = PermissionApplicator::new(&repo, &reader)
+        .check_ownable_user_access_batch(
+            std::slice::from_ref(&visible_book.entity),
+            &[Permission::BookView, Permission::BookUpdate],
+        )
+        .await?;
+    assert_eq!(batch.get(&visible_book.entity.key), Some(&vec![true, false]));
+    Ok(())
+}
+
 macro_rules! engine_tests {
     ($(#[$attr:meta])* $module:ident, $kind:ident) => {
         mod $module {
@@ -1244,6 +1433,10 @@ macro_rules! engine_tests {
             $(#[$attr])*
             #[tokio::test]
             async fn favourites_and_commented_search_paginate_nulls_last() -> TestResult { run(DbKind::$kind, Case::NullOrdering).await }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn navigable_batches_and_counts_match_across_engines() -> TestResult { run(DbKind::$kind, Case::NavBatches).await }
 
         }
     };
