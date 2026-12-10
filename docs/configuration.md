@@ -63,8 +63,9 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 | `DB_USERNAME` | `bookstack` | Database account username for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. |
 | `DB_PASSWORD` | empty | Database account password for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. |
 | `DB_TABLE_PREFIX` | empty | ASCII letters, digits, and `_` only, sized so the longest prefixed foreign-key identifier (`permission_role_permission_id_foreign`) fits within MySQL's 64-byte identifier limit. Invalid values return `ConfigError::Prefix(InvalidPrefix)`. |
-| `DB_SSL_MODE` | `verify_ca` when `DB_SSL_CA`/`MYSQL_ATTR_SSL_CA` is set, else `preferred` | Transport security mode for MySQL, MariaDB, and PostgreSQL: `disabled`, `preferred`, `required`, `verify_ca`, or `verify_identity` (case-insensitive, `-` and `_` accepted). Set `verify_identity` (or `verify_ca`) on remote networks; `preferred` permits plaintext fallback. `disabled` cannot be combined with a CA path. Ignored for `sqlite`. Invalid values return `ConfigError::Invalid("DB_SSL_MODE")`. |
-| `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA` | unset | Path to a PEM CA certificate bundle used to verify the MySQL, MariaDB, or PostgreSQL server certificate (`DB_SSL_CA` takes precedence over BookStack's `MYSQL_ATTR_SSL_CA`). Setting a CA path without `DB_SSL_MODE` defaults TLS mode to `verify_ca`. Ignored for `sqlite`. |
+| `DB_SSL_MODE` | `verify_ca` when `DB_SSL_CA` is set (or `MYSQL_ATTR_SSL_CA` on MySQL/MariaDB), else `preferred` | Transport security mode for MySQL, MariaDB, and PostgreSQL: `disabled`, `preferred`, `required`, `verify_ca`, or `verify_identity` (case-insensitive, `-` and `_` accepted). Set `verify_identity` (or `verify_ca`) on remote networks; `preferred` permits plaintext fallback. `disabled` cannot be combined with a CA path. Ignored for `sqlite`. Invalid values return `ConfigError::Invalid("DB_SSL_MODE")`. |
+| `DB_SSL_CA` | unset | Path to a PEM CA certificate bundle used to verify the MySQL, MariaDB, or PostgreSQL server certificate. Setting `DB_SSL_CA` without `DB_SSL_MODE` defaults TLS mode to `verify_ca`. Ignored for `sqlite`. |
+| `MYSQL_ATTR_SSL_CA` | unset | BookStack alias for `DB_SSL_CA` on MySQL and MariaDB only (`DB_SSL_CA` takes precedence when both are set; ignored for PostgreSQL and SQLite). |
 
 ## Listener, data directory, cache, sessions, and logs
 

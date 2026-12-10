@@ -859,3 +859,78 @@ async fn postgres_verify_only_rejects_changed_client_id_collation() -> Result {
     })
     .await
 }
+
+#[tokio::test]
+async fn sqlite_mixed_case_prefix_migrates_and_cuts_over() -> Result {
+    let from = Site::create(DbKind::Sqlite, "Old_").await?;
+    let to = Site::create(DbKind::Sqlite, "Wiki_").await?;
+    let outcome = AssertUnwindSafe(async {
+        assert_eq!(
+            schema::migrate_db(&from.pool, &from.prefix).await?,
+            schema::Baseline::Installed
+        );
+        assert_eq!(
+            schema::migrate_db(&from.pool, &from.prefix).await?,
+            schema::Baseline::Existing
+        );
+        let parser = parser()?;
+        let copy = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser).await?;
+        assert_eq!(copy["matched"], true, "{copy}");
+        let verified = cutover(Some(from.endpoint()), to.endpoint(), Mode::VerifyOnly, &parser).await?;
+        assert_eq!(verified["matched"], true, "{verified}");
+        assert_eq!(
+            schema::migrate_db(&to.pool, &to.prefix).await?,
+            schema::Baseline::Existing
+        );
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    let c1 = from.clean().await;
+    let c2 = to.clean().await;
+    match outcome {
+        Ok(result) => {
+            c1?;
+            c2?;
+            result
+        }
+        Err(panic) => {
+            let _ = (c1, c2);
+            resume_unwind(panic);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres_allows_standalone_enum_sharing_planned_index_name() -> Result {
+    let site = Site::create(DbKind::Postgres, "wiki_").await?;
+    let outcome = AssertUnwindSafe(async {
+        let enum_name = site.table("users_email_unique");
+        site.execute(format!("CREATE TYPE {enum_name} AS ENUM ('active', 'archived')"))
+            .await?;
+        assert_eq!(
+            schema::migrate_db(&site.pool, &site.prefix).await?,
+            schema::Baseline::Installed
+        );
+        assert_eq!(
+            schema::migrate_db(&site.pool, &site.prefix).await?,
+            schema::Baseline::Existing
+        );
+        assert!(site.exists("users").await?);
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    let clean = site.clean().await;
+    match outcome {
+        Ok(result) => {
+            clean?;
+            result
+        }
+        Err(panic) => {
+            let _ = clean;
+            resume_unwind(panic);
+        }
+    }
+}

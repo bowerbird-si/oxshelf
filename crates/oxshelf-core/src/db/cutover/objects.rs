@@ -14,6 +14,7 @@ struct KeyColumn {
 #[derive(Default)]
 struct Objects {
     names: BTreeSet<String>,
+    types: BTreeSet<String>,
     unique: BTreeMap<(String, String), Vec<KeyColumn>>,
     foreign_keys: BTreeSet<String>,
 }
@@ -28,22 +29,26 @@ impl Objects {
             for line in ddl.lines().map(str::trim) {
                 if let Some(fields) = create_fields(line, "CREATE TABLE ") {
                     table = identifier(fields[0]);
-                    objects.names.insert(relation_name(kind, table));
+                    let name = relation_name(kind, table);
+                    objects.names.insert(name.clone());
+                    objects.types.insert(name);
                 } else if let Some(fields) = create_fields(line, "CREATE UNIQUE INDEX ")
                     .or_else(|| create_fields(line, "CREATE INDEX "))
                 {
                     let name = relation_name(kind, identifier(fields[0]));
                     if line.starts_with("CREATE UNIQUE ") {
                         objects.unique.insert(
-                            (relation_name(kind, identifier(fields[2])), name.clone()),
-                            key_columns(fields[3..].join(" ").as_str())?,
+                            (relation_name(kind, identifier(fields[2])), key_name(kind, &name)),
+                            key_columns(kind, fields[3..].join(" ").as_str())?,
                         );
                     }
                     objects.names.insert(name);
                 } else if let Some(fields) =
                     create_fields(line, "CREATE SEQUENCE ").or_else(|| create_fields(line, "CREATE VIEW "))
                 {
-                    objects.names.insert(relation_name(kind, identifier(fields[0])));
+                    let name = relation_name(kind, identifier(fields[0]));
+                    objects.names.insert(name.clone());
+                    objects.types.insert(name);
                 } else if !line.starts_with("--") {
                     let mut fields = line.split_whitespace();
                     let column = fields.next().unwrap_or("");
@@ -58,10 +63,11 @@ impl Objects {
                         );
                     }
                     if kind == DbKind::Postgres && column_type.is_some_and(postgres_collatable_type) {
-                        let collation = collation_clause(line).unwrap_or_else(|| "DEFAULT".to_owned());
+                        let collation =
+                            postgres_collation_clause(line).unwrap_or_else(|| "default".to_owned());
                         collations.insert(
                             (relation_name(kind, table), normalize_key(column)),
-                            Some(format!("PG_CATALOG.{collation}")),
+                            Some(format!("pg_catalog\0{collation}")),
                         );
                     }
                     if kind.mysql_family()
@@ -92,9 +98,9 @@ impl Objects {
                     }
                     if kind == DbKind::Postgres && line.contains(" AS IDENTITY") {
                         let column = line.split_whitespace().next().unwrap_or("");
-                        objects
-                            .names
-                            .insert(format!("{table}_{}_seq", identifier(column)));
+                        let seq = format!("{table}_{}_seq", identifier(column));
+                        objects.names.insert(seq.clone());
+                        objects.types.insert(seq);
                     }
                     if let Some((before, after)) = line.split_once("PRIMARY KEY") {
                         let name = match kind {
@@ -105,18 +111,20 @@ impl Objects {
                             objects.names.insert(name.clone());
                         }
                         let cols = if before.is_empty() {
-                            key_columns(after)?
+                            key_columns(kind, after)?
                         } else {
-                            vec![key_column(column)]
+                            vec![key_column(kind, column)]
                         };
-                        objects.unique.insert((relation_name(kind, table), name), cols);
+                        objects
+                            .unique
+                            .insert((relation_name(kind, table), key_name(kind, &name)), cols);
                     } else if let Some(rest) = line.strip_prefix("UNIQUE KEY ") {
                         let (key, columns) = rest
                             .split_once(' ')
                             .ok_or_else(|| Error::table("invalid unique key in pinned schema", table))?;
                         objects.unique.insert(
-                            (table.to_owned(), identifier(key).to_owned()),
-                            key_columns(columns)?,
+                            (table.to_owned(), key_name(kind, identifier(key))),
+                            key_columns(kind, columns)?,
                         );
                     }
                 }
@@ -143,7 +151,7 @@ impl Objects {
                         .cloned()
                         .flatten();
                     if let Some(explicit) = column.collation.take() {
-                        column.collation = Some(format!("PG_CATALOG.{explicit}"));
+                        column.collation = Some(format!("pg_catalog\0{explicit}"));
                     } else {
                         column.collation = expected;
                     }
@@ -210,14 +218,22 @@ fn relation_name(kind: DbKind, name: &str) -> String {
     }
 }
 
-fn key_columns(list: &str) -> Result<Vec<KeyColumn>> {
+fn key_name(kind: DbKind, name: &str) -> String {
+    match kind {
+        DbKind::Sqlite if name == "PRIMARY" => "PRIMARY".to_owned(),
+        DbKind::Sqlite | DbKind::Postgres => relation_name(kind, name),
+        DbKind::MySql | DbKind::MariaDb => name.to_owned(),
+    }
+}
+
+fn key_columns(kind: DbKind, list: &str) -> Result<Vec<KeyColumn>> {
     let list = list
         .trim()
         .trim_end_matches([',', ';'])
         .strip_prefix('(')
         .and_then(|list| list.strip_suffix(')'))
         .ok_or_else(|| Error::new("invalid key column list in pinned schema"))?;
-    Ok(list.split(',').map(key_column).collect())
+    Ok(list.split(',').map(|item| key_column(kind, item)).collect())
 }
 
 fn collation_clause(sql: &str) -> Option<String> {
@@ -225,10 +241,19 @@ fn collation_clause(sql: &str) -> Option<String> {
     Some(identifier(rest.split_whitespace().next()?.trim_end_matches([',', ';'])).to_ascii_uppercase())
 }
 
-fn key_column(key: &str) -> KeyColumn {
+fn postgres_collation_clause(sql: &str) -> Option<String> {
+    let (_, rest) = sql.split_once(" COLLATE ")?;
+    Some(identifier(rest.split_whitespace().next()?.trim_end_matches([',', ';'])).to_owned())
+}
+
+fn key_column(kind: DbKind, key: &str) -> KeyColumn {
     KeyColumn {
         name: normalize_key(key.split_once(" COLLATE ").map_or(key, |(column, _)| column)),
-        collation: collation_clause(key),
+        collation: if kind == DbKind::Postgres {
+            postgres_collation_clause(key)
+        } else {
+            collation_clause(key)
+        },
         prefixed: false,
     }
 }
@@ -295,18 +320,42 @@ async fn reject_collisions_inner(
     include_cutover_marker: bool,
 ) -> std::result::Result<(), CheckError> {
     let kind = db.kind();
-    let query = match kind {
-        DbKind::Postgres => {
-            // Triggers are table-local. A trigger on a target table is covered
-            // by the table collision itself, not by the trigger's name.
-            "
-            SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    let objects = Objects::from_schema(kind, prefix, None)?;
+    if kind == DbKind::Postgres {
+        // Triggers are table-local. Standalone types (enums, domains, composite types)
+        // only collide with planned objects that create a pg_type entry (tables, views,
+        // and sequences), not indexes or primary keys.
+        let mut relations = objects.names;
+        let mut types = objects.types;
+        if include_cutover_marker {
+            let marker = relation_name(kind, &format!("{}{}", prefix.as_str(), super::MARKER));
+            relations.insert(marker.clone());
+            types.insert(marker);
+        }
+        let query = "
+            SELECT 'rel', c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname=current_schema()
 
             UNION ALL
-            SELECT t.typname::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
-            WHERE n.nspname=current_schema() AND t.typrelid=0"
+            SELECT 'type', t.typname::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+            WHERE n.nspname=current_schema() AND t.typrelid=0";
+        for row in db.fetch_all(Sql::new(query)).await? {
+            let namespace = row.text(0)?;
+            let name = row.text(1)?;
+            let collides = if namespace == "type" {
+                types.contains(name)
+            } else {
+                relations.contains(name)
+            };
+            if collides {
+                return Err(CheckError::Incompatible(format!(
+                    "target namespace is not empty; required schema object {name} already exists"
+                )));
+            }
         }
+        return Ok(());
+    }
+    let query = match kind {
         // SQLite triggers have their own namespace, independent of relations.
         DbKind::Sqlite => "SELECT name FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index')",
         DbKind::MySql | DbKind::MariaDb => {
@@ -315,8 +364,8 @@ async fn reject_collisions_inner(
             "SELECT CONSTRAINT_NAME FROM information_schema.table_constraints
              WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='FOREIGN KEY'"
         }
+        DbKind::Postgres => unreachable!(),
     };
-    let objects = Objects::from_schema(kind, prefix, None)?;
     let required = if kind.mysql_family() {
         objects.foreign_keys
     } else {
@@ -330,11 +379,7 @@ async fn reject_collisions_inner(
         names
     };
     for row in db.fetch_all(Sql::new(query)).await? {
-        let name = row.text(0)?;
-        let name = match kind {
-            DbKind::Sqlite | DbKind::MySql | DbKind::MariaDb => name.to_ascii_lowercase(),
-            _ => name.to_owned(),
-        };
+        let name = row.text(0)?.to_ascii_lowercase();
         if required.contains(&name) {
             return Err(CheckError::Incompatible(format!(
                 "target namespace is not empty; required schema object {name} already exists"
@@ -366,7 +411,7 @@ async fn verify_unique_keys_inner(
         DbKind::Postgres => {
             "
             SELECT t.relname::text, i.relname::text, pg_get_indexdef(i.oid,k.ordinal,false),
-                   COALESCE(cn.nspname || '.' || c.collname, '')
+                   COALESCE(cn.nspname::text, ''), COALESCE(c.collname::text, '')
             FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
                 JOIN pg_class t ON t.oid=x.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
                 CROSS JOIN LATERAL generate_series(1,x.indnkeyatts) k(ordinal)
@@ -400,7 +445,7 @@ async fn verify_unique_keys_inner(
     };
     let mut actual = BTreeMap::<_, Vec<_>>::new();
     for row in db.fetch_all(Sql::new(index_keys)).await? {
-        let key = (relation_name(kind, row.text(0)?), row.text(1)?.to_owned());
+        let key = (relation_name(kind, row.text(0)?), key_name(kind, row.text(1)?));
         actual.entry(key).or_default().push(KeyColumn {
             name: normalize_key(row.text(2).unwrap_or("")),
             collation: match kind {
@@ -410,8 +455,9 @@ async fn verify_unique_keys_inner(
                     (!name.is_empty()).then(|| name.to_ascii_uppercase())
                 }
                 DbKind::Postgres => {
-                    let name = row.text(3)?;
-                    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+                    let ns = row.text(3)?;
+                    let name = row.text(4)?;
+                    (!name.is_empty()).then(|| format!("{ns}\0{name}"))
                 }
             },
             prefixed: kind.mysql_family() && row.integer(3)? != 0,
