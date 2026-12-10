@@ -3,22 +3,152 @@
         id="ox-cmdk-dialog"
         manual-filter
         wire:ignore.self
-        placeholder="Search pages, books, shelves..."
-        empty-text="No matching pages, books, or shelves."
-        :input-attrs="{ 'name': 'cmd_query', 'autocomplete': 'off', 'data-ox-cmdk-input': '1' }"
-        :menu-attrs="{ 'data-results-count': results_count }"
+        placeholder="Search pages, headings and tags, or run a command..."
+        empty-text="No matching pages, books, or commands."
+        :input-attrs="{ 'name': 'cmd_query', 'autocomplete': 'off', 'spellcheck': 'false', 'data-ox-cmdk-input': '1' }"
+        :menu-attrs="{ 'data-results-count': results_count, 'data-seq': last_seq }"
     >
-        @foreach(item in results)
-            <a wire:key="hit-{{ item.kind }}-{{ item.id }}"
-               id="ox-cmdk-hit-{{ item.kind }}-{{ item.id }}"
-               href="{{ item.url }}"
-               role="menuitem"
-               data-kind="{{ item.kind }}">
-                <span>{{ item.name }}</span>
-                @if(item.subtitle != '')
-                    <span class="ox-sub">{{ item.subtitle }}</span>
-                @endif
-            </a>
-        @endforeach
+        @if(has_query)
+            @if(results_count > 0)
+                <div role="group" aria-labelledby="cmdk-g-results">
+                    <div role="heading" id="cmdk-g-results">Search results</div>
+                    @foreach(item in results)
+                        <a
+                            wire:key="hit-{{ item.kind }}-{{ item.id }}"
+                            id="ox-cmdk-hit-{{ item.kind }}-{{ item.id }}"
+                            href="{{ item.url }}"
+                            role="menuitem"
+                            data-kind="{{ item.kind }}"
+                            @if(can_navigate) wire:navigate @endif
+                        >
+                            @if(item.kind == 'book')
+                                <x-lucide-book />
+                            @elseif(item.kind == 'bookshelf')
+                                <x-lucide-library />
+                            @elseif(item.kind == 'chapter')
+                                <x-lucide-folder />
+                            @else
+                                <x-lucide-file-text />
+                            @endif
+                            <span>{{ item.name }}</span>
+                            @if(item.subtitle != '')
+                                <span class="ox-sub">{{ item.subtitle }}</span>
+                            @endif
+                        </a>
+                    @endforeach
+                </div>
+            @endif
+        @elseif(recent.len() > 0)
+            <div role="group" aria-labelledby="cmdk-g-recent">
+                <div role="heading" id="cmdk-g-recent">Recent pages</div>
+                @foreach(item in recent)
+                    <a
+                        wire:key="recent-{{ item.id }}"
+                        id="ox-cmdk-recent-{{ item.id }}"
+                        href="{{ item.url }}"
+                        role="menuitem"
+                        data-kind="page"
+                        @if(can_navigate) wire:navigate @endif
+                    >
+                        <x-lucide-file-text />
+                        <span>{{ item.name }}</span>
+                        @if(item.subtitle != '')
+                            <span class="ox-sub">{{ item.subtitle }}</span>
+                        @endif
+                    </a>
+                @endforeach
+            </div>
+        @endif
+
+        @if(headings.len() > 0)
+            <div role="group" aria-labelledby="cmdk-g-headings">
+                <div role="heading" id="cmdk-g-headings">Headings on this page</div>
+                @foreach(h in headings)
+                    <button
+                        type="button"
+                        wire:key="heading-{{ h.id }}"
+                        id="ox-cmdk-heading-{{ h.id }}"
+                        role="menuitem"
+                        data-ox="goto"
+                        data-target="{{ h.id }}"
+                    >
+                        <x-lucide-hash />
+                        <span>{{ h.text }}</span>
+                    </button>
+                @endforeach
+            </div>
+        @endif
+
+        @if(tags.len() > 0)
+            <div role="group" aria-labelledby="cmdk-g-tags">
+                <div role="heading" id="cmdk-g-tags">Tags</div>
+                @foreach(tag in tags)
+                    <a
+                        wire:key="tag-{{ tag.key }}"
+                        id="ox-cmdk-tag-{{ tag.key }}"
+                        href="{{ tag.url }}"
+                        role="menuitem"
+                    >
+                        <x-lucide-tag />
+                        <span>{{ tag.label }}</span>
+                        <span class="badge" data-variant="outline">{{ tag.usages }}</span>
+                    </a>
+                @endforeach
+            </div>
+        @endif
+
+        @if(actions.len() > 0)
+            <div role="group" aria-labelledby="cmdk-g-actions">
+                <div role="heading" id="cmdk-g-actions">Actions</div>
+                @foreach(act in actions)
+                    @if(act.href != '')
+                        <a
+                            wire:key="act-{{ act.id }}"
+                            id="ox-cmdk-act-{{ act.id }}"
+                            href="{{ act.href }}"
+                            role="menuitem"
+                            @if(act.navigable) wire:navigate @endif
+                        >
+                            @if(act.id == 'edit')
+                                <x-lucide-pencil />
+                            @elseif(act.id == 'new')
+                                <x-lucide-plus />
+                            @elseif(act.id == 'export-pdf')
+                                <x-lucide-download />
+                            @elseif(act.id == 'settings')
+                                <x-lucide-settings />
+                            @else
+                                <x-lucide-book />
+                            @endif
+                            <span>{{ act.label }}</span>
+                            @if(act.kbd != '')
+                                <kbd class="kbd">{{ act.kbd }}</kbd>
+                            @endif
+                        </a>
+                    @else
+                        <button
+                            type="button"
+                            wire:key="act-{{ act.id }}"
+                            id="ox-cmdk-act-{{ act.id }}"
+                            role="menuitem"
+                            data-ox="{{ act.ox }}"
+                            data-ox-cmdk-close="1"
+                        >
+                            @if(act.id == 'theme')
+                                <x-lucide-moon />
+                            @elseif(act.id == 'wide')
+                                <x-lucide-move-horizontal />
+                            @else
+                                <x-lucide-link />
+                            @endif
+                            <span>{{ act.label }}</span>
+                            @if(act.kbd != '')
+                                <kbd class="kbd">{{ act.kbd }}</kbd>
+                            @endif
+                        </button>
+                    @endif
+                @endforeach
+            </div>
+        @endif
     </x-basecoat::command-dialog>
 </div>

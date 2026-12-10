@@ -570,17 +570,26 @@ async fn preference(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response>
         change,
         Preference::Expansion { .. } | Preference::CodeLanguage { .. }
     );
-    if actor.is_guest() {
+    let is_toggle_dark = matches!(change, Preference::ToggleDark);
+    let wants_json = req
+        .headers
+        .get(crate::web::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("application/json"));
+    let toggled_dark = if actor.is_guest() {
         // Guests have a session preference store, never the shared public user's settings.
         let mut changes = change.settings()?;
-        if matches!(change, Preference::ToggleDark) {
+        let mut next_dark = None;
+        if is_toggle_dark {
             let current = req
                 .ctx
                 .preferences
                 .get("dark-mode-enabled")
                 .and_then(Value::as_bool)
-                .unwrap_or_default();
-            changes.push(("dark-mode-enabled".into(), (!current).to_string()));
+                .unwrap_or_else(|| req.app.config.default_dark_mode());
+            let next = !current;
+            next_dark = Some(next);
+            changes.push(("dark-mode-enabled".into(), next.to_string()));
         }
         if matches!(change, Preference::CodeLanguage { .. }) {
             req.member()?;
@@ -590,11 +599,27 @@ async fn preference(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response>
                 .preferences
                 .insert(key, coerce(&value, "string", Value::Null));
         }
+        next_dark
     } else {
         save_preference(&req.app.repo, actor, change).await?;
-    }
+        if is_toggle_dark && wants_json {
+            let settings = crate::web::SettingsRepo::new(&req.app.repo);
+            Some(
+                settings
+                    .get_user(actor.id(), "dark-mode-enabled")
+                    .await?
+                    .as_bool()
+                    .unwrap_or_else(|| req.app.config.default_dark_mode()),
+            )
+        } else {
+            None
+        }
+    };
     if no_content {
         return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if wants_json && let Some(dark) = toggled_dark {
+        return Ok(Json(json!({ "dark": dark })).into_response());
     }
     Ok(req
         .form

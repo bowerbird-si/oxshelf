@@ -265,8 +265,8 @@ impl Harness {
 
 fn assert_clean_html_invariants(path: &str, html: &str) -> Result<()> {
     assert!(
-        html.contains("/dist/styles.css"),
-        "{path}: missing /dist/styles.css (unstyled HTML stub)"
+        html.contains("/dist/styles.css") || html.contains("/dist/v2.css"),
+        "{path}: missing /dist/styles.css or /dist/v2.css (unstyled HTML stub)"
     );
     assert!(
         !html.contains("--color-book: ;") && !html.contains("--color-primary-light: ;"),
@@ -548,7 +548,10 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
 
         // Verify specific parity assertions on rendered pages:
         let (_, _, home_html) = h.get(ADMIN, "/").await?;
-        assert!(home_html.contains("component=\"shortcuts\""), "shortcuts not enabled on /");
+        assert!(
+            home_html.contains("component=\"shortcuts\"") || home_html.contains("/dist/shell.js"),
+            "shortcuts not enabled on /"
+        );
         assert!(home_html.contains("https://example.test/docs"), "footer link missing on /");
         assert!(home_html.contains("rgba(18,52,86,0.15)"), "derived app-color-light missing on /");
         assert!(home_html.contains("/uploads/images/system/"), "custom app-logo missing on /");

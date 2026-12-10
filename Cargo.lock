@@ -3668,7 +3668,9 @@ version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c7759e8988b5485e1063c5a53bf967ffbbe67654432cccb1b71acf54e26e691"
 dependencies = [
+ "laravel-rust",
  "oxblade 0.5.2",
+ "oxblade-laravel 0.5.2",
  "serde",
 ]
 
@@ -3705,6 +3707,12 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "oxblade-lucide"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79b4067294142bddf4696a434974d2a4ea3c6e8ca189b8893ac34b8d578a15bb"
 
 [[package]]
 name = "oxblade-macros"
@@ -3764,7 +3772,9 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "oxblade-basecoat",
+ "oxblade-icons",
  "oxblade-laravel 0.5.2",
+ "oxblade-lucide",
  "oxshelf-cache",
  "oxshelf-core",
  "oxshelf-lang",
@@ -5353,7 +5363,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

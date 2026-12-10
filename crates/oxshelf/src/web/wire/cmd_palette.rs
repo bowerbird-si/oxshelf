@@ -1,8 +1,11 @@
-//! Permission-checked global command palette search component (`ox-cmd-palette`).
+//! Permission-checked global command palette component (`ox-cmd-palette`).
 
 use super::{WireHost, framework_error};
 use oxshelf_core::{
+    collaboration::TagRepo,
+    entities::ListingSort,
     models::EntityType,
+    permissions::Permission,
     search::{SearchOptions, SearchRunner, SearchScope},
 };
 use oxwire::{Cx, GuardCx};
@@ -31,6 +34,22 @@ async fn content_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
 #[derive(Default, Deserialize, Serialize)]
 struct CmdPalette {
     query: String,
+    #[locked]
+    last_seq: u64,
+    #[locked]
+    page_headings_json: String,
+    #[locked]
+    edit_url: String,
+    #[locked]
+    new_url: String,
+    #[locked]
+    new_label: String,
+    #[locked]
+    export_pdf_url: String,
+    #[locked]
+    is_page: bool,
+    #[locked]
+    can_navigate: bool,
 }
 
 impl oxwire::Hooks for CmdPalette {
@@ -44,23 +63,54 @@ impl oxwire::Hooks for CmdPalette {
 
 #[oxwire::actions]
 impl CmdPalette {
+    async fn mount(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let _ = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        if let Some(shell) = host.v2_shell.as_ref() {
+            self.can_navigate = host.app.uses_v2_shell() && host.app.scripts_filtered();
+            self.is_page = matches!(shell.screen, super::v2::V2Screen::Page(_));
+            self.edit_url = shell.edit_url.clone().unwrap_or_default();
+            self.new_url = shell.new_url.clone().unwrap_or_default();
+            self.new_label = shell.new_label.clone();
+            self.export_pdf_url = shell.export_pdf_url.clone().unwrap_or_default();
+            self.page_headings_json =
+                serde_json::to_string(&shell.page_headings).unwrap_or_else(|_| "[]".to_owned());
+        }
+        Ok(())
+    }
+
     pub fn set_query(&mut self, query: String) {
+        self.last_seq = self.last_seq.saturating_add(1);
+        self.query = query.chars().take(200).collect();
+    }
+
+    pub fn set_query_seq(&mut self, query: String, seq: u64) {
+        if seq <= self.last_seq {
+            return;
+        }
+        self.last_seq = seq;
         self.query = query.chars().take(200).collect();
     }
 
     pub fn clear(&mut self) {
+        self.last_seq = self.last_seq.saturating_add(1);
         self.query.clear();
     }
 
     async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
         let host: WireHost = cx.extract().await?;
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        let repo = &host.app.repo;
         let term = self.query.trim();
+        let needle = term.to_lowercase();
+        let can_navigate = self.can_navigate && host.app.uses_v2_shell() && host.app.scripts_filtered();
+
         let mut results = Vec::new();
+        let mut recent = Vec::new();
         if !term.is_empty() {
             let options = SearchOptions::parse(term, !actor.is_guest());
-            let page = SearchRunner::new(&host.app.repo, actor)
-                .run(&options, SearchScope::All, 1, 12)
+            let page = SearchRunner::new(repo, actor)
+                .run(&options, SearchScope::All, 1, 10)
                 .await
                 .map_err(|err| framework_error(err.into()))?;
             for item in page.results {
@@ -86,11 +136,180 @@ impl CmdPalette {
                     "url": url,
                 }));
             }
+        } else {
+            let latest = repo
+                .visible_entities_page(actor, EntityType::Page, (ListingSort::Updated, true), 6, 0)
+                .await
+                .map_err(|err| framework_error(err.into()))?;
+            for item in latest {
+                if item.draft {
+                    continue;
+                }
+                let book = item.book_slug.as_deref().unwrap_or_default();
+                recent.push(json!({
+                    "id": item.entity.key.id,
+                    "kind": "page",
+                    "name": item.entity.name,
+                    "subtitle": book,
+                    "url": host.app.location(&format!("/books/{book}/page/{}", item.entity.slug)),
+                }));
+            }
         }
+
+        let headings: Vec<Value> = serde_json::from_str::<Vec<Value>>(&self.page_headings_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| {
+                let text = h.get("text").and_then(Value::as_str).unwrap_or_default();
+                let id = h.get("id").and_then(Value::as_str).unwrap_or_default();
+                !id.is_empty() && (needle.is_empty() || text.to_lowercase().contains(&needle))
+            })
+            .take(8)
+            .collect();
+
+        let tag_rows = TagRepo::new(repo)
+            .list_with_counts(actor, term, "", true, true, 0)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let tags: Vec<Value> = tag_rows
+            .into_iter()
+            .take(5)
+            .map(|row| {
+                let label = match row.value.as_deref().filter(|v| !v.is_empty()) {
+                    Some(val) => format!("{}: {}", row.name, val),
+                    None => row.name.clone(),
+                };
+                let filter = match row.value.as_deref().filter(|v| !v.is_empty()) {
+                    Some(val) => format!("[{}={}]", row.name, val),
+                    None => format!("[{}]", row.name),
+                };
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("term", &filter)
+                    .finish();
+                json!({
+                    "key": format!("{}-{}", row.name, row.value.as_deref().unwrap_or("")),
+                    "label": label,
+                    "usages": row.usages,
+                    "url": host.app.location(&format!("/search?{query}")),
+                })
+            })
+            .collect();
+
+        let can_settings = !actor.is_guest()
+            && (actor.has(Permission::SettingsManage)
+                || actor.has(Permission::UsersManage)
+                || actor.has(Permission::UserRolesManage));
+        let mut actions = Vec::new();
+        if !self.edit_url.is_empty() {
+            actions.push(json!({
+                "id": "edit",
+                "label": "Edit this page",
+                "keywords": "write modify edit",
+                "href": self.edit_url,
+                "ox": "",
+                "kbd": "E",
+                "navigable": false,
+            }));
+        }
+        if !self.new_url.is_empty() {
+            let label = if self.new_label.is_empty() {
+                "New page".to_owned()
+            } else {
+                self.new_label.clone()
+            };
+            actions.push(json!({
+                "id": "new",
+                "label": label,
+                "keywords": "create add new",
+                "href": self.new_url,
+                "ox": "",
+                "kbd": "C",
+                "navigable": false,
+            }));
+        }
+        actions.push(json!({
+            "id": "theme",
+            "label": "Toggle dark mode",
+            "keywords": "light dark theme appearance",
+            "href": "",
+            "ox": "theme",
+            "kbd": "D",
+            "navigable": false,
+        }));
+        if self.is_page {
+            actions.push(json!({
+                "id": "wide",
+                "label": "Toggle wide mode",
+                "keywords": "full width table diagram wide",
+                "href": "",
+                "ox": "wide",
+                "kbd": "W",
+                "navigable": false,
+            }));
+            actions.push(json!({
+                "id": "copylink",
+                "label": "Copy page link",
+                "keywords": "copy share link url",
+                "href": "",
+                "ox": "copylink",
+                "kbd": "",
+                "navigable": false,
+            }));
+        }
+        if !self.export_pdf_url.is_empty() && actor.has(Permission::ContentExport) {
+            actions.push(json!({
+                "id": "export-pdf",
+                "label": "Export PDF",
+                "keywords": "download print pdf export",
+                "href": self.export_pdf_url,
+                "ox": "",
+                "kbd": "",
+                "navigable": false,
+            }));
+        }
+        actions.push(json!({
+            "id": "library",
+            "label": "Open Library",
+            "keywords": "books shelves library browse",
+            "href": host.app.location("/books"),
+            "ox": "",
+            "kbd": "",
+            "navigable": can_navigate,
+        }));
+        if can_settings {
+            actions.push(json!({
+                "id": "settings",
+                "label": "Open Settings",
+                "keywords": "admin settings preferences",
+                "href": host.app.location("/settings"),
+                "ox": "",
+                "kbd": "",
+                "navigable": false,
+            }));
+        }
+        let filtered_actions: Vec<Value> = actions
+            .into_iter()
+            .filter(|a| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let label = a.get("label").and_then(Value::as_str).unwrap_or_default();
+                let kw = a.get("keywords").and_then(Value::as_str).unwrap_or_default();
+                label.to_lowercase().contains(&needle) || kw.contains(&needle)
+            })
+            .collect();
+
         Ok(json!({
             "query": self.query,
+            "has_query": !term.is_empty(),
+            "last_seq": self.last_seq,
             "results": results,
             "results_count": results.len(),
+            "recent": recent,
+            "headings": headings,
+            "tags": tags,
+            "actions": filtered_actions,
+            "can_navigate": can_navigate,
         }))
     }
 }

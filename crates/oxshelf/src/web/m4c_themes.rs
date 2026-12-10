@@ -20,6 +20,40 @@ pub(super) struct ActiveTheme {
     pub module_roots: Vec<PathBuf>,
     modules: Vec<ThemeModule>,
     public_roots: Vec<PathBuf>,
+    has_legacy_views: bool,
+}
+
+fn dir_has_blade_overrides(root: &Path, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_file() {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".blade.html") || name == "oxshelf-theme.json")
+            {
+                return true;
+            }
+        } else if file_type.is_dir() {
+            let name = entry.file_name();
+            if name == "public" || name == "lang" || name == "head" || name == "modules" {
+                continue;
+            }
+            if dir_has_blade_overrides(&path, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl ActiveTheme {
@@ -45,13 +79,22 @@ impl ActiveTheme {
             .chain(&module_roots)
             .map(|p| p.join("public"))
             .collect();
+        let has_legacy_views = root
+            .iter()
+            .chain(&module_roots)
+            .any(|dir| dir_has_blade_overrides(dir, 0));
         Ok(Self {
             name: name.map(str::to_owned),
             root,
             module_roots,
             modules,
             public_roots,
+            has_legacy_views,
         })
+    }
+
+    pub fn has_legacy_view_overrides(&self) -> bool {
+        self.has_legacy_views
     }
 
     pub fn lang_roots(&self) -> Vec<PathBuf> {
@@ -270,6 +313,17 @@ pub(super) fn apply_layout(req: &WebRequest<'_>, view: &str, data: &mut Value) {
     }
 }
 
+pub(super) fn scripts_filtered(config: &OxShelfConfig) -> bool {
+    config.get("APP_CONTENT_FILTERING").map_or_else(
+        || {
+            !config
+                .get("ALLOW_CONTENT_SCRIPTS")
+                .is_some_and(|value| matches!(value, "true" | "(true)" | "1"))
+        },
+        |value| value.to_ascii_lowercase().contains('j'),
+    )
+}
+
 pub(super) fn content_security_policy(config: &OxShelfConfig, nonce: &str) -> (String, bool) {
     use oxshelf_core::config::csp_sources;
     let tokens = |key| {
@@ -318,15 +372,7 @@ pub(super) fn content_security_policy(config: &OxShelfConfig, nonce: &str) -> (S
             sources,
         ));
     }
-    let scripts_filtered = config.get("APP_CONTENT_FILTERING").map_or_else(
-        || {
-            !config
-                .get("ALLOW_CONTENT_SCRIPTS")
-                .is_some_and(|value| matches!(value, "true" | "(true)" | "1"))
-        },
-        |value| value.to_ascii_lowercase().contains('j'),
-    );
-    if scripts_filtered {
+    if scripts_filtered(config) {
         rules.push(format!(
             "script-src http: https: 'nonce-{nonce}' 'strict-dynamic'"
         ));

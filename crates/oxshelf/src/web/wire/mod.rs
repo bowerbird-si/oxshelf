@@ -2,7 +2,10 @@
 
 pub(super) mod audit;
 pub(super) mod cmd_palette;
+pub(super) mod library;
 pub(super) mod nav_tree;
+pub(super) mod page_menu;
+pub(super) mod v2;
 
 use super::{
     Body, Bytes, Failure, IntoResponse, Method, Response, Result, StatusCode, WebApp, WebRequest, header,
@@ -17,6 +20,7 @@ use laravel::{
 };
 use laravel_http::session::SessionSeed;
 use oxblade_basecoat::{BasecoatConfig, BasecoatServiceProvider};
+use oxblade_icons::{IconSet, laravel::IconsServiceProvider};
 use oxshelf_core::auth::UserContext;
 use oxshelf_views::RenderRequestContext;
 use oxwire::{BindMode, OxwireConfig, OxwireServiceProvider, RenderRuntime, ReplayExtension};
@@ -48,6 +52,7 @@ pub(super) struct WireHost {
     pub(super) view: RenderRequestContext,
     pub(super) raw_query: String,
     pub(super) screen: Option<(String, String)>,
+    pub(super) v2_shell: Option<v2::V2ShellData>,
 }
 
 impl ReplayExtension for WireHost {}
@@ -202,6 +207,17 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
     let audit_page = app.location(audit::PAGE);
     let slice_a = app.location(SLICE_A);
     let slice_b = app.location(SLICE_B);
+    let v2_paths = vec![
+        app.location("/"),
+        app.location("/home"),
+        app.location("/books"),
+        app.location("/shelves"),
+        app.location("/shelves/{slug}"),
+        app.location("/books/{book}"),
+        app.location("/books/{book}/chapter/{chapter}"),
+        app.location("/books/{book}/page/{page}"),
+        app.location("/pages/recently-updated"),
+    ];
     let app = Application::configure()
         .replace_env(Env::from_iter([
             ("APP_ENV", "production"),
@@ -211,6 +227,16 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
             providers.add(oxblade_laravel::BladeServiceProvider::new(|_| {
                 oxblade_laravel::BladeEngine::new()
             }));
+            providers.add(
+                IconsServiceProvider::new().set(
+                    IconSet::from_static(
+                        oxblade_lucide::NAME,
+                        oxblade_lucide::PREFIX,
+                        oxblade_lucide::ICONS,
+                    )
+                    .class("lucide"),
+                ),
+            );
             providers.add(BasecoatServiceProvider);
             providers.add(
                 OxwireServiceProvider::default()
@@ -257,6 +283,12 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
                     .get(&slice_b, slice_host_b)
                     .middleware(ApplyHostNonce)
                     .middleware(oxwire::CaptureGuardContext);
+                for route in &v2_paths {
+                    routes
+                        .get(route, v2::host)
+                        .middleware(ApplyHostNonce)
+                        .middleware(oxwire::CaptureGuardContext);
+                }
             });
         })
         .try_create()?;
@@ -308,6 +340,8 @@ fn inner_request(app: &WebApp, method: Method, path: &str, query: &str, body: Bo
     // mounted location prefix. External requests are still confined under mount.
     let target = if path.starts_with(BASECOAT_PREFIX) {
         path.to_owned()
+    } else if path == "/" && !app.mount().is_empty() {
+        app.mount().to_owned()
     } else {
         app.location(path)
     };
@@ -328,6 +362,7 @@ pub(super) async fn forward(
     method: Method,
     path: &str,
     screen: Option<(String, String)>,
+    v2_shell: Option<v2::V2ShellData>,
     body: Body,
 ) -> Result<Response> {
     let is_mount = method == Method::GET;
@@ -370,6 +405,7 @@ pub(super) async fn forward(
         view: req.ctx.clone(),
         raw_query: req.raw_query.clone(),
         screen,
+        v2_shell,
     });
 
     let mut response = serve(req.app.clone(), request).await?;
@@ -384,7 +420,7 @@ pub(super) async fn forward(
 
 async fn mount_slice(req: &mut WebRequest<'_>, path: &str) -> Result<Response> {
     let _ = req.actor()?;
-    let response = forward(req, Method::GET, path, None, Body::empty()).await?;
+    let response = forward(req, Method::GET, path, None, None, Body::empty()).await?;
     match response.status() {
         StatusCode::OK => Ok(response),
         status => Err(Failure::Status(status)),
@@ -394,7 +430,7 @@ async fn mount_slice(req: &mut WebRequest<'_>, path: &str) -> Result<Response> {
 pub(super) async fn update(req: &mut WebRequest<'_>) -> Result<Response> {
     let _ = req.actor()?;
     let body = req.wire_body.take().ok_or(Failure::Internal)?;
-    forward(req, Method::POST, UPDATE, None, Body::from(body)).await
+    forward(req, Method::POST, UPDATE, None, None, Body::from(body)).await
 }
 
 pub(super) async fn asset(app: &Arc<WebApp>, method: Method, path: &str, query: &str) -> Response {

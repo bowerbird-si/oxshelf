@@ -79,6 +79,8 @@ laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
 oxblade-laravel = "0.5.1"
 oxblade-basecoat = { workspace = true, features = ["laravel"] }
+oxblade-icons = { version = "0.4", features = ["laravel"] }
+oxblade-lucide = "0.1"
 oxwire.workspace = true
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.1" }

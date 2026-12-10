@@ -324,6 +324,14 @@ impl WebApp {
     fn location(&self, path: &str) -> String {
         format!("{}{path}", self.mount())
     }
+
+    pub(super) fn uses_v2_shell(&self) -> bool {
+        !self.theme.has_legacy_view_overrides()
+    }
+
+    pub(super) fn scripts_filtered(&self) -> bool {
+        m4c_themes::scripts_filtered(&self.config)
+    }
 }
 
 /// Builds the full web router with every endpoint confined to the configured mount.

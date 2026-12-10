@@ -136,9 +136,35 @@ body { margin: 0; font-family: var(--font-sans); font-size: 14px; line-height: 1
 .sidebar > nav [data-tree] [aria-current=page] { box-shadow: inset 2px 0 0 var(--brand); }
 .sidebar > nav [data-tree] [data-draft]::before { content: ''; order: 3; flex: none; width: 6px; height: 6px;
   border-radius: 50%; background: var(--warn); margin-left: auto; margin-right: 2px; }
-.sidebar > nav [data-tree] li > a > span { min-width: 0; flex: 0 1 auto; }
+.sidebar > nav [data-tree] li > a > span { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ox-tree-row { display: flex; align-items: center; gap: 2px; min-width: 0; height: 28px; border-radius: var(--radius-md); padding-inline-end: 6px; }
+.ox-tree-row:hover { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
+.ox-tree-row[aria-current=page] { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); font-weight: 500; box-shadow: inset 2px 0 0 var(--brand); }
+.ox-tree-toggle { display: grid; place-items: center; width: 22px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm);
+  background: transparent; color: var(--muted-foreground); cursor: pointer; flex: none; }
+.ox-tree-toggle:hover { color: var(--foreground); }
+.ox-tree-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: -1px; }
+.ox-tree-toggle .lucide { width: 13px; height: 13px; transition: rotate 0.12s; }
+.ox-tree-toggle[aria-expanded=false] .lucide { rotate: -90deg; }
+.ox-tree-link { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; height: 28px; padding: 0 4px 0 2px;
+  font-size: 13px; color: inherit; border-radius: var(--radius-sm); }
+.ox-tree-link > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ox-tree-link > svg { width: 14px; height: 14px; color: var(--muted-foreground); flex: none; }
+.sidebar > nav [data-tree] li > .ox-tree-leaf { display: flex; align-items: center; gap: 7px; height: 28px; padding: 0 8px 0 26px;
+  font-size: 13px; border-radius: var(--radius-md); min-width: 0; }
+.sidebar > nav [data-tree] li > .ox-tree-leaf:hover { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
+.sidebar > nav [data-tree] li > .ox-tree-leaf[aria-current=page] { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); font-weight: 500; box-shadow: inset 2px 0 0 var(--brand); }
+.sidebar > nav [data-tree] li > .ox-tree-leaf > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar > nav [data-tree] li > .ox-tree-leaf > svg { width: 14px; height: 14px; color: var(--muted-foreground); flex: none; }
 .ox-skel { display: grid; gap: 7px; padding: 7px 8px 7px 27px; }
 .ox-skel .skeleton { height: 12px; }
+.ox-skel-row-a { width: 72%; }
+.ox-skel-row-b { width: 54%; }
+.ox-skel-row-c { width: 64%; }
+.ox-logo-img { width: 22px; height: 22px; border-radius: 6px; object-fit: contain; flex: none; }
+.ox-footer-links { display: flex; flex-wrap: wrap; gap: 8px; padding: 6px 12px; font-size: 11.5px; color: var(--muted-foreground);
+  border-top: 1px solid var(--sidebar-border); }
+.ox-footer-links a:hover { color: var(--foreground); text-decoration: underline; }
 
 .sidebar > nav > footer { flex-direction: row; align-items: center; gap: 8px; padding: 8px 10px;
   border-top: 1px solid var(--sidebar-border); }
@@ -312,7 +338,7 @@ html[data-mode=edit] .ox-handle[data-on] { display: flex; }
 .ox-empty { display: none; }
 html[data-mode=edit] .ox-empty { display: block; }
 .ox-empty:empty::before { content: attr(data-placeholder); color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); pointer-events: none; }
-html[data-mode=edit] html[data-mode=edit] .ox-edithint { display: none; margin-top: 40px; padding-top: 14px; border-top: 1px dashed var(--border); font-size: 12.5px;
+.ox-edithint { display: none; margin-top: 40px; padding-top: 14px; border-top: 1px dashed var(--border); font-size: 12.5px;
   color: var(--muted-foreground); gap: 14px; flex-wrap: wrap; align-items: center; }
 html[data-mode=edit] .ox-edithint { display: flex; }
 .ox-edithint span { display: inline-flex; align-items: center; gap: 5px; }
@@ -413,14 +439,56 @@ html[data-mode=edit] .ox-edithint { display: flex; }
 .ox-card { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--card); display: grid; }
 .ox-card:hover { border-color: var(--input); }
 .ox-cover { position: relative; aspect-ratio: 16 / 8; display: flex; align-items: flex-end; padding: 10px 12px;
-  background: color-mix(in oklab, oklch(0.7 0.13 var(--h)) 15%, var(--muted)); border-bottom: 1px solid var(--border); }
-.ox-cover b { font: 600 26px/1 var(--font-mono); letter-spacing: -0.04em; color: color-mix(in oklab, oklch(0.55 0.16 var(--h)) 65%, var(--foreground)); }
-.ox-cover .badge { position: absolute; top: 10px; right: 10px; background: var(--card); }
+  background: color-mix(in oklab, oklch(0.7 0.13 var(--h, 264)) 15%, var(--muted)); border-bottom: 1px solid var(--border); overflow: hidden; }
+.ox-cover-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ox-cover b { position: relative; z-index: 1; font: 600 26px/1 var(--font-mono); letter-spacing: -0.04em; color: color-mix(in oklab, oklch(0.55 0.16 var(--h, 264)) 65%, var(--foreground)); }
+.ox-cover .badge { position: absolute; top: 10px; right: 10px; z-index: 1; background: var(--card); }
 .ox-cardbody { padding: 10px 12px 12px; display: grid; gap: 6px; }
 .ox-cardbody b { font-weight: 500; font-size: 13.5px; }
 .ox-cardbody p { margin: 0; font-size: 12.5px; color: var(--muted-foreground); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 2.9em; }
 .ox-cardbody footer { white-space: nowrap; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-foreground); }
 .ox-emptyrow { padding: 40px; text-align: center; color: var(--muted-foreground); font-size: 13px; }
+.ox-table .table tr[data-cursor="true"] { outline: 2px solid var(--ring); outline-offset: -2px; }
+.ox-group-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; }
+.ox-group-toggle input { margin: 0; }
+.ox-section { margin-top: 28px; }
+.ox-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 10px; }
+.ox-section-head h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+.ox-section-head a { font-size: 12.5px; color: var(--muted-foreground); }
+.ox-section-head a:hover { color: var(--foreground); }
+.ox-home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; margin-top: 20px; }
+.ox-panel { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); overflow: hidden; }
+.ox-panel > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px;
+  border-bottom: 1px solid var(--border); font-size: 13px; font-weight: 600; }
+.ox-panel > header span { color: var(--muted-foreground); font-weight: 400; font-size: 12px; }
+.ox-panel-list { list-style: none; margin: 0; padding: 4px; display: grid; gap: 1px; }
+.ox-panel-list a { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius-md); font-size: 13px; min-width: 0; }
+.ox-panel-list a:hover { background: var(--muted); }
+.ox-panel-list a > svg { width: 15px; height: 15px; color: var(--muted-foreground); flex: none; }
+.ox-panel-list a > b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ox-panel-list a > .ox-sub { margin-left: auto; color: var(--muted-foreground); font-size: 12px; white-space: nowrap; flex: none; }
+.ox-comments { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--border); }
+.ox-comments h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; }
+.ox-comment { padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 10px; background: var(--card); }
+.ox-comment-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted-foreground); margin-bottom: 6px; }
+.ox-comment-head b { color: var(--foreground); font-weight: 500; }
+.ox-comment-body { font-size: 14px; line-height: 1.55; }
+.ox-prose pre { position: relative; }
+.ox-code-copy { position: absolute; top: 8px; right: 8px; opacity: 0.75; }
+.ox-code-copy:hover, .ox-code-copy:focus-visible { opacity: 1; }
+.ox-menu-form { margin: 0; display: inline-flex; }
+.ox-menu-form > button { border: 0; background: transparent; color: inherit; font: inherit; }
+.ox-archived-comments { margin-top: 14px; }
+.ox-archived-comments > summary { cursor: pointer; font-size: 13px; color: var(--muted-foreground); margin-bottom: 10px; }
+.comment-branch-children { display: flex; flex-direction: column; margin-inline-start: 16px; padding-inline-start: 12px; border-inline-start: 1px solid var(--border); }
+.comment-branch-children:empty { display: none; }
+.ox-avatar-img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; display: block; }
+.ox-avatar-hue-0 { --h: 264; }
+.ox-avatar-hue-1 { --h: 155; }
+.ox-avatar-hue-2 { --h: 30; }
+.ox-avatar-hue-3 { --h: 200; }
+.ox-avatar-hue-4 { --h: 350; }
+.ox-avatar-hue-5 { --h: 110; }
 
 /* 13. Phones (Basecoat's own 768px breakpoint): tree becomes the slide-over
        Basecoat already ships; TOC + backlinks become a bottom sheet. */

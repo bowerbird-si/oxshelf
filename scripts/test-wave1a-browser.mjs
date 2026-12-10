@@ -1,0 +1,373 @@
+// Real headless Chromium CDP verifier for Wave 1A v2 UI Shell across Desktop, Wide Mode, and Phone viewports.
+// Usage: TMPDIR=/tmp CHROMIUM=/path/to/chrome node scripts/test-wave1a-browser.mjs <baseUrl> <cookieName> <cookieValue> <bookSlug> <pageSlug>
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+
+const [baseUrl, cookieName, cookieValue, bookSlug, pageSlug] = process.argv.slice(2);
+assert.ok(
+  baseUrl && cookieName && cookieValue && bookSlug && pageSlug,
+  'usage: test-wave1a-browser.mjs <baseUrl> <cookieName> <cookieValue> <bookSlug> <pageSlug>',
+);
+
+const chromiumPath = process.env.CHROMIUM;
+assert.ok(chromiumPath, 'CHROMIUM env var is required');
+
+const userDataDir = mkdtempSync('/tmp/oxshelf-wave1a-cdp-');
+const chrome = spawn(
+  chromiumPath,
+  [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    'about:blank',
+  ],
+  {
+    env: { ...process.env, TMPDIR: '/tmp' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  },
+);
+
+function waitForWsEndpoint(proc) {
+  return new Promise((resolve, reject) => {
+    let stderr = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for Chromium CDP:\n${stderr}`)), 15000);
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    proc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chromium exited early (${code}):\n${stderr}`));
+    });
+  });
+}
+
+class CdpClient {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+    ws.addEventListener('message', (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.id) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(`CDP ${entry.method}: ${JSON.stringify(msg.error)}`));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      } else if (msg.method) {
+        const fns = this.listeners.get(msg.method) || [];
+        for (const fn of fns) fn(msg.params);
+      }
+    });
+  }
+
+  on(method, fn) {
+    const list = this.listeners.get(method) || [];
+    list.push(fn);
+    this.listeners.set(method, list);
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { method, resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`Page exception: ${JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result?.value;
+  }
+
+  async waitFor(expression, label, timeoutMs = 10000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const value = await this.eval(expression);
+      if (value) return value;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+}
+
+async function run() {
+  const browserWsUrl = await waitForWsEndpoint(chrome);
+  const parsed = new URL(browserWsUrl);
+  const targetsRes = await fetch(`http://${parsed.host}/json/list`);
+  const targets = await targetsRes.json();
+  const pageTarget = targets.find((t) => t.type === 'page') || targets[0];
+  assert.ok(pageTarget?.webSocketDebuggerUrl, 'no page target found');
+
+  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  const cdp = new CdpClient(ws);
+
+  const consoleErrors = [];
+  const exceptions = [];
+  const failedRequests = [];
+
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Network.enable');
+
+  cdp.on('Runtime.exceptionThrown', (params) => {
+    exceptions.push(params.exceptionDetails?.text || JSON.stringify(params));
+  });
+  cdp.on('Runtime.consoleAPICalled', (params) => {
+    if (params.type === 'error') {
+      consoleErrors.push(params.args.map((a) => a.value ?? a.description).join(' '));
+    }
+  });
+  cdp.on('Network.loadingFailed', (params) => {
+    if (!params.canceled) {
+      failedRequests.push(`${params.type}: ${params.errorText}`);
+    }
+  });
+
+  // Desktop viewport (1440x900)
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1440,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+
+  const originUrl = new URL(baseUrl);
+  await cdp.send('Network.setCookie', {
+    name: cookieName,
+    value: cookieValue,
+    domain: originUrl.hostname,
+    path: '/',
+    httpOnly: true,
+    sameSite: 'Lax',
+  });
+
+  // 1. Navigate to /books (Dense Library view)
+  await cdp.send('Page.navigate', { url: `${baseUrl}/books` });
+  try {
+    await cdp.waitFor(`window.Livewire && window.__oxShelfShellReady && document.querySelector('#lib-rows')`, 'Library mounted');
+  } catch (err) {
+    const diag = await cdp.eval(`({
+      href: location.href,
+      title: document.title,
+      livewire: Boolean(window.Livewire),
+      shellReady: Boolean(window.__oxShelfShellReady),
+      hasLibRows: Boolean(document.querySelector('#lib-rows')),
+      bodyPreview: document.body?.innerText?.slice(0, 300),
+    })`);
+    throw new Error(`${err.message}\ndiag=${JSON.stringify(diag)}\nconsole=${JSON.stringify(consoleErrors)}\nexc=${JSON.stringify(exceptions)}\nnet=${JSON.stringify(failedRequests)}`);
+  }
+
+  const libInitial = await cdp.eval(`(() => ({
+    hasHandbook: document.body.innerText.includes('Platform Handbook'),
+    hasSecret: document.body.innerText.includes('Vault Secrets'),
+    hasAskWiki: document.body.innerText.includes('Ask the Wiki'),
+    hasGitSync: document.body.innerText.includes('Git sync'),
+    dark: document.documentElement.classList.contains('dark'),
+    v2Css: Boolean(document.querySelector('link[href*="/dist/v2.css"]')),
+    shellJs: Boolean(document.querySelector('script[src*="/dist/shell.js"]')),
+    manualFilter: document.querySelector('#ox-cmdk-dialog .command')?.getAttribute('data-filter'),
+  }))()`);
+  assert.equal(libInitial.hasHandbook, true, 'Platform Handbook missing on /books');
+  assert.equal(libInitial.hasSecret, false, 'Vault Secrets leaked on /books');
+  assert.equal(libInitial.hasAskWiki, false, 'Ask the Wiki must not exist');
+  assert.equal(libInitial.hasGitSync, false, 'Git sync must not exist');
+  assert.equal(libInitial.dark, false, 'Expected light mode initially');
+  assert.equal(libInitial.v2Css, true, 'v2.css missing');
+  assert.equal(libInitial.shellJs, true, 'shell.js missing');
+  assert.equal(libInitial.manualFilter, 'manual', 'cmd-dialog must use manual-filter');
+
+  // 2. Test Library keyboard shortcuts: 'f' focuses filter, typing inside input does NOT trigger 'd' dark mode!
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', bubbles: true }))`);
+  const focusedFilter = await cdp.eval(`document.activeElement?.id === 'lib-q'`);
+  assert.equal(focusedFilter, true, 'f shortcut did not focus #lib-q');
+  await cdp.eval(`document.getElementById('lib-q').dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true }))`);
+  assert.equal(await cdp.eval(`document.documentElement.classList.contains('dark')`), false, 'd inside input must not toggle dark mode');
+  await cdp.eval(`document.activeElement.blur()`);
+
+  // 3. Test Library view switch ('g' toggles Covers grid -> Table) and Shelf group toggle
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-grid .ox-card'))`, 'Grid view rendered via g shortcut');
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }))`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-table #lib-rows'))`, 'Table view restored via g shortcut');
+
+  // Test Library J/K cursor & X selection + bulk bar + toast
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }))`);
+  assert.equal(await cdp.eval(`Boolean(document.querySelector('#lib-rows tr[data-cursor="true"]'))`), true, 'J shortcut sets row cursor');
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true }))`);
+  await cdp.waitFor(`document.querySelector('#lib-toolbar')?.hasAttribute('data-selected')`, 'X shortcut selected row and showed bulk bar');
+  await cdp.eval(`document.querySelector('#lib-clearsel')?.click()`);
+  await cdp.waitFor(`!document.querySelector('#lib-toolbar')?.hasAttribute('data-selected')`, 'Clear selection hid bulk bar');
+
+  // 4. Test Dark Mode 'd' shortcut -> instant class toggle + persists across full reload!
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true }))`);
+  await cdp.waitFor(`document.documentElement.classList.contains('dark')`, 'dark mode toggled on client');
+  await new Promise((r) => setTimeout(r, 250)); // let PATCH complete
+  await cdp.send('Page.reload', {});
+  await cdp.waitFor(`window.Livewire && window.__oxShelfShellReady`, 'reloaded after dark mode');
+  assert.equal(await cdp.eval(`document.documentElement.classList.contains('dark')`), true, 'dark mode must persist server-side without FOUC');
+  // Toggle back to light mode
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true }))`);
+  await cdp.waitFor(`!document.documentElement.classList.contains('dark')`, 'light mode restored');
+
+  // 5. Test Sidebar lazy tree expand (Shelf -> Book -> Chapter -> Page) + negative ACL
+  await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="shelf"]').click()`);
+  await cdp.waitFor(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="book"]')`, 'book expanded in tree');
+  assert.equal(
+    await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"]').innerText.includes('Vault Secrets')`),
+    false,
+    'Vault Secrets must never appear in tree',
+  );
+  await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="book"]').click()`);
+  await cdp.waitFor(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="chapter"]')`, 'chapter expanded in tree');
+  await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="chapter"]').click()`);
+  await cdp.waitFor(
+    `document.querySelector('[data-ox-component="nav-tree"]').innerText.includes('Zero-downtime migrations')`,
+    'page rendered under expanded chapter',
+  );
+
+  // 6. Test wire:navigate from tree to Page Reading View (no full reload!)
+  await cdp.eval(`window.__wave1aNavMarker = 'kept-across-wire-navigate'`);
+  await cdp.eval(`(() => {
+    const link = [...document.querySelectorAll('[data-ox-component="nav-tree"] a[data-kind="page"]')]
+      .find((a) => a.textContent.includes('Zero-downtime migrations'));
+    if (!link) throw new Error('page link not found');
+    link.click();
+  })()`);
+  await cdp.waitFor(`document.querySelector('#prose') && location.pathname.includes('${pageSlug}')`, 'wire:navigate landed on page');
+  assert.equal(
+    await cdp.eval(`window.__wave1aNavMarker === 'kept-across-wire-navigate'`),
+    true,
+    'Expected SPA wire:navigate without full document reload between v2 pages',
+  );
+
+  // Verify Page Reading View elements: prose, code copy button, TOC headings, live Backlinks (with negative ACL!)
+  const pageState = await cdp.eval(`(() => ({
+    title: document.querySelector('#title')?.textContent?.trim(),
+    hasExpandToc: Boolean(document.querySelector('.ox-rail .ox-toc a[href="#expand"]')),
+    hasBacklink: Boolean(document.querySelector('.ox-rail .ox-backlinks')?.innerText.includes('Release process')),
+    leakedBacklink: Boolean(document.querySelector('.ox-rail .ox-backlinks')?.innerText.includes('Secret Key Rotation')),
+    hasCopyBtn: Boolean(document.querySelector('#prose pre .ox-code-copy')),
+  }))()`);
+  assert.equal(pageState.title, 'Zero-downtime migrations');
+  assert.equal(pageState.hasExpandToc, true, 'TOC missing #expand');
+  assert.equal(pageState.hasBacklink, true, 'Backlinks missing Release process');
+  assert.equal(pageState.leakedBacklink, false, 'Restricted backlink leaked into rail');
+  assert.equal(pageState.hasCopyBtn, true, 'Code copy button missing');
+
+  // 7. Test Page overflow menu (ox-page-menu) Favourite toggle -> dispatches toast into #toaster!
+  await cdp.eval(`document.querySelector('#page-menu-trigger').click()`);
+  await cdp.waitFor(`document.querySelector('#page-menu-popover')?.getAttribute('aria-hidden') === 'false'`, 'page menu opened');
+  await cdp.eval(`document.querySelector('#pm-2').click()`);
+  await cdp.waitFor(`document.querySelector('#toaster')?.innerText.includes('Added to favourites')`, 'favourite toast shown');
+
+  // 8. Test Cmd+K palette keyboard shortcut, server search, focus restoration
+  await cdp.eval(`document.querySelector('.ox-search').focus()`);
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))`);
+  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog')?.open === true`, 'Cmd+K opened dialog');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('#ox-cmdk-dialog input[data-ox-cmdk-input="1"]');
+    input.value = 'Release';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector('#ox-cmdk-dialog [role="menu"]')?.innerText.includes('Release process')`,
+    'Cmd+K returned Release process hit',
+  );
+  await cdp.eval(`document.querySelector('#ox-cmdk-dialog').close()`);
+  await cdp.waitFor(`document.activeElement?.classList.contains('ox-search')`, 'focus restored to palette trigger');
+
+  // 9. Test Wide Mode ('w') + Desktop Right Sheet TOC (#toc-panel becomes .sheet[data-side="right"])
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
+  await cdp.waitFor(`document.documentElement.hasAttribute('data-wide')`, 'Wide mode activated via w');
+  await cdp.eval(`document.querySelector('button[data-ox="toc"][data-show="wide"]').click()`);
+  await cdp.waitFor(`document.querySelector('#toc-panel')?.open === true`, 'TOC sheet opened in wide mode');
+  const wideSheet = await cdp.eval(`({ cls: document.querySelector('#toc-panel').className, side: document.querySelector('#toc-panel').dataset.side })`);
+  assert.equal(wideSheet.cls, 'sheet', 'Wide mode TOC must be a right sheet');
+  assert.equal(wideSheet.side, 'right', 'Wide mode TOC side must be right');
+  await cdp.eval(`document.querySelector('#toc-panel').close()`);
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }))`);
+  assert.equal(await cdp.eval(`document.documentElement.hasAttribute('data-wide')`), false, 'Wide mode disabled');
+
+  // 10. Test Sidebar collapse ('[') + persistence across wire:navigate back to Library & history.back()
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }))`);
+  await cdp.waitFor(`document.querySelector('#sidebar')?.getAttribute('aria-hidden') === 'true'`, 'sidebar collapsed via [');
+  await new Promise((r) => setTimeout(r, 80));
+  await cdp.eval(`history.back()`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'history.back returned to Library');
+  assert.equal(
+    await cdp.eval(`document.querySelector('#sidebar')?.getAttribute('aria-hidden') === 'true'`),
+    true,
+    'non-privileged sidebar collapsed UI state must persist across navigation',
+  );
+  // Restore sidebar open
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }))`);
+  await cdp.waitFor(`document.querySelector('#sidebar')?.getAttribute('aria-hidden') === 'false'`, 'sidebar reopened');
+
+  // 11. Phone viewport (390x844): verify bottom drawer TOC sheet & mobile sidebar slide-over
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  await cdp.send('Page.navigate', { url: `${baseUrl}/books/${bookSlug}/page/${pageSlug}` });
+  await cdp.waitFor(`window.Livewire && window.__oxShelfShellReady && document.querySelector('#prose')`, 'Phone page loaded');
+  await cdp.eval(`document.querySelector('button[data-ox="toc"][data-only="mobile"]').click()`);
+  await cdp.waitFor(`document.querySelector('#toc-panel')?.open === true`, 'Phone TOC drawer opened');
+  const phoneDrawer = await cdp.eval(`({ cls: document.querySelector('#toc-panel').className, side: document.querySelector('#toc-panel').dataset.side })`);
+  assert.equal(phoneDrawer.cls, 'drawer', 'Phone TOC must be a bottom drawer');
+  assert.equal(phoneDrawer.side, 'bottom', 'Phone TOC side must be bottom');
+  // Switch to Backlinks tab inside drawer
+  await cdp.eval(`document.querySelector('#toc-tabs-tab-2').click()`);
+  await cdp.waitFor(`!document.querySelector('#toc-tabs-panel-2').hidden`, 'Backlinks tab panel visible on phone');
+  assert.equal(
+    await cdp.eval(`document.querySelector('#toc-tabs-panel-2').innerText.includes('Release process')`),
+    true,
+    'Phone backlinks tab missing Release process',
+  );
+  await cdp.eval(`document.querySelector('#toc-panel').close()`);
+
+  assert.deepEqual(exceptions, [], `Uncaught exceptions: ${exceptions.join('; ')}`);
+  assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('; ')}`);
+  assert.deepEqual(failedRequests, [], `Failed network requests: ${failedRequests.join('; ')}`);
+  console.log('Wave 1A Chromium 3-viewport (Desktop, Wide, Phone) strict-CSP suite PASSED.');
+  ws.close();
+}
+
+try {
+  await run();
+} finally {
+  chrome.kill('SIGTERM');
+  await new Promise((resolve) => {
+    if (chrome.exitCode !== null) return resolve();
+    chrome.once('exit', resolve);
+    setTimeout(() => { chrome.kill('SIGKILL'); resolve(); }, 1000);
+  });
+  try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
+}

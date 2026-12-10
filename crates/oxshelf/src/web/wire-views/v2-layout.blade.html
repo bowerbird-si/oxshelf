@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}" dir="{{ dir }}" @if(dark) class="dark" @endif>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta name="ox-dark-toggle" content="{{ dark_toggle_url }}">
+    <meta name="ox-shell-policy" content="{{ policy_tag }}" data-navigate-track="reload">
+    <title>{{ full_title }}</title>
+    <link rel="stylesheet" href="{{ v2_css_url }}" data-navigate-track="reload">
+    @if(has_brand_css)
+        <style nonce="{{ csp_nonce }}">{!! brand_css_html !!}</style>
+    @endif
+    {!! custom_head_html !!}
+</head>
+<body>
+    <aside class="sidebar" id="sidebar" data-side="left" aria-hidden="false">
+        <nav aria-label="Wiki navigation">
+            <header>
+                <div class="ox-ws">
+                    @if(app_logo != '')
+                        <img src="{{ app_logo }}" alt="{{ app_name }}" class="ox-logo-img">
+                    @else
+                        <span class="ox-logo"><x-lucide-library /></span>
+                    @endif
+                    <span class="ox-ws-name">{{ app_name }}</span>
+                    @if(show_app_sub)
+                        <span class="ox-ws-sub">OxShelf</span>
+                    @endif
+                    @if(quick_create_url != '')
+                        <a
+                            href="{{ quick_create_url }}"
+                            class="btn"
+                            data-variant="ghost"
+                            data-size="icon-xs"
+                            aria-label="{{ if new_label != '' { new_label } else { 'Create' } }}"
+                            data-tooltip="{{ if new_label != '' { new_label } else { 'Create' } }}"
+                            data-side="bottom"
+                            data-align="end"
+                            data-ox-new-href="1"
+                        ><x-lucide-plus /></a>
+                    @endif
+                </div>
+                <button
+                    type="button"
+                    class="ox-search"
+                    data-ox="palette"
+                    data-keep-mobile-sidebar-open
+                ><x-lucide-search /><span>Search or jump to...</span><kbd class="kbd">⌘K</kbd></button>
+            </header>
+
+            <section class="scrollbar">
+                <div role="group">
+                    <ul>
+                        <li>
+                            <a
+                                href="{{ home_url }}"
+                                @if(active_nav == 'home') aria-current="page" @endif
+                                @if(can_navigate) wire:navigate @endif
+                            ><x-lucide-house /><span>Home</span></a>
+                        </li>
+                        <li>
+                            <a
+                                href="{{ library_url }}"
+                                @if(active_nav == 'library') aria-current="page" @endif
+                                @if(can_navigate) wire:navigate @endif
+                            ><x-lucide-book /><span>Library</span></a>
+                        </li>
+                        <li>
+                            <a
+                                href="{{ recent_url }}"
+                                @if(active_nav == 'recent') aria-current="page" @endif
+                                @if(can_navigate) wire:navigate @endif
+                            ><x-lucide-clock /><span>Recently updated</span></a>
+                        </li>
+                    </ul>
+                </div>
+
+                <oxwire:ox-nav-tree />
+            </section>
+
+            @if(footer_links.len() > 0)
+                <div class="ox-footer-links">
+                    @foreach(link in footer_links)
+                        <a href="{{ link.url }}" rel="noopener">{{ link.label }}</a>
+                    @endforeach
+                </div>
+            @endif
+
+            <footer>
+                <span class="avatar {{ user_hue }}" data-size="sm" data-hue>
+                    @if(user_avatar != '')
+                        <img src="{{ user_avatar }}" alt="{{ user_name }}" class="ox-avatar-img">
+                    @else
+                        <span>{{ user_initials }}</span>
+                    @endif
+                </span>
+                <span class="ox-user">
+                    <b>{{ user_name }}</b>
+                    <span>{{ user_subtitle }}</span>
+                </span>
+                <span class="ox-foot-actions">
+                    <button
+                        type="button"
+                        class="btn ox-theme"
+                        data-variant="ghost"
+                        data-size="icon-sm"
+                        aria-label="Toggle theme"
+                        data-ox="theme"
+                        data-keep-mobile-sidebar-open
+                    ><x-lucide-sun class="lucide-sun" /><x-lucide-moon class="lucide-moon" /></button>
+                    @if(is_guest)
+                        <a
+                            href="{{ login_url }}"
+                            class="btn"
+                            data-variant="ghost"
+                            data-size="icon-sm"
+                            aria-label="Log in"
+                        ><x-lucide-user /></a>
+                    @else
+                        <a
+                            href="{{ settings_url }}"
+                            class="btn"
+                            data-variant="ghost"
+                            data-size="icon-sm"
+                            aria-label="Settings"
+                        ><x-lucide-settings /></a>
+                        <form action="{{ logout_url }}" method="post" class="ox-menu-form">
+                            <input type="hidden" name="_token" value="{{ csrf_token }}">
+                            <button
+                                type="submit"
+                                class="btn"
+                                data-variant="ghost"
+                                data-size="icon-sm"
+                                aria-label="Log out"
+                                data-tooltip="Log out"
+                                data-side="top"
+                            ><x-lucide-log-out /></button>
+                        </form>
+                    @endif
+                </span>
+            </footer>
+        </nav>
+    </aside>
+
+    <main class="ox-main" id="main-content">
+        <header class="ox-top">
+            <button
+                type="button"
+                class="btn"
+                data-variant="ghost"
+                data-size="icon-sm"
+                aria-label="Toggle sidebar"
+                data-ox="sidebar"
+            ><x-lucide-panel-left /></button>
+            <hr aria-orientation="vertical" data-only="desktop">
+            <nav class="breadcrumb" aria-label="Breadcrumb">
+                <ol>
+                    @foreach(crumb in breadcrumbs)
+                        <li @if(crumb.crumb_kind != '') data-crumb="{{ crumb.crumb_kind }}" @endif>
+                            @if(crumb.current)
+                                <span aria-current="page" id="crumb-title">{{ crumb.label }}</span>
+                            @else
+                                <a href="{{ crumb.url }}" @if(can_navigate && crumb.navigable) wire:navigate @endif>{{ crumb.label }}</a>
+                                <span class="ox-crumb-sep">/</span>
+                            @endif
+                        </li>
+                    @endforeach
+                </ol>
+            </nav>
+            <div class="ox-actions">
+                <button
+                    type="button"
+                    class="btn"
+                    data-variant="ghost"
+                    data-size="icon-sm"
+                    aria-label="Search"
+                    data-ox="palette"
+                    data-tooltip="Search  ⌘K"
+                    data-side="bottom"
+                ><x-lucide-search /></button>
+                @if(is_page)
+                    <button
+                        type="button"
+                        class="btn"
+                        data-variant="ghost"
+                        data-size="icon-sm"
+                        aria-label="On this page"
+                        data-ox="toc"
+                        data-show="wide"
+                        data-tooltip="On this page"
+                        data-side="bottom"
+                    ><x-lucide-list /></button>
+                    <button
+                        type="button"
+                        class="btn"
+                        data-variant="ghost"
+                        data-size="icon-sm"
+                        aria-label="On this page"
+                        data-ox="toc"
+                        data-only="mobile"
+                    ><x-lucide-list /></button>
+                    <button
+                        type="button"
+                        class="btn"
+                        data-variant="ghost"
+                        data-size="icon-sm"
+                        aria-label="Wide mode"
+                        aria-pressed="false"
+                        data-ox="wide"
+                        data-only="desktop"
+                        data-tooltip="Wide mode  W"
+                        data-side="bottom"
+                    ><x-lucide-move-horizontal /></button>
+                @endif
+                <button
+                    type="button"
+                    class="btn ox-theme"
+                    data-variant="ghost"
+                    data-size="icon-sm"
+                    aria-label="Toggle theme"
+                    data-ox="theme"
+                    data-only="desktop"
+                    data-tooltip="Theme  D"
+                    data-side="bottom"
+                ><x-lucide-sun class="lucide-sun" /><x-lucide-moon class="lucide-moon" /></button>
+                @if(edit_url != '')
+                    <a
+                        href="{{ edit_url }}"
+                        class="btn"
+                        data-variant="outline"
+                        data-size="sm"
+                        data-only="desktop"
+                        data-ox-edit-href="1"
+                    ><x-lucide-pencil />Edit<kbd class="kbd">E</kbd></a>
+                @elseif(new_url != '')
+                    <a
+                        href="{{ new_url }}"
+                        class="btn"
+                        data-size="sm"
+                        data-ox-new-href="1"
+                    ><x-lucide-plus />{{ new_label }}</a>
+                @endif
+                @if(is_page)
+                    <oxwire:ox-page-menu />
+                @endif
+            </div>
+            @if(is_page)
+                <div class="ox-progress" aria-hidden="true"></div>
+            @endif
+        </header>
+
+        @if(screen_kind == 'library')
+            <oxwire:ox-library />
+        @elseif(screen_kind == 'page')
+            <div class="ox-doc">
+                <article class="ox-article">
+                    <header class="ox-head">
+                        <h1 class="ox-title" id="title">{{ screen.name }}</h1>
+                        <div class="ox-meta">
+                            @if(screen.author_name != '')
+                                <span class="ox-who">
+                                    <span class="avatar {{ screen.author_hue }}" data-size="xs" data-hue>
+                                        @if(screen.author_avatar != '')
+                                            <img src="{{ screen.author_avatar }}" alt="" class="ox-avatar-img">
+                                        @else
+                                            <span>{{ screen.author_initials }}</span>
+                                        @endif
+                                    </span>
+                                    {{ screen.author_name }}
+                                </span>
+                            @endif
+                            <span id="meta-edited">Updated {{ screen.updated_relative }}</span>
+                            @if(screen.tags.len() > 0)
+                                <span class="ox-vr"></span>
+                                @foreach(tag in screen.tags)
+                                    @if(tag.value != '')
+                                        <span class="badge" data-variant="secondary">
+                                            <a href="{{ tag.name_url }}">{{ tag.name }}</a>:
+                                            <a href="{{ tag.url }}">{{ tag.value }}</a>
+                                        </span>
+                                    @else
+                                        <a href="{{ tag.url }}" class="badge" data-variant="secondary">{{ tag.label }}</a>
+                                    @endif
+                                @endforeach
+                            @endif
+                        </div>
+                    </header>
+
+                    <div class="typeset ox-prose" id="prose">{!! page_body_html !!}</div>
+
+                    @if(screen.attachments.len() > 0)
+                        <section class="ox-section" aria-label="Attachments">
+                            <div class="ox-section-head">
+                                <h2>Attachments</h2>
+                            </div>
+                            <ul class="ox-panel-list">
+                                @foreach(att in screen.attachments)
+                                    <li>
+                                        <a href="{{ att.url }}" rel="noopener">
+                                            <x-lucide-download />
+                                            <b>{{ att.name }}</b>
+                                        </a>
+                                    </li>
+                                @endforeach
+                            </ul>
+                        </section>
+                    @endif
+
+                    @if(screen.comments_enabled)
+                        <section class="ox-comments" id="comments" aria-label="Comments">
+                            <h2>Comments ({{ screen.active_comment_count }})</h2>
+                            {!! comments_html !!}
+                            @if(screen.archived_comment_count > 0)
+                                <details class="ox-archived-comments">
+                                    <summary>Archived comments ({{ screen.archived_comment_count }})</summary>
+                                    {!! archived_comments_html !!}
+                                </details>
+                            @endif
+                        </section>
+                    @endif
+                </article>
+
+                <aside class="ox-rail" aria-label="On this page">
+                    @if(screen.headings.len() > 0)
+                        <section>
+                            <h2>On this page</h2>
+                            <ul class="ox-toc">
+                                @foreach(h in screen.headings)
+                                    <li><a href="#{{ h.id }}">{{ h.text }}</a></li>
+                                @endforeach
+                            </ul>
+                        </section>
+                    @endif
+                    <section>
+                        <h2>Backlinks<span class="ox-count">{{ screen.backlinks.len() }}</span></h2>
+                        @if(screen.backlinks.len() == 0)
+                            <p class="ox-muted">No pages link here yet.</p>
+                        @else
+                            <ul class="ox-backlinks">
+                                @foreach(bl in screen.backlinks)
+                                    <li>
+                                        <a href="{{ bl.url }}" @if(can_navigate) wire:navigate @endif>
+                                            <b>{{ bl.name }}</b>
+                                            @if(bl.book_name != '')
+                                                <span>{{ bl.book_name }}</span>
+                                            @endif
+                                        </a>
+                                    </li>
+                                @endforeach
+                            </ul>
+                        @endif
+                        @if(screen.reference_count > 0)
+                            <a href="{{ screen.references_url }}" class="ox-raillink">
+                                <x-lucide-waypoints />View all references ({{ screen.reference_count }})
+                            </a>
+                        @endif
+                    </section>
+                </aside>
+            </div>
+
+            <dialog id="toc-panel" class="drawer" data-side="bottom" data-bc-backdrop-close="true" aria-label="On this page">
+                <article tabindex="-1">
+                    <header><div class="ox-grab"></div></header>
+                    <section>
+                        <div class="tabs" id="toc-tabs">
+                            <nav role="tablist" aria-orientation="horizontal" data-variant="line">
+                                <button type="button" role="tab" id="toc-tabs-tab-1" aria-controls="toc-tabs-panel-1" aria-selected="true" tabindex="0">On this page</button>
+                                <button type="button" role="tab" id="toc-tabs-tab-2" aria-controls="toc-tabs-panel-2" aria-selected="false" tabindex="-1">Backlinks · {{ screen.backlinks.len() }}</button>
+                            </nav>
+                            <div role="tabpanel" id="toc-tabs-panel-1" aria-labelledby="toc-tabs-tab-1" tabindex="-1">
+                                @if(screen.headings.len() == 0)
+                                    <p class="ox-muted">No headings on this page.</p>
+                                @else
+                                    <ul class="ox-toc">
+                                        @foreach(h in screen.headings)
+                                            <li><a href="#{{ h.id }}">{{ h.text }}</a></li>
+                                        @endforeach
+                                    </ul>
+                                @endif
+                            </div>
+                            <div role="tabpanel" id="toc-tabs-panel-2" aria-labelledby="toc-tabs-tab-2" tabindex="-1" hidden>
+                                @if(screen.backlinks.len() == 0)
+                                    <p class="ox-muted">No pages link here yet.</p>
+                                @else
+                                    <ul class="ox-backlinks">
+                                        @foreach(bl in screen.backlinks)
+                                            <li>
+                                                <a href="{{ bl.url }}" @if(can_navigate) wire:navigate @endif>
+                                                    <b>{{ bl.name }}</b>
+                                                    @if(bl.book_name != '')
+                                                        <span>{{ bl.book_name }}</span>
+                                                    @endif
+                                                </a>
+                                            </li>
+                                        @endforeach
+                                    </ul>
+                                @endif
+                            </div>
+                        </div>
+                    </section>
+                </article>
+            </dialog>
+        @elseif(screen_kind == 'home')
+            <div class="ox-page">
+                <div class="ox-pagehead">
+                    <div>
+                        <h1>{{ app_name }}</h1>
+                        <p>Workspace overview</p>
+                    </div>
+                </div>
+                <div class="ox-home-grid">
+                    @if(screen.drafts.len() > 0)
+                        <section class="ox-panel">
+                            <header>My drafts<span>{{ screen.drafts.len() }}</span></header>
+                            <ul class="ox-panel-list">
+                                @foreach(item in screen.drafts)
+                                    <li>
+                                        <a href="{{ item.url }}">
+                                            <x-lucide-file-text />
+                                            <b>{{ item.name }}</b>
+                                            <span class="ox-sub">{{ item.updated_relative }}</span>
+                                        </a>
+                                    </li>
+                                @endforeach
+                            </ul>
+                        </section>
+                    @endif
+
+                    <section class="ox-panel">
+                        <header>Recently Updated Pages<span>{{ screen.recently_updated.len() }}</span></header>
+                        <ul class="ox-panel-list">
+                            @if(screen.recently_updated.len() == 0)
+                                <li class="ox-emptyrow">No pages yet.</li>
+                            @else
+                                @foreach(item in screen.recently_updated)
+                                    <li>
+                                        <a href="{{ item.url }}" @if(can_navigate) wire:navigate @endif>
+                                            <x-lucide-file-text />
+                                            <b>{{ item.name }}</b>
+                                            <span class="ox-sub">{{ item.updated_relative }}</span>
+                                        </a>
+                                    </li>
+                                @endforeach
+                            @endif
+                        </ul>
+                    </section>
+
+                    <section class="ox-panel">
+                        <header>{{ screen.recents_heading }}<span>{{ screen.recents.len() }}</span></header>
+                        <ul class="ox-panel-list">
+                            @if(screen.recents.len() == 0)
+                                <li class="ox-emptyrow">No recent items yet.</li>
+                            @else
+                                @foreach(item in screen.recents)
+                                    <li>
+                                        <a href="{{ item.url }}" @if(can_navigate) wire:navigate @endif>
+                                            <x-lucide-book />
+                                            <b>{{ item.name }}</b>
+                                            <span class="ox-sub">{{ item.updated_relative }}</span>
+                                        </a>
+                                    </li>
+                                @endforeach
+                            @endif
+                        </ul>
+                    </section>
+                </div>
+            </div>
+        @elseif(screen_kind == 'shelf')
+            <div class="ox-page">
+                <div class="ox-pagehead">
+                    <div>
+                        <h1>{{ screen.name }}</h1>
+                        @if(screen.description != '')
+                            <p>{{ screen.description }}</p>
+                        @endif
+                    </div>
+                </div>
+                <div class="ox-meta">
+                    @if(screen.author_name != '')
+                        <span class="ox-who">{{ screen.author_name }}</span>
+                    @endif
+                    <span>Updated {{ screen.updated_relative }}</span>
+                    @if(screen.reference_count > 0)
+                        <span class="ox-vr"></span>
+                        <a href="{{ screen.references_url }}" class="badge" data-variant="outline">
+                            <x-lucide-waypoints />Referenced by {{ screen.reference_count }}
+                        </a>
+                    @endif
+                    @foreach(tag in screen.tags)
+                        @if(tag.value != '')
+                            <span class="badge" data-variant="secondary">
+                                <a href="{{ tag.name_url }}">{{ tag.name }}</a>:
+                                <a href="{{ tag.url }}">{{ tag.value }}</a>
+                            </span>
+                        @else
+                            <a href="{{ tag.url }}" class="badge" data-variant="secondary">{{ tag.label }}</a>
+                        @endif
+                    @endforeach
+                </div>
+                <div class="ox-section">
+                    <div class="ox-section-head">
+                        <h2>Books ({{ screen.books.len() }})</h2>
+                        <div class="button-group" role="group" aria-label="Shelf view">
+                            <a href="{{ screen.table_url }}" class="btn" data-variant="outline" data-size="sm" aria-pressed="{{ if screen.view_mode == 'table' { 'true' } else { 'false' } }}" @if(can_navigate) wire:navigate @endif><x-lucide-rows-3 /></a>
+                            <a href="{{ screen.grid_url }}" class="btn" data-variant="outline" data-size="sm" aria-pressed="{{ if screen.view_mode == 'grid' { 'true' } else { 'false' } }}" @if(can_navigate) wire:navigate @endif><x-lucide-layout-grid /></a>
+                        </div>
+                    </div>
+                    @if(screen.view_mode == 'grid')
+                        <div class="ox-grid">
+                            @foreach(book in screen.books)
+                                <a href="{{ book.url }}" class="ox-card grid-card {{ book.hue }}" @if(can_navigate) wire:navigate @endif>
+                                    <div class="ox-cover">
+                                        @if(book.cover_url != '')
+                                            <img src="{{ book.cover_url }}" alt="" class="ox-cover-img">
+                                        @else
+                                            <b>{{ book.monogram }}</b>
+                                        @endif
+                                    </div>
+                                    <div class="ox-cardbody">
+                                        <b>{{ book.name }}</b>
+                                        <p>{{ book.description }}</p>
+                                        <footer><span>Updated {{ book.updated_relative }}</span></footer>
+                                    </div>
+                                </a>
+                            @endforeach
+                        </div>
+                    @else
+                        <div class="ox-table">
+                            <table class="table">
+                                <thead>
+                                    <tr>
+                                        <th>Book</th>
+                                        <th class="r">Updated</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @if(screen.books.len() == 0)
+                                        <tr><td colspan="2"><div class="ox-emptyrow">No books in this shelf yet.</div></td></tr>
+                                    @else
+                                        @foreach(book in screen.books)
+                                            <tr>
+                                                <td class="ox-titlecell">
+                                                    <a href="{{ book.url }}" class="ox-bk" @if(can_navigate) wire:navigate @endif>
+                                                        <x-lucide-book />
+                                                        <b>{{ book.name }}</b>
+                                                        @if(book.description != '')
+                                                            <span>{{ book.description }}</span>
+                                                        @endif
+                                                    </a>
+                                                </td>
+                                                <td class="r ox-muted ox-num">{{ book.updated_relative }}</td>
+                                            </tr>
+                                        @endforeach
+                                    @endif
+                                </tbody>
+                            </table>
+                        </div>
+                    @endif
+                </div>
+            </div>
+        @elseif(screen_kind == 'book')
+            <div class="ox-page">
+                <div class="ox-pagehead">
+                    <div>
+                        <h1>{{ screen.name }}</h1>
+                        @if(screen.description != '')
+                            <p>{{ screen.description }}</p>
+                        @endif
+                    </div>
+                </div>
+                <div class="ox-meta">
+                    @if(screen.author_name != '')
+                        <span class="ox-who">{{ screen.author_name }}</span>
+                    @endif
+                    <span>Updated {{ screen.updated_relative }}</span>
+                    @if(screen.reference_count > 0)
+                        <span class="ox-vr"></span>
+                        <a href="{{ screen.references_url }}" class="badge" data-variant="outline">
+                            <x-lucide-waypoints />Referenced by {{ screen.reference_count }}
+                        </a>
+                    @endif
+                    @foreach(tag in screen.tags)
+                        @if(tag.value != '')
+                            <span class="badge" data-variant="secondary">
+                                <a href="{{ tag.name_url }}">{{ tag.name }}</a>:
+                                <a href="{{ tag.url }}">{{ tag.value }}</a>
+                            </span>
+                        @else
+                            <a href="{{ tag.url }}" class="badge" data-variant="secondary">{{ tag.label }}</a>
+                        @endif
+                    @endforeach
+                </div>
+                <div class="ox-section">
+                    <div class="ox-section-head">
+                        <h2>Contents</h2>
+                        <div class="ox-actions">
+                            @if(screen.can_create_chapter)
+                                <a href="{{ screen.create_chapter_url }}" class="btn" data-variant="outline" data-size="sm"><x-lucide-folder />New chapter</a>
+                            @endif
+                            @if(screen.can_edit)
+                                <a href="{{ screen.edit_url }}" class="btn" data-variant="ghost" data-size="sm"><x-lucide-pencil />Edit book</a>
+                            @endif
+                        </div>
+                    </div>
+                    <div class="ox-table">
+                        <table class="table">
+                            <thead>
+                                <tr>
+                                    <th>Title</th>
+                                    <th>Type</th>
+                                    <th class="r">Updated</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @if(screen.items.len() == 0)
+                                    <tr><td colspan="3"><div class="ox-emptyrow">This book has no pages yet.</div></td></tr>
+                                @else
+                                    @foreach(item in screen.items)
+                                        <tr>
+                                            <td class="ox-titlecell">
+                                                <a href="{{ item.url }}" class="ox-bk" @if(can_navigate && item.navigable) wire:navigate @endif>
+                                                    @if(item.kind == 'chapter')
+                                                        <x-lucide-folder />
+                                                    @else
+                                                        <x-lucide-file-text />
+                                                    @endif
+                                                    <b>{{ item.name }}</b>
+                                                </a>
+                                            </td>
+                                            <td class="ox-muted">{{ item.kind_label }}</td>
+                                            <td class="r ox-muted ox-num">{{ item.updated_relative }}</td>
+                                        </tr>
+                                    @endforeach
+                                @endif
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        @elseif(screen_kind == 'chapter')
+            <div class="ox-page">
+                <div class="ox-pagehead">
+                    <div>
+                        <h1>{{ screen.name }}</h1>
+                        @if(screen.description != '')
+                            <p>{{ screen.description }}</p>
+                        @endif
+                    </div>
+                </div>
+                <div class="ox-meta">
+                    @if(screen.author_name != '')
+                        <span class="ox-who">{{ screen.author_name }}</span>
+                    @endif
+                    <span>Updated {{ screen.updated_relative }}</span>
+                    @if(screen.reference_count > 0)
+                        <span class="ox-vr"></span>
+                        <a href="{{ screen.references_url }}" class="badge" data-variant="outline">
+                            <x-lucide-waypoints />Referenced by {{ screen.reference_count }}
+                        </a>
+                    @endif
+                    @foreach(tag in screen.tags)
+                        @if(tag.value != '')
+                            <span class="badge" data-variant="secondary">
+                                <a href="{{ tag.name_url }}">{{ tag.name }}</a>:
+                                <a href="{{ tag.url }}">{{ tag.value }}</a>
+                            </span>
+                        @else
+                            <a href="{{ tag.url }}" class="badge" data-variant="secondary">{{ tag.label }}</a>
+                        @endif
+                    @endforeach
+                </div>
+                <div class="ox-section">
+                    <div class="ox-section-head">
+                        <h2>Pages ({{ screen.pages.len() }})</h2>
+                        @if(screen.can_edit)
+                            <a href="{{ screen.edit_url }}" class="btn" data-variant="ghost" data-size="sm"><x-lucide-pencil />Edit chapter</a>
+                        @endif
+                    </div>
+                    <div class="ox-table">
+                        <table class="table">
+                            <thead>
+                                <tr>
+                                    <th>Page</th>
+                                    <th class="r">Updated</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @if(screen.pages.len() == 0)
+                                    <tr><td colspan="2"><div class="ox-emptyrow">No pages in this chapter yet.</div></td></tr>
+                                @else
+                                    @foreach(page in screen.pages)
+                                        <tr>
+                                            <td class="ox-titlecell">
+                                                <a href="{{ page.url }}" class="ox-bk" @if(can_navigate && page.navigable) wire:navigate @endif>
+                                                    <x-lucide-file-text />
+                                                    <b>{{ page.name }}</b>
+                                                </a>
+                                            </td>
+                                            <td class="r ox-muted ox-num">{{ page.updated_relative }}</td>
+                                        </tr>
+                                    @endforeach
+                                @endif
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        @elseif(screen_kind == 'recent')
+            <div class="ox-page">
+                <div class="ox-pagehead">
+                    <div>
+                        <h1>Recently Updated Pages</h1>
+                        <p>Latest edits across visible books</p>
+                    </div>
+                </div>
+                <div class="ox-table ox-section">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Page</th>
+                                <th class="r">Updated</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @if(screen.pages.len() == 0)
+                                <tr><td colspan="2"><div class="ox-emptyrow">No recently updated pages.</div></td></tr>
+                            @else
+                                @foreach(page in screen.pages)
+                                    <tr>
+                                        <td class="ox-titlecell">
+                                            <a href="{{ page.url }}" class="ox-bk" @if(can_navigate) wire:navigate @endif>
+                                                <x-lucide-file-text />
+                                                <b>{{ page.name }}</b>
+                                                @if(page.excerpt != '')
+                                                    <span>{{ page.excerpt }}</span>
+                                                @endif
+                                            </a>
+                                        </td>
+                                        <td class="r ox-muted ox-num">{{ page.updated_relative }}</td>
+                                    </tr>
+                                @endforeach
+                            @endif
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        @endif
+    </main>
+
+    <oxwire:ox-cmd-palette />
+    <div id="toaster" class="toaster" data-align="end"></div>
+    @if(flash_message != '')
+        <div id="ox-flash" hidden data-category="{{ flash_category }}" data-message="{{ flash_message }}"></div>
+    @endif
+
+    @basecoatScripts
+    <script src="{{ shell_js_url }}" nonce="{{ csp_nonce }}" data-navigate-once defer></script>
+</body>
+</html>

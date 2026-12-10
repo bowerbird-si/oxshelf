@@ -1,49 +1,193 @@
-<aside class="ox-wire-tree" data-ox-component="nav-tree">
-    <nav aria-label="Workspace tree">
-        <ul data-tree>
-            @foreach(shelf in shelves)
-                <li wire:key="shelf-{{ shelf.id }}">
-                    <button type="button" wire:click="toggle_shelf({{ shelf.id }})" data-kind="shelf" aria-expanded="{{ if shelf.expanded { 'true' } else { 'false' } }}">
-                        <span>{{ shelf.name }}</span>
-                    </button>
-                    @if(shelf.expanded)
-                        <ul>
-                            @foreach(book in shelf.books)
-                                <li wire:key="shelf-{{ shelf.id }}-book-{{ book.id }}">
-                                    <button type="button" wire:click="toggle_book({{ book.id }})" data-kind="book" aria-expanded="{{ if book.expanded { 'true' } else { 'false' } }}">
-                                        <span>{{ book.name }}</span>
-                                    </button>
-                                    @if(book.expanded)
-                                        <ul>
-                                            @foreach(item in book.children)
+<div role="group" aria-labelledby="tree-label" class="ox-wire-tree" data-ox-component="nav-tree">
+    <h3 id="tree-label">Shelves</h3>
+    <ul data-tree class="book-tree">
+        @foreach(shelf in shelves)
+            <li wire:key="shelf-{{ shelf.id }}">
+                <div class="ox-tree-row" @if(shelf.active) aria-current="page" @endif>
+                    <button
+                        type="button"
+                        class="ox-tree-toggle"
+                        wire:click="toggle_shelf({{ shelf.id }})"
+                        data-kind="shelf"
+                        aria-label="Toggle {{ shelf.name }}"
+                        aria-expanded="{{ if shelf.expanded { 'true' } else { 'false' } }}"
+                    ><x-lucide-chevron-down class="lucide-chevron-down" /></button>
+                    <a
+                        href="{{ shelf.url }}"
+                        class="ox-tree-link"
+                        data-kind="shelf"
+                        @if(can_navigate) wire:navigate @endif
+                    ><span>{{ shelf.name }}</span></a>
+                </div>
+                <div class="ox-skel" wire:loading wire:target="toggle_shelf({{ shelf.id }})">
+                    <div class="skeleton ox-skel-row-a"></div>
+                    <div class="skeleton ox-skel-row-b"></div>
+                </div>
+                @if(shelf.expanded)
+                    <ul>
+                        @foreach(book in shelf.books)
+                            <li wire:key="shelf-{{ shelf.id }}-book-{{ book.id }}">
+                                <div class="ox-tree-row" @if(book.active) aria-current="page" @endif>
+                                    <button
+                                        type="button"
+                                        class="ox-tree-toggle"
+                                        wire:click="toggle_book({{ book.id }})"
+                                        data-kind="book"
+                                        aria-label="Toggle {{ book.name }}"
+                                        aria-expanded="{{ if book.expanded { 'true' } else { 'false' } }}"
+                                    ><x-lucide-chevron-down class="lucide-chevron-down" /></button>
+                                    <a
+                                        href="{{ book.url }}"
+                                        class="ox-tree-link"
+                                        data-kind="book"
+                                        @if(can_navigate) wire:navigate @endif
+                                    ><span>{{ book.name }}</span></a>
+                                </div>
+                                <div class="ox-skel" wire:loading wire:target="toggle_book({{ book.id }})">
+                                    <div class="skeleton ox-skel-row-a"></div>
+                                    <div class="skeleton ox-skel-row-c"></div>
+                                </div>
+                                @if(book.expanded)
+                                    <ul>
+                                        @foreach(item in book.children)
+                                            @if(item.kind == 'chapter')
+                                                <li wire:key="node-chapter-{{ item.id }}">
+                                                    <div class="ox-tree-row" @if(item.active) aria-current="page" @endif>
+                                                        <button
+                                                            type="button"
+                                                            class="ox-tree-toggle"
+                                                            wire:click="toggle_chapter({{ item.id }})"
+                                                            data-kind="chapter"
+                                                            aria-label="Toggle {{ item.name }}"
+                                                            aria-expanded="{{ if item.expanded { 'true' } else { 'false' } }}"
+                                                        ><x-lucide-chevron-down class="lucide-chevron-down" /></button>
+                                                        <a
+                                                            href="{{ item.url }}"
+                                                            class="ox-tree-link"
+                                                            data-kind="chapter"
+                                                            @if(can_navigate) wire:navigate @endif
+                                                        ><span>{{ item.name }}</span></a>
+                                                    </div>
+                                                    <div class="ox-skel" wire:loading wire:target="toggle_chapter({{ item.id }})">
+                                                        <div class="skeleton ox-skel-row-b"></div>
+                                                    </div>
+                                                    @if(item.expanded)
+                                                        <ul>
+                                                            @foreach(page in item.pages)
+                                                                <li wire:key="node-page-{{ page.id }}">
+                                                                    <a
+                                                                        href="{{ page.url }}"
+                                                                        class="ox-tree-leaf"
+                                                                        data-kind="page"
+                                                                        @if(page.draft) data-draft @endif
+                                                                        @if(page.active) aria-current="page" @endif
+                                                                        @if(can_navigate && page.navigable) wire:navigate @endif
+                                                                    ><span>{{ page.name }}</span></a>
+                                                                </li>
+                                                            @endforeach
+                                                        </ul>
+                                                    @endif
+                                                </li>
+                                            @else
                                                 <li wire:key="node-{{ item.kind }}-{{ item.id }}">
-                                                    <a href="{{ item.url }}" data-kind="{{ item.kind }}">{{ item.name }}</a>
+                                                    <a
+                                                        href="{{ item.url }}"
+                                                        class="ox-tree-leaf"
+                                                        data-kind="{{ item.kind }}"
+                                                        @if(item.draft) data-draft @endif
+                                                        @if(item.active) aria-current="page" @endif
+                                                        @if(can_navigate && item.navigable) wire:navigate @endif
+                                                    ><span>{{ item.name }}</span></a>
+                                                </li>
+                                            @endif
+                                        @endforeach
+                                    </ul>
+                                @endif
+                            </li>
+                        @endforeach
+                    </ul>
+                @endif
+            </li>
+        @endforeach
+        @foreach(book in loose_books)
+            <li wire:key="book-{{ book.id }}">
+                <div class="ox-tree-row" @if(book.active) aria-current="page" @endif>
+                    <button
+                        type="button"
+                        class="ox-tree-toggle"
+                        wire:click="toggle_book({{ book.id }})"
+                        data-kind="book"
+                        aria-label="Toggle {{ book.name }}"
+                        aria-expanded="{{ if book.expanded { 'true' } else { 'false' } }}"
+                    ><x-lucide-chevron-down class="lucide-chevron-down" /></button>
+                    <a
+                        href="{{ book.url }}"
+                        class="ox-tree-link"
+                        data-kind="book"
+                        @if(can_navigate) wire:navigate @endif
+                    ><span>{{ book.name }}</span></a>
+                </div>
+                <div class="ox-skel" wire:loading wire:target="toggle_book({{ book.id }})">
+                    <div class="skeleton ox-skel-row-a"></div>
+                    <div class="skeleton ox-skel-row-c"></div>
+                </div>
+                @if(book.expanded)
+                    <ul>
+                        @foreach(item in book.children)
+                            @if(item.kind == 'chapter')
+                                <li wire:key="node-chapter-{{ item.id }}">
+                                    <div class="ox-tree-row" @if(item.active) aria-current="page" @endif>
+                                        <button
+                                            type="button"
+                                            class="ox-tree-toggle"
+                                            wire:click="toggle_chapter({{ item.id }})"
+                                            data-kind="chapter"
+                                            aria-label="Toggle {{ item.name }}"
+                                            aria-expanded="{{ if item.expanded { 'true' } else { 'false' } }}"
+                                        ><x-lucide-chevron-down class="lucide-chevron-down" /></button>
+                                        <a
+                                            href="{{ item.url }}"
+                                            class="ox-tree-link"
+                                            data-kind="chapter"
+                                            @if(can_navigate) wire:navigate @endif
+                                        ><span>{{ item.name }}</span></a>
+                                    </div>
+                                    <div class="ox-skel" wire:loading wire:target="toggle_chapter({{ item.id }})">
+                                        <div class="skeleton ox-skel-row-b"></div>
+                                    </div>
+                                    @if(item.expanded)
+                                        <ul>
+                                            @foreach(page in item.pages)
+                                                <li wire:key="node-page-{{ page.id }}">
+                                                    <a
+                                                        href="{{ page.url }}"
+                                                        class="ox-tree-leaf"
+                                                        data-kind="page"
+                                                        @if(page.draft) data-draft @endif
+                                                        @if(page.active) aria-current="page" @endif
+                                                        @if(can_navigate && page.navigable) wire:navigate @endif
+                                                    ><span>{{ page.name }}</span></a>
                                                 </li>
                                             @endforeach
                                         </ul>
                                     @endif
                                 </li>
-                            @endforeach
-                        </ul>
-                    @endif
-                </li>
-            @endforeach
-            @foreach(book in loose_books)
-                <li wire:key="book-{{ book.id }}">
-                    <button type="button" wire:click="toggle_book({{ book.id }})" data-kind="book" aria-expanded="{{ if book.expanded { 'true' } else { 'false' } }}">
-                        <span>{{ book.name }}</span>
-                    </button>
-                    @if(book.expanded)
-                        <ul>
-                            @foreach(item in book.children)
+                            @else
                                 <li wire:key="node-{{ item.kind }}-{{ item.id }}">
-                                    <a href="{{ item.url }}" data-kind="{{ item.kind }}">{{ item.name }}</a>
+                                    <a
+                                        href="{{ item.url }}"
+                                        class="ox-tree-leaf"
+                                        data-kind="{{ item.kind }}"
+                                        @if(item.draft) data-draft @endif
+                                        @if(item.active) aria-current="page" @endif
+                                        @if(can_navigate && item.navigable) wire:navigate @endif
+                                    ><span>{{ item.name }}</span></a>
                                 </li>
-                            @endforeach
-                        </ul>
-                    @endif
-                </li>
-            @endforeach
-        </ul>
-    </nav>
-</aside>
+                            @endif
+                        @endforeach
+                    </ul>
+                @endif
+            </li>
+        @endforeach
+    </ul>
+</div>

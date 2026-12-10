@@ -208,6 +208,7 @@ pub(crate) async fn mount(req: &mut WebRequest<'_>) -> Result<Response> {
         Method::GET,
         PAGE,
         Some((before.to_owned(), after.to_owned())),
+        None,
         Body::empty(),
     )
     .await?;

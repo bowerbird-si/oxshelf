@@ -263,6 +263,11 @@ try {
   await run();
   console.log('PASS wave0-browser-csp-navigate');
 } finally {
-  chrome.kill('SIGKILL');
-  rmSync(userDataDir, { recursive: true, force: true });
+  chrome.kill('SIGTERM');
+  await new Promise((resolve) => {
+    if (chrome.exitCode !== null) return resolve();
+    chrome.once('exit', resolve);
+    setTimeout(() => { chrome.kill('SIGKILL'); resolve(); }, 1000);
+  });
+  try { rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
 }

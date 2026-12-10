@@ -742,6 +742,9 @@ async fn home_blocks(req: &WebRequest<'_>, is_default: bool) -> Result<Value> {
 }
 
 async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
+    if req.app.uses_v2_shell() {
+        return home_v2(req).await;
+    }
     match req.ctx.settings.get("app-homepage-type").and_then(Value::as_str) {
         Some("books") => index(req, Book, true).await,
         Some("bookshelves") => index(req, Shelf, true).await,
@@ -772,7 +775,7 @@ async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
     }
 }
 
-async fn index(req: &WebRequest<'_>, kind: EntityType, home: bool) -> Result<Response> {
+async fn index(req: &mut WebRequest<'_>, kind: EntityType, home: bool) -> Result<Response> {
     let ty = bucket(kind);
     let preference_type = if kind == Shelf { "bookshelves" } else { ty };
     let list_view = req
@@ -784,7 +787,24 @@ async fn index(req: &WebRequest<'_>, kind: EntityType, home: bool) -> Result<Res
                 .get(&format!("{preference_type}_view_type"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or("list");
+        .unwrap_or("list")
+        .to_owned();
+    if req.app.uses_v2_shell() {
+        let initial_tab = if kind == Shelf { "shelves" } else { "books" };
+        let initial_view = if req.query.get("view") == Some("grid") {
+            "grid"
+        } else {
+            "table"
+        };
+        let path = if home {
+            "/"
+        } else if kind == Shelf {
+            "/shelves"
+        } else {
+            "/books"
+        };
+        return render_v2_library(req, path, home, initial_tab, initial_view).await;
+    }
     let (values, pager) = listed(req, kind).await?;
     let view_blocks = if home {
         home_blocks(req, false).await?
@@ -1194,6 +1214,9 @@ async fn show_container(
     }
     if action.is_empty() && req.method == Method::GET {
         SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
+    }
+    if action.is_empty() && req.app.uses_v2_shell() {
+        return render_v2_container(req, kind, row, parent, &path, &data).await;
     }
     req.render(
         &format!("{prefix}.{}", action.first().copied().unwrap_or("show")),
@@ -1750,6 +1773,9 @@ async fn published(
             if req.method == Method::GET {
                 SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
             }
+            if req.app.uses_v2_shell() {
+                return render_v2_page(req, &location, &page, book, false, data, comment_tree).await;
+            }
             let mut view = json!({"page":data, "book":book_view, "page_title":row.name,
                 "comment_tree":comment_tree,
                 "watch_options":data["watch_options"],
@@ -2050,6 +2076,9 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
         ["pages", "recently-updated"] if get(req) => {
             let (entities, pager) = listed(req, PageKind).await?;
+            if req.app.uses_v2_shell() {
+                return render_v2_recently_updated(req, entities).await;
+            }
             req.render(
                 "common.detailed-listing-paginated",
                 json!({
@@ -2187,4 +2216,741 @@ async fn selector(req: &WebRequest<'_>) -> Result<Response> {
         }
     }
     req.render("entities.list", json!({"entities":entities}))
+}
+
+fn v2_tag_badges(req: &WebRequest<'_>, raw_tags: Option<&Value>) -> Vec<Value> {
+    let tag_search = |filter: &str| {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("term", filter)
+            .finish()
+            .replace('*', "%2A");
+        req.app.location(&format!("/search?{query}"))
+    };
+    raw_tags
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let val = item.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                    let name_url = tag_search(&format!("[{name}]"));
+                    if val.is_empty() {
+                        Some(json!({
+                            "name": name,
+                            "value": "",
+                            "label": name,
+                            "name_url": name_url,
+                            "url": name_url,
+                        }))
+                    } else {
+                        Some(json!({
+                            "name": name,
+                            "value": val,
+                            "label": format!("{name}: {val}"),
+                            "name_url": name_url,
+                            "url": tag_search(&format!("[{name}={val}]")),
+                        }))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn v2_author_info(req: &WebRequest<'_>, row: &Entity) -> Result<(String, String, String, String)> {
+    let uid = row.updated_by.or(row.created_by).or(row.owned_by).unwrap_or(0);
+    if uid == 0 {
+        return Ok((
+            String::new(),
+            "U".to_owned(),
+            super::wire::v2::hue_class(0).to_owned(),
+            String::new(),
+        ));
+    }
+    let profile = req.app.repo.user_profiles_by_ids(&[uid]).await?.remove(&uid);
+    let (name, avatar) = profile.map_or_else(
+        || (String::new(), String::new()),
+        |info| {
+            let avatar = info
+                .avatar_path
+                .as_deref()
+                .filter(|p| !p.is_empty() && *p != "/user_avatar.png")
+                .map(|p| req.app.location(p))
+                .unwrap_or_default();
+            (info.name, avatar)
+        },
+    );
+    let initials = super::wire::v2::initials(&name);
+    let hue = super::wire::v2::hue_class(u64::from(uid)).to_owned();
+    Ok((name, initials, hue, avatar))
+}
+
+async fn v2_book_parent_shelf(req: &WebRequest<'_>, book_id: u64) -> Result<Option<(u64, String, String)>> {
+    let shelves = ViewBlockContent::new(&req.app.repo, req.actor()?)
+        .book_shelves(book_id)
+        .await?;
+    let chosen = req
+        .session
+        .context_bookshelf_id
+        .and_then(|cid| shelves.iter().find(|s| s.entity.key.id == cid))
+        .or_else(|| shelves.first());
+    Ok(chosen.map(|s| {
+        (
+            s.entity.key.id,
+            s.entity.name.clone(),
+            req.app.location(&format!("/shelves/{}", part(&s.entity.slug))),
+        )
+    }))
+}
+
+fn v2_relative_time(row: &Entity, now: &jiff::ZonedDateTime, locale: &str) -> String {
+    row.updated_at
+        .or(row.created_at)
+        .and_then(|time| relative_activity_time(time, now, locale))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "recently".to_owned())
+}
+
+async fn home_v2(req: &mut WebRequest<'_>) -> Result<Response> {
+    match req.ctx.settings.get("app-homepage-type").and_then(Value::as_str) {
+        Some("books") => index(req, Book, true).await,
+        Some("bookshelves") => index(req, Shelf, true).await,
+        Some("page") => {
+            let id = req
+                .ctx
+                .settings
+                .get("app-homepage")
+                .and_then(|value| {
+                    value
+                        .as_u64()
+                        .or_else(|| value.as_str()?.split(':').next()?.parse().ok())
+                })
+                .ok_or_else(missing)?;
+            let page = req
+                .app
+                .repo
+                .visible_page(req.actor()?, id)
+                .await?
+                .filter(|page| !page.draft)
+                .ok_or_else(missing)?;
+            let book_id = page.entity.book_id.ok_or_else(missing)?;
+            let book = req
+                .app
+                .repo
+                .visible_book(req.actor()?, book_id)
+                .await?
+                .ok_or_else(missing)?
+                .entity;
+            let data = rendered_page_data(req, &page).await?;
+            let comment_tree = super::m2::collaboration::page_comments(req, page.entity.key.id).await?;
+            render_v2_page(req, "/", &page, &book, true, data, comment_tree).await
+        }
+        _ => {
+            let actor = req.actor()?;
+            let repo = &req.app.repo;
+            let now = jiff::ZonedDateTime::now();
+            let content = ViewBlockContent::new(repo, actor);
+            let drafts_rows = content.recent_drafts().await?;
+            let updated_rows = repo
+                .visible_entities_page(actor, PageKind, (ListingSort::Updated, true), 8, 0)
+                .await?;
+            let (recents_heading, recents_rows) = if actor.is_guest() {
+                (
+                    "Recent books",
+                    repo.visible_entities_page(actor, Book, (ListingSort::Created, true), 8, 0)
+                        .await?,
+                )
+            } else {
+                ("Recently viewed", content.recently_viewed(None, 8).await?)
+            };
+            let map_item = |row: &EntityMeta| {
+                let book_slug = row.book_slug.as_deref().unwrap_or_default();
+                json!({
+                    "id": row.entity.key.id,
+                    "name": row.entity.name,
+                    "url": req.app.location(&url(&row.entity, book_slug, row.draft)),
+                    "updated_relative": v2_relative_time(&row.entity, &now, &req.ctx.locale),
+                })
+            };
+            let drafts: Vec<Value> = drafts_rows.iter().map(&map_item).collect();
+            let recently_updated: Vec<Value> =
+                updated_rows.iter().filter(|r| !r.draft).map(&map_item).collect();
+            let recents: Vec<Value> = recents_rows.iter().map(&map_item).collect();
+            let can_create_book =
+                actor.has(Permission::BookCreateAll) || actor.has(Permission::BookCreateOwn);
+            let shell = super::wire::v2::V2ShellData {
+                page_title: String::new(),
+                active_nav: "home",
+                active_shelf_id: None,
+                active_book_id: None,
+                active_chapter_id: None,
+                active_page_id: None,
+                breadcrumbs: vec![json!({
+                    "label": "Home",
+                    "url": req.app.location("/"),
+                    "crumb_kind": "",
+                    "current": true,
+                    "navigable": true,
+                })],
+                new_url: can_create_book.then(|| req.app.location("/create-book")),
+                new_label: "New book".to_owned(),
+                edit_url: None,
+                page_headings: Vec::new(),
+                export_pdf_url: None,
+                page_id: None,
+                page_base_path: None,
+                screen: super::wire::v2::V2Screen::Home(json!({
+                    "drafts": drafts,
+                    "recently_updated": recently_updated,
+                    "recents_heading": recents_heading,
+                    "recents": recents,
+                })),
+            };
+            super::wire::v2::render_v2(req, "/", shell).await
+        }
+    }
+}
+
+async fn render_v2_library(
+    req: &mut WebRequest<'_>,
+    path: &str,
+    home: bool,
+    initial_tab: &str,
+    initial_view: &str,
+) -> Result<Response> {
+    let actor = req.actor()?;
+    let is_shelves = initial_tab == "shelves";
+    let can_create = if is_shelves {
+        actor.has(Permission::BookshelfCreateAll) || actor.has(Permission::BookshelfCreateOwn)
+    } else {
+        actor.has(Permission::BookCreateAll) || actor.has(Permission::BookCreateOwn)
+    };
+    let (new_url, new_label) = if can_create {
+        if is_shelves {
+            (Some(req.app.location("/create-shelf")), "New shelf".to_owned())
+        } else {
+            (Some(req.app.location("/create-book")), "New book".to_owned())
+        }
+    } else {
+        (None, String::new())
+    };
+    let page_title = if home {
+        String::new()
+    } else if is_shelves {
+        "Shelves".to_owned()
+    } else {
+        "Books".to_owned()
+    };
+    let shell = super::wire::v2::V2ShellData {
+        page_title,
+        active_nav: if home { "home" } else { "library" },
+        active_shelf_id: None,
+        active_book_id: None,
+        active_chapter_id: None,
+        active_page_id: None,
+        breadcrumbs: vec![
+            json!({
+                "label": "Library",
+                "url": req.app.location("/books"),
+                "crumb_kind": "",
+                "current": false,
+                "navigable": true,
+            }),
+            json!({
+                "label": if is_shelves { "Shelves" } else { "Books" },
+                "url": req.app.location(path),
+                "crumb_kind": "",
+                "current": true,
+                "navigable": true,
+            }),
+        ],
+        new_url,
+        new_label,
+        edit_url: None,
+        page_headings: Vec::new(),
+        export_pdf_url: None,
+        page_id: None,
+        page_base_path: None,
+        screen: super::wire::v2::V2Screen::Library {
+            initial_tab: initial_tab.to_owned(),
+            initial_view: initial_view.to_owned(),
+        },
+    };
+    super::wire::v2::render_v2(req, path, shell).await
+}
+
+async fn render_v2_container(
+    req: &mut WebRequest<'_>,
+    kind: EntityType,
+    row: &Entity,
+    parent: Option<&Entity>,
+    path: &str,
+    data: &Value,
+) -> Result<Response> {
+    let now = jiff::ZonedDateTime::now();
+    let (author_name, _, _, _) = v2_author_info(req, row).await?;
+    let updated_relative = v2_relative_time(row, &now, &req.ctx.locale);
+    let reference_count = ReferenceStore::new(&req.app.repo)
+        .incoming_count(req.actor()?, row.key)
+        .await?
+        .max(0);
+    let references_url = req.app.location(&format!("{path}/references"));
+    match kind {
+        Shelf => {
+            let shelf = &data["shelf"];
+            let view_mode = if data["view"].as_str() == Some("grid") {
+                "grid"
+            } else {
+                "table"
+            };
+            let books: Vec<Value> = data["sorted_visible_shelf_books"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|b| {
+                            let id = b["id"].as_u64().unwrap_or(0);
+                            let name = b["name"].as_str().unwrap_or_default();
+                            let cover_url = b["cover_url"]
+                                .as_str()
+                                .filter(|p| !p.is_empty())
+                                .map(|p| req.app.location(p))
+                                .unwrap_or_default();
+                            let rel = b["updated_at_relative"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("recently");
+                            json!({
+                                "id": id,
+                                "name": name,
+                                "monogram": super::wire::v2::initials(name),
+                                "description": b["excerpt"].as_str().unwrap_or_default(),
+                                "url": req.app.location(b["url"].as_str().unwrap_or_default()),
+                                "cover_url": cover_url,
+                                "hue": super::wire::v2::hue_class(id),
+                                "updated_relative": rel,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let can_create_book = access(req, row, Permission::BookCreate).await?
+                && access(req, row, Permission::Update).await?;
+            let shell = super::wire::v2::V2ShellData {
+                page_title: row.name.clone(),
+                active_nav: "library",
+                active_shelf_id: Some(row.key.id),
+                active_book_id: None,
+                active_chapter_id: None,
+                active_page_id: None,
+                breadcrumbs: vec![
+                    json!({ "label": "Library", "url": req.app.location("/books"), "crumb_kind": "", "current": false, "navigable": true }),
+                    json!({ "label": "Shelves", "url": req.app.location("/shelves"), "crumb_kind": "", "current": false, "navigable": true }),
+                    json!({ "label": row.name, "url": req.app.location(path), "crumb_kind": "shelf", "current": true, "navigable": true }),
+                ],
+                new_url: can_create_book.then(|| req.app.location(&format!("{path}/create-book"))),
+                new_label: "New book".to_owned(),
+                edit_url: None,
+                page_headings: Vec::new(),
+                export_pdf_url: None,
+                page_id: None,
+                page_base_path: None,
+                screen: super::wire::v2::V2Screen::Shelf(json!({
+                    "name": row.name,
+                    "description": shelf["description"].as_str().unwrap_or_default(),
+                    "author_name": author_name,
+                    "updated_relative": updated_relative,
+                    "tags": v2_tag_badges(req, shelf.get("tags")),
+                    "reference_count": reference_count,
+                    "references_url": references_url,
+                    "view_mode": view_mode,
+                    "table_url": req.app.location(&format!("{path}?view=list")),
+                    "grid_url": req.app.location(&format!("{path}?view=grid")),
+                    "books": books,
+                })),
+            };
+            super::wire::v2::render_v2(req, path, shell).await
+        }
+        Book => {
+            let book = &data["book"];
+            let parent_shelf = v2_book_parent_shelf(req, row.key.id).await?;
+            let mut breadcrumbs = vec![json!({
+                "label": "Library",
+                "url": req.app.location("/books"),
+                "crumb_kind": "",
+                "current": false,
+                "navigable": true,
+            })];
+            if let Some((_, ref sname, ref surl)) = parent_shelf {
+                breadcrumbs.push(json!({
+                    "label": sname,
+                    "url": surl,
+                    "crumb_kind": "shelf",
+                    "current": false,
+                    "navigable": true,
+                }));
+            }
+            breadcrumbs.push(json!({
+                "label": row.name,
+                "url": req.app.location(path),
+                "crumb_kind": "book",
+                "current": true,
+                "navigable": true,
+            }));
+            let items: Vec<Value> = data["book_children"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|item| {
+                            let kind_str = item["type"].as_str().unwrap_or("page");
+                            let draft = item["draft"].as_bool().unwrap_or(false);
+                            let rel = item["updated_at_relative"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("recently");
+                            json!({
+                                "kind": kind_str,
+                                "kind_label": if kind_str == "chapter" { "Chapter" } else if draft { "Draft" } else { "Page" },
+                                "name": item["name"].as_str().unwrap_or_default(),
+                                "url": req.app.location(item["url"].as_str().unwrap_or_default()),
+                                "navigable": !draft,
+                                "updated_relative": rel,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let can_create_page = access(req, row, Permission::PageCreate).await?;
+            let can_create_chapter = access(req, row, Permission::ChapterCreate).await?;
+            let can_edit = access(req, row, Permission::BookUpdate).await?;
+            let shell = super::wire::v2::V2ShellData {
+                page_title: row.name.clone(),
+                active_nav: "",
+                active_shelf_id: parent_shelf.as_ref().map(|(id, _, _)| *id),
+                active_book_id: Some(row.key.id),
+                active_chapter_id: None,
+                active_page_id: None,
+                breadcrumbs,
+                new_url: can_create_page.then(|| req.app.location(&format!("{path}/create-page"))),
+                new_label: "New page".to_owned(),
+                edit_url: None,
+                page_headings: Vec::new(),
+                export_pdf_url: Some(req.app.location(&format!("{path}/export/pdf"))),
+                page_id: None,
+                page_base_path: None,
+                screen: super::wire::v2::V2Screen::Book(json!({
+                    "name": row.name,
+                    "description": book["description"].as_str().unwrap_or_default(),
+                    "author_name": author_name,
+                    "updated_relative": updated_relative,
+                    "tags": v2_tag_badges(req, book.get("tags")),
+                    "reference_count": reference_count,
+                    "references_url": references_url,
+                    "can_create_chapter": can_create_chapter,
+                    "create_chapter_url": req.app.location(&format!("{path}/create-chapter")),
+                    "can_edit": can_edit,
+                    "edit_url": req.app.location(&format!("{path}/edit")),
+                    "items": items,
+                })),
+            };
+            super::wire::v2::render_v2(req, path, shell).await
+        }
+        Chapter => {
+            let chapter = &data["chapter"];
+            let book = parent.ok_or_else(missing)?;
+            let parent_shelf = v2_book_parent_shelf(req, book.key.id).await?;
+            let mut breadcrumbs = Vec::new();
+            if let Some((_, ref sname, ref surl)) = parent_shelf {
+                breadcrumbs.push(json!({
+                    "label": sname,
+                    "url": surl,
+                    "crumb_kind": "shelf",
+                    "current": false,
+                    "navigable": true,
+                }));
+            }
+            breadcrumbs.push(json!({
+                "label": book.name,
+                "url": req.app.location(&book_url(&book.slug)),
+                "crumb_kind": "book",
+                "current": false,
+                "navigable": true,
+            }));
+            breadcrumbs.push(json!({
+                "label": row.name,
+                "url": req.app.location(path),
+                "crumb_kind": "chapter",
+                "current": true,
+                "navigable": true,
+            }));
+            let pages: Vec<Value> = data["pages"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|p| {
+                            let draft = p["draft"].as_bool().unwrap_or(false);
+                            let rel = p["updated_at_relative"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("recently");
+                            json!({
+                                "name": p["name"].as_str().unwrap_or_default(),
+                                "url": req.app.location(p["url"].as_str().unwrap_or_default()),
+                                "navigable": !draft,
+                                "updated_relative": rel,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let can_create_page = access(req, row, Permission::PageCreate).await?;
+            let can_edit = access(req, row, Permission::ChapterUpdate).await?;
+            let shell = super::wire::v2::V2ShellData {
+                page_title: row.name.clone(),
+                active_nav: "",
+                active_shelf_id: parent_shelf.as_ref().map(|(id, _, _)| *id),
+                active_book_id: Some(book.key.id),
+                active_chapter_id: Some(row.key.id),
+                active_page_id: None,
+                breadcrumbs,
+                new_url: can_create_page.then(|| req.app.location(&format!("{path}/create-page"))),
+                new_label: "New page".to_owned(),
+                edit_url: None,
+                page_headings: Vec::new(),
+                export_pdf_url: Some(req.app.location(&format!("{path}/export/pdf"))),
+                page_id: None,
+                page_base_path: None,
+                screen: super::wire::v2::V2Screen::Chapter(json!({
+                    "name": row.name,
+                    "description": chapter["description"].as_str().unwrap_or_default(),
+                    "author_name": author_name,
+                    "updated_relative": updated_relative,
+                    "tags": v2_tag_badges(req, chapter.get("tags")),
+                    "reference_count": reference_count,
+                    "references_url": references_url,
+                    "can_edit": can_edit,
+                    "edit_url": req.app.location(&format!("{path}/edit")),
+                    "pages": pages,
+                })),
+            };
+            super::wire::v2::render_v2(req, path, shell).await
+        }
+        PageKind => Err(missing()),
+    }
+}
+
+async fn render_v2_page(
+    req: &mut WebRequest<'_>,
+    path: &str,
+    page: &Page,
+    book: &Entity,
+    is_home: bool,
+    data: Value,
+    comment_tree: Value,
+) -> Result<Response> {
+    let repo = &req.app.repo;
+    let actor = req.actor()?;
+    let now = jiff::ZonedDateTime::now();
+    let (author_name, author_initials, author_hue, author_avatar) = v2_author_info(req, &page.entity).await?;
+    let updated_relative = v2_relative_time(&page.entity, &now, &req.ctx.locale);
+    let parent_shelf = v2_book_parent_shelf(req, book.key.id).await?;
+
+    let mut breadcrumbs = Vec::new();
+    if let Some((_, ref sname, ref surl)) = parent_shelf {
+        breadcrumbs.push(json!({
+            "label": sname,
+            "url": surl,
+            "crumb_kind": "shelf",
+            "current": false,
+            "navigable": true,
+        }));
+    }
+    breadcrumbs.push(json!({
+        "label": book.name,
+        "url": req.app.location(&book_url(&book.slug)),
+        "crumb_kind": "book",
+        "current": false,
+        "navigable": true,
+    }));
+    let chapter_id = page.entity.chapter_id.filter(|id| *id != 0);
+    if !data["chapter"].is_null() {
+        breadcrumbs.push(json!({
+            "label": data["chapter"]["name"].as_str().unwrap_or_default(),
+            "url": req.app.location(data["chapter"]["url"].as_str().unwrap_or_default()),
+            "crumb_kind": "chapter",
+            "current": false,
+            "navigable": true,
+        }));
+    }
+    breadcrumbs.push(json!({
+        "label": page.entity.name,
+        "url": req.app.location(path),
+        "crumb_kind": "",
+        "current": true,
+        "navigable": true,
+    }));
+
+    let headings: Vec<Value> = data["page_nav"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|h| {
+                    let link = h.get("link").and_then(Value::as_str)?;
+                    let id = link.strip_prefix('#').unwrap_or(link);
+                    let text = h.get("text").and_then(Value::as_str)?.trim();
+                    if id.is_empty() || text.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "id": id,
+                        "text": text,
+                        "level": h.get("level").and_then(Value::as_u64).unwrap_or(1),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let incoming = ReferenceStore::new(repo).incoming(actor, page.entity.key).await?;
+    let backlinks: Vec<Value> = incoming
+        .into_iter()
+        .map(|(src, book_slug)| {
+            let bslug = book_slug.unwrap_or_default();
+            json!({
+                "id": src.key.id,
+                "name": src.name,
+                "book_name": bslug,
+                "url": req.app.location(&url(&src, &bslug, false)),
+            })
+        })
+        .collect();
+
+    let attachments: Vec<Value> = AttachmentService::new(repo, &req.app.media_storage)
+        .list(actor, page.entity.key.id)
+        .await?
+        .into_iter()
+        .filter_map(|att| {
+            let link = if att.external {
+                att.external_url()
+            } else {
+                Some(req.app.location(&format!("/attachments/{}", att.id)))
+            }?;
+            Some(json!({
+                "id": att.id,
+                "name": att.name,
+                "url": link,
+            }))
+        })
+        .collect();
+
+    let comments_enabled = comment_tree["enabled"].as_bool().unwrap_or(false);
+    let count_comments = |key: &str| -> usize {
+        comment_tree[key]
+            .as_array()
+            .map(|branches| {
+                branches
+                    .iter()
+                    .filter_map(Value::as_array)
+                    .map(|nodes| nodes.iter().filter(|n| n.get("comment").is_some()).count())
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let active_comment_count = count_comments("active");
+    let archived_comment_count = count_comments("archived");
+    let active_comment_branches = comment_tree["active"].clone();
+    let archived_comment_branches = comment_tree["archived"].clone();
+
+    let page_base_path = url(&page.entity, &book.slug, false);
+    let reference_count = backlinks.len();
+    let references_url = req.app.location(&format!("{page_base_path}/references"));
+    let can_edit = access(req, &page.entity, Permission::PageUpdate).await?;
+    let can_create_page = access(req, book, Permission::PageCreate).await?;
+    let shell = super::wire::v2::V2ShellData {
+        page_title: if is_home {
+            String::new()
+        } else {
+            page.entity.name.clone()
+        },
+        active_nav: if is_home { "home" } else { "" },
+        active_shelf_id: parent_shelf.as_ref().map(|(id, _, _)| *id),
+        active_book_id: Some(book.key.id),
+        active_chapter_id: chapter_id,
+        active_page_id: Some(page.entity.key.id),
+        breadcrumbs,
+        new_url: can_create_page.then(|| req.app.location(&format!("{}/create-page", book_url(&book.slug)))),
+        new_label: "New page".to_owned(),
+        edit_url: can_edit.then(|| req.app.location(&format!("{page_base_path}/edit"))),
+        page_headings: headings.clone(),
+        export_pdf_url: Some(req.app.location(&format!("{page_base_path}/export/pdf"))),
+        page_id: Some(page.entity.key.id),
+        page_base_path: Some(page_base_path),
+        screen: super::wire::v2::V2Screen::Page(json!({
+            "id": page.entity.key.id,
+            "name": page.entity.name,
+            "html": data["html"].as_str().unwrap_or_default(),
+            "author_name": author_name,
+            "author_initials": author_initials,
+            "author_hue": author_hue,
+            "author_avatar": author_avatar,
+            "updated_relative": updated_relative,
+            "tags": v2_tag_badges(req, data.get("tags")),
+            "headings": headings,
+            "backlinks": backlinks,
+            "reference_count": reference_count,
+            "references_url": references_url,
+            "attachments": attachments,
+            "comments_enabled": comments_enabled,
+            "active_comment_count": active_comment_count,
+            "archived_comment_count": archived_comment_count,
+            "active_comment_branches": active_comment_branches,
+            "archived_comment_branches": archived_comment_branches,
+        })),
+    };
+    super::wire::v2::render_v2(req, path, shell).await
+}
+
+async fn render_v2_recently_updated(req: &mut WebRequest<'_>, entities: Vec<Value>) -> Result<Response> {
+    let pages: Vec<Value> = entities
+        .into_iter()
+        .map(|item| {
+            let rel = item["updated_at_relative"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("recently");
+            json!({
+                "name": item["name"].as_str().unwrap_or_default(),
+                "excerpt": item["excerpt"].as_str().unwrap_or_default(),
+                "url": req.app.location(item["url"].as_str().unwrap_or_default()),
+                "updated_relative": rel,
+            })
+        })
+        .collect();
+    let shell = super::wire::v2::V2ShellData {
+        page_title: "Recently Updated Pages".to_owned(),
+        active_nav: "recent",
+        active_shelf_id: None,
+        active_book_id: None,
+        active_chapter_id: None,
+        active_page_id: None,
+        breadcrumbs: vec![json!({
+            "label": "Recently updated",
+            "url": req.app.location("/pages/recently-updated"),
+            "crumb_kind": "",
+            "current": true,
+            "navigable": true,
+        })],
+        new_url: None,
+        new_label: String::new(),
+        edit_url: None,
+        page_headings: Vec::new(),
+        export_pdf_url: None,
+        page_id: None,
+        page_base_path: None,
+        screen: super::wire::v2::V2Screen::RecentlyUpdated(json!({ "pages": pages })),
+    };
+    super::wire::v2::render_v2(req, "/pages/recently-updated", shell).await
 }

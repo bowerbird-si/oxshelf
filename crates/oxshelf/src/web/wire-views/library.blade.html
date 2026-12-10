@@ -1,0 +1,470 @@
+<div class="ox-page" data-ox-component="library">
+    <div class="ox-pagehead">
+        <div>
+            <h1>Library</h1>
+            <p><span id="lib-summary">{{ total_books }} {{ if total_books == 1 { 'book' } else { 'books' } }} · {{ total_pages }} {{ if total_pages == 1 { 'page' } else { 'pages' } }} · {{ total_shelves }} {{ if total_shelves == 1 { 'shelf' } else { 'shelves' } }}</span></p>
+        </div>
+    </div>
+
+    <div class="tabs ox-libtabs" id="lib-tabs">
+        <nav role="tablist" aria-orientation="horizontal" data-variant="line">
+            <button
+                type="button"
+                role="tab"
+                id="lib-tabs-tab-1"
+                aria-controls="lib-tabs-panel-1"
+                aria-selected="{{ if active_tab == 'books' { 'true' } else { 'false' } }}"
+                wire:click="switch_tab('books')"
+            >Books<span class="ox-count">{{ total_books }}</span></button>
+            <button
+                type="button"
+                role="tab"
+                id="lib-tabs-tab-2"
+                aria-controls="lib-tabs-panel-2"
+                aria-selected="{{ if active_tab == 'shelves' { 'true' } else { 'false' } }}"
+                wire:click="switch_tab('shelves')"
+            >Shelves<span class="ox-count">{{ total_shelves }}</span></button>
+        </nav>
+
+        @if(active_tab == 'books')
+            <div role="tabpanel" id="lib-tabs-panel-1" aria-labelledby="lib-tabs-tab-1" tabindex="-1">
+                <div class="ox-toolbar" id="lib-toolbar" @if(selected_count > 0) data-selected @endif>
+                    <div class="ox-filters">
+                        <div class="input-group">
+                            <span data-align="inline-start"><x-lucide-search /></span>
+                            <input
+                                type="text"
+                                id="lib-q"
+                                value="{{ q }}"
+                                data-ox-lib-q="1"
+                                placeholder="Filter books..."
+                                autocomplete="off"
+                                spellcheck="false"
+                                aria-label="Filter books"
+                            >
+                            <span data-align="inline-end"><kbd class="kbd">F</kbd></span>
+                        </div>
+
+                        @if(tag_facets.len() > 0)
+                            <div id="f-tag" class="dropdown-menu">
+                                <button
+                                    type="button"
+                                    id="f-tag-trigger"
+                                    aria-haspopup="menu"
+                                    aria-controls="f-tag-menu"
+                                    aria-expanded="false"
+                                    class="btn ox-facet"
+                                    data-variant="outline"
+                                    data-size="sm"
+                                    @if(active_tag != '') data-active @endif
+                                >
+                                    <x-lucide-circle-plus /><span>Tag</span>@if(active_tag != ''): <b>{{ active_tag }}</b> @endif
+                                </button>
+                                <div id="f-tag-popover" data-popover aria-hidden="true" data-align="start">
+                                    <div role="menu" id="f-tag-menu" aria-labelledby="f-tag-trigger">
+                                        @foreach(tf in tag_facets)
+                                            <button
+                                                type="button"
+                                                role="menuitemcheckbox"
+                                                wire:key="tf-{{ tf.label }}"
+                                                aria-checked="{{ if tf.checked { 'true' } else { 'false' } }}"
+                                                data-ox-lib-tag="{{ tf.label }}"
+                                            >
+                                                <span>{{ tf.label }}</span>
+                                                <span class="ox-muted ox-num">{{ tf.count }}</span>
+                                                <span data-indicator><x-lucide-check /></span>
+                                            </button>
+                                        @endforeach
+                                    </div>
+                                </div>
+                            </div>
+                        @endif
+
+                        @if(owner_facets.len() > 0)
+                            <div id="f-owner" class="dropdown-menu">
+                                <button
+                                    type="button"
+                                    id="f-owner-trigger"
+                                    aria-haspopup="menu"
+                                    aria-controls="f-owner-menu"
+                                    aria-expanded="false"
+                                    class="btn ox-facet"
+                                    data-variant="outline"
+                                    data-size="sm"
+                                    @if(active_owner != '') data-active @endif
+                                >
+                                    <x-lucide-circle-plus /><span>Owner</span>@if(active_owner_label != ''): <b>{{ active_owner_label }}</b> @endif
+                                </button>
+                                <div id="f-owner-popover" data-popover aria-hidden="true" data-align="start">
+                                    <div role="menu" id="f-owner-menu" aria-labelledby="f-owner-trigger">
+                                        @foreach(of in owner_facets)
+                                            <button
+                                                type="button"
+                                                role="menuitemcheckbox"
+                                                wire:key="of-{{ of.id }}"
+                                                aria-checked="{{ if of.checked { 'true' } else { 'false' } }}"
+                                                wire:click="toggle_owner('{{ of.id }}')"
+                                            >
+                                                <span>{{ of.name }}</span>
+                                                <span class="ox-muted ox-num">{{ of.count }}</span>
+                                                <span data-indicator><x-lucide-check /></span>
+                                            </button>
+                                        @endforeach
+                                    </div>
+                                </div>
+                            </div>
+                        @endif
+
+                        @if(has_filters)
+                            <button
+                                type="button"
+                                class="btn"
+                                data-variant="ghost"
+                                data-size="sm"
+                                id="lib-reset"
+                                wire:click="reset_filters"
+                            >Reset<x-lucide-x /></button>
+                        @endif
+                    </div>
+
+                    <div class="ox-bulk">
+                        <b id="lib-selcount">{{ selected_count }} selected</b>
+                        @if(writable_shelves.len() > 0)
+                            <div id="bulk-shelf" class="dropdown-menu">
+                                <button
+                                    type="button"
+                                    id="bulk-shelf-trigger"
+                                    aria-haspopup="menu"
+                                    aria-controls="bulk-shelf-menu"
+                                    aria-expanded="false"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="sm"
+                                ><x-lucide-corner-up-right />Move to shelf</button>
+                                <div id="bulk-shelf-popover" data-popover aria-hidden="true" data-align="start">
+                                    <div role="menu" id="bulk-shelf-menu" aria-labelledby="bulk-shelf-trigger">
+                                        @foreach(ws in writable_shelves)
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                wire:key="ws-{{ ws.id }}"
+                                                wire:click="bulk_move_to_shelf({{ ws.id }})"
+                                            ><x-lucide-library />{{ ws.name }}</button>
+                                        @endforeach
+                                    </div>
+                                </div>
+                            </div>
+                        @endif
+                        <button
+                            type="button"
+                            class="btn"
+                            data-variant="destructive"
+                            data-size="sm"
+                            id="lib-bulk-delete"
+                            wire:click="bulk_delete"
+                        ><x-lucide-trash-2 />Delete</button>
+                        <button
+                            type="button"
+                            class="btn"
+                            data-variant="ghost"
+                            data-size="sm"
+                            id="lib-clearsel"
+                            wire:click="clear_selection"
+                        >Clear</button>
+                    </div>
+
+                    <span class="ox-spacer"></span>
+                    <label class="btn ox-group-toggle" data-variant="ghost" data-size="sm">
+                        <input
+                            type="checkbox"
+                            id="lib-group"
+                            @if(grouped) checked @endif
+                            wire:click="toggle_group"
+                        >Group by shelf
+                    </label>
+                    <div class="button-group" role="group" aria-label="View">
+                        <button
+                            type="button"
+                            class="btn"
+                            data-variant="outline"
+                            data-size="sm"
+                            data-ox-lib-view="table"
+                            aria-pressed="{{ if view_mode == 'table' { 'true' } else { 'false' } }}"
+                            aria-label="Table view"
+                            data-tooltip="Table"
+                            data-side="bottom"
+                            wire:click="set_view('table')"
+                        ><x-lucide-rows-3 /></button>
+                        <button
+                            type="button"
+                            class="btn"
+                            data-variant="outline"
+                            data-size="sm"
+                            data-ox-lib-view="grid"
+                            aria-pressed="{{ if view_mode == 'grid' { 'true' } else { 'false' } }}"
+                            aria-label="Grid view"
+                            data-tooltip="Covers"
+                            data-side="bottom"
+                            data-align="end"
+                            wire:click="set_view('grid')"
+                        ><x-lucide-layout-grid /></button>
+                    </div>
+                </div>
+
+                @if(view_mode == 'table')
+                    <div class="ox-table" id="lib-table">
+                        <table class="table">
+                            <thead>
+                                <tr>
+                                    <th>
+                                        <input
+                                            type="checkbox"
+                                            class="input"
+                                            id="lib-all"
+                                            aria-label="Select all"
+                                            @if(all_selected) checked @endif
+                                            wire:click="toggle_select_all"
+                                        >
+                                    </th>
+                                    <th
+                                        data-sort="name"
+                                        wire:click="sort_by('name')"
+                                        @if(sort == 'name') aria-sort="{{ sort_dir }}" @endif
+                                    >Title<x-lucide-arrow-down /></th>
+                                    <th>Tags</th>
+                                    <th
+                                        data-sort="pages"
+                                        class="r"
+                                        wire:click="sort_by('pages')"
+                                        @if(sort == 'pages') aria-sort="{{ sort_dir }}" @endif
+                                    >Pages<x-lucide-arrow-down /></th>
+                                    <th>Owner</th>
+                                    <th
+                                        data-sort="updated"
+                                        class="r"
+                                        wire:click="sort_by('updated')"
+                                        @if(sort == 'updated') aria-sort="{{ sort_dir }}" @endif
+                                    >Updated<x-lucide-arrow-down /></th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody id="lib-rows">
+                                @if(groups.len() == 0)
+                                    <tr>
+                                        <td colspan="7"><div class="ox-emptyrow">No books match these filters.</div></td>
+                                    </tr>
+                                @else
+                                    @foreach(grp in groups)
+                                        @if(grp.has_header)
+                                            <tr
+                                                wire:key="grp-{{ grp.shelf_id }}"
+                                                data-group="{{ grp.shelf_id }}"
+                                                @if(grp.closed) data-closed @endif
+                                                wire:click="toggle_shelf_group({{ grp.shelf_id }})"
+                                            >
+                                                <td colspan="7">
+                                                    <x-lucide-chevron-down class="lucide-chevron-down" />
+                                                    <b>{{ grp.shelf_name }}</b>
+                                                    {{ grp.book_count }} {{ if grp.book_count == 1 { 'book' } else { 'books' } }} · {{ grp.page_count }} {{ if grp.page_count == 1 { 'page' } else { 'pages' } }}
+                                                </td>
+                                            </tr>
+                                        @endif
+                                        @if(!grp.closed)
+                                            @foreach(book in grp.books)
+                                                <tr
+                                                    wire:key="book-row-{{ grp.shelf_id }}-{{ book.id }}"
+                                                    data-book-id="{{ book.id }}"
+                                                    @if(book.selected) data-state="selected" @endif
+                                                >
+                                                    <td>
+                                                        <input
+                                                            type="checkbox"
+                                                            class="input"
+                                                            aria-label="Select {{ book.name }}"
+                                                            @if(book.selected) checked @endif
+                                                            wire:click="toggle_select({{ book.id }})"
+                                                        >
+                                                    </td>
+                                                    <td class="ox-titlecell">
+                                                        <a
+                                                            href="{{ book.url }}"
+                                                            class="ox-bk"
+                                                            @if(can_navigate) wire:navigate @endif
+                                                        >
+                                                            <x-lucide-book />
+                                                            <b>{{ book.name }}</b>
+                                                            @if(book.description != '')
+                                                                <span>{{ book.description }}</span>
+                                                            @endif
+                                                        </a>
+                                                    </td>
+                                                    <td>
+                                                        <span class="ox-tags">
+                                                            @foreach(tag in book.tags)
+                                                                <span class="badge" data-variant="secondary">{{ tag }}</span>
+                                                            @endforeach
+                                                        </span>
+                                                    </td>
+                                                    <td class="r ox-num">{{ book.page_count }}</td>
+                                                    <td>
+                                                        <span class="ox-owner">
+                                                            <span class="avatar {{ book.owner_hue }}" data-size="xs" data-hue>
+                                                                @if(book.owner_avatar != '')
+                                                                    <img src="{{ book.owner_avatar }}" alt="" class="ox-avatar-img">
+                                                                @else
+                                                                    <span>{{ book.owner_initials }}</span>
+                                                                @endif
+                                                            </span>
+                                                            {{ book.owner_name }}
+                                                        </span>
+                                                    </td>
+                                                    <td class="r ox-muted ox-num">{{ book.updated_relative }}</td>
+                                                    <td>
+                                                        <div id="book-menu-{{ book.id }}" class="dropdown-menu">
+                                                            <button
+                                                                type="button"
+                                                                id="book-menu-{{ book.id }}-trigger"
+                                                                aria-haspopup="menu"
+                                                                aria-controls="book-menu-{{ book.id }}-menu"
+                                                                aria-expanded="false"
+                                                                class="btn"
+                                                                data-variant="ghost"
+                                                                data-size="icon-xs"
+                                                                aria-label="Actions for {{ book.name }}"
+                                                            ><x-lucide-ellipsis /></button>
+                                                            <div id="book-menu-{{ book.id }}-popover" data-popover aria-hidden="true" data-align="end">
+                                                                <div role="menu" id="book-menu-{{ book.id }}-menu" aria-labelledby="book-menu-{{ book.id }}-trigger">
+                                                                    <a role="menuitem" href="{{ book.url }}" @if(can_navigate) wire:navigate @endif><x-lucide-book />Open book</a>
+                                                                    @if(book.can_update)
+                                                                        <a role="menuitem" href="{{ book.edit_url }}"><x-lucide-pencil />Edit book</a>
+                                                                    @endif
+                                                                    @if(book.can_permissions)
+                                                                        <a role="menuitem" href="{{ book.permissions_url }}"><x-lucide-shield />Permissions</a>
+                                                                    @endif
+                                                                    @if(book.can_export)
+                                                                        <a role="menuitem" href="{{ book.export_pdf_url }}"><x-lucide-download />Export PDF</a>
+                                                                    @endif
+                                                                    @if(book.can_delete)
+                                                                        <hr role="separator">
+                                                                        <a role="menuitem" data-variant="destructive" href="{{ book.delete_url }}"><x-lucide-trash-2 />Delete book</a>
+                                                                    @endif
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            @endforeach
+                                        @endif
+                                    @endforeach
+                                @endif
+                            </tbody>
+                        </table>
+                    </div>
+                @else
+                    <div class="ox-grid" id="lib-grid">
+                        @if(groups.len() == 0)
+                            <div class="ox-emptyrow">No books match these filters.</div>
+                        @else
+                            @foreach(grp in groups)
+                                @if(grp.has_header)
+                                    <div class="ox-gridhead" wire:key="grid-grp-{{ grp.shelf_id }}">
+                                        <b>{{ grp.shelf_name }}</b>
+                                        {{ grp.book_count }} {{ if grp.book_count == 1 { 'book' } else { 'books' } }}
+                                    </div>
+                                @endif
+                                @foreach(book in grp.books)
+                                    <a
+                                        wire:key="book-card-{{ grp.shelf_id }}-{{ book.id }}"
+                                        href="{{ book.url }}"
+                                        class="ox-card grid-card {{ book.hue }}"
+                                        @if(can_navigate) wire:navigate @endif
+                                    >
+                                        <div class="ox-cover">
+                                            @if(book.cover_url != '')
+                                                <img src="{{ book.cover_url }}" alt="" class="ox-cover-img">
+                                            @else
+                                                <b>{{ book.monogram }}</b>
+                                            @endif
+                                        </div>
+                                        <div class="ox-cardbody">
+                                            <b>{{ book.name }}</b>
+                                            <p>{{ book.description }}</p>
+                                            <footer>
+                                                <span class="ox-num">{{ book.page_count }} {{ if book.page_count == 1 { 'page' } else { 'pages' } }}</span>
+                                                <span>·</span>
+                                                <span>Updated {{ book.updated_relative }}</span>
+                                            </footer>
+                                        </div>
+                                    </a>
+                                @endforeach
+                            @endforeach
+                        @endif
+                    </div>
+                @endif
+
+                <div class="ox-tablefoot">
+                    <span id="lib-count">{{ filtered_count }} of {{ total_books }} {{ if total_books == 1 { 'book' } else { 'books' } }}</span>
+                    <span><kbd class="kbd">J</kbd><kbd class="kbd">K</kbd> move</span>
+                    <span><kbd class="kbd">X</kbd> select</span>
+                    <span><kbd class="kbd">↵</kbd> open</span>
+                </div>
+            </div>
+        @else
+            <div role="tabpanel" id="lib-tabs-panel-2" aria-labelledby="lib-tabs-tab-2" tabindex="-1">
+                <div class="ox-table ox-section">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Shelf</th>
+                                <th class="r">Books</th>
+                                <th class="r">Pages</th>
+                                <th>Owner</th>
+                                <th class="r">Updated</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @if(shelves.len() == 0)
+                                <tr>
+                                    <td colspan="5"><div class="ox-emptyrow">No shelves yet.</div></td>
+                                </tr>
+                            @else
+                                @foreach(shelf in shelves)
+                                    <tr wire:key="shelf-row-{{ shelf.id }}">
+                                        <td class="ox-titlecell">
+                                            <a
+                                                href="{{ shelf.url }}"
+                                                class="ox-bk"
+                                                @if(can_navigate) wire:navigate @endif
+                                            >
+                                                <x-lucide-library />
+                                                <b>{{ shelf.name }}</b>
+                                                @if(shelf.description != '')
+                                                    <span>{{ shelf.description }}</span>
+                                                @endif
+                                            </a>
+                                        </td>
+                                        <td class="r ox-num">{{ shelf.book_count }}</td>
+                                        <td class="r ox-num">{{ shelf.page_count }}</td>
+                                        <td>
+                                            <span class="ox-owner">
+                                                <span class="avatar {{ shelf.owner_hue }}" data-size="xs" data-hue>
+                                                    @if(shelf.owner_avatar != '')
+                                                        <img src="{{ shelf.owner_avatar }}" alt="" class="ox-avatar-img">
+                                                    @else
+                                                        <span>{{ shelf.owner_initials }}</span>
+                                                    @endif
+                                                </span>
+                                                {{ shelf.owner_name }}
+                                            </span>
+                                        </td>
+                                        <td class="r ox-muted ox-num">{{ shelf.updated_relative }}</td>
+                                    </tr>
+                                @endforeach
+                            @endif
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        @endif
+    </div>
+</div>

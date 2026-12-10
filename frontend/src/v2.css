@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @source "../../crates/oxshelf/resources/views";
+@source "../../crates/oxshelf/src/web/wire-views";
 @import "./vendor/basecoat.bundle.css";
 @import "./vendor/typeset.cdn.min.css";
 @import "./ox.css";

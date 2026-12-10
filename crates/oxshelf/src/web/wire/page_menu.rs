@@ -1,0 +1,189 @@
+//! Reactive page overflow menu (`ox-page-menu`) with live Favourite & Watch actions.
+
+use super::{WireHost, framework_error};
+use oxshelf_core::{
+    collaboration::{Favourites, WatchLevel, Watches},
+    permissions::{Permission, PermissionApplicator},
+};
+use oxwire::{Cx, GuardCx};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+async fn content_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
+    let has_actor = cx
+        .request()
+        .extension::<WireHost>()
+        .and_then(|host| host.actor.as_ref())
+        .is_some();
+    if has_actor {
+        Ok(())
+    } else {
+        Err(laravel::abort(403))
+    }
+}
+
+#[oxwire::component(name = "ox-page-menu", view = "oxshelf-wire::page-menu", guard = content_guard)]
+#[derive(Default, Deserialize, Serialize)]
+struct PageMenu {
+    #[locked]
+    page_id: u64,
+    #[locked]
+    page_base_path: String,
+}
+
+#[oxwire::actions]
+impl PageMenu {
+    async fn mount(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let _ = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        if let Some(shell) = host.v2_shell.as_ref() {
+            self.page_id = shell.page_id.unwrap_or(0);
+            self.page_base_path = shell.page_base_path.clone().unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    pub async fn toggle_favourite(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        if actor.is_guest() {
+            return Err(laravel::abort(403));
+        }
+        let repo = &host.app.repo;
+        let page = repo
+            .visible_page(actor, self.page_id)
+            .await
+            .map_err(|err| framework_error(err.into()))?
+            .filter(|p| !p.draft)
+            .ok_or_else(|| laravel::abort(404))?;
+        let favs = Favourites::new(repo);
+        let currently = favs
+            .contains(actor, page.entity.key)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        favs.set(actor, page.entity.key, !currently)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        cx.dispatch("toast").with(json!({
+            "title": if currently { "Removed from favourites" } else { "Added to favourites" },
+            "description": page.entity.name,
+            "category": "success",
+        }));
+        Ok(())
+    }
+
+    pub async fn toggle_watch(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        if actor.is_guest() || !actor.has(Permission::ReceiveNotifications) {
+            return Err(laravel::abort(403));
+        }
+        let repo = &host.app.repo;
+        let page = repo
+            .visible_page(actor, self.page_id)
+            .await
+            .map_err(|err| framework_error(err.into()))?
+            .filter(|p| !p.draft)
+            .ok_or_else(|| laravel::abort(404))?;
+        let watches = Watches::new(repo);
+        let current = watches
+            .level(actor, page.entity.key)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let next = if matches!(
+            current,
+            WatchLevel::Updates | WatchLevel::Comments | WatchLevel::New
+        ) {
+            WatchLevel::Default
+        } else {
+            WatchLevel::Updates
+        };
+        watches
+            .set(actor, page.entity.key, next)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        cx.dispatch("toast").with(json!({
+            "title": if next == WatchLevel::Updates { "Watching this page" } else { "Stopped watching" },
+            "description": if next == WatchLevel::Updates {
+                "You will be notified when this page is updated."
+            } else {
+                ""
+            },
+            "category": "success",
+        }));
+        Ok(())
+    }
+
+    async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
+        let host: WireHost = cx.extract().await?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        let repo = &host.app.repo;
+        let page = repo
+            .visible_page(actor, self.page_id)
+            .await
+            .map_err(|err| framework_error(err.into()))?
+            .filter(|p| !p.draft)
+            .ok_or_else(|| laravel::abort(404))?;
+        let perm = PermissionApplicator::new(repo, actor);
+        let can_edit = perm
+            .check_ownable_user_access(&page.entity, Permission::PageUpdate)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let can_delete = perm
+            .check_ownable_user_access(&page.entity, Permission::PageDelete)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let can_copy = actor.has(Permission::PageCreateAll) || actor.has(Permission::PageCreateOwn);
+        let can_move = can_edit && can_delete;
+        let can_permissions = perm
+            .check_ownable_user_access(&page.entity, Permission::RestrictionsManage)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let can_export = actor.has(Permission::ContentExport);
+        let can_watch = !actor.is_guest() && actor.has(Permission::ReceiveNotifications);
+
+        let is_favourite = if actor.is_guest() {
+            false
+        } else {
+            Favourites::new(repo)
+                .contains(actor, page.entity.key)
+                .await
+                .map_err(|err| framework_error(err.into()))?
+        };
+        let is_watching = if can_watch {
+            matches!(
+                Watches::new(repo)
+                    .level(actor, page.entity.key)
+                    .await
+                    .map_err(|err| framework_error(err.into()))?,
+                WatchLevel::New | WatchLevel::Updates | WatchLevel::Comments
+            )
+        } else {
+            false
+        };
+        let base = host.app.location(&self.page_base_path);
+        Ok(json!({
+            "is_member": !actor.is_guest(),
+            "is_favourite": is_favourite,
+            "can_watch": can_watch,
+            "is_watching": is_watching,
+            "revision_count": page.revision_count,
+            "can_edit": can_edit,
+            "can_copy": can_copy,
+            "can_move": can_move,
+            "can_permissions": can_permissions,
+            "can_export": can_export,
+            "can_delete": can_delete,
+            "edit_url": format!("{base}/edit"),
+            "revisions_url": format!("{base}/revisions"),
+            "copy_url": format!("{base}/copy"),
+            "move_url": format!("{base}/move"),
+            "permissions_url": format!("{base}/permissions"),
+            "export_pdf_url": format!("{base}/export/pdf"),
+            "export_md_url": format!("{base}/export/markdown"),
+            "export_html_url": format!("{base}/export/html"),
+            "export_txt_url": format!("{base}/export/plaintext"),
+            "delete_url": format!("{base}/delete"),
+        }))
+    }
+}

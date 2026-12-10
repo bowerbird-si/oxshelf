@@ -55,8 +55,8 @@ OxShelf v2 UI assets
 - Tailwind CSS v4.3.5 (https://tailwindcss.com, compiled CSS runtime embedded
   in public/dist/v2.css):
   MIT License, Copyright (c) Tailwind Labs, Inc.
-- Lucide / Feather SVG data URIs embedded in Basecoat CSS (`chevron-down`,
-  `check`; https://lucide.dev):
+- Lucide / Feather SVG icons (data URIs embedded in Basecoat CSS and Lucide
+  1.66.0 inline icons rendered via oxblade-lucide; https://lucide.dev):
   Copyright (c) 2026 Lucide Icons and Contributors (ISC License) and
   Copyright (c) 2013-present Cole Bemis (MIT License, Feather icons).
   Verbatim dual-license text is in resources/licenses/lucide.txt.
