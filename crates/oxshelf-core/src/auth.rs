@@ -23,6 +23,14 @@ const BCRYPT_COSTS: std::ops::RangeInclusive<u32> = 4..=31;
 /// Deterministically derives an Oxwire session-binding secret for an existing
 /// session that predates explicit `_oxwire_bind` pre-seeding, so concurrent
 /// first mounts on the same session agree on one binding value.
+///
+/// ```
+/// let key = [0x42u8; 32];
+/// let first = oxshelf_core::auth::derive_session_binding(&key, "session-id", "csrf-token");
+/// let second = oxshelf_core::auth::derive_session_binding(&key, "session-id", "csrf-token");
+/// assert_eq!(first, second);
+/// assert_eq!(first.len(), 64);
+/// ```
 pub fn derive_session_binding(key: &[u8; 32], session_id: &str, csrf: &str) -> String {
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
         return String::new();
