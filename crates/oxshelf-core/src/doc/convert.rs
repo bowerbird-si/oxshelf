@@ -1369,8 +1369,9 @@ impl Converter<'_> {
 
     fn table_span(&mut self, n: NodeId, key: &str) -> Option<usize> {
         let raw = self.arena.attr(n, key)?;
-        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-            let trimmed = raw.trim_start_matches('0');
+        let digits = raw.strip_prefix('+').unwrap_or(raw);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let trimmed = digits.trim_start_matches('0');
             if !trimmed.is_empty() {
                 return Some(trimmed.parse::<usize>().unwrap_or(usize::MAX));
             }

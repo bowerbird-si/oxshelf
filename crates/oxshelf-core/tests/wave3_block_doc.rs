@@ -1221,6 +1221,12 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             "table geometry",
             1,
         ),
+        (
+            "signed single cell colspan above 64",
+            "<p>Keep me</p><table><tr><td colspan=\"+65\">A</td></tr></table>",
+            "table geometry",
+            1,
+        ),
     ] {
         let conv = from_html(html);
         assert!(!conv.lossless, "{label}: {:?}", conv.warnings);
@@ -1271,6 +1277,14 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     for expected in ["Keep me", "A", "B", "C"] {
         assert!(clamped_65_plain.contains(expected), "{clamped_65_plain}");
     }
+    let plus_colspan = from_html("<table><tr><td colspan=\"+2\">Wide</td></tr></table>");
+    assert!(plus_colspan.lossless, "{:?}", plus_colspan.warnings);
+    assert_eq!(
+        plus_colspan.doc.as_json()["content"][0]["content"][0]["content"][0]["attrs"]["colspan"],
+        2,
+        "{}",
+        plus_colspan.doc.as_json()
+    );
 
     // A literal `[` immediately before a Wikilink must preserve the graph
     // reference in BOTH HTML and Markdown projections and roundtrip cleanly.
