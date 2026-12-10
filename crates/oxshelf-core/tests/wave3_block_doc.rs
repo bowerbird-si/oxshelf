@@ -357,24 +357,65 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "{}",
         literal_roundtrip.doc.as_json()
     );
-    let literal_plain = render_plain_text(&literal_roundtrip.doc);
-    for expected in [
-        "{{@101}}", "{{@102}}", "{{@103}}", "{{@104}}", "{{@105}}", "{{@106}}", "{{@107}}",
-    ] {
-        assert!(
-            literal_plain.contains(expected),
-            "missing {expected} in {literal_plain}"
-        );
-    }
+    let rt = literal_roundtrip.doc.as_json();
+    let para = &rt["content"][0]["content"];
+    let para_text: String = para
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["type"] == "text" && n.get("marks").is_none())
+        .filter_map(|n| n["text"].as_str())
+        .collect();
+    let code_text: String = para
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["type"] == "text" && n["marks"][0]["type"] == "code")
+        .filter_map(|n| n["text"].as_str())
+        .collect();
+    let mention_label = para
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["type"] == "mention")
+        .and_then(|n| n["attrs"]["label"].as_str())
+        .unwrap_or_default();
+    let code_block_text: String = rt["content"][1]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["text"].as_str())
+        .collect();
+    assert!(para_text.contains("{{@101}}"), "{para}");
+    assert_eq!(code_text, "{{@102}}");
+    assert_eq!(mention_label, "{{@103}}");
+    assert_eq!(code_block_text, "{{@104}}");
+    assert_eq!(rt["content"][2]["attrs"]["summary"], "See {{@105}}");
+    assert_eq!(rt["content"][3]["attrs"]["alt"], "Alt {{@106}}");
+    assert_eq!(rt["content"][4]["attrs"]["code"], "flowchart TD\nA[{{@107}}]");
 
-    // Wikilink target and label fields must reject include openers so a
-    // wikilink cannot trigger PageIncludeParser expansion.
+    // Wikilink target and label fields must reject include openers and odd
+    // trailing backslashes so a wikilink cannot trigger PageIncludeParser or
+    // escape its closing `]]` / `|` delimiter on re-import.
     for bad in [
         json!({"type": "wikilink", "attrs": {"target": "Page {{@123}}"}}),
         json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "See {{@123}}"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide\\"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "Read\\"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide\\", "label": "Read"}}),
     ] {
         assert!(validate(&root(vec![json!({"type": "paragraph", "content": [bad]})])).is_err());
     }
+    let even_slash_wiki = validate(&root(vec![json!({
+        "type": "paragraph",
+        "content": [{"type": "wikilink", "attrs": {"target": "Guide\\\\", "label": "Read\\\\"}}]
+    })]))?;
+    let even_slash_rt = from_html(&render_html(&even_slash_wiki)?);
+    assert!(even_slash_rt.lossless, "{:?}", even_slash_rt.warnings);
+    assert_eq!(
+        even_slash_rt.doc.as_json()["content"][0]["content"][0]["type"],
+        "wikilink"
+    );
 
     // Derived Markdown and HTML re-import of a paragraph containing BOTH
     // literal `[[Guide]]` and literal `{{@123}}` must never promote either

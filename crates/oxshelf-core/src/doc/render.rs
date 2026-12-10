@@ -112,24 +112,25 @@ fn write_guarded_text(
     } else {
         "<span>[</span>"
     };
-    let mut rest = value;
-    loop {
-        let next_include = rest.find("{{@");
-        let next_wiki = if split_brackets { rest.find("[[") } else { None };
-        let next = match (next_include, next_wiki) {
-            (Some(a), Some(b)) if a <= b => Some((a, true)),
-            (Some(_), Some(b)) => Some((b, false)),
-            (Some(a), None) => Some((a, true)),
-            (None, Some(b)) => Some((b, false)),
-            (None, None) => None,
-        };
-        let Some((i, is_include)) = next else {
-            break;
-        };
-        write_plain(out, &rest[..i])?;
-        out.write_str(if is_include { brace_guard } else { bracket_guard })?;
-        rest = &rest[i + 1..];
+    let bytes = value.as_bytes();
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"{{@") {
+            write_plain(out, &value[last..i])?;
+            out.write_str(brace_guard)?;
+            i += 1;
+            last = i;
+        } else if split_brackets && bytes[i..].starts_with(b"[[") {
+            write_plain(out, &value[last..i])?;
+            out.write_str(bracket_guard)?;
+            i += 1;
+            last = i;
+        } else {
+            i += 1;
+        }
     }
+    let rest = &value[last..];
     if split_trailing.brace
         && let Some(prefix) = rest.strip_suffix('{')
     {
