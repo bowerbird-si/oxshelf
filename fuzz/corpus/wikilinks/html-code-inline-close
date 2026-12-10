@@ -1,0 +1,15 @@
+<code>`</code>` [[Ignored]]</code>
+<code> `</code>` [[IgnoredToo]]</code>
+<code>
+
+```html
+</code>
+```
+
+[[IgnoredFenced]]
+</code>
+<code>[</code>](https://example.test) [[IgnoredLink]]</code>
+<code
+  class="x">[[IgnoredMultiline]]</code
+ >
+`[[IgnoredInlineCode]]` [[Visible]]

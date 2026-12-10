@@ -386,6 +386,25 @@ async fn hierarchy(f: &Fixture) -> Result {
     let trash = TrashCan::new(repo);
     let child_deletion = trash.soft_destroy_page(admin, first_child.id).await?;
     let deletion = trash.soft_destroy_page(admin, root.id).await?;
+    let deletions = trash.list_deletions(admin).await?;
+    let root_record = deletions
+        .iter()
+        .find(|row| row.id == deletion)
+        .ok_or("missing root deletion record")?;
+    let root_summary = trash.deletion_summary(admin, root_record).await?;
+    assert_eq!(root_summary.pages.len(), 16);
+    assert_eq!(root_summary.pages[0].key, first_child);
+    assert_eq!(root_summary.pages[15].key, previous);
+    let child_record = deletions
+        .iter()
+        .find(|row| row.id == child_deletion)
+        .ok_or("missing child deletion record")?;
+    let child_summary = trash.deletion_summary(admin, child_record).await?;
+    assert_eq!(child_summary.parent.as_ref().map(|entity| entity.key), Some(root));
+    assert_eq!(
+        child_summary.parent_deletion.as_ref().map(|row| row.id),
+        Some(deletion)
+    );
     assert!(matches!(
         trash.restore_from_deletion(admin, child_deletion).await,
         Err(DomainError::Invalid(_))
@@ -395,6 +414,14 @@ async fn hierarchy(f: &Fixture) -> Result {
     assert_eq!(trash.restore_from_deletion(admin, child_deletion).await?, 16);
     assert!(repo.hover_preview(admin, previous.id).await?.is_some());
     let deletion = trash.soft_destroy_page(admin, root.id).await?;
+    let record = trash
+        .list_deletions(admin)
+        .await?
+        .into_iter()
+        .find(|row| row.id == deletion)
+        .ok_or("missing second root deletion record")?;
+    let summary = trash.deletion_summary(admin, &record).await?;
+    assert_eq!(summary.pages.len(), 16);
     assert_eq!(trash.destroy_from_deletion(admin, deletion).await?, 17);
     assert_eq!(f.count("oxshelf_page_ancestors").await?, 0);
     assert_eq!(f.count("oxshelf_page_extensions").await?, 0);
@@ -637,6 +664,80 @@ async fn write_authorization(f: &Fixture) -> Result {
     TrashCan::new(repo).soft_destroy_page(&editor, parent.id).await?;
     assert!(repo.visible_page(&editor, draft.entity.key.id).await?.is_none());
     assert!(repo.visible_page(&editor, parent.id).await?.is_none());
+
+    // Book-to-shelf conversion must not confuse a chapter ID with an unrelated
+    // hidden nested page sharing the same numeric ID (valid in BookStack schemas).
+    let convert_book = f.book("Convertible Handbook").await?;
+    let secret_book = f.book("Unrelated Secret Book").await?;
+    let secret_parent = f.page(&secret_book, None, "Secret Root", "").await?.key;
+    let colliding_page = f.page(&secret_book, None, "Hidden Nested Page", "").await?.key;
+    let entities = f.table("entities");
+    let containers = f.table("entity_container_data");
+    f.run(format!(
+        "INSERT INTO {entities} (id,type,name,slug,book_id,priority,created_by,updated_by,owned_by) \
+         VALUES ({},'chapter','Overlap Chapter','overlap-chapter',{},0,1,1,1)",
+        colliding_page.id, convert_book.key.id
+    ))
+    .await?;
+    f.run(format!(
+        "INSERT INTO {containers} (entity_id,entity_type,description,description_html) \
+         VALUES ({},'chapter','','')",
+        colliding_page.id
+    ))
+    .await?;
+    JointPermissionBuilder::new(repo).rebuild_for_all().await?;
+    repo.set_page_parent(&f.admin, colliding_page.id, Some(secret_parent.id))
+        .await?;
+    let converter_role = repo
+        .create_role(
+            &f.admin,
+            &RoleInput {
+                name: "Book converter",
+                permissions: &[
+                    Permission::BookshelfCreateAll,
+                    Permission::BookCreateAll,
+                    Permission::BookViewAll,
+                    Permission::BookUpdateAll,
+                    Permission::BookDeleteAll,
+                    Permission::ChapterViewAll,
+                    Permission::ChapterUpdateAll,
+                    Permission::ChapterDeleteAll,
+                    Permission::PageViewAll,
+                    Permission::PageUpdateAll,
+                    Permission::PageDeleteAll,
+                ],
+                ..Default::default()
+            },
+        )
+        .await?
+        .id;
+    let converter_user = repo
+        .create_user(
+            &f.admin,
+            &UserInput {
+                name: "Jane Van Placeholder",
+                email: "book-converter@example.test",
+                password: Some("fixture-only password"),
+                role_ids: &[converter_role],
+            },
+        )
+        .await?;
+    f.rule(
+        secret_parent,
+        EntityPermissionRule {
+            role_id: converter_role,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let converter = repo.user_context(converter_user.id).await?;
+    let storage_dir = tempfile::tempdir()?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
+    let storage = MediaStorage::new(&config, storage_dir.path())?;
+    let shelf = repo
+        .convert_book_to_shelf(&converter, convert_book.key.id, &storage)
+        .await?;
+    assert_eq!(shelf.key.kind, EntityType::Shelf);
     Ok(())
 }
 

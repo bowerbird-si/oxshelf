@@ -13,7 +13,7 @@
                 </div>
             </div>
         @endif
-        @if(['book', 'chapter'].contains_strict(deletion.deletable.type))
+        @if(['book', 'chapter'].contains_strict(deletion.deletable.type) || (deletion.deletable.type == 'page' && deletion.deletable.pages.len() > 0))
             <div class="pl-l block inline">
                 <div class="text-page">
                     @icon('page') {{ php::echo(trans_choice('entities.x_pages', deletion.deletable.pages.len())) }}

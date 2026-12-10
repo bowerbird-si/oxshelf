@@ -468,8 +468,10 @@ impl<'a> ImageService<'a> {
         let mut commit_attempted = false;
         let result = async {
             let mut tx = self.repo.begin_domain().await?;
+            let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+            actor.require(Permission::ImageCreateAll)?;
+            self.check_page_on(&mut tx, &actor, page, true).await?;
             self.create_files(&mut tx, &path, processed, &mut created).await?;
-            self.check_page_on(&mut tx, actor, page, true).await?;
             let table = self.repo.table("images");
             let inserted = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
@@ -478,10 +480,10 @@ impl<'a> ImageService<'a> {
             .insert_id(&mut *tx).await?;
             commit_attempted = true;
             tx.commit().await?;
-            Ok(inserted as u32)
+            Ok((inserted as u32, actor))
         }.await;
         match result {
-            Ok(id) => self.details(actor, id).await,
+            Ok((id, actor)) => self.details(&actor, id).await,
             Err(error) => {
                 if commit_attempted {
                     self.clean_created_reconciled_locked(Disk::Image, &created).await;
@@ -709,13 +711,15 @@ impl<'a> ImageService<'a> {
     /// Renames an image without changing its storage URL.
     pub async fn rename(&self, actor: &UserContext, id: u32, name: &str) -> DomainResult<ImageRecord> {
         let name = display_name(name, 2)?;
-        self.update_gallery(actor, id, Some(name), None).await?;
-        self.details(actor, id).await
+        let actor = self.update_gallery(actor, id, Some(name), None).await?;
+        self.details(&actor, id).await
     }
 
     /// Replaces an image without changing its format, and rebuilds the thumbnails.
     pub async fn replace(&self, actor: &UserContext, id: u32, name: &str, data: Vec<u8>) -> DomainResult<()> {
-        self.update_gallery(actor, id, None, Some((name, data))).await
+        self.update_gallery(actor, id, None, Some((name, data)))
+            .await
+            .map(|_| ())
     }
 
     /// Updates a page image's name and optional replacement in one mutation.
@@ -727,8 +731,8 @@ impl<'a> ImageService<'a> {
         file: Option<(&str, Vec<u8>)>,
     ) -> DomainResult<ImageRecord> {
         let name = name.map(|value| display_name(value, 1)).transpose()?;
-        self.update_gallery(actor, id, name, file).await?;
-        self.details(actor, id).await
+        let actor = self.update_gallery(actor, id, name, file).await?;
+        self.details(&actor, id).await
     }
 
     async fn update_gallery(
@@ -737,11 +741,12 @@ impl<'a> ImageService<'a> {
         id: u32,
         name: Option<&str>,
         file: Option<(&str, Vec<u8>)>,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<UserContext> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
-        let row = self.visible_on(&mut tx, actor, id).await?;
-        if !self.can_update(actor, &row) {
+        let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        let row = self.visible_on(&mut tx, &actor, id).await?;
+        if !self.can_update(&actor, &row) {
             return Err(DomainError::Forbidden);
         }
         let mut backups = Vec::new();
@@ -795,7 +800,7 @@ impl<'a> ImageService<'a> {
         {
             log::warn!("Failed to clean up old renditions for image {id}: {error}");
         }
-        Ok(())
+        Ok(actor)
     }
 
     async fn backup(&self, path: &str) -> DomainResult<Option<ImageBackup>> {
@@ -841,8 +846,9 @@ impl<'a> ImageService<'a> {
     pub async fn rebuild(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
-        let row = self.visible_on(&mut tx, actor, id).await?;
-        if !self.can_update(actor, &row) {
+        let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        let row = self.visible_on(&mut tx, &actor, id).await?;
+        if !self.can_update(&actor, &row) {
             return Err(DomainError::Forbidden);
         }
         if !matches!(self.path_owner_on(&mut tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id)
@@ -932,8 +938,9 @@ impl<'a> ImageService<'a> {
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
-        let row = self.visible_on(&mut tx, actor, id).await?;
-        if !self.can_delete(actor, &row) {
+        let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        let row = self.visible_on(&mut tx, &actor, id).await?;
+        if !self.can_delete(&actor, &row) {
             return Err(DomainError::Forbidden);
         }
         let owned = matches!(self.path_owner_on(&mut *tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id);

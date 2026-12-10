@@ -977,3 +977,145 @@ async fn web_image_editor_waits_for_domain_lock_and_rechecks_ancestors() -> Resu
     })
     .await
 }
+
+#[tokio::test]
+async fn web_image_editor_reloads_revoked_grants_under_domain_lock() -> Result {
+    use oxshelf_core::{
+        db::DbPool,
+        media::{ImageService, PageImageKind},
+        schema::TablePrefix,
+    };
+    use std::time::Duration;
+    live(|f| async move {
+        let target_page = page(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let role = f
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Revocable image editor",
+                    permissions: &[
+                        Permission::BookViewAll,
+                        Permission::PageViewAll,
+                        Permission::PageUpdateAll,
+                        Permission::ImageCreateAll,
+                        Permission::ImageUpdateAll,
+                        Permission::ImageDeleteAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = f
+            .repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Jane Van Placeholder",
+                    email: "revocable-image-editor@example.test",
+                    password: Some("fixture-only password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        let stale_actor = f.repo.user_context(user.id).await?;
+        let mut app = App::new_with_user(&f, &[], Some(user.id)).await?;
+        let png = Image::create(46, 22)?.to_png()?.into_bytes();
+        let image = app
+            .upload(Method::POST, "/images/gallery", target_page, "KeepMe.png", &png)
+            .await?
+            .json()?;
+        let image_id = u32::try_from(image["id"].as_u64().ok_or("missing image ID")?)?;
+        let route = format!("/images/{image_id}");
+        let file = format!("{route}/file");
+        let replacement = Image::create(13, 17)?.to_png()?.into_bytes();
+        app.session = READER_SESSION;
+
+        let roles = f.table("roles");
+        let permission_role = f.table("permission_role");
+        let role_permissions = f.table("role_permissions");
+        let prefix = TablePrefix::new(
+            roles
+                .trim_matches('`')
+                .strip_suffix("roles")
+                .ok_or("missing test prefix")?,
+        )?;
+        let pool: DbPool = f.pool.clone().into();
+
+        // Hold the domain lock, let an authenticated PUT wait on it with its
+        // pre-revocation UserContext, then revoke ImageUpdateAll before commit.
+        let mut lock = pool.begin_domain(&prefix).await?;
+        let mut rename_req = Box::pin(app.request(
+            Method::PUT,
+            &route,
+            true,
+            &[("content-type", "application/x-www-form-urlencoded")],
+            Body::from("name=StaleRename"),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut rename_req)
+                .await
+                .is_err()
+        );
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {permission_role} WHERE role_id=? AND permission_id IN (\
+             SELECT id FROM {role_permissions} WHERE name IN ('image-create-all','image-update-all','image-delete-all'))"
+        )))
+        .bind(role.id)
+        .execute(&mut *lock)
+        .await?;
+        lock.commit().await?;
+        rename_req.await?.status(StatusCode::FORBIDDEN);
+
+        app.upload(Method::PUT, &file, target_page, "Replacement.png", &replacement)
+            .await?
+            .status(StatusCode::FORBIDDEN);
+
+        // Direct service calls with a stale UserContext must also reject under the lock.
+        let storage_config = OxShelfConfig::from_pairs([("APP_URL", APP)])?;
+        let storage = oxshelf_core::media::MediaStorage::new(&storage_config, app.root.path())?;
+        let images = ImageService::new(&f.repo, &storage);
+        assert!(matches!(
+            images.rename(&stale_actor, image_id, "StaleDirect").await,
+            Err(oxshelf_core::DomainError::Forbidden)
+        ));
+        assert!(matches!(
+            images
+                .replace(&stale_actor, image_id, "Replacement.png", replacement.clone())
+                .await,
+            Err(oxshelf_core::DomainError::Forbidden)
+        ));
+        assert!(matches!(
+            images.rebuild(&stale_actor, image_id).await,
+            Err(oxshelf_core::DomainError::Forbidden)
+        ));
+        assert!(matches!(
+            images.delete(&stale_actor, image_id).await,
+            Err(oxshelf_core::DomainError::Forbidden)
+        ));
+        assert!(matches!(
+            images
+                .create_named(
+                    &stale_actor,
+                    PageImageKind::Gallery,
+                    target_page,
+                    "StaleUpload.png",
+                    replacement,
+                    None,
+                )
+                .await,
+            Err(oxshelf_core::DomainError::Forbidden)
+        ));
+
+        let table = f.table("images");
+        let name: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT name FROM {table} WHERE id=?")))
+                .bind(image_id)
+                .fetch_one(&f.pool)
+                .await?;
+        assert_eq!(name, image["name"].as_str().ok_or("missing image name")?);
+        Ok(())
+    })
+    .await
+}

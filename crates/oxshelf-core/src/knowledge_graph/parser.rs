@@ -230,10 +230,27 @@ fn markdown_spans(input: &str, links: &mut Spans) {
     let options = Options::all() - Options::ENABLE_WIKILINKS;
     for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
         let text_or_html = matches!(event, Event::Text(_) | Event::Html(_) | Event::InlineHtml(_));
-        if text_or_html && blocked == 0 && html.active() && html_end < range.start {
+        let opaque_leaf = matches!(
+            event,
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_)
+        );
+        let opaque_start = matches!(
+            event,
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. })
+        );
+        if (text_or_html || opaque_leaf || opaque_start)
+            && blocked == 0
+            && html.active()
+            && html_end < range.start
+        {
             // CommonMark can interpret a line of a multiline closing tag as a
-            // block marker. Continue the HTML state through those source bytes.
+            // block marker. Continue the HTML state through those source bytes
+            // while skipping opaque code, math, link, and image spans.
             scan_prose(input, html_end..range.start, Some(&mut html), links);
+            html_end = range.start;
+            if links.len() == MAX_LINKS {
+                return;
+            }
         }
         if matches!(event, Event::Text(_)) && blocked == 0 && !html.active() {
             if let Some(previous) = &mut prose
@@ -250,17 +267,29 @@ fn markdown_spans(input: &str, links: &mut Spans) {
                 scan_prose(input, previous, None, links);
             }
             match event {
-                Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => blocked += 1,
-                Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => blocked -= 1,
+                Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
+                    html_end = html_end.max(range.end);
+                    blocked += 1;
+                }
+                Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => {
+                    html_end = html_end.max(range.end);
+                    blocked -= 1;
+                }
+                Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+                    html_end = html_end.max(range.end);
+                }
                 // Raw HTML blocks can also contain ordinary prose after
                 // a closing tag. Track their HTML context across events.
                 Event::Html(_) | Event::InlineHtml(_) if blocked == 0 => {
-                    html_end = range.end;
+                    html_end = html_end.max(range.end);
                     scan_prose(input, range, Some(&mut html), links);
                 }
                 Event::Text(_) if blocked == 0 && html.active() => {
-                    html_end = range.end;
+                    html_end = html_end.max(range.end);
                     scan_prose(input, range, Some(&mut html), links);
+                }
+                _ if blocked > 0 => {
+                    html_end = html_end.max(range.end);
                 }
                 _ => {}
             }
@@ -365,5 +394,33 @@ a link]]",
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn markdown_opaque_spans_do_not_close_html_code_suppression() {
+        let cases = [
+            ("<code>`</code>` [[Ignored]]</code> [[Visible]]", vec!["Visible"]),
+            ("<code> `</code>` [[Ignored]]</code> [[Visible]]", vec!["Visible"]),
+            (
+                "<code>\n\n```html\n</code>\n```\n\n[[Ignored]]\n</code> [[Visible]]",
+                vec!["Visible"],
+            ),
+            (
+                "<code>[</code>](https://example.test) [[Ignored]]</code> [[Visible]]",
+                vec!["Visible"],
+            ),
+            (
+                "<code\n  class=\"x\">[[Ignored]]</code\n >\n`[[CodeSpan]]` [[Visible]]",
+                vec!["Visible"],
+            ),
+            ("<code>`</code>` [[Ignored]]</code>", vec![]),
+        ];
+        for (input, expected) in cases {
+            let names: Vec<_> = wikilink_spans(input, true)
+                .into_iter()
+                .map(|(_, link)| link.page_name().to_owned())
+                .collect();
+            assert_eq!(names, expected, "input: {input:?}");
+        }
     }
 }

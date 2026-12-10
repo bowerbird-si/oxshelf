@@ -1850,7 +1850,7 @@ impl Repository {
     ) -> DomainResult<bool> {
         let access = PermissionApplicator::new(self, actor);
         for row in rows {
-            if row.deleted_at.is_none() {
+            if row.key.kind == EntityType::Page && row.deleted_at.is_none() {
                 self.require_page_hierarchy_on(db, actor, row.key.id).await?;
             }
             // View also enforces ownership of drafts, even for an administrator.

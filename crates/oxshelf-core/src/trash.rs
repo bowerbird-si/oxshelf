@@ -52,9 +52,9 @@ pub struct DeletionSummary {
     pub entity: Option<Entity>,
     /// Child chapters deleted beneath a book.
     pub chapters: Vec<Entity>,
-    /// Child pages deleted beneath a book or chapter.
+    /// Child pages deleted beneath a book, chapter, or parent page.
     pub pages: Vec<Entity>,
-    /// Immediate parent book or chapter, if any.
+    /// Immediate parent book, chapter, or page, if any.
     pub parent: Option<Entity>,
     /// Deletion record for the trashed parent, if the parent itself is in the recycle bin.
     pub parent_deletion: Option<Deletion>,
@@ -244,9 +244,40 @@ impl<'a> TrashCan<'a> {
                 .bind(root.key.id)
                 .fetch_all(&self.0.pool)
                 .await?;
+            } else if root.key.kind == EntityType::Page {
+                let closure = self.0.table("oxshelf_page_ancestors");
+                // Match `tree()` so permanent-delete confirmation shows every
+                // descendant page that will be destroyed with this page.
+                pages = crate::db::query_as(AssertSqlSafe(format!(
+                    "SELECT e.* FROM {entities} e JOIN {closure} a ON a.descendant_page_id=e.id \
+                     WHERE a.ancestor_page_id=? AND e.type='page' \
+                     ORDER BY a.depth{},e.priority{},e.id",
+                    self.0.kind().asc(),
+                    self.0.kind().asc(),
+                )))
+                .bind(root.key.id)
+                .fetch_all(&self.0.pool)
+                .await?;
             }
         }
-        let parent: Option<Entity> = match entity.as_ref().and_then(Self::parent_key) {
+        let parent_key = match entity.as_ref() {
+            Some(root) if root.key.kind == EntityType::Page => {
+                let extensions = self.0.table("oxshelf_page_extensions");
+                let parent_page: Option<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
+                    "SELECT parent_page_id FROM {extensions} WHERE page_id=?"
+                )))
+                .bind(root.key.id)
+                .fetch_optional(&self.0.pool)
+                .await?
+                .flatten();
+                parent_page
+                    .map(|id| EntityKey::new(id, EntityType::Page))
+                    .or_else(|| Self::parent_key(root))
+            }
+            Some(root) => Self::parent_key(root),
+            None => None,
+        };
+        let parent: Option<Entity> = match parent_key {
             Some(parent_key) => {
                 crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {entities} WHERE id=? AND type=?"

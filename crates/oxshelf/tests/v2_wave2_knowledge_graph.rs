@@ -1142,3 +1142,51 @@ async fn rest_projects_only_visible_default_templates_and_comments() -> Result {
     })
     .await
 }
+
+#[tokio::test]
+async fn mysql_recycle_bin_destroy_confirmation_lists_nested_subpages() -> Result {
+    live(|f| async move {
+        let wiki = Wiki::mysql(&f, "https://example.test/wiki").await?;
+        let book = wiki.book("Recycle Handbook").await?;
+        let root = wiki.page(&book, "Root Deleted Page", "<p>Root</p>").await?;
+        let child = wiki.page(&book, "Nested Child Page", "<p>Child</p>").await?;
+        let grandchild = wiki
+            .page(&book, "Nested Grandchild Page", "<p>Grandchild</p>")
+            .await?;
+        wiki.parent(&child, &root).await?;
+        wiki.parent(&grandchild, &child).await?;
+
+        let deletion_id = TrashCan::new(&wiki.repo)
+            .soft_destroy_page(&wiki.admin, root.key.id)
+            .await?;
+
+        let index = wiki.html("/settings/recycle-bin").await?;
+        assert!(index.contains("Root Deleted Page"), "{index}");
+        assert!(index.contains("2 Pages"), "{index}");
+
+        let confirm = wiki
+            .html(&format!("/settings/recycle-bin/{deletion_id}/destroy"))
+            .await?;
+        assert!(confirm.contains("Root Deleted Page"), "{confirm}");
+        assert!(confirm.contains("Nested Child Page"), "{confirm}");
+        assert!(confirm.contains("Nested Grandchild Page"), "{confirm}");
+
+        let deleted = wiki
+            .request(
+                Method::DELETE,
+                &format!("/settings/recycle-bin/{deletion_id}"),
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("x-csrf-token", CSRF),
+                ],
+                format!("_token={CSRF}"),
+            )
+            .await?;
+        assert!(deleted.status().is_redirection(), "{}", deleted.status());
+        assert!(wiki.repo.entity(root.key).await?.is_none());
+        assert!(wiki.repo.entity(child.key).await?.is_none());
+        assert!(wiki.repo.entity(grandchild.key).await?.is_none());
+        Ok(())
+    })
+    .await
+}

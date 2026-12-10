@@ -4,7 +4,7 @@
         @include('settings.recycle-bin.parts.entity-display-item', { entity: chapter })
     @endforeach
 @endif
-@if(php::boolval([entity.type].contains_strict('book')) || php::boolval([entity.type].contains_strict('chapter')))
+@if(php::boolval([entity.type].contains_strict('book')) || php::boolval([entity.type].contains_strict('chapter')) || php::boolval([entity.type].contains_strict('page')))
     @foreach(page in entity.pages)
         @include('settings.recycle-bin.parts.entity-display-item', { entity: page })
     @endforeach
