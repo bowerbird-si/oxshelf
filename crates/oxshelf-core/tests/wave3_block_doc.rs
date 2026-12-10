@@ -208,11 +208,13 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     }
     assert_eq!(render_html(&lossy.doc)?, "<p>Safe text</p>");
 
-    // Escaped wikilinks and includes must stay literal text (never active links
-    // or includes) across Markdown conversion, HTML conversion, and derived
-    // Markdown emission—including inside HTML-fallback containers.
+    // Escaped wikilinks stay literal text and lossless across Markdown and HTML
+    // conversion, including inside HTML-fallback containers. Escaped includes
+    // (`\{{@…}}`) are expanded by live BookStack/PageIncludeParser, so
+    // conversion keeps them literal (no transclusion after publish) AND reports
+    // conversion loss.
     let escaped_md = concat!(
-        "\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and \\{{@123#section}} and [[Real]] and \\\\[[AfterSlash]]\n\n",
+        "\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and [[Real]] and \\\\[[AfterSlash]]\n\n",
         "> \\[[Quoted]]\n\n",
         "- \\[[Listed]]\n\n",
         "**\\[[Bolded]]**"
@@ -225,15 +227,31 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         .map(|link| link.raw_target().to_owned())
         .collect();
     assert_eq!(parsed_targets, vec!["Real", "AfterSlash"], "{rendered_md}");
-    assert!(
-        !escaped_doc.doc.as_json().to_string().contains("\"includeTag\""),
-        "{}",
-        escaped_doc.doc.as_json()
-    );
-    let escaped_rendered_html = render_html(&escaped_doc.doc)?;
+
     let empty_cache = std::collections::HashMap::new();
     let section_cache =
         std::collections::HashMap::from([(123, Some("<p id=\"section\">SECRET INCLUDE</p>".into()))]);
+
+    let escaped_inc_md = from_markdown("\\{{@123#section}} and [[Real]]");
+    assert!(
+        !escaped_inc_md.lossless
+            && escaped_inc_md
+                .warnings
+                .iter()
+                .any(|w| w.message().contains("Unsupported include tag")),
+        "{:?}",
+        escaped_inc_md.warnings
+    );
+    assert!(
+        !escaped_inc_md
+            .doc
+            .as_json()
+            .to_string()
+            .contains("\"includeTag\""),
+        "{}",
+        escaped_inc_md.doc.as_json()
+    );
+    let escaped_rendered_html = render_html(&escaped_inc_md.doc)?;
     let (expanded_md_empty, needed_md_empty) = oxshelf_core::references::PageIncludeParser::render_fragment(
         &escaped_rendered_html,
         1,
@@ -256,6 +274,7 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "{expanded_md}"
     );
     let unescaped_include = from_markdown("{{@123#section}}");
+    assert!(unescaped_include.lossless, "{:?}", unescaped_include.warnings);
     let unescaped_html = render_html(&unescaped_include.doc)?;
     let (_, needed_active) = oxshelf_core::references::PageIncludeParser::render_fragment(
         &unescaped_html,
@@ -265,22 +284,48 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     )?;
     assert_eq!(needed_active, vec![123]);
 
-    let escaped_html = from_html(
-        "<p>\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and \\{{@123#section}} and [[Real]]</p>",
-    );
+    let escaped_html = from_html("<p>\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and [[Real]]</p>");
     assert!(escaped_html.lossless, "{:?}", escaped_html.warnings);
-    assert!(
-        !escaped_html.doc.as_json().to_string().contains("\"includeTag\""),
-        "{}",
-        escaped_html.doc.as_json()
-    );
     let html_targets: Vec<String> =
         oxshelf_core::knowledge_graph::parse_wikilinks(&render_markdown(&escaped_html.doc)?)
             .into_iter()
             .map(|link| link.raw_target().to_owned())
             .collect();
     assert_eq!(html_targets, vec!["Real"]);
-    let escaped_html_out = render_html(&escaped_html.doc)?;
+
+    // Live PageIncludeParser expands `<p>\{{@123#section}}</p>`, so converting
+    // it to non-expanding literal text must report conversion loss.
+    let legacy_escaped_inc_html = "<p>\\{{@123#section}} and [[Real]]</p>";
+    let (live_before, needed_before) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        legacy_escaped_inc_html,
+        1,
+        &section_cache,
+        65536,
+    )?;
+    assert!(
+        needed_before.is_empty() && live_before.contains("SECRET INCLUDE"),
+        "{live_before}"
+    );
+    let escaped_inc_html = from_html(legacy_escaped_inc_html);
+    assert!(
+        !escaped_inc_html.lossless
+            && escaped_inc_html
+                .warnings
+                .iter()
+                .any(|w| w.message().contains("Unsupported include tag")),
+        "{:?}",
+        escaped_inc_html.warnings
+    );
+    assert!(
+        !escaped_inc_html
+            .doc
+            .as_json()
+            .to_string()
+            .contains("\"includeTag\""),
+        "{}",
+        escaped_inc_html.doc.as_json()
+    );
+    let escaped_html_out = render_html(&escaped_inc_html.doc)?;
     let (expanded_html_empty, needed_html_empty) =
         oxshelf_core::references::PageIncludeParser::render_fragment(
             &escaped_html_out,
@@ -520,9 +565,10 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     }
 
     // Valid wikilinks with Markdown-active characters (math `$x$`, emphasis
-    // `*Read*`, quotes, dashes) — including after a blank line (`\n\n`) in
-    // unmarked OR inline-code text — must preserve exact target, label, and
-    // graph extraction in BOTH HTML and Markdown projections.
+    // `*Read*`, quotes, dashes) — including after blank lines (`\n\n`) in
+    // unmarked text, inline code, image/link attributes, code blocks, Mermaid
+    // blocks, or consecutive hard breaks — must preserve exact target, label,
+    // and graph extraction in BOTH HTML and Markdown projections.
     let special_wiki = validate(&root(vec![
         json!({
             "type": "paragraph",
@@ -544,6 +590,45 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
                 {"type": "wikilink", "attrs": {"target": "Cost $x$"}}
             ]
         }),
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "image", "attrs": {"src": "/img/a.png", "alt": "Intro\n\n", "title": "Sub\n\nEnd"}},
+                {"type": "wikilink", "attrs": {"target": "Cost $x$"}}
+            ]
+        }),
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "ref", "marks": [{"type": "link", "attrs": {"href": "/docs", "title": "A\n\nB"}}]},
+                {"type": "wikilink", "attrs": {"target": "Cost $x$"}}
+            ]
+        }),
+        json!({
+            "type": "blockquote",
+            "content": [
+                {"type": "codeBlock", "content": [{"type": "text", "text": "a\n\nb"}]},
+                {"type": "mermaid", "attrs": {"code": "flowchart TD\n\nA-->B"}},
+                {"type": "paragraph", "content": [{"type": "wikilink", "attrs": {"target": "Cost $x$"}}]}
+            ]
+        }),
+        json!({
+            "type": "heading",
+            "attrs": {"level": 2},
+            "content": [
+                {"type": "text", "text": "Line 1"},
+                {"type": "hardBreak"},
+                {"type": "text", "text": "Line 2"}
+            ]
+        }),
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "hardBreak"},
+                {"type": "hardBreak"},
+                {"type": "wikilink", "attrs": {"target": "Guide"}}
+            ]
+        }),
     ]))?;
     let special_html = render_html(&special_wiki)?;
     let special_md = render_markdown(&special_wiki)?;
@@ -557,30 +642,70 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             oxshelf_core::knowledge_graph::wikilink_spans(&special_md, true),
         ),
     ] {
-        assert_eq!(links.len(), 3, "{format}: {links:?} in {special_md}");
+        assert_eq!(links.len(), 7, "{format}: {links:?} in {special_md}");
         assert_eq!(links[0].1.raw_target(), "Cost $x$ -- v1.2", "{format}");
         assert_eq!(links[0].1.alias(), Some("*Read* \"now\" 'ok'"), "{format}");
-        assert_eq!(links[1].1.raw_target(), "Cost $x$", "{format}");
-        assert_eq!(links[2].1.raw_target(), "Cost $x$", "{format}");
+        for (idx, (_, link)) in links.iter().enumerate().take(6).skip(1) {
+            assert_eq!(link.raw_target(), "Cost $x$", "{format} idx={idx}");
+        }
+        assert_eq!(links[6].1.raw_target(), "Guide", "{format}");
     }
     for (format, reimported) in [
         ("html", from_html(&special_html)),
         ("markdown", from_markdown(&special_md)),
     ] {
         assert!(reimported.lossless, "{format}: {:?}", reimported.warnings);
-        let link = &reimported.doc.as_json()["content"][0]["content"][0];
+        let root_nodes = &reimported.doc.as_json()["content"];
+        let link = &root_nodes[0]["content"][0];
         assert_eq!(link["type"], "wikilink", "{format}: {link}");
         assert_eq!(link["attrs"]["target"], "Cost $x$ -- v1.2", "{format}: {link}");
         assert_eq!(link["attrs"]["label"], "*Read* \"now\" 'ok'", "{format}: {link}");
-        let p2 = &reimported.doc.as_json()["content"][1]["content"];
+        let p2 = &root_nodes[1]["content"];
         assert_eq!(p2[0]["text"], "Intro\n\n", "{format}: {p2}");
         assert_eq!(p2[1]["type"], "wikilink", "{format}: {p2}");
         assert_eq!(p2[1]["attrs"]["target"], "Cost $x$", "{format}: {p2}");
-        let p3 = &reimported.doc.as_json()["content"][2]["content"];
+        let p3 = &root_nodes[2]["content"];
         assert_eq!(p3[0]["text"], "Intro\n\n", "{format}: {p3}");
         assert_eq!(p3[0]["marks"][0]["type"], "code", "{format}: {p3}");
         assert_eq!(p3[1]["type"], "wikilink", "{format}: {p3}");
         assert_eq!(p3[1]["attrs"]["target"], "Cost $x$", "{format}: {p3}");
+        let p4 = &root_nodes[3]["content"];
+        assert_eq!(p4[0]["type"], "image", "{format}: {p4}");
+        assert_eq!(
+            p4[0]["attrs"]["alt"],
+            if format == "markdown" {
+                "Intro\n\n"
+            } else {
+                "Intro"
+            },
+            "{format}: {p4}"
+        );
+        assert_eq!(p4[0]["attrs"]["title"], "Sub\n\nEnd", "{format}: {p4}");
+        assert_eq!(p4[1]["type"], "wikilink", "{format}: {p4}");
+        assert_eq!(p4[1]["attrs"]["target"], "Cost $x$", "{format}: {p4}");
+        let p5 = &root_nodes[4]["content"];
+        assert_eq!(p5[0]["marks"][0]["attrs"]["title"], "A\n\nB", "{format}: {p5}");
+        assert_eq!(p5[1]["type"], "wikilink", "{format}: {p5}");
+        assert_eq!(p5[1]["attrs"]["target"], "Cost $x$", "{format}: {p5}");
+        let bq = &root_nodes[5]["content"];
+        assert_eq!(bq[0]["type"], "codeBlock", "{format}: {bq}");
+        assert_eq!(bq[0]["content"][0]["text"], "a\n\nb", "{format}: {bq}");
+        assert_eq!(bq[1]["type"], "mermaid", "{format}: {bq}");
+        assert_eq!(bq[1]["attrs"]["code"], "flowchart TD\n\nA-->B", "{format}: {bq}");
+        assert_eq!(bq[2]["content"][0]["type"], "wikilink", "{format}: {bq}");
+        assert_eq!(
+            bq[2]["content"][0]["attrs"]["target"], "Cost $x$",
+            "{format}: {bq}"
+        );
+        assert_eq!(root_nodes[6]["type"], "heading", "{format}: {}", root_nodes[6]);
+        assert_eq!(root_nodes[6]["content"][1]["type"], "hardBreak", "{format}");
+        assert_eq!(root_nodes[6]["content"][2]["text"], "Line 2", "{format}");
+        assert_eq!(root_nodes[7]["content"][0]["type"], "hardBreak", "{format}");
+        assert_eq!(root_nodes[7]["content"][1]["type"], "hardBreak", "{format}");
+        assert_eq!(
+            root_nodes[7]["content"][2]["attrs"]["target"], "Guide",
+            "{format}"
+        );
     }
 
     // Legacy HTML containing an active graph wikilink or active legacy include
@@ -678,16 +803,89 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&after_textarea_comment.doc)?, true)
             .is_empty()
     );
-    let encoded_inc = from_html("<p>&#123;&#123;@123}}</p>");
-    assert!(encoded_inc.lossless, "{:?}", encoded_inc.warnings);
-    assert!(!encoded_inc.doc.as_json().to_string().contains("\"includeTag\""));
-    let (_, enc_inc_needed) = oxshelf_core::references::PageIncludeParser::render_fragment(
-        &render_html(&encoded_inc.doc)?,
-        1,
-        &empty_cache,
-        65536,
-    )?;
-    assert!(enc_inc_needed.is_empty());
+    // Entity-decoded includes (`{{@42}&#125;` and `&#123;&#123;@123}}`) are
+    // expanded by live PageIncludeParser on the legacy DOM; conversion must
+    // keep them literal (non-expanding) AND report conversion loss.
+    for (label, html_src, expected_id) in [
+        ("closing brace entity", "<p>{{@42}&#125;</p>", 42u64),
+        ("opening brace entities", "<p>&#123;&#123;@123}}</p>", 123u64),
+    ] {
+        let (_, needed_legacy) =
+            oxshelf_core::references::PageIncludeParser::render_fragment(html_src, 1, &empty_cache, 65536)?;
+        assert_eq!(needed_legacy, vec![expected_id], "{label}");
+        let encoded_inc = from_html(html_src);
+        assert!(
+            !encoded_inc.lossless
+                && encoded_inc
+                    .warnings
+                    .iter()
+                    .any(|w| w.message().contains("Unsupported include tag")),
+            "{label}: {:?}",
+            encoded_inc.warnings
+        );
+        assert!(
+            !encoded_inc.doc.as_json().to_string().contains("\"includeTag\""),
+            "{label}"
+        );
+        let (_, enc_inc_needed) = oxshelf_core::references::PageIncludeParser::render_fragment(
+            &render_html(&encoded_inc.doc)?,
+            1,
+            &empty_cache,
+            65536,
+        )?;
+        assert!(enc_inc_needed.is_empty(), "{label}");
+    }
+    for md_src in ["{{@42}&#125;", "<p>{{@42}&#125;</p>"] {
+        let conv = from_markdown(md_src);
+        assert!(
+            !conv.lossless
+                && conv
+                    .warnings
+                    .iter()
+                    .any(|w| w.message().contains("Unsupported include tag")),
+            "{md_src}: {:?}",
+            conv.warnings
+        );
+        assert!(!conv.doc.as_json().to_string().contains("\"includeTag\""));
+    }
+
+    // Wikilink oracle must verify past the 256-link graph cap so a 257th
+    // entity-mutated link (`[[Manual&sol;Guide]]` -> `Manual/Guide`) cannot
+    // silently alter its target without warning, while 257 ordinary valid
+    // links remain lossless.
+    let prefix_256 = "[[Page]] ".repeat(256);
+    for (label, conv) in [
+        (
+            "html 257th mutated",
+            from_html(&format!("<p>{prefix_256}[[Manual&sol;Guide]]</p>")),
+        ),
+        (
+            "markdown 257th mutated",
+            from_markdown(&format!("{prefix_256}[[Manual&sol;Guide]]")),
+        ),
+    ] {
+        assert!(
+            !conv.lossless
+                && conv
+                    .warnings
+                    .iter()
+                    .any(|w| w.message().contains("Unsupported wikilink syntax")),
+            "{label}: {:?}",
+            conv.warnings
+        );
+    }
+    for (label, conv) in [
+        (
+            "html 257 valid",
+            from_html(&format!("<p>{prefix_256}[[Page]]</p>")),
+        ),
+        (
+            "markdown 257 valid",
+            from_markdown(&format!("{prefix_256}[[Page]]")),
+        ),
+    ] {
+        assert!(conv.lossless, "{label}: {:?}", conv.warnings);
+    }
     let entity_then_real = from_html("<p>&#91;[[Guide]]</p>");
     assert!(entity_then_real.lossless, "{:?}", entity_then_real.warnings);
     assert_eq!(
@@ -1985,6 +2183,28 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
         )
         .await?;
     let guide_id = guide.entity.key.id;
+    let escaped_wiki_page = repo
+        .create_page(
+            actor,
+            book,
+            None,
+            &PageInput {
+                name: Some("Escaped Markdown Wikilink"),
+                markdown: Some("\\[[Guide]]\n\nOriginal paragraph"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        repo.visible_wikilinks(actor, escaped_wiki_page.entity.key.id)
+            .await?
+            .is_empty()
+    );
+    let loaded_wiki = repo
+        .load_page_doc_for_edit(actor, escaped_wiki_page.entity.key.id)
+        .await?;
+    assert!(loaded_wiki.lossless, "{:?}", loaded_wiki.conversion_warnings);
+
     let escaped_md = format!("\\[[Guide]] and \\{{{{@{guide_id}}}}}\n\nOriginal paragraph");
     let escaped_page = repo
         .create_page(
@@ -2000,8 +2220,23 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
         .await?;
     let escaped_id = escaped_page.entity.key.id;
     assert!(repo.visible_wikilinks(actor, escaped_id).await?.is_empty());
+    let rendered_legacy = oxshelf_core::references::PageIncludeParser::new(repo, actor)
+        .render(&escaped_page)
+        .await?;
+    assert!(
+        rendered_legacy.contains("Target secret include body"),
+        "{rendered_legacy}"
+    );
     let loaded_escaped = repo.load_page_doc_for_edit(actor, escaped_id).await?;
-    assert!(loaded_escaped.lossless);
+    assert!(
+        !loaded_escaped.lossless
+            && loaded_escaped
+                .conversion_warnings
+                .iter()
+                .any(|w| w.message().contains("Unsupported include tag")),
+        "{:?}",
+        loaded_escaped.conversion_warnings
+    );
     let mut edited_doc = loaded_escaped.doc.as_json().clone();
     edited_doc["content"][1]["content"][0]["text"] = json!("Updated paragraph");
     let published_escaped = repo

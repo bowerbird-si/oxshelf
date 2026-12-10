@@ -148,7 +148,7 @@ fn rejected(reason: &str) -> ConversionResult {
 /// assert!(result.lossless);
 /// ```
 pub fn from_html(html: &str) -> ConversionResult {
-    from_html_inner(html, None, html, false)
+    from_html_inner(html, None, html, false, false)
 }
 
 fn decode_symbol_entity(bytes: &[u8]) -> Option<(usize, char)> {
@@ -356,29 +356,30 @@ fn collect_doc_symbols(
 }
 
 fn from_html_inner(
-    html: &str,
+    raw_html: &str,
     escape_tag: Option<&str>,
     raw_source: &str,
     source_is_markdown: bool,
+    wrapped_markdown_escapes: bool,
 ) -> ConversionResult {
-    if html.len() > MAX_BYTES {
+    if raw_html.len() > MAX_BYTES {
         return rejected("HTML input exceeds 2 MiB");
     }
     let owned_tag;
     let effective_tag = if let Some(tag) = escape_tag {
         Some(tag)
-    } else if html.contains('&') {
-        owned_tag = unique_escape_tag(html);
+    } else if raw_html.contains('&') {
+        owned_tag = unique_escape_tag(raw_html);
         Some(owned_tag.as_str())
     } else {
         None
     };
     let html = match effective_tag {
-        Some(tag) => match guard_html_entities(html, tag) {
+        Some(tag) => match guard_html_entities(raw_html, tag) {
             Some(guarded) => guarded,
             None => return rejected("HTML input exceeds 2 MiB"),
         },
-        None => std::borrow::Cow::Borrowed(html),
+        None => std::borrow::Cow::Borrowed(raw_html),
     };
     let dom = Document::fragment(html.as_ref());
     let Some(root) = dom.root().first_element_child() else {
@@ -410,26 +411,40 @@ fn from_html_inner(
             Doc::empty()
         }
     };
-    // Cross-check exact graph wikilinks and PageIncludeParser include tags
-    // against the converted document so no symbol can be silently dropped or
-    // newly activated without a conversion warning.
+    // Cross-check exact graph wikilinks (across the full document budget) and
+    // PageIncludeParser include tags (against the original unguarded legacy DOM)
+    // so no symbol can be silently dropped, altered, or newly activated without
+    // a conversion warning.
     let mut doc_links = Vec::new();
     let mut doc_includes = Vec::new();
     collect_doc_symbols(&doc.root, &mut doc_links, &mut doc_includes);
     let source_links: Vec<(String, Option<String>)> =
-        crate::knowledge_graph::wikilink_spans(raw_source, source_is_markdown)
+        crate::knowledge_graph::wikilink_spans_with_limit(raw_source, source_is_markdown, MAX_NODES + 1)
             .into_iter()
             .map(|(_, link)| (link.raw_target().to_owned(), link.alias().map(str::to_owned)))
             .collect();
-    let links_match = if source_links.len() == 256 && doc_links.len() > 256 {
-        doc_links[..256] == source_links[..]
-    } else {
-        doc_links == source_links
-    };
-    if !links_match {
+    if doc_links != source_links {
         converter.warn("Unsupported wikilink syntax cannot be preserved as a link");
     }
-    let source_includes = crate::references::active_include_tags(root);
+    let source_includes = if wrapped_markdown_escapes {
+        let tag = escape_tag.unwrap_or_default();
+        let unguarded = raw_html
+            .replace(&format!("<{tag}>"), "")
+            .replace(&format!("</{tag}>"), "");
+        let orig_dom = Document::fragment(unguarded.as_str());
+        orig_dom
+            .root()
+            .first_element_child()
+            .map_or_else(Vec::new, crate::references::active_include_tags)
+    } else if matches!(html, std::borrow::Cow::Owned(_)) {
+        let orig_dom = Document::fragment(raw_html);
+        orig_dom
+            .root()
+            .first_element_child()
+            .map_or_else(Vec::new, crate::references::active_include_tags)
+    } else {
+        crate::references::active_include_tags(root)
+    };
     if doc_includes != source_includes {
         converter.warn("Unsupported include tag syntax cannot be preserved as an include");
     }
@@ -514,6 +529,7 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
     let mut depth = 0usize;
     let mut opaque = 0usize;
     let mut exceeded = false;
+    let mut wrapped_escapes = false;
     let mut consume_following_bracket_at: Option<usize> = None;
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -562,6 +578,7 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
                                 .get(range.clone())
                                 .is_some_and(|raw| raw != text.as_ref())));
                 if escaped_first {
+                    wrapped_escapes = true;
                     let (wrapped, rest) = if first == Some(b'[') && text.starts_with("[[") {
                         ("[[", &text[2..])
                     } else {
@@ -575,6 +592,7 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
                     ));
                 }
                 if is_second_of_escaped_opener {
+                    wrapped_escapes = true;
                     return Some(Event::InlineHtml(
                         format!("<{esc_tag}>[</{esc_tag}>{}", escape_inline_html(&text[1..])).into(),
                     ));
@@ -587,7 +605,7 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
     if html::write_html_fmt(&mut output, parser).is_err() || exceeded {
         return rejected("Markdown exceeds conversion node or nesting limits");
     }
-    from_html_inner(&output.0, Some(&esc_tag), markdown, true)
+    from_html_inner(&output.0, Some(&esc_tag), markdown, true, wrapped_escapes)
 }
 
 fn dom_fits(node: NodeRef<'_>, depth: usize, budget: &mut usize) -> bool {

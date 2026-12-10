@@ -182,10 +182,14 @@ fn write_guarded_text(
     }
 }
 
-fn attribute(out: &mut Output, key: &str, value: Option<&str>) -> fmt::Result {
+fn attribute(out: &mut Output, key: &str, value: Option<&str>, escape_newlines: bool) -> fmt::Result {
     if let Some(value) = value {
         write!(out, " {key}=\"")?;
-        escaped(out, value)?;
+        if escape_newlines {
+            escaped_with_newlines(out, value)?;
+        } else {
+            escaped(out, value)?;
+        }
         out.write_char('"')?;
     }
     Ok(())
@@ -249,9 +253,9 @@ fn html(
             for mark in &node.marks {
                 write!(out, "<{}", tag(mark))?;
                 if let Some(link) = &mark.link {
-                    attribute(out, "href", link.href.as_deref())?;
-                    attribute(out, "title", link.title.as_deref())?;
-                    attribute(out, "target", link.target.map(LinkTarget::as_str))?;
+                    attribute(out, "href", link.href.as_deref(), escape_symbols)?;
+                    attribute(out, "title", link.title.as_deref(), escape_symbols)?;
+                    attribute(out, "target", link.target.map(LinkTarget::as_str), escape_symbols)?;
                     if link.target == Some(LinkTarget::Blank) {
                         out.write_str(" rel=\"noopener noreferrer\"")?;
                     }
@@ -265,7 +269,7 @@ fn html(
                 !has_code,
                 split_trailing,
                 escape_symbols && !has_code,
-                escape_symbols && !in_code,
+                escape_symbols,
             )?;
             for mark in node.marks.iter().rev() {
                 write!(out, "</{}>", tag(mark))?;
@@ -292,18 +296,23 @@ fn html(
             )?;
             return out.write_str("</span>");
         }
-        Image => return image(out, node),
+        Image => return image(out, node, escape_symbols),
         Drawing => {
             write!(
                 out,
                 "<div class=\"ox-drawing {}\"",
                 node.attrs.drawing.map(DrawingKind::as_str).unwrap_or("drawio")
             )?;
-            attribute(out, "id", node.attrs.id.as_deref())?;
-            attribute(out, "drawio-diagram", node.attrs.diagram_id.as_deref())?;
+            attribute(out, "id", node.attrs.id.as_deref(), escape_symbols)?;
+            attribute(
+                out,
+                "drawio-diagram",
+                node.attrs.diagram_id.as_deref(),
+                escape_symbols,
+            )?;
             out.write_char('>')?;
             if node.attrs.src.as_deref().is_some() {
-                image(out, node)?;
+                image(out, node, escape_symbols)?;
             } else {
                 let alt = node.attrs.alt.as_deref().unwrap_or_default();
                 write_guarded_text(
@@ -325,7 +334,7 @@ fn html(
                 false,
                 SplitTrailing::default(),
                 false,
-                false,
+                escape_symbols,
             )?;
             return out.write_str("</code></pre>");
         }
@@ -351,7 +360,7 @@ fn html(
         Details => "details",
     };
     write!(out, "<{element}")?;
-    attribute(out, "id", node.attrs.id.as_deref())?;
+    attribute(out, "id", node.attrs.id.as_deref(), escape_symbols)?;
     match node.kind {
         Callout => write!(
             out,
@@ -477,11 +486,11 @@ fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) 
     Ok(())
 }
 
-fn image(out: &mut Output, node: &Node) -> fmt::Result {
+fn image(out: &mut Output, node: &Node, escape_newlines: bool) -> fmt::Result {
     out.write_str("<img")?;
-    attribute(out, "src", node.attrs.src.as_deref())?;
-    attribute(out, "alt", node.attrs.alt.as_deref())?;
-    attribute(out, "title", node.attrs.title.as_deref())?;
+    attribute(out, "src", node.attrs.src.as_deref(), escape_newlines)?;
+    attribute(out, "alt", node.attrs.alt.as_deref(), escape_newlines)?;
+    attribute(out, "title", node.attrs.title.as_deref(), escape_newlines)?;
     out.write_char('>')
 }
 
@@ -597,7 +606,6 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
                         }
                     }
                     IncludeTag | Wikilink => symbol(out, child, false)?,
-                    HardBreak => out.write_str("  \n")?,
                     _ => html(out, child, true, false, SplitTrailing::default())?,
                 }
             }

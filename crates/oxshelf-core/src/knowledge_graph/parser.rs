@@ -240,20 +240,28 @@ pub(super) fn parse(input: &str, markdown: bool) -> Vec<WikiLink> {
 /// assert_eq!(wikilink_spans("<p>[[Guide]]</p>", false)[0].0, 3..12);
 /// ```
 pub fn wikilink_spans(input: &str, markdown: bool) -> Vec<(std::ops::Range<usize>, WikiLink)> {
+    wikilink_spans_with_limit(input, markdown, MAX_LINKS)
+}
+
+pub(crate) fn wikilink_spans_with_limit(
+    input: &str,
+    markdown: bool,
+    limit: usize,
+) -> Vec<(std::ops::Range<usize>, WikiLink)> {
     let end = input.floor_char_boundary(input.len().min(MAX_SCAN_BYTES));
     let input = &input[..end];
     let mut links = Vec::new();
     if markdown {
-        markdown_spans(input, &mut links);
+        markdown_spans(input, &mut links, limit);
     } else {
-        scan_prose(input, 0..end, Some(&mut HtmlState::default()), &mut links);
+        scan_prose(input, 0..end, Some(&mut HtmlState::default()), &mut links, limit);
     }
     links
 }
 
 type Spans = Vec<(std::ops::Range<usize>, WikiLink)>;
 
-fn markdown_spans(input: &str, links: &mut Spans) {
+fn markdown_spans(input: &str, links: &mut Spans, limit: usize) {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let mut html = HtmlState::default();
     let mut blocked = 0;
@@ -291,11 +299,11 @@ fn markdown_spans(input: &str, links: &mut Spans) {
                 continue;
             }
             if let Some(previous) = prose.replace(range) {
-                scan_prose(input, previous, None, links);
+                scan_prose(input, previous, None, links, limit);
             }
         } else {
             if let Some(previous) = prose.take() {
-                scan_prose(input, previous, None, links);
+                scan_prose(input, previous, None, links, limit);
             }
             match event {
                 Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
@@ -313,11 +321,11 @@ fn markdown_spans(input: &str, links: &mut Spans) {
                 // a closing tag. Track their HTML context across events.
                 Event::Html(_) | Event::InlineHtml(_) if blocked == 0 => {
                     html_end = html_end.max(range.end);
-                    scan_prose(input, range, Some(&mut html), links);
+                    scan_prose(input, range, Some(&mut html), links, limit);
                 }
                 Event::Text(_) if blocked == 0 && html.active() => {
                     html_end = html_end.max(range.end);
-                    scan_prose(input, range, Some(&mut html), links);
+                    scan_prose(input, range, Some(&mut html), links, limit);
                 }
                 _ if blocked > 0 => {
                     html_end = html_end.max(range.end);
@@ -325,12 +333,14 @@ fn markdown_spans(input: &str, links: &mut Spans) {
                 _ => {}
             }
         }
-        if links.len() == MAX_LINKS {
+        if links.len() >= limit {
             return;
         }
     }
-    if let Some(previous) = prose {
-        scan_prose(input, previous, None, links);
+    if links.len() < limit
+        && let Some(previous) = prose
+    {
+        scan_prose(input, previous, None, links, limit);
     }
 }
 
@@ -339,6 +349,7 @@ fn scan_prose(
     range: std::ops::Range<usize>,
     mut html: Option<&mut HtmlState>,
     links: &mut Spans,
+    limit: usize,
 ) {
     let offset = range.start;
     let line = &input[range];
@@ -353,7 +364,7 @@ fn scan_prose(
         == 1;
     let mut opener = None;
     let mut i = 0;
-    while i < bytes.len() && links.len() < MAX_LINKS {
+    while i < bytes.len() && links.len() < limit {
         if !bytes[i].is_ascii() {
             escaped = false;
             i += 1;
