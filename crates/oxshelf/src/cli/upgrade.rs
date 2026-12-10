@@ -44,14 +44,14 @@ async fn baseline(ctx: &Context<'_>) -> Result<BaselineAudit> {
     let prefix = ctx.config.table_prefix().as_str();
     let tables: BTreeSet<String> = sqlx::query_scalar(
         "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
-    ).fetch_all(ctx.pool).await?.into_iter().collect();
+    ).fetch_all(ctx.mysql_pool()?).await?.into_iter().collect();
     let baseline_table_count = schema::table_names()
         .filter(|name| tables.contains(&format!("{prefix}{name}")))
         .count();
     let (migration_count, ledger_matches) = if tables.contains(&format!("{prefix}migrations")) {
         let table = ctx.table("migrations");
         let ledger: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT migration FROM {table}")))
-            .fetch_all(ctx.pool)
+            .fetch_all(ctx.mysql_pool()?)
             .await?;
         let expected: BTreeSet<_> = schema::migration_names().collect();
         let actual: BTreeSet<_> = ledger.iter().map(String::as_str).collect();
@@ -64,11 +64,11 @@ async fn baseline(ctx: &Context<'_>) -> Result<BaselineAudit> {
          table_schema=DATABASE() AND table_name=? AND column_name='external_auth_id'",
     )
     .bind(format!("{prefix}users"))
-    .fetch_optional(ctx.pool)
+    .fetch_optional(ctx.mysql_pool()?)
     .await?
     .flatten();
     let (version, required_mcp_collation, mcp_collation_available) =
-        schema::check_oauth_database(&mut *ctx.pool.acquire().await?).await?;
+        schema::check_oauth_database(&mut *ctx.mysql_pool()?.acquire().await?).await?;
     Ok(BaselineAudit {
         tables,
         baseline_table_count,
@@ -87,7 +87,7 @@ async fn apply_baseline(ctx: &Context<'_>, baseline: &BaselineAudit) -> Result<(
             "BookStack baseline does not match: verify engine version (MySQL 8.0+ or MariaDB 10.6+), MCP binary collation, table prefix, migration ledger and users.external_auth_id collation",
         ));
     }
-    schema::migrate_oxshelf(ctx.pool, ctx.config.table_prefix()).await?;
+    schema::migrate_oxshelf(ctx.mysql_pool()?, ctx.config.table_prefix()).await?;
     Ok(())
 }
 
@@ -105,7 +105,7 @@ async fn mfa_audit(ctx: &Context<'_>, present: bool) -> Result<MfaAudit> {
     let mut rows = sqlx::query_as::<_, (i32, String, String)>(AssertSqlSafe(format!(
         "SELECT user_id,method,value FROM {table}"
     )))
-    .fetch(ctx.pool);
+    .fetch(ctx.mysql_pool()?);
     while let Some((user, method, value)) = rows.try_next().await? {
         let legacy = !value.starts_with(OXSHELF_MFA_V1_PREFIX);
         if legacy {
@@ -182,7 +182,7 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
     let applied: BTreeSet<String> = if present {
         let ledger = ctx.table("oxshelf_migrations");
         sqlx::query_scalar(AssertSqlSafe(format!("SELECT migration FROM {ledger}")))
-            .fetch_all(ctx.pool)
+            .fetch_all(ctx.mysql_pool()?)
             .await?
             .into_iter()
             .collect()
@@ -209,7 +209,7 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
             "SELECT DISTINCT r.id,r.display_name FROM {roles} r JOIN {pivot} p ON p.role_id=r.id
              JOIN {permissions} a ON a.id=p.permission_id WHERE a.name='access-api' ORDER BY r.id"
         )))
-        .fetch_all(ctx.pool)
+        .fetch_all(ctx.mysql_pool()?)
         .await?;
     }
     let eligible = eligible
@@ -225,7 +225,7 @@ pub(super) async fn run(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
                 sqlx::query_scalar(AssertSqlSafe(format!(
                     "SELECT COUNT(*) FROM {images} WHERE type IN ('gallery','drawio','cover_book','cover_bookshelf')"
                 )))
-                .fetch_one(ctx.pool)
+                .fetch_one(ctx.mysql_pool()?)
                 .await?,
             )
     } else if restricted {
@@ -330,10 +330,11 @@ mod tests {
                 ("DB_TABLE_PREFIX", prefix),
                 ("APP_URL", "https://wiki.example.test"),
             ])?;
+            let pool = oxshelf_core::db::DbPool::from(f.pool.clone());
             let ctx = Context {
                 config: &config,
                 root: root.path(),
-                pool: &f.pool,
+                pool: &pool,
                 repo: f.repo.clone(),
             };
             let permissions = f.table("role_permissions");

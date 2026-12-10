@@ -1,3 +1,4 @@
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainResult,
     hooks::{DomainHook, EntityEvent, HookFuture},
@@ -7,7 +8,7 @@ use crate::{
     schema::TablePrefix,
 };
 use dom_query::Document;
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use std::collections::BTreeMap;
 
 pub(super) const DELIMITERS: &str = " \n\t.-,!?:;()[]{}<>`'\"«»";
@@ -69,40 +70,37 @@ impl SearchIndex {
                 break;
             }
         }
-        let terms = repo.prefix.table("search_terms");
+        let terms = repo.table("search_terms");
         crate::references::prune_orphans(repo, &terms, "entity_id", "entity_type").await
     }
 
-    pub(crate) async fn refresh(
-        db: &mut MySqlConnection,
-        prefix: &TablePrefix,
-        key: EntityKey,
-    ) -> DomainResult<()> {
-        let terms = prefix.table("search_terms");
-        sqlx::query(AssertSqlSafe(format!(
+    pub(crate) async fn refresh(db: &mut DbConn, prefix: &TablePrefix, key: EntityKey) -> DomainResult<()> {
+        let terms = prefix.quoted_table(db.kind(), "search_terms");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {terms} WHERE entity_id=? AND entity_type=?"
         )))
         .bind(key.id)
         .bind(key.kind.as_str())
         .execute(&mut *db)
         .await?;
-        let e = prefix.table("entities");
-        let p = prefix.table("entity_page_data");
-        let c = prefix.table("entity_container_data");
-        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+        let e = prefix.quoted_table(db.kind(), "entities");
+        let p = prefix.quoted_table(db.kind(), "entity_page_data");
+        let c = prefix.quoted_table(db.kind(), "entity_container_data");
+        let row: Option<(String, Option<String>, Option<String>)> =
+            crate::db::query_as(AssertSqlSafe(format!(
             "SELECT e.name,p.html,c.description FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
              LEFT JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type
-             WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+             WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
         )))
-        .bind(key.id)
-        .bind(key.kind.as_str())
-        .fetch_optional(&mut *db)
-        .await?;
+            .bind(key.id)
+            .bind(key.kind.as_str())
+            .fetch_optional(&mut *db)
+            .await?;
         let Some((name, html, description)) = row else {
             return Ok(());
         };
-        let tags = prefix.table("tags");
-        let tags: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let tags = prefix.quoted_table(db.kind(), "tags");
+        let tags: Vec<(String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT name,value FROM {tags} WHERE entity_id=? AND entity_type=?"
         )))
         .bind(key.id)
@@ -117,9 +115,8 @@ impl SearchIndex {
         );
         let rows: Vec<_> = body.into_iter().collect();
         for chunk in rows.chunks(500) {
-            let mut query = QueryBuilder::<MySql>::new(format!(
-                "INSERT INTO {terms} (term,score,entity_id,entity_type) "
-            ));
+            let mut query =
+                QueryBuilder::new(format!("INSERT INTO {terms} (term,score,entity_id,entity_type) "));
             query.push_values(chunk, |mut row, (term, doubled_score)| {
                 let score = (doubled_score / 2 + doubled_score % 2).min(i32::MAX as u64) as i32;
                 row.push_bind(term)
@@ -136,7 +133,7 @@ impl SearchIndex {
 impl DomainHook for SearchIndex {
     fn on_entity_event<'a>(
         &'a self,
-        db: &'a mut MySqlConnection,
+        db: &'a mut DbConn,
         prefix: &'a TablePrefix,
         event: EntityEvent<'a>,
     ) -> HookFuture<'a> {

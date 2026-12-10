@@ -1,5 +1,6 @@
 //! Standard password authentication, principal loading, and single-use account tokens.
 
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityType},
@@ -13,7 +14,7 @@ use crate::{
 use hmac::{Hmac, KeyInit, Mac};
 use rand::distr::{Alphanumeric, SampleString};
 use sha2::{Digest, Sha256};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
 
@@ -334,28 +335,28 @@ impl Repository {
 
     /// Loads a user and their current role grants.
     pub async fn user_context(&self, id: u32) -> DomainResult<UserContext> {
-        self.user_context_on(&mut *self.pool.acquire().await?, id).await
+        self.user_context_on(&mut self.pool.acquire().await?, id).await
     }
 
     pub(crate) async fn user_context_on(
         &self,
-        db: &mut sqlx::MySqlConnection,
+        db: &mut crate::db::DbConn,
         id: u32,
     ) -> DomainResult<UserContext> {
-        let users = self.prefix.table("users");
+        let users = self.table("users");
         let columns = crate::users::USER_COLUMNS;
-        let user = sqlx::query_as(AssertSqlSafe(format!("SELECT {columns} FROM {users} WHERE id=?")))
+        let user = crate::db::query_as(AssertSqlSafe(format!("SELECT {columns} FROM {users} WHERE id=?")))
             .bind(id)
             .fetch_optional(&mut *db)
             .await?
             .ok_or(DomainError::NotFound)?;
-        let pivot = self.prefix.table("role_user");
-        let roles = self.prefix.table("roles");
-        let perms = self.prefix.table("role_permissions");
-        let role_perms = self.prefix.table("permission_role");
-        let rows: Vec<(u32, String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+        let pivot = self.table("role_user");
+        let roles = self.table("roles");
+        let perms = self.table("role_permissions");
+        let role_perms = self.table("permission_role");
+        let rows: Vec<(u32, String, Option<String>)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT r.id,r.system_name,p.name FROM {pivot} u JOIN {roles} r ON r.id=u.role_id LEFT JOIN {role_perms} rp ON rp.role_id=r.id LEFT JOIN {perms} p ON p.id=rp.permission_id WHERE u.user_id=? ORDER BY r.id"
-        ))).bind(id).fetch_all(db).await?;
+        ))).bind(id).fetch_all(&mut *db).await?;
         let mut roles = Vec::new();
         let mut grants = HashSet::new();
         let mut admin = false;
@@ -380,8 +381,8 @@ impl Repository {
 
     /// Loads the public system user independently of the app-public web setting.
     pub async fn public_user(&self) -> DomainResult<UserContext> {
-        let table = self.prefix.table("users");
-        let id = sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.table("users");
+        let id = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE system_name=?"
         )))
         .bind("public")
@@ -396,9 +397,9 @@ impl Repository {
     /// when registration settings require confirmation. Accounts requiring MFA
     /// cannot use the password-only flow.
     pub async fn authenticate(&self, email: &str, password: &str) -> DomainResult<Option<AuthUser>> {
-        let users = self.prefix.table("users");
+        let users = self.table("users");
         let require_confirmed = self.confirmation_required().await?;
-        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!("SELECT id,password FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) AND (NOT ? OR email_confirmed=?)")))
+        let row: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!("SELECT id,password FROM {users} WHERE LOWER(email)=LOWER(?) AND (system_name IS NULL OR system_name<>?) AND (NOT ? OR email_confirmed=?)")))
             .bind(email.trim()).bind("public").bind(require_confirmed).bind(true).fetch_optional(&self.pool).await?;
         let (id, hash) = match row {
             Some((id, hash)) => (Some(id), Some(hash)),
@@ -431,9 +432,9 @@ impl Repository {
         email: &str,
         password: &str,
     ) -> DomainResult<Option<AuthUser>> {
-        let users = self.prefix.table("users");
-        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT id,password FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?)"
+        let users = self.table("users");
+        let row: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT id,password FROM {users} WHERE LOWER(email)=LOWER(?) AND (system_name IS NULL OR system_name<>?)"
         )))
         .bind(email.trim())
         .bind("public")
@@ -472,16 +473,16 @@ impl Repository {
         require_verified: Option<bool>,
     ) -> DomainResult<Option<UserContext>> {
         let confirm = require_verified.is_some() && self.confirmation_required().await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         match self.lock_account(&mut tx, id).await {
             Ok(_) => {}
             Err(DomainError::NotFound | DomainError::Forbidden) => return Ok(None),
             Err(error) => return Err(error),
         }
         let mut ctx = self.user_context_on(&mut tx, id).await?;
-        let users = self.prefix.table("users");
+        let users = self.table("users");
         let hash: String =
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+            crate::db::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -500,22 +501,18 @@ impl Repository {
         Ok(Some(ctx))
     }
 
-    pub(crate) async fn mfa_requirements_on(
-        &self,
-        db: &mut MySqlConnection,
-        id: u32,
-    ) -> sqlx::Result<(bool, bool)> {
-        let values = self.prefix.table("mfa_values");
-        let roles = self.prefix.table("roles");
-        let membership = self.prefix.table("role_user");
-        sqlx::query_as(AssertSqlSafe(format!(
+    pub(crate) async fn mfa_requirements_on(&self, db: &mut DbConn, id: u32) -> sqlx::Result<(bool, bool)> {
+        let values = self.table("mfa_values");
+        let roles = self.table("roles");
+        let membership = self.table("role_user");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {values} WHERE user_id=?),
                     EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id
-                           WHERE m.user_id=? AND r.mfa_enforced=1)"
+                           WHERE m.user_id=? AND r.mfa_enforced=TRUE)"
         )))
         .bind(id)
         .bind(id)
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await
     }
 
@@ -551,8 +548,7 @@ impl Repository {
             return Err(DomainError::Forbidden);
         }
         let hash = self.hash_in_background(password).await?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         if !truthy(&settings.get_on(&mut tx, "registration-enabled").await?) {
             return Err(DomainError::Forbidden);
         }
@@ -568,8 +564,8 @@ impl Repository {
         let role = settings.registration_roles(&mut tx).await?.effective;
         let mut roles = Vec::new();
         if let Some(id) = role {
-            let table = self.prefix.table("roles");
-            let system: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let table = self.table("roles");
+            let system: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT system_name FROM {table} WHERE id=? FOR UPDATE"
             )))
             .bind(id)
@@ -620,31 +616,31 @@ impl Repository {
 
     pub(crate) async fn issue_account_token(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         user: u32,
         kind: AccountToken,
     ) -> DomainResult<String> {
-        let table = self.prefix.table(kind.table());
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+        let table = self.table(kind.table());
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
             .bind(user)
             .execute(&mut *db)
             .await?;
         let raw = token();
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (user_id, token, created_at, updated_at) VALUES (?,?,NOW(),NOW())"
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (user_id, token, created_at, updated_at) VALUES (?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         )))
         .bind(user)
         .bind(digest(&raw))
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(raw)
     }
 
-    pub(crate) async fn clear_invites(&self, db: &mut MySqlConnection, user: u32) -> DomainResult<()> {
-        let table = self.prefix.table(AccountToken::Invite.table());
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+    pub(crate) async fn clear_invites(&self, db: &mut DbConn, user: u32) -> DomainResult<()> {
+        let table = self.table(AccountToken::Invite.table());
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
             .bind(user)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
         Ok(())
     }
@@ -674,8 +670,7 @@ impl Repository {
         pending_only: bool,
     ) -> DomainResult<(String, String)> {
         actor.require(Permission::UsersManage)?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let account = self.lock_account(&mut tx, user).await?;
         self.guard_admin(&mut tx, user, None, actor).await?;
         if !self.pending_invite_on(&mut tx, &account, pending_only).await? {
@@ -697,24 +692,24 @@ impl Repository {
     /// # }
     /// ```
     pub async fn invitation_pending(&self, account: &User) -> DomainResult<bool> {
-        self.pending_invite_on(&mut *self.pool.acquire().await?, account, true)
+        self.pending_invite_on(&mut self.pool.acquire().await?, account, true)
             .await
     }
 
     async fn pending_invite_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         account: &User,
         pending_only: bool,
     ) -> DomainResult<bool> {
         if account.system_name.is_some() || (pending_only && account.email_confirmed) {
             return Ok(false);
         }
-        let users = self.prefix.table("users");
+        let users = self.table("users");
         let password: Option<String> =
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+            crate::db::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
                 .bind(account.id)
-                .fetch_optional(db)
+                .fetch_optional(&mut *db)
                 .await?;
         Ok(password.is_some_and(|password| !has_usable_password(&password)))
     }
@@ -727,7 +722,7 @@ impl Repository {
 
     async fn find_account_token(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         kind: AccountToken,
         raw: &str,
         lock: bool,
@@ -735,8 +730,8 @@ impl Repository {
         if !matches!(raw.len(), 24 | 25 | 40) || !raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Ok(None);
         }
-        let table = self.prefix.table(kind.table());
-        let users = self.prefix.table("users");
+        let table = self.table(kind.table());
+        let users = self.table("users");
         let locking = if lock { " FOR UPDATE" } else { "" };
         // Redemption must see even ineligible invite targets so it can clear stale rows.
         let include_public = lock && kind == AccountToken::Invite;
@@ -744,9 +739,11 @@ impl Repository {
         // does not decide equality. In particular, legacy tokens are case-sensitive.
         let digest = digest(raw);
         let prefix = format!("{}%", &raw[..12]);
-        let candidates: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token=? OR t.token LIKE ?) AND (? OR u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=DATE_SUB(NOW(), INTERVAL ? HOUR) ORDER BY t.id{locking}"
-        ))).bind(&digest).bind(prefix).bind(include_public).bind("public").bind(kind.hours()).fetch_all(db).await?;
+        let collation = db.kind().exact_collation();
+        let cutoff = time::OffsetDateTime::now_utc() - time::Duration::hours(i64::from(kind.hours()));
+        let candidates: Vec<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT u.id,t.token FROM {table} t JOIN {users} u ON t.user_id=u.id WHERE (t.token COLLATE {collation}=? OR t.token LIKE ?) AND (? OR u.system_name IS NULL OR u.system_name<>?) AND t.created_at>=? ORDER BY t.id{locking}"
+        ))).bind(&digest).bind(prefix).bind(include_public).bind("public").bind(cutoff).fetch_all(&mut *db).await?;
         let mut matched = None;
         for (user, stored) in candidates {
             let bytes = stored.as_bytes();
@@ -776,17 +773,16 @@ impl Repository {
         token: &str,
         hash: Option<&str>,
     ) -> DomainResult<bool> {
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let Some(user) = self.find_account_token(&mut tx, kind, token, true).await? else {
             return Ok(false);
         };
-        let users = self.prefix.table("users");
-        let table = self.prefix.table(kind.table());
+        let users = self.table("users");
+        let table = self.table(kind.table());
         if kind == AccountToken::Invite {
-            let (system_name, password): (Option<String>, String) = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT system_name,password FROM {users} WHERE id=? FOR UPDATE"
-            )))
+            let (system_name, password): (Option<String>, String) = crate::db::query_as(AssertSqlSafe(
+                format!("SELECT system_name,password FROM {users} WHERE id=? FOR UPDATE"),
+            ))
             .bind(user)
             .fetch_one(&mut *tx)
             .await?;
@@ -796,15 +792,15 @@ impl Repository {
                 return Ok(false);
             }
         }
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {users} SET email_confirmed=?, password=COALESCE(?,password), updated_at=NOW() WHERE id=?"
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET email_confirmed=?, password=COALESCE(?,password), updated_at=CURRENT_TIMESTAMP WHERE id=?"
         )))
         .bind(true)
         .bind(hash)
         .bind(user)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
             .bind(user)
             .execute(&mut *tx)
             .await?;
@@ -815,11 +811,11 @@ impl Repository {
     /// Issues a one-hour password reset, returning the stored email and raw token.
     /// Web callers must return the same response even when no token is issued.
     pub async fn create_password_reset(&self, email: &str) -> DomainResult<Option<(String, String)>> {
-        let users = self.prefix.table("users");
-        let table = self.prefix.table("password_resets");
-        let mut tx = self.pool.begin().await?;
-        let account: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT id,email FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
+        let users = self.table("users");
+        let table = self.table("password_resets");
+        let mut tx = self.pool.begin_write().await?;
+        let account: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT id,email FROM {users} WHERE LOWER(email)=LOWER(?) AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
         )))
         .bind(email.trim())
         .bind("public")
@@ -829,12 +825,14 @@ impl Repository {
             return Ok(None);
         };
         let token = token();
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE email=?")))
-            .bind(&email)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (email,token,created_at) VALUES (?,?,NOW())"
+        crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE LOWER(email)=LOWER(?)"
+        )))
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (email,token,created_at) VALUES (?,?,CURRENT_TIMESTAMP)"
         )))
         .bind(&email)
         .bind(digest(&token))
@@ -859,10 +857,15 @@ impl Repository {
         self.reset_matches(&mut db, email, token).await
     }
 
-    async fn reset_matches(&self, db: &mut MySqlConnection, email: &str, token: &str) -> DomainResult<bool> {
-        let table = self.prefix.table("password_resets");
-        let stored: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT token FROM {table} WHERE email=? AND created_at>=DATE_SUB(NOW(), INTERVAL ? MINUTE) ORDER BY created_at DESC LIMIT 1")))
-            .bind(email).bind(60u32).fetch_optional(db).await?;
+    async fn reset_matches(&self, db: &mut DbConn, email: &str, token: &str) -> DomainResult<bool> {
+        let table = self.table("password_resets");
+        let stored: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT token FROM {table} WHERE LOWER(email)=LOWER(?) AND created_at>=? ORDER BY created_at DESC LIMIT 1"
+        )))
+        .bind(email)
+        .bind(time::OffsetDateTime::now_utc() - time::Duration::hours(1))
+        .fetch_optional(&mut *db)
+        .await?;
         let Some(stored) = stored else {
             return Ok(false);
         };
@@ -884,13 +887,12 @@ impl Repository {
         token: &str,
         password: &str,
     ) -> DomainResult<bool> {
-        let users = self.prefix.table("users");
-        let table = self.prefix.table("password_resets");
+        let users = self.table("users");
+        let table = self.table("password_resets");
         let hash = self.hash_in_background(password).await?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {users} WHERE email=? AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
+        let mut tx = self.begin_domain().await?;
+        let id: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {users} WHERE LOWER(email)=LOWER(?) AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
         )))
         .bind(email)
         .bind("public")
@@ -902,18 +904,20 @@ impl Repository {
         if !self.reset_matches(&mut tx, email, token).await? {
             return Ok(false);
         }
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=NOW() WHERE id=?"
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
         )))
         .bind(hash)
         .bind(id)
         .execute(&mut *tx)
         .await?;
         self.clear_invites(&mut tx, id).await?;
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE email=?")))
-            .bind(email)
-            .execute(&mut *tx)
-            .await?;
+        crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE LOWER(email)=LOWER(?)"
+        )))
+        .bind(email)
+        .execute(&mut *tx)
+        .await?;
         let mut activity = self
             .record_activity_with_ip(
                 &mut tx,
@@ -939,11 +943,10 @@ impl Repository {
     /// # }
     /// ```
     pub async fn resend_confirmation(&self, email: &str) -> DomainResult<Option<String>> {
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let users = self.prefix.table("users");
-        let id: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {users} WHERE email=? AND NOT email_confirmed AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
+        let mut tx = self.begin_domain().await?;
+        let users = self.table("users");
+        let id: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {users} WHERE LOWER(email)=LOWER(?) AND NOT email_confirmed AND (system_name IS NULL OR system_name<>?) FOR UPDATE"
         )))
         .bind(email)
         .bind("public")
@@ -977,9 +980,9 @@ impl Repository {
         if actor.is_guest() || self.auth.method != "standard" {
             return Err(DomainError::Forbidden);
         }
-        let users = self.prefix.table("users");
+        let users = self.table("users");
         let stored: String =
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
+            crate::db::query_scalar(AssertSqlSafe(format!("SELECT password FROM {users} WHERE id=?")))
                 .bind(actor.id())
                 .fetch_optional(&self.pool)
                 .await?
@@ -996,17 +999,17 @@ impl Repository {
             return Err(DomainError::Invalid("The current password is incorrect."));
         }
         let hash = self.hash_in_background(password).await?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=NOW() WHERE id=? AND BINARY password=?"
+        let mut tx = self.begin_domain().await?;
+        let collation = tx.kind().exact_collation();
+        let result = crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {users} SET password=?,remember_token=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND password COLLATE {collation}=?"
         )))
         .bind(hash).bind(actor.id()).bind(stored).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(DomainError::Invalid("The current password is incorrect."));
         }
-        let resets = self.prefix.table("password_resets");
-        sqlx::query(AssertSqlSafe(format!(
+        let resets = self.table("password_resets");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {resets} WHERE email=(SELECT email FROM {users} WHERE id=?)"
         )))
         .bind(actor.id())

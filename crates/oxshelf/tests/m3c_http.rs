@@ -1066,7 +1066,7 @@ async fn audit_wire_preserves_deep_links_and_updates_filters_sort_and_page() -> 
         use oxshelf_core::activity::{ActivityDetail, with_request_ip};
 
         let h = Harness::new(&f, "").await?;
-        let mut db = f.pool.begin().await?;
+        let mut db = oxshelf_core::db::DbPool::from(f.pool.clone()).begin_write().await?;
         with_request_ip(Some("203.0.113.42".parse()?), 2, async {
             for number in 0..101 {
                 f.repo.record_activity_with_ip(

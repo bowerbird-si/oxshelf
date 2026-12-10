@@ -1,5 +1,6 @@
 //! BookStack entity overrides and indexed visibility checks.
 
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -7,7 +8,7 @@ use crate::{
     models::{Entity, EntityKey, EntityType},
     repository::Repository,
 };
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use std::collections::{HashMap, HashSet};
 
 macro_rules! permission_names {
@@ -138,10 +139,10 @@ permission_names! {
 impl Permission {
     fn column(self) -> DomainResult<&'static str> {
         match self {
-            Self::View => Ok("`view`"),
-            Self::Create => Ok("`create`"),
-            Self::Update => Ok("`update`"),
-            Self::Delete => Ok("`delete`"),
+            Self::View => Ok("\"view\""),
+            Self::Create => Ok("\"create\""),
+            Self::Update => Ok("\"update\""),
+            Self::Delete => Ok("\"delete\""),
             _ => Err(DomainError::Invalid("expected a generic entity action")),
         }
     }
@@ -188,6 +189,13 @@ pub struct EntityPermissionRule {
     /// Delete content.
     pub delete: bool,
 }
+crate::db::row_projection!(EntityPermissionRule {
+    role_id,
+    view,
+    create,
+    update,
+    delete,
+});
 
 impl EntityPermissionRule {
     fn allows(self, action: Permission) -> bool {
@@ -213,6 +221,11 @@ pub struct EntityPermission {
     #[sqlx(flatten)]
     pub rule: EntityPermissionRule,
 }
+crate::db::row_projection!(EntityPermission {
+    entity_id,
+    entity_type => (try_from = String),
+    rule => (flatten),
+});
 
 fn chain(entity: &Entity) -> impl Iterator<Item = EntityKey> {
     let chapter = (entity.key.kind == EntityType::Page)
@@ -316,8 +329,7 @@ impl<'a> JointPermissionBuilder<'a> {
 
     /// Rebuilds the entire view index transactionally.
     pub async fn rebuild_for_all(&self) -> DomainResult<()> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         self.rebuild(&mut tx, None, None).await?;
         tx.commit().await?;
         Ok(())
@@ -325,8 +337,7 @@ impl<'a> JointPermissionBuilder<'a> {
 
     /// Rebuilds grants for an entity and its related hierarchy, including trashed children.
     pub async fn rebuild_for_entity(&self, key: EntityKey) -> DomainResult<()> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         self.rebuild(&mut tx, Some(key), None).await?;
         tx.commit().await?;
         Ok(())
@@ -334,8 +345,7 @@ impl<'a> JointPermissionBuilder<'a> {
 
     /// Rebuilds the view index for one role.
     pub async fn rebuild_for_role(&self, role_id: u32) -> DomainResult<()> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         self.rebuild(&mut tx, None, Some(role_id)).await?;
         tx.commit().await?;
         Ok(())
@@ -343,17 +353,17 @@ impl<'a> JointPermissionBuilder<'a> {
 
     pub(crate) async fn rebuild(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         key: Option<EntityKey>,
         role: Option<u32>,
     ) -> DomainResult<()> {
         let prefix = &self.0.prefix;
-        let entities = prefix.table("entities");
-        let joint = prefix.table("joint_permissions");
-        let roles = prefix.table("roles");
-        let pivot = prefix.table("permission_role");
-        let permissions = prefix.table("role_permissions");
-        let mut select = QueryBuilder::<MySql>::new(format!(
+        let entities = prefix.quoted_table(db.kind(), "entities");
+        let joint = prefix.quoted_table(db.kind(), "joint_permissions");
+        let roles = prefix.quoted_table(db.kind(), "roles");
+        let pivot = prefix.quoted_table(db.kind(), "permission_role");
+        let permissions = prefix.quoted_table(db.kind(), "role_permissions");
+        let mut select = QueryBuilder::new(format!(
             "SELECT r.id, r.system_name, p.name FROM {roles} r LEFT JOIN {pivot} rp ON r.id=rp.role_id LEFT JOIN {permissions} p ON p.id=rp.permission_id"
         ));
         if let Some(role) = role {
@@ -374,7 +384,7 @@ impl<'a> JointPermissionBuilder<'a> {
         }
 
         if key.is_none() {
-            let mut del = QueryBuilder::<MySql>::new(format!("DELETE FROM {joint}"));
+            let mut del = QueryBuilder::new(format!("DELETE FROM {joint}"));
             if let Some(role) = role {
                 del.push(" WHERE role_id=").push_bind(role);
             }
@@ -383,7 +393,7 @@ impl<'a> JointPermissionBuilder<'a> {
 
         let target = match key {
             Some(key) => Some(
-                sqlx::query_as::<_, Entity>(AssertSqlSafe(format!(
+                crate::db::query_as::<Entity>(AssertSqlSafe(format!(
                     "SELECT * FROM {entities} WHERE id=? AND type=?"
                 )))
                 .bind(key.id)
@@ -396,7 +406,7 @@ impl<'a> JointPermissionBuilder<'a> {
         };
         let mut cursor = None::<(u64, EntityType)>;
         loop {
-            let mut query = QueryBuilder::<MySql>::new(format!("SELECT * FROM {entities} WHERE TRUE"));
+            let mut query = QueryBuilder::new(format!("SELECT * FROM {entities} WHERE TRUE"));
             if let Some(target) = &target {
                 let key = target.key;
                 query
@@ -457,7 +467,7 @@ impl<'a> JointPermissionBuilder<'a> {
             let Some(last) = batch.last() else { break };
             cursor = Some((last.key.id, last.key.kind));
             if key.is_some() {
-                let mut del = QueryBuilder::<MySql>::new(format!("DELETE FROM {joint} WHERE "));
+                let mut del = QueryBuilder::new(format!("DELETE FROM {joint} WHERE "));
                 if let Some(role) = role {
                     del.push("role_id=").push_bind(role).push(" AND ");
                 }
@@ -506,7 +516,7 @@ impl<'a> JointPermissionBuilder<'a> {
                 }
             }
             for chunk in rows.chunks(500) {
-                let mut insert = QueryBuilder::<MySql>::new(format!(
+                let mut insert = QueryBuilder::new(format!(
                     "INSERT INTO {joint} (role_id, entity_type, entity_id, status, owner_id) "
                 ));
                 insert.push_values(chunk, |mut row, (role, key, status, owner)| {
@@ -516,23 +526,23 @@ impl<'a> JointPermissionBuilder<'a> {
                         .push_bind(*status as u8)
                         .push_bind(*owner);
                 });
-                insert.push(" ON DUPLICATE KEY UPDATE status=VALUES(status), owner_id=VALUES(owner_id)");
+                insert.push(if db.kind().mysql_family() {
+                    " ON DUPLICATE KEY UPDATE status=VALUES(status), owner_id=VALUES(owner_id)"
+                } else {
+                    " ON CONFLICT (role_id,entity_type,entity_id) DO UPDATE SET status=excluded.status,owner_id=excluded.owner_id"
+                });
                 insert.build().execute(&mut *db).await?;
             }
         }
         Ok(())
     }
 
-    async fn load_rules(
-        &self,
-        db: &mut MySqlConnection,
-        keys: &[EntityKey],
-    ) -> sqlx::Result<Vec<EntityPermission>> {
+    async fn load_rules(&self, db: &mut DbConn, keys: &[EntityKey]) -> sqlx::Result<Vec<EntityPermission>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let table = self.0.prefix.table("entity_permissions");
-        let mut select = QueryBuilder::<MySql>::new(format!(
+        let table = self.0.table("entity_permissions");
+        let mut select = QueryBuilder::new(format!(
             "SELECT * FROM {table} WHERE (entity_id, entity_type) IN ("
         ));
         for (i, key) in keys.iter().enumerate() {
@@ -547,7 +557,7 @@ impl<'a> JointPermissionBuilder<'a> {
                 .push(")");
         }
         select.push(") ORDER BY id");
-        select.build_query_as().fetch_all(db).await
+        select.build_query_as().fetch_all(&mut *db).await
     }
 }
 
@@ -580,7 +590,7 @@ impl<'a> PermissionApplicator<'a> {
 
     pub(crate) async fn check_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         entity: &Entity,
         permission: Permission,
     ) -> DomainResult<bool> {
@@ -758,7 +768,7 @@ impl<'a> PermissionApplicator<'a> {
 
     pub(crate) async fn require(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         entity: &Entity,
         permission: Permission,
     ) -> DomainResult<()> {
@@ -776,11 +786,11 @@ impl<'a> PermissionApplicator<'a> {
         kind: Option<EntityType>,
     ) -> DomainResult<bool> {
         let col = action.column()?;
-        let table = self.repo.prefix.table("entity_permissions");
+        let table = self.repo.table("entity_permissions");
         if self.user.role_ids().is_empty() {
             return Ok(false);
         }
-        let mut q = QueryBuilder::<MySql>::new(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col}="));
+        let mut q = QueryBuilder::new(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col}="));
         q.push_bind(true).push(" AND role_id IN (");
         self.bind_roles(&mut q);
         q.push(")");
@@ -791,39 +801,39 @@ impl<'a> PermissionApplicator<'a> {
         Ok(q.build_query_scalar().fetch_one(&self.repo.pool).await?)
     }
 
-    fn bind_roles(&self, q: &mut QueryBuilder<MySql>) {
+    fn bind_roles(&self, q: &mut QueryBuilder) {
         let mut list = q.separated(", ");
         for &role in self.user.role_ids() {
             list.push_bind(role);
         }
     }
 
-    /// Appends an `AND` visibility predicate referencing entity alias `e` (`id`, `type`).
-    pub fn restrict_entity_sql(&self, query: &mut QueryBuilder<MySql>) {
+    /// Appends an `AND` visibility predicate referencing entity alias `e` (`id`, \"type\").
+    pub fn restrict_entity_sql(&self, query: &mut QueryBuilder) {
         self.joint_sql(query, "e.id", "e.type");
     }
 
-    pub(crate) fn restrict_book_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub(crate) fn restrict_book_sql(&self, query: &mut QueryBuilder) {
         self.joint_sql(query, "b.id", "b.type");
     }
 
-    pub(crate) fn restrict_shelf_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub(crate) fn restrict_shelf_sql(&self, query: &mut QueryBuilder) {
         self.joint_sql(query, "s.id", "s.type");
     }
 
-    pub(crate) fn restrict_navigation_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub(crate) fn restrict_navigation_sql(&self, query: &mut QueryBuilder) {
         self.restrict_entity_sql(query);
         query.push(" AND (e.type NOT IN ('chapter','page') OR (b.id IS NOT NULL");
         self.restrict_book_sql(query);
         query.push("))");
     }
 
-    fn joint_sql(&self, query: &mut QueryBuilder<MySql>, id: &'static str, kind: &'static str) {
+    fn joint_sql(&self, query: &mut QueryBuilder, id: &'static str, kind: &'static str) {
         if self.user.role_ids().is_empty() {
             query.push(" AND FALSE");
             return;
         }
-        let table = self.repo.prefix.table("joint_permissions");
+        let table = self.repo.table("joint_permissions");
         query
             .push(format!(
                 " AND EXISTS (SELECT j.entity_id FROM {table} j WHERE j.entity_id="
@@ -847,21 +857,21 @@ impl<'a> PermissionApplicator<'a> {
 
     /// Appends an `AND` predicate allowing published and own-draft pages.
     /// Requires entity alias `e` and page data alias `p`, which may be left-joined for mixed queries.
-    pub fn restrict_drafts_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub fn restrict_drafts_sql(&self, query: &mut QueryBuilder) {
         self.restrict_draft_owner_sql(query, "e.owned_by");
     }
 
-    pub(crate) fn restrict_media_page_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub(crate) fn restrict_media_page_sql(&self, query: &mut QueryBuilder) {
         self.restrict_navigation_sql(query);
         self.restrict_draft_owner_sql(query, "e.created_by");
     }
 
-    pub(crate) fn restrict_api_media_page_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub(crate) fn restrict_api_media_page_sql(&self, query: &mut QueryBuilder) {
         self.restrict_entity_sql(query);
         self.restrict_draft_owner_sql(query, "e.created_by");
     }
 
-    fn restrict_draft_owner_sql(&self, query: &mut QueryBuilder<MySql>, user_column: &'static str) {
+    fn restrict_draft_owner_sql(&self, query: &mut QueryBuilder, user_column: &'static str) {
         query
             .push(" AND (e.type<>")
             .push_bind("page")
@@ -882,7 +892,7 @@ impl<'a> PermissionApplicator<'a> {
 
     /// Appends an `AND` predicate for a polymorphic relation projected as `r.entity_id` and `r.entity_type`.
     /// Excludes all drafts and soft-deleted entities.
-    pub fn restrict_entity_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
+    pub fn restrict_entity_relation_sql(&self, query: &mut QueryBuilder) {
         self.restrict_relation(query, "r.entity_id", "r.entity_type");
     }
 
@@ -891,15 +901,15 @@ impl<'a> PermissionApplicator<'a> {
     /// Excludes all drafts and soft-deleted entities.
     ///
     /// ```no_run
-    /// # use oxshelf_core::{auth::UserContext, permissions::PermissionApplicator, repository::Repository};
+    /// # use oxshelf_core::{auth::UserContext, db::QueryBuilder, permissions::PermissionApplicator, repository::Repository};
     /// # fn restrict_tags(repo: &Repository, actor: &UserContext) {
-    /// let mut query = sqlx::QueryBuilder::new("SELECT r.entity_id FROM tags r WHERE TRUE");
+    /// let mut query = QueryBuilder::new("SELECT r.entity_id FROM tags r WHERE TRUE");
     /// PermissionApplicator::new(repo, actor).restrict_navigable_entity_relation_sql(&mut query);
     /// # }
     /// ```
-    pub fn restrict_navigable_entity_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
-        let entities = self.repo.prefix.table("entities");
-        let pages = self.repo.prefix.table("entity_page_data");
+    pub fn restrict_navigable_entity_relation_sql(&self, query: &mut QueryBuilder) {
+        let entities = self.repo.table("entities");
+        let pages = self.repo.table("entity_page_data");
         query.push(format!(
             " AND EXISTS (SELECT 1 FROM {entities} e \
              LEFT JOIN {pages} p ON p.page_id=e.id \
@@ -913,9 +923,9 @@ impl<'a> PermissionApplicator<'a> {
 
     /// Appends an `AND` predicate for a page relation projected as `r.page_id`.
     /// Includes only visible pages in visible books, with drafts limited to their creator.
-    pub fn restrict_page_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
-        let entities = self.repo.prefix.table("entities");
-        let pages = self.repo.prefix.table("entity_page_data");
+    pub fn restrict_page_relation_sql(&self, query: &mut QueryBuilder) {
+        let entities = self.repo.table("entities");
+        let pages = self.repo.table("entity_page_data");
         query.push(format!(
             " AND EXISTS (SELECT 1 FROM {entities} e JOIN {pages} p ON p.page_id=e.id \
              LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL \
@@ -925,10 +935,10 @@ impl<'a> PermissionApplicator<'a> {
         query.push(")");
     }
 
-    fn restrict_relation(&self, query: &mut QueryBuilder<MySql>, id: &'static str, kind: &'static str) {
+    fn restrict_relation(&self, query: &mut QueryBuilder, id: &'static str, kind: &'static str) {
         self.joint_sql(query, id, kind);
-        let entities = self.repo.prefix.table("entities");
-        let pages = self.repo.prefix.table("entity_page_data");
+        let entities = self.repo.table("entities");
+        let pages = self.repo.table("entity_page_data");
         query.push(format!(
             " AND EXISTS (SELECT 1 FROM {entities} re LEFT JOIN {pages} rp ON rp.page_id=re.id WHERE re.id="
         ))
@@ -1006,7 +1016,7 @@ impl<'a> PermissionsUpdater<'a> {
             return Err(DomainError::Forbidden);
         }
         self.0
-            .content_permission_resource(&mut *self.0.pool.acquire().await?, &entity)
+            .content_permission_resource(&mut self.0.pool.acquire().await?, &entity)
             .await
     }
 
@@ -1020,8 +1030,7 @@ impl<'a> PermissionsUpdater<'a> {
         api: bool,
     ) -> DomainResult<serde_json::Value> {
         let repo = self.0;
-        let mut tx = repo.pool.begin().await?;
-        repo.lock_domain(&mut tx).await?;
+        let mut tx = repo.begin_domain().await?;
         let mut entity = repo.lock_entity(&mut tx, key).await?;
         let access = PermissionApplicator::new(repo, actor);
         access.require(&mut tx, &entity, Permission::View).await?;
@@ -1032,9 +1041,9 @@ impl<'a> PermissionsUpdater<'a> {
             .require(&mut tx, &entity, Permission::RestrictionsManage)
             .await?;
         if api {
-            let table = repo.prefix.table("entity_permissions");
-            let mut rules: Vec<EntityPermissionRule> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT role_id,`view`,`create`,`update`,`delete` FROM {table} WHERE entity_id=? AND entity_type=?"
+            let table = repo.table("entity_permissions");
+            let mut rules: Vec<EntityPermissionRule> = crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT role_id,\"view\",\"create\",\"update\",\"delete\" FROM {table} WHERE entity_id=? AND entity_type=?"
             ))).bind(key.id).bind(key.kind.as_str()).fetch_all(&mut *tx).await?;
             if let Some(roles) = roles {
                 rules.retain(|rule| rule.role_id == 0);
@@ -1052,9 +1061,9 @@ impl<'a> PermissionsUpdater<'a> {
         }
         let mut owner_changed = false;
         if let Some(owner) = owner {
-            let entities = repo.prefix.table("entities");
-            let users = repo.prefix.table("users");
-            let res = sqlx::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=?, updated_at=NOW() WHERE id=? AND type=? AND EXISTS (SELECT 1 FROM {users} WHERE id=?)")))
+            let entities = repo.table("entities");
+            let users = repo.table("users");
+            let res = crate::db::query(AssertSqlSafe(format!("UPDATE {entities} SET owned_by=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND type=? AND EXISTS (SELECT 1 FROM {users} WHERE id=?)")))
                 .bind(owner).bind(key.id).bind(key.kind.as_str()).bind(owner).execute(&mut *tx).await?;
             owner_changed = res.rows_affected() > 0 && entity.owned_by != Some(owner);
         }
@@ -1082,13 +1091,13 @@ impl<'a> PermissionsUpdater<'a> {
 
     async fn replace(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         key: EntityKey,
         rules: &[EntityPermissionRule],
     ) -> DomainResult<()> {
-        let table = self.0.prefix.table("entity_permissions");
-        let roles = self.0.prefix.table("roles");
-        sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table("entity_permissions");
+        let roles = self.0.table("roles");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE entity_id=? AND entity_type=?"
         )))
         .bind(key.id)
@@ -1097,7 +1106,7 @@ impl<'a> PermissionsUpdater<'a> {
         .await?;
         let mut seen = HashSet::new();
         for r in rules.iter().filter(|r| seen.insert(r.role_id)) {
-            sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (entity_id, entity_type, role_id, `view`, `create`, `update`, `delete`) SELECT ?,?,?,?,?,?,? FROM DUAL WHERE ?=? OR EXISTS (SELECT 1 FROM {roles} WHERE id=?)")))
+            crate::db::query(AssertSqlSafe(format!("INSERT INTO {table} (entity_id, entity_type, role_id, \"view\", \"create\", \"update\", \"delete\") SELECT ?,?,?,?,?,?,? WHERE ?=? OR EXISTS (SELECT 1 FROM {roles} WHERE id=?)")))
                 .bind(key.id).bind(key.kind.as_str()).bind(r.role_id).bind(r.view).bind(r.create).bind(r.update).bind(r.delete)
                 .bind(r.role_id).bind(0u32).bind(r.role_id).execute(&mut *db).await?;
         }
@@ -1111,8 +1120,7 @@ impl<'a> PermissionsUpdater<'a> {
         shelf_id: u64,
     ) -> DomainResult<usize> {
         let repo = self.0;
-        let mut tx = repo.pool.begin().await?;
-        repo.lock_domain(&mut tx).await?;
+        let mut tx = repo.begin_domain().await?;
         let shelf = repo
             .lock_entity(&mut tx, EntityKey::new(shelf_id, EntityType::Shelf))
             .await?;
@@ -1128,9 +1136,9 @@ impl<'a> PermissionsUpdater<'a> {
             .into_iter()
             .map(|r| r.rule)
             .collect();
-        let entities = repo.prefix.table("entities");
-        let membership = repo.prefix.table("bookshelves_books");
-        let books: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!("SELECT e.* FROM {entities} e JOIN {membership} b ON b.book_id=e.id WHERE e.type=? AND e.deleted_at IS NULL AND b.bookshelf_id=? ORDER BY e.id FOR UPDATE")))
+        let entities = repo.table("entities");
+        let membership = repo.table("bookshelves_books");
+        let books: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!("SELECT e.* FROM {entities} e JOIN {membership} b ON b.book_id=e.id WHERE e.type=? AND e.deleted_at IS NULL AND b.bookshelf_id=? ORDER BY e.id FOR UPDATE")))
             .bind("book").bind(shelf_id).fetch_all(&mut *tx).await?;
         let mut activities = Vec::new();
         for book in books {
@@ -1176,9 +1184,9 @@ impl PermissionsUpdater<'_> {
         {
             return Err(DomainError::Forbidden);
         }
-        let table = self.0.prefix.table("entity_permissions");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT role_id, `view`, `create`, `update`, `delete` FROM {table} WHERE entity_id=? AND entity_type=? ORDER BY role_id"
+        let table = self.0.table("entity_permissions");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT role_id, \"view\", \"create\", \"update\", \"delete\" FROM {table} WHERE entity_id=? AND entity_type=? ORDER BY role_id"
         )))
         .bind(key.id).bind(key.kind.as_str()).fetch_all(&self.0.pool).await?)
     }

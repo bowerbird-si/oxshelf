@@ -5,6 +5,7 @@ mod rules;
 pub use operations::SortRuleOperation;
 pub use rules::{SortRule, SortRules};
 
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -13,7 +14,7 @@ use crate::{
     permissions::{JointPermissionBuilder, Permission, PermissionApplicator},
     repository::Repository,
 };
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// One requested position in a manual book sort.
@@ -85,8 +86,8 @@ impl<'a> BookSorter<'a> {
         }
         if let Some(rule_id) = auto_sort {
             let rule = rules::rule_on(repo, tx.conn(), rule_id).await?;
-            let containers = repo.prefix.table("entity_container_data");
-            sqlx::query(AssertSqlSafe(format!(
+            let containers = repo.table("entity_container_data");
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET sort_rule_id=? WHERE entity_type='book' AND entity_id=?"
             )))
             .bind(rule.as_ref().map(|rule| rule.id))
@@ -137,7 +138,7 @@ impl<'a> BookSorter<'a> {
 
     async fn apply(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         item: &SortItem,
         changes: &mut Vec<(Entity, bool)>,
@@ -227,31 +228,31 @@ impl<'a> BookSorter<'a> {
         Ok(Some(source))
     }
 
-    async fn priority(&self, db: &mut MySqlConnection, row: &Entity, position: u32) -> DomainResult<()> {
-        let table = self.0.prefix.table("entities");
-        sqlx::query(AssertSqlSafe(format!(
+    async fn priority(&self, db: &mut DbConn, row: &Entity, position: u32) -> DomainResult<()> {
+        let table = self.0.table("entities");
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET priority=? WHERE id=? AND type=?"
         )))
         .bind(position)
         .bind(row.key.id)
         .bind(row.key.kind.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
 
     pub(crate) async fn run_assigned_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: Option<u64>,
         skip_events: &[EntityKey],
     ) -> DomainResult<()> {
         let Some(book) = book else {
             return Ok(());
         };
-        let containers = self.0.prefix.table("entity_container_data");
-        let table = self.0.prefix.table("sort_rules");
-        let sequence: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let containers = self.0.table("entity_container_data");
+        let table = self.0.table("sort_rules");
+        let sequence: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT r.sequence FROM {containers} c JOIN {table} r ON r.id=c.sort_rule_id WHERE c.entity_type='book' AND c.entity_id=?"
         ))).bind(book).fetch_optional(&mut *db).await?;
         if let Some(sequence) = sequence {
@@ -267,7 +268,7 @@ impl<'a> BookSorter<'a> {
 
     pub(crate) async fn auto_sort(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         sequence: &[SortRuleOperation],
     ) -> DomainResult<()> {
@@ -276,7 +277,7 @@ impl<'a> BookSorter<'a> {
 
     async fn auto_sort_excluding(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         sequence: &[SortRuleOperation],
         skip_events: &[EntityKey],
@@ -291,7 +292,7 @@ impl<'a> BookSorter<'a> {
 
     async fn auto_sort_changes(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         sequence: &[SortRuleOperation],
     ) -> DomainResult<Vec<Entity>> {
@@ -299,10 +300,10 @@ impl<'a> BookSorter<'a> {
         if sequence.is_empty() {
             return Ok(changed);
         }
-        let entities = self.0.prefix.table("entities");
-        let pages = self.0.prefix.table("entity_page_data");
-        let rows: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT e.* FROM {entities} e LEFT JOIN {pages} p ON p.page_id=e.id WHERE e.book_id=? AND e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=0)) ORDER BY e.type DESC,e.priority,e.id"
+        let entities = self.0.table("entities");
+        let pages = self.0.table("entity_page_data");
+        let rows: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT e.* FROM {entities} e LEFT JOIN {pages} p ON p.page_id=e.id WHERE e.book_id=? AND e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=FALSE)) ORDER BY e.type DESC,e.priority,e.id"
         )))
         .bind(book).fetch_all(&mut *db).await?;
         let mut groups = BTreeMap::<u64, Vec<Entity>>::new();
@@ -330,11 +331,7 @@ fn parent_key(book: u64, chapter: Option<u64>) -> EntityKey {
     })
 }
 
-async fn existing(
-    repo: &Repository,
-    db: &mut MySqlConnection,
-    key: EntityKey,
-) -> DomainResult<Option<Entity>> {
+async fn existing(repo: &Repository, db: &mut DbConn, key: EntityKey) -> DomainResult<Option<Entity>> {
     match repo.lock_entity(db, key).await {
         Ok(entity) => Ok(Some(entity)),
         Err(DomainError::NotFound) => Ok(None),

@@ -1,5 +1,8 @@
 use super::{Args, Console, Context, Result, invalid};
-use oxshelf_core::schema;
+use oxshelf_core::{
+    db::{DbConn, DbKind, query},
+    schema,
+};
 use serde_json::Value;
 use sqlx::AssertSqlSafe;
 use std::io::Write;
@@ -19,8 +22,8 @@ pub(super) async fn clear(
         _ => return Err(invalid("unknown clear operation")),
     };
     let table = ctx.table(name);
-    let mut tx = ctx.pool.begin().await?;
-    let count = sqlx::query(AssertSqlSafe(format!("DELETE FROM {table}{condition}")))
+    let mut tx = ctx.pool.begin_write().await?;
+    let count = query(AssertSqlSafe(format!("DELETE FROM {table}{condition}")))
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -60,12 +63,24 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
         return Ok(1);
     }
     let mut changes = Vec::new();
-    let mut tx = ctx.pool.begin().await?;
+    let mut tx = ctx.pool.begin_write().await?;
     for (name, columns) in URL_COLUMNS {
         let table = ctx.table(name);
         for col in *columns {
-            let changed = sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET `{col}`=REPLACE(`{col}`, ?, ?) WHERE LOCATE(CAST(? AS BINARY), CAST(`{col}` AS BINARY)) > 0"
+            let q = match ctx.pool.kind() {
+                DbKind::MySql | DbKind::MariaDb => '`',
+                DbKind::Postgres | DbKind::Sqlite => '"',
+            };
+            let column = format!("{q}{col}{q}");
+            let contains = match ctx.pool.kind() {
+                DbKind::MySql | DbKind::MariaDb => {
+                    format!("LOCATE(CAST(? AS BINARY),CAST({column} AS BINARY))")
+                }
+                DbKind::Postgres => format!("POSITION(? IN {column})"),
+                DbKind::Sqlite => format!("INSTR({column},?)"),
+            };
+            let changed = query(AssertSqlSafe(format!(
+                "UPDATE {table} SET {column}=REPLACE({column}, ?, ?) WHERE {contains}>0"
             )))
             .bind(old)
             .bind(new)
@@ -91,12 +106,7 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
     Ok(0)
 }
 
-async fn update_settings(
-    ctx: &Context<'_>,
-    tx: &mut sqlx::MySqlConnection,
-    old: &str,
-    new: &str,
-) -> Result<u64> {
+async fn update_settings(ctx: &Context<'_>, tx: &mut DbConn, old: &str, new: &str) -> Result<u64> {
     let table = ctx.table("settings");
     let select = format!(
         "SELECT setting_key, value, type FROM {table}
@@ -107,7 +117,7 @@ async fn update_settings(
     let mut last = None::<String>;
     let mut changed = 0;
     loop {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(AssertSqlSafe(select.as_str()))
+        let rows = query(AssertSqlSafe(select.as_str()))
             .bind(last.as_deref())
             .bind(last.as_deref())
             .fetch_all(&mut *tx)
@@ -115,11 +125,14 @@ async fn update_settings(
         if rows.is_empty() {
             return Ok(changed);
         }
-        for (key, value, kind) in rows {
+        for row in rows {
+            let key: String = row.try_get(0)?;
+            let value: String = row.try_get(1)?;
+            let kind: String = row.try_get(2)?;
             match serde_json::from_str::<Value>(&value) {
                 Ok(mut json) => {
                     if replace_json_strings(&mut json, old, new) {
-                        changed += sqlx::query(AssertSqlSafe(update_json.as_str()))
+                        changed += query(AssertSqlSafe(update_json.as_str()))
                             .bind(serde_json::to_string(&json)?)
                             .bind(&key)
                             .execute(&mut *tx)
@@ -131,7 +144,7 @@ async fn update_settings(
                     return Err(invalid("invalid JSON in an array setting; no URLs were updated"));
                 }
                 Err(_) if value.contains(old) => {
-                    changed += sqlx::query(AssertSqlSafe(update_plain.as_str()))
+                    changed += query(AssertSqlSafe(update_plain.as_str()))
                         .bind(old)
                         .bind(new)
                         .bind(&key)
@@ -172,13 +185,13 @@ fn quote(s: &str) -> String {
 
 pub(super) async fn encoding_sql(ctx: &Context<'_>, out: &mut (dyn Write + Send)) -> Result<()> {
     let name: String = sqlx::query_scalar("SELECT DATABASE()")
-        .fetch_one(ctx.pool)
+        .fetch_one(ctx.mysql_pool()?)
         .await?;
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name FROM information_schema.tables
          WHERE table_schema=DATABASE() AND table_type='BASE TABLE' ORDER BY table_name",
     )
-    .fetch_all(ctx.pool)
+    .fetch_all(ctx.mysql_pool()?)
     .await?;
     let database = quote(&name);
     let prefix = ctx.config.table_prefix().as_str();

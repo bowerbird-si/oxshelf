@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use sqlx::{MySql, QueryBuilder};
+use crate::db::QueryBuilder;
 
 use crate::{
     access::{
@@ -331,11 +331,10 @@ pub fn listing_query(data: &[u8]) {
     );
     assert!((1..=100).contains(&listing.count));
 
-    let mut qb = QueryBuilder::<MySql>::new("SELECT e.id FROM entities e WHERE 1=1");
+    let mut qb = QueryBuilder::new("SELECT e.id FROM entities e WHERE 1=1");
     listing.push_filters(&mut qb);
     listing.push_page(&mut qb);
     let sql = qb.sql();
-    let sql = sql.as_str();
     assert!(sql.starts_with("SELECT e.id FROM entities e WHERE 1=1"));
     assert!(sql.contains(" ORDER BY e."));
     assert!(sql.ends_with(" LIMIT ? OFFSET ?"));
@@ -344,12 +343,12 @@ pub fn listing_query(data: &[u8]) {
         let raw_pairs: Vec<(&str, &str)> = text.split('&').filter_map(|pair| pair.split_once('=')).collect();
         let raw_listing = ListingQuery::parse(&config, &SPEC, raw_pairs);
         assert!((1..=100).contains(&raw_listing.count));
-        let mut raw_qb = QueryBuilder::<MySql>::new("SELECT e.id FROM entities e WHERE 1=1");
+        let mut raw_qb = QueryBuilder::new("SELECT e.id FROM entities e WHERE 1=1");
         raw_listing.push_filters(&mut raw_qb);
         raw_listing.push_page(&mut raw_qb);
         let raw_sql = raw_qb.sql();
-        assert!(raw_sql.as_str().contains(" ORDER BY e."));
-        assert!(raw_sql.as_str().ends_with(" LIMIT ? OFFSET ?"));
+        assert!(raw_sql.contains(" ORDER BY e."));
+        assert!(raw_sql.ends_with(" LIMIT ? OFFSET ?"));
     }
 }
 

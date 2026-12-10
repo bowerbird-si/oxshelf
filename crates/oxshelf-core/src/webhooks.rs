@@ -1,5 +1,6 @@
 //! Webhook administration and safe outbound event projections.
 
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityEvent, ActivityType},
@@ -11,7 +12,7 @@ use crate::{
     repository::Repository,
 };
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use time::OffsetDateTime;
 use url::Url;
 
@@ -53,6 +54,18 @@ pub struct Webhook {
     /// Last configuration update time.
     pub updated_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Webhook {
+    id,
+    name,
+    endpoint,
+    active,
+    timeout,
+    last_error,
+    last_called_at,
+    last_errored_at,
+    created_at,
+    updated_at,
+});
 
 /// Manages stored webhook settings and event selections.
 pub struct WebhookRepo<'a>(&'a Repository);
@@ -66,9 +79,9 @@ impl<'a> WebhookRepo<'a> {
     /// Lists webhooks for a settings manager.
     pub async fn list(&self, actor: &UserContext) -> DomainResult<Vec<Webhook>> {
         actor.require(Permission::SettingsManage)?;
-        let table = self.0.prefix.table("webhooks");
+        let table = self.0.table("webhooks");
         Ok(
-            sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} ORDER BY name,id")))
+            crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} ORDER BY name,id")))
                 .fetch_all(&self.0.pool)
                 .await?,
         )
@@ -81,12 +94,12 @@ impl<'a> WebhookRepo<'a> {
         self.get_on(&mut db, id, false).await
     }
 
-    async fn get_on(&self, db: &mut MySqlConnection, id: u32, lock: bool) -> DomainResult<Webhook> {
-        let table = self.0.prefix.table("webhooks");
+    async fn get_on(&self, db: &mut DbConn, id: u32, lock: bool) -> DomainResult<Webhook> {
+        let table = self.0.table("webhooks");
         let suffix = if lock { " FOR UPDATE" } else { "" };
-        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?{suffix}")))
+        crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?{suffix}")))
             .bind(id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?
             .ok_or(DomainError::NotFound)
     }
@@ -94,8 +107,8 @@ impl<'a> WebhookRepo<'a> {
     /// Lists a webhook's tracked events for a settings manager.
     pub async fn events(&self, actor: &UserContext, id: u32) -> DomainResult<Vec<String>> {
         actor.require(Permission::SettingsManage)?;
-        let table = self.0.prefix.table("webhook_tracked_events");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.0.table("webhook_tracked_events");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT event FROM {table} WHERE webhook_id=? ORDER BY id"
         )))
         .bind(id)
@@ -144,13 +157,13 @@ impl<'a> WebhookRepo<'a> {
             return Err(DomainError::Invalid("Select at least one webhook event"));
         }
 
-        let table = self.0.prefix.table("webhooks");
-        let tracked = self.0.prefix.table("webhook_tracked_events");
-        let mut tx = self.0.pool.begin().await?;
+        let table = self.0.table("webhooks");
+        let tracked = self.0.table("webhook_tracked_events");
+        let mut tx = self.0.pool.begin_write().await?;
         let (id, kind) = if let Some(id) = id {
             self.get_on(&mut tx, id, true).await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET name=?,endpoint=?,active=?,timeout=?,updated_at=NOW() WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET name=?,endpoint=?,active=?,timeout=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
             )))
             .bind(name)
             .bind(endpoint)
@@ -159,23 +172,23 @@ impl<'a> WebhookRepo<'a> {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {tracked} WHERE webhook_id=?")))
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {tracked} WHERE webhook_id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
             (id, ActivityType::WEBHOOK_UPDATE)
         } else {
-            let id = sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {table} (name,endpoint,active,timeout,last_error,created_at,updated_at) VALUES (?,?,?,?,'',NOW(),NOW())"
-            ))).bind(name).bind(endpoint).bind(input.active).bind(input.timeout).execute(&mut *tx).await?.last_insert_id();
+            let id = crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (name,endpoint,active,timeout,last_error,created_at,updated_at) VALUES (?,?,?,?,'',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+            ))).bind(name).bind(endpoint).bind(input.active).bind(input.timeout).insert_id(&mut *tx).await?;
             (
                 u32::try_from(id).map_err(|_| DomainError::Invalid("Webhook ID out of range"))?,
                 ActivityType::WEBHOOK_CREATE,
             )
         };
         for event in events {
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {tracked} (webhook_id,event,created_at,updated_at) VALUES (?,?,NOW(),NOW())"
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {tracked} (webhook_id,event,created_at,updated_at) VALUES (?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(id)
             .bind(event)
@@ -191,15 +204,15 @@ impl<'a> WebhookRepo<'a> {
     /// Deletes a webhook, its subscriptions, and records the mutation.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         actor.require(Permission::SettingsManage)?;
-        let table = self.0.prefix.table("webhooks");
-        let tracked = self.0.prefix.table("webhook_tracked_events");
-        let mut tx = self.0.pool.begin().await?;
+        let table = self.0.table("webhooks");
+        let tracked = self.0.table("webhook_tracked_events");
+        let mut tx = self.0.pool.begin_write().await?;
         let webhook = self.get_on(&mut tx, id, true).await?;
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {tracked} WHERE webhook_id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {tracked} WHERE webhook_id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -212,7 +225,7 @@ impl<'a> WebhookRepo<'a> {
 
     async fn activity(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         kind: &'static str,
         webhook: &Webhook,
@@ -247,14 +260,14 @@ impl<'a> WebhookFormatter<'a> {
     /// Snapshots the payload and enqueues it for every active matching webhook.
     pub async fn enqueue_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         event: &ActivityEvent,
         event_text: &str,
     ) -> sqlx::Result<()> {
-        let hooks = self.repo.prefix.table("webhooks");
-        let tracked = self.repo.prefix.table("webhook_tracked_events");
-        let targets: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT w.id,w.name FROM {hooks} w WHERE w.active=1 AND EXISTS (SELECT 1 FROM {tracked} t WHERE t.webhook_id=w.id AND t.event IN ('all',?)) ORDER BY w.id"
+        let hooks = self.repo.table("webhooks");
+        let tracked = self.repo.table("webhook_tracked_events");
+        let targets: Vec<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT w.id,w.name FROM {hooks} w WHERE w.active=TRUE AND EXISTS (SELECT 1 FROM {tracked} t WHERE t.webhook_id=w.id AND t.event IN ('all',?)) ORDER BY w.id"
         ))).bind(&event.record.event).fetch_all(&mut *db).await?;
         if targets.is_empty() {
             return Ok(());
@@ -302,14 +315,14 @@ impl<'a> WebhookFormatter<'a> {
         Ok(())
     }
 
-    async fn user(&self, db: &mut MySqlConnection, id: Option<u32>) -> sqlx::Result<Value> {
+    async fn user(&self, db: &mut DbConn, id: Option<u32>) -> sqlx::Result<Value> {
         let Some(id) = id else {
             return Ok(Value::Null);
         };
         user_snapshot(self.repo, db, id).await
     }
 
-    async fn entity(&self, db: &mut MySqlConnection, row: &Entity, event: &str) -> sqlx::Result<Value> {
+    async fn entity(&self, db: &mut DbConn, row: &Entity, event: &str) -> sqlx::Result<Value> {
         let mut item = json!({
             "id":row.key.id,"type":row.key.kind.as_str(),"name":row.name,"slug":row.slug,
             "book_id":row.book_id,"chapter_id":row.chapter_id,"priority":row.priority,
@@ -319,8 +332,8 @@ impl<'a> WebhookFormatter<'a> {
             "updated_by":self.user(db, row.updated_by).await?
         });
         if row.key.kind == EntityType::Page {
-            let pages = self.repo.prefix.table("entity_page_data");
-            let page: Option<(bool, bool, u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            let pages = self.repo.table("entity_page_data");
+            let page: Option<(bool, bool, u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT draft,template,revision_count,editor FROM {pages} WHERE page_id=?"
             )))
             .bind(row.key.id)
@@ -336,15 +349,15 @@ impl<'a> WebhookFormatter<'a> {
                 object.remove("deleted_at");
             }
             if matches!(event, ActivityType::PAGE_CREATE | ActivityType::PAGE_UPDATE) {
-                let revisions = self.repo.prefix.table("page_revisions");
-                let revision: Option<crate::revisions::Revision> = sqlx::query_as(AssertSqlSafe(format!(
+                let revisions = self.repo.table("page_revisions");
+                let revision: Option<crate::revisions::Revision> = crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {revisions} WHERE page_id=? AND type='version' ORDER BY created_at DESC,id DESC LIMIT 1"
                 ))).bind(row.key.id).fetch_optional(&mut *db).await?;
                 item["current_revision"] = revision.as_ref().map_or(Value::Null, revision_snapshot);
             }
         } else {
-            let table = self.repo.prefix.table("entity_container_data");
-            let data: Option<crate::models::ContainerData> = sqlx::query_as(AssertSqlSafe(format!(
+            let table = self.repo.table("entity_container_data");
+            let data: Option<crate::models::ContainerData> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {table} WHERE entity_id=? AND entity_type=?"
             )))
             .bind(row.key.id)
@@ -363,16 +376,12 @@ impl<'a> WebhookFormatter<'a> {
     }
 }
 
-pub(crate) async fn user_snapshot(
-    repo: &Repository,
-    db: &mut MySqlConnection,
-    id: u32,
-) -> sqlx::Result<Value> {
-    let table = repo.prefix.table("users");
+pub(crate) async fn user_snapshot(repo: &Repository, db: &mut DbConn, id: u32) -> sqlx::Result<Value> {
+    let table = repo.table("users");
     let row: Option<(String, String)> =
-        sqlx::query_as(AssertSqlSafe(format!("SELECT name,slug FROM {table} WHERE id=?")))
+        crate::db::query_as(AssertSqlSafe(format!("SELECT name,slug FROM {table} WHERE id=?")))
             .bind(id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?;
     Ok(row.map_or(
         Value::Null,
@@ -405,7 +414,7 @@ pub(crate) fn stamp(time: Option<OffsetDateTime>) -> Option<String> {
 
 async fn entity_link_on(
     repo: &Repository,
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     config: &OxShelfConfig,
     entity: &Entity,
 ) -> sqlx::Result<Option<Url>> {

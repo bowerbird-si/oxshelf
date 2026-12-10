@@ -62,11 +62,12 @@ async fn command(
     let mut out = Vec::new();
     let mut err = Vec::new();
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let pool = oxshelf_core::db::DbPool::from(f.pool.clone());
     let code = cli::run(
         &args,
         config,
         root,
-        Some(&f.pool),
+        Some(&pool),
         &mut input.as_bytes(),
         &mut out,
         &mut err,

@@ -1,8 +1,9 @@
 use std::io::Cursor;
 use tokio::io::AsyncSeekExt;
 
+use crate::db::{DbConn, QueryBuilder};
 use serde::Serialize;
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
+use sqlx::AssertSqlSafe;
 
 use crate::{
     DomainError, DomainResult,
@@ -19,7 +20,8 @@ use super::{
     storage::{Disk, key, nonce, upload_folder},
 };
 
-const SELECT: &str = "r.id,r.name,r.path,r.url,r.type,r.uploaded_to,r.created_by,r.updated_by,DATE_FORMAT(r.created_at,'%Y-%m-%d %H:%i:%s') AS created_at,DATE_FORMAT(r.updated_at,'%Y-%m-%d %H:%i:%s') AS updated_at";
+const SELECT: &str =
+    "r.id,r.name,r.path,r.url,r.type,r.uploaded_to,r.created_by,r.updated_by,r.created_at,r.updated_at";
 const VARIANTS: [&str; 2] = ["thumbs-150-150", "scaled-1680-"];
 
 /// Images that can be created through the page editor.
@@ -60,11 +62,26 @@ pub struct ImageRecord {
     /// Creating user, used for own-image permissions.
     pub created_by: Option<u32>,
     updated_by: Option<u32>,
-    created_at: Option<String>,
-    updated_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_legacy_timestamp")]
+    created_at: Option<time::OffsetDateTime>,
+    #[serde(serialize_with = "crate::db::serialize_legacy_timestamp")]
+    updated_at: Option<time::OffsetDateTime>,
     #[sqlx(skip)]
     thumbs: Option<Thumbnails>,
 }
+crate::db::row_projection!(ImageRecord {
+    id,
+    name,
+    path,
+    url,
+    kind => (rename = "type"),
+    uploaded_to,
+    created_by,
+    updated_by,
+    created_at,
+    updated_at,
+    thumbs => (skip),
+});
 
 #[derive(Serialize)]
 struct Thumbnails {
@@ -137,18 +154,17 @@ impl<'a> ImageService<'a> {
     }
 
     async fn row(&self, id: u32) -> DomainResult<ImageRecord> {
-        self.row_on(&mut *self.repo.pool.acquire().await?, id, false)
-            .await
+        self.row_on(&mut self.repo.pool.acquire().await?, id, false).await
     }
 
-    async fn row_on(&self, db: &mut MySqlConnection, id: u32, lock: bool) -> DomainResult<ImageRecord> {
-        let table = self.repo.prefix.table("images");
+    async fn row_on(&self, db: &mut DbConn, id: u32, lock: bool) -> DomainResult<ImageRecord> {
+        let table = self.repo.table("images");
         let lock = if lock { " FOR UPDATE" } else { "" };
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {SELECT} FROM {table} r WHERE id=?{lock}"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or(DomainError::NotFound)
     }
@@ -157,21 +173,16 @@ impl<'a> ImageService<'a> {
         self.path_owner_on(&self.repo.pool, path).await
     }
 
-    async fn path_owner_on<'db>(
-        &self,
-        db: impl sqlx::Executor<'db, Database = MySql>,
-        path: &str,
-    ) -> DomainResult<PathOwner> {
+    async fn path_owner_on(&self, db: impl crate::db::Execute + Send, path: &str) -> DomainResult<PathOwner> {
         let bare = path.strip_prefix('/').unwrap_or(path);
         let rooted = format!("/{bare}");
-        let table = self.repo.prefix.table("images");
+        let table = self.repo.table("images");
+        let collation = self.repo.kind().exact_collation();
         // The BookStack schema uses a case/accent-insensitive collation.
         // Disk paths are byte-exact. Ambiguous metadata must not grant access.
-        let mut rows: Vec<ImageRecord> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {SELECT} FROM {table} r WHERE path IN (?,?) AND CAST(path AS BINARY) IN (?,?) LIMIT 2"
+        let mut rows: Vec<ImageRecord> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {table} r WHERE path COLLATE {collation} IN (?,?) LIMIT 2"
         )))
-        .bind(&rooted)
-        .bind(bare)
         .bind(&rooted)
         .bind(bare)
         .fetch_all(db)
@@ -314,9 +325,9 @@ impl<'a> ImageService<'a> {
             PageImageKind::Drawio => 24,
         };
         let offset = u64::from(filter.page.saturating_sub(1)) * u64::from(size);
-        let table = self.repo.prefix.table("images");
+        let table = self.repo.table("images");
         // PermissionApplicator expects the joined relation to expose r.page_id.
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let mut q = QueryBuilder::new(format!(
             "SELECT {SELECT} FROM (SELECT i.*,i.uploaded_to AS page_id FROM {table} i) r WHERE r.type="
         ));
         q.push_bind(kind.name());
@@ -325,7 +336,7 @@ impl<'a> ImageService<'a> {
             if filter.filter_type == Some("page") {
                 q.push(" AND r.page_id=").push_bind(page.key.id);
             } else if let (Some("book"), Some(book)) = (filter.filter_type, page.book_id) {
-                let entities = self.repo.prefix.table("entities");
+                let entities = self.repo.table("entities");
                 q.push(format!(
                     " AND r.page_id IN (SELECT id FROM {entities} WHERE type='page' AND book_id="
                 ))
@@ -400,19 +411,18 @@ impl<'a> ImageService<'a> {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result = async {
-            let mut tx = self.repo.pool.begin().await?;
-            self.repo.lock_domain(&mut tx).await?;
+            let mut tx = self.repo.begin_domain().await?;
             self.create_files(&mut tx, &path, processed, &mut created).await?;
             self.check_page_on(&mut tx, actor, page, true).await?;
-            let table = self.repo.prefix.table("images");
-            let inserted = sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+            let table = self.repo.table("images");
+            let inserted = crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(display).bind(&path).bind(url).bind(kind.name()).bind(page).bind(actor.id()).bind(actor.id())
-            .execute(&mut *tx).await?;
+            .insert_id(&mut *tx).await?;
             commit_attempted = true;
             tx.commit().await?;
-            Ok(inserted.last_insert_id() as u32)
+            Ok(inserted as u32)
         }.await;
         match result {
             Ok(id) => self.details(actor, id).await,
@@ -429,7 +439,7 @@ impl<'a> ImageService<'a> {
 
     pub(crate) async fn create_imported_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         page: u64,
         kind: PageImageKind,
@@ -450,10 +460,10 @@ impl<'a> ImageService<'a> {
             ));
         }
         self.create_files(db, &path, processed, created).await?;
-        let table = self.repo.prefix.table("images");
-        let inserted = sqlx::query(AssertSqlSafe(format!(
+        let table = self.repo.table("images");
+        let inserted = crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
-             VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+             VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         )))
         .bind(name)
         .bind(&path)
@@ -462,7 +472,7 @@ impl<'a> ImageService<'a> {
         .bind(page)
         .bind(actor.id())
         .bind(actor.id())
-        .execute(db)
+        .insert_id(&mut *db)
         .await?;
         let url = if matches!(kind, PageImageKind::Gallery) {
             let display = variant(&path, VARIANTS[1])?;
@@ -474,12 +484,12 @@ impl<'a> ImageService<'a> {
         } else {
             url
         };
-        Ok((inserted.last_insert_id() as u32, url))
+        Ok((inserted as u32, url))
     }
 
     async fn check_page_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         page: u64,
         update: bool,
@@ -496,12 +506,7 @@ impl<'a> ImageService<'a> {
         Ok(())
     }
 
-    async fn visible_on(
-        &self,
-        db: &mut MySqlConnection,
-        actor: &UserContext,
-        id: u32,
-    ) -> DomainResult<ImageRecord> {
+    async fn visible_on(&self, db: &mut DbConn, actor: &UserContext, id: u32) -> DomainResult<ImageRecord> {
         let row = self.row_on(db, id, true).await?;
         if !matches!(row.kind.as_str(), "gallery" | "drawio") {
             return Err(DomainError::NotFound);
@@ -513,14 +518,14 @@ impl<'a> ImageService<'a> {
 
     pub(crate) async fn copy_conversion_cover(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         book: u64,
         shelf: u64,
     ) -> DomainResult<Vec<String>> {
-        let containers = self.repo.prefix.table("entity_container_data");
-        let images = self.repo.prefix.table("images");
-        let source: Option<ImageRecord> = sqlx::query_as(AssertSqlSafe(format!(
+        let containers = self.repo.table("entity_container_data");
+        let images = self.repo.table("images");
+        let source: Option<ImageRecord> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {SELECT} FROM {images} r JOIN {containers} c ON c.image_id=r.id
              WHERE c.entity_id=? AND c.entity_type='book' AND r.type='cover_book' FOR UPDATE"
         )))
@@ -533,8 +538,8 @@ impl<'a> ImageService<'a> {
         match source.uploaded_to {
             Some(owner_book) if owner_book == book => {}
             Some(owner_book) => {
-                let entities = self.repo.prefix.table("entities");
-                let owner: Option<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+                let entities = self.repo.table("entities");
+                let owner: Option<Entity> = crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {entities} WHERE id=? AND type='book' AND deleted_at IS NULL"
                 )))
                 .bind(owner_book)
@@ -576,15 +581,15 @@ impl<'a> ImageService<'a> {
         let mut created = Vec::new();
         let result = async {
             self.create_files(db, &path, processed, &mut created).await?;
-            let id = sqlx::query(AssertSqlSafe(format!(
+            let id = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
-                 VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+                 VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(source.name).bind(&path).bind(url).bind(kind).bind(shelf)
-            .bind(actor.id()).bind(actor.id()).execute(&mut *db).await?.last_insert_id();
-            sqlx::query(AssertSqlSafe(format!(
+            .bind(actor.id()).bind(actor.id()).insert_id(&mut *db).await?;
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET image_id=? WHERE entity_type='bookshelf' AND entity_id=?"
-            ))).bind(id).bind(shelf).execute(db).await?;
+            ))).bind(id).bind(shelf).execute(&mut *db).await?;
             Ok(())
         }.await;
         if let Err(err) = result {
@@ -644,9 +649,9 @@ impl<'a> ImageService<'a> {
             return Err(DomainError::Forbidden);
         }
         let name = display_name(name, 2)?;
-        let table = self.repo.prefix.table("images");
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,updated_by=?,updated_at=NOW() WHERE id=?"
+        let table = self.repo.table("images");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
         )))
         .bind(name)
         .bind(actor.id())
@@ -674,9 +679,9 @@ impl<'a> ImageService<'a> {
         }
         let processed = raster::process(data, &ext, self.image_limit(&row.kind)).await?;
         self.write_image(&row.path, processed).await?;
-        let table = self.repo.prefix.table("images");
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET updated_at=NOW(),updated_by=? WHERE id=?"
+        let table = self.repo.table("images");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET updated_at=CURRENT_TIMESTAMP,updated_by=? WHERE id=?"
         )))
         .bind(actor.id())
         .bind(id)
@@ -694,8 +699,7 @@ impl<'a> ImageService<'a> {
         file: Option<(&str, Vec<u8>)>,
     ) -> DomainResult<ImageRecord> {
         let _mutation = self.disks.image_mutation.lock().await;
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.visible_on(&mut tx, actor, id).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
@@ -732,9 +736,9 @@ impl<'a> ImageService<'a> {
                     }
                 }
             }
-            let table = self.repo.prefix.table("images");
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET name=COALESCE(?,name),updated_at=NOW(),updated_by=? WHERE id=?"
+            let table = self.repo.table("images");
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET name=COALESCE(?,name),updated_at=CURRENT_TIMESTAMP,updated_by=? WHERE id=?"
             )))
             .bind(name).bind(actor.id()).bind(id).execute(&mut *tx).await?;
             Ok(())
@@ -851,11 +855,11 @@ impl<'a> ImageService<'a> {
 
     /// Finds visible pages referencing an image URL for the delete confirmation.
     pub async fn usage(&self, actor: &UserContext, image: &ImageRecord) -> DomainResult<Vec<Entity>> {
-        let e = self.repo.prefix.table("entities");
-        let p = self.repo.prefix.table("entity_page_data");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let e = self.repo.table("entities");
+        let p = self.repo.table("entity_page_data");
+        let mut q = QueryBuilder::new(format!(
             "SELECT e.* FROM {e} e JOIN {p} p ON e.id=p.page_id \
-             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND INSTR(p.html,"
+             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND INSTR(p.html,"
         ));
         q.push_bind(&image.url).push(")>0");
         PermissionApplicator::new(self.repo, actor).restrict_media_page_sql(&mut q);
@@ -866,15 +870,14 @@ impl<'a> ImageService<'a> {
     /// Removes an image and its generated artifacts.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.visible_on(&mut tx, actor, id).await?;
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
         let owned = matches!(self.path_owner_on(&mut *tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id);
-        let table = self.repo.prefix.table("images");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        let table = self.repo.table("images");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -896,7 +899,7 @@ impl<'a> ImageService<'a> {
 
     async fn create_files(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         path: &str,
         data: raster::Processed,
         created: &mut Vec<String>,
@@ -947,7 +950,7 @@ impl<'a> ImageService<'a> {
         if created.is_empty() {
             return false;
         }
-        let Ok(mut tx) = self.repo.pool.begin().await else {
+        let Ok(mut tx) = self.repo.pool.begin_write().await else {
             log::warn!("Retaining newly created image objects after uncertain commit: database unavailable");
             return true;
         };
@@ -1186,15 +1189,15 @@ impl ImageService<'_> {
 
     pub(crate) async fn change_cover_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         key: EntityKey,
         input: Option<PreparedCover>,
         created: &mut Vec<String>,
     ) -> DomainResult<Option<u32>> {
-        let containers = self.repo.prefix.table("entity_container_data");
-        let images = self.repo.prefix.table("images");
-        let old = sqlx::query_scalar::<_, Option<u32>>(AssertSqlSafe(format!(
+        let containers = self.repo.table("entity_container_data");
+        let images = self.repo.table("images");
+        let old = crate::db::query_scalar::<Option<u32>>(AssertSqlSafe(format!(
             "SELECT image_id FROM {containers} WHERE entity_id=? AND entity_type=? FOR UPDATE"
         )))
         .bind(key.id)
@@ -1212,21 +1215,21 @@ impl ImageService<'_> {
                 ));
             }
             self.create_files(db, &path, cover.processed, created).await?;
-            Some(sqlx::query(AssertSqlSafe(format!(
+            Some(crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at)
-                 VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
+                 VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             ))).bind(cover.name).bind(path).bind(url).bind(kind).bind(key.id).bind(actor.id()).bind(actor.id())
-                .execute(&mut *db).await?.last_insert_id())
+                .insert_id(&mut *db).await?)
         } else {
             None
         };
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {containers} SET image_id=? WHERE entity_id=? AND entity_type=?"
         )))
         .bind(new)
         .bind(key.id)
         .bind(key.kind.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(old)
     }
@@ -1244,26 +1247,55 @@ impl ImageService<'_> {
     /// # }
     /// ```
     pub async fn cleanup_unused_images(&self, revisions: bool, dry_run: bool) -> DomainResult<Vec<String>> {
-        let images = self.repo.prefix.table("images");
-        let pages = self.repo.prefix.table("entity_page_data");
-        let containers = self.repo.prefix.table("entity_container_data");
-        let history = self.repo.prefix.table("page_revisions");
-        let users = self.repo.prefix.table("users");
+        let images = self.repo.table("images");
+        let pages = self.repo.table("entity_page_data");
+        let containers = self.repo.table("entity_container_data");
+        let history = self.repo.table("page_revisions");
+        let users = self.repo.table("users");
         // Match whole numeric attributes (quoted, HTML-escaped, or unquoted with an
         // explicit boundary). CAST keeps case-insensitive collations byte-exact on paths.
-        let drawing = "CONCAT('[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(', q.double_quote,
+        let mysql = self.repo.kind().mysql_family();
+        let drawing_mysql = "CONCAT('[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(', q.double_quote,
             '0*', i.id, q.double_quote, '|', q.single_quote, '0*', i.id, q.single_quote,
             '|0*', i.id, '([[:space:]>/]|&gt;|&#0*62;|&#[xX]0*3[eE];|$))')";
+        let drawing_portable = "'[[:space:]]drawio-diagram[[:space:]]*=[[:space:]]*(' || q.double_quote ||
+            '0*' || i.id || q.double_quote || '|' || q.single_quote || '0*' || i.id || q.single_quote ||
+            '|0*' || i.id || '([[:space:]>/]|&gt;|&#0*62;|&#[xX]0*3[eE];|$))'";
+        let uses_image = |column: &str| -> String {
+            match self.repo.kind() {
+                crate::db::DbKind::MySql | crate::db::DbKind::MariaDb => format!(
+                    "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({column} AS BINARY))>0"
+                ),
+                crate::db::DbKind::Postgres => format!("POSITION(split_part(i.path,'/',-1) IN {column})>0"),
+                crate::db::DbKind::Sqlite => {
+                    format!("INSTR({column},substr(i.path,length(rtrim(i.path,replace(i.path,'/','')))+1))>0")
+                }
+            }
+        };
+        let uses_drawing = |column: &str| -> String {
+            if mysql {
+                format!("{column} REGEXP {drawing_mysql}")
+            } else if self.repo.kind() == crate::db::DbKind::Postgres {
+                format!("{column} ~ ({drawing_portable})")
+            } else {
+                format!("{column} REGEXP ({drawing_portable})")
+            }
+        };
         let used = |alias: &str| {
+            let html = format!("{alias}.html");
+            let markdown = format!("{alias}.markdown");
             format!(
-                "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.html AS BINARY))>0 OR
-                 LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST({alias}.markdown AS BINARY))>0 OR
-                 (i.type='drawio' AND ({alias}.html REGEXP {drawing} OR {alias}.markdown REGEXP {drawing}))"
+                "{} OR {} OR (i.type='drawio' AND ({} OR {}))",
+                uses_image(&html),
+                uses_image(&markdown),
+                uses_drawing(&html),
+                uses_drawing(&markdown)
             )
         };
         let container_used = format!(
-            "LOCATE(CAST(SUBSTRING_INDEX(i.path, '/', -1) AS BINARY), CAST(c.description_html AS BINARY))>0 OR
-             (i.type='drawio' AND c.description_html REGEXP {drawing})"
+            "{} OR (i.type='drawio' AND {})",
+            uses_image("c.description_html"),
+            uses_drawing("c.description_html")
         );
         let current = used("p");
         let revision = used("h");
@@ -1287,11 +1319,11 @@ impl ImageService<'_> {
         let mut last = 0u32;
         let mut paths = Vec::new();
         loop {
-            let mut tx = self.repo.pool.begin().await?;
+            let mut tx = self.repo.pool.begin_write().await?;
             if !dry_run {
                 self.repo.lock_domain(&mut tx).await?;
             }
-            let candidates: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(query.as_str()))
+            let candidates: Vec<(u32, String)> = crate::db::query_as(AssertSqlSafe(query.as_str()))
                 .bind(last)
                 .bind(revisions)
                 .fetch_all(&mut *tx)
@@ -1306,7 +1338,7 @@ impl ImageService<'_> {
                         tx.commit().await?;
                         return Err(error);
                     }
-                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                    crate::db::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
@@ -1327,13 +1359,13 @@ impl ImageService<'_> {
         dry_run: bool,
         paths: &mut Vec<String>,
     ) -> DomainResult<()> {
-        let images = self.repo.prefix.table("images");
-        let settings = self.repo.prefix.table("settings");
-        let mut tx = self.repo.pool.begin().await?;
+        let images = self.repo.table("images");
+        let settings = self.repo.table("settings");
+        let mut tx = self.repo.pool.begin_write().await?;
         if !dry_run {
             self.repo.lock_domain(&mut tx).await?;
         }
-        let raw_queue: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let raw_queue: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT value FROM {settings} WHERE setting_key=?{}",
             if dry_run { "" } else { " FOR UPDATE" }
         )))
@@ -1366,7 +1398,7 @@ impl ImageService<'_> {
                             storage_error = Some(error);
                             break;
                         }
-                        sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                        crate::db::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
                             .bind(id)
                             .execute(&mut *tx)
                             .await?;
@@ -1423,12 +1455,7 @@ impl ImageService<'_> {
         Ok(())
     }
 
-    async fn delete_owned_image_files_on(
-        &self,
-        db: &mut MySqlConnection,
-        id: u32,
-        path: &str,
-    ) -> DomainResult<()> {
+    async fn delete_owned_image_files_on(&self, db: &mut DbConn, id: u32, path: &str) -> DomainResult<()> {
         if matches!(self.path_owner_on(&mut *db, path).await?, PathOwner::Unique(owner) if owner.id == id) {
             for rendition in self.disks.image_rendition_paths(path).await? {
                 if matches!(self.path_owner_on(&mut *db, &rendition).await?, PathOwner::None) {
@@ -1478,9 +1505,9 @@ impl ImageService<'_> {
 
     /// Returns `true` if `user_id` already has a stored `user` avatar image.
     pub async fn user_has_avatar(&self, user_id: u32) -> DomainResult<bool> {
-        let users = self.repo.prefix.table("users");
-        let images = self.repo.prefix.table("images");
-        let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        let users = self.repo.table("users");
+        let images = self.repo.table("images");
+        let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT EXISTS(\
                 SELECT 1 FROM {users} u \
                 JOIN {images} i ON i.id = u.image_id AND i.type = 'user' \
@@ -1519,14 +1546,14 @@ impl ImageService<'_> {
 
     pub(crate) async fn change_user_avatar_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         user_id: u32,
         avatar: Option<PreparedAvatar>,
         created: &mut Vec<String>,
     ) -> DomainResult<Option<u32>> {
-        let users = self.repo.prefix.table("users");
-        let images = self.repo.prefix.table("images");
-        let current_image_id: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let users = self.repo.table("users");
+        let images = self.repo.table("images");
+        let current_image_id: Option<i32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT image_id FROM {users} WHERE id=? FOR UPDATE"
         )))
         .bind(user_id)
@@ -1537,7 +1564,7 @@ impl ImageService<'_> {
         };
         let old = (current_image_id > 0).then_some(current_image_id.unsigned_abs());
         let Some(prepared) = avatar else {
-            sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=0 WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=0 WHERE id=?")))
                 .bind(user_id)
                 .execute(&mut *db)
                 .await?;
@@ -1556,9 +1583,9 @@ impl ImageService<'_> {
             ));
         }
         self.create_files(db, &path, processed, created).await?;
-        let inserted = sqlx::query(AssertSqlSafe(format!(
+        let inserted = crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
-             VALUES (?,?,?,'user',?,?,?,NOW(),NOW())"
+             VALUES (?,?,?,'user',?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         )))
         .bind(&name)
         .bind(&path)
@@ -1566,11 +1593,10 @@ impl ImageService<'_> {
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
-        .execute(&mut *db)
+        .insert_id(&mut *db)
         .await?;
-        let image_id = u32::try_from(inserted.last_insert_id())
-            .map_err(|_| DomainError::Invalid("image ID out of range"))?;
-        sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
+        let image_id = u32::try_from(inserted).map_err(|_| DomainError::Invalid("image ID out of range"))?;
+        crate::db::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
             .bind(image_id)
             .bind(user_id)
             .execute(&mut *db)
@@ -1636,7 +1662,7 @@ impl ImageService<'_> {
             ));
         }
         let _mutation = self.disks.image_mutation.lock().await;
-        let images = self.repo.prefix.table("images");
+        let images = self.repo.table("images");
         let encoded_len = prepared.encoded.len() as u64;
         self.disks
             .put(
@@ -1649,20 +1675,19 @@ impl ImageService<'_> {
             .await?;
         let mut commit_attempted = false;
         let persisted: DomainResult<ImageRecord> = async {
-            let mut tx = self.repo.pool.begin().await?;
-            self.repo.lock_domain(&mut tx).await?;
-            let inserted = sqlx::query(AssertSqlSafe(format!(
+            let mut tx = self.repo.begin_domain().await?;
+            let inserted = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
-                 VALUES (?,?,?,'system',0,?,?,NOW(),NOW())"
+                 VALUES (?,?,?,'system',0,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(&prepared.name)
             .bind(&path)
             .bind(&url)
             .bind(actor.id())
             .bind(actor.id())
-            .execute(&mut *tx)
+            .insert_id(&mut *tx)
             .await?;
-            let id = u32::try_from(inserted.last_insert_id())
+            let id = u32::try_from(inserted)
                 .map_err(|_| DomainError::Invalid("image ID out of range"))?;
             let row = self.row_on(&mut tx, id, false).await?;
             commit_attempted = true;
@@ -1726,7 +1751,7 @@ impl ImageService<'_> {
 
     async fn enqueue_pending_system_cleanup_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         value: &str,
         orphan: bool,
     ) -> DomainResult<()> {
@@ -1734,8 +1759,8 @@ impl ImageService<'_> {
         if trimmed.is_empty() || trimmed == "none" {
             return Ok(());
         }
-        let settings = self.repo.prefix.table("settings");
-        let raw_queue: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let settings = self.repo.table("settings");
+        let raw_queue: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT value FROM {settings} WHERE setting_key=? FOR UPDATE"
         )))
         .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
@@ -1770,17 +1795,16 @@ impl ImageService<'_> {
         if trimmed.is_empty() || trimmed == "none" {
             return Ok(());
         }
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         self.enqueue_pending_system_cleanup_on(&mut tx, trimmed, orphan)
             .await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn non_user_setting_values_on(&self, db: &mut MySqlConnection) -> DomainResult<Vec<String>> {
-        let settings = self.repo.prefix.table("settings");
-        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+    async fn non_user_setting_values_on(&self, db: &mut DbConn) -> DomainResult<Vec<String>> {
+        let settings = self.repo.table("settings");
+        let rows: Vec<(String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT value,type FROM {settings} \
              WHERE setting_key NOT LIKE 'user:%' \
              AND setting_key <> ? \
@@ -1803,19 +1827,20 @@ impl ImageService<'_> {
 
     async fn find_system_image_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         value: &str,
         for_update: bool,
     ) -> DomainResult<SystemImageLookup> {
-        let images = self.repo.prefix.table("images");
+        let images = self.repo.table("images");
         let normalized = normalize_system_image_path(value);
         let bare = normalized
             .as_deref()
             .map(|p| p.trim_start_matches('/').to_owned());
         let lock = if for_update { " FOR UPDATE" } else { "" };
-        let rows: Vec<(u32, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let collation = db.kind().exact_collation();
+        let rows: Vec<(u32, String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id,path,url FROM {images} \
-             WHERE type='system' AND (url=? OR path=? OR (? IS NOT NULL AND (path=? OR path=?))) \
+             WHERE type='system' AND (url COLLATE {collation}=? OR path COLLATE {collation}=? OR (? IS NOT NULL AND (path COLLATE {collation}=? OR path COLLATE {collation}=?))) \
              ORDER BY id{lock}"
         )))
         .bind(value)
@@ -1861,12 +1886,12 @@ impl ImageService<'_> {
 
     async fn write_pending_system_cleanups_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         pending: &[PendingSystemCleanup],
     ) -> DomainResult<()> {
-        let settings = self.repo.prefix.table("settings");
+        let settings = self.repo.table("settings");
         if pending.is_empty() {
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "DELETE FROM {settings} WHERE setting_key=?"
             )))
             .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
@@ -1875,10 +1900,15 @@ impl ImageService<'_> {
         } else {
             let encoded =
                 serde_json::to_string(pending).map_err(|_| DomainError::Invalid("invalid cleanup queue"))?;
-            sqlx::query(AssertSqlSafe(format!(
+            let conflict = if db.kind().mysql_family() {
+                "ON DUPLICATE KEY UPDATE value=VALUES(value),type='array',updated_at=CURRENT_TIMESTAMP"
+            } else {
+                "ON CONFLICT (setting_key) DO UPDATE SET value=excluded.value,type='array',updated_at=CURRENT_TIMESTAMP"
+            };
+            crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {settings} (setting_key,value,type,created_at,updated_at) \
-                 VALUES (?,?,'array',NOW(),NOW()) \
-                 ON DUPLICATE KEY UPDATE value=VALUES(value),type='array',updated_at=NOW()"
+                 VALUES (?,?,'array',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) \
+                 {conflict}"
             )))
             .bind(PENDING_SYSTEM_IMAGE_CLEANUPS_KEY)
             .bind(encoded)
@@ -1896,9 +1926,8 @@ impl ImageService<'_> {
             return Ok(());
         }
         let _mutation = self.disks.image_mutation.lock().await;
-        let images = self.repo.prefix.table("images");
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let images = self.repo.table("images");
+        let mut tx = self.repo.begin_domain().await?;
         match self.find_system_image_on(&mut tx, value, true).await? {
             SystemImageLookup::Unique(id, path, url) => {
                 let live_settings = self.non_user_setting_values_on(&mut tx).await?;
@@ -1910,7 +1939,7 @@ impl ImageService<'_> {
                     {
                         self.disks.delete(Disk::SystemImage, &path).await?;
                     }
-                    sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+                    crate::db::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
@@ -1963,11 +1992,10 @@ impl ImageService<'_> {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<Option<(ImageRecord, i32)>> = async {
-            let mut tx = self.repo.pool.begin().await?;
-            self.repo.lock_domain(&mut tx).await?;
-            let users = self.repo.prefix.table("users");
-            let images = self.repo.prefix.table("images");
-            let current_image_id: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let mut tx = self.repo.begin_domain().await?;
+            let users = self.repo.table("users");
+            let images = self.repo.table("images");
+            let current_image_id: Option<i32> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT image_id FROM {users} WHERE id=? FOR UPDATE"
             )))
             .bind(user_id)
@@ -1977,7 +2005,7 @@ impl ImageService<'_> {
                 return Err(DomainError::NotFound);
             };
             if current_image_id > 0 && !replace {
-                let has_row: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+                let has_row: bool = crate::db::query_scalar(AssertSqlSafe(format!(
                     "SELECT EXISTS(SELECT 1 FROM {images} WHERE id=? AND type='user')"
                 )))
                 .bind(current_image_id)
@@ -1989,9 +2017,9 @@ impl ImageService<'_> {
             }
 
             self.create_files(&mut tx, &path, processed, &mut created).await?;
-            let inserted = sqlx::query(AssertSqlSafe(format!(
+            let inserted = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
-                 VALUES (?,?,?,'user',?,?,?,NOW(),NOW())"
+                 VALUES (?,?,?,'user',?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(&name)
             .bind(&path)
@@ -1999,11 +2027,11 @@ impl ImageService<'_> {
             .bind(user_id)
             .bind(user_id)
             .bind(user_id)
-            .execute(&mut *tx)
+            .insert_id(&mut *tx)
             .await?;
-            let image_id = u32::try_from(inserted.last_insert_id())
+            let image_id = u32::try_from(inserted)
                 .map_err(|_| DomainError::Invalid("image ID out of range"))?;
-            sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("UPDATE {users} SET image_id=? WHERE id=?")))
                 .bind(image_id)
                 .bind(user_id)
                 .execute(&mut *tx)
@@ -2034,11 +2062,10 @@ impl ImageService<'_> {
     }
 
     async fn cleanup_old_avatar(&self, id: u32) -> DomainResult<()> {
-        let images = self.repo.prefix.table("images");
-        let users = self.repo.prefix.table("users");
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
-        let path: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let images = self.repo.table("images");
+        let users = self.repo.table("users");
+        let mut tx = self.repo.begin_domain().await?;
+        let path: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT path FROM {images} i WHERE i.id=? AND i.type='user'
              AND NOT EXISTS (SELECT 1 FROM {users} u WHERE u.image_id=i.id)"
         )))
@@ -2047,7 +2074,7 @@ impl ImageService<'_> {
         .await?;
         if let Some(path) = path {
             self.delete_owned_image_files_on(&mut tx, id, &path).await?;
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -2062,12 +2089,11 @@ impl ImageService<'_> {
             EntityType::Shelf => "cover_bookshelf",
             _ => return Ok(()),
         };
-        let containers = self.repo.prefix.table("entity_container_data");
-        let images = self.repo.prefix.table("images");
+        let containers = self.repo.table("entity_container_data");
+        let images = self.repo.table("images");
         let _mutation = self.disks.image_mutation.lock().await;
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
-        let path: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let mut tx = self.repo.begin_domain().await?;
+        let path: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT i.path FROM {images} i WHERE i.id=? AND i.type=? \
              AND NOT EXISTS (SELECT 1 FROM {containers} c WHERE c.image_id=i.id)"
         )))
@@ -2077,7 +2103,7 @@ impl ImageService<'_> {
         .await?;
         if let Some(path) = path {
             self.delete_owned_image_files_on(&mut tx, id, &path).await?;
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;

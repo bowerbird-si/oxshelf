@@ -1,4 +1,5 @@
 use super::{SearchOptions, options::tag_parts};
+use crate::db::QueryBuilder;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -7,7 +8,7 @@ use crate::{
     references::blank_include_tags,
     repository::Repository,
 };
-use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+use sqlx::AssertSqlSafe;
 
 /// A fixed, server-selected search constraint.
 ///
@@ -48,6 +49,12 @@ pub struct SearchTag {
     #[sqlx(skip)]
     pub highlight_value: bool,
 }
+crate::db::row_projection!(SearchTag {
+    name,
+    value,
+    highlight_name => (skip),
+    highlight_value => (skip),
+});
 
 /// One visible search result with safe formatted previews.
 ///
@@ -79,6 +86,16 @@ pub struct SearchResult {
     #[sqlx(rename = "body")]
     body: String,
 }
+crate::db::row_projection!(SearchResult {
+    entity => (flatten),
+    book_slug,
+    book_name,
+    chapter_name,
+    tags => (skip),
+    preview_name => (skip),
+    excerpt => (skip),
+    body => (rename = "body"),
+});
 
 /// A page of results with a count across all pages.
 ///
@@ -297,8 +314,8 @@ impl<'a> SearchRunner<'a> {
                 .push_bind_unseparated(hit.entity.key.kind.as_str())
                 .push_unseparated(")");
         }
-        let table = self.repo.prefix.table("tags");
-        q.push(format!(")) visible JOIN {table} t ON t.entity_id=visible.id AND t.entity_type=visible.type ORDER BY t.`order`,t.id"));
+        let table = self.repo.table("tags");
+        q.push(format!(")) visible JOIN {table} t ON t.entity_id=visible.id AND t.entity_type=visible.type ORDER BY t.\"order\",t.id"));
         #[derive(sqlx::FromRow)]
         struct HitTag {
             #[sqlx(flatten)]
@@ -306,6 +323,10 @@ impl<'a> SearchRunner<'a> {
             #[sqlx(flatten)]
             tag: SearchTag,
         }
+        crate::db::row_projection!(HitTag {
+            key => (flatten),
+            tag => (flatten),
+        });
         let tags: Vec<HitTag> = q.build_query_as().fetch_all(&self.repo.pool).await?;
         let mut grouped: std::collections::HashMap<EntityKey, Vec<SearchTag>> =
             std::collections::HashMap::new();
@@ -338,10 +359,10 @@ impl<'a> SearchRunner<'a> {
         if self.viewer.is_guest() {
             return Ok(());
         }
-        let e = self.repo.prefix.table("entities");
-        let mut tx = self.repo.pool.begin().await?;
+        let e = self.repo.table("entities");
+        let mut tx = self.repo.pool.begin_write().await?;
         // Portable row lock to serialize concurrent counter creation.
-        let locked: Option<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let locked: Option<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {e} WHERE id=? AND type=? AND deleted_at IS NULL FOR UPDATE"
         )))
         .bind(key.id)
@@ -364,10 +385,10 @@ impl<'a> SearchRunner<'a> {
         {
             return Ok(());
         }
-        let v = self.repo.prefix.table("views");
-        let updated = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {v} SET views=LEAST(CAST(views AS SIGNED)+1,2147483647),updated_at=NOW()
-             WHERE user_id=? AND viewable_id=? AND viewable_type=? ORDER BY id LIMIT 1"
+        let v = self.repo.table("views");
+        let updated = crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {v} SET views=CASE WHEN views<2147483647 THEN views+1 ELSE 2147483647 END,updated_at=CURRENT_TIMESTAMP
+             WHERE id=(SELECT selected.id FROM (SELECT id FROM {v} WHERE user_id=? AND viewable_id=? AND viewable_type=? ORDER BY id LIMIT 1) selected)"
         )))
         .bind(self.viewer.id())
         .bind(key.id)
@@ -375,8 +396,8 @@ impl<'a> SearchRunner<'a> {
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {v} (user_id,viewable_id,viewable_type,views,created_at,updated_at) VALUES (?,?,?,1,NOW(),NOW())"
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {v} (user_id,viewable_id,viewable_type,views,created_at,updated_at) VALUES (?,?,?,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             ))).bind(self.viewer.id()).bind(key.id).bind(key.kind.as_str()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -420,9 +441,8 @@ impl<'a> SearchRunner<'a> {
             None
         };
 
-        let ns = &self.repo.prefix;
-        let terms_table = ns.table("search_terms");
-        let chapter = ns.table("entities");
+        let terms_table = self.repo.table("search_terms");
+        let chapter = self.repo.table("entities");
         let access = PermissionApplicator::new(self.repo, self.viewer);
         let mut q = QueryBuilder::new("SELECT e.*,b.slug AS book_slug,");
         if self.api_visibility {
@@ -441,13 +461,13 @@ impl<'a> SearchRunner<'a> {
         q.push(") visible_ch WHERE visible_ch.id=e.chapter_id AND visible_ch.book_id=e.book_id) AS chapter_name,");
         q.push(match preview {
             Preview::Context => "COALESCE(p.text,c.description,'') AS body",
-            Preview::Ordinary => "LEFT(COALESCE(p.text,c.description,''),101) AS body",
+            Preview::Ordinary => "SUBSTRING(COALESCE(p.text,c.description,''),1,101) AS body",
             Preview::Metadata => "'' AS body",
         });
         if let SearchScope::ShelfBooks(shelf) = scope {
-            let membership = ns.table("bookshelves_books");
+            let membership = self.repo.table("bookshelves_books");
             q.push(format!(
-                ",(SELECT MIN(m.`order`) FROM {membership} m WHERE m.book_id=e.id AND m.bookshelf_id="
+                ",(SELECT MIN(m.\"order\") FROM {membership} m WHERE m.book_id=e.id AND m.bookshelf_id="
             ))
             .push_bind(shelf)
             .push(") AS shelf_order");
@@ -468,11 +488,11 @@ impl<'a> SearchRunner<'a> {
         }
         let sort = sort_filter(options);
         if sort.is_some() {
-            let comments = ns.table("comments");
+            let comments = self.repo.table("comments");
             q.push(format!(", (SELECT MAX(cm.created_at) FROM {comments} cm WHERE cm.commentable_id=e.id AND cm.commentable_type=e.type) AS last_commented"));
         }
         if popular {
-            let views = ns.table("views");
+            let views = self.repo.table("views");
             q.push(format!(", (SELECT SUM(v.views) FROM {views} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type) AS popularity"));
         }
         self.query(&mut q, options, scope, &terms, popular, now);
@@ -524,18 +544,17 @@ impl<'a> SearchRunner<'a> {
         })
     }
 
-    fn append_visible_from(&self, q: &mut QueryBuilder<MySql>) {
-        let ns = &self.repo.prefix;
+    fn append_visible_from(&self, q: &mut QueryBuilder) {
         let (e, p, c) = (
-            ns.table("entities"),
-            ns.table("entity_page_data"),
-            ns.table("entity_container_data"),
+            self.repo.table("entities"),
+            self.repo.table("entity_page_data"),
+            self.repo.table("entity_container_data"),
         );
         q.push(format!(
             " FROM {e} e LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
               LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
               LEFT JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type
-              WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+              WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
         ));
         let permissions = PermissionApplicator::new(self.repo, self.viewer);
         if self.api_visibility {
@@ -567,7 +586,7 @@ impl<'a> SearchRunner<'a> {
             }
             q.push(" THEN 1 END)");
         }
-        let table = self.repo.prefix.table("search_terms");
+        let table = self.repo.table("search_terms");
         q.push(" FROM (SELECT e.id,e.type");
         self.append_visible_from(&mut q);
         q.push(format!(
@@ -576,7 +595,7 @@ impl<'a> SearchRunner<'a> {
         prefix_conditions(&mut q, terms);
         q.push(")");
         let row = q.build().fetch_one(&self.repo.pool).await?;
-        use sqlx::Row;
+
         let counts = (0..terms.len())
             .map(|i| row.try_get::<i64, _>(i))
             .collect::<Result<Vec<_>, _>>()?;
@@ -600,7 +619,7 @@ impl<'a> SearchRunner<'a> {
 
     fn query(
         &self,
-        q: &mut QueryBuilder<MySql>,
+        q: &mut QueryBuilder,
         options: &SearchOptions,
         scope: SearchScope,
         terms: &[String],
@@ -621,10 +640,10 @@ impl<'a> SearchRunner<'a> {
                 q.push(" AND e.type='page' AND e.chapter_id=").push_bind(id);
             }
             SearchScope::Templates => {
-                q.push(" AND e.type='page' AND p.template=1");
+                q.push(" AND e.type='page' AND p.template=TRUE");
             }
             SearchScope::ShelfBooks(shelf) => {
-                let membership = self.repo.prefix.table("bookshelves_books");
+                let membership = self.repo.table("bookshelves_books");
                 q.push(format!(" AND e.type='book' AND EXISTS (SELECT 1 FROM {membership} m WHERE m.book_id=e.id AND m.bookshelf_id="))
                     .push_bind(shelf).push(")");
             }
@@ -633,7 +652,7 @@ impl<'a> SearchRunner<'a> {
             }
         }
         if popular {
-            let table = self.repo.prefix.table("views");
+            let table = self.repo.table("views");
             q.push(format!(
                 " AND EXISTS (SELECT 1 FROM {table} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type)"
             ));
@@ -651,7 +670,7 @@ impl<'a> SearchRunner<'a> {
         }
         for tag in &options.tags {
             let (name, op, value) = tag_parts(&tag.value);
-            let table = self.repo.prefix.table("tags");
+            let table = self.repo.table("tags");
             negate(q, tag.negated);
             q.push(format!(
                 "EXISTS (SELECT 1 FROM {table} t WHERE t.entity_id=e.id AND t.entity_type=e.type"
@@ -712,17 +731,17 @@ impl<'a> SearchRunner<'a> {
                 }
                 "is_template" => {
                     negate(q, not);
-                    q.push("COALESCE(p.template,0)=1)");
+                    q.push("COALESCE(p.template,FALSE))");
                 }
                 "is_restricted" => {
-                    let table = self.repo.prefix.table("entity_permissions");
+                    let table = self.repo.table("entity_permissions");
                     negate(q, not);
                     q.push(format!(
                         "EXISTS (SELECT 1 FROM {table} ep WHERE ep.entity_id=e.id AND ep.entity_type=e.type))"
                     ));
                 }
                 "viewed_by_me" | "not_viewed_by_me" => {
-                    let table = self.repo.prefix.table("views");
+                    let table = self.repo.table("views");
                     negate(q, not != (f.key == "not_viewed_by_me"));
                     q.push(format!("EXISTS (SELECT 1 FROM {table} v WHERE v.viewable_id=e.id AND v.viewable_type=e.type AND v.user_id="))
                         .push_bind(self.viewer.id()).push("))");
@@ -745,7 +764,7 @@ impl<'a> SearchRunner<'a> {
                             .push_bind(self.viewer.id())
                             .push(")");
                     } else {
-                        let users = self.repo.prefix.table("users");
+                        let users = self.repo.table("users");
                         q.push(format!(" AND NOT EXISTS (SELECT 1 FROM {users} u WHERE u.slug="))
                             .push_bind(val)
                             .push(" AND (COALESCE(")
@@ -775,11 +794,11 @@ impl<'a> SearchRunner<'a> {
             }
         }
         if sort_filter(options).is_some() {
-            let comments = self.repo.prefix.table("comments");
+            let comments = self.repo.table("comments");
             q.push(format!(" AND EXISTS (SELECT 1 FROM {comments} cm WHERE cm.commentable_id=e.id AND cm.commentable_type=e.type)"));
         }
         if !terms.is_empty() {
-            let table = self.repo.prefix.table("search_terms");
+            let table = self.repo.table("search_terms");
             q.push(format!(
                 " AND EXISTS (SELECT 1 FROM {table} s WHERE s.entity_id=e.id AND s.entity_type=e.type AND ("
             ));
@@ -904,7 +923,7 @@ fn sort_filter(options: &SearchOptions) -> Option<bool> {
         .map(|f| f.option.negated)
 }
 
-fn negate(q: &mut QueryBuilder<MySql>, not: bool) {
+fn negate(q: &mut QueryBuilder, not: bool) {
     q.push(if not { " AND NOT (" } else { " AND (" });
 }
 
@@ -916,7 +935,7 @@ fn prefix(term: &str) -> String {
     format!("{}%", escape_like(&term.to_lowercase()))
 }
 
-fn prefix_conditions(q: &mut QueryBuilder<MySql>, terms: &[String]) {
+fn prefix_conditions(q: &mut QueryBuilder, terms: &[String]) {
     let mut clauses = q.separated(" OR ");
     for term in terms {
         clauses
@@ -926,12 +945,12 @@ fn prefix_conditions(q: &mut QueryBuilder<MySql>, terms: &[String]) {
     }
 }
 
-fn like(q: &mut QueryBuilder<MySql>, column: &'static str, pattern: &str) {
-    q.push("COALESCE(")
+fn like(q: &mut QueryBuilder, column: &'static str, pattern: &str) {
+    q.push("LOWER(COALESCE(")
         .push(column)
-        .push(",'') LIKE ")
+        .push(",'')) LIKE LOWER(")
         .push_bind(pattern)
-        .push(" ESCAPE '!'");
+        .push(") ESCAPE '!'");
 }
 
 /// Produces HTML-escaped excerpts with controlled highlight markup.

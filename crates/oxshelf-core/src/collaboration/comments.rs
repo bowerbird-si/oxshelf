@@ -1,4 +1,6 @@
 use super::{require_member, visible_on};
+use crate::db::DbConn;
+use crate::db::QueryBuilder;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -9,7 +11,7 @@ use crate::{
 };
 use laravel_rust_purifier::{Purifier, PurifierConfig, PurifierError};
 use serde_json::json;
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use std::{cell::RefCell, collections::HashSet, sync::OnceLock};
 use time::OffsetDateTime;
 
@@ -125,6 +127,21 @@ pub struct Comment {
     /// Last modification time.
     pub updated_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Comment {
+    id,
+    commentable_id,
+    local_id,
+    parent_id,
+    safe_html,
+    content_ref,
+    archived,
+    author_id,
+    updated_by,
+    author_name,
+    author_slug,
+    created_at,
+    updated_at,
+});
 
 /// Mutations on a single existing comment.
 pub enum CommentChange<'a> {
@@ -201,21 +218,21 @@ impl<'a> CommentRepo<'a> {
             self.require_enabled(tx.conn()).await?;
         }
         let html = comment_body(html)?;
-        let table = repo.prefix.table("comments");
+        let table = repo.table("comments");
         // Both the allocator and the parent lookup see committed rows after the domain lock.
-        let (max, parent_exists): (u64, i64) = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT CAST(COALESCE(MAX(local_id),0) AS UNSIGNED) AS max_id,COUNT(CASE WHEN local_id=? THEN 1 END) FROM {table} WHERE commentable_type='page' AND commentable_id=?"
+        let (max, parent_exists): (Option<u32>, i64) = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT MAX(local_id),COUNT(CASE WHEN local_id=? THEN 1 END) FROM {table} WHERE commentable_type='page' AND commentable_id=?"
         )))
         .bind(parent).bind(page).fetch_one(tx.conn()).await?;
-        let local = u32::try_from(max)
-            .ok()
-            .and_then(|n| n.checked_add(1))
+        let local = max
+            .unwrap_or_default()
+            .checked_add(1)
             .ok_or(DomainError::Invalid("comment limit reached"))?;
-        let id = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (commentable_type,commentable_id,html,parent_id,local_id,created_by,updated_by,content_ref,archived,created_at,updated_at) VALUES ('page',?,?,?,?,?,?,?,0,NOW(),NOW())"
+        let id = crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (commentable_type,commentable_id,html,parent_id,local_id,created_by,updated_by,content_ref,archived,created_at,updated_at) VALUES ('page',?,?,?,?,?,?,?,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         )))
         .bind(page).bind(&html).bind(parent.filter(|_| parent_exists != 0)).bind(local)
-        .bind(actor.id()).bind(actor.id()).bind(content_ref(reference)).execute(tx.conn()).await?.last_insert_id();
+        .bind(actor.id()).bind(actor.id()).bind(content_ref(reference)).insert_id(tx.conn()).await?;
         let mentions = self.mentions(tx.conn(), actor, id, &html).await?;
         let comment = self.read_on(tx.conn(), id).await?;
         let detail = comment_descriptor(&comment);
@@ -245,9 +262,9 @@ impl<'a> CommentRepo<'a> {
         require_member(actor)?;
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
-        let table = repo.prefix.table("comments");
+        let table = repo.table("comments");
         let (page, local, parent, author): (u64, u32, Option<u32>, Option<u32>) =
-            sqlx::query_as(AssertSqlSafe(format!(
+            crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT commentable_id,local_id,parent_id,created_by FROM {table} WHERE id=? AND commentable_type='page'"
             )))
             .bind(id).fetch_optional(tx.conn()).await?.ok_or(DomainError::NotFound)?;
@@ -275,8 +292,8 @@ impl<'a> CommentRepo<'a> {
         let result = match change {
             CommentChange::Edit(body) if update => {
                 let html = comment_body(body)?;
-                sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {table} SET html=?,updated_by=?,updated_at=NOW() WHERE id=?"
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET html=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                 )))
                 .bind(&html)
                 .bind(actor.id())
@@ -292,8 +309,8 @@ impl<'a> CommentRepo<'a> {
                         "Only top-level comments can be archived or unarchived",
                     ));
                 }
-                sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {table} SET archived=?,updated_at=NOW() WHERE id=?"
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {table} SET archived=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                 )))
                 .bind(archived)
                 .bind(id)
@@ -311,8 +328,8 @@ impl<'a> CommentRepo<'a> {
                 }
                 let html = html.map(comment_body).transpose()?;
                 if html.is_some() || archived.is_some() {
-                    sqlx::query(AssertSqlSafe(format!(
-                        "UPDATE {table} SET html=COALESCE(?,html),archived=COALESCE(?,archived),updated_by=COALESCE(?,updated_by),updated_at=NOW() WHERE id=?"
+                    crate::db::query(AssertSqlSafe(format!(
+                        "UPDATE {table} SET html=COALESCE(?,html),archived=COALESCE(?,archived),updated_by=COALESCE(?,updated_by),updated_at=CURRENT_TIMESTAMP WHERE id=?"
                     )))
                     .bind(html.as_deref()).bind(archived).bind(html.as_ref().map(|_|actor.id())).bind(id)
                     .execute(tx.conn()).await?;
@@ -325,15 +342,15 @@ impl<'a> CommentRepo<'a> {
             CommentChange::Delete | CommentChange::ApiDelete if delete => {
                 if matches!(change, CommentChange::Delete) {
                     // Preserve the UI's existing cleanup of missing parent references.
-                    sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET parent_id=NULL WHERE commentable_type='page' AND commentable_id=? AND parent_id=?")))
+                    crate::db::query(AssertSqlSafe(format!("UPDATE {table} SET parent_id=NULL WHERE commentable_type='page' AND commentable_id=? AND parent_id=?")))
                         .bind(page).bind(local).execute(tx.conn()).await?;
                 }
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
                     .bind(id)
                     .execute(tx.conn())
                     .await?;
-                let history = repo.prefix.table("mention_history");
-                sqlx::query(AssertSqlSafe(format!(
+                let history = repo.table("mention_history");
+                crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {history} WHERE mentionable_type='comment' AND mentionable_id=?"
                 )))
                 .bind(id)
@@ -362,7 +379,7 @@ impl<'a> CommentRepo<'a> {
 
     /// Loads the comments for a visible, published page when discussions are enabled.
     pub async fn list(&self, actor: &UserContext, page: u64) -> DomainResult<Option<Vec<Comment>>> {
-        let mut tx = self.0.pool.begin().await?;
+        let mut tx = self.0.pool.begin_write().await?;
         let row = self.0.page_on(&mut tx, page).await?;
         if row.draft
             || !PermissionApplicator::new(self.0, actor)
@@ -397,7 +414,7 @@ impl<'a> CommentRepo<'a> {
         limit: u32,
         offset: u64,
     ) -> DomainResult<Vec<Comment>> {
-        let mut tx = self.0.pool.begin().await?;
+        let mut tx = self.0.pool.begin_write().await?;
         let row = self.0.page_on(&mut tx, page).await?;
         if row.draft
             || !PermissionApplicator::new(self.0, actor)
@@ -406,14 +423,14 @@ impl<'a> CommentRepo<'a> {
         {
             return Err(DomainError::NotFound);
         }
-        let entities = self.0.prefix.table("entities");
-        let pages = self.0.prefix.table("entity_page_data");
+        let entities = self.0.table("entities");
+        let pages = self.0.table("entity_page_data");
         let joins = format!(
             "JOIN {entities} e ON e.id=c.commentable_id AND e.type='page' AND e.deleted_at IS NULL
-             JOIN {pages} p ON p.page_id=e.id AND p.draft=0
+             JOIN {pages} p ON p.page_id=e.id AND p.draft=FALSE
              LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL"
         );
-        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(self.select_joined(&joins, "TRUE"));
+        let mut query = QueryBuilder::new(self.select_joined(&joins, "TRUE"));
         query.push(" AND c.commentable_id=").push_bind(page);
         PermissionApplicator::new(self.0, actor).restrict_navigation_sql(&mut query);
         query
@@ -436,9 +453,9 @@ impl<'a> CommentRepo<'a> {
         id: u32,
         replies: bool,
     ) -> DomainResult<(Comment, Vec<Comment>)> {
-        let mut tx = self.0.pool.begin().await?;
-        let table = self.0.prefix.table("comments");
-        let page: u64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        let mut tx = self.0.pool.begin_write().await?;
+        let table = self.0.table("comments");
+        let page: u64 = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT commentable_id FROM {table} WHERE id=? AND commentable_type='page'"
         )))
         .bind(id)
@@ -451,7 +468,7 @@ impl<'a> CommentRepo<'a> {
         }
         let row = self.read_on(&mut tx, u64::from(id)).await?;
         let mut children = if replies {
-            sqlx::query_as::<_, Comment>(AssertSqlSafe(
+            crate::db::query_as::<Comment>(AssertSqlSafe(
                 self.select("c.commentable_id=? AND c.parent_id=? ORDER BY c.id"),
             ))
             .bind(page)
@@ -468,7 +485,7 @@ impl<'a> CommentRepo<'a> {
         Ok((row, children))
     }
 
-    async fn enabled(&self, db: &mut MySqlConnection) -> DomainResult<bool> {
+    async fn enabled(&self, db: &mut DbConn) -> DomainResult<bool> {
         Ok(!truthy(
             &SettingsRepo::new(self.0)
                 .get_on(db, "app-disable-comments")
@@ -476,7 +493,7 @@ impl<'a> CommentRepo<'a> {
         ))
     }
 
-    async fn require_enabled(&self, db: &mut MySqlConnection) -> DomainResult<()> {
+    async fn require_enabled(&self, db: &mut DbConn) -> DomainResult<()> {
         if self.enabled(db).await? {
             Ok(())
         } else {
@@ -489,28 +506,28 @@ impl<'a> CommentRepo<'a> {
     }
 
     fn select_joined(&self, joins: &str, filter: &'static str) -> String {
-        let comments = self.0.prefix.table("comments");
-        let users = self.0.prefix.table("users");
+        let comments = self.0.table("comments");
+        let users = self.0.table("users");
         format!(
             "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,c.updated_by,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id {joins} WHERE c.commentable_type='page' AND {filter}"
         )
     }
 
-    async fn read_on(&self, db: &mut MySqlConnection, id: u64) -> DomainResult<Comment> {
-        let mut row: Comment = sqlx::query_as(AssertSqlSafe(self.select("c.id=?")))
+    async fn read_on(&self, db: &mut DbConn, id: u64) -> DomainResult<Comment> {
+        let mut row: Comment = crate::db::query_as(AssertSqlSafe(self.select("c.id=?")))
             .bind(id)
-            .fetch_one(db)
+            .fetch_one(&mut *db)
             .await?;
         row.safe_html = sanitize(&row.safe_html)?;
         Ok(row)
     }
 
-    async fn list_on(&self, db: &mut MySqlConnection, page: u64) -> DomainResult<Vec<Comment>> {
-        let mut rows: Vec<Comment> = sqlx::query_as(AssertSqlSafe(
+    async fn list_on(&self, db: &mut DbConn, page: u64) -> DomainResult<Vec<Comment>> {
+        let mut rows: Vec<Comment> = crate::db::query_as(AssertSqlSafe(
             self.select("c.commentable_id=? ORDER BY c.local_id,c.id"),
         ))
         .bind(page)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
         for row in &mut rows {
             row.safe_html = sanitize(&row.safe_html)?;
@@ -520,17 +537,17 @@ impl<'a> CommentRepo<'a> {
 
     async fn mentions(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         id: u64,
         html: &str,
     ) -> DomainResult<Vec<u32>> {
-        let history = self.0.prefix.table("mention_history");
+        let history = self.0.table("mention_history");
         let candidates = MentionParser::from_clean(html);
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let previous: HashSet<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let previous: HashSet<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT to_user_id FROM {history} WHERE mentionable_type='comment' AND mentionable_id=?"
         )))
         .bind(id)
@@ -538,13 +555,13 @@ impl<'a> CommentRepo<'a> {
         .await?
         .into_iter()
         .collect();
-        let users = self.0.prefix.table("users");
+        let users = self.0.table("users");
         let mut added = Vec::new();
         for recipient in candidates {
             if recipient == actor.id() || previous.contains(&recipient) {
                 continue;
             }
-            let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {users} WHERE id=?)"
             )))
             .bind(recipient)
@@ -553,8 +570,8 @@ impl<'a> CommentRepo<'a> {
             if !exists {
                 continue;
             }
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {history} (mentionable_type,mentionable_id,from_user_id,to_user_id,created_at,updated_at) VALUES ('comment',?,?,?,NOW(),NOW())"
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {history} (mentionable_type,mentionable_id,from_user_id,to_user_id,created_at,updated_at) VALUES ('comment',?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(id).bind(actor.id()).bind(recipient).execute(&mut *db).await?;
             added.push(recipient);

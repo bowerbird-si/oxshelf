@@ -11,11 +11,16 @@
 //! ```
 
 mod pool;
+mod portable;
 mod query;
 mod slice;
 
 pub(crate) use pool::postgres_lock;
 pub use pool::{DbBackend, DbConn, DbPool, DbTx};
+pub use portable::{
+    Bind, Changes, Column, Connection, DbQuery, Decode, Execute, QueryBuilder, query, query_scalar,
+};
+pub(crate) use portable::{FromDbRow, query_as, row_projection};
 pub use query::{DbRow, DbValue, Sql};
 pub use slice::{JobLease, PageContent};
 
@@ -89,4 +94,17 @@ impl DbKind {
     pub(crate) const fn mysql_family(self) -> bool {
         matches!(self, Self::MySql | Self::MariaDb)
     }
+}
+
+pub(crate) fn serialize_legacy_timestamp<S: serde::Serializer>(
+    value: &Option<time::OffsetDateTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize as _;
+    let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    let formatted = value
+        .map(|timestamp| timestamp.format(format))
+        .transpose()
+        .map_err(serde::ser::Error::custom)?;
+    formatted.serialize(serializer)
 }

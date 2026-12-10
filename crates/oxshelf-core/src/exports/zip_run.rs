@@ -1,7 +1,9 @@
+use crate::db::QueryBuilder;
 use std::collections::HashMap;
 
+use crate::db::DbConn;
 use serde_json::json;
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 use crate::{
     DomainError, DomainResult,
@@ -70,11 +72,7 @@ struct Item<'a> {
 }
 
 impl<'a> ZipImportRunner<'a> {
-    pub async fn run(
-        &mut self,
-        db: &mut MySqlConnection,
-        parent: Option<EntityKey>,
-    ) -> DomainResult<ImportedEntity> {
+    pub async fn run(&mut self, db: &mut DbConn, parent: Option<EntityKey>) -> DomainResult<ImportedEntity> {
         use EntityType::Book;
 
         let archive = &self.archive.data;
@@ -202,11 +200,7 @@ impl<'a> ZipImportRunner<'a> {
         self.imported_entity(db, root).await
     }
 
-    async fn imported_entity(
-        &self,
-        db: &mut MySqlConnection,
-        key: EntityKey,
-    ) -> DomainResult<ImportedEntity> {
+    async fn imported_entity(&self, db: &mut DbConn, key: EntityKey) -> DomainResult<ImportedEntity> {
         let entity = self.repo.lock_entity(db, key).await?;
         let url = self.entity_url(db, &entity).await?;
         let path = url::Url::parse(&url)
@@ -231,13 +225,13 @@ impl<'a> ZipImportRunner<'a> {
             attributes["editor"] = json!(page.editor);
             attributes["revision_count"] = json!(page.revision_count);
         } else {
-            let table = self.repo.prefix.table("entity_container_data");
-            let data: ContainerData = sqlx::query_as(AssertSqlSafe(format!(
+            let table = self.repo.table("entity_container_data");
+            let data: ContainerData = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {table} WHERE entity_id=? AND entity_type=?"
             )))
             .bind(key.id)
             .bind(key.kind.as_str())
-            .fetch_one(db)
+            .fetch_one(&mut *db)
             .await?;
             attributes["description"] = json!(data.description);
             attributes["default_template_id"] = json!(data.default_template_id);
@@ -251,7 +245,7 @@ impl<'a> ZipImportRunner<'a> {
 
     async fn check_permissions(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         parent: Option<EntityKey>,
     ) -> DomainResult<Option<Entity>> {
         use EntityType::{Book, Chapter};
@@ -336,9 +330,9 @@ impl<'a> ZipImportRunner<'a> {
         Ok(parent)
     }
 
-    async fn visible_parent(&self, db: &mut MySqlConnection, key: EntityKey) -> DomainResult<Option<Entity>> {
-        let table = self.repo.prefix.table("entities");
-        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+    async fn visible_parent(&self, db: &mut DbConn, key: EntityKey) -> DomainResult<Option<Entity>> {
+        let table = self.repo.table("entities");
+        let mut query = QueryBuilder::new(format!(
             "SELECT e.* FROM {table} e WHERE e.deleted_at IS NULL AND e.id="
         ));
         query
@@ -347,12 +341,12 @@ impl<'a> ZipImportRunner<'a> {
             .push_bind(key.kind.as_str());
         PermissionApplicator::new(self.repo, self.actor).restrict_entity_sql(&mut query);
         query.push(" FOR UPDATE");
-        Ok(query.build_query_as().fetch_optional(db).await?)
+        Ok(query.build_query_as().fetch_optional(&mut *db).await?)
     }
 
     async fn container(
         &mut self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         (kind, book): (EntityType, Option<u64>),
         name: &str,
         labels: &[ZipExportTag],
@@ -414,7 +408,7 @@ impl<'a> ZipImportRunner<'a> {
 
     async fn chapter(
         &mut self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         chapter: &'a ZipExportChapter,
         items: &mut Vec<Item<'a>>,
@@ -442,7 +436,7 @@ impl<'a> ZipImportRunner<'a> {
 
     async fn page(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         chapter: Option<u64>,
         page: &'a ZipExportPage,
@@ -458,15 +452,15 @@ impl<'a> ZipImportRunner<'a> {
             Some(priority) => priority,
             None => self.repo.next_priority(db, book, chapter).await?,
         });
-        let table = self.repo.prefix.table("entities");
-        sqlx::query(AssertSqlSafe(format!(
+        let table = self.repo.table("entities");
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET name=?,slug=?,priority=? WHERE id=? AND type='page'"
         )))
         .bind(&entity.name)
         .bind(&entity.slug)
         .bind(entity.priority)
         .bind(id)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(Item {
             entity,
@@ -474,7 +468,7 @@ impl<'a> ZipImportRunner<'a> {
         })
     }
 
-    async fn entity_url(&self, db: &mut MySqlConnection, entity: &Entity) -> DomainResult<String> {
+    async fn entity_url(&self, db: &mut DbConn, entity: &Entity) -> DomainResult<String> {
         let result = if entity.key.kind == EntityType::Book {
             self.config.url(&["books", &entity.slug])
         } else {
@@ -493,7 +487,7 @@ impl<'a> ZipImportRunner<'a> {
 
     async fn page_media(
         &mut self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u64,
         page: &ZipExportPage,
         refs: &mut ZipImportReferences,

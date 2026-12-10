@@ -2326,3 +2326,55 @@ async fn admin_user_form_wires_external_auth_id_create_update_clear_and_uniquene
     })
     .await
 }
+
+#[tokio::test]
+async fn sqlite_boot_serves_persisted_content() -> Result {
+    let storage = tempfile::tempdir()?;
+    let database = storage.path().join("wiki.sqlite");
+    let config = OxShelfConfig::from_pairs([
+        ("APP_URL", "https://wiki.example.test"),
+        ("DB_CONNECTION", "sqlite"),
+        (
+            "DB_DATABASE",
+            database.to_str().ok_or("SQLite path is not UTF-8")?,
+        ),
+        ("CACHE_DRIVER", "array"),
+        ("MAIL_DRIVER", "array"),
+    ])?;
+    let (repo, baseline) = oxshelf::boot_database(&config).await?;
+    assert_eq!(baseline, oxshelf_core::schema::Baseline::Installed);
+    let admin = repo.user_context(1).await?;
+    repo.create_book(
+        &admin,
+        &ContainerInput {
+            name: "SQLite field guide",
+            ..Default::default()
+        },
+    )
+    .await?;
+    SettingsRepo::new(&repo)
+        .set("app-public", &serde_json::json!(true))
+        .await?;
+    drop(repo);
+
+    let (repo, baseline) = oxshelf::boot_database(&config).await?;
+    assert_eq!(baseline, oxshelf_core::schema::Baseline::Existing);
+    let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+    services.sessions = Box::new(FileSessions::new(
+        storage.path().join("sessions"),
+        Duration::from_secs(3600),
+    ));
+    let router = web_router(WebApp::new(config, repo, services, root)?);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/books/sqlite-field-guide")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await?.to_vec())?;
+    assert!(html.contains("SQLite field guide"));
+    Ok(())
+}

@@ -12,6 +12,7 @@ pub use preferences::{Preference, save_preference, sort_columns};
 pub(crate) use tags::write_tags;
 pub use tags::{Tag, TagGroup, TagGroupCounts, TagRepo};
 
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -19,11 +20,10 @@ use crate::{
     permissions::{Permission, PermissionApplicator},
     repository::Repository,
 };
-use sqlx::{MySql, MySqlConnection, QueryBuilder};
 
 async fn visible_on(
     repo: &Repository,
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     actor: &UserContext,
     key: EntityKey,
 ) -> DomainResult<Entity> {
@@ -51,11 +51,11 @@ fn like(value: &str) -> String {
 }
 
 impl Repository {
-    fn templates_query(&self, actor: &UserContext, projection: &'static str) -> QueryBuilder<MySql> {
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
+    fn templates_query(&self, actor: &UserContext, projection: &'static str) -> QueryBuilder {
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
         let mut q = QueryBuilder::new(format!(
-            "SELECT {projection} FROM {entities} e JOIN {pages} p ON e.id=p.page_id WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND p.template=1"
+            "SELECT {projection} FROM {entities} e JOIN {pages} p ON e.id=p.page_id WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND p.template=TRUE"
         ));
         PermissionApplicator::new(self, actor).restrict_entity_sql(&mut q);
         q
@@ -70,9 +70,9 @@ impl Repository {
     ) -> DomainResult<Vec<Entity>> {
         let mut q = self.templates_query(actor, "e.*");
         if !search.is_empty() {
-            q.push(" AND e.name LIKE ")
+            q.push(" AND LOWER(e.name) LIKE LOWER(")
                 .push_bind(format!("%{}%", like(search)))
-                .push(" ESCAPE '!'");
+                .push(") ESCAPE '!'");
         }
         q.push(" ORDER BY e.name,e.id LIMIT 11 OFFSET ").push_bind(offset);
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
@@ -109,12 +109,12 @@ impl Repository {
         if !grants.iter().any(|grant| actor.has(*grant)) {
             return Err(DomainError::Forbidden);
         }
-        let users = self.prefix.table("users");
-        let mut q = QueryBuilder::<MySql>::new(format!("SELECT id,name,slug FROM {users} WHERE TRUE"));
+        let users = self.table("users");
+        let mut q = QueryBuilder::new(format!("SELECT id,name,slug FROM {users} WHERE TRUE"));
         if !search.is_empty() {
-            q.push(" AND name LIKE ")
+            q.push(" AND LOWER(name) LIKE LOWER(")
                 .push_bind(format!("%{}%", like(search)))
-                .push(" ESCAPE '!'");
+                .push(") ESCAPE '!'");
         }
         q.push(" ORDER BY name,id LIMIT 20");
         Ok(q.build_query_as().fetch_all(&self.pool).await?)

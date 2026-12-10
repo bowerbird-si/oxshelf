@@ -1,5 +1,6 @@
 //! Role administration and synchronization of seeded role permissions.
 
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityType},
@@ -10,7 +11,7 @@ use crate::{
     repository::Repository,
     settings::SettingsRepo,
 };
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use std::collections::BTreeSet;
 
 /// Role metadata and the complete replacement grant list.
@@ -38,8 +39,8 @@ impl Repository {
     /// Lists roles for administration.
     pub async fn list_roles(&self, actor: &UserContext) -> DomainResult<Vec<Role>> {
         actor.require(Permission::UserRolesManage)?;
-        let roles = self.prefix.table("roles");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let roles = self.table("roles");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {roles} ORDER BY display_name,id"
         )))
         .fetch_all(&self.pool)
@@ -67,9 +68,13 @@ impl Repository {
             role: Role,
             users_count: u64,
         }
-        let roles = self.prefix.table("roles");
-        let membership = self.prefix.table("role_user");
-        let grants = self.prefix.table("permission_role");
+        crate::db::row_projection!(Row {
+            role => (flatten),
+            users_count,
+        });
+        let roles = self.table("roles");
+        let membership = self.table("role_user");
+        let grants = self.table("permission_role");
         let sort = match field {
             "users_count" => "users_count",
             "permissions_count" => "permissions_count",
@@ -78,9 +83,9 @@ impl Repository {
             _ => "r.display_name",
         };
         let direction = if descending { "DESC" } else { "ASC" };
-        let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        let rows: Vec<Row> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT r.*,
-                (SELECT CAST(COUNT(*) AS UNSIGNED) FROM {membership} m WHERE m.role_id=r.id) AS users_count,
+                (SELECT COUNT(*) FROM {membership} m WHERE m.role_id=r.id) AS users_count,
                 (SELECT COUNT(*) FROM {grants} p WHERE p.role_id=r.id) AS permissions_count
              FROM {roles} r ORDER BY {sort} {direction}, r.id"
         )))
@@ -96,9 +101,9 @@ impl Repository {
         role_id: u32,
     ) -> DomainResult<Vec<crate::models::User>> {
         actor.require(Permission::UserRolesManage)?;
-        let users = self.prefix.table("users");
-        let membership = self.prefix.table("role_user");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let users = self.table("users");
+        let membership = self.table("role_user");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT u.id, u.name, u.email, u.slug, u.external_auth_id, u.system_name, u.email_confirmed \
              FROM {users} u JOIN {membership} m ON m.user_id = u.id \
              WHERE m.role_id = ? ORDER BY u.name, u.id"
@@ -149,13 +154,11 @@ impl Repository {
         strict: bool,
     ) -> DomainResult<Role> {
         actor.require(Permission::UserRolesManage)?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let roles = self.prefix.table("roles");
-        let result = sqlx::query(AssertSqlSafe(format!("INSERT INTO {roles} (display_name,description,external_auth_id,mfa_enforced,system_name,created_at,updated_at) VALUES (?,?,?,?,?,NOW(),NOW())")))
-            .bind(input.name.unwrap_or_default().trim()).bind(input.description.unwrap_or_default()).bind(input.external_auth_id.unwrap_or_default()).bind(input.mfa_enforced.unwrap_or_default()).bind("").execute(&mut *tx).await?;
-        let id = u32::try_from(result.last_insert_id())
-            .map_err(|_| DomainError::Invalid("role ID out of range"))?;
+        let mut tx = self.begin_domain().await?;
+        let roles = self.table("roles");
+        let result = crate::db::query(AssertSqlSafe(format!("INSERT INTO {roles} (display_name,description,external_auth_id,mfa_enforced,system_name,created_at,updated_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")))
+            .bind(input.name.unwrap_or_default().trim()).bind(input.description.unwrap_or_default()).bind(input.external_auth_id.unwrap_or_default()).bind(input.mfa_enforced.unwrap_or_default()).bind("").insert_id(&mut *tx).await?;
+        let id = u32::try_from(result).map_err(|_| DomainError::Invalid("role ID out of range"))?;
         self.sync_permissions(&mut tx, id, input.permissions.unwrap_or_default(), strict)
             .await?;
         JointPermissionBuilder(self)
@@ -229,10 +232,9 @@ impl Repository {
         strict: bool,
     ) -> DomainResult<Role> {
         actor.require(Permission::UserRolesManage)?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let roles = self.prefix.table("roles");
-        let role: Role = sqlx::query_as(AssertSqlSafe(format!(
+        let mut tx = self.begin_domain().await?;
+        let roles = self.table("roles");
+        let role: Role = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {roles} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
@@ -258,7 +260,7 @@ impl Repository {
             || mfa.is_some()
             || input.permissions.is_some()
         {
-            sqlx::query(AssertSqlSafe(format!("UPDATE {roles} SET display_name=COALESCE(?,display_name),description=COALESCE(?,description),external_auth_id=COALESCE(?,external_auth_id),mfa_enforced=COALESCE(?,mfa_enforced),updated_at=NOW() WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("UPDATE {roles} SET display_name=COALESCE(?,display_name),description=COALESCE(?,description),external_auth_id=COALESCE(?,external_auth_id),mfa_enforced=COALESCE(?,mfa_enforced),updated_at=CURRENT_TIMESTAMP WHERE id=?")))
                 .bind(input.name.map(str::trim)).bind(input.description).bind(external_auth_id).bind(mfa).bind(id).execute(&mut *tx).await?;
         }
         if let Some(permissions) = input.permissions {
@@ -319,10 +321,9 @@ impl Repository {
         replacement: Option<u32>,
     ) -> DomainResult<()> {
         actor.require(Permission::UserRolesManage)?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let roles = self.prefix.table("roles");
-        let role: Role = sqlx::query_as(AssertSqlSafe(format!(
+        let mut tx = self.begin_domain().await?;
+        let roles = self.table("roles");
+        let role: Role = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {roles} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
@@ -343,7 +344,7 @@ impl Repository {
             if replacement == id {
                 return Err(DomainError::Invalid("choose a different replacement role"));
             }
-            let target: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            let target: String = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT system_name FROM {roles} WHERE id=? FOR UPDATE"
             )))
             .bind(replacement)
@@ -353,19 +354,19 @@ impl Repository {
             if target == "public" || target == "admin" && !actor.is_admin() {
                 return Err(DomainError::Forbidden);
             }
-            let members = self.prefix.table("role_user");
-            sqlx::query(AssertSqlSafe(format!(
+            let members = self.table("role_user");
+            crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {members} (role_id,user_id) SELECT ?,m.user_id FROM {members} m WHERE m.role_id=? AND NOT EXISTS (SELECT 1 FROM {members} n WHERE n.role_id=? AND n.user_id=m.user_id)"
             ))).bind(replacement).bind(id).bind(replacement).execute(&mut *tx).await?;
         }
         for table in ["entity_permissions", "joint_permissions"] {
-            let table = self.prefix.table(table);
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE role_id=?")))
+            let table = self.table(table);
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE role_id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
         }
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {roles} WHERE id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {roles} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -384,32 +385,32 @@ impl Repository {
         Ok(())
     }
 
-    async fn lock_role(&self, db: &mut MySqlConnection, id: u32) -> DomainResult<Role> {
-        let roles = self.prefix.table("roles");
-        sqlx::query_as(AssertSqlSafe(format!(
+    async fn lock_role(&self, db: &mut DbConn, id: u32) -> DomainResult<Role> {
+        let roles = self.table("roles");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {roles} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or(DomainError::NotFound)
     }
 
     async fn sync_permissions(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         role: u32,
         selected: &[&str],
         strict: bool,
     ) -> DomainResult<()> {
-        let grants = self.prefix.table("role_permissions");
-        let pivot = self.prefix.table("permission_role");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE role_id=?")))
+        let grants = self.table("role_permissions");
+        let pivot = self.table("permission_role");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE role_id=?")))
             .bind(role)
             .execute(&mut *db)
             .await?;
         for name in selected.iter().copied().collect::<BTreeSet<_>>() {
-            let result = sqlx::query(AssertSqlSafe(format!(
+            let result = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {pivot} (role_id,permission_id) SELECT ?,id FROM {grants} WHERE name=?"
             )))
             .bind(role)
@@ -447,8 +448,8 @@ impl Repository {
         {
             return Err(DomainError::Forbidden);
         }
-        let table = self.prefix.table("roles");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("roles");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id,display_name,description,system_name,external_auth_id,mfa_enforced FROM {table} ORDER BY display_name,id"
         )))
         .fetch_all(&self.pool).await?)
@@ -464,9 +465,9 @@ impl Repository {
     /// ```
     pub async fn role_grants(&self, actor: &UserContext, id: u32) -> DomainResult<Vec<String>> {
         actor.require(Permission::UserRolesManage)?;
-        let perms = self.prefix.table("role_permissions");
-        let pivot = self.prefix.table("permission_role");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        let perms = self.table("role_permissions");
+        let pivot = self.table("permission_role");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT p.name FROM {perms} p JOIN {pivot} r ON r.permission_id=p.id WHERE r.role_id=? ORDER BY p.name"
         )))
         .bind(id).fetch_all(&self.pool).await?)

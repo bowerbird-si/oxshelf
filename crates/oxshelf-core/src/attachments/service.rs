@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
+use crate::db::DbConn;
 use serde::Serialize;
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use tokio::fs::File;
 use url::Url;
 
@@ -17,7 +18,8 @@ use crate::{
     repository::Repository,
 };
 
-const SELECT: &str = "id,name,path,extension,uploaded_to,external,`order`,created_by,updated_by,DATE_FORMAT(created_at,'%Y-%m-%d %H:%i:%s') AS created_at,DATE_FORMAT(updated_at,'%Y-%m-%d %H:%i:%s') AS updated_at";
+const SELECT: &str =
+    "id,name,path,extension,uploaded_to,external,\"order\",created_by,updated_by,created_at,updated_at";
 
 /// Attachment metadata. JSON deliberately omits the private storage path.
 #[derive(Serialize, sqlx::FromRow)]
@@ -39,9 +41,24 @@ pub struct Attachment {
     /// Uploading user.
     pub created_by: Option<u32>,
     updated_by: Option<u32>,
-    created_at: Option<String>,
-    updated_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_legacy_timestamp")]
+    created_at: Option<time::OffsetDateTime>,
+    #[serde(serialize_with = "crate::db::serialize_legacy_timestamp")]
+    updated_at: Option<time::OffsetDateTime>,
 }
+crate::db::row_projection!(Attachment {
+    id,
+    name,
+    path,
+    extension,
+    uploaded_to,
+    external,
+    order,
+    created_by,
+    updated_by,
+    created_at,
+    updated_at,
+});
 
 impl Attachment {
     /// Returns a sanitized external link for editing, or `None` for files or unsafe old data.
@@ -107,14 +124,14 @@ impl<'a> AttachmentService<'a> {
         Self { repo, disks }
     }
 
-    async fn row(&self, db: &mut MySqlConnection, id: u32, lock: bool) -> DomainResult<Attachment> {
-        let table = self.repo.prefix.table("attachments");
+    async fn row(&self, db: &mut DbConn, id: u32, lock: bool) -> DomainResult<Attachment> {
+        let table = self.repo.table("attachments");
         let suffix = if lock { " FOR UPDATE" } else { "" };
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {SELECT} FROM {table} WHERE id=?{suffix}"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or(DomainError::NotFound)
     }
@@ -168,9 +185,9 @@ impl<'a> AttachmentService<'a> {
 
     // The export tree has already checked the page, including its draft owner.
     pub(crate) async fn for_authorized_page(&self, page: u64) -> DomainResult<Vec<Attachment>> {
-        let table = self.repo.prefix.table("attachments");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {SELECT} FROM {table} WHERE uploaded_to=? ORDER BY `order`,id"
+        let table = self.repo.table("attachments");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {table} WHERE uploaded_to=? ORDER BY \"order\",id"
         )))
         .bind(page)
         .fetch_all(&self.repo.pool)
@@ -179,7 +196,7 @@ impl<'a> AttachmentService<'a> {
 
     /// Opens a visible attachment or resolves its external URL without fetching it.
     pub async fn download(&self, actor: &UserContext, id: u32) -> DomainResult<AttachmentDownload> {
-        let row = self.row(&mut *self.repo.pool.acquire().await?, id, false).await?;
+        let row = self.row(&mut self.repo.pool.acquire().await?, id, false).await?;
         self.page(actor, row.uploaded_to, false).await?;
         if row.external {
             Ok(AttachmentDownload::Link(
@@ -196,7 +213,7 @@ impl<'a> AttachmentService<'a> {
 
     /// Gets metadata for the edit form after checking all edit permissions.
     pub async fn editable(&self, actor: &UserContext, id: u32) -> DomainResult<Attachment> {
-        let row = self.row(&mut *self.repo.pool.acquire().await?, id, false).await?;
+        let row = self.row(&mut self.repo.pool.acquire().await?, id, false).await?;
         self.check_edit(actor, &row).await?;
         Ok(row)
     }
@@ -274,14 +291,13 @@ impl<'a> AttachmentService<'a> {
             NewAttachment::Link(url) => (url, "", true),
             NewAttachment::File { path, extension } => (path, extension, false),
         };
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
             .await?;
-        let table = self.repo.prefix.table("attachments");
-        let order = sqlx::query_scalar::<_, Option<i32>>(AssertSqlSafe(format!(
-            "SELECT MAX(`order`) FROM {table} WHERE uploaded_to=?"
+        let table = self.repo.table("attachments");
+        let order = crate::db::query_scalar::<Option<i32>>(AssertSqlSafe(format!(
+            "SELECT MAX(\"order\") FROM {table} WHERE uploaded_to=?"
         )))
         .bind(page)
         .fetch_one(&mut *tx)
@@ -295,12 +311,12 @@ impl<'a> AttachmentService<'a> {
         } else {
             self.page_on(&mut tx, actor, page, true).await?;
         }
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,`order`,created_at,updated_at)
-             VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
+        let result = crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,\"order\",created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         ))).bind(name).bind(path).bind(extension).bind(external).bind(page)
-            .bind(actor.id()).bind(actor.id()).bind(order).execute(&mut *tx).await?;
-        let row = self.row(&mut tx, result.last_insert_id() as u32, false).await?;
+            .bind(actor.id()).bind(actor.id()).bind(order).insert_id(&mut *tx).await?;
+        let row = self.row(&mut tx, result as u32, false).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -313,8 +329,7 @@ impl<'a> AttachmentService<'a> {
         id: u32,
         input: AttachmentUpload,
     ) -> DomainResult<Attachment> {
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
         self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
         if !self.can_update(actor, &row) {
@@ -347,8 +362,7 @@ impl<'a> AttachmentService<'a> {
     ) -> DomainResult<Attachment> {
         let name = name_field(name)?;
         let link = link.map(safe_link).transpose()?;
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
         self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
         if !self.can_update(actor, &row) {
@@ -372,16 +386,16 @@ impl<'a> AttachmentService<'a> {
 
     async fn update_row(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         row: &Attachment,
         actor: &UserContext,
         name: &str,
         replacement: Option<(&str, &str, bool)>,
     ) -> DomainResult<()> {
         let (path, ext, external) = replacement.unwrap_or((&row.path, &row.extension, row.external));
-        let table = self.repo.prefix.table("attachments");
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,path=?,extension=?,external=?,updated_by=?,updated_at=NOW() WHERE id=?"
+        let table = self.repo.table("attachments");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=?,path=?,extension=?,external=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
         )))
         .bind(name)
         .bind(path)
@@ -389,7 +403,7 @@ impl<'a> AttachmentService<'a> {
         .bind(external)
         .bind(actor.id())
         .bind(row.id)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
@@ -402,8 +416,8 @@ impl<'a> AttachmentService<'a> {
         {
             return Err(DomainError::Invalid("invalid attachment order"));
         }
-        let table = self.repo.prefix.table("attachments");
-        let mut tx = self.repo.pool.begin().await?;
+        let table = self.repo.table("attachments");
+        let mut tx = self.repo.pool.begin_write().await?;
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
             .await?;
@@ -415,11 +429,13 @@ impl<'a> AttachmentService<'a> {
             if !self.can_update(actor, &row) {
                 return Err(DomainError::Forbidden);
             }
-            sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET `order`=? WHERE id=?")))
-                .bind(position as i32)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET \"order\"=? WHERE id=?"
+            )))
+            .bind(position as i32)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -427,15 +443,14 @@ impl<'a> AttachmentService<'a> {
 
     /// Deletes an attachment visible to the actor, checking delete-own/all separately.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
         self.page_on(&mut tx, actor, row.uploaded_to, false).await?;
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        let table = self.repo.prefix.table("attachments");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        let table = self.repo.table("attachments");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -456,15 +471,14 @@ impl<'a> AttachmentService<'a> {
 
     /// Deletes an attachment via the REST API using page-level visibility and delete permissions.
     pub async fn api_delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
         self.api_page_on(&mut tx, actor, row.uploaded_to, false).await?;
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        let table = self.repo.prefix.table("attachments");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        let table = self.repo.table("attachments");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -541,8 +555,7 @@ impl<'a> AttachmentService<'a> {
             safe_link(link)?;
         }
         let link = link.map(str::trim);
-        let mut tx = self.repo.pool.begin().await?;
-        self.repo.lock_domain(&mut tx).await?;
+        let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
         self.api_page_on(&mut tx, actor, row.uploaded_to, true).await?;
         if !self.can_update(actor, &row) {
@@ -567,8 +580,8 @@ impl<'a> AttachmentService<'a> {
                 .unwrap_or(&row.name);
             self.update_row(&mut tx, &row, actor, name, replacement).await?;
             if page != row.uploaded_to {
-                let table = self.repo.prefix.table("attachments");
-                sqlx::query(AssertSqlSafe(format!(
+                let table = self.repo.table("attachments");
+                crate::db::query(AssertSqlSafe(format!(
                     "UPDATE {table} SET uploaded_to=? WHERE id=?"
                 )))
                 .bind(page)
@@ -597,13 +610,7 @@ impl<'a> AttachmentService<'a> {
         }
     }
 
-    async fn page_on(
-        &self,
-        db: &mut MySqlConnection,
-        actor: &UserContext,
-        id: u64,
-        update: bool,
-    ) -> DomainResult<()> {
+    async fn page_on(&self, db: &mut DbConn, actor: &UserContext, id: u64, update: bool) -> DomainResult<()> {
         let page = self.repo.visible_media_page_on(db, actor, id).await?;
         let access = PermissionApplicator::new(self.repo, actor);
         if update {
@@ -614,7 +621,7 @@ impl<'a> AttachmentService<'a> {
 
     async fn api_page_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         id: u64,
         update: bool,
@@ -629,7 +636,7 @@ impl<'a> AttachmentService<'a> {
 
     pub(crate) async fn create_imported_on(
         &self,
-        db: &mut sqlx::MySqlConnection,
+        db: &mut crate::db::DbConn,
         actor: &UserContext,
         (page, order): (u64, u32),
         (name, link, file): ImportedAttachment<'_>,
@@ -666,14 +673,14 @@ impl<'a> AttachmentService<'a> {
         } else {
             (safe_link(link.unwrap_or_default())?, "", true)
         };
-        let table = self.repo.prefix.table("attachments");
-        let row = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,`order`,created_at,updated_at)
-             VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())"
+        let table = self.repo.table("attachments");
+        let row = crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,\"order\",created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         )))
         .bind(name).bind(path).bind(extension).bind(external).bind(page)
-        .bind(actor.id()).bind(actor.id()).bind(order).execute(db).await?;
-        Ok(row.last_insert_id() as u32)
+        .bind(actor.id()).bind(actor.id()).bind(order).insert_id(&mut *db).await?;
+        Ok(row as u32)
     }
 
     async fn store(&self, input: AttachmentUpload) -> DomainResult<(String, String, String)> {

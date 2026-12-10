@@ -90,6 +90,12 @@ struct RoleMatchRow {
     system_name: String,
     external_auth_id: String,
 }
+crate::db::row_projection!(RoleMatchRow {
+    id,
+    display_name,
+    system_name,
+    external_auth_id,
+});
 
 impl<'a> GroupSyncService<'a> {
     /// Creates a group sync service bound to `repo`.
@@ -110,11 +116,10 @@ impl<'a> GroupSyncService<'a> {
     ) -> DomainResult<GroupSyncResult> {
         let normalized_groups: Vec<String> = groups.iter().map(|g| normalize_group_name(g)).collect();
 
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
 
-        let users_table = self.0.prefix.table("users");
-        let user_name: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        let users_table = self.0.table("users");
+        let user_name: String = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT name FROM {users_table} WHERE id=? FOR UPDATE"
         )))
         .bind(user_id)
@@ -122,8 +127,8 @@ impl<'a> GroupSyncService<'a> {
         .await?
         .ok_or(DomainError::NotFound)?;
 
-        let roles_table = self.0.prefix.table("roles");
-        let roles: Vec<RoleMatchRow> = sqlx::query_as(AssertSqlSafe(format!(
+        let roles_table = self.0.table("roles");
+        let roles: Vec<RoleMatchRow> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, display_name, system_name, external_auth_id FROM {roles_table} ORDER BY id"
         )))
         .fetch_all(&mut *tx)
@@ -145,8 +150,8 @@ impl<'a> GroupSyncService<'a> {
             }
         }
 
-        let pivot = self.0.prefix.table("role_user");
-        let current_vec: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let pivot = self.0.table("role_user");
+        let current_vec: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT role_id FROM {pivot} WHERE user_id=? FOR UPDATE"
         )))
         .bind(user_id)
@@ -186,7 +191,7 @@ impl<'a> GroupSyncService<'a> {
             && current.contains(&aid)
             && !final_roles.contains(&aid)
         {
-            let admin_users: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let admin_users: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT user_id FROM {pivot} WHERE role_id=? FOR UPDATE"
             )))
             .bind(aid)
@@ -203,12 +208,12 @@ impl<'a> GroupSyncService<'a> {
         let changed_roles: BTreeSet<u32> = current.symmetric_difference(&final_roles).copied().collect();
 
         if detach_existing {
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE user_id=?")))
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE user_id=?")))
                 .bind(user_id)
                 .execute(&mut *tx)
                 .await?;
             for &role_id in &final_roles {
-                sqlx::query(AssertSqlSafe(format!(
+                crate::db::query(AssertSqlSafe(format!(
                     "INSERT INTO {pivot} (user_id, role_id) VALUES (?, ?)"
                 )))
                 .bind(user_id)
@@ -218,7 +223,7 @@ impl<'a> GroupSyncService<'a> {
             }
         } else {
             for &role_id in matched.difference(&current) {
-                sqlx::query(AssertSqlSafe(format!(
+                crate::db::query(AssertSqlSafe(format!(
                     "INSERT INTO {pivot} (user_id, role_id) VALUES (?, ?)"
                 )))
                 .bind(user_id)

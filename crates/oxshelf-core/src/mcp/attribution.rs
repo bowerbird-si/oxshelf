@@ -1,6 +1,8 @@
 //! Server-derived attribution for revisions and audit activity.
 
-use sqlx::{AssertSqlSafe, FromRow, MySqlConnection, mysql::MySqlDatabaseError};
+use crate::db::DbConn;
+use crate::db::QueryBuilder;
+use sqlx::{AssertSqlSafe, FromRow};
 use std::{collections::BTreeMap, future::Future};
 
 use crate::repository::Repository;
@@ -62,6 +64,14 @@ pub struct McpAttribution {
     #[sqlx(try_from = "String")]
     pub client_verdict: McpClientVerdict,
 }
+crate::db::row_projection!(McpAttribution {
+    grant_id,
+    client_id,
+    client_name,
+    client_host,
+    client_family,
+    client_verdict => (try_from = String),
+});
 
 impl McpAttribution {
     /// Describes who acted without presenting an unverified claim as a trusted identity.
@@ -107,7 +117,7 @@ impl Target {
 impl Repository {
     pub(crate) async fn insert_mcp_attribution(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         target: Target,
         id: u64,
     ) -> sqlx::Result<()> {
@@ -115,8 +125,8 @@ impl Repository {
             return Ok(());
         };
         let (table, key) = target.names();
-        let table = self.prefix.table(table);
-        sqlx::query(AssertSqlSafe(format!(
+        let table = self.table(table);
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} ({key}, grant_id, client_id, client_name, client_host,
              client_family, client_verdict) VALUES (?, ?, ?, ?, ?, ?, ?)"
         )))
@@ -127,7 +137,7 @@ impl Repository {
         .bind(attr.client_host)
         .bind(attr.client_family)
         .bind(attr.client_verdict.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
@@ -158,12 +168,16 @@ impl Repository {
             #[sqlx(flatten)]
             attr: McpAttribution,
         }
+        crate::db::row_projection!(Entry {
+            record_id,
+            attr => (flatten),
+        });
 
         let (table, key) = target.names();
-        let table = self.prefix.table(table);
+        let table = self.table(table);
         let mut out = BTreeMap::new();
         for ids in ids.chunks(1000) {
-            let mut query = sqlx::QueryBuilder::new(format!(
+            let mut query = QueryBuilder::new(format!(
                 "SELECT {key} AS record_id, grant_id, client_id, client_name, client_host,
                  client_family, client_verdict FROM {table} WHERE {key} IN ("
             ));
@@ -176,9 +190,9 @@ impl Repository {
                 Ok(rows) => out.extend(rows.into_iter().map(|row| (row.record_id, row.attr))),
                 // Read-only tooling can open a pure BookStack database.
                 Err(sqlx::Error::Database(err))
-                    if err
-                        .try_downcast_ref::<MySqlDatabaseError>()
-                        .is_some_and(|err| err.number() == 1146) =>
+                    if matches!(err.code().as_deref(), Some("42S02" | "42P01"))
+                        || (self.kind() == crate::db::DbKind::Sqlite
+                            && err.message().starts_with("no such table: ")) =>
                 {
                     return Ok(BTreeMap::new());
                 }

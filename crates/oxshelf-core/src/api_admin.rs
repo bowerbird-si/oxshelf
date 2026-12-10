@@ -1,5 +1,6 @@
 //! Storage projections and partial updates for administrative API resources.
 
+use crate::db::{DbConn, DbRow, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -10,7 +11,7 @@ use crate::{
     repository::Repository,
 };
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder, Row, mysql::MySqlRow};
+use sqlx::AssertSqlSafe;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 
@@ -20,7 +21,7 @@ macro_rules! fields {
 
 const NAMES: &[(&str, &str)] = &[
     ("name", "name"),
-    ("values", "`values`"),
+    ("values", "\"values\""),
     ("usages", "usages"),
     ("page_count", "page_count"),
     ("chapter_count", "chapter_count"),
@@ -59,7 +60,7 @@ const USERS: &[(&str, &str)] = fields![
 ];
 const AUDIT: &[(&str, &str)] = &[
     ("id", "id"),
-    ("type", "`type`"),
+    ("type", "\"type\""),
     ("detail", "detail"),
     ("user_id", "user_id"),
     ("loggable_id", "loggable_id"),
@@ -205,11 +206,11 @@ impl Repository {
         }
         let listing_query = ListingQuery::parse(config, &listing.spec(), pairs);
         let mut count = self.admin_query("COUNT(*)", actor, listing);
-        listing_query.push_filters(&mut count);
+        listing_query.push_filters_for(&mut count, self.kind());
         let mut rows = self.admin_query("*", actor, listing);
-        listing_query.push_filters(&mut rows);
+        listing_query.push_filters_for(&mut rows, self.kind());
         listing_query.push_page(&mut rows);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
         let rows = rows.build().fetch_all(&mut *tx).await?;
         let mut data = Vec::with_capacity(rows.len());
@@ -240,8 +241,8 @@ impl Repository {
         columns: &'static str,
         actor: &UserContext,
         listing: AdminListing<'_>,
-    ) -> QueryBuilder<MySql> {
-        let table = |name| self.prefix.table(name);
+    ) -> QueryBuilder {
+        let table = |name| self.table(name);
         let mut q = QueryBuilder::new(format!("SELECT {columns} FROM ("));
         match listing {
             AdminListing::Roles => {
@@ -268,15 +269,15 @@ impl Repository {
             }
             AdminListing::TagNames | AdminListing::TagValues(_) => {
                 let value = match listing {
-                    AdminListing::TagNames => "COUNT(DISTINCT r.value) AS `values`",
+                    AdminListing::TagNames => "COUNT(DISTINCT r.value) AS \"values\"",
                     _ => "r.value",
                 };
                 q.push(format!(
                     "SELECT r.name,{value},COUNT(*) AS usages,
-                     CAST(SUM(r.entity_type='page') AS UNSIGNED) AS page_count,
-                     CAST(SUM(r.entity_type='chapter') AS UNSIGNED) AS chapter_count,
-                     CAST(SUM(r.entity_type='book') AS UNSIGNED) AS book_count,
-                     CAST(SUM(r.entity_type='bookshelf') AS UNSIGNED) AS shelf_count
+                     COUNT(CASE WHEN r.entity_type='page' THEN 1 END) AS page_count,
+                     COUNT(CASE WHEN r.entity_type='chapter' THEN 1 END) AS chapter_count,
+                     COUNT(CASE WHEN r.entity_type='book' THEN 1 END) AS book_count,
+                     COUNT(CASE WHEN r.entity_type='bookshelf' THEN 1 END) AS shelf_count
                      FROM {} r WHERE 1=1",
                     table("tags")
                 ));
@@ -295,9 +296,9 @@ impl Repository {
     }
 
     fn user_projection(&self) -> String {
-        let users = self.prefix.table("users");
-        let activities = self.prefix.table("activities");
-        let images = self.prefix.table("images");
+        let users = self.table("users");
+        let activities = self.table("activities");
+        let images = self.table("images");
         format!(
             "SELECT u.id,u.name,u.slug,u.email,u.external_auth_id,u.created_at,u.updated_at,
             (SELECT MAX(a.created_at) FROM {activities} a WHERE a.user_id=u.id) AS last_activity_at,
@@ -316,16 +317,16 @@ impl Repository {
     /// ```
     pub async fn admin_api_role(&self, actor: &UserContext, id: u32) -> DomainResult<Value> {
         actor.require(Permission::UserRolesManage)?;
-        let roles = self.prefix.table("roles");
-        let users = self.prefix.table("users");
-        let pivot = self.prefix.table("role_user");
-        let row = sqlx::query(AssertSqlSafe(format!("SELECT * FROM {roles} WHERE id=?")))
+        let roles = self.table("roles");
+        let users = self.table("users");
+        let pivot = self.table("role_user");
+        let row = crate::db::query(AssertSqlSafe(format!("SELECT * FROM {roles} WHERE id=?")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
             .ok_or(DomainError::NotFound)?;
         let mut data = role(&row)?;
-        let members: Vec<(u32, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let members: Vec<(u32, String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT u.id,u.name,u.slug FROM {users} u JOIN {pivot} m ON m.user_id=u.id WHERE m.role_id=? ORDER BY u.name,u.id"
         ))).bind(id).fetch_all(&self.pool).await?;
         data["users"] = json!(
@@ -353,15 +354,15 @@ impl Repository {
         id: u32,
     ) -> DomainResult<Value> {
         actor.require(Permission::UsersManage)?;
-        let row = sqlx::query(AssertSqlSafe(format!("{} WHERE u.id=?", self.user_projection())))
+        let row = crate::db::query(AssertSqlSafe(format!("{} WHERE u.id=?", self.user_projection())))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?
             .ok_or(DomainError::NotFound)?;
         let mut data = user(&row, config)?;
-        let roles = self.prefix.table("roles");
-        let pivot = self.prefix.table("role_user");
-        let assignments: Vec<(u32, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+        let roles = self.table("roles");
+        let pivot = self.table("role_user");
+        let assignments: Vec<(u32, Option<String>)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT r.id,r.display_name FROM {roles} r JOIN {pivot} m ON m.role_id=r.id WHERE m.user_id=? ORDER BY r.id"
         ))).bind(id).fetch_all(&self.pool).await?;
         data["roles"] = json!(
@@ -373,8 +374,8 @@ impl Repository {
         Ok(data)
     }
 
-    async fn deletion(&self, row: &MySqlRow, db: &mut MySqlConnection) -> DomainResult<Value> {
-        let entities = self.prefix.table("entities");
+    async fn deletion(&self, row: &DbRow, db: &mut DbConn) -> DomainResult<Value> {
+        let entities = self.table("entities");
         let id: u64 = row.try_get("deletable_id")?;
         let kind: String = row.try_get("deletable_type")?;
         let entity = self.deleted_entity_projection(db, id, &kind).await?;
@@ -400,7 +401,7 @@ impl Repository {
                 } else {
                     "chapter_id"
                 };
-                let counts: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+                let counts: Vec<(String, i64)> = crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT type,COUNT(*) FROM {entities} WHERE {parent}=? AND type IN ('page','chapter') GROUP BY type"
                 ))).bind(id).fetch_all(&mut *db).await?;
                 let count = |kind| counts.iter().find(|(t, _)| t == kind).map_or(0, |(_, n)| *n);
@@ -419,14 +420,14 @@ impl Repository {
 
     async fn deleted_entity_projection(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u64,
         kind: &str,
     ) -> DomainResult<Option<(Entity, Value)>> {
-        let entities = self.prefix.table("entities");
-        let containers = self.prefix.table("entity_container_data");
-        let pages = self.prefix.table("entity_page_data");
-        let row = sqlx::query(AssertSqlSafe(format!(
+        let entities = self.table("entities");
+        let containers = self.table("entity_container_data");
+        let pages = self.table("entity_page_data");
+        let row = crate::db::query(AssertSqlSafe(format!(
             "SELECT e.*,c.description,c.default_template_id,c.image_id,c.sort_rule_id,
                 p.draft,p.template,p.revision_count,p.editor,b.slug AS book_slug
              FROM {entities} e
@@ -437,10 +438,10 @@ impl Repository {
         )))
         .bind(id)
         .bind(kind)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?;
         let Some(row) = row else { return Ok(None) };
-        let entity = <Entity as sqlx::FromRow<_>>::from_row(&row)?;
+        let entity = <Entity as crate::db::FromDbRow>::from_row(&row)?;
         let mut summary = json!({
             "id":entity.key.id,"name":entity.name,"slug":entity.slug,
             "created_by":entity.created_by,"updated_by":entity.updated_by,"owned_by":entity.owned_by,
@@ -476,31 +477,31 @@ impl Repository {
 
     pub(crate) async fn content_permission_resource(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         entity: &Entity,
     ) -> DomainResult<Value> {
-        let users = self.prefix.table("users");
-        let perms = self.prefix.table("entity_permissions");
-        let roles = self.prefix.table("roles");
-        let owner: Option<(u32, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let users = self.table("users");
+        let perms = self.table("entity_permissions");
+        let roles = self.table("roles");
+        let owner: Option<(u32, String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id,name,slug FROM {users} WHERE id=?"
         )))
         .bind(entity.owned_by)
         .fetch_optional(&mut *db)
         .await?;
-        let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT p.role_id,p.`view`,p.`create`,p.`update`,p.`delete`,r.display_name,r.id AS existing_role
+        let rows = crate::db::query(AssertSqlSafe(format!(
+            "SELECT p.role_id,p.\"view\",p.\"create\",p.\"update\",p.\"delete\",r.display_name,r.id AS existing_role
              FROM {perms} p LEFT JOIN {roles} r ON r.id=p.role_id
              WHERE p.entity_id=? AND p.entity_type=? ORDER BY p.role_id"
         )))
         .bind(entity.key.id)
         .bind(entity.key.kind.as_str())
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
         let mut fallback = json!({"inheriting":true,"view":null,"create":null,"update":null,"delete":null});
         let mut rules = Vec::new();
         for row in rows {
-            let rule = <EntityPermissionRule as sqlx::FromRow<_>>::from_row(&row)?;
+            let rule = <EntityPermissionRule as crate::db::FromDbRow>::from_row(&row)?;
             let mut props =
                 json!({"view":rule.view,"create":rule.create,"update":rule.update,"delete":rule.delete});
             if rule.role_id == 0 {
@@ -539,12 +540,12 @@ impl Repository {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
-        let tags = self.prefix.table("tags");
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
+        let tags = self.table("tags");
         let access = PermissionApplicator::new(self, actor);
         let mut query = QueryBuilder::new(format!(
-            "SELECT e.id,e.type,p.draft,p.template,t.name,t.value,t.`order` AS tag_order,
+            "SELECT e.id,e.type,p.draft,p.template,t.name,t.value,t.\"order\" AS tag_order,
                 chapter.id AS visible_chapter_id,chapter.name AS chapter_name,chapter.slug AS chapter_slug
              FROM {entities} e LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
              LEFT JOIN {tags} t ON t.entity_id=e.id AND t.entity_type=e.type
@@ -567,11 +568,11 @@ impl Repository {
                 .push_bind_unseparated(key.kind.as_str())
                 .push_unseparated(")");
         }
-        query.push(") ORDER BY t.`order`,t.id");
+        query.push(") ORDER BY t.\"order\",t.id");
         let rows = query.build().fetch_all(&self.pool).await?;
         let mut output = HashMap::new();
         for row in rows {
-            let key = <EntityKey as sqlx::FromRow<_>>::from_row(&row)?;
+            let key = <EntityKey as crate::db::FromDbRow>::from_row(&row)?;
             let item = match output.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -613,7 +614,7 @@ fn date(timestamp: Option<OffsetDateTime>) -> Option<String> {
     ))
 }
 
-fn tag(row: &MySqlRow, listing: AdminListing<'_>) -> sqlx::Result<Value> {
+fn tag(row: &DbRow, listing: AdminListing<'_>) -> sqlx::Result<Value> {
     let mut tag = json!({
         "name":row.try_get::<String,_>("name")?, "usages":row.try_get::<i64,_>("usages")?,
         "page_count":row.try_get::<u64,_>("page_count")?, "chapter_count":row.try_get::<u64,_>("chapter_count")?,
@@ -626,7 +627,7 @@ fn tag(row: &MySqlRow, listing: AdminListing<'_>) -> sqlx::Result<Value> {
     Ok(tag)
 }
 
-fn user(row: &MySqlRow, config: &OxShelfConfig) -> sqlx::Result<Value> {
+fn user(row: &DbRow, config: &OxShelfConfig) -> sqlx::Result<Value> {
     let id: u32 = row.try_get("id")?;
     let slug: String = row.try_get("slug")?;
     let avatar_path: Option<String> = row.try_get("avatar_path")?;
@@ -653,7 +654,7 @@ fn user(row: &MySqlRow, config: &OxShelfConfig) -> sqlx::Result<Value> {
     }))
 }
 
-fn role(row: &MySqlRow) -> sqlx::Result<Value> {
+fn role(row: &DbRow) -> sqlx::Result<Value> {
     Ok(json!({
         "id":row.try_get::<u32,_>("id")?,"display_name":row.try_get::<Option<String>,_>("display_name")?,
         "description":row.try_get::<Option<String>,_>("description")?,
@@ -663,8 +664,8 @@ fn role(row: &MySqlRow) -> sqlx::Result<Value> {
     }))
 }
 
-fn audit(row: &MySqlRow) -> sqlx::Result<Value> {
-    let activity = <Activity as sqlx::FromRow<_>>::from_row(row)?;
+fn audit(row: &DbRow) -> sqlx::Result<Value> {
+    let activity = <Activity as crate::db::FromDbRow>::from_row(row)?;
     let user = match row.try_get::<Option<u32>, _>("actor_id")? {
         Some(id) => {
             json!({"id":id,"name":row.try_get::<String,_>("actor_name")?,"slug":row.try_get::<String,_>("actor_slug")?})

@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::db::DbConn;
 use laravel_rust_socialite_providers_core::{
     DriverConfig, Error as SocialiteError, HttpTransport as SocialHttpTransport, SocialiteManager,
 };
-use sqlx::{AssertSqlSafe, FromRow, MySqlConnection};
+use sqlx::{AssertSqlSafe, FromRow};
 use time::OffsetDateTime;
 
 use crate::{
@@ -37,6 +38,15 @@ pub struct SocialAccount {
     /// Last update timestamp.
     pub updated_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(SocialAccount {
+    id,
+    user_id => (try_from = i32),
+    driver,
+    driver_id,
+    avatar,
+    created_at,
+    updated_at,
+});
 
 impl SocialAccount {
     /// Returns BookStack's `SocialAccount::logDescriptor()` (`"<driver>; (<id>) <name>"`).
@@ -142,13 +152,13 @@ impl<'a> SocialAccountRepo<'a> {
         driver: &str,
         driver_id: &str,
     ) -> DomainResult<Option<SocialAccount>> {
-        self.find_by_driver_id_on(&mut *self.0.pool.acquire().await?, driver, driver_id)
+        self.find_by_driver_id_on(&mut self.0.pool.acquire().await?, driver, driver_id)
             .await
     }
 
     pub(crate) async fn find_by_driver_id_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         driver: &str,
         driver_id: &str,
     ) -> DomainResult<Option<SocialAccount>> {
@@ -156,22 +166,23 @@ impl<'a> SocialAccountRepo<'a> {
         if driver.is_empty() || driver_id.is_empty() {
             return Ok(None);
         }
-        let table = self.0.prefix.table("social_accounts");
-        let rows: Vec<SocialAccount> = sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.0.table("social_accounts");
+        let collation = db.kind().exact_collation();
+        let rows: Vec<SocialAccount> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, user_id, driver, driver_id, avatar, created_at, updated_at \
-             FROM {table} WHERE driver=? AND driver_id=? ORDER BY id"
+             FROM {table} WHERE driver=? AND driver_id COLLATE {collation}=? ORDER BY id"
         )))
         .bind(&driver)
         .bind(driver_id)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
         Ok(rows.into_iter().find(|row| row.driver_id == driver_id))
     }
 
     /// Lists all social accounts linked to `user_id` in insertion order.
     pub async fn list_for_user(&self, user_id: u32) -> DomainResult<Vec<SocialAccount>> {
-        let table = self.0.prefix.table("social_accounts");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.0.table("social_accounts");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, user_id, driver, driver_id, avatar, created_at, updated_at \
              FROM {table} WHERE user_id=? ORDER BY id"
         )))
@@ -197,8 +208,7 @@ impl<'a> SocialAccountRepo<'a> {
         if managing_other {
             actor.require(Permission::UsersManage)?;
         }
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let _user = self.0.lock_account(&mut tx, user_id).await?;
         if managing_other {
             self.0.guard_admin(&mut tx, user_id, None, actor).await?;
@@ -210,7 +220,7 @@ impl<'a> SocialAccountRepo<'a> {
 
     pub(crate) async fn attach_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         user_id: u32,
         driver: &str,
         driver_id: &str,
@@ -232,24 +242,23 @@ impl<'a> SocialAccountRepo<'a> {
                 "social account is already linked to another user",
             ));
         }
-        let table = self.0.prefix.table("social_accounts");
-        let res = sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table("social_accounts");
+        let res = crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (user_id, driver, driver_id, avatar, created_at, updated_at) \
-             VALUES (?, ?, ?, '', NOW(), NOW())"
+             VALUES (?, ?, ?, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
         )))
         .bind(user_id)
         .bind(&driver)
         .bind(driver_id)
-        .execute(&mut *db)
+        .insert_id(&mut *db)
         .await?;
-        let id = u32::try_from(res.last_insert_id())
-            .map_err(|_| DomainError::Invalid("social account ID out of range"))?;
-        sqlx::query_as(AssertSqlSafe(format!(
+        let id = u32::try_from(res).map_err(|_| DomainError::Invalid("social account ID out of range"))?;
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, user_id, driver, driver_id, avatar, created_at, updated_at \
              FROM {table} WHERE id=?"
         )))
         .bind(id)
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await
         .map_err(DomainError::from)
     }
@@ -269,14 +278,13 @@ impl<'a> SocialAccountRepo<'a> {
         if driver.is_empty() {
             return Ok(0);
         }
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let _user = self.0.lock_account(&mut tx, user_id).await?;
         if managing_other {
             self.0.guard_admin(&mut tx, user_id, None, actor).await?;
         }
-        let table = self.0.prefix.table("social_accounts");
-        let removed = sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table("social_accounts");
+        let removed = crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE user_id=? AND driver=?"
         )))
         .bind(user_id)

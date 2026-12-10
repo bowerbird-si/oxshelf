@@ -29,7 +29,7 @@ impl ActivityDispatcher for ActivityQueue {
     fn enqueue<'a>(
         &'a self,
         repo: &'a Repository,
-        db: &'a mut sqlx::MySqlConnection,
+        db: &'a mut oxshelf_core::db::DbConn,
         event: &'a ActivityEvent,
     ) -> DispatchFuture<'a> {
         Box::pin(async move {

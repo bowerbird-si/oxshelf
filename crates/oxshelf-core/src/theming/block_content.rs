@@ -31,6 +31,10 @@ pub struct ViewBlockActivity {
     /// ID of the user who caused the event.
     pub author_id: Option<i32>,
 }
+crate::db::row_projection!(ViewBlockActivity {
+    event => (flatten),
+    author_id,
+});
 
 impl<'a> ViewBlockContent<'a> {
     /// Binds block queries to the requesting user.
@@ -47,11 +51,11 @@ impl<'a> ViewBlockContent<'a> {
         if self.actor.is_guest() {
             return Ok(Vec::new());
         }
-        let views = self.repo.prefix.table("views");
+        let views = self.repo.table("views");
         let mut query = self
             .repo
             .metadata_from("e.*, b.slug AS book_slug, FALSE AS draft, '' AS excerpt", false);
-        query.push(" AND (e.type<>'page' OR p.draft=0)");
+        query.push(" AND (e.type<>'page' OR p.draft=FALSE)");
         if let Some(kind) = kind {
             query.push(" AND e.type=").push_bind(kind.as_str());
         }
@@ -72,7 +76,7 @@ impl<'a> ViewBlockContent<'a> {
             .repo
             .metadata_from("e.*, b.slug AS book_slug, TRUE AS draft, '' AS excerpt", false);
         query
-            .push(" AND e.type='page' AND p.draft=1 AND e.created_by=")
+            .push(" AND e.type='page' AND p.draft=TRUE AND e.created_by=")
             .push_bind(self.actor.id());
         PermissionApplicator::new(self.repo, self.actor).restrict_navigation_sql(&mut query);
         query.push(" ORDER BY e.updated_at DESC, e.id DESC LIMIT 6");
@@ -81,7 +85,7 @@ impl<'a> ViewBlockContent<'a> {
 
     /// Lists visible shelves containing the given book.
     pub async fn book_shelves(&self, book: u64) -> DomainResult<Vec<EntityMeta>> {
-        let shelves = self.repo.prefix.table("bookshelves_books");
+        let shelves = self.repo.table("bookshelves_books");
         let mut query = self
             .repo
             .metadata_from("e.*, b.slug AS book_slug, FALSE AS draft, '' AS excerpt", false);
@@ -96,7 +100,7 @@ impl<'a> ViewBlockContent<'a> {
     pub async fn activity(&self, scope: Option<EntityKey>) -> DomainResult<Vec<ViewBlockActivity>> {
         let mut query = self.repo.metadata_from(
             "e.*, b.slug AS book_slug, FALSE AS draft, '' AS excerpt, a.type AS event, a.created_at AS happened_at, a.user_id AS author_id", true);
-        query.push(" AND (e.type<>'page' OR p.draft=0)");
+        query.push(" AND (e.type<>'page' OR p.draft=FALSE)");
         if let Some(scope) = scope {
             query
                 .push(" AND ((e.type=")

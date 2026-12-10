@@ -1,4 +1,5 @@
 use super::{require_member, visible_on};
+use crate::db::QueryBuilder;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -7,11 +8,11 @@ use crate::{
     permissions::{Permission, PermissionApplicator},
     repository::Repository,
 };
-use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+use sqlx::AssertSqlSafe;
 
 async fn visible_navigable_on(
     repo: &Repository,
-    db: &mut sqlx::MySqlConnection,
+    db: &mut crate::db::DbConn,
     actor: &UserContext,
     key: EntityKey,
 ) -> DomainResult<Entity> {
@@ -36,11 +37,11 @@ impl<'a> Favourites<'a> {
     pub async fn list(&self, actor: &UserContext, offset: u64) -> DomainResult<Vec<EntityMeta>> {
         require_member(actor)?;
         let repo = self.0;
-        let fav = repo.prefix.table("favourites");
-        let entities = repo.prefix.table("entities");
-        let pages = repo.prefix.table("entity_page_data");
-        let views = repo.prefix.table("views");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let fav = repo.table("favourites");
+        let entities = repo.table("entities");
+        let pages = repo.table("entity_page_data");
+        let views = repo.table("views");
+        let mut q = QueryBuilder::new(format!(
             "SELECT e.*,b.slug AS book_slug,FALSE AS draft,'' AS excerpt FROM (SELECT favouritable_id AS entity_id,favouritable_type AS entity_type,MAX(id) AS added FROM {fav} WHERE user_id="
         ));
         q.push_bind(actor.id()).push(format!(
@@ -52,7 +53,7 @@ impl<'a> Favourites<'a> {
         ));
         q.push_bind(actor.id()).push(
             " GROUP BY viewable_id,viewable_type) v ON v.viewable_id=e.id AND v.viewable_type=e.type
-              WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)",
+              WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)",
         );
         PermissionApplicator::new(repo, actor).restrict_navigation_sql(&mut q);
         q.push(" ORDER BY v.hits DESC,r.added DESC LIMIT 21 OFFSET ")
@@ -66,15 +67,15 @@ impl<'a> Favourites<'a> {
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
         let row = visible_navigable_on(repo, tx.conn(), actor, key).await?;
-        let table = repo.prefix.table("favourites");
+        let table = repo.table("favourites");
         let sql = if add {
             format!(
-                "INSERT INTO {table} (user_id,favouritable_id,favouritable_type,created_at,updated_at) SELECT owner,target,kind,NOW(),NOW() FROM (SELECT ? AS owner,? AS target,? AS kind) v WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE user_id=v.owner AND favouritable_id=v.target AND favouritable_type=v.kind)"
+                "INSERT INTO {table} (user_id,favouritable_id,favouritable_type,created_at,updated_at) SELECT owner,target,kind,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM (SELECT ? AS owner,? AS target,? AS kind) v WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE user_id=v.owner AND favouritable_id=v.target AND favouritable_type=v.kind)"
             )
         } else {
             format!("DELETE FROM {table} WHERE user_id=? AND favouritable_id=? AND favouritable_type=?")
         };
-        sqlx::query(AssertSqlSafe(sql))
+        crate::db::query(AssertSqlSafe(sql))
             .bind(actor.id())
             .bind(key.id)
             .bind(key.kind.as_str())
@@ -89,8 +90,8 @@ impl<'a> Favourites<'a> {
         if actor.is_guest() {
             return Ok(false);
         }
-        let table = self.0.prefix.table("favourites");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.0.table("favourites");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {table} WHERE user_id=? AND favouritable_id=? AND favouritable_type=?)"
         )))
         .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).fetch_one(&self.0.pool).await?)
@@ -160,8 +161,8 @@ impl<'a> Watches<'a> {
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
         let row = visible_navigable_on(repo, tx.conn(), actor, key).await?;
-        let table = repo.prefix.table("watches");
-        sqlx::query(AssertSqlSafe(format!(
+        let table = repo.table("watches");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE user_id=? AND watchable_id=? AND watchable_type=?"
         )))
         .bind(actor.id())
@@ -177,8 +178,8 @@ impl<'a> Watches<'a> {
             WatchLevel::Comments => Some(3),
         };
         if let Some(value) = value {
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {table} (user_id,watchable_id,watchable_type,level,created_at,updated_at) VALUES (?,?,?,?,NOW(),NOW())"
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (user_id,watchable_id,watchable_type,level,created_at,updated_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).bind(value).execute(tx.conn()).await?;
         }
@@ -188,8 +189,8 @@ impl<'a> Watches<'a> {
 
     /// Returns a member's direct watch level for an already-visible entity.
     pub async fn level(&self, actor: &UserContext, key: EntityKey) -> DomainResult<WatchLevel> {
-        let table = self.0.prefix.table("watches");
-        let value: Option<u8> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.0.table("watches");
+        let value: Option<u8> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT level FROM {table} WHERE user_id=? AND watchable_id=? AND watchable_type=? ORDER BY id DESC LIMIT 1"
         )))
         .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).fetch_optional(&self.0.pool).await?;

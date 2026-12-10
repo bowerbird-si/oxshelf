@@ -1,5 +1,8 @@
 //! User administration and membership invariants.
 
+use crate::db::DbTx;
+
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityType},
@@ -13,7 +16,7 @@ use crate::{
     settings::SettingsRepo,
 };
 use rand::distr::{Alphanumeric, SampleString};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 use std::collections::BTreeSet;
 
 pub(crate) const USER_COLUMNS: &str = "id,name,email,slug,external_auth_id,system_name,email_confirmed";
@@ -114,8 +117,8 @@ impl Repository {
         descending: bool,
     ) -> DomainResult<Vec<User>> {
         actor.require(Permission::UsersManage)?;
-        let users = self.prefix.table("users");
-        let activities = self.prefix.table("activities");
+        let users = self.table("users");
+        let activities = self.table("activities");
         let sort = match field {
             "email" => "email",
             "created_at" => "created_at",
@@ -131,7 +134,7 @@ impl Repository {
         } else {
             String::new()
         };
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS}{projection} FROM {users} u ORDER BY {sort} {direction},id"
         )))
         .fetch_all(&self.pool)
@@ -280,8 +283,7 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<(User, Option<String>)> = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             let id = self
                 .insert_user(&mut tx, input, &hash, input.password.is_some())
                 .await?;
@@ -336,18 +338,17 @@ impl Repository {
 
     pub(crate) async fn insert_user(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         input: &UserInput<'_>,
         hash: &str,
         confirmed: bool,
     ) -> DomainResult<u32> {
         validate(input.name, input.email)?;
-        let users = self.prefix.table("users");
+        let users = self.table("users");
         let slug = SlugGenerator(self).user_slug(db, input.name, None).await?;
-        let result = sqlx::query(AssertSqlSafe(format!("INSERT INTO {users} (name,email,slug,password,email_confirmed,external_auth_id,created_at,updated_at) VALUES (?,?,?,?,?,?,NOW(),NOW())")))
-            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(confirmed).bind("").execute(&mut *db).await?;
-        let id = u32::try_from(result.last_insert_id())
-            .map_err(|_| DomainError::Invalid("user ID out of range"))?;
+        let result = crate::db::query(AssertSqlSafe(format!("INSERT INTO {users} (name,email,slug,password,email_confirmed,external_auth_id,created_at,updated_at) VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")))
+            .bind(input.name.trim()).bind(input.email.trim()).bind(slug).bind(hash).bind(confirmed).bind("").insert_id(&mut *db).await?;
+        let id = u32::try_from(result).map_err(|_| DomainError::Invalid("user ID out of range"))?;
         self.sync_user_roles(db, id, input.role_ids).await?;
         Ok(id)
     }
@@ -434,11 +435,10 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<Option<u32>> = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             let user = self.lock_account(&mut tx, id).await?;
             self.guard_admin(&mut tx, id, roles, actor).await?;
-            let users = self.prefix.table("users");
+            let users = self.table("users");
             let name = input.name.unwrap_or(&user.name).trim();
             let email = input.email.unwrap_or(&user.email).trim();
             validate(name, email)?;
@@ -447,19 +447,19 @@ impl Repository {
             } else {
                 user.slug
             };
-            sqlx::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),remember_token=IF(?,NULL,remember_token),updated_at=NOW() WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("UPDATE {users} SET name=?,email=?,slug=?,password=COALESCE(?,password),remember_token=CASE WHEN ? THEN NULL ELSE remember_token END,updated_at=CURRENT_TIMESTAMP WHERE id=?")))
                 .bind(name).bind(email).bind(slug).bind(hash).bind(input.password.is_some()).bind(id).execute(&mut *tx).await?;
             let email_changed = user.email != email;
             if email_changed || input.password.is_some() {
-                let resets = self.prefix.table("password_resets");
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
+                let resets = self.table("password_resets");
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE LOWER(email)=LOWER(?)")))
                     .bind(&user.email)
                     .execute(&mut *tx)
                     .await?;
             }
             if email_changed {
-                let confirmations = self.prefix.table("email_confirmations");
-                sqlx::query(AssertSqlSafe(format!(
+                let confirmations = self.table("email_confirmations");
+                crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {confirmations} WHERE user_id=?"
                 )))
                 .bind(id)
@@ -522,22 +522,21 @@ impl Repository {
     /// Returns all users whose `external_auth_id` matches `external_auth_id` byte-for-byte.
     ///
     /// MariaDB's `utf8mb4_bin` uses PAD SPACE semantics (`'alice' = 'alice '`), so this query
-    /// checks `OCTET_LENGTH` in SQL AND re-filters exact bytes in Rust.
+    /// uses the exact database collation and rechecks the bytes in Rust.
     pub(crate) async fn find_exact_external_auth_id_rows_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         external_auth_id: &str,
         for_update: bool,
     ) -> DomainResult<Vec<User>> {
-        let users = self.prefix.table("users");
+        let users = self.table("users");
+        let collation = db.kind().exact_collation();
         let lock_clause = if for_update { " FOR UPDATE" } else { "" };
-        let rows: Vec<User> = sqlx::query_as(AssertSqlSafe(format!(
+        let rows: Vec<User> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM {users} \
-             WHERE external_auth_id COLLATE utf8mb4_bin = ? \
-             AND OCTET_LENGTH(external_auth_id) = OCTET_LENGTH(?) \
+             WHERE external_auth_id COLLATE {collation} = ? \
              ORDER BY id{lock_clause}"
         )))
-        .bind(external_auth_id)
         .bind(external_auth_id)
         .fetch_all(&mut *db)
         .await?;
@@ -552,7 +551,7 @@ impl Repository {
     /// Caller MUST hold `self.lock_domain(db)` in the active transaction.
     pub(crate) async fn ensure_external_auth_id_unique_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         external_auth_id: &str,
         exclude_user_id: Option<u32>,
     ) -> DomainResult<()> {
@@ -571,7 +570,7 @@ impl Repository {
 
     async fn save_user_metadata(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u32,
         external_auth_id: Option<&str>,
         language: Option<&str>,
@@ -579,8 +578,8 @@ impl Repository {
         if let Some(external_auth_id) = external_auth_id {
             self.ensure_external_auth_id_unique_on(db, external_auth_id, Some(id))
                 .await?;
-            let table = self.prefix.table("users");
-            sqlx::query(AssertSqlSafe(format!(
+            let table = self.table("users");
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {table} SET external_auth_id=? WHERE id=?"
             )))
             .bind(external_auth_id)
@@ -658,20 +657,19 @@ impl Repository {
                 ));
             }
         };
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
-        let roles = self.prefix.table("roles");
-        let pivot = self.prefix.table("role_user");
-        let users = self.prefix.table("users");
-        let admin: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+        let mut tx = self.begin_domain().await?;
+        let roles = self.table("roles");
+        let pivot = self.table("role_user");
+        let users = self.table("users");
+        let admin: u32 = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {roles} WHERE system_name='admin' FOR UPDATE"
         )))
         .fetch_one(&mut *tx)
         .await?;
         let mut seed = None;
         if initial {
-            let accounts: Vec<(u32, String, u64)> = sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT u.id,u.email,CAST(u.password='!' AS UNSIGNED) FROM {users} u
+            let accounts: Vec<(u32, String, u64)> = crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT u.id,u.email,(u.password='!') FROM {users} u
                 JOIN {pivot} p ON p.user_id=u.id WHERE p.role_id=? FOR UPDATE"
             )))
             .bind(admin)
@@ -698,19 +696,19 @@ impl Repository {
             let slug = SlugGenerator(self)
                 .user_slug(&mut tx, name.trim(), Some(id))
                 .await?;
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {users} SET name=?,email=?,slug=?,password=?,email_confirmed=1,remember_token=NULL,updated_at=NOW() WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {users} SET name=?,email=?,slug=?,password=?,email_confirmed=TRUE,remember_token=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
             ))).bind(name.trim()).bind(email.trim()).bind(slug).bind(&hash).bind(id).execute(&mut *tx).await?;
-            let resets = self.prefix.table("password_resets");
-            sqlx::query(AssertSqlSafe(format!(
+            let resets = self.table("password_resets");
+            crate::db::query(AssertSqlSafe(format!(
                 "DELETE FROM {resets} WHERE email IN (?,?)"
             )))
             .bind(old_email)
             .bind(email.trim())
             .execute(&mut *tx)
             .await?;
-            let confirms = self.prefix.table("email_confirmations");
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {confirms} WHERE user_id=?")))
+            let confirms = self.table("email_confirmations");
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {confirms} WHERE user_id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -791,13 +789,12 @@ impl Repository {
         if !self_delete {
             actor.require(Permission::UsersManage)?;
         }
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let user = if non_admin_only {
-            let users = self.prefix.table("users");
-            let roles = self.prefix.table("roles");
-            let pivot = self.prefix.table("role_user");
-            let eligible: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            let users = self.table("users");
+            let roles = self.table("roles");
+            let pivot = self.table("role_user");
+            let eligible: bool = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {users} u WHERE u.id=? AND u.system_name IS NULL
                  AND NOT EXISTS(SELECT 1 FROM {pivot} p JOIN {roles} r ON r.id=p.role_id
                    WHERE p.user_id=u.id AND r.system_name='admin'))"
@@ -819,8 +816,8 @@ impl Repository {
                     "cannot transfer ownership to the deleted user",
                 ));
             }
-            let users = self.prefix.table("users");
-            sqlx::query_scalar::<_, u32>(AssertSqlSafe(format!(
+            let users = self.table("users");
+            crate::db::query_scalar::<u32>(AssertSqlSafe(format!(
                 "SELECT id FROM {users} WHERE id=? FOR UPDATE"
             )))
             .bind(owner)
@@ -839,25 +836,25 @@ impl Repository {
             "views",
             "sessions",
         ] {
-            let table = self.prefix.table(table);
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+            let table = self.table(table);
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
         }
-        let mentions = self.prefix.table("mention_history");
-        sqlx::query(AssertSqlSafe(format!(
+        let mentions = self.table("mention_history");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {mentions} WHERE from_user_id=? OR to_user_id=?"
         )))
         .bind(id)
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        let resets = self.prefix.table("password_resets");
-        let settings = self.prefix.table("settings");
-        let users = self.prefix.table("users");
-        let entities = self.prefix.table("entities");
-        let affected_entities: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+        let resets = self.table("password_resets");
+        let settings = self.table("settings");
+        let users = self.table("users");
+        let entities = self.table("entities");
+        let affected_entities: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {entities} WHERE deleted_at IS NULL AND (owned_by=? OR created_by=? OR updated_by=?) ORDER BY id, type FOR UPDATE"
         )))
         .bind(id)
@@ -874,9 +871,9 @@ impl Repository {
             ("imports", &["created_by"]),
             ("page_revisions", &["created_by"]),
         ] {
-            let table = self.prefix.table(table);
+            let table = self.table(table);
             for col in cols {
-                sqlx::query(AssertSqlSafe(format!(
+                crate::db::query(AssertSqlSafe(format!(
                     "UPDATE {table} SET {col}=NULL WHERE {col}=?"
                 )))
                 .bind(id)
@@ -884,17 +881,19 @@ impl Repository {
                 .await?;
             }
         }
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
-            .bind(user.email)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {resets} WHERE LOWER(email)=LOWER(?)"
+        )))
+        .bind(user.email)
+        .execute(&mut *tx)
+        .await?;
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {settings} WHERE setting_key LIKE ?"
         )))
         .bind(format!("user:{id}:%"))
         .execute(&mut *tx)
         .await?;
-        let result = sqlx::query(AssertSqlSafe(format!(
+        let result = crate::db::query(AssertSqlSafe(format!(
             "UPDATE {entities} SET owned_by=? WHERE owned_by=?"
         )))
         .bind(new_owner)
@@ -902,7 +901,7 @@ impl Repository {
         .execute(&mut *tx)
         .await?;
         let snapshot = crate::webhooks::user_snapshot(self, &mut tx, id).await?;
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {users} WHERE id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {users} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -933,8 +932,7 @@ impl Repository {
     /// Callers using file sessions must also invalidate the target user's other file sessions.
     pub async fn reset_user_mfa(&self, actor: &UserContext, id: u32) -> DomainResult<User> {
         actor.require(Permission::UsersManage)?;
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let user = self.lock_account(&mut tx, id).await?;
         self.guard_admin(&mut tx, id, None, actor).await?;
         let epoch = self.security_epoch_on(&mut tx, id).await?;
@@ -944,13 +942,13 @@ impl Repository {
         crate::settings::SettingsRepo::new(self)
             .set_on(&mut tx, &security_epoch_key(id), &serde_json::json!(epoch))
             .await?;
-        let mfa_values = self.prefix.table("mfa_values");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {mfa_values} WHERE user_id=?")))
+        let mfa_values = self.table("mfa_values");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {mfa_values} WHERE user_id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        let sessions = self.prefix.table("sessions");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {sessions} WHERE user_id=?")))
+        let sessions = self.table("sessions");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {sessions} WHERE user_id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -972,13 +970,13 @@ impl Repository {
     }
 
     // Callers hold the account row lock for the lifetime of the transaction.
-    pub(crate) async fn security_epoch_on(&self, db: &mut MySqlConnection, id: u32) -> sqlx::Result<u64> {
-        let settings = self.prefix.table("settings");
-        let value: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+    pub(crate) async fn security_epoch_on(&self, db: &mut DbConn, id: u32) -> sqlx::Result<u64> {
+        let settings = self.table("settings");
+        let value: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT value FROM {settings} WHERE setting_key=? FOR UPDATE"
         )))
         .bind(security_epoch_key(id))
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?;
         value.map_or(Ok(0), |value| {
             value
@@ -987,13 +985,13 @@ impl Repository {
         })
     }
 
-    pub(crate) async fn lock_account(&self, db: &mut MySqlConnection, id: u32) -> DomainResult<User> {
-        let users = self.prefix.table("users");
-        let user: User = sqlx::query_as(AssertSqlSafe(format!(
+    pub(crate) async fn lock_account(&self, db: &mut DbConn, id: u32) -> DomainResult<User> {
+        let users = self.table("users");
+        let user: User = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM {users} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or(DomainError::NotFound)?;
         if user.system_name.is_some() {
@@ -1002,14 +1000,14 @@ impl Repository {
         Ok(user)
     }
 
-    async fn sync_user_roles(&self, db: &mut MySqlConnection, user: u32, roles: &[u32]) -> DomainResult<()> {
-        let pivot = self.prefix.table("role_user");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE user_id=?")))
+    async fn sync_user_roles(&self, db: &mut DbConn, user: u32, roles: &[u32]) -> DomainResult<()> {
+        let pivot = self.table("role_user");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {pivot} WHERE user_id=?")))
             .bind(user)
             .execute(&mut *db)
             .await?;
         for role in roles.iter().copied().collect::<BTreeSet<_>>() {
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {pivot} (user_id,role_id) VALUES (?,?)"
             )))
             .bind(user)
@@ -1024,8 +1022,8 @@ impl Repository {
         if actor.is_admin() {
             return Ok(());
         }
-        let table = self.prefix.table("roles");
-        let admin: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.table("roles");
+        let admin: u32 = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE system_name=?"
         )))
         .bind("admin")
@@ -1042,24 +1040,24 @@ impl Repository {
 
     pub(crate) async fn guard_admin(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u32,
         new_roles: Option<&[u32]>,
         actor: &UserContext,
     ) -> DomainResult<()> {
-        let roles = self.prefix.table("roles");
-        let pivot = self.prefix.table("role_user");
-        let admin: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+        let roles = self.table("roles");
+        let pivot = self.table("role_user");
+        let admin: u32 = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {roles} WHERE system_name=? FOR UPDATE"
         )))
         .bind("admin")
         .fetch_one(&mut *db)
         .await?;
-        let ids: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let ids: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT user_id FROM {pivot} WHERE role_id=? FOR UPDATE"
         )))
         .bind(admin)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
         if ids.contains(&id) && !actor.is_admin() {
             return Err(DomainError::Forbidden);
@@ -1081,9 +1079,9 @@ impl Repository {
     /// # }
     /// ```
     pub async fn user_by_slug(&self, slug: &str) -> DomainResult<Option<User>> {
-        let users = self.prefix.table("users");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {USER_COLUMNS} FROM {users} WHERE slug=? AND (system_name IS NULL OR system_name='')"
+        let users = self.table("users");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM {users} WHERE LOWER(slug)=LOWER(?) AND (system_name IS NULL OR system_name='')"
         )))
         .bind(slug)
         .fetch_optional(&self.pool)
@@ -1142,8 +1140,7 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<Option<u32>> = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             let user = self.lock_account(&mut tx, actor.id()).await?;
             let email = email
                 .filter(|_| actor.has(Permission::UsersManage))
@@ -1157,9 +1154,9 @@ impl Repository {
             } else {
                 user.slug
             };
-            let users = self.prefix.table("users");
-            let taken: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {users} WHERE email=? AND id<>?)"
+            let users = self.table("users");
+            let taken: bool = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {users} WHERE LOWER(email)=LOWER(?) AND id<>?)"
             )))
             .bind(email)
             .bind(user.id)
@@ -1168,8 +1165,8 @@ impl Repository {
             if taken {
                 return Err(DomainError::Invalid("email address already in use"));
             }
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {users} SET name=?,slug=?,email=?,updated_at=NOW() WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {users} SET name=?,slug=?,email=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
             )))
             .bind(name.trim())
             .bind(slug)
@@ -1178,13 +1175,15 @@ impl Repository {
             .execute(&mut *tx)
             .await?;
             if email != user.email {
-                let resets = self.prefix.table("password_resets");
-                let confirmations = self.prefix.table("email_confirmations");
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {resets} WHERE email=?")))
-                    .bind(&user.email)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(AssertSqlSafe(format!(
+                let resets = self.table("password_resets");
+                let confirmations = self.table("email_confirmations");
+                crate::db::query(AssertSqlSafe(format!(
+                    "DELETE FROM {resets} WHERE LOWER(email)=LOWER(?)"
+                )))
+                .bind(&user.email)
+                .execute(&mut *tx)
+                .await?;
+                crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {confirmations} WHERE user_id=?"
                 )))
                 .bind(user.id)
@@ -1268,8 +1267,8 @@ impl Repository {
         {
             return Err(DomainError::Forbidden);
         }
-        let users = self.prefix.table("users");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let users = self.table("users");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM {users} WHERE LOCATE(?,name)>0 ORDER BY name,id LIMIT 20"
         )))
         .bind(search)
@@ -1280,7 +1279,7 @@ impl Repository {
 
 /// Uncommitted administrator provisioning transaction ready for commit or rollback.
 pub struct PreparedAdminProvision {
-    tx: Option<sqlx::Transaction<'static, sqlx::MySql>>,
+    tx: Option<DbTx>,
     user_id: Option<u32>,
 }
 

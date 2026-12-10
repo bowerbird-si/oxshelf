@@ -1,6 +1,6 @@
 use sqlx::{AssertSqlSafe, Row, SqlSafeStr};
 
-use super::{DbConn, DbKind, DbTx};
+use super::{DbConn, DbKind, pool::Session};
 
 /// One typed SQL bind. Use the native SQLx handles for driver-specific types.
 ///
@@ -218,7 +218,10 @@ macro_rules! query {
                 DbValue::Text(value) => query.bind(value),
                 DbValue::Bytes(value) => query.bind(value),
                 DbValue::Bool(value) => query.bind(value),
-                DbValue::Timestamp(value) => query.bind(value),
+                DbValue::Timestamp(value) if $kind == DbKind::Sqlite => {
+                    query.bind(super::portable::sqlite_timestamp(value)?)
+                }
+                DbValue::Timestamp(value) => query.bind(value.to_offset(time::UtcOffset::UTC)),
                 DbValue::OptionalText(value) => query.bind(value),
                 DbValue::Json(value) => query.bind(sqlx::types::Json(value)),
             };
@@ -244,12 +247,10 @@ macro_rules! executor {
             /// ```
             pub async fn execute(&mut self, sql: Sql<'_>) -> sqlx::Result<u64> {
                 let kind = self.kind();
-                match self {
-                    Self::MySql(db) | Self::MariaDb(db) => {
-                        query!(sql, kind, db, execute).map(|r| r.rows_affected())
-                    }
-                    Self::Postgres(db) => query!(sql, kind, db, execute).map(|r| r.rows_affected()),
-                    Self::Sqlite(db) => query!(sql, kind, db, execute).map(|r| r.rows_affected()),
+                match &mut self.session {
+                    Session::MySql(db) => query!(sql, kind, db, execute).map(|r| r.rows_affected()),
+                    Session::Postgres(db) => query!(sql, kind, db, execute).map(|r| r.rows_affected()),
+                    Session::Sqlite(db) => query!(sql, kind, db, execute).map(|r| r.rows_affected()),
                 }
             }
 
@@ -267,14 +268,14 @@ macro_rules! executor {
             /// ```
             pub async fn fetch_optional(&mut self, sql: Sql<'_>) -> sqlx::Result<Option<DbRow>> {
                 let kind = self.kind();
-                match self {
-                    Self::MySql(db) | Self::MariaDb(db) => {
-                        query!(sql, kind, db, fetch_optional).map(|r| r.map(DbRow::MySql))
-                    }
-                    Self::Postgres(db) => {
+                match &mut self.session {
+                    Session::MySql(db) => query!(sql, kind, db, fetch_optional).map(|r| r.map(DbRow::MySql)),
+                    Session::Postgres(db) => {
                         query!(sql, kind, db, fetch_optional).map(|r| r.map(DbRow::Postgres))
                     }
-                    Self::Sqlite(db) => query!(sql, kind, db, fetch_optional).map(|r| r.map(DbRow::Sqlite)),
+                    Session::Sqlite(db) => {
+                        query!(sql, kind, db, fetch_optional).map(|r| r.map(DbRow::Sqlite))
+                    }
                 }
             }
 
@@ -292,14 +293,14 @@ macro_rules! executor {
             /// ```
             pub async fn fetch_all(&mut self, sql: Sql<'_>) -> sqlx::Result<Vec<DbRow>> {
                 let kind = self.kind();
-                match self {
-                    Self::MySql(db) | Self::MariaDb(db) => {
+                match &mut self.session {
+                    Session::MySql(db) => {
                         query!(sql, kind, db, fetch_all).map(|r| r.into_iter().map(DbRow::MySql).collect())
                     }
-                    Self::Postgres(db) => {
+                    Session::Postgres(db) => {
                         query!(sql, kind, db, fetch_all).map(|r| r.into_iter().map(DbRow::Postgres).collect())
                     }
-                    Self::Sqlite(db) => {
+                    Session::Sqlite(db) => {
                         query!(sql, kind, db, fetch_all).map(|r| r.into_iter().map(DbRow::Sqlite).collect())
                     }
                 }
@@ -309,9 +310,8 @@ macro_rules! executor {
 }
 
 executor!(DbConn);
-executor!(DbTx);
 
-fn postgres_placeholders(sql: &str) -> String {
+pub(super) fn postgres_placeholders(sql: &str) -> String {
     use std::fmt::Write as _;
 
     let bytes = sql.as_bytes();

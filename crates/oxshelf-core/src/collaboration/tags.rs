@@ -1,4 +1,5 @@
 use super::{like, visible_on};
+use crate::db::QueryBuilder;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -7,7 +8,7 @@ use crate::{
     repository::Repository,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use std::collections::HashMap;
 
 /// A name/value label on a wiki entity.
@@ -25,6 +26,7 @@ pub struct Tag {
     #[serde(default)]
     pub value: String,
 }
+crate::db::row_projection!(Tag { name, value });
 
 /// A label group with visibility-filtered usage counts.
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -38,6 +40,12 @@ pub struct TagGroup {
     /// Total number of matching labels.
     pub usages: u64,
 }
+crate::db::row_projection!(TagGroup {
+    name,
+    value,
+    values,
+    usages,
+});
 
 /// A label group with per-entity-type counts matching BookStack's `/tags` listing.
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -59,6 +67,16 @@ pub struct TagGroupCounts {
     /// Matching shelf assignments.
     pub shelf_count: u64,
 }
+crate::db::row_projection!(TagGroupCounts {
+    name,
+    value,
+    values,
+    usages,
+    page_count,
+    chapter_count,
+    book_count,
+    shelf_count,
+});
 
 /// Reads and replaces labels using the shared entity namespace.
 pub struct TagRepo<'a>(&'a Repository);
@@ -87,10 +105,10 @@ impl<'a> TagRepo<'a> {
 
     /// Returns the ordered labels for an entity the reader can see, including their own drafts.
     pub async fn for_entity(&self, actor: &UserContext, key: EntityKey) -> DomainResult<Vec<Tag>> {
-        let table = self.0.prefix.table("tags");
-        let entities = self.0.prefix.table("entities");
-        let pages = self.0.prefix.table("entity_page_data");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let table = self.0.table("tags");
+        let entities = self.0.table("entities");
+        let pages = self.0.table("entity_page_data");
+        let mut q = QueryBuilder::new(format!(
             "SELECT r.name,r.value FROM {table} r JOIN {entities} e ON e.id=r.entity_id AND e.type=r.entity_type LEFT JOIN {pages} p ON p.page_id=e.id AND e.type='page' WHERE e.deleted_at IS NULL AND e.id="
         ));
         q.push_bind(key.id)
@@ -99,7 +117,7 @@ impl<'a> TagRepo<'a> {
         let access = PermissionApplicator::new(self.0, actor);
         access.restrict_entity_sql(&mut q);
         access.restrict_drafts_sql(&mut q);
-        q.push(" ORDER BY r.`order`,r.id");
+        q.push(" ORDER BY r.\"order\",r.id");
         Ok(q.build_query_as().fetch_all(&self.0.pool).await?)
     }
 
@@ -130,10 +148,10 @@ impl<'a> TagRepo<'a> {
         if unique_ids.is_empty() {
             return Ok(out);
         }
-        let table = self.0.prefix.table("tags");
+        let table = self.0.table("tags");
         let perms = PermissionApplicator::new(self.0, actor);
         for chunk in unique_ids.chunks(500) {
-            let mut q = QueryBuilder::<MySql>::new(format!(
+            let mut q = QueryBuilder::new(format!(
                 "SELECT r.entity_id,r.name,r.value FROM {table} r WHERE r.entity_type="
             ));
             q.push_bind(kind.as_str()).push(" AND r.entity_id IN (");
@@ -143,7 +161,7 @@ impl<'a> TagRepo<'a> {
             }
             sep.push_unseparated(")");
             perms.restrict_navigable_entity_relation_sql(&mut q);
-            q.push(" ORDER BY r.entity_id ASC,r.`order` ASC,r.id ASC");
+            q.push(" ORDER BY r.entity_id ASC,r.\"order\" ASC,r.id ASC");
             let rows: Vec<(u64, String, String)> = q.build_query_as().fetch_all(&self.0.pool).await?;
             for (entity_id, name, value) in rows {
                 out.entry(entity_id).or_default().push(Tag { name, value });
@@ -162,22 +180,22 @@ impl<'a> TagRepo<'a> {
         descending: bool,
         offset: u64,
     ) -> DomainResult<Vec<TagGroup>> {
-        let table = self.0.prefix.table("tags");
+        let table = self.0.table("tags");
         let by_value = !name.is_empty() || !search.is_empty();
         let value = if by_value { "r.value" } else { "NULL" };
-        let mut q = QueryBuilder::<MySql>::new(format!(
-            "SELECT r.name,{value} AS value,CAST(COUNT(DISTINCT r.value) AS UNSIGNED) AS `values`,CAST(COUNT(*) AS UNSIGNED) AS usages FROM {table} r WHERE TRUE"
+        let mut q = QueryBuilder::new(format!(
+            "SELECT r.name,{value} AS value,COUNT(DISTINCT r.value) AS \"values\",COUNT(*) AS usages FROM {table} r WHERE TRUE"
         ));
         if !name.is_empty() {
             q.push(" AND r.name=").push_bind(name);
         }
         if !search.is_empty() {
             let pattern = format!("%{}%", like(search));
-            q.push(" AND (r.name LIKE ")
+            q.push(" AND (LOWER(r.name) LIKE LOWER(")
                 .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR r.value LIKE ")
+                .push(") ESCAPE '!' OR LOWER(r.value) LIKE LOWER(")
                 .push_bind(pattern)
-                .push(" ESCAPE '!')");
+                .push(") ESCAPE '!')");
         }
         PermissionApplicator::new(self.0, actor).restrict_entity_relation_sql(&mut q);
         q.push(if by_value {
@@ -248,17 +266,17 @@ impl<'a> TagRepo<'a> {
         offset: u64,
         require_parent_book: bool,
     ) -> DomainResult<Vec<TagGroupCounts>> {
-        let table = self.0.prefix.table("tags");
+        let table = self.0.table("tags");
         let by_value = !name.is_empty() || !search.is_empty();
         let value = if by_value { "r.value" } else { "NULL" };
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let mut q = QueryBuilder::new(format!(
             "SELECT r.name,{value} AS value,\
-             CAST(COUNT(DISTINCT r.value) AS UNSIGNED) AS `values`,\
-             CAST(COUNT(*) AS UNSIGNED) AS usages,\
-             CAST(SUM(IF(r.entity_type='page',1,0)) AS UNSIGNED) AS page_count,\
-             CAST(SUM(IF(r.entity_type='chapter',1,0)) AS UNSIGNED) AS chapter_count,\
-             CAST(SUM(IF(r.entity_type='book',1,0)) AS UNSIGNED) AS book_count,\
-             CAST(SUM(IF(r.entity_type='bookshelf',1,0)) AS UNSIGNED) AS shelf_count \
+             COUNT(DISTINCT r.value) AS \"values\",\
+             COUNT(*) AS usages,\
+             COUNT(CASE WHEN r.entity_type='page' THEN 1 END) AS page_count,\
+             COUNT(CASE WHEN r.entity_type='chapter' THEN 1 END) AS chapter_count,\
+             COUNT(CASE WHEN r.entity_type='book' THEN 1 END) AS book_count,\
+             COUNT(CASE WHEN r.entity_type='bookshelf' THEN 1 END) AS shelf_count \
              FROM {table} r WHERE TRUE"
         ));
         if !name.is_empty() {
@@ -266,11 +284,11 @@ impl<'a> TagRepo<'a> {
         }
         if !search.is_empty() {
             let pattern = format!("%{}%", like(search));
-            q.push(" AND (r.name LIKE ")
+            q.push(" AND (LOWER(r.name) LIKE LOWER(")
                 .push_bind(pattern.clone())
-                .push(" ESCAPE '!' OR r.value LIKE ")
+                .push(") ESCAPE '!' OR LOWER(r.value) LIKE LOWER(")
                 .push_bind(pattern)
-                .push(" ESCAPE '!')");
+                .push(") ESCAPE '!')");
         }
         let perms = PermissionApplicator::new(self.0, actor);
         if require_parent_book {
@@ -305,9 +323,9 @@ impl<'a> TagRepo<'a> {
         search: &str,
         name: &str,
     ) -> DomainResult<Vec<String>> {
-        let table = self.0.prefix.table("tags");
+        let table = self.0.table("tags");
         let column = if values { "r.value" } else { "r.name" };
-        let mut q = QueryBuilder::<MySql>::new(format!("SELECT {column} FROM {table} r WHERE TRUE"));
+        let mut q = QueryBuilder::new(format!("SELECT {column} FROM {table} r WHERE TRUE"));
         if values {
             q.push(" AND r.value<>''");
             if !name.is_empty() {
@@ -315,9 +333,9 @@ impl<'a> TagRepo<'a> {
             }
         }
         if !search.is_empty() {
-            q.push(format!(" AND {column} LIKE "))
+            q.push(format!(" AND LOWER({column}) LIKE LOWER("))
                 .push_bind(format!("{}%", like(search)))
-                .push(" ESCAPE '!'");
+                .push(") ESCAPE '!'");
         }
         PermissionApplicator::new(self.0, actor).restrict_entity_relation_sql(&mut q);
         q.push(format!(" GROUP BY {column} ORDER BY "));
@@ -333,7 +351,7 @@ impl<'a> TagRepo<'a> {
 // Entity writers already holding the domain lock may write in their own transaction.
 pub(crate) async fn write_tags(
     repo: &Repository,
-    db: &mut sqlx::MySqlConnection,
+    db: &mut crate::db::DbConn,
     key: EntityKey,
     tags: &[Tag],
 ) -> DomainResult<()> {
@@ -348,8 +366,8 @@ pub(crate) async fn write_tags(
     {
         return Err(DomainError::Invalid("tag name or value is too long"));
     }
-    let table = repo.prefix.table("tags");
-    sqlx::query(AssertSqlSafe(format!(
+    let table = repo.table("tags");
+    crate::db::query(AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE entity_id=? AND entity_type=?"
     )))
     .bind(key.id)
@@ -357,8 +375,8 @@ pub(crate) async fn write_tags(
     .execute(&mut *db)
     .await?;
     for (i, chunk) in tags.chunks(500).enumerate() {
-        let mut q = QueryBuilder::<MySql>::new(format!(
-            "INSERT INTO {table} (entity_id,entity_type,name,value,`order`,created_at,updated_at) "
+        let mut q = QueryBuilder::new(format!(
+            "INSERT INTO {table} (entity_id,entity_type,name,value,\"order\",created_at,updated_at) "
         ));
         q.push_values(chunk.iter().enumerate(), |mut row, (j, (name, value))| {
             row.push_bind(key.id)
@@ -366,8 +384,8 @@ pub(crate) async fn write_tags(
                 .push_bind(*name)
                 .push_bind(*value)
                 .push_bind((i * 500 + j) as u64)
-                .push("NOW()")
-                .push("NOW()");
+                .push("CURRENT_TIMESTAMP")
+                .push("CURRENT_TIMESTAMP");
         });
         q.build().execute(&mut *db).await?;
     }
@@ -377,7 +395,7 @@ pub(crate) async fn write_tags(
 impl Repository {
     pub(crate) async fn save_entity_tags(
         &self,
-        db: &mut sqlx::MySqlConnection,
+        db: &mut crate::db::DbConn,
         key: EntityKey,
         tags: Option<&[Tag]>,
     ) -> DomainResult<()> {

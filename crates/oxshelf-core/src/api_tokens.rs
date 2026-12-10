@@ -1,5 +1,6 @@
 //! Permission-checked API token management and BookStack authorization header verification.
 
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityType},
@@ -9,7 +10,7 @@ use crate::{
 };
 use jiff::{Span, Timestamp, civil, tz::TimeZone};
 use rand::distr::{Alphanumeric, SampleString};
-use sqlx::{AssertSqlSafe, FromRow, MySqlConnection, mysql::MySqlQueryResult};
+use sqlx::{AssertSqlSafe, FromRow};
 use time::{Date, Month, OffsetDateTime};
 
 pub(crate) const TOKEN_COLUMNS: &str = "id,name,token_id,user_id,expires_at,created_at,updated_at";
@@ -35,6 +36,15 @@ pub struct ApiToken {
     /// When the token metadata was last changed.
     pub updated_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(ApiToken {
+    id,
+    name,
+    token_id,
+    user_id,
+    expires_at,
+    created_at,
+    updated_at,
+});
 
 /// Newly issued token and its one-time plaintext secret. Not printable.
 pub struct CreatedApiToken {
@@ -153,8 +163,7 @@ impl<'a> ApiTokenRepo<'a> {
 
         let secret = random_token();
         let hash = self.0.hash_in_background(&secret).await?;
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let target = self.authorize(&mut tx, actor, user_id, true).await?;
         let mut inserted = None;
         for _ in 0..8 {
@@ -164,11 +173,12 @@ impl<'a> ApiTokenRepo<'a> {
                 .await
             {
                 Ok(result) => {
-                    let id = u32::try_from(result.last_insert_id())
-                        .map_err(|_| DomainError::Invalid("Invalid API token ID"))?;
+                    let id =
+                        u32::try_from(result).map_err(|_| DomainError::Invalid("Invalid API token ID"))?;
                     inserted = Some(id);
                     break;
                 }
+                Err(sqlx::Error::RowNotFound) => {}
                 Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {}
                 Err(error) => return Err(error.into()),
             }
@@ -192,28 +202,32 @@ impl<'a> ApiTokenRepo<'a> {
 
     async fn insert(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         user_id: u32,
         name: &str,
         expires_at: Date,
         token_id: &str,
         hash: &str,
-    ) -> sqlx::Result<MySqlQueryResult> {
-        let table = self.0.prefix.table("api_tokens");
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (name,token_id,secret,user_id,expires_at,created_at,updated_at) VALUES (?,?,?,?,?,NOW(),NOW())"
+    ) -> sqlx::Result<u64> {
+        let table = self.0.table("api_tokens");
+        let conflict = if db.kind().mysql_family() {
+            ""
+        } else {
+            " ON CONFLICT (token_id) DO NOTHING"
+        };
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (name,token_id,secret,user_id,expires_at,created_at,updated_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP){conflict}"
         )))
         .bind(name).bind(token_id).bind(hash).bind(user_id).bind(expires_at)
-        .execute(db).await
+        .insert_id(&mut *db).await
     }
 
     /// Lists metadata for the authorized account, without verifiers.
     pub async fn list_for_user(&self, actor: &UserContext, user_id: u32) -> DomainResult<Vec<ApiToken>> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         self.authorize(&mut tx, actor, user_id, false).await?;
-        let table = self.0.prefix.table("api_tokens");
-        let tokens = sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.0.table("api_tokens");
+        let tokens = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {TOKEN_COLUMNS} FROM {table} WHERE user_id=? ORDER BY id"
         )))
         .bind(user_id)
@@ -225,8 +239,7 @@ impl<'a> ApiTokenRepo<'a> {
 
     /// Finds one token belonging to the authorized account.
     pub async fn find_for_user(&self, actor: &UserContext, user_id: u32, id: u32) -> DomainResult<ApiToken> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         self.authorize(&mut tx, actor, user_id, false).await?;
         let token = self.find_on(&mut tx, user_id, id).await?;
         tx.commit().await?;
@@ -242,13 +255,12 @@ impl<'a> ApiTokenRepo<'a> {
         name: &str,
         expires_at: Option<&str>,
     ) -> DomainResult<ApiToken> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let target = self.authorize(&mut tx, actor, user_id, false).await?;
         let (name, expires_at) = self.token_input(&mut tx, name, expires_at).await?;
-        let table = self.0.prefix.table("api_tokens");
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,expires_at=?,updated_at=NOW() WHERE id=? AND user_id=?"
+        let table = self.0.table("api_tokens");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=?,expires_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?"
         )))
         .bind(name)
         .bind(expires_at)
@@ -274,12 +286,11 @@ impl<'a> ApiTokenRepo<'a> {
 
     /// Revokes an authorized token immediately.
     pub async fn delete(&self, actor: &UserContext, user_id: u32, id: u32) -> DomainResult<()> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let target = self.authorize(&mut tx, actor, user_id, false).await?;
         let token = self.find_on(&mut tx, user_id, id).await?;
-        let table = self.0.prefix.table("api_tokens");
-        sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table("api_tokens");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE id=? AND user_id=?"
         )))
         .bind(id)
@@ -301,21 +312,21 @@ impl<'a> ApiTokenRepo<'a> {
         Ok(())
     }
 
-    async fn find_on(&self, db: &mut MySqlConnection, user_id: u32, id: u32) -> DomainResult<ApiToken> {
-        let table = self.0.prefix.table("api_tokens");
-        sqlx::query_as(AssertSqlSafe(format!(
+    async fn find_on(&self, db: &mut DbConn, user_id: u32, id: u32) -> DomainResult<ApiToken> {
+        let table = self.0.table("api_tokens");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT {TOKEN_COLUMNS} FROM {table} WHERE id=? AND user_id=?"
         )))
         .bind(id)
         .bind(user_id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or(DomainError::NotFound)
     }
 
     async fn authorize(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         user_id: u32,
         creating: bool,
@@ -337,7 +348,7 @@ impl<'a> ApiTokenRepo<'a> {
 
     async fn token_input<'n>(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         name: &'n str,
         expires_at: Option<&str>,
     ) -> DomainResult<(&'n str, Date)> {
@@ -349,13 +360,24 @@ impl<'a> ApiTokenRepo<'a> {
         // Some installations have widened this column. Check only for labels beyond
         // the pinned schema's capacity, before a non-strict DB can truncate them.
         if length > 191 {
-            let fits: Option<bool> = sqlx::query_scalar(
-                "SELECT CHARACTER_MAXIMUM_LENGTH >= ? FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='name'",
-            )
-            .bind(length as u32)
-            .bind(format!("{}api_tokens", self.0.prefix.as_str()))
-            .fetch_optional(&mut *db)
-            .await?;
+            let metadata_query = match db.kind() {
+                crate::db::DbKind::MySql | crate::db::DbKind::MariaDb => {
+                    "SELECT CHARACTER_MAXIMUM_LENGTH >= ? FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='name'"
+                }
+                crate::db::DbKind::Postgres => {
+                    "SELECT character_maximum_length >= ? FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? AND column_name='name'"
+                }
+                crate::db::DbKind::Sqlite => {
+                    return Err(DomainError::Invalid(
+                        "API token name exceeds the installed database column capacity",
+                    ));
+                }
+            };
+            let fits: Option<bool> = crate::db::query_scalar(metadata_query)
+                .bind(length as u32)
+                .bind(format!("{}api_tokens", self.0.prefix.as_str()))
+                .fetch_optional(&mut *db)
+                .await?;
             if fits != Some(true) {
                 return Err(DomainError::Invalid(
                     "API token name exceeds the installed database column capacity",
@@ -395,9 +417,10 @@ impl<'a> ApiTokenRepo<'a> {
         clock: impl FnOnce() -> Timestamp,
     ) -> Result<UserContext, ApiAuthError> {
         let (id, secret) = parse_header(header)?;
-        let table = self.0.prefix.table("api_tokens");
-        let (user_id, hash, expires_at): (u32, String, Date) = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT user_id,secret,expires_at FROM {table} WHERE token_id=?"
+        let table = self.0.table("api_tokens");
+        let collation = self.0.kind().exact_collation();
+        let (user_id, hash, expires_at): (u32, String, Date) = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT user_id,secret,expires_at FROM {table} WHERE token_id COLLATE {collation}=?"
         )))
         .bind(id)
         .fetch_optional(&self.0.pool)

@@ -71,6 +71,18 @@ pub struct Client {
     /// When a grant using this client last recorded usage.
     pub last_used_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Client {
+    id,
+    client_id,
+    registration,
+    name,
+    client_uri,
+    logo_uri,
+    redirect_uris => (json),
+    family,
+    metadata_fetched_at,
+    last_used_at,
+});
 
 /// Redirect and S256 bindings shared by pending requests and issued codes.
 #[derive(Clone, FromRow)]
@@ -85,6 +97,12 @@ pub struct Authorization {
     #[sqlx(json)]
     pub scopes: Vec<String>,
 }
+crate::db::row_projection!(Authorization {
+    redirect_uri,
+    code_challenge,
+    resource,
+    scopes => (json),
+});
 
 /// Authorization waiting for a browser decision.
 #[derive(Clone, FromRow)]
@@ -102,6 +120,13 @@ pub struct Pending {
     /// Expiration of this request.
     pub expires_at: OffsetDateTime,
 }
+crate::db::row_projection!(Pending {
+    id,
+    client_id => (rename = "mcp_oauth_client_id"),
+    state,
+    authorization => (flatten),
+    expires_at,
+});
 
 /// Server-classified client identity captured at consent time.
 ///
@@ -124,6 +149,11 @@ pub struct GrantIdentity {
     #[sqlx(try_from = "String")]
     pub client_verdict: crate::mcp::McpClientVerdict,
 }
+crate::db::row_projection!(GrantIdentity {
+    client_name,
+    client_host,
+    client_verdict => (try_from = String),
+});
 
 /// Consent and the digest of a freshly generated authorization code.
 pub struct Approval {
@@ -194,6 +224,16 @@ pub struct Grant {
     /// When the connection was revoked, if applicable.
     pub revoked_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Grant {
+    id,
+    client_id => (rename = "mcp_oauth_client_id"),
+    user_id,
+    scopes => (json),
+    family,
+    created_at,
+    last_used_at,
+    revoked_at,
+});
 
 /// The grant and client identity bound to a live access token.
 pub struct AuthenticatedMcpGrant {
@@ -237,6 +277,13 @@ pub struct Code {
     /// When the code was spent, even on validation failure.
     pub used_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Code {
+    id,
+    grant_id => (rename = "mcp_grant_id"),
+    authorization => (flatten),
+    expires_at,
+    used_at,
+});
 
 /// Client and PKCE bindings supplied during a code exchange.
 pub struct CodeProof<'a> {
@@ -290,6 +337,21 @@ pub struct Token {
     pub(super) created_at: Option<OffsetDateTime>,
     pub(super) updated_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Token {
+    id,
+    grant_id => (rename = "mcp_grant_id"),
+    code_id => (rename = "mcp_authorization_code_id"),
+    scopes => (json(nullable)),
+    access_hash,
+    refresh_hash,
+    access_expires_at,
+    refresh_expires_at,
+    replaced_by_id,
+    rotated_at,
+    revoked_at,
+    created_at,
+    updated_at,
+});
 
 /// Committed outcome of an authorization code exchange.
 #[derive(Debug, Eq, PartialEq)]

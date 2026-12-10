@@ -1,5 +1,6 @@
 //! Permission-scoped database projections for the content REST API.
 
+use crate::db::{DbRow, QueryBuilder};
 use crate::{
     DomainResult,
     auth::UserContext,
@@ -10,7 +11,6 @@ use crate::{
     repository::Repository,
 };
 use serde_json::{Map, Value, json};
-use sqlx::{MySql, QueryBuilder, Row, mysql::MySqlRow};
 use time::OffsetDateTime;
 
 /// Resource families supported by the content listing query.
@@ -108,7 +108,7 @@ const ATTACHMENTS: Fields = &[
     ("extension", "r.extension"),
     ("uploaded_to", "r.uploaded_to"),
     ("external", "r.external"),
-    ("order", "r.`order`"),
+    ("order", "r.\"order\""),
     ("created_at", "r.created_at"),
     ("updated_at", "r.updated_at"),
     ("created_by", "r.created_by"),
@@ -133,21 +133,18 @@ const COVERS: Fields = &[
     ("cover_url", "i.url"),
 ];
 
-fn select(
-    query: &mut QueryBuilder<MySql>,
-    fields: impl Iterator<Item = &'static (&'static str, &'static str)>,
-) {
+fn select(query: &mut QueryBuilder, fields: impl Iterator<Item = &'static (&'static str, &'static str)>) {
     let mut list = query.separated(",");
     for &(name, expression) in fields {
         list.push(expression)
-            .push_unseparated(" AS `")
+            .push_unseparated(" AS \"")
             .push_unseparated(name)
-            .push_unseparated("`");
+            .push_unseparated("\"");
     }
 }
 
 fn project(
-    row: &MySqlRow,
+    row: &DbRow,
     fields: impl Iterator<Item = &'static (&'static str, &'static str)>,
 ) -> sqlx::Result<Value> {
     let mut out = Map::new();
@@ -179,10 +176,10 @@ struct ContentQuery {
 
 impl ContentList {
     fn query(self, repo: &Repository) -> ContentQuery {
-        let e = repo.prefix.table("entities");
-        let p = repo.prefix.table("entity_page_data");
-        let c = repo.prefix.table("entity_container_data");
-        let i = repo.prefix.table("images");
+        let e = repo.table("entities");
+        let p = repo.table("entity_page_data");
+        let c = repo.table("entity_container_data");
+        let i = repo.table("images");
         let book = format!("JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL");
         let container = format!("FROM {e} e JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type");
         let page_join = format!("JOIN {e} e ON e.type='page' AND e.deleted_at IS NULL AND e.id=");
@@ -193,7 +190,7 @@ impl ContentList {
                 &[][..],
                 true,
                 format!(
-                    "{container} LEFT JOIN {i} i ON i.id=c.image_id AND i.type=CONCAT('cover_',e.type) AND i.uploaded_to=e.id WHERE e.deleted_at IS NULL AND e.type='{}'",
+                    "{container} LEFT JOIN {i} i ON i.id=c.image_id AND i.type=CASE e.type WHEN 'book' THEN 'cover_book' WHEN 'bookshelf' THEN 'cover_bookshelf' END AND i.uploaded_to=e.id WHERE e.deleted_at IS NULL AND e.type='{}'",
                     kind.as_str()
                 ),
             ),
@@ -210,7 +207,7 @@ impl ContentList {
                 format!("FROM {e} e {page_data} WHERE e.deleted_at IS NULL AND e.type='page'"),
             ),
             Self::Attachment => {
-                let table = repo.prefix.table("attachments");
+                let table = repo.table("attachments");
                 (
                     ATTACHMENTS,
                     &[][..],
@@ -227,13 +224,13 @@ impl ContentList {
                 ),
             ),
             Self::Comment => {
-                let table = repo.prefix.table("comments");
+                let table = repo.table("comments");
                 (
                     COMMENTS,
                     &[][..],
                     false,
                     format!(
-                        "FROM {table} r {page_join}r.commentable_id {page_data} WHERE p.draft=0 AND r.commentable_type='page'"
+                        "FROM {table} r {page_join}r.commentable_id {page_data} WHERE p.draft=FALSE AND r.commentable_type='page'"
                     ),
                 )
             }
@@ -246,7 +243,7 @@ impl ContentList {
         }
     }
 
-    fn visibility(self, access: &PermissionApplicator<'_>, query: &mut QueryBuilder<MySql>) {
+    fn visibility(self, access: &PermissionApplicator<'_>, query: &mut QueryBuilder) {
         match self {
             Self::Entity(EntityType::Shelf | EntityType::Book) => access.restrict_entity_sql(query),
             Self::Entity(EntityType::Page) => {
@@ -261,7 +258,7 @@ impl ContentList {
 }
 
 impl ContentQuery {
-    fn build(&self, count: bool) -> QueryBuilder<MySql> {
+    fn build(&self, count: bool) -> QueryBuilder {
         let mut query = QueryBuilder::new("SELECT ");
         if count {
             query.push("COUNT(*)");
@@ -278,7 +275,7 @@ impl ContentQuery {
         query
     }
 
-    fn project(&self, row: &MySqlRow) -> sqlx::Result<Value> {
+    fn project(&self, row: &DbRow) -> sqlx::Result<Value> {
         let mut item = project(row, self.fields.iter().chain(self.extra))?;
         if self.covers {
             item["cover"] = match row.try_get::<Option<u32>, _>("cover_id")? {
@@ -303,6 +300,11 @@ pub struct BookNode {
     /// Template flag for pages.
     pub template: Option<bool>,
 }
+crate::db::row_projection!(BookNode {
+    entity => (flatten),
+    draft,
+    template,
+});
 
 impl Repository {
     /// Returns visible content matching the endpoint's allowlisted SQL filters and paging.
@@ -335,10 +337,10 @@ impl Repository {
         let mut rows = source.build(false);
         for query in [&mut count, &mut rows] {
             resource.visibility(&access, query);
-            options.push_filters(query);
+            options.push_filters_for(query, self.kind());
         }
         options.push_page(&mut rows);
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
         let rows = rows.build().fetch_all(&mut *tx).await?;
         tx.commit().await?;
@@ -354,8 +356,8 @@ impl Repository {
 
     /// Returns the visible shelves containing a particular book.
     pub async fn api_book_shelves(&self, actor: &UserContext, id: u64) -> DomainResult<Vec<Entity>> {
-        let e = self.prefix.table("entities");
-        let m = self.prefix.table("bookshelves_books");
+        let e = self.table("entities");
+        let m = self.table("bookshelves_books");
         let mut q = QueryBuilder::new(format!(
             "SELECT e.* FROM {m} m JOIN {e} e ON e.id=m.bookshelf_id WHERE e.type='bookshelf' AND e.deleted_at IS NULL AND m.book_id="
         ));
@@ -369,8 +371,8 @@ impl Repository {
     ///
     /// For example, a visible chapter in a hidden book still has a parent slug.
     pub async fn api_parent_book_slug(&self, key: EntityKey) -> DomainResult<String> {
-        let e = self.prefix.table("entities");
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let e = self.table("entities");
+        crate::db::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT b.slug FROM {e} e JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
              WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL"
         )))
@@ -383,8 +385,8 @@ impl Repository {
 
     /// Returns visible book tree metadata without loading any page bodies.
     pub async fn api_book_tree(&self, actor: &UserContext, book: u64) -> DomainResult<Vec<BookNode>> {
-        let e = self.prefix.table("entities");
-        let p = self.prefix.table("entity_page_data");
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
         let mut q = QueryBuilder::new(format!(
             "SELECT e.*,p.draft,p.template FROM {e} e LEFT JOIN {p} p ON p.page_id=e.id AND e.type='page'
              JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
@@ -394,7 +396,7 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.restrict_navigation_sql(&mut q);
         access.restrict_drafts_sql(&mut q);
-        q.push(" ORDER BY IF(p.draft=1,-100,COALESCE(e.priority,0)),e.type,e.id");
+        q.push(" ORDER BY CASE WHEN p.draft THEN -100 ELSE COALESCE(e.priority,0) END,e.type,e.id");
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -416,11 +418,11 @@ impl Repository {
 
     /// Loads the public tag attributes for an already checked entity.
     pub async fn api_entity_tags(&self, actor: &UserContext, key: EntityKey) -> DomainResult<Vec<Value>> {
-        let table = self.prefix.table("tags");
-        let e = self.prefix.table("entities");
-        let p = self.prefix.table("entity_page_data");
+        let table = self.table("tags");
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
         let mut q = QueryBuilder::new(format!(
-            "SELECT r.name,r.value,r.`order` FROM {table} r JOIN {e} e ON e.id=r.entity_id AND e.type=r.entity_type LEFT JOIN {p} p ON p.page_id=e.id AND e.type='page' WHERE e.deleted_at IS NULL AND e.id="
+            "SELECT r.name,r.value,r.\"order\" FROM {table} r JOIN {e} e ON e.id=r.entity_id AND e.type=r.entity_type LEFT JOIN {p} p ON p.page_id=e.id AND e.type='page' WHERE e.deleted_at IS NULL AND e.id="
         ));
         q.push_bind(key.id)
             .push(" AND e.type=")
@@ -428,7 +430,7 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.restrict_entity_sql(&mut q);
         access.restrict_drafts_sql(&mut q);
-        q.push(" ORDER BY r.`order`,r.id");
+        q.push(" ORDER BY r.\"order\",r.id");
         const TAGS: Fields = fields![r.name, r.value, r.order];
         Ok(q.build()
             .fetch_all(&self.pool)
@@ -548,10 +550,9 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             let filtered = if let Some(books) = books {
-                let e = self.prefix.table("entities");
+                let e = self.table("entities");
                 let mut visible = std::collections::HashSet::new();
                 for chunk in books.chunks(500) {
                     let mut q = QueryBuilder::new(format!(

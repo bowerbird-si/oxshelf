@@ -1,6 +1,6 @@
 use sqlx::AssertSqlSafe;
 
-use super::{DbKind, DbPool, DbRow, DbTx, Sql};
+use super::{DbConn, DbKind, DbPool, DbRow, DbTx, Sql};
 use crate::{DomainError, DomainResult, schema::TablePrefix};
 
 /// Prepared page content for the v2 storage slice.
@@ -347,6 +347,12 @@ impl DbTx {
     /// # }
     /// ```
     pub async fn allocate_sqlite_entity_id(&mut self, prefix: &TablePrefix) -> sqlx::Result<i64> {
+        self.sqlite_entity_id(prefix).await
+    }
+}
+
+impl DbConn {
+    pub(crate) async fn sqlite_entity_id(&mut self, prefix: &TablePrefix) -> sqlx::Result<i64> {
         if self.kind() != DbKind::Sqlite {
             return Err(sqlx::Error::Protocol(
                 "use the native entity identity on this database".into(),

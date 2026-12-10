@@ -1,5 +1,7 @@
 //! Enterprise SSO, Socialite, MFA, group sync, and shared login gate foundation (`M5-base`).
 
+use crate::db::DbTx;
+
 pub mod group_sync;
 pub mod ldap;
 pub mod mfa;
@@ -146,7 +148,7 @@ impl<'a> RegistrationService<'a> {
 
     async fn find_by_external_auth_id_on(
         &self,
-        db: &mut sqlx::MySqlConnection,
+        db: &mut crate::db::DbConn,
         external_auth_id: &str,
         for_update: bool,
     ) -> Result<Option<User>, AccessError> {
@@ -174,8 +176,7 @@ impl<'a> RegistrationService<'a> {
         // Serialized lookup first: returning logins avoid bcrypt hashing while reading
         // under `lock_domain` + `FOR UPDATE`.
         {
-            let mut tx = self.0.pool.begin().await?;
-            self.0.lock_domain(&mut tx).await?;
+            let mut tx = self.0.begin_domain().await?;
             if let Some(user) = self
                 .find_by_external_auth_id_on(&mut tx, external_auth_id, true)
                 .await?
@@ -195,8 +196,7 @@ impl<'a> RegistrationService<'a> {
         let random_password = Alphanumeric.sample_string(&mut rand::rng(), 32);
         let hash = self.0.hash_in_background(&random_password).await?;
 
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         if let Some(user) = self
             .find_by_external_auth_id_on(&mut tx, external_auth_id, true)
             .await?
@@ -238,8 +238,7 @@ impl<'a> RegistrationService<'a> {
         let random_password = Alphanumeric.sample_string(&mut rand::rng(), 32);
         let hash = self.0.hash_in_background(&random_password).await?;
 
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
 
         if let Some(ext_id) = input.external_auth_id
             && self
@@ -255,7 +254,7 @@ impl<'a> RegistrationService<'a> {
 
     async fn register_external_locked(
         &self,
-        mut tx: sqlx::Transaction<'_, sqlx::MySql>,
+        mut tx: DbTx,
         input: ExternalRegistrationInput<'_>,
         hash: &str,
     ) -> Result<ExternalRegistration, AccessError> {
@@ -281,9 +280,9 @@ impl<'a> RegistrationService<'a> {
             }
         }
 
-        let users = self.0.prefix.table("users");
-        let email_exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM {users} WHERE email=?)"
+        let users = self.0.table("users");
+        let email_exists: bool = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {users} WHERE LOWER(email)=LOWER(?))"
         )))
         .bind(email)
         .fetch_one(&mut *tx)
@@ -303,8 +302,8 @@ impl<'a> RegistrationService<'a> {
 
         let mut role_ids = Vec::new();
         if let Some(default_role) = settings.registration_roles(&mut tx).await?.effective {
-            let roles = self.0.prefix.table("roles");
-            let system_name: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let roles = self.0.table("roles");
+            let system_name: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT system_name FROM {roles} WHERE id=? FOR UPDATE"
             )))
             .bind(default_role)
@@ -327,7 +326,7 @@ impl<'a> RegistrationService<'a> {
             .await?;
 
         if let Some(ext_id) = input.external_auth_id {
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {users} SET external_auth_id=? WHERE id=?"
             )))
             .bind(ext_id)

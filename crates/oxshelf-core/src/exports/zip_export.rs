@@ -209,7 +209,7 @@ impl ZipExportBuilder<'_> {
     async fn book_slug(&self, entity: &Entity) -> DomainResult<String> {
         let repo = self.formatter.repo;
         Ok(repo
-            .book_slug(&mut *repo.pool.acquire().await?, entity.book_id)
+            .book_slug(&mut repo.pool.acquire().await?, entity.book_id)
             .await?
             .unwrap_or_default())
     }

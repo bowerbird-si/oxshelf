@@ -98,11 +98,12 @@ async fn run_cli(
     let mut out = Vec::new();
     let mut err = Vec::new();
     let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let pool = oxshelf_core::db::DbPool::from(f.pool.clone());
     let code = cli::run(
         &owned,
         config,
         root,
-        Some(&f.pool),
+        Some(&pool),
         &mut io::empty(),
         &mut out,
         &mut err,

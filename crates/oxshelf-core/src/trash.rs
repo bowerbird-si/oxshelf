@@ -1,5 +1,6 @@
 //! Recycle bin operations for the four entity types.
 
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityType},
@@ -10,7 +11,7 @@ use crate::{
     repository::Repository,
     settings::{SettingsRepo, integer},
 };
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 
@@ -29,6 +30,13 @@ pub struct Deletion {
     /// Deletion time.
     pub created_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Deletion {
+    id,
+    deleted_by,
+    deletable_id,
+    deletable_type => (try_from = String),
+    created_at,
+});
 
 impl Deletion {
     /// Returns the composite key of the deleted entity.
@@ -96,8 +104,7 @@ impl<'a> TrashCan<'a> {
     /// Sends the specified composite entity to the recycle bin.
     pub async fn soft_destroy(&self, actor: &UserContext, key: EntityKey) -> DomainResult<u32> {
         let repo = self.0;
-        let mut tx = repo.pool.begin().await?;
-        repo.lock_domain(&mut tx).await?;
+        let mut tx = repo.begin_domain().await?;
         let root = repo.lock_entity(&mut tx, key).await?;
         let access = PermissionApplicator::new(repo, actor);
         if key.kind == EntityType::Page {
@@ -107,19 +114,19 @@ impl<'a> TrashCan<'a> {
         access.require(&mut tx, &root, Permission::Delete).await?;
         let tree = self.tree(&mut tx, key).await?;
         self.guard_homepage(&mut tx, &tree).await?;
-        let entities = repo.prefix.table("entities");
+        let entities = repo.table("entities");
         for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {entities} SET deleted_at=NOW(),updated_at=NOW() WHERE id=? AND type=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {entities} SET deleted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND type=?"
             )))
             .bind(entity.key.id)
             .bind(entity.key.kind.as_str())
             .execute(&mut *tx)
             .await?;
         }
-        let deletions = repo.prefix.table("deletions");
-        let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {deletions} (deletable_type,deletable_id,deleted_by,created_at,updated_at) VALUES (?,?,?,NOW(),NOW())")))
-            .bind(key.kind.as_str()).bind(key.id).bind(actor.id()).execute(&mut *tx).await?.last_insert_id();
+        let deletions = repo.table("deletions");
+        let id = crate::db::query(AssertSqlSafe(format!("INSERT INTO {deletions} (deletable_type,deletable_id,deleted_by,created_at,updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")))
+            .bind(key.kind.as_str()).bind(key.id).bind(actor.id()).insert_id(&mut *tx).await?;
         let event = match key.kind {
             EntityType::Page => "page_delete",
             EntityType::Chapter => "chapter_delete",
@@ -135,7 +142,7 @@ impl<'a> TrashCan<'a> {
         u32::try_from(id).map_err(|_| DomainError::Invalid("deletion ID exceeds storage range"))
     }
 
-    async fn guard_homepage(&self, db: &mut MySqlConnection, rows: &[Entity]) -> DomainResult<()> {
+    async fn guard_homepage(&self, db: &mut DbConn, rows: &[Entity]) -> DomainResult<()> {
         let settings = SettingsRepo(self.0);
         let value = settings.get_on(db, "app-homepage").await?;
         let id = value
@@ -150,10 +157,10 @@ impl<'a> TrashCan<'a> {
             if settings.get_on(db, "app-homepage-type").await? == "page" {
                 return Err(DomainError::Invalid("cannot delete the active custom homepage"));
             }
-            let table = self.0.prefix.table("settings");
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
+            let table = self.0.table("settings");
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
                 .bind("app-homepage")
-                .execute(db)
+                .execute(&mut *db)
                 .await?;
         }
         Ok(())
@@ -162,8 +169,8 @@ impl<'a> TrashCan<'a> {
     /// Lists pending deletions, newest first. Requires settings management.
     pub async fn list_deletions(&self, actor: &UserContext) -> DomainResult<Vec<Deletion>> {
         actor.require(Permission::SettingsManage)?;
-        let deletions = self.0.prefix.table("deletions");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let deletions = self.0.table("deletions");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {deletions} ORDER BY id DESC"
         )))
         .fetch_all(&self.0.pool)
@@ -177,10 +184,10 @@ impl<'a> TrashCan<'a> {
         deletion: &Deletion,
     ) -> DomainResult<DeletionSummary> {
         actor.require(Permission::SettingsManage)?;
-        let entities = self.0.prefix.table("entities");
-        let deletions_table = self.0.prefix.table("deletions");
+        let entities = self.0.table("entities");
+        let deletions_table = self.0.table("deletions");
         let key = deletion.key();
-        let entity: Option<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+        let entity: Option<Entity> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {entities} WHERE id=? AND type=?"
         )))
         .bind(key.id)
@@ -191,7 +198,7 @@ impl<'a> TrashCan<'a> {
         let mut pages = Vec::new();
         if let Some(root) = &entity {
             if root.key.kind == EntityType::Book {
-                let rows: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+                let rows: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {entities} WHERE book_id=? AND type IN ('chapter','page') AND deleted_at IS NOT NULL ORDER BY priority,id"
                 )))
                 .bind(root.key.id)
@@ -205,7 +212,7 @@ impl<'a> TrashCan<'a> {
                     }
                 }
             } else if root.key.kind == EntityType::Chapter {
-                pages = sqlx::query_as(AssertSqlSafe(format!(
+                pages = crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {entities} WHERE chapter_id=? AND type='page' AND deleted_at IS NOT NULL ORDER BY priority,id"
                 )))
                 .bind(root.key.id)
@@ -215,7 +222,7 @@ impl<'a> TrashCan<'a> {
         }
         let parent: Option<Entity> = match entity.as_ref().and_then(Self::parent_key) {
             Some(parent_key) => {
-                sqlx::query_as(AssertSqlSafe(format!(
+                crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {entities} WHERE id=? AND type=?"
                 )))
                 .bind(parent_key.id)
@@ -227,7 +234,7 @@ impl<'a> TrashCan<'a> {
         };
         let parent_deletion = match parent.as_ref().filter(|p| p.deleted_at.is_some()) {
             Some(parent_entity) => {
-                sqlx::query_as(AssertSqlSafe(format!(
+                crate::db::query_as(AssertSqlSafe(format!(
                     "SELECT * FROM {deletions_table} WHERE deletable_type=? AND deletable_id=? ORDER BY id DESC LIMIT 1"
                 )))
                 .bind(parent_entity.key.kind.as_str())
@@ -249,8 +256,8 @@ impl<'a> TrashCan<'a> {
     /// Counts all trashed entities, including children of trashed books and chapters.
     pub async fn trashed_counts(&self, actor: &UserContext) -> DomainResult<HashMap<EntityType, u64>> {
         actor.require(Permission::SettingsManage)?;
-        let entities = self.0.prefix.table("entities");
-        let rows: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        let entities = self.0.table("entities");
+        let rows: Vec<(String, i64)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT type,COUNT(*) FROM {entities} WHERE deleted_at IS NOT NULL GROUP BY type"
         )))
         .fetch_all(&self.0.pool)
@@ -289,8 +296,7 @@ impl<'a> TrashCan<'a> {
     async fn restore(&self, actor: &UserContext, id: u32, api: bool) -> DomainResult<usize> {
         actor.require(Permission::SettingsManage)?;
         let repo = self.0;
-        let mut tx = repo.pool.begin().await?;
-        repo.lock_domain(&mut tx).await?;
+        let mut tx = repo.begin_domain().await?;
         let deletion = self
             .deletion_on(&mut tx, id)
             .await?
@@ -311,8 +317,8 @@ impl<'a> TrashCan<'a> {
                 .await?;
             let parent_trashed = match root.and_then(Self::parent_key) {
                 Some(parent) => {
-                    let entities = repo.prefix.table("entities");
-                    sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!(
+                    let entities = repo.table("entities");
+                    crate::db::query_scalar::<bool>(AssertSqlSafe(format!(
                         "SELECT deleted_at IS NOT NULL FROM {entities} WHERE id=? AND type=? FOR UPDATE"
                     )))
                     .bind(parent.id)
@@ -324,8 +330,8 @@ impl<'a> TrashCan<'a> {
                 None => false,
             };
             if root.is_none() || parent_trashed {
-                let deletions = repo.prefix.table("deletions");
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {deletions} WHERE id=?")))
+                let deletions = repo.table("deletions");
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {deletions} WHERE id=?")))
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
@@ -354,10 +360,10 @@ impl<'a> TrashCan<'a> {
             }
             None
         };
-        let entities = repo.prefix.table("entities");
+        let entities = repo.table("entities");
         for row in &tree {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {entities} SET deleted_at=NULL,updated_at=NOW() WHERE id=? AND type=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {entities} SET deleted_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=? AND type=?"
             )))
             .bind(row.key.id)
             .bind(row.key.kind.as_str())
@@ -408,8 +414,7 @@ impl<'a> TrashCan<'a> {
     /// Permanently destroys one deletion and its dependent database rows.
     pub async fn destroy_from_deletion(&self, actor: &UserContext, id: u32) -> DomainResult<usize> {
         actor.require(Permission::SettingsManage)?;
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let deletion = self
             .deletion_on(&mut tx, id)
             .await?
@@ -434,10 +439,9 @@ impl<'a> TrashCan<'a> {
     /// Permanently removes all pending deletions.
     pub async fn empty_recycle_bin(&self, actor: &UserContext) -> DomainResult<usize> {
         actor.require(Permission::SettingsManage)?;
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
-        let table = self.0.prefix.table("deletions");
-        let deletions: Vec<Deletion> = sqlx::query_as(AssertSqlSafe(format!(
+        let mut tx = self.0.begin_domain().await?;
+        let table = self.0.table("deletions");
+        let deletions: Vec<Deletion> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} ORDER BY id FOR UPDATE"
         )))
         .fetch_all(&mut *tx)
@@ -468,13 +472,15 @@ impl<'a> TrashCan<'a> {
         if lifetime_days < 0 {
             return Ok(());
         }
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
-        let table = self.0.prefix.table("deletions");
-        let ids: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {table} WHERE created_at < TIMESTAMPADD(DAY, ?, TIMESTAMPADD(SECOND, 10, NOW())) ORDER BY id FOR UPDATE"
+        let mut tx = self.0.begin_domain().await?;
+        let table = self.0.table("deletions");
+        let ids: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE created_at < ? ORDER BY id FOR UPDATE"
         )))
-        .bind(-lifetime_days)
+        .bind(
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(10)
+                - time::Duration::days(i64::from(lifetime_days)),
+        )
         .fetch_all(&mut *tx)
         .await?;
         for id in ids {
@@ -488,19 +494,19 @@ impl<'a> TrashCan<'a> {
         Ok(())
     }
 
-    async fn deletion_on(&self, db: &mut MySqlConnection, id: u32) -> sqlx::Result<Option<Deletion>> {
-        let table = self.0.prefix.table("deletions");
-        sqlx::query_as(AssertSqlSafe(format!(
+    async fn deletion_on(&self, db: &mut DbConn, id: u32) -> sqlx::Result<Option<Deletion>> {
+        let table = self.0.table("deletions");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 
-    async fn tree(&self, db: &mut MySqlConnection, key: EntityKey) -> sqlx::Result<Vec<Entity>> {
-        let entities = self.0.prefix.table("entities");
-        let mut q = QueryBuilder::<MySql>::new(format!("SELECT * FROM {entities} WHERE (id="));
+    async fn tree(&self, db: &mut DbConn, key: EntityKey) -> sqlx::Result<Vec<Entity>> {
+        let entities = self.0.table("entities");
+        let mut q = QueryBuilder::new(format!("SELECT * FROM {entities} WHERE (id="));
         q.push_bind(key.id)
             .push(" AND type=")
             .push_bind(key.kind.as_str())
@@ -521,12 +527,12 @@ impl<'a> TrashCan<'a> {
                 .push(")");
         }
         q.push(" ORDER BY id,type FOR UPDATE");
-        q.build_query_as().fetch_all(db).await
+        q.build_query_as().fetch_all(&mut *db).await
     }
 
     async fn destroy(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         deletion: &Deletion,
         tree: &mut Vec<Entity>,
     ) -> DomainResult<usize> {
@@ -555,35 +561,35 @@ impl<'a> TrashCan<'a> {
         Ok(tree.len())
     }
 
-    async fn remove_deletions(&self, db: &mut MySqlConnection, key: EntityKey) -> sqlx::Result<()> {
+    async fn remove_deletions(&self, db: &mut DbConn, key: EntityKey) -> sqlx::Result<()> {
         self.delete_for_key(db, key, "deletions", "deletable_id", "deletable_type")
             .await
     }
 
     async fn delete_for_key(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         key: EntityKey,
         table: &'static str,
         id: &'static str,
         kind: &'static str,
     ) -> sqlx::Result<()> {
-        let table = self.0.prefix.table(table);
-        sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table(table);
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE {id}=? AND {kind}=?"
         )))
         .bind(key.id)
         .bind(key.kind.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
 
-    pub(crate) async fn delete_rows(&self, db: &mut MySqlConnection, entity: &Entity) -> DomainResult<()> {
+    pub(crate) async fn delete_rows(&self, db: &mut DbConn, entity: &Entity) -> DomainResult<()> {
         let prefix = &self.0.prefix;
         let key = entity.key;
-        let activities = prefix.table("activities");
-        sqlx::query(AssertSqlSafe(format!(
+        let activities = prefix.quoted_table(db.kind(), "activities");
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {activities} SET detail=?,loggable_id=NULL,loggable_type=NULL WHERE loggable_id=? AND loggable_type=?"
         )))
         .bind(&entity.name)
@@ -608,9 +614,9 @@ impl<'a> TrashCan<'a> {
         ] {
             self.delete_for_key(db, key, table, id, kind).await?;
         }
-        let containers = prefix.table("entity_container_data");
-        let images = prefix.table("images");
-        let membership = prefix.table("bookshelves_books");
+        let containers = prefix.quoted_table(db.kind(), "entity_container_data");
+        let images = prefix.quoted_table(db.kind(), "images");
+        let membership = prefix.quoted_table(db.kind(), "bookshelves_books");
 
         if key.kind == EntityType::Page {
             for (table, field) in [
@@ -618,19 +624,19 @@ impl<'a> TrashCan<'a> {
                 ("page_revisions", "page_id"),
                 ("attachments", "uploaded_to"),
             ] {
-                let table = prefix.table(table);
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {field}=?")))
+                let table = prefix.quoted_table(db.kind(), table);
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {field}=?")))
                     .bind(key.id)
                     .execute(&mut *db)
                     .await?;
             }
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET default_template_id=NULL WHERE default_template_id=?"
             )))
             .bind(key.id)
             .execute(&mut *db)
             .await?;
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {images} SET uploaded_to=NULL WHERE uploaded_to=? AND type IN (?,?)"
             )))
             .bind(key.id)
@@ -639,7 +645,7 @@ impl<'a> TrashCan<'a> {
             .execute(&mut *db)
             .await?;
         } else {
-            let image: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let image: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT image_id FROM {containers} WHERE entity_id=? AND entity_type=?"
             )))
             .bind(key.id)
@@ -650,7 +656,7 @@ impl<'a> TrashCan<'a> {
             self.delete_for_key(db, key, "entity_container_data", "entity_id", "entity_type")
                 .await?;
             if let Some(id) = image {
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=? AND type=? AND NOT EXISTS (SELECT 1 FROM {containers} WHERE image_id=?)")))
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {images} WHERE id=? AND type=? AND NOT EXISTS (SELECT 1 FROM {containers} WHERE image_id=?)")))
                     .bind(id).bind(if key.kind == EntityType::Shelf { "cover_bookshelf" } else { "cover_book" }).bind(id).execute(&mut *db).await?;
             }
             let field = match key.kind {
@@ -659,7 +665,7 @@ impl<'a> TrashCan<'a> {
                 _ => None,
             };
             if let Some(field) = field {
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {membership} WHERE {field}=?")))
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {membership} WHERE {field}=?")))
                     .bind(key.id)
                     .execute(&mut *db)
                     .await?;
@@ -685,8 +691,8 @@ impl TrashCan<'_> {
         record: &Deletion,
     ) -> DomainResult<Option<Entity>> {
         actor.require(Permission::SettingsManage)?;
-        let entities = self.0.prefix.table("entities");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let entities = self.0.table("entities");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {entities} WHERE id=? AND type=? AND deleted_at IS NOT NULL"
         )))
         .bind(record.deletable_id)

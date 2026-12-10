@@ -1,4 +1,5 @@
 use super::{CrossLinkParser, links::Target};
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -10,7 +11,7 @@ use crate::{
     repository::Repository,
     schema::TablePrefix,
 };
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use std::collections::{HashMap, HashSet};
 
 /// Reads and regenerates the graph of outgoing entity references.
@@ -45,6 +46,10 @@ impl<'a> ReferenceStore<'a> {
             entity: Entity,
             book_slug: Option<String>,
         }
+        crate::db::row_projection!(Source {
+            entity => (flatten),
+            book_slug,
+        });
         let sources: Vec<Source> = q.build_query_as().fetch_all(&self.0.pool).await?;
         Ok(sources
             .into_iter()
@@ -81,23 +86,23 @@ impl<'a> ReferenceStore<'a> {
             .ok_or(DomainError::NotFound)
     }
 
-    fn visible_from(&self, q: &mut QueryBuilder<MySql>, viewer: &UserContext) {
-        let e = self.0.prefix.table("entities");
-        let p = self.0.prefix.table("entity_page_data");
+    fn visible_from(&self, q: &mut QueryBuilder, viewer: &UserContext) {
+        let e = self.0.table("entities");
+        let p = self.0.table("entity_page_data");
         q.push(format!(
             " FROM {e} e
              LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
              LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-             WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+             WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
         ));
         let permissions = PermissionApplicator::new(self.0, viewer);
         permissions.restrict_navigation_sql(q);
         permissions.restrict_drafts_sql(q);
     }
 
-    fn incoming_query(&self, q: &mut QueryBuilder<MySql>, viewer: &UserContext, target: EntityKey) {
+    fn incoming_query(&self, q: &mut QueryBuilder, viewer: &UserContext, target: EntityKey) {
         self.visible_from(q, viewer);
-        let r = self.0.prefix.table("references");
+        let r = self.0.table("references");
         q.push(format!(
             " AND EXISTS (SELECT 1 FROM {r} r WHERE r.from_id=e.id AND r.from_type=e.type AND r.to_id="
         ))
@@ -125,7 +130,7 @@ impl<'a> ReferenceStore<'a> {
                 break;
             }
         }
-        let table = self.0.prefix.table("references");
+        let table = self.0.table("references");
         prune_orphans(self.0, &table, "from_id", "from_type").await?;
         prune_orphans(self.0, &table, "to_id", "to_type").await?;
         let mut tx = self.0.begin_domain_transaction().await?;
@@ -146,12 +151,12 @@ impl<'a> ReferenceStore<'a> {
 
 // The secondary cursor handles imported schemas that reuse IDs across types.
 pub(crate) async fn entity_batch(
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     prefix: &TablePrefix,
     after: Option<EntityKey>,
     limit: u32,
 ) -> DomainResult<Vec<EntityKey>> {
-    let entities = prefix.table("entities");
+    let entities = prefix.quoted_table(db.kind(), "entities");
     let mut q = QueryBuilder::new(format!("SELECT id,type FROM {entities}"));
     if let Some(after) = after {
         q.push(" WHERE id>")
@@ -163,7 +168,7 @@ pub(crate) async fn entity_batch(
             .push(")");
     }
     q.push(" ORDER BY id,type LIMIT ").push_bind(limit);
-    Ok(q.build_query_as().fetch_all(db).await?)
+    Ok(q.build_query_as().fetch_all(&mut *db).await?)
 }
 
 // Walk immutable auxiliary row IDs. Recheck existence under the writer lock
@@ -174,17 +179,19 @@ pub(crate) async fn prune_orphans(
     id: &'static str,
     kind: &'static str,
 ) -> DomainResult<()> {
-    let entities = repo.prefix.table("entities");
+    let entities = repo.table("entities");
     let missing =
         format!("NOT EXISTS (SELECT 1 FROM {entities} e WHERE e.id={table}.{id} AND e.type={table}.{kind})");
-    let high: u64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT CAST(COALESCE(MAX(id),0) AS UNSIGNED) FROM {table}"
-    )))
-    .fetch_one(&repo.pool)
-    .await?;
+    let Some(high) =
+        crate::db::query_scalar::<Option<u64>>(AssertSqlSafe(format!("SELECT MAX(id) FROM {table}")))
+            .fetch_one(&repo.pool)
+            .await?
+    else {
+        return Ok(());
+    };
     let mut cursor = 0u64;
     loop {
-        let ids: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let ids: Vec<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE id>? AND id<=? AND {missing} ORDER BY id LIMIT 250"
         )))
         .bind(cursor)
@@ -215,28 +222,32 @@ struct Content {
     markdown: String,
     revision_count: Option<u32>,
 }
+crate::db::row_projection!(Content {
+    entity => (flatten),
+    book_slug,
+    html,
+    text,
+    markdown,
+    revision_count,
+});
 
-async fn content(
-    db: &mut MySqlConnection,
-    prefix: &TablePrefix,
-    key: EntityKey,
-) -> DomainResult<Option<Content>> {
+async fn content(db: &mut DbConn, prefix: &TablePrefix, key: EntityKey) -> DomainResult<Option<Content>> {
     let (e, p, c) = (
-        prefix.table("entities"),
-        prefix.table("entity_page_data"),
-        prefix.table("entity_container_data"),
+        prefix.quoted_table(db.kind(), "entities"),
+        prefix.quoted_table(db.kind(), "entity_page_data"),
+        prefix.quoted_table(db.kind(), "entity_container_data"),
     );
-    Ok(sqlx::query_as(AssertSqlSafe(format!(
+    Ok(crate::db::query_as(AssertSqlSafe(format!(
         "SELECT e.*,b.slug AS book_slug,COALESCE(p.html,c.description_html,'') AS html,
          COALESCE(p.text,c.description,'') AS text,COALESCE(p.markdown,'') AS markdown,p.revision_count
          FROM {e} e LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book'
          LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
          LEFT JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type
-         WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+         WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
     )))
     .bind(key.id)
     .bind(key.kind.as_str())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?)
 }
 
@@ -247,16 +258,24 @@ struct Candidate {
     is_live: i64,
     has_edge: i64,
 }
+crate::db::row_projection!(Candidate {
+    key => (flatten),
+    is_live,
+    has_edge,
+});
 
 async fn resolve(
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     prefix: &TablePrefix,
     target: Target,
     source: EntityKey,
     permalink_targets: &HashSet<EntityKey>,
 ) -> DomainResult<Option<EntityKey>> {
-    let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
-    let r = prefix.table("references");
+    let (e, p) = (
+        prefix.quoted_table(db.kind(), "entities"),
+        prefix.quoted_table(db.kind(), "entity_page_data"),
+    );
+    let r = prefix.quoted_table(db.kind(), "references");
     let mut q = QueryBuilder::new(format!(
         "SELECT e.id,e.type,(e.deleted_at IS NULL) AS is_live,
          EXISTS (SELECT 1 FROM {r} r WHERE r.to_id=e.id AND r.to_type=e.type AND r.from_id="
@@ -266,12 +285,12 @@ async fn resolve(
         .push_bind(source.kind.as_str())
         .push(format!(
             ") AS has_edge FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-             WHERE (e.type<>'page' OR p.draft=0) AND "
+             WHERE (e.type<>'page' OR p.draft=FALSE) AND "
         ));
     match target {
         Target::Permalink(id) => {
             q.push("e.type='page' AND e.id=").push_bind(id);
-            let rows: Vec<Candidate> = q.build_query_as().fetch_all(db).await?;
+            let rows: Vec<Candidate> = q.build_query_as().fetch_all(&mut *db).await?;
             return Ok(rows.into_iter().next().map(|row| row.key));
         }
         Target::Shelf(slug) => {
@@ -295,7 +314,7 @@ async fn resolve(
     // Slugs can be reused while a target is trashed, and restore keeps its slug.
     // Prefer an existing edge that is not already explained by a permalink in the same
     // source, then live targets, then candidates not already claimed by a permalink.
-    let candidates: Vec<Candidate> = q.build_query_as().fetch_all(db).await?;
+    let candidates: Vec<Candidate> = q.build_query_as().fetch_all(&mut *db).await?;
     Ok(candidates
         .into_iter()
         .min_by_key(|c| {
@@ -307,16 +326,19 @@ async fn resolve(
 }
 
 async fn live_rivals(
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     prefix: &TablePrefix,
     target: &Target,
     excluded_entity: EntityKey,
     excluded_book: Option<u64>,
 ) -> DomainResult<Vec<EntityKey>> {
-    let (e, p) = (prefix.table("entities"), prefix.table("entity_page_data"));
+    let (e, p) = (
+        prefix.quoted_table(db.kind(), "entities"),
+        prefix.quoted_table(db.kind(), "entity_page_data"),
+    );
     let mut q = QueryBuilder::new(format!(
         "SELECT e.id,e.type FROM {e} e LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-         WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0) AND "
+         WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE) AND "
     ));
     match target {
         Target::Permalink(_) => return Ok(Vec::new()),
@@ -349,11 +371,11 @@ async fn live_rivals(
             .push(")");
         }
     }
-    Ok(q.build_query_as().fetch_all(db).await?)
+    Ok(q.build_query_as().fetch_all(&mut *db).await?)
 }
 
 async fn has_edge_to_any(
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     prefix: &TablePrefix,
     source: EntityKey,
     targets: &[EntityKey],
@@ -361,7 +383,7 @@ async fn has_edge_to_any(
     if targets.is_empty() {
         return Ok(false);
     }
-    let r = prefix.table("references");
+    let r = prefix.quoted_table(db.kind(), "references");
     let mut q = QueryBuilder::new(format!("SELECT EXISTS(SELECT 1 FROM {r} WHERE from_id="));
     q.push_bind(source.id)
         .push(" AND from_type=")
@@ -376,17 +398,17 @@ async fn has_edge_to_any(
             .push_unseparated(")");
     }
     q.push("))");
-    let found: i64 = q.build_query_scalar().fetch_one(db).await?;
+    let found: i64 = q.build_query_scalar().fetch_one(&mut *db).await?;
     Ok(found != 0)
 }
 
 async fn refresh(
-    db: &mut MySqlConnection,
+    db: &mut DbConn,
     prefix: &TablePrefix,
     key: EntityKey,
     parser: &CrossLinkParser,
 ) -> DomainResult<()> {
-    let table = prefix.table("references");
+    let table = prefix.quoted_table(db.kind(), "references");
     let mut targets = HashSet::new();
     if let Some(source) = content(db, prefix, key).await? {
         let mut permalinks = Vec::new();
@@ -415,7 +437,7 @@ async fn refresh(
             }
         }
     }
-    sqlx::query(AssertSqlSafe(format!(
+    crate::db::query(AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE from_id=? AND from_type=?"
     )))
     .bind(key.id)
@@ -424,8 +446,7 @@ async fn refresh(
     .await?;
     let rows: Vec<_> = targets.into_iter().collect();
     for chunk in rows.chunks(500) {
-        let mut q =
-            QueryBuilder::<MySql>::new(format!("INSERT INTO {table} (from_id,from_type,to_id,to_type) "));
+        let mut q = QueryBuilder::new(format!("INSERT INTO {table} (from_id,from_type,to_id,to_type) "));
         q.push_values(chunk, |mut row, target| {
             row.push_bind(key.id)
                 .push_bind(key.kind.as_str())
@@ -449,40 +470,32 @@ fn path(kind: EntityType, slug: String, book: Option<&str>) -> Option<Target> {
     })
 }
 
-async fn copy_path(
-    db: &mut MySqlConnection,
-    prefix: &TablePrefix,
-    key: EntityKey,
-) -> DomainResult<Option<Target>> {
-    let entities = prefix.table("entities");
-    let pages = prefix.table("entity_page_data");
-    let (slug, book): (String, Option<String>) = sqlx::query_as(AssertSqlSafe(format!(
+async fn copy_path(db: &mut DbConn, prefix: &TablePrefix, key: EntityKey) -> DomainResult<Option<Target>> {
+    let entities = prefix.quoted_table(db.kind(), "entities");
+    let pages = prefix.quoted_table(db.kind(), "entity_page_data");
+    let (slug, book): (String, Option<String>) = crate::db::query_as(AssertSqlSafe(format!(
         "SELECT e.slug,b.slug FROM {entities} e LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book'
          LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
-         WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=0)"
+         WHERE e.id=? AND e.type=? AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
     )))
     .bind(key.id)
     .bind(key.kind.as_str())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     .ok_or(DomainError::NotFound)?;
     Ok(path(key.kind, slug, book.as_deref()))
 }
 
-async fn slug(
-    db: &mut MySqlConnection,
-    prefix: &TablePrefix,
-    book: Option<u64>,
-) -> DomainResult<Option<String>> {
+async fn slug(db: &mut DbConn, prefix: &TablePrefix, book: Option<u64>) -> DomainResult<Option<String>> {
     let Some(book) = book else {
         return Ok(None);
     };
-    let table = prefix.table("entities");
-    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+    let table = prefix.quoted_table(db.kind(), "entities");
+    Ok(crate::db::query_scalar(AssertSqlSafe(format!(
         "SELECT slug FROM {table} WHERE id=? AND type='book'"
     )))
     .bind(book)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?)
 }
 
@@ -553,12 +566,7 @@ impl ReferenceUpdater {
         Ok(())
     }
 
-    async fn renamed(
-        &self,
-        db: &mut MySqlConnection,
-        prefix: &TablePrefix,
-        previous: &Entity,
-    ) -> DomainResult<()> {
+    async fn renamed(&self, db: &mut DbConn, prefix: &TablePrefix, previous: &Entity) -> DomainResult<()> {
         let key = previous.key;
         let Some(current) = content(db, prefix, key).await? else {
             return Ok(());
@@ -578,8 +586,8 @@ impl ReferenceUpdater {
             return Ok(());
         };
         let mut paths = HashMap::from([(old.identity(), new)]);
-        let e = prefix.table("entities");
-        let r = prefix.table("references");
+        let e = prefix.quoted_table(db.kind(), "entities");
+        let r = prefix.quoted_table(db.kind(), "references");
         let mut q = QueryBuilder::new(format!(
             "SELECT DISTINCT from_id AS id,from_type AS type FROM {r} WHERE (to_type="
         ));
@@ -588,7 +596,7 @@ impl ReferenceUpdater {
             .push_bind(key.id)
             .push(")");
         if key.kind == EntityType::Book {
-            let children: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            let children: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {e} WHERE book_id=? AND type IN ('page','chapter')"
             )))
             .bind(key.id)
@@ -663,7 +671,7 @@ impl ReferenceUpdater {
 
     async fn rewrite(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         prefix: &TablePrefix,
         source: &Content,
         paths: &HashMap<Target, Target>,
@@ -676,16 +684,16 @@ impl ReferenceUpdater {
         }
         let html = html.as_deref().unwrap_or(&source.html);
         let id = source.entity.key.id;
-        let entities = prefix.table("entities");
+        let entities = prefix.quoted_table(db.kind(), "entities");
         if let Some(count) = source.revision_count {
             let markdown = markdown.as_deref().unwrap_or(&source.markdown);
             let revision = count
                 .checked_add(1)
                 .and_then(|n| i32::try_from(n).ok())
                 .ok_or(DomainError::Invalid("revision limit exceeded"))?;
-            let pages = prefix.table("entity_page_data");
-            let versions = prefix.table("page_revisions");
-            sqlx::query(AssertSqlSafe(format!(
+            let pages = prefix.quoted_table(db.kind(), "entity_page_data");
+            let versions = prefix.quoted_table(db.kind(), "page_revisions");
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {pages} SET html=?,markdown=?,revision_count=? WHERE page_id=?"
             )))
             .bind(html)
@@ -694,21 +702,21 @@ impl ReferenceUpdater {
             .bind(id)
             .execute(&mut *db)
             .await?;
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {versions} (page_id,name,html,text,created_by,created_at,updated_at,slug,book_slug,type,markdown,summary,revision_number)
-                 VALUES (?,?,?,?,?,NOW(),NOW(),?,?,'version',?,'System auto-update of internal links',?)"
+                 VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,?,'version',?,'System auto-update of internal links',?)"
             ))).bind(id).bind(&source.entity.name).bind(html).bind(&source.text).bind(actor)
                 .bind(&source.entity.slug).bind(source.book_slug.as_deref().unwrap_or_default())
                 .bind(markdown).bind(revision).execute(&mut *db).await?;
             if let Some(limit) = self.content.revision_limit {
-                sqlx::query(AssertSqlSafe(format!(
+                crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {versions} WHERE id IN (SELECT id FROM
                      (SELECT id FROM {versions} WHERE page_id=? ORDER BY created_at DESC,id DESC LIMIT 10 OFFSET ?) excess)"
                 ))).bind(id).bind(limit).execute(&mut *db).await?;
             }
         } else {
-            let containers = prefix.table("entity_container_data");
-            sqlx::query(AssertSqlSafe(format!(
+            let containers = prefix.quoted_table(db.kind(), "entity_container_data");
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET description_html=? WHERE entity_id=? AND entity_type=?"
             )))
             .bind(html)
@@ -717,12 +725,12 @@ impl ReferenceUpdater {
             .execute(&mut *db)
             .await?;
         }
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {entities} SET updated_at=NOW() WHERE id=? AND type=?"
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {entities} SET updated_at=CURRENT_TIMESTAMP WHERE id=? AND type=?"
         )))
         .bind(id)
         .bind(source.entity.key.kind.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
@@ -731,7 +739,7 @@ impl ReferenceUpdater {
 impl DomainHook for ReferenceUpdater {
     fn on_entity_event<'a>(
         &'a self,
-        db: &'a mut MySqlConnection,
+        db: &'a mut DbConn,
         prefix: &'a TablePrefix,
         event: EntityEvent<'a>,
     ) -> HookFuture<'a> {
@@ -741,8 +749,8 @@ impl DomainHook for ReferenceUpdater {
                 EntityEvent::Updated(previous) => self.renamed(db, prefix, previous).await?,
                 EntityEvent::Moved(previous) => return self.renamed(db, prefix, previous).await,
                 EntityEvent::PermanentlyDeleted(_) => {
-                    let r = prefix.table("references");
-                    sqlx::query(AssertSqlSafe(format!(
+                    let r = prefix.quoted_table(db.kind(), "references");
+                    crate::db::query(AssertSqlSafe(format!(
                         "DELETE FROM {r} WHERE to_id=? AND to_type=?"
                     )))
                     .bind(key.id)

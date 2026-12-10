@@ -69,6 +69,10 @@ pub struct EntityKey {
     #[sqlx(rename = "type", try_from = "String")]
     pub kind: EntityType,
 }
+crate::db::row_projection!(EntityKey {
+    id,
+    kind => (rename = "type", try_from = String),
+});
 
 impl EntityKey {
     /// Pairs an ID with its morph type.
@@ -106,6 +110,20 @@ pub struct Entity {
     /// Soft deletion time, when deleted.
     pub deleted_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Entity {
+    key => (flatten),
+    name,
+    slug,
+    book_id,
+    chapter_id,
+    priority,
+    created_by,
+    updated_by,
+    owned_by,
+    created_at,
+    updated_at,
+    deleted_at,
+});
 
 /// Container-only metadata, shared by shelves, books and chapters.
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
@@ -121,6 +139,13 @@ pub struct ContainerData {
     /// Optional sorting rule ID.
     pub sort_rule_id: Option<u32>,
 }
+crate::db::row_projection!(ContainerData {
+    description,
+    description_html,
+    default_template_id,
+    image_id,
+    sort_rule_id,
+});
 
 macro_rules! container {
     ($name:ident, $doc:literal) => {
@@ -134,6 +159,7 @@ macro_rules! container {
             #[sqlx(flatten)]
             pub data: ContainerData,
         }
+        crate::db::row_projection!($name { entity => (flatten), data => (flatten) });
     };
 }
 
@@ -162,6 +188,16 @@ pub struct Page {
     /// Markdown source, when applicable.
     pub markdown: String,
 }
+crate::db::row_projection!(Page {
+    entity => (flatten),
+    draft,
+    template,
+    revision_count,
+    editor,
+    html,
+    text,
+    markdown,
+});
 
 /// A user record without password hashes or remember tokens.
 #[derive(Clone, FromRow, PartialEq, Eq)]
@@ -181,6 +217,15 @@ pub struct User {
     /// Whether the email is confirmed.
     pub email_confirmed: bool,
 }
+crate::db::row_projection!(User {
+    id,
+    name,
+    email,
+    slug,
+    external_auth_id,
+    system_name,
+    email_confirmed,
+});
 
 /// A user role and its security policy.
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
@@ -198,6 +243,14 @@ pub struct Role {
     /// Whether role membership requires MFA.
     pub mfa_enforced: bool,
 }
+crate::db::row_projection!(Role {
+    id,
+    display_name,
+    description,
+    system_name,
+    external_auth_id,
+    mfa_enforced,
+});
 
 /// A materialized view permission for a role and entity.
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
@@ -214,6 +267,13 @@ pub struct JointPermission {
     /// User ID when the grant is owner-dependent.
     pub owner_id: Option<u32>,
 }
+crate::db::row_projection!(JointPermission {
+    role_id,
+    entity_type => (try_from = String),
+    entity_id,
+    status,
+    owner_id,
+});
 
 /// One stored application setting.
 #[derive(Clone, FromRow, PartialEq, Eq)]
@@ -226,6 +286,11 @@ pub struct Setting {
     #[sqlx(rename = "type")]
     pub value_type: String,
 }
+crate::db::row_projection!(Setting {
+    setting_key,
+    value,
+    value_type => (rename = "type"),
+});
 
 /// An audit activity, which can refer to non-entity objects as well as entities.
 #[derive(Clone, FromRow, PartialEq, Eq)]
@@ -248,6 +313,16 @@ pub struct Activity {
     /// When the activity was recorded.
     pub created_at: Option<OffsetDateTime>,
 }
+crate::db::row_projection!(Activity {
+    id,
+    event => (rename = "type"),
+    detail,
+    user_id,
+    ip,
+    loggable_id,
+    loggable_type,
+    created_at,
+});
 
 /// An inverted-index entry keyed to the entity's type and ID.
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
@@ -264,6 +339,13 @@ pub struct SearchTerm {
     /// BookStack term weight.
     pub score: i32,
 }
+crate::db::row_projection!(SearchTerm {
+    id,
+    term,
+    entity_type => (try_from = String),
+    entity_id,
+    score,
+});
 
 pub use crate::api_tokens::ApiToken;
 
@@ -279,6 +361,12 @@ pub struct MfaValue {
     /// Opaque encrypted value from BookStack.
     pub value: String,
 }
+crate::db::row_projection!(MfaValue {
+    id,
+    user_id,
+    method,
+    value,
+});
 
 #[cfg(test)]
 mod tests {

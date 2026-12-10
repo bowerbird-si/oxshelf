@@ -1,12 +1,14 @@
-use crate::fixture::{Fixture, Result};
+use crate::Result;
 use oxshelf_core::{
     auth::UserContext,
+    db::{DbKind, DbPool, Sql},
     entities::ContainerInput,
     models::EntityKey,
     permissions::{EntityPermissionRule, Permission, PermissionApplicator, PermissionsUpdater},
     repository::Repository,
     revisions::PageInput,
     roles::RoleInput,
+    schema::TablePrefix,
     users::UserInput,
 };
 use serde::{Deserialize, Serialize};
@@ -94,8 +96,25 @@ async fn editor_id(repo: &Repository, admin: &UserContext) -> Result<u32> {
         .id)
 }
 
-pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
-    let repo = &f.repo;
+struct Fixture<'a> {
+    repo: &'a Repository,
+    pool: &'a DbPool,
+    prefix: &'a TablePrefix,
+}
+
+impl Fixture<'_> {
+    fn table(&self, name: &str) -> String {
+        self.prefix.quoted_table(self.pool.kind(), name)
+    }
+}
+
+pub(super) async fn run(
+    repo: &Repository,
+    pool: &DbPool,
+    prefix: &TablePrefix,
+    case: Scenario,
+) -> Result<Observation> {
+    let f = Fixture { repo, pool, prefix };
     let admin = repo.user_context(1).await?;
     // Publish before creating scenario roles so role creation must index existing entities.
     let book = repo
@@ -172,15 +191,20 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
     // Check before any entity rebuild can repair missing rows from role creation.
     for &role in &role_ids {
         for key in keys {
-            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {joint} WHERE role_id=? AND entity_id=? AND entity_type=?)"
-            )))
-            .bind(role)
-            .bind(key.id)
-            .bind(key.kind.as_str())
-            .fetch_one(&f.pool)
-            .await?;
-            if !exists {
+            let exists = f
+                .pool
+                .acquire()
+                .await?
+                .fetch_optional(
+                    Sql::new(sqlx::AssertSqlSafe(format!(
+                        "SELECT 1 FROM {joint} WHERE role_id=? AND entity_id=? AND entity_type=?"
+                    )))
+                    .bind(i64::from(role))
+                    .bind(i64::try_from(key.id)?)
+                    .bind(key.kind.as_str()),
+                )
+                .await?;
+            if exists.is_none() {
                 return Err(format!("role {role} was not materialized for {key:?}").into());
             }
         }
@@ -191,7 +215,7 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
             C => chapter.entity.key,
             P => page.entity.key,
         };
-        mutate(f, &admin, &user, &role_ids, key, step).await?;
+        mutate(&f, &admin, &user, &role_ids, key, step).await?;
     }
     let entity = repo
         .entity(page.entity.key)
@@ -210,17 +234,24 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
         .into());
     }
     let roles = f.table("roles");
-    let rows: Vec<(Option<String>, u8, Option<u32>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT r.display_name, j.status, j.owner_id FROM {joint} j
+    let rows = f
+        .pool
+        .acquire()
+        .await?
+        .fetch_all(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "SELECT r.display_name, j.status, j.owner_id FROM {joint} j
         LEFT JOIN {roles} r ON r.id=j.role_id WHERE j.entity_type=? AND j.entity_id=?"
-    )))
-    .bind("page")
-    .bind(entity.key.id)
-    .fetch_all(&f.pool)
-    .await?;
+            )))
+            .bind("page")
+            .bind(i64::try_from(entity.key.id)?),
+        )
+        .await?;
     let mut joint_statuses = Vec::new();
-    for (role, status, owner) in rows {
-        let role = role.ok_or("materialized permission references a missing role")?;
+    for row in rows {
+        let role = row.text(0)?.to_owned();
+        let status = u8::try_from(row.integer(1)?)?;
+        let owner = row.try_get::<Option<u32>, _>(2)?;
         if owner.is_some() && owner != entity.owned_by {
             return Err(format!("incorrect materialized owner for {role}: {owner:?}").into());
         }
@@ -236,7 +267,7 @@ pub(super) async fn run(f: &Fixture, case: Scenario) -> Result<Observation> {
 }
 
 async fn mutate(
-    f: &Fixture,
+    f: &Fixture<'_>,
     admin: &UserContext,
     user: &UserContext,
     role_ids: &[u32],
@@ -244,14 +275,37 @@ async fn mutate(
     step: Mutation,
 ) -> Result<()> {
     let table = f.table("entity_permissions");
-    let mut rules: Vec<EntityPermissionRule> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT role_id, `view`, `create`, `update`, `delete` FROM {table}
+    let q = match f.pool.kind() {
+        DbKind::MySql | DbKind::MariaDb => '`',
+        DbKind::Postgres | DbKind::Sqlite => '"',
+    };
+    let rows = f
+        .pool
+        .acquire()
+        .await?
+        .fetch_all(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "SELECT role_id, CASE WHEN {q}view{q} THEN 1 ELSE 0 END,
+         CASE WHEN {q}create{q} THEN 1 ELSE 0 END, CASE WHEN {q}update{q} THEN 1 ELSE 0 END,
+         CASE WHEN {q}delete{q} THEN 1 ELSE 0 END FROM {table}
          WHERE entity_id=? AND entity_type=?"
-    )))
-    .bind(key.id)
-    .bind(key.kind.as_str())
-    .fetch_all(&f.pool)
-    .await?;
+            )))
+            .bind(i64::try_from(key.id)?)
+            .bind(key.kind.as_str()),
+        )
+        .await?;
+    let mut rules = rows
+        .iter()
+        .map(|row| {
+            Ok(EntityPermissionRule {
+                role_id: u32::try_from(row.integer(0)?)?,
+                view: row.integer(1)? != 0,
+                create: row.integer(2)? != 0,
+                update: row.integer(3)? != 0,
+                delete: row.integer(4)? != 0,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut set_rule = |role_id, view| {
         rules.retain(|rule| rule.role_id != role_id);
         rules.push(EntityPermissionRule {
@@ -266,7 +320,7 @@ async fn mutate(
         Mutation::SetFallback(_, view) => set_rule(0, view),
         Mutation::SetRole(_, role, view) => set_rule(role.id(role_ids)?, view),
         Mutation::ChangeOwner(_, Reader) => owner = Some(user.id()),
-        Mutation::ChangeOwner(_, Editor) => owner = Some(editor_id(&f.repo, admin).await?),
+        Mutation::ChangeOwner(_, Editor) => owner = Some(editor_id(f.repo, admin).await?),
         Mutation::SetRestricted(_, role, view) => {
             rules.clear();
             rules.push(EntityPermissionRule::default());
@@ -278,7 +332,7 @@ async fn mutate(
         }
     }
     // The updater replaces the rule set and rebuilds the entity in the same transaction.
-    PermissionsUpdater::new(&f.repo)
+    PermissionsUpdater::new(f.repo)
         .update_entity_permissions(admin, key, &rules, owner)
         .await?;
     Ok(())

@@ -3,10 +3,11 @@ use std::{
     time::Duration,
 };
 
+use crate::db::QueryBuilder;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dom_query::Document;
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use url::Url;
 
 use super::php_truthy;
@@ -151,8 +152,8 @@ impl<'a> ExportFormatter<'a> {
         self.actor.require(Permission::ContentExport)?;
         let (kind, slug, parent) =
             if let Some((kind @ (EntityType::Page | EntityType::Chapter), slug)) = child {
-                let entities = self.repo.prefix.table("entities");
-                let book_id = sqlx::query_scalar(AssertSqlSafe(format!(
+                let entities = self.repo.table("entities");
+                let book_id = crate::db::query_scalar(AssertSqlSafe(format!(
                     "SELECT id FROM {entities} WHERE type='book' AND deleted_at IS NULL AND slug=?"
                 )))
                 .bind(book)
@@ -230,9 +231,9 @@ impl<'a> ExportFormatter<'a> {
     }
 
     async fn chapter_pages(&self, chapter: u64, drafts: bool) -> DomainResult<Vec<Page>> {
-        let entities = self.repo.prefix.table("entities");
-        let bodies = self.repo.prefix.table("entity_page_data");
-        let mut query = QueryBuilder::<MySql>::new(format!(
+        let entities = self.repo.table("entities");
+        let bodies = self.repo.table("entity_page_data");
+        let mut query = QueryBuilder::new(format!(
             "SELECT e.*,p.* FROM {entities} e JOIN {bodies} p ON p.page_id=e.id WHERE              e.type='page' AND e.deleted_at IS NULL AND e.chapter_id="
         ));
         query.push_bind(chapter);
@@ -241,7 +242,7 @@ impl<'a> ExportFormatter<'a> {
         if drafts {
             access.restrict_drafts_sql(&mut query);
         } else {
-            query.push(" AND p.draft=0");
+            query.push(" AND p.draft=FALSE");
         }
         query.push(" ORDER BY p.draft DESC,e.priority ASC,e.id ASC");
         Ok(query.build_query_as().fetch_all(&self.repo.pool).await?)

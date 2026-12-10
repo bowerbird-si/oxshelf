@@ -1,6 +1,7 @@
+use crate::db::QueryBuilder;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, FromRow, MySql, QueryBuilder};
+use sqlx::{AssertSqlSafe, FromRow};
 
 use crate::{
     DomainError, DomainResult,
@@ -48,6 +49,17 @@ pub struct Import {
     #[serde(skip)]
     metadata: String,
 }
+crate::db::row_projection!(Import {
+    r#type => (rename = "type"),
+    id,
+    name,
+    size,
+    path,
+    created_by,
+    created_at,
+    updated_at,
+    metadata,
+});
 
 fn serialize_date<S: serde::Serializer>(
     value: &Option<time::OffsetDateTime>,
@@ -117,8 +129,8 @@ impl<'a> ImportRepo<'a> {
     /// Lists pending imports, scoped to the uploader unless they can manage settings.
     pub async fn list(&self, actor: &UserContext) -> DomainResult<Vec<Import>> {
         ensure_import(actor)?;
-        let table = self.repo.prefix.table("imports");
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.repo.table("imports");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id,name,size,type,path,created_by,created_at,updated_at,metadata FROM {table}
              WHERE (? OR created_by=?) ORDER BY id DESC"
         )))
@@ -149,15 +161,15 @@ impl<'a> ImportRepo<'a> {
             filterable_fields: None,
         };
         let listing = ListingQuery::parse(config, &spec, parameters);
-        let table = self.repo.prefix.table("imports");
+        let table = self.repo.table("imports");
         let query = |select: &str| {
-            let mut query = QueryBuilder::<MySql>::new(format!("SELECT {select} FROM {table} i WHERE ("));
+            let mut query = QueryBuilder::new(format!("SELECT {select} FROM {table} i WHERE ("));
             query
                 .push_bind(actor.has(Permission::SettingsManage))
                 .push(" OR i.created_by=")
                 .push_bind(actor.id())
                 .push(")");
-            listing.push_filters(&mut query);
+            listing.push_filters_for(&mut query, self.repo.kind());
             query
         };
         let total: i64 = query("COUNT(*)")
@@ -177,8 +189,8 @@ impl<'a> ImportRepo<'a> {
     /// Reads a visible pending import.
     pub async fn find(&self, actor: &UserContext, id: u32) -> DomainResult<Import> {
         ensure_import(actor)?;
-        let table = self.repo.prefix.table("imports");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.repo.table("imports");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id,name,size,type,path,created_by,created_at,updated_at,metadata FROM {table}
              WHERE id=? AND (? OR created_by=?)"
         )))
@@ -258,12 +270,12 @@ impl<'a> ImportRepo<'a> {
         {
             return Err(DomainError::Storage.into());
         }
-        let table = self.repo.prefix.table("imports");
+        let table = self.repo.table("imports");
         let result = async {
-            let mut tx = self.repo.pool.begin().await?;
-            let inserted = sqlx::query(AssertSqlSafe(format!(
+            let mut tx = self.repo.pool.begin_write().await?;
+            let inserted = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {table} (name,size,type,path,metadata,created_by,created_at,updated_at)
-             VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(),UTC_TIMESTAMP())"
+             VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(&name)
             .bind(size)
@@ -271,9 +283,9 @@ impl<'a> ImportRepo<'a> {
             .bind(&path)
             .bind(metadata)
             .bind(actor.id())
-            .execute(&mut *tx)
+            .insert_id(&mut *tx)
             .await?;
-            let id = inserted.last_insert_id() as u32;
+            let id = inserted as u32;
             let event = self.audit(&mut tx, actor, "import_create", id, &name).await?;
             self.repo.commit_with_activities(tx, [&event]).await?;
             Ok::<_, DomainError>(id)
@@ -299,10 +311,10 @@ impl<'a> ImportRepo<'a> {
     ) -> Result<ImportedEntity, ImportUploadError> {
         use tokio::io::AsyncReadExt;
         ensure_import(actor)?;
-        let mut tx = self.repo.pool.begin().await.map_err(DomainError::from)?;
+        let mut tx = self.repo.pool.begin_write().await.map_err(DomainError::from)?;
         self.repo.lock_domain(&mut tx).await.map_err(DomainError::from)?;
-        let table = self.repo.prefix.table("imports");
-        let (path, name): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.repo.table("imports");
+        let (path, name): (String, String) = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT path,name FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
         )))
         .bind(id)
@@ -341,7 +353,7 @@ impl<'a> ImportRepo<'a> {
         };
         let result = async {
             let entity = runner.run(&mut tx, parent).await?;
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -380,9 +392,9 @@ impl<'a> ImportRepo<'a> {
     /// Deletes a visible pending ZIP and its private stored object.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         ensure_import(actor)?;
-        let table = self.repo.prefix.table("imports");
-        let mut tx = self.repo.pool.begin().await?;
-        let (path, name): (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.repo.table("imports");
+        let mut tx = self.repo.pool.begin_write().await?;
+        let (path, name): (String, String) = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT path,name FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
         )))
         .bind(id)
@@ -391,7 +403,7 @@ impl<'a> ImportRepo<'a> {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(DomainError::NotFound)?;
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -405,7 +417,7 @@ impl<'a> ImportRepo<'a> {
     }
     async fn audit(
         &self,
-        tx: &mut sqlx::MySqlConnection,
+        tx: &mut crate::db::DbConn,
         actor: &UserContext,
         event: &'static str,
         id: u32,

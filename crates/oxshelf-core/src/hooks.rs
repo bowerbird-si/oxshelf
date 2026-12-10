@@ -1,12 +1,14 @@
 //! Transaction-scoped notifications for derived entity data such as search and references.
 
+use crate::db::DbTx;
+
+use crate::db::DbConn;
 use crate::{
     DomainResult,
     models::{Entity, EntityKey},
     repository::Repository,
     schema::TablePrefix,
 };
-use sqlx::{MySql, MySqlConnection, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// An entity change whose writes are visible on the hook's transaction connection.
@@ -73,7 +75,7 @@ pub type HookFuture<'a> = Pin<Box<dyn Future<Output = DomainResult<()>> + Send +
 /// struct Noop;
 /// impl DomainHook for Noop {
 ///     fn on_entity_event<'a>(
-///         &'a self, _: &'a mut sqlx::MySqlConnection, _: &'a TablePrefix, _: EntityEvent<'a>,
+///         &'a self, _: &'a mut oxshelf_core::db::DbConn, _: &'a TablePrefix, _: EntityEvent<'a>,
 ///     ) -> HookFuture<'a> {
 ///         Box::pin(async { Ok(()) })
 ///     }
@@ -83,7 +85,7 @@ pub trait DomainHook: Send + Sync {
     /// Runs after the operation's writes, before its transaction commits. The default does nothing.
     fn on_entity_event<'a>(
         &'a self,
-        _db: &'a mut MySqlConnection,
+        _db: &'a mut DbConn,
         _prefix: &'a TablePrefix,
         _event: EntityEvent<'a>,
     ) -> HookFuture<'a> {
@@ -99,7 +101,7 @@ pub trait DomainHook: Send + Sync {
 /// always dispatch hooks on the originating repository namespace.
 pub struct DomainTransaction<'a> {
     repo: &'a Repository,
-    tx: Transaction<'a, MySql>,
+    tx: DbTx,
 }
 
 impl DomainTransaction<'_> {
@@ -108,7 +110,15 @@ impl DomainTransaction<'_> {
     }
 
     /// Returns the underlying transaction connection for reads and writes.
-    pub fn conn(&mut self) -> &mut MySqlConnection {
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository) -> oxshelf_core::DomainResult<()> {
+    /// let mut tx = repo.begin_domain_transaction().await?;
+    /// let _ = tx.conn().fetch_optional(oxshelf_core::db::Sql::new("SELECT 1")).await?;
+    /// tx.commit().await
+    /// # }
+    /// ```
+    pub fn conn(&mut self) -> &mut DbConn {
         &mut self.tx
     }
 
@@ -193,14 +203,13 @@ impl Repository {
     /// # }
     /// ```
     pub async fn begin_domain_transaction(&self) -> DomainResult<DomainTransaction<'_>> {
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let tx = self.begin_domain().await?;
         Ok(DomainTransaction { repo: self, tx })
     }
 
     pub(crate) async fn emit_entity_event(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         event: EntityEvent<'_>,
     ) -> DomainResult<()> {
         for hook in self.domain_hooks.iter() {

@@ -1,8 +1,9 @@
+use crate::db::DbConn;
 use crate::{
     models::{Entity, EntityKey},
     repository::Repository,
 };
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 /// Failure in an OxShelf domain operation.
 ///
@@ -59,21 +60,21 @@ pub enum DomainError {
 pub type DomainResult<T> = Result<T, DomainError>;
 
 impl Repository {
-    pub(crate) async fn lock_entity(&self, db: &mut MySqlConnection, key: EntityKey) -> DomainResult<Entity> {
-        let table = self.prefix.table("entities");
-        sqlx::query_as(AssertSqlSafe(format!(
+    pub(crate) async fn lock_entity(&self, db: &mut DbConn, key: EntityKey) -> DomainResult<Entity> {
+        let table = self.table("entities");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id = ? AND type = ? AND deleted_at IS NULL FOR UPDATE"
         )))
         .bind(key.id)
         .bind(key.kind.as_str())
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or(DomainError::NotFound)
     }
 
     pub(crate) async fn record_activity(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: u32,
         event: &'static str,
         key: EntityKey,
@@ -81,8 +82,8 @@ impl Repository {
     ) -> sqlx::Result<crate::activity::ActivityEvent> {
         let descriptor;
         let detail = if detail.is_empty() {
-            let table = self.prefix.table("entities");
-            let name: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let table = self.table("entities");
+            let name: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT name FROM {table} WHERE id=? AND type=?"
             )))
             .bind(key.id)
@@ -102,7 +103,7 @@ impl Repository {
 
     pub(crate) async fn record_activity_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: u32,
         event: &'static str,
         target: (u64, &str),
@@ -116,13 +117,19 @@ impl Repository {
 impl Repository {
     // All hierarchy, membership and grant changes share a lock. BookStack's schema has
     // no unique composite slug constraint, so a read-check-write requires serialization.
-    pub(crate) async fn lock_domain(&self, db: &mut MySqlConnection) -> sqlx::Result<()> {
-        let roles = self.prefix.table("roles");
-        sqlx::query_scalar::<_, u32>(AssertSqlSafe(format!(
+    pub(crate) async fn lock_domain(&self, db: &mut DbConn) -> sqlx::Result<()> {
+        if db.kind() == crate::db::DbKind::Postgres {
+            return crate::db::postgres_lock(db, &self.prefix, "domain").await;
+        }
+        if db.kind() == crate::db::DbKind::Sqlite {
+            return Ok(());
+        }
+        let roles = self.table("roles");
+        crate::db::query_scalar::<u32>(AssertSqlSafe(format!(
             "SELECT id FROM {roles} WHERE system_name=? FOR UPDATE"
         )))
         .bind("admin")
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await?;
         Ok(())
     }

@@ -755,12 +755,14 @@ async fn delete_commit_failure_retains_the_archive_and_pending_row() -> Result {
         fn enqueue<'a>(
             &'a self,
             _: &'a Repository,
-            db: &'a mut sqlx::MySqlConnection,
+            db: &'a mut oxshelf_core::db::DbConn,
             event: &'a ActivityEvent,
         ) -> DispatchFuture<'a> {
             Box::pin(async move {
                 if event.record.event.as_str() == "import_delete" {
-                    let connection: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(db).await?;
+                    let connection: u64 = oxshelf_core::db::query_scalar("SELECT CONNECTION_ID()")
+                        .fetch_one(db)
+                        .await?;
                     sqlx::query(AssertSqlSafe(format!("KILL CONNECTION {connection}")))
                         .execute(&self.0)
                         .await?;

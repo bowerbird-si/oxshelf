@@ -1,8 +1,12 @@
 //! BookStack activity taxonomy, IP masking, and post-commit listeners.
 
+use crate::db::DbTx;
+use crate::db::QueryBuilder;
+
 use crate::DomainResult;
+use crate::db::DbConn;
 use crate::{models::EntityKey, repository::Repository};
-use sqlx::{AssertSqlSafe, MySql, MySqlConnection, Transaction};
+use sqlx::AssertSqlSafe;
 use std::sync::Arc;
 
 pub use crate::models::Activity as ActivityRecord;
@@ -200,7 +204,7 @@ pub trait ActivityDispatcher: Send + Sync {
     fn enqueue<'a>(
         &'a self,
         repo: &'a Repository,
-        db: &'a mut MySqlConnection,
+        db: &'a mut DbConn,
         event: &'a ActivityEvent,
     ) -> DispatchFuture<'a>;
 }
@@ -221,7 +225,7 @@ impl Repository {
     /// An enqueue failure rolls back the transaction, including all activity and job writes.
     pub async fn commit_with_activities<'a>(
         &self,
-        mut tx: Transaction<'_, MySql>,
+        mut tx: DbTx,
         events: impl IntoIterator<Item = &'a ActivityEvent>,
     ) -> DomainResult<()> {
         let events: Vec<_> = events.into_iter().collect();
@@ -255,7 +259,7 @@ impl Repository {
     /// Use [Self::commit_with_activities] to commit the record and its jobs together.
     pub async fn record_activity_with_ip(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: u32,
         event: &'static str,
         detail: ActivityDetail,
@@ -271,7 +275,7 @@ impl Repository {
 
     pub(crate) async fn write_activity(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: u32,
         event: &'static str,
         target: Option<(u64, &str)>,
@@ -281,10 +285,10 @@ impl Repository {
         let id = self
             .insert_activity(db, actor, event, target, text, masked_ip)
             .await?;
-        let table = self.prefix.table("activities");
-        let record = sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?")))
+        let table = self.table("activities");
+        let record = crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?")))
             .bind(id)
-            .fetch_one(db)
+            .fetch_one(&mut *db)
             .await?;
         let detail = target
             .and_then(|(id, kind)| {
@@ -308,7 +312,7 @@ impl Repository {
 
     pub(crate) async fn insert_activity(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: u32,
         event: &'static str,
         target: Option<(u64, &str)>,
@@ -323,15 +327,15 @@ impl Repository {
                         ActivityType::IMPORT_CREATE | ActivityType::IMPORT_DELETE | ActivityType::IMPORT_RUN
                     ))
         });
-        let table = self.prefix.table("activities");
+        let table = self.table("activities");
         let ip = masked_ip
             .map(str::to_owned)
             .or_else(|| AUDIT_IP.try_with(Clone::clone).ok())
             .unwrap_or_default();
-        let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())")))
+        let id = crate::db::query(AssertSqlSafe(format!("INSERT INTO {table} (type, detail, user_id, ip, loggable_id, loggable_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")))
             .bind(event).bind(detail).bind(actor).bind(ip)
             .bind(target.map(|target| target.0)).bind(target.map(|target| target.1))
-            .execute(&mut *db).await?.last_insert_id();
+            .insert_id(&mut *db).await?;
         self.insert_mcp_attribution(db, crate::mcp::attribution::Target::Activity, id)
             .await?;
         Ok(id)
@@ -341,21 +345,21 @@ impl Repository {
 impl Repository {
     /// Looks up an audit target, including items pending in the recycle bin.
     pub async fn audit_entity(&self, key: EntityKey) -> sqlx::Result<Option<crate::models::Entity>> {
-        self.audit_entity_on(&mut *self.pool.acquire().await?, key).await
+        self.audit_entity_on(&mut self.pool.acquire().await?, key).await
     }
 
     pub(crate) async fn audit_entity_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         key: EntityKey,
     ) -> sqlx::Result<Option<crate::models::Entity>> {
-        let table = self.prefix.table("entities");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("entities");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND type=?"
         )))
         .bind(key.id)
         .bind(key.kind.as_str())
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 }
@@ -391,8 +395,8 @@ impl Repository {
         use crate::permissions::Permission;
         actor.require(Permission::SettingsManage)?;
         actor.require(Permission::UsersManage)?;
-        let table = self.prefix.table("activities");
-        let mut query = sqlx::QueryBuilder::new(format!("SELECT * FROM {table} WHERE 1=1"));
+        let table = self.table("activities");
+        let mut query = QueryBuilder::new(format!("SELECT * FROM {table} WHERE 1=1"));
         if !filters.event.is_empty() {
             query.push(" AND type=").push_bind(filters.event);
         }
@@ -403,17 +407,22 @@ impl Repository {
                 query.push(" AND 1=0");
             }
         }
+        let timestamp_type = match self.kind() {
+            crate::db::DbKind::MySql | crate::db::DbKind::MariaDb => " AS DATETIME)",
+            crate::db::DbKind::Postgres => " AS TIMESTAMPTZ)",
+            crate::db::DbKind::Sqlite => " AS TEXT)",
+        };
         if !filters.date_from.is_empty() {
             query
                 .push(" AND created_at>=CAST(")
                 .push_bind(filters.date_from)
-                .push(" AS DATETIME)");
+                .push(timestamp_type);
         }
         if !filters.date_to.is_empty() {
             query
                 .push(" AND created_at<=CAST(")
                 .push_bind(filters.date_to)
-                .push(" AS DATETIME)");
+                .push(timestamp_type);
         }
         if !filters.ip.is_empty() {
             let prefix = format!(
@@ -456,7 +465,7 @@ impl Repository {
         user: &crate::models::User,
         method: &str,
     ) -> DomainResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         let event = self
             .record_activity_with_ip(
                 &mut tx,
@@ -477,7 +486,7 @@ impl Repository {
         event_type: &'static str,
         detail: &str,
     ) -> DomainResult<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_write().await?;
         let event = self
             .record_activity_with_ip(
                 &mut tx,
@@ -493,8 +502,8 @@ impl Repository {
 
     /// Looks up the current creation time of an account referenced by the audit log.
     pub async fn audit_user_created_at(&self, id: u32) -> sqlx::Result<Option<time::OffsetDateTime>> {
-        let table = self.prefix.table("users");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.table("users");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT created_at FROM {table} WHERE id=?"
         )))
         .bind(id)

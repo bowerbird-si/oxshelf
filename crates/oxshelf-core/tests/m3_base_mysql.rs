@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Result, live};
+use oxshelf_core::db::{DbPool, QueryBuilder};
 use oxshelf_core::{
     DomainError,
     activity::{ActivityDetail, ActivityEvent, ActivityFuture, ActivityListener, ActivityType, IpFormatter},
@@ -14,7 +15,7 @@ use oxshelf_core::{
     repository::Repository,
     users::UserInput,
 };
-use sqlx::{AssertSqlSafe, QueryBuilder};
+use sqlx::AssertSqlSafe;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -172,7 +173,7 @@ async fn api_token_crud_masks_secrets_and_notifies_after_commit() -> Result {
         ));
 
         // Add an entity activity in a separate transaction and publish the committed event.
-        let mut tx = f.pool.begin().await?;
+        let mut tx = DbPool::from(f.pool.clone()).begin_write().await?;
         let ip = IpFormatter::new("10.20.30.40", 2).format();
         let event = repo
             .record_activity_with_ip(
@@ -337,6 +338,7 @@ async fn listing_filters_total_and_paged_data_with_bound_arguments() -> Result {
             fields: &[("id", "r.id"), ("name", "r.display_name")],
             filterable_fields: None,
         };
+        let pool = DbPool::from(f.pool.clone());
         let roles = f.table("roles");
         let listing = ListingQuery::parse(
             &config,
@@ -350,13 +352,13 @@ async fn listing_filters_total_and_paged_data_with_bound_arguments() -> Result {
         );
         let mut total = QueryBuilder::new(format!("SELECT COUNT(*) FROM {roles} r WHERE 1=1"));
         listing.push_filters(&mut total);
-        let total: i64 = total.build_query_scalar().fetch_one(&f.pool).await?;
+        let total: i64 = total.build_query_scalar().fetch_one(&pool).await?;
         assert_eq!(total, 3);
 
         let mut rows = QueryBuilder::new(format!("SELECT r.id FROM {roles} r WHERE 1=1"));
         listing.push_filters(&mut rows);
         listing.push_page(&mut rows);
-        let data: Vec<u32> = rows.build_query_scalar().fetch_all(&f.pool).await?;
+        let data: Vec<u32> = rows.build_query_scalar().fetch_all(&pool).await?;
         assert_eq!(data, [3, 2]);
         Ok(())
     })

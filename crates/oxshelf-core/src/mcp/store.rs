@@ -4,8 +4,9 @@ mod records;
 
 pub use records::*;
 
+use crate::db::DbConn;
 use laravel_rust_mcp_oauth::protocol::{pkce, redirect_uri, secret};
-use sqlx::{AssertSqlSafe, MySqlConnection, types::Json};
+use sqlx::{AssertSqlSafe, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 use time::{Duration, OffsetDateTime};
@@ -46,50 +47,41 @@ impl Repository {
 
 impl McpOAuthStore<'_> {
     fn table(self, suffix: &str) -> String {
-        self.repo.prefix.table(suffix)
+        self.repo.table(suffix)
     }
 
     /// Looks up a registration by its byte-exact public identifier.
     pub async fn find_client(&self, id: &str) -> sqlx::Result<Option<Client>> {
-        self.public_client_on(&mut *self.repo.pool.acquire().await?, id, false)
+        self.public_client_on(&mut self.repo.pool.acquire().await?, id, false)
             .await
     }
 
     /// Looks up a registration by its internal ID.
     pub async fn client_by_id(&self, id: &str) -> sqlx::Result<Option<Client>> {
-        self.client_on(&mut *self.repo.pool.acquire().await?, id, false)
+        self.client_on(&mut self.repo.pool.acquire().await?, id, false)
             .await
     }
 
-    async fn public_client_on(
-        &self,
-        db: &mut MySqlConnection,
-        id: &str,
-        lock: bool,
-    ) -> sqlx::Result<Option<Client>> {
+    async fn public_client_on(&self, db: &mut DbConn, id: &str, lock: bool) -> sqlx::Result<Option<Client>> {
         let table = self.table(CLIENT);
         let lock = if lock { " FOR UPDATE" } else { "" };
-        Ok(sqlx::query_as::<_, Client>(AssertSqlSafe(format!(
-            "SELECT * FROM {table} WHERE client_id=? AND OCTET_LENGTH(client_id)=OCTET_LENGTH(?){lock}"
+        // The additive schema gives this unique index an exact, no-pad
+        // collation on every engine. Keep it usable for row locks.
+        Ok(crate::db::query_as::<Client>(AssertSqlSafe(format!(
+            "SELECT * FROM {table} WHERE client_id=?{lock}"
         )))
         .bind(id)
-        .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .filter(|client| client.client_id.as_bytes() == id.as_bytes()))
     }
 
-    async fn client_on(
-        &self,
-        db: &mut MySqlConnection,
-        id: &str,
-        lock: bool,
-    ) -> sqlx::Result<Option<Client>> {
+    async fn client_on(&self, db: &mut DbConn, id: &str, lock: bool) -> sqlx::Result<Option<Client>> {
         let table = self.table(CLIENT);
         let lock = if lock { " FOR UPDATE" } else { "" };
-        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?{lock}")))
+        crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id=?{lock}")))
             .bind(id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await
     }
 
@@ -103,7 +95,7 @@ impl McpOAuthStore<'_> {
         metadata: &ClientMetadata,
         now: OffsetDateTime,
     ) -> sqlx::Result<Option<Client>> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         // A no-op duplicate-key update serializes first-time writers too. Unlike
         // INSERT IGNORE it does not hide data or constraint errors.
         let inserted = self
@@ -137,7 +129,7 @@ impl McpOAuthStore<'_> {
 
     /// Clears callbacks, creating a tombstone if the identifier has not yet been registered.
     pub async fn invalidate_cimd_client(&self, id: &str, now: OffsetDateTime) -> sqlx::Result<()> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         self.insert_client(
             &mut tx,
             &ClientMetadata {
@@ -166,12 +158,12 @@ impl McpOAuthStore<'_> {
 
     async fn write_metadata(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         client: &Client,
         now: OffsetDateTime,
     ) -> sqlx::Result<()> {
         let table = self.table(CLIENT);
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET name=?, client_uri=?, logo_uri=?, redirect_uris=?, family=?,
              metadata_fetched_at=?, updated_at=? WHERE id=?"
         )))
@@ -183,7 +175,7 @@ impl McpOAuthStore<'_> {
         .bind(client.metadata_fetched_at)
         .bind(now)
         .bind(&client.id)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
@@ -195,7 +187,7 @@ impl McpOAuthStore<'_> {
         now: OffsetDateTime,
     ) -> sqlx::Result<String> {
         self.insert_client(
-            &mut *self.repo.pool.acquire().await?,
+            &mut self.repo.pool.acquire().await?,
             metadata,
             Registration::Dcr,
             now,
@@ -205,7 +197,7 @@ impl McpOAuthStore<'_> {
 
     async fn insert_client(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         metadata: &ClientMetadata,
         registration: Registration,
         now: OffsetDateTime,
@@ -213,37 +205,45 @@ impl McpOAuthStore<'_> {
         let table = self.table(CLIENT);
         let id = Ulid::new().to_string();
         let (source, fetched_at, conflict) = match registration {
-            Registration::Cimd => ("cimd", Some(now), " ON DUPLICATE KEY UPDATE id=id"),
+            Registration::Cimd => (
+                "cimd",
+                Some(now),
+                if db.kind().mysql_family() {
+                    " ON DUPLICATE KEY UPDATE id=id"
+                } else {
+                    " ON CONFLICT (client_id) DO NOTHING"
+                },
+            ),
             Registration::Dcr => ("dcr", None, ""),
         };
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (id, client_id, registration, name, client_uri, logo_uri, redirect_uris,
              family, metadata_fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?){conflict}"
         )))
         .bind(&id).bind(&metadata.client_id).bind(source).bind(&metadata.name).bind(&metadata.client_uri)
         .bind(&metadata.logo_uri).bind(Json(&metadata.redirect_uris)).bind(&metadata.family)
-        .bind(fetched_at).bind(now).bind(now).execute(db).await?;
+        .bind(fetched_at).bind(now).bind(now).execute(&mut *db).await?;
         Ok(id)
     }
 
     /// Records client use, writing at most once in a five-minute window.
     pub async fn touch_client(&self, id: &str, now: OffsetDateTime) -> sqlx::Result<()> {
-        self.touch_usage(&mut *self.repo.pool.acquire().await?, CLIENT, id, now)
+        self.touch_usage(&mut self.repo.pool.acquire().await?, CLIENT, id, now)
             .await
     }
 
     async fn touch_usage(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         suffix: &'static str,
         id: &str,
         now: OffsetDateTime,
     ) -> sqlx::Result<()> {
         let table = self.table(suffix);
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET last_used_at=?, updated_at=? WHERE id=? AND (last_used_at IS NULL OR last_used_at<=?)"
         )))
-        .bind(now).bind(now).bind(id).bind(now.saturating_sub(USAGE_INTERVAL)).execute(db).await?;
+        .bind(now).bind(now).bind(id).bind(now.saturating_sub(USAGE_INTERVAL)).execute(&mut *db).await?;
         Ok(())
     }
 
@@ -258,12 +258,12 @@ impl McpOAuthStore<'_> {
     ) -> sqlx::Result<String> {
         let id = Ulid::from(rand::random::<u128>()).to_string();
         let table = self.table(PENDING);
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         // Acquire the parent before inserting the pending child, as pruning does.
         self.client_on(&mut tx, client, true)
             .await?
             .ok_or(sqlx::Error::RowNotFound)?;
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (id, mcp_oauth_client_id, redirect_uri, code_challenge, resource,
              scopes, state, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
@@ -286,7 +286,7 @@ impl McpOAuthStore<'_> {
     /// Reads an unexpired pending request from the writer.
     pub async fn find_live_pending(&self, id: &str, now: OffsetDateTime) -> sqlx::Result<Option<Pending>> {
         let table = self.table(PENDING);
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND expires_at>?"
         )))
         .bind(id)
@@ -306,12 +306,12 @@ impl McpOAuthStore<'_> {
         now: OffsetDateTime,
         decide: impl FnOnce(&Pending, &Client, &str) -> sqlx::Result<PendingAction<Display>>,
     ) -> DomainResult<Option<PendingDecision<Display>>> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         // Serialize with role changes, MFA reset and wiki renames before taking OAuth row locks.
         self.repo.lock_domain(&mut tx).await?;
         let wiki_name = SettingsRepo::new(self.repo).get_on(&mut tx, "app-name").await?;
         let table = self.table(PENDING);
-        let client_id: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let client_id: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT mcp_oauth_client_id FROM {table} WHERE id=? AND expires_at>?"
         )))
         .bind(id)
@@ -327,7 +327,7 @@ impl McpOAuthStore<'_> {
             // The client's FK cascade also removes its pending requests.
             return Ok(None);
         };
-        let pending: Option<Pending> = sqlx::query_as(AssertSqlSafe(format!(
+        let pending: Option<Pending> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND expires_at>? FOR UPDATE"
         )))
         .bind(id)
@@ -366,7 +366,7 @@ impl McpOAuthStore<'_> {
         } else {
             None
         };
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -374,7 +374,7 @@ impl McpOAuthStore<'_> {
         Ok(result)
     }
 
-    async fn check_approver(&self, db: &mut MySqlConnection, approval: &Approval) -> DomainResult<()> {
+    async fn check_approver(&self, db: &mut DbConn, approval: &Approval) -> DomainResult<()> {
         let id = approval.user_id;
         match self.repo.lock_account(db, id).await {
             Err(DomainError::NotFound) => return Err(DomainError::StaleSession),
@@ -398,17 +398,13 @@ impl McpOAuthStore<'_> {
         Ok(())
     }
 
-    async fn identity_on(
-        &self,
-        db: &mut MySqlConnection,
-        grant: &str,
-    ) -> sqlx::Result<Option<GrantIdentity>> {
+    async fn identity_on(&self, db: &mut DbConn, grant: &str) -> sqlx::Result<Option<GrantIdentity>> {
         let table = self.table(IDENTITY);
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT client_name,client_host,client_verdict FROM {table} WHERE grant_id=?"
         )))
         .bind(grant)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 
@@ -416,31 +412,32 @@ impl McpOAuthStore<'_> {
     // grant-wide evidence. Never pick an arbitrary callback from a mixed set.
     async fn legacy_callbacks_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         user_id: u32,
         grant_id: Option<&str>,
     ) -> sqlx::Result<BTreeMap<String, String>> {
         let grants = self.table(GRANT);
         let codes = self.table(CODE);
         let identities = self.table(IDENTITY);
+        let collation = db.kind().exact_collation();
         let only_grant = if grant_id.is_some() { "AND g.id=?" } else { "" };
-        let mut query = sqlx::query_as(AssertSqlSafe(format!(
+        let mut query = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT g.id, MIN(c.redirect_uri) FROM {grants} g
              JOIN {codes} c ON c.mcp_grant_id=g.id
              LEFT JOIN {identities} i ON i.grant_id=g.id
              WHERE g.user_id=? AND i.grant_id IS NULL {only_grant}
-             GROUP BY g.id HAVING COUNT(DISTINCT CAST(c.redirect_uri AS BINARY))=1"
+             GROUP BY g.id HAVING COUNT(DISTINCT c.redirect_uri COLLATE {collation})=1"
         )))
         .bind(user_id);
         if let Some(id) = grant_id {
             query = query.bind(id);
         }
-        Ok(query.fetch_all(db).await?.into_iter().collect())
+        Ok(query.fetch_all(&mut *db).await?.into_iter().collect())
     }
 
     async fn reuse_grant(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         pending: &Pending,
         approval: &Approval,
         now: OffsetDateTime,
@@ -448,7 +445,7 @@ impl McpOAuthStore<'_> {
         let grants = self.table(GRANT);
         let scopes = &pending.authorization.scopes;
         // The client lock serializes approvals even when no active grant exists.
-        let candidates: Vec<Grant> = sqlx::query_as(AssertSqlSafe(format!(
+        let candidates: Vec<Grant> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {grants} WHERE user_id=? AND mcp_oauth_client_id=? AND revoked_at IS NULL
              ORDER BY id FOR UPDATE"
         )))
@@ -468,7 +465,7 @@ impl McpOAuthStore<'_> {
             }
         }
         let id = Ulid::new().to_string();
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {grants} (id, mcp_oauth_client_id, user_id, scopes, family, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)"
         )))
@@ -482,14 +479,14 @@ impl McpOAuthStore<'_> {
         .execute(&mut *db)
         .await?;
         let identity = self.table(IDENTITY);
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {identity} (grant_id, client_name, client_host, client_verdict) VALUES (?,?,?,?)"
         )))
         .bind(&id)
         .bind(&approval.identity.client_name)
         .bind(&approval.identity.client_host)
         .bind(approval.identity.client_verdict.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(Grant {
             id,
@@ -505,14 +502,14 @@ impl McpOAuthStore<'_> {
 
     async fn insert_code(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         grant: &str,
         auth: &Authorization,
         approval: &Approval,
         now: OffsetDateTime,
     ) -> sqlx::Result<u64> {
         let table = self.table(CODE);
-        Ok(sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (mcp_grant_id, code_hash, redirect_uri, code_challenge, resource, scopes,
              expires_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)"
         )))
@@ -525,9 +522,8 @@ impl McpOAuthStore<'_> {
         .bind(approval.expires_at)
         .bind(now)
         .bind(now)
-        .execute(db)
-        .await?
-        .last_insert_id())
+        .insert_id(&mut *db)
+        .await
     }
 
     /// Spends a code once, validating the public client, callback and PKCE S256.
@@ -543,7 +539,7 @@ impl McpOAuthStore<'_> {
     ) -> sqlx::Result<CodeExchange> {
         let table = self.table(CODE);
         let grants = self.table(GRANT);
-        let hint: Option<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let hint: Option<(String, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT c.mcp_grant_id, g.mcp_oauth_client_id FROM {table} c
              JOIN {grants} g ON g.id=c.mcp_grant_id WHERE c.code_hash=?"
         )))
@@ -553,13 +549,13 @@ impl McpOAuthStore<'_> {
         let Some((grant_id, client_id)) = hint else {
             return Ok(CodeExchange::Missing);
         };
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         // Use the same client -> grant -> code -> token order as consent and FK cascades.
         // Lock the actual client, not the one asserted in the token request.
         let Some(client) = self.client_on(&mut tx, &client_id, true).await? else {
             return Ok(CodeExchange::Missing);
         };
-        let grant: Option<Grant> = sqlx::query_as(AssertSqlSafe(format!(
+        let grant: Option<Grant> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {grants} WHERE id=? FOR UPDATE"
         )))
         .bind(&grant_id)
@@ -568,7 +564,7 @@ impl McpOAuthStore<'_> {
         let Some(grant) = grant.filter(|grant| grant.client_id == client.id) else {
             return Ok(CodeExchange::Missing);
         };
-        let code: Option<Code> = sqlx::query_as(AssertSqlSafe(format!(
+        let code: Option<Code> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE code_hash=? FOR UPDATE"
         )))
         .bind(hash.as_str())
@@ -580,14 +576,14 @@ impl McpOAuthStore<'_> {
         if code.used_at.is_some() {
             // The grant lock serializes with refresh so it cannot insert a successor after the sweep.
             let tokens = self.table(TOKEN);
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {tokens} SET revoked_at=?, updated_at=? WHERE mcp_authorization_code_id=? AND revoked_at IS NULL"
             )))
             .bind(now).bind(now).bind(code.id).execute(&mut *tx).await?;
             tx.commit().await?;
             return Ok(CodeExchange::Replayed);
         }
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET used_at=?, updated_at=? WHERE id=?"
         )))
         .bind(now)
@@ -621,26 +617,26 @@ impl McpOAuthStore<'_> {
         Ok(result)
     }
 
-    async fn active_grant(&self, db: &mut MySqlConnection, id: &str) -> sqlx::Result<Option<Grant>> {
+    async fn active_grant(&self, db: &mut DbConn, id: &str) -> sqlx::Result<Option<Grant>> {
         let table = self.table(GRANT);
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? AND revoked_at IS NULL FOR UPDATE"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 
     async fn insert_pair(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         grant: &str,
         code: Option<u64>,
         pair: &TokenPair,
         now: OffsetDateTime,
     ) -> sqlx::Result<u64> {
         let table = self.table(TOKEN);
-        Ok(sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (mcp_grant_id, mcp_authorization_code_id, access_hash, access_expires_at,
              refresh_hash, refresh_expires_at, scopes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
@@ -653,9 +649,8 @@ impl McpOAuthStore<'_> {
         .bind(pair.scopes.as_ref().map(Json))
         .bind(now)
         .bind(now)
-        .execute(db)
-        .await?
-        .last_insert_id())
+        .insert_id(&mut *db)
+        .await
     }
 
     async fn token_for_digest(&self, digest: &Digest, field: TokenLookup) -> sqlx::Result<Option<Token>> {
@@ -665,21 +660,22 @@ impl McpOAuthStore<'_> {
             TokenLookup::Refresh => "refresh_hash=?",
             TokenLookup::Either => "access_hash=? OR refresh_hash=?",
         };
-        let mut query = sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE {predicate}")))
-            .bind(digest.as_str());
+        let mut query =
+            crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE {predicate}")))
+                .bind(digest.as_str());
         if matches!(field, TokenLookup::Either) {
             query = query.bind(digest.as_str());
         }
         query.fetch_optional(&self.repo.pool).await
     }
 
-    async fn token_on(&self, db: &mut MySqlConnection, id: u64) -> sqlx::Result<Option<Token>> {
+    async fn token_on(&self, db: &mut DbConn, id: u64) -> sqlx::Result<Option<Token>> {
         let table = self.table(TOKEN);
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id=? FOR UPDATE"
         )))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 
@@ -698,7 +694,7 @@ impl McpOAuthStore<'_> {
         let Some(observed) = self.token_for_digest(digest, TokenLookup::Refresh).await? else {
             return Ok(RefreshExchange::Rejected);
         };
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         let Some(grant) = self
             .active_grant(&mut tx, &observed.grant_id)
             .await?
@@ -709,7 +705,7 @@ impl McpOAuthStore<'_> {
         // A successor's FK needs a code lock before the token lock.
         if let Some(code_id) = observed.code_id {
             let codes = self.table(CODE);
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "SELECT id FROM {codes} WHERE id=? FOR UPDATE"
             )))
             .bind(code_id)
@@ -725,7 +721,7 @@ impl McpOAuthStore<'_> {
 
     async fn rotate_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         observed: &Token,
         grant: &Grant,
         now: OffsetDateTime,
@@ -785,7 +781,7 @@ impl McpOAuthStore<'_> {
         if let Some(successor) = successor {
             self.revoke_token(db, successor, now).await?;
         } else {
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {table} SET rotated_at=?, revoked_at=? WHERE id=?"
             )))
             .bind(now)
@@ -795,26 +791,26 @@ impl McpOAuthStore<'_> {
             .await?;
         }
         let id = self.insert_pair(db, &grant.id, token.code_id, &pair, now).await?;
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET replaced_by_id=?, updated_at=? WHERE id=?"
         )))
         .bind(id)
         .bind(now)
         .bind(token.id)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(RefreshExchange::Issued(id))
     }
 
-    async fn revoke_token(&self, db: &mut MySqlConnection, id: u64, now: OffsetDateTime) -> sqlx::Result<()> {
+    async fn revoke_token(&self, db: &mut DbConn, id: u64, now: OffsetDateTime) -> sqlx::Result<()> {
         let table = self.table(TOKEN);
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET revoked_at=?, updated_at=? WHERE id=?"
         )))
         .bind(now)
         .bind(now)
         .bind(id)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
@@ -834,7 +830,7 @@ impl McpOAuthStore<'_> {
         let Some(hint) = self.token_for_digest(&digest, TokenLookup::Access).await? else {
             return Ok(None);
         };
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         let Some(grant) = self.active_grant(&mut tx, &hint.grant_id).await? else {
             return Ok(None);
         };
@@ -852,7 +848,7 @@ impl McpOAuthStore<'_> {
         if token.updated_at == token.created_at {
             let updated = next_version(token.created_at, now);
             let tokens = self.table(TOKEN);
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {tokens} SET updated_at=? WHERE id=?"
             )))
             .bind(updated)
@@ -895,7 +891,7 @@ impl McpOAuthStore<'_> {
         user_id: u32,
         now: OffsetDateTime,
     ) -> sqlx::Result<bool> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         let owns = self
             .active_grant(&mut tx, grant_id)
             .await?
@@ -909,7 +905,7 @@ impl McpOAuthStore<'_> {
 
     /// Revokes all active grants for an account and returns the number revoked.
     pub async fn revoke_all_for_user(&self, user_id: u32, now: OffsetDateTime) -> sqlx::Result<u64> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         let count = self.revoke_all_for_user_on(&mut tx, user_id, now).await?;
         tx.commit().await?;
         Ok(count)
@@ -917,12 +913,12 @@ impl McpOAuthStore<'_> {
 
     pub(crate) async fn revoke_all_for_user_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         user_id: u32,
         now: OffsetDateTime,
     ) -> sqlx::Result<u64> {
         let table = self.table(GRANT);
-        let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let ids: Vec<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE user_id=? AND revoked_at IS NULL ORDER BY id FOR UPDATE"
         )))
         .bind(user_id)
@@ -946,7 +942,7 @@ impl McpOAuthStore<'_> {
         let Some(hint) = self.token_for_digest(digest, TokenLookup::Either).await? else {
             return Ok(());
         };
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         if self
             .active_grant(&mut tx, &hint.grant_id)
             .await?
@@ -966,14 +962,9 @@ impl McpOAuthStore<'_> {
         tx.commit().await
     }
 
-    async fn revoke_locked(
-        &self,
-        db: &mut MySqlConnection,
-        grant: &str,
-        now: OffsetDateTime,
-    ) -> sqlx::Result<()> {
+    async fn revoke_locked(&self, db: &mut DbConn, grant: &str, now: OffsetDateTime) -> sqlx::Result<()> {
         let table = self.table(GRANT);
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET revoked_at=?, updated_at=? WHERE id=?"
         )))
         .bind(now)
@@ -982,22 +973,22 @@ impl McpOAuthStore<'_> {
         .execute(&mut *db)
         .await?;
         let table = self.table(TOKEN);
-        sqlx::query(AssertSqlSafe(format!(
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET revoked_at=?, updated_at=? WHERE mcp_grant_id=? AND revoked_at IS NULL"
         )))
         .bind(now)
         .bind(now)
         .bind(grant)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(())
     }
 
     /// Lists an account's active and retained revoked connections.
     pub async fn connections(&self, user_id: u32) -> sqlx::Result<Vec<Connection>> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         let table = self.table(GRANT);
-        let grants: Vec<Grant> = sqlx::query_as(AssertSqlSafe(format!(
+        let grants: Vec<Grant> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE user_id=? ORDER BY revoked_at IS NOT NULL, COALESCE(last_used_at, created_at) DESC, id"
         )))
         .bind(user_id).fetch_all(&mut *tx).await?;
@@ -1034,46 +1025,37 @@ impl McpOAuthStore<'_> {
         let grants = self.table(GRANT);
         let clients = self.table(CLIENT);
         let cutoff = now.saturating_sub(Duration::days(retention_days.into()));
-        let mut counts = Pruned::default();
-        for (sql, params, count) in [
-            (
-                format!("DELETE FROM {pending} WHERE expires_at<=?"),
-                vec![now],
-                &mut counts.pending,
-            ),
-            (
-                format!(
-                    "DELETE FROM {tokens} WHERE (access_expires_at<=? AND
-                      (refresh_expires_at IS NULL OR refresh_expires_at<=?))"
-                ),
-                vec![cutoff, cutoff],
-                &mut counts.tokens,
-            ),
-            (
-                format!(
-                    "DELETE FROM {codes} WHERE expires_at<=? AND NOT EXISTS
+        let mut counts = Pruned {
+            pending: self
+                .prune_by_id::<String>(&pending, "expires_at<=?", &[now])
+                .await?,
+            tokens: self
+                .prune_by_id::<u64>(
+                    &tokens,
+                    "access_expires_at<=? AND (refresh_expires_at IS NULL OR refresh_expires_at<=?)",
+                    &[cutoff, cutoff],
+                )
+                .await?,
+            codes: self
+                .prune_by_id::<u64>(
+                    &codes,
+                    &format!(
+                        "expires_at<=? AND NOT EXISTS
                       (SELECT 1 FROM {tokens} t WHERE t.mcp_authorization_code_id={codes}.id)"
-                ),
-                vec![now],
-                &mut counts.codes,
-            ),
-            (
-                format!("DELETE FROM {grants} WHERE revoked_at<=?"),
-                vec![cutoff],
-                &mut counts.grants,
-            ),
-        ] {
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for param in params {
-                query = query.bind(param);
-            }
-            *count = query.execute(&self.repo.pool).await?.rows_affected();
-        }
+                    ),
+                    &[now],
+                )
+                .await?,
+            grants: self
+                .prune_by_id::<String>(&grants, "revoked_at<=?", &[cutoff])
+                .await?,
+            ..Default::default()
+        };
         let dcr_cutoff = now.saturating_sub(Duration::days(30));
         let cimd_cutoff = now.saturating_sub(cimd_retention);
         let aged =
             "(registration='dcr' AND created_at<=?) OR (registration='cimd' AND metadata_fetched_at<=?)";
-        let candidates: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let candidates: Vec<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {clients} WHERE {aged} ORDER BY id"
         )))
         .bind(dcr_cutoff)
@@ -1083,8 +1065,8 @@ impl McpOAuthStore<'_> {
         for id in candidates {
             // Lock in the same order as consent, and release child-index gap
             // locks before waiting on a different client.
-            let mut tx = self.repo.pool.begin().await?;
-            let eligible: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let mut tx = self.repo.pool.begin_write().await?;
+            let eligible: Option<String> = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT id FROM {clients} WHERE id=? AND ({aged}) FOR UPDATE"
             )))
             .bind(&id)
@@ -1095,7 +1077,7 @@ impl McpOAuthStore<'_> {
             if eligible.is_some() {
                 let mut in_use = false;
                 for child in [&grants, &pending] {
-                    let exists: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    let exists: Option<i32> = crate::db::query_scalar(AssertSqlSafe(format!(
                         "SELECT 1 FROM {child} WHERE mcp_oauth_client_id=? LIMIT 1 FOR UPDATE"
                     )))
                     .bind(&id)
@@ -1107,16 +1089,56 @@ impl McpOAuthStore<'_> {
                     }
                 }
                 if !in_use {
-                    counts.clients += sqlx::query(AssertSqlSafe(format!("DELETE FROM {clients} WHERE id=?")))
-                        .bind(&id)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected();
+                    counts.clients +=
+                        crate::db::query(AssertSqlSafe(format!("DELETE FROM {clients} WHERE id=?")))
+                            .bind(&id)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected();
                 }
             }
             tx.commit().await?;
         }
         Ok(counts)
+    }
+
+    async fn prune_by_id<T: crate::db::Bind + crate::db::Decode + Clone + Send>(
+        &self,
+        table: &str,
+        predicate: &str,
+        timestamps: &[OffsetDateTime],
+    ) -> sqlx::Result<u64> {
+        // Find candidates without taking range locks on expiry indexes. Consent
+        // and token rotation lock by primary key, then update secondary indexes.
+        // Lock in that same order and recheck expiry in the delete statement.
+        let mut cursor: Option<T> = None;
+        let mut removed = 0;
+        loop {
+            let after = if cursor.is_some() { " AND id>?" } else { "" };
+            let mut list = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM {table} WHERE ({predicate}){after} ORDER BY id LIMIT 250"
+            )));
+            for &timestamp in timestamps {
+                list = list.bind(timestamp);
+            }
+            if let Some(after) = &cursor {
+                list = list.bind(after);
+            }
+            let ids: Vec<T> = list.fetch_all(&self.repo.pool).await?;
+            let Some(last) = ids.last() else { break };
+            cursor = Some(last.clone());
+            for id in ids {
+                let mut delete = crate::db::query(AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE id=? AND ({predicate})"
+                )))
+                .bind(id);
+                for &timestamp in timestamps {
+                    delete = delete.bind(timestamp);
+                }
+                removed += delete.execute(&self.repo.pool).await?.rows_affected();
+            }
+        }
+        Ok(removed)
     }
 }
 

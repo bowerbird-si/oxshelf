@@ -1,5 +1,6 @@
 //! JSON jobs stored in the existing BookStack database queue tables.
 
+use crate::db::DbConn;
 use crate::{
     media::{MediaStorage, storage::Disk},
     notifications::{NotificationJob, NotificationManager},
@@ -8,7 +9,7 @@ use crate::{
 };
 use oxshelf_mail::MailTransport;
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 const QUEUE: &str = "oxshelf";
 const MAX_ATTEMPTS: u8 = 3;
@@ -34,13 +35,13 @@ impl<'a> JobQueue<'a> {
 
     /// Enqueues a webhook ID and a snapshot of its formatted event.
     pub async fn enqueue_webhook(&self, id: u32, body: serde_json::Value) -> sqlx::Result<u64> {
-        self.enqueue_webhook_on(&mut *self.0.pool.acquire().await?, id, body)
+        self.enqueue_webhook_on(&mut self.0.pool.acquire().await?, id, body)
             .await
     }
 
     pub(crate) async fn enqueue_webhook_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u32,
         body: serde_json::Value,
     ) -> sqlx::Result<u64> {
@@ -49,23 +50,19 @@ impl<'a> JobQueue<'a> {
 
     pub(crate) async fn enqueue_notification_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         notification: NotificationJob,
     ) -> sqlx::Result<u64> {
         self.enqueue_on(db, Job::Notification { notification }).await
     }
 
-    pub(crate) async fn enqueue_import_cleanup_on(
-        &self,
-        db: &mut MySqlConnection,
-        path: String,
-    ) -> sqlx::Result<u64> {
+    pub(crate) async fn enqueue_import_cleanup_on(&self, db: &mut DbConn, path: String) -> sqlx::Result<u64> {
         self.enqueue_on(db, Job::ImportCleanup { path }).await
     }
 
     pub(crate) async fn finish_import_cleanup(&self, id: u64) -> sqlx::Result<()> {
-        let table = self.0.prefix.table("jobs");
-        sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table("jobs");
+        crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE id=? AND queue=? AND reserved_at IS NULL"
         )))
         .bind(id)
@@ -75,13 +72,19 @@ impl<'a> JobQueue<'a> {
         Ok(())
     }
 
-    async fn enqueue_on(&self, db: &mut MySqlConnection, job: Job) -> sqlx::Result<u64> {
-        let table = self.0.prefix.table("jobs");
+    async fn enqueue_on(&self, db: &mut DbConn, job: Job) -> sqlx::Result<u64> {
+        let table = self.0.table("jobs");
         let payload = serde_json::to_string(&job).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-        Ok(sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (queue,payload,attempts,available_at,created_at) VALUES (?,?,0,UNIX_TIMESTAMP(),UNIX_TIMESTAMP())"
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (queue,payload,attempts,available_at,created_at) VALUES (?,?,0,?,?)"
         )))
-        .bind(QUEUE).bind(payload).execute(db).await?.last_insert_id())
+        .bind(QUEUE)
+        .bind(payload)
+        .bind(now)
+        .bind(now)
+        .insert_id(&mut *db)
+        .await
     }
 }
 
@@ -126,18 +129,20 @@ impl<'a> JobWorker<'a> {
 
     /// Runs at most one available job. A failed delivery is retried with backoff.
     pub async fn run_next(&self) -> sqlx::Result<bool> {
-        let jobs = self.repo.prefix.table("jobs");
-        let mut tx = self.repo.pool.begin().await?;
-        let row: Option<(u64, String, u8)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT id,payload,attempts FROM {jobs} WHERE queue=? AND ((reserved_at IS NULL AND available_at<=UNIX_TIMESTAMP()) OR (reserved_at IS NOT NULL AND reserved_at<=UNIX_TIMESTAMP()-?)) ORDER BY COALESCE(reserved_at,available_at),id LIMIT 1 FOR UPDATE SKIP LOCKED"
-        ))).bind(QUEUE).bind(LEASE_SECONDS).fetch_optional(&mut *tx).await?;
+        let jobs = self.repo.table("jobs");
+        let mut tx = self.repo.pool.begin_write().await?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let row: Option<(u64, String, u8)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT id,payload,attempts FROM {jobs} WHERE queue=? AND ((reserved_at IS NULL AND available_at<=?) OR (reserved_at IS NOT NULL AND reserved_at<=?)) ORDER BY COALESCE(reserved_at,available_at),id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        ))).bind(QUEUE).bind(now).bind(now - i64::from(LEASE_SECONDS)).fetch_optional(&mut *tx).await?;
         let Some((id, payload, prior)) = row else {
             return Ok(false);
         };
         let attempts = prior.saturating_add(1);
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {jobs} SET reserved_at=UNIX_TIMESTAMP(),attempts=? WHERE id=?"
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {jobs} SET reserved_at=?,attempts=? WHERE id=?"
         )))
+        .bind(now)
         .bind(attempts)
         .bind(id)
         .execute(&mut *tx)
@@ -174,8 +179,8 @@ impl<'a> JobWorker<'a> {
             }
         };
 
-        let mut tx = self.repo.pool.begin().await?;
-        let owner: Option<u8> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let mut tx = self.repo.pool.begin_write().await?;
+        let owner: Option<u8> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT attempts FROM {jobs} WHERE id=? AND reserved_at IS NOT NULL FOR UPDATE"
         )))
         .bind(id)
@@ -186,22 +191,22 @@ impl<'a> JobWorker<'a> {
         }
         match result {
             Err(_) if !terminal && attempts < MAX_ATTEMPTS => {
-                sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {jobs} SET reserved_at=NULL,available_at=UNIX_TIMESTAMP()+? WHERE id=?"
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {jobs} SET reserved_at=NULL,available_at=? WHERE id=?"
                 )))
-                .bind(u32::from(attempts) * 5)
+                .bind(time::OffsetDateTime::now_utc().unix_timestamp() + i64::from(attempts) * 5)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
             }
             result => {
                 if let Err(error) = result {
-                    let failed = self.repo.prefix.table("failed_jobs");
-                    sqlx::query(AssertSqlSafe(format!(
-                        "INSERT INTO {failed} (uuid,connection,queue,payload,exception) VALUES (UUID(),'database',?,?,?)"
-                    ))).bind(QUEUE).bind(payload).bind(error).execute(&mut *tx).await?;
+                    let failed = self.repo.table("failed_jobs");
+                    crate::db::query(AssertSqlSafe(format!(
+                        "INSERT INTO {failed} (uuid,connection,queue,payload,exception) VALUES (?,'database',?,?,?)"
+                    ))).bind(new_job_uuid()).bind(QUEUE).bind(payload).bind(error).execute(&mut *tx).await?;
                 }
-                sqlx::query(AssertSqlSafe(format!("DELETE FROM {jobs} WHERE id=?")))
+                crate::db::query(AssertSqlSafe(format!("DELETE FROM {jobs} WHERE id=?")))
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
@@ -246,10 +251,10 @@ struct DispatchWebhookJob {
 impl DispatchWebhookJob {
     async fn run(self, repo: &Repository, validator: &SsrUrlValidator) -> Result<(), String> {
         let Self { id, body } = self;
-        let table = repo.prefix.table("webhooks");
+        let table = repo.table("webhooks");
         let storage = |_| "Webhook delivery bookkeeping failed".to_owned();
-        let row: Option<(String, u32)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT endpoint,timeout FROM {table} WHERE id=? AND active=1"
+        let row: Option<(String, u32)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT endpoint,timeout FROM {table} WHERE id=? AND active=TRUE"
         )))
         .bind(id)
         .fetch_optional(&repo.pool)
@@ -264,8 +269,8 @@ impl DispatchWebhookJob {
             .await
             .map_err(|error| error.to_string().chars().take(500).collect::<String>());
         if let Err(error) = &outcome {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET last_called_at=NOW(),last_errored_at=NOW(),last_error=? WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET last_called_at=CURRENT_TIMESTAMP,last_errored_at=CURRENT_TIMESTAMP,last_error=? WHERE id=?"
             )))
             .bind(error)
             .bind(id)
@@ -273,8 +278,8 @@ impl DispatchWebhookJob {
             .await
             .map_err(storage)?;
         } else {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET last_called_at=NOW() WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET last_called_at=CURRENT_TIMESTAMP WHERE id=?"
             )))
             .bind(id)
             .execute(&repo.pool)
@@ -283,4 +288,16 @@ impl DispatchWebhookJob {
         }
         outcome
     }
+}
+
+fn new_job_uuid() -> String {
+    let n: u128 = rand::random();
+    let time_hi = ((n >> 64) & 0x0fff) | 0x4000;
+    let clock = ((n >> 48) & 0x3fff) | 0x8000;
+    format!(
+        "{:08x}-{:04x}-{time_hi:04x}-{clock:04x}-{:012x}",
+        n >> 96,
+        (n >> 80) & 0xffff,
+        n & 0xffff_ffff_ffff
+    )
 }

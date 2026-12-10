@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityEvent, ActivityType},
@@ -15,7 +16,7 @@ use crate::{
 };
 use oxshelf_mail::{EmailMessage, MailConfig};
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 /// Resolves inherited watches in book, chapter, entity order.
 pub struct EntityWatchers(BTreeMap<u32, u8>);
@@ -23,20 +24,16 @@ pub struct EntityWatchers(BTreeMap<u32, u8>);
 impl EntityWatchers {
     /// Loads effective watch levels for this entity.
     pub async fn load(repo: &Repository, entity: &Entity) -> sqlx::Result<Self> {
-        Self::load_on(repo, &mut *repo.pool.acquire().await?, entity).await
+        Self::load_on(repo, &mut repo.pool.acquire().await?, entity).await
     }
 
-    pub(crate) async fn load_on(
-        repo: &Repository,
-        db: &mut MySqlConnection,
-        entity: &Entity,
-    ) -> sqlx::Result<Self> {
-        let table = repo.prefix.table("watches");
+    pub(crate) async fn load_on(repo: &Repository, db: &mut DbConn, entity: &Entity) -> sqlx::Result<Self> {
+        let table = repo.table("watches");
         let mut keys = parents(entity);
         keys.push(entity.key);
         let mut levels = BTreeMap::new();
         for key in keys {
-            let rows: Vec<(i32, u8)> = sqlx::query_as(AssertSqlSafe(format!(
+            let rows: Vec<(i32, u8)> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT user_id,level FROM {table} WHERE watchable_type=? AND watchable_id=? ORDER BY id"
             )))
             .bind(key.kind.as_str())
@@ -85,15 +82,15 @@ pub const PREFERENCES: &[&str] = &[
 /// Reads a BookStack notification preference.
 pub async fn preference(repo: &Repository, id: u32, key: &str) -> sqlx::Result<bool> {
     SettingsRepo::new(repo)
-        .notification_preference_on(&mut *repo.pool.acquire().await?, id, key)
+        .notification_preference_on(&mut repo.pool.acquire().await?, id, key)
         .await
 }
 
 /// Lists custom watches whose entities are currently visible to this member.
 pub async fn visible_watches(repo: &Repository, actor: &UserContext) -> DomainResult<Vec<(Entity, u8)>> {
     actor.require(Permission::ReceiveNotifications)?;
-    let table = repo.prefix.table("watches");
-    let rows: Vec<(u64, String, u8)> = sqlx::query_as(AssertSqlSafe(format!(
+    let table = repo.table("watches");
+    let rows: Vec<(u64, String, u8)> = crate::db::query_as(AssertSqlSafe(format!(
         "SELECT watchable_id,watchable_type,level FROM {table} WHERE user_id=? ORDER BY id DESC"
     )))
     .bind(actor.id())
@@ -157,7 +154,7 @@ impl<'a> NotificationManager<'a> {
     }
 
     /// Queues IDs and notification types using the originating activity transaction.
-    pub async fn enqueue_on(&self, db: &mut MySqlConnection, event: &ActivityEvent) -> DomainResult<()> {
+    pub async fn enqueue_on(&self, db: &mut DbConn, event: &ActivityEvent) -> DomainResult<()> {
         let event_kind = event.record.event.as_str();
         let kind = match event_kind {
             ActivityType::PAGE_CREATE => NotificationKind::PageCreation,
@@ -168,9 +165,9 @@ impl<'a> NotificationManager<'a> {
             }
             _ => return Ok(()),
         };
-        let comments = self.repo.prefix.table("comments");
+        let comments = self.repo.table("comments");
         let (page_id, reply_to) = if let Some(id) = event.comment_id {
-            let comment: Option<(u64, Option<u32>)> = sqlx::query_as(AssertSqlSafe(format!(
+            let comment: Option<(u64, Option<u32>)> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT c.commentable_id,p.created_by FROM {comments} c LEFT JOIN {comments} p ON p.commentable_type=c.commentable_type AND p.commentable_id=c.commentable_id AND p.local_id=c.parent_id WHERE c.id=? AND c.commentable_type='page'"
             )))
             .bind(id)
@@ -246,7 +243,7 @@ impl<'a> NotificationManager<'a> {
         Ok(())
     }
 
-    async fn published_page_on(&self, db: &mut MySqlConnection, id: u64) -> DomainResult<Option<Entity>> {
+    async fn published_page_on(&self, db: &mut DbConn, id: u64) -> DomainResult<Option<Entity>> {
         match self.repo.page_on(db, id).await {
             Ok(page) => Ok((!page.draft).then_some(page.entity)),
             Err(DomainError::NotFound) => Ok(None),
@@ -256,7 +253,7 @@ impl<'a> NotificationManager<'a> {
 
     async fn eligible_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u32,
         page: &Entity,
         watchers: &EntityWatchers,
@@ -290,7 +287,7 @@ impl<'a> NotificationManager<'a> {
         job: NotificationJob,
         translate: &(dyn Fn(&str, &str) -> String + Sync),
     ) -> DomainResult<Option<EmailMessage>> {
-        let mut tx = self.repo.pool.begin().await?;
+        let mut tx = self.repo.pool.begin_write().await?;
         let db = &mut *tx;
         let Some(page) = self.published_page_on(db, job.page_id).await? else {
             return Ok(None);
@@ -330,8 +327,8 @@ impl<'a> NotificationManager<'a> {
             return Ok(None);
         };
         let comment = if let Some(id) = job.comment_id {
-            let table = self.repo.prefix.table("comments");
-            let comment: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            let table = self.repo.table("comments");
+            let comment: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT local_id,COALESCE(html,'') FROM {table} WHERE id=? AND commentable_type='page' AND commentable_id=?"
             )))
             .bind(id).bind(job.page_id).fetch_optional(&mut *db).await?;
@@ -343,9 +340,9 @@ impl<'a> NotificationManager<'a> {
         } else {
             None
         };
-        let users = self.repo.prefix.table("users");
+        let users = self.repo.table("users");
         let initiator_name: Option<String> =
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT name FROM {users} WHERE id=?")))
+            crate::db::query_scalar(AssertSqlSafe(format!("SELECT name FROM {users} WHERE id=?")))
                 .bind(job.initiator_user_id)
                 .fetch_optional(&mut *db)
                 .await?;
@@ -428,17 +425,12 @@ impl<'a> NotificationManager<'a> {
         Ok(Some(message))
     }
 
-    async fn debounced(
-        &self,
-        db: &mut MySqlConnection,
-        event: &ActivityEvent,
-        key: EntityKey,
-    ) -> sqlx::Result<bool> {
-        let table = self.repo.prefix.table("activities");
-        let prior: Option<(i32, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT user_id,COALESCE(created_at>TIMESTAMPADD(MINUTE,-15,?),0) FROM {table} WHERE loggable_type='page' AND loggable_id=? AND type='page_update' AND id<? ORDER BY created_at DESC,id DESC LIMIT 1"
+    async fn debounced(&self, db: &mut DbConn, event: &ActivityEvent, key: EntityKey) -> sqlx::Result<bool> {
+        let table = self.repo.table("activities");
+        let prior: Option<(i32, bool)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT user_id,COALESCE(created_at>?,FALSE) FROM {table} WHERE loggable_type='page' AND loggable_id=? AND type='page_update' AND id<? ORDER BY created_at DESC,id DESC LIMIT 1"
         )))
-        .bind(event.record.created_at).bind(key.id).bind(event.record.id).fetch_optional(db).await?;
+        .bind(event.record.created_at.map(|ts| ts - time::Duration::minutes(15))).bind(key.id).bind(event.record.id).fetch_optional(&mut *db).await?;
         Ok(prior.is_some_and(|(id, recent)| id == event.record.user_id && recent))
     }
 }

@@ -67,13 +67,13 @@ async fn search_index_lifecycle_ranking_permissions_and_backfill() -> Result {
 
         let mut tx = repo.begin_domain_transaction().await?;
         let tags = f.table("tags");
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,`order`) VALUES (?,'page','category','rareword',0)")))
+        oxshelf_core::db::query(AssertSqlSafe(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,`order`) VALUES (?,'page','category','rareword',0)")))
             .bind(body.id).execute(tx.conn()).await?;
         tx.notify_tags_saved(body).await?;
         tx.rollback().await?;
         assert_eq!(matches(&guest, "rareword").await?.total, 0);
         let mut tx = repo.begin_domain_transaction().await?;
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,`order`) VALUES (?,'page','category','rareword',0)")))
+        oxshelf_core::db::query(AssertSqlSafe(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,`order`) VALUES (?,'page','category','rareword',0)")))
             .bind(body.id).execute(tx.conn()).await?;
         tx.notify_tags_saved(body).await?;
         tx.commit().await?;
@@ -496,7 +496,7 @@ async fn production_copy_remaps_links_and_graph_in_one_transaction() -> Result {
         struct RejectCreate;
         impl DomainHook for RejectCreate {
             fn on_entity_event<'a>(
-                &'a self, _: &'a mut sqlx::MySqlConnection, _: &'a TablePrefix, _: EntityEvent<'a>,
+                &'a self, _: &'a mut oxshelf_core::db::DbConn, _: &'a TablePrefix, _: EntityEvent<'a>,
             ) -> HookFuture<'a> {
                 Box::pin(async { Err(DomainError::Invalid("test hook aborts copy")) })
             }

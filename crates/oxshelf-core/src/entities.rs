@@ -1,6 +1,7 @@
 //! Wiki hierarchy, scoped slugs, canonical links and visible entity queries.
 
 use crate::activity::ActivityEvent;
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -12,7 +13,7 @@ use crate::{
     repository::Repository,
 };
 use rand::distr::{Alphanumeric, SampleString};
-use sqlx::{AssertSqlSafe, FromRow, MySql, MySqlConnection, QueryBuilder, mysql::MySqlRow};
+use sqlx::{AssertSqlSafe, FromRow};
 use std::collections::{HashMap, HashSet};
 
 /// Generates scoped URL slugs.
@@ -71,13 +72,13 @@ impl<'a> SlugGenerator<'a> {
 
     pub(crate) async fn entity_slug(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         kind: EntityType,
         book_id: Option<u64>,
         name: &str,
         except: Option<u64>,
     ) -> DomainResult<String> {
-        let table = self.0.prefix.table("entities");
+        let table = self.0.table("entities");
         let base = Self::slugify(name);
         let book = if matches!(kind, EntityType::Page | EntityType::Chapter) {
             book_id
@@ -85,8 +86,13 @@ impl<'a> SlugGenerator<'a> {
             None
         };
         let mut slug = candidate(&base, "", 191);
+        let null_safe = if db.kind().mysql_family() {
+            "<=>"
+        } else {
+            "IS NOT DISTINCT FROM"
+        };
         for _ in 0..64 {
-            let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE type=? AND book_id<=>? AND slug=? AND deleted_at IS NULL AND (? IS NULL OR id<>?))")))
+            let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE type=? AND book_id {null_safe} ? AND LOWER(slug)=LOWER(?) AND deleted_at IS NULL AND (? IS NULL OR id<>?))")))
                 .bind(kind.as_str()).bind(book).bind(&slug).bind(except).bind(except).fetch_one(&mut *db).await?;
             if !exists {
                 return Ok(slug);
@@ -98,15 +104,15 @@ impl<'a> SlugGenerator<'a> {
 
     pub(crate) async fn user_slug(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         name: &str,
         except: Option<u32>,
     ) -> DomainResult<String> {
-        let table = self.0.prefix.table("users");
+        let table = self.0.table("users");
         let mut slug = candidate(&Self::slugify(name), "", 180);
         for _ in 0..64 {
-            let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {table} WHERE slug=? AND (? IS NULL OR id<>?))"
+            let exists: bool = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE LOWER(slug)=LOWER(?) AND (? IS NULL OR id<>?))"
             )))
             .bind(&slug)
             .bind(except)
@@ -506,6 +512,12 @@ pub struct EntityMeta {
     /// SQL-truncated plain text for list views.
     pub excerpt: String,
 }
+crate::db::row_projection!(EntityMeta {
+    entity => (flatten),
+    book_slug,
+    draft,
+    excerpt,
+});
 
 /// Allowlisted sort columns for visible entity listings.
 ///
@@ -550,6 +562,11 @@ pub struct VisibleActivity {
     /// Time of the event.
     pub happened_at: Option<time::OffsetDateTime>,
 }
+crate::db::row_projection!(VisibleActivity {
+    target => (flatten),
+    event,
+    happened_at,
+});
 
 /// A page with the current slug of its containing book.
 pub struct PageLink {
@@ -576,8 +593,8 @@ impl<'a> SlugHistory<'a> {
         slug: &str,
         parent_slug: Option<&str>,
     ) -> DomainResult<Option<u64>> {
-        let history = self.0.prefix.table("slug_history");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let history = self.0.table("slug_history");
+        let mut q = QueryBuilder::new(format!(
             "SELECT r.entity_id FROM (SELECT id,sluggable_id AS entity_id,sluggable_type AS entity_type,slug,parent_slug FROM {history}) r WHERE r.entity_type="
         ));
         q.push_bind(kind.as_str()).push(" AND r.slug=").push_bind(slug);
@@ -589,23 +606,23 @@ impl<'a> SlugHistory<'a> {
         Ok(q.build_query_scalar().fetch_optional(&self.0.pool).await?)
     }
 
-    pub(crate) async fn record(&self, db: &mut MySqlConnection, entity: &Entity) -> DomainResult<()> {
+    pub(crate) async fn record(&self, db: &mut DbConn, entity: &Entity) -> DomainResult<()> {
         if entity.slug.is_empty() {
             return Ok(());
         }
-        let history = self.0.prefix.table("slug_history");
-        let table = self.0.prefix.table("entities");
+        let history = self.0.table("slug_history");
+        let table = self.0.table("entities");
         let parent = self.0.book_slug(db, entity.book_id).await?;
-        let latest: Option<(String, Option<String>)> = sqlx::query_as(AssertSqlSafe(format!("SELECT slug,parent_slug FROM {history} WHERE sluggable_id=? AND sluggable_type=? ORDER BY id DESC LIMIT 1")))
+        let latest: Option<(String, Option<String>)> = crate::db::query_as(AssertSqlSafe(format!("SELECT slug,parent_slug FROM {history} WHERE sluggable_id=? AND sluggable_type=? ORDER BY id DESC LIMIT 1")))
             .bind(entity.key.id).bind(entity.key.kind.as_str()).fetch_optional(&mut *db).await?;
         if latest == Some((entity.slug.clone(), parent.clone())) {
             return Ok(());
         }
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {history} (sluggable_type,sluggable_id,slug,parent_slug,created_at,updated_at) VALUES (?,?,?,?,NOW(),NOW())")))
+        crate::db::query(AssertSqlSafe(format!("INSERT INTO {history} (sluggable_type,sluggable_id,slug,parent_slug,created_at,updated_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")))
             .bind(entity.key.kind.as_str()).bind(entity.key.id).bind(&entity.slug).bind(parent).execute(&mut *db).await?;
         if entity.key.kind == EntityType::Book {
-            sqlx::query(AssertSqlSafe(format!("INSERT INTO {history} (sluggable_type,sluggable_id,slug,parent_slug,created_at,updated_at) SELECT type,id,slug,?,NOW(),NOW() FROM {table} WHERE book_id=? AND type IN (?,?)")))
-                .bind(&entity.slug).bind(entity.key.id).bind("page").bind("chapter").execute(db).await?;
+            crate::db::query(AssertSqlSafe(format!("INSERT INTO {history} (sluggable_type,sluggable_id,slug,parent_slug,created_at,updated_at) SELECT type,id,slug,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM {table} WHERE book_id=? AND type IN (?,?)")))
+                .bind(&entity.slug).bind(entity.key.id).bind("page").bind("chapter").execute(&mut *db).await?;
         }
         Ok(())
     }
@@ -618,21 +635,17 @@ impl Repository {
         self
     }
 
-    pub(crate) async fn book_slug(
-        &self,
-        db: &mut MySqlConnection,
-        book: Option<u64>,
-    ) -> sqlx::Result<Option<String>> {
+    pub(crate) async fn book_slug(&self, db: &mut DbConn, book: Option<u64>) -> sqlx::Result<Option<String>> {
         let Some(id) = book else {
             return Ok(None);
         };
-        let entities = self.prefix.table("entities");
-        sqlx::query_scalar(AssertSqlSafe(format!(
+        let entities = self.table("entities");
+        crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT slug FROM {entities} WHERE id=? AND type=?"
         )))
         .bind(id)
         .bind("book")
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 
@@ -669,19 +682,19 @@ impl Repository {
     }
 
     pub(crate) async fn visible_media_page(&self, actor: &UserContext, id: u64) -> DomainResult<Entity> {
-        self.visible_media_page_on(&mut *self.pool.acquire().await?, actor, id)
+        self.visible_media_page_on(&mut self.pool.acquire().await?, actor, id)
             .await
     }
 
     pub(crate) async fn visible_media_page_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         id: u64,
     ) -> DomainResult<Entity> {
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
-        let mut query = QueryBuilder::<MySql>::new(format!(
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
+        let mut query = QueryBuilder::new(format!(
             "SELECT e.* FROM {entities} e JOIN {pages} p ON p.page_id=e.id \
              LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL \
              WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
@@ -690,20 +703,20 @@ impl Repository {
         PermissionApplicator::new(self, actor).restrict_media_page_sql(&mut query);
         query
             .build_query_as()
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?
             .ok_or(DomainError::NotFound)
     }
 
     pub(crate) async fn visible_api_media_page_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         id: u64,
     ) -> DomainResult<Entity> {
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
-        let mut query = QueryBuilder::<MySql>::new(format!(
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
+        let mut query = QueryBuilder::new(format!(
             "SELECT e.* FROM {entities} e JOIN {pages} p ON p.page_id=e.id \
              WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
         ));
@@ -711,7 +724,7 @@ impl Repository {
         PermissionApplicator::new(self, actor).restrict_api_media_page_sql(&mut query);
         query
             .build_query_as()
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?
             .ok_or(DomainError::NotFound)
     }
@@ -724,9 +737,9 @@ impl Repository {
         slug: Option<&str>,
         book: Option<u64>,
     ) -> DomainResult<Vec<Entity>> {
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
-        let mut q = QueryBuilder::<MySql>::new(format!("SELECT e.* FROM {entities} e"));
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
+        let mut q = QueryBuilder::new(format!("SELECT e.* FROM {entities} e"));
         if kind == EntityType::Page {
             q.push(format!(" JOIN {pages} p ON p.page_id=e.id"));
         }
@@ -751,14 +764,14 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
-    pub(crate) fn metadata_from(&self, select: &str, activity: bool) -> QueryBuilder<MySql> {
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
-        let mut query = QueryBuilder::<MySql>::new(format!(
+    pub(crate) fn metadata_from(&self, select: &str, activity: bool) -> QueryBuilder {
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
+        let mut query = QueryBuilder::new(format!(
             "SELECT {select} FROM {entities} e LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL"
         ));
         if activity {
-            let log = self.prefix.table("activities");
+            let log = self.table("activities");
             query.push(format!(
                 " JOIN {log} a ON a.loggable_id=e.id AND a.loggable_type=e.type"
             ));
@@ -784,15 +797,15 @@ impl Repository {
         limit: u32,
         offset: u64,
     ) -> DomainResult<Vec<EntityMeta>> {
-        let containers = self.prefix.table("entity_container_data");
+        let containers = self.table("entity_container_data");
         let select = format!(
-            "e.*,b.slug AS book_slug,FALSE AS draft,COALESCE(LEFT(p.text,140),(SELECT LEFT(c.description,140) FROM {containers} c WHERE c.entity_id=e.id AND c.entity_type=e.type),'') AS excerpt"
+            "e.*,b.slug AS book_slug,FALSE AS draft,COALESCE(SUBSTRING(p.text,1,140),(SELECT SUBSTRING(c.description,1,140) FROM {containers} c WHERE c.entity_id=e.id AND c.entity_type=e.type),'') AS excerpt"
         );
         let mut query = self.metadata_from(&select, false);
         query
             .push(" AND e.type=")
             .push_bind(kind.as_str())
-            .push(" AND (e.type<>'page' OR p.draft=0)");
+            .push(" AND (e.type<>'page' OR p.draft=FALSE)");
         PermissionApplicator::new(self, actor).restrict_navigation_sql(&mut query);
         query
             .push(" ORDER BY ")
@@ -819,7 +832,7 @@ impl Repository {
         book: u64,
     ) -> DomainResult<Vec<EntityMeta>> {
         let mut query = self.metadata_from(
-            "e.*,b.slug AS book_slug,COALESCE(p.draft,0) AS draft,'' AS excerpt",
+            "e.*,b.slug AS book_slug,COALESCE(p.draft,FALSE) AS draft,'' AS excerpt",
             false,
         );
         query
@@ -847,13 +860,13 @@ impl Repository {
         creator: u32,
         kind: EntityType,
     ) -> DomainResult<(i64, Vec<EntityMeta>)> {
-        let scope = |query: &mut QueryBuilder<MySql>| {
+        let scope = |query: &mut QueryBuilder| {
             query
                 .push(" AND e.created_by=")
                 .push_bind(creator)
                 .push(" AND e.type=")
                 .push_bind(kind.as_str())
-                .push(" AND (e.type<>'page' OR p.draft=0)");
+                .push(" AND (e.type<>'page' OR p.draft=FALSE)");
             PermissionApplicator::new(self, actor).restrict_navigation_sql(query);
         };
         let mut count = self.metadata_from("COUNT(*)", false);
@@ -883,7 +896,7 @@ impl Repository {
         query
             .push(" AND a.user_id=")
             .push_bind(user)
-            .push(" AND (e.type<>'page' OR p.draft=0)");
+            .push(" AND (e.type<>'page' OR p.draft=FALSE)");
         PermissionApplicator::new(self, actor).restrict_navigation_sql(&mut query);
         query.push(" ORDER BY a.created_at DESC,a.id DESC LIMIT 20");
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
@@ -907,14 +920,14 @@ impl Repository {
             .await
     }
 
-    async fn visible_container<T: for<'r> FromRow<'r, MySqlRow> + Unpin + Send>(
+    async fn visible_container<T: crate::db::FromDbRow + Unpin + Send>(
         &self,
         actor: &UserContext,
         key: EntityKey,
     ) -> DomainResult<Option<T>> {
-        let e = self.prefix.table("entities");
-        let c = self.prefix.table("entity_container_data");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let e = self.table("entities");
+        let c = self.table("entity_container_data");
+        let mut q = QueryBuilder::new(format!(
             "SELECT e.*,c.* FROM {e} e JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.id="
         ));
         q.push_bind(key.id)
@@ -950,9 +963,13 @@ impl Repository {
             page: Page,
             book_slug: String,
         }
-        let e = self.prefix.table("entities");
-        let p = self.prefix.table("entity_page_data");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        crate::db::row_projection!(LinkRow {
+            page => (flatten),
+            book_slug,
+        });
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
+        let mut q = QueryBuilder::new(format!(
             "SELECT e.*,p.*,b.slug AS book_slug FROM {e} e JOIN {p} p ON p.page_id=e.id JOIN {e} b ON b.id=e.book_id AND b.type="
         ));
         q.push_bind("book")
@@ -1037,8 +1054,7 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<u64> = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             let (id, activity) = self
                 .create_container_on(
                     &mut tx,
@@ -1096,8 +1112,7 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<u64> = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             if let Some(shelf) = shelf_id {
                 let shelf_row = self
                     .lock_entity(&mut tx, EntityKey::new(shelf, EntityType::Shelf))
@@ -1193,8 +1208,7 @@ impl Repository {
         books: Option<&[u64]>,
         priority: Option<u32>,
     ) -> DomainResult<u64> {
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let (id, activity) = self
             .create_container_on(&mut tx, actor, kind, book, input, (books, priority))
             .await?;
@@ -1204,7 +1218,7 @@ impl Repository {
 
     pub(crate) async fn create_container_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         kind: EntityType,
         book: Option<u64>,
@@ -1231,7 +1245,7 @@ impl Repository {
     // a separate prerequisite for importing its chapters.
     pub(crate) async fn insert_container_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         (kind, book): (EntityType, Option<u64>),
         input: ContainerWrite<'_>,
@@ -1253,10 +1267,23 @@ impl Repository {
         let slug = SlugGenerator(self)
             .entity_slug(db, kind, book, name, None)
             .await?;
-        let table = self.prefix.table("entities");
-        let id = sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (type,name,slug,book_id,priority,created_by,updated_by,owned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())")))
-            .bind(kind.as_str()).bind(name.trim()).bind(slug).bind(book).bind(priority)
-            .bind(actor.id()).bind(actor.id()).bind(actor.id()).execute(&mut *db).await?.last_insert_id();
+        let id = self
+            .entity_insert(
+                db,
+                "type,name,slug,book_id,priority,created_by,updated_by,owned_by,created_at,updated_at",
+                "?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP",
+            )
+            .await?
+            .bind(kind.as_str())
+            .bind(name.trim())
+            .bind(slug)
+            .bind(book)
+            .bind(priority)
+            .bind(actor.id())
+            .bind(actor.id())
+            .bind(actor.id())
+            .insert_id(&mut *db)
+            .await?;
         let key = EntityKey::new(id, kind);
         self.store_container(db, actor, key, &input, false).await?;
         if kind == EntityType::Book
@@ -1308,8 +1335,7 @@ impl Repository {
         let mut created = Vec::new();
         let mut commit_attempted = false;
         let result: DomainResult<(Entity, Option<u32>)> = async {
-            let mut tx = self.pool.begin().await?;
-            self.lock_domain(&mut tx).await?;
+            let mut tx = self.begin_domain().await?;
             let (row, activities) = self
                 .update_container_on(
                     &mut tx,
@@ -1400,8 +1426,7 @@ impl Repository {
         destination: Option<u64>,
         priority: Option<u32>,
     ) -> DomainResult<Entity> {
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let (row, activities) = self
             .update_container_on(&mut tx, actor, key, input, books, (destination, priority))
             .await?;
@@ -1411,7 +1436,7 @@ impl Repository {
 
     pub(crate) async fn update_container_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         key: EntityKey,
         input: ContainerWrite<'_>,
@@ -1459,9 +1484,9 @@ impl Repository {
             self.rename(db, &mut row, name).await?;
         }
         self.store_container(db, actor, key, &input, true).await?;
-        let table = self.prefix.table("entities");
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,slug=?,priority=COALESCE(?,priority),updated_by=?,updated_at=NOW() WHERE id=? AND type=?"
+        let table = self.table("entities");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET name=?,slug=?,priority=COALESCE(?,priority),updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND type=?"
         )))
         .bind(&row.name)
         .bind(&row.slug)
@@ -1491,13 +1516,13 @@ impl Repository {
 
     pub(crate) async fn store_container(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         key: EntityKey,
         input: &ContainerWrite<'_>,
         update: bool,
     ) -> DomainResult<()> {
-        let data = self.prefix.table("entity_container_data");
+        let data = self.table("entity_container_data");
         let (description, template, image, sort, api) = match input {
             ContainerWrite::Full(input) => (
                 Some(input.description_html),
@@ -1515,7 +1540,7 @@ impl Repository {
             ),
         };
         let stored: Option<crate::models::ContainerData> = if update && api {
-            sqlx::query_as(AssertSqlSafe(format!(
+            crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {data} WHERE entity_id=? AND entity_type=? FOR UPDATE"
             )))
             .bind(key.id)
@@ -1553,37 +1578,44 @@ impl Repository {
             }
             FieldUpdate::Set(None) => (None, true),
         };
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=IF(?,VALUES(default_template_id),default_template_id),image_id=COALESCE(VALUES(image_id),image_id),sort_rule_id=COALESCE(VALUES(sort_rule_id),sort_rule_id)")))
+        let conflict = if db.kind().mysql_family() {
+            "ON DUPLICATE KEY UPDATE description=VALUES(description),description_html=VALUES(description_html),default_template_id=CASE WHEN ? THEN VALUES(default_template_id) ELSE default_template_id END,image_id=COALESCE(VALUES(image_id),image_id),sort_rule_id=COALESCE(VALUES(sort_rule_id),sort_rule_id)".to_owned()
+        } else {
+            format!(
+                "ON CONFLICT (entity_id,entity_type) DO UPDATE SET description=excluded.description,description_html=excluded.description_html,default_template_id=CASE WHEN ? THEN excluded.default_template_id ELSE {data}.default_template_id END,image_id=COALESCE(excluded.image_id,{data}.image_id),sort_rule_id=COALESCE(excluded.sort_rule_id,{data}.sort_rule_id)"
+            )
+        };
+        crate::db::query(AssertSqlSafe(format!("INSERT INTO {data} (entity_id,entity_type,description,description_html,default_template_id,image_id,sort_rule_id) VALUES (?,?,?,?,?,?,?) {conflict}")))
             .bind(key.id).bind(key.kind.as_str()).bind(text).bind(html).bind(template).bind(image).bind(sort).bind(replace_template)
-            .execute(db).await?;
+            .execute(&mut *db).await?;
         Ok(())
     }
 
     async fn visible_template_id(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         id: u64,
     ) -> DomainResult<Option<u64>> {
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
-        let mut query = QueryBuilder::<MySql>::new(format!(
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
+        let mut query = QueryBuilder::new(format!(
             "SELECT e.id FROM {entities} e JOIN {pages} p ON p.page_id=e.id
-             WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND p.template=1 AND e.id="
+             WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND p.template=TRUE AND e.id="
         ));
         query.push_bind(id);
         PermissionApplicator::new(self, actor).restrict_entity_sql(&mut query);
-        Ok(query.build_query_scalar().fetch_optional(db).await?)
+        Ok(query.build_query_scalar().fetch_optional(&mut *db).await?)
     }
 
     async fn copied_template_id(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         source: EntityKey,
     ) -> DomainResult<Option<u64>> {
-        let data = self.prefix.table("entity_container_data");
-        let id = sqlx::query_scalar(AssertSqlSafe(format!(
+        let data = self.table("entity_container_data");
+        let id = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT default_template_id FROM {data} WHERE entity_id=? AND entity_type=?"
         )))
         .bind(source.id)
@@ -1597,12 +1629,7 @@ impl Repository {
         }
     }
 
-    pub(crate) async fn rename(
-        &self,
-        db: &mut MySqlConnection,
-        entity: &mut Entity,
-        name: &str,
-    ) -> DomainResult<()> {
+    pub(crate) async fn rename(&self, db: &mut DbConn, entity: &mut Entity, name: &str) -> DomainResult<()> {
         validate_name(name)?;
         if entity.name != name.trim() || entity.slug.is_empty() {
             let slug = SlugGenerator(self)
@@ -1630,8 +1657,7 @@ impl Repository {
         {
             return Err(DomainError::Invalid("invalid move"));
         }
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let (result, activity) = self.move_entity_on(&mut tx, actor, key, book, chapter).await?;
         self.commit_with_activities(tx, activity.iter()).await?;
         Ok(result)
@@ -1639,7 +1665,7 @@ impl Repository {
 
     pub(crate) async fn move_entity_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         key: EntityKey,
         book: u64,
@@ -1711,7 +1737,7 @@ impl Repository {
 
     pub(crate) async fn authorized_chapter_move_pages(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         chapter: u64,
         destination_book: &Entity,
@@ -1729,20 +1755,20 @@ impl Repository {
         Ok(Some(pages))
     }
 
-    async fn lock_chapter_pages(&self, db: &mut MySqlConnection, chapter: u64) -> DomainResult<Vec<Entity>> {
-        let table = self.prefix.table("entities");
+    async fn lock_chapter_pages(&self, db: &mut DbConn, chapter: u64) -> DomainResult<Vec<Entity>> {
+        let table = self.table("entities");
         // Even drafts and trashed rows have their book changed by a chapter move.
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE chapter_id=? AND type='page' ORDER BY id FOR UPDATE"
         )))
         .bind(chapter)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?)
     }
 
     async fn can_reparent_all(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         rows: &[Entity],
     ) -> DomainResult<bool> {
@@ -1822,11 +1848,11 @@ impl Repository {
             priority,
         };
         // Read descendants before adding anything (the copy may be in the same book).
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
         let mut descendants = QueryBuilder::new(format!(
             "SELECT e.* FROM {entities} e LEFT JOIN {pages} p ON e.type='page' AND p.page_id=e.id
-             WHERE e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=0))"
+             WHERE e.deleted_at IS NULL AND (e.type='chapter' OR (e.type='page' AND p.draft=FALSE))"
         ));
         let children: Vec<Entity> = match key.kind {
             EntityType::Page | EntityType::Shelf => Vec::new(),
@@ -1904,8 +1930,8 @@ impl Repository {
             JointPermissionBuilder(self).rebuild(db, Some(copy), None).await?;
         }
         if key.kind == EntityType::Book {
-            let membership = self.prefix.table("bookshelves_books");
-            let shelves: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            let membership = self.table("bookshelves_books");
+            let shelves: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT e.* FROM {entities} e JOIN {membership} m ON m.bookshelf_id=e.id
                  WHERE e.type='bookshelf' AND e.deleted_at IS NULL AND m.book_id=? ORDER BY e.id FOR UPDATE"
             )))
@@ -1936,7 +1962,7 @@ impl Repository {
 
     async fn insert_copy(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         source: EntityKey,
         input: CopyRow<'_>,
@@ -1944,19 +1970,15 @@ impl Repository {
         let slug = SlugGenerator(self)
             .entity_slug(db, source.kind, input.book, input.name, None)
             .await?;
-        let entities = self.prefix.table("entities");
-        let id = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {entities} (type,name,slug,book_id,chapter_id,priority,created_by,updated_by,owned_by,created_at,updated_at)
-             VALUES (?,?,?,?,?,?,?,?,?,NOW(),NOW())"
-        ))).bind(source.kind.as_str()).bind(input.name.trim()).bind(slug)
+        let id = self.entity_insert(db, "type,name,slug,book_id,chapter_id,priority,created_by,updated_by,owned_by,created_at,updated_at", "?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP").await?.bind(source.kind.as_str()).bind(input.name.trim()).bind(slug)
             .bind(input.book).bind(input.chapter).bind(input.priority)
             .bind(actor.id()).bind(actor.id()).bind(actor.id())
-            .execute(&mut *db).await?.last_insert_id();
+            .insert_id(&mut *db).await?;
         let inserted = if source.kind == EntityType::Page {
-            let pages = self.prefix.table("entity_page_data");
-            sqlx::query(AssertSqlSafe(format!(
+            let pages = self.table("entity_page_data");
+            crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {pages} (page_id,draft,template,revision_count,editor,html,text,markdown)
-                 SELECT ?,false,template AND ?,1,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=0"
+                 SELECT ?,false,template AND ?,1,editor,html,text,markdown FROM {pages} WHERE page_id=? AND draft=FALSE"
             )))
             .bind(id)
             .bind(actor.has(Permission::TemplatesManage))
@@ -1964,9 +1986,9 @@ impl Repository {
             .execute(&mut *db)
             .await?
         } else {
-            let data = self.prefix.table("entity_container_data");
+            let data = self.table("entity_container_data");
             let template = self.copied_template_id(db, actor, source).await?;
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {data} (entity_id,entity_type,description,description_html,image_id,sort_rule_id,default_template_id)
                  SELECT ?,entity_type,description,description_html,image_id,sort_rule_id,? FROM {data} WHERE entity_id=? AND entity_type=?"
             ))).bind(id).bind(template).bind(source.id).bind(source.kind.as_str()).execute(&mut *db).await?
@@ -1979,29 +2001,29 @@ impl Repository {
             self.insert_revision(db, actor.id(), &page, "version", Some("Initial publish"))
                 .await?;
         }
-        let tags = self.prefix.table("tags");
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {tags} (entity_id,entity_type,name,value,`order`)
-             SELECT ?,entity_type,name,value,`order` FROM {tags} WHERE entity_id=? AND entity_type=?"
+        let tags = self.table("tags");
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {tags} (entity_id,entity_type,name,value,\"order\")
+             SELECT ?,entity_type,name,value,\"order\" FROM {tags} WHERE entity_id=? AND entity_type=?"
         )))
         .bind(id)
         .bind(source.id)
         .bind(source.kind.as_str())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
         Ok(EntityKey::new(id, source.kind))
     }
 
     pub(crate) async fn move_row(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         row: &Entity,
         book: u64,
         chapter: Option<u64>,
         priority: Option<u32>,
     ) -> DomainResult<()> {
-        let table = self.prefix.table("entities");
+        let table = self.table("entities");
         let slug = if row.book_id == Some(book) || row.slug.is_empty() {
             row.slug.clone()
         } else {
@@ -2010,14 +2032,14 @@ impl Repository {
                 .entity_slug(db, row.key.kind, Some(book), &row.name, Some(row.key.id))
                 .await?
         };
-        sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET book_id=?,chapter_id=?,slug=?,priority=?,updated_by=?,updated_at=NOW() WHERE id=? AND type=?")))
-            .bind(book).bind(chapter).bind(slug).bind(priority).bind(actor.id()).bind(row.key.id).bind(row.key.kind.as_str()).execute(db).await?;
+        crate::db::query(AssertSqlSafe(format!("UPDATE {table} SET book_id=?,chapter_id=?,slug=?,priority=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND type=?")))
+            .bind(book).bind(chapter).bind(slug).bind(priority).bind(actor.id()).bind(row.key.id).bind(row.key.kind.as_str()).execute(&mut *db).await?;
         Ok(())
     }
 
     pub(crate) async fn lock_parent(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         chapter: Option<u64>,
     ) -> DomainResult<Entity> {
@@ -2039,13 +2061,13 @@ impl Repository {
 
     pub(crate) async fn next_priority(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         book: u64,
         chapter: Option<u64>,
     ) -> DomainResult<u32> {
-        let e = self.prefix.table("entities");
-        let p = self.prefix.table("entity_page_data");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
+        let mut q = QueryBuilder::new(format!(
             "SELECT MAX(e.priority) FROM {e} e LEFT JOIN {p} p ON p.page_id=e.id AND e.type="
         ));
         q.push_bind("page")
@@ -2070,7 +2092,7 @@ impl Repository {
                 .push_bind(false)
                 .push("))");
         }
-        let max: Option<u32> = q.build_query_scalar().fetch_one(db).await?;
+        let max: Option<u32> = q.build_query_scalar().fetch_one(&mut *db).await?;
         Ok(if chapter.is_some() {
             max.map_or(0, |p| p.saturating_add(1))
         } else {
@@ -2095,8 +2117,7 @@ impl Repository {
         books: &[u64],
         append: bool,
     ) -> DomainResult<()> {
-        let mut tx = self.pool.begin().await?;
-        self.lock_domain(&mut tx).await?;
+        let mut tx = self.begin_domain().await?;
         let row = self
             .lock_entity(&mut tx, EntityKey::new(shelf, EntityType::Shelf))
             .await?;
@@ -2111,16 +2132,16 @@ impl Repository {
 
     async fn edit_memberships_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         shelf: u64,
         books: &[u64],
         append: bool,
     ) -> DomainResult<()> {
         let access = PermissionApplicator::new(self, actor);
-        let membership = self.prefix.table("bookshelves_books");
-        let entities = self.prefix.table("entities");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let membership = self.table("bookshelves_books");
+        let entities = self.table("entities");
+        let mut q = QueryBuilder::new(format!(
             "SELECT e.id FROM {membership} m JOIN {entities} e ON e.id=m.book_id WHERE e.type="
         ));
         q.push_bind("book")
@@ -2128,13 +2149,13 @@ impl Repository {
             .push_bind(shelf)
             .push(" AND e.deleted_at IS NULL");
         access.restrict_entity_sql(&mut q);
-        q.push(" ORDER BY m.`order`,m.book_id");
+        q.push(" ORDER BY m.\"order\",m.book_id");
         let visible: Vec<u64> = q.build_query_scalar().fetch_all(&mut *db).await?;
         let mut seen = HashSet::new();
         let books: Vec<_> = books.iter().copied().filter(|id| seen.insert(*id)).collect();
         if !append {
             for id in visible {
-                sqlx::query(AssertSqlSafe(format!(
+                crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {membership} WHERE bookshelf_id=? AND book_id=?"
                 )))
                 .bind(shelf)
@@ -2145,8 +2166,8 @@ impl Repository {
         }
         let mut order = 0u32;
         let hidden: Vec<u64> = if append {
-            let max: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT MAX(`order`) FROM {membership} WHERE bookshelf_id=?"
+            let max: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT MAX(\"order\") FROM {membership} WHERE bookshelf_id=?"
             )))
             .bind(shelf)
             .fetch_one(&mut *db)
@@ -2154,8 +2175,8 @@ impl Repository {
             order = max.map_or(0, |n| n.saturating_add(1));
             Vec::new()
         } else {
-            sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT book_id FROM {membership} WHERE bookshelf_id=? ORDER BY `order`,book_id"
+            crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT book_id FROM {membership} WHERE bookshelf_id=? ORDER BY \"order\",book_id"
             )))
             .bind(shelf)
             .fetch_all(&mut *db)
@@ -2164,13 +2185,24 @@ impl Repository {
         for id in books {
             let book = self.lock_entity(db, EntityKey::new(id, EntityType::Book)).await?;
             access.require(db, &book, Permission::View).await?;
-            sqlx::query(AssertSqlSafe(format!("INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?) ON DUPLICATE KEY UPDATE book_id=VALUES(book_id)")))
-                .bind(shelf).bind(id).bind(order).execute(&mut *db).await?;
+            let conflict = if db.kind().mysql_family() {
+                "ON DUPLICATE KEY UPDATE book_id=VALUES(book_id)"
+            } else {
+                "ON CONFLICT (bookshelf_id,book_id) DO NOTHING"
+            };
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {membership} (bookshelf_id,book_id,\"order\") VALUES (?,?,?) {conflict}"
+            )))
+            .bind(shelf)
+            .bind(id)
+            .bind(order)
+            .execute(&mut *db)
+            .await?;
             order = order.saturating_add(1);
         }
         for id in hidden {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {membership} SET `order`=? WHERE bookshelf_id=? AND book_id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {membership} SET \"order\"=? WHERE bookshelf_id=? AND book_id=?"
             )))
             .bind(order)
             .bind(shelf)
@@ -2198,15 +2230,15 @@ impl Repository {
         {
             return Err(DomainError::NotFound);
         }
-        let membership = self.prefix.table("bookshelves_books");
-        let entities = self.prefix.table("entities");
-        let containers = self.prefix.table("entity_container_data");
-        let mut query = QueryBuilder::<MySql>::new(format!(
-            "SELECT e.*,NULL AS book_slug,FALSE AS draft,LEFT(c.description,140) AS excerpt FROM {membership} m JOIN {entities} e ON e.id=m.book_id AND e.type='book' JOIN {containers} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.deleted_at IS NULL AND m.bookshelf_id="
+        let membership = self.table("bookshelves_books");
+        let entities = self.table("entities");
+        let containers = self.table("entity_container_data");
+        let mut query = QueryBuilder::new(format!(
+            "SELECT e.*,NULL AS book_slug,FALSE AS draft,SUBSTRING(c.description,1,140) AS excerpt FROM {membership} m JOIN {entities} e ON e.id=m.book_id AND e.type='book' JOIN {containers} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.deleted_at IS NULL AND m.bookshelf_id="
         ));
         query.push_bind(shelf);
         PermissionApplicator::new(self, actor).restrict_entity_sql(&mut query);
-        query.push(" ORDER BY m.`order`,m.book_id");
+        query.push(" ORDER BY m.\"order\",m.book_id");
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -2225,12 +2257,12 @@ impl Repository {
         if unique_ids.is_empty() {
             return Ok(std::collections::BTreeSet::new());
         }
-        let membership = self.prefix.table("bookshelves_books");
-        let entities = self.prefix.table("entities");
+        let membership = self.table("bookshelves_books");
+        let entities = self.table("entities");
         let perms = PermissionApplicator::new(self, actor);
         let mut out = std::collections::BTreeSet::new();
         for chunk in unique_ids.chunks(500) {
-            let mut query = QueryBuilder::<MySql>::new(format!(
+            let mut query = QueryBuilder::new(format!(
                 "SELECT DISTINCT m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
             ));
             let mut sep = query.separated(",");
@@ -2270,11 +2302,11 @@ impl Repository {
         if unique_ids.is_empty() {
             return Ok(out);
         }
-        let membership = self.prefix.table("bookshelves_books");
-        let entities = self.prefix.table("entities");
+        let membership = self.table("bookshelves_books");
+        let entities = self.table("entities");
         let perms = PermissionApplicator::new(self, actor);
         for chunk in unique_ids.chunks(500) {
-            let mut query = QueryBuilder::<MySql>::new(format!(
+            let mut query = QueryBuilder::new(format!(
                 "SELECT m.bookshelf_id, m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
             ));
             let mut sep = query.separated(",");
@@ -2284,7 +2316,7 @@ impl Repository {
             sep.push_unseparated(")");
             perms.restrict_shelf_sql(&mut query);
             perms.restrict_entity_sql(&mut query);
-            query.push(" ORDER BY m.bookshelf_id ASC, m.`order` ASC, m.book_id ASC");
+            query.push(" ORDER BY m.bookshelf_id ASC, m.\"order\" ASC, m.book_id ASC");
             let rows: Vec<(u64, u64)> = query.build_query_as().fetch_all(&self.pool).await?;
             for (shelf_id, book_id) in rows {
                 out.entry(shelf_id).or_default().push(book_id);
@@ -2318,12 +2350,12 @@ impl Repository {
         if unique_ids.is_empty() {
             return Ok(out);
         }
-        let entities = self.prefix.table("entities");
-        let pages = self.prefix.table("entity_page_data");
+        let entities = self.table("entities");
+        let pages = self.table("entity_page_data");
         let perms = PermissionApplicator::new(self, actor);
         for chunk in unique_ids.chunks(500) {
-            let mut query = QueryBuilder::<MySql>::new(format!(
-                "SELECT e.book_id, CAST(COUNT(*) AS UNSIGNED) AS cnt FROM {entities} e JOIN {pages} p ON p.page_id=e.id LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND e.book_id IN ("
+            let mut query = QueryBuilder::new(format!(
+                "SELECT e.book_id, COUNT(*) AS cnt FROM {entities} e JOIN {pages} p ON p.page_id=e.id LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND e.book_id IN ("
             ));
             let mut sep = query.separated(",");
             for id in chunk {
@@ -2342,10 +2374,10 @@ impl Repository {
 
     /// Lists the visible books in shelf order.
     pub async fn shelf_books(&self, actor: &UserContext, shelf: u64) -> DomainResult<Vec<Book>> {
-        let membership = self.prefix.table("bookshelves_books");
-        let e = self.prefix.table("entities");
-        let c = self.prefix.table("entity_container_data");
-        let mut q = QueryBuilder::<MySql>::new(format!(
+        let membership = self.table("bookshelves_books");
+        let e = self.table("entities");
+        let c = self.table("entity_container_data");
+        let mut q = QueryBuilder::new(format!(
             "SELECT e.*,c.* FROM {membership} m JOIN {e} e ON e.id=m.book_id JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.type="
         ));
         q.push_bind("book")
@@ -2355,7 +2387,7 @@ impl Repository {
             return Err(DomainError::NotFound);
         }
         PermissionApplicator::new(self, actor).restrict_entity_sql(&mut q);
-        q.push(" ORDER BY m.`order`,m.book_id");
+        q.push(" ORDER BY m.\"order\",m.book_id");
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -2369,11 +2401,11 @@ impl Repository {
         if self.visible_book(actor, book).await?.is_none() {
             return Err(DomainError::NotFound);
         }
-        let e = self.prefix.table("entities");
-        let c = self.prefix.table("entity_container_data");
-        let p = self.prefix.table("entity_page_data");
+        let e = self.table("entities");
+        let c = self.table("entity_container_data");
+        let p = self.table("entity_page_data");
         let access = PermissionApplicator::new(self, actor);
-        let mut ch = QueryBuilder::<MySql>::new(format!(
+        let mut ch = QueryBuilder::new(format!(
             "SELECT e.*,c.* FROM {e} e JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.type="
         ));
         ch.push_bind("chapter")
@@ -2401,7 +2433,7 @@ impl Repository {
             })
             .collect();
 
-        let mut pages = QueryBuilder::<MySql>::new(format!(
+        let mut pages = QueryBuilder::new(format!(
             "SELECT e.*,p.* FROM {e} e JOIN {p} p ON p.page_id=e.id WHERE e.type="
         ));
         pages
@@ -2485,9 +2517,9 @@ impl Repository {
                 .await?;
             self.require_conversion(db, actor, &book).await?;
             actor.require(Permission::BookshelfCreateAll)?;
-            let entities = self.prefix.table("entities");
-            let membership = self.prefix.table("bookshelves_books");
-            let chapters: Vec<Entity> = sqlx::query_as(AssertSqlSafe(format!(
+            let entities = self.table("entities");
+            let membership = self.table("bookshelves_books");
+            let chapters: Vec<Entity> = crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {entities} WHERE type='chapter' AND book_id=? ORDER BY priority,id FOR UPDATE"
             )))
             .bind(book.key.id)
@@ -2513,8 +2545,8 @@ impl Repository {
                     .convert_chapter_on(db, actor, &chapter, &pages, Some(shelf.key))
                     .await?;
                 activities.push(activity);
-                sqlx::query(AssertSqlSafe(format!(
-                    "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+                crate::db::query(AssertSqlSafe(format!(
+                    "INSERT INTO {membership} (bookshelf_id,book_id,\"order\") VALUES (?,?,?)"
                 )))
                 .bind(shelf.key.id)
                 .bind(child.key.id)
@@ -2524,7 +2556,7 @@ impl Repository {
                 order = order.saturating_add(1);
             }
 
-            let direct_pages: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            let direct_pages: bool = crate::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {entities} WHERE type='page' AND book_id=?)"
             )))
             .bind(book.key.id)
@@ -2536,15 +2568,15 @@ impl Repository {
                     "{}{SUFFIX}",
                     book.name.chars().take(191 - SUFFIX.len()).collect::<String>()
                 );
-                sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {entities} SET name=?,updated_at=NOW() WHERE id=? AND type='book'"
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {entities} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND type='book'"
                 )))
                 .bind(name)
                 .bind(book.key.id)
                 .execute(&mut *db)
                 .await?;
-                sqlx::query(AssertSqlSafe(format!(
-                    "INSERT INTO {membership} (bookshelf_id,book_id,`order`) VALUES (?,?,?)"
+                crate::db::query(AssertSqlSafe(format!(
+                    "INSERT INTO {membership} (bookshelf_id,book_id,\"order\") VALUES (?,?,?)"
                 )))
                 .bind(shelf.key.id)
                 .bind(book.key.id)
@@ -2593,17 +2625,12 @@ impl Repository {
         result
     }
 
-    async fn transfer_conversion_cover(
-        &self,
-        db: &mut MySqlConnection,
-        book: u64,
-        shelf: u64,
-    ) -> DomainResult<bool> {
-        let containers = self.prefix.table("entity_container_data");
-        let images = self.prefix.table("images");
+    async fn transfer_conversion_cover(&self, db: &mut DbConn, book: u64, shelf: u64) -> DomainResult<bool> {
+        let containers = self.table("entity_container_data");
+        let images = self.table("images");
         // Existing copies may share the image row. Transfer only if nothing
         // besides the source book references it.
-        let cover: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let cover: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT i.id FROM {images} i JOIN {containers} c ON i.id=c.image_id
              WHERE c.entity_id=? AND c.entity_type='book' AND i.type='cover_book' AND i.uploaded_to=?
              AND NOT EXISTS (SELECT 1 FROM {containers} other WHERE other.image_id=i.id
@@ -2615,19 +2642,19 @@ impl Repository {
         .fetch_optional(&mut *db)
         .await?;
         if let Some(cover) = cover {
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {images} SET type='cover_bookshelf',uploaded_to=? WHERE id=?"
             )))
             .bind(shelf)
             .bind(cover)
             .execute(&mut *db)
             .await?;
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET image_id=? WHERE entity_type='bookshelf' AND entity_id=?"
             )))
             .bind(cover)
             .bind(shelf)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
             return Ok(true);
         }
@@ -2636,7 +2663,7 @@ impl Repository {
 
     async fn lock_conversion_pages(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         chapter: &Entity,
     ) -> DomainResult<Vec<Entity>> {
@@ -2649,7 +2676,7 @@ impl Repository {
 
     async fn require_conversion(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         source: &Entity,
     ) -> DomainResult<()> {
@@ -2668,7 +2695,7 @@ impl Repository {
 
     async fn convert_chapter_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         chapter: &Entity,
         pages: &[Entity],
@@ -2696,8 +2723,8 @@ impl Repository {
                 .await?;
         }
         if chapter.deleted_at.is_some() {
-            let deletions = self.prefix.table("deletions");
-            sqlx::query(AssertSqlSafe(format!(
+            let deletions = self.table("deletions");
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {deletions} SET deletable_type='book',deletable_id=? WHERE deletable_type='chapter' AND deletable_id=?"
             ))).bind(book.key.id).bind(chapter.key.id).execute(&mut *db).await?;
         }
@@ -2718,7 +2745,7 @@ impl Repository {
 
     async fn insert_conversion_container(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         actor: &UserContext,
         source: &Entity,
         kind: EntityType,
@@ -2726,20 +2753,29 @@ impl Repository {
         let slug = SlugGenerator(self)
             .entity_slug(db, kind, None, &source.name, None)
             .await?;
-        let entities = self.prefix.table("entities");
-        let id = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {entities} (type,name,slug,created_by,updated_by,owned_by,deleted_at,created_at,updated_at)
-             VALUES (?,?,?,?,?,?,?,NOW(),NOW())"
-        ))).bind(kind.as_str()).bind(&source.name).bind(slug)
-            .bind(actor.id()).bind(actor.id()).bind(actor.id()).bind(source.deleted_at)
-            .execute(&mut *db).await?.last_insert_id();
-        let containers = self.prefix.table("entity_container_data");
+        let id = self
+            .entity_insert(
+                db,
+                "type,name,slug,created_by,updated_by,owned_by,deleted_at,created_at,updated_at",
+                "?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP",
+            )
+            .await?
+            .bind(kind.as_str())
+            .bind(&source.name)
+            .bind(slug)
+            .bind(actor.id())
+            .bind(actor.id())
+            .bind(actor.id())
+            .bind(source.deleted_at)
+            .insert_id(&mut *db)
+            .await?;
+        let containers = self.table("entity_container_data");
         let template = if kind == EntityType::Book {
             self.copied_template_id(db, actor, source.key).await?
         } else {
             None
         };
-        let copied = sqlx::query(AssertSqlSafe(format!(
+        let copied = crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {containers} (entity_id,entity_type,description,description_html,default_template_id)
              SELECT ?,?,description,description_html,? FROM {containers} WHERE entity_id=? AND entity_type=?"
         )))
@@ -2753,10 +2789,10 @@ impl Repository {
         if copied.rows_affected() != 1 {
             return Err(DomainError::NotFound);
         }
-        let tags = self.prefix.table("tags");
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {tags} (entity_id,entity_type,name,value,`order`)
-             SELECT ?,?,name,value,`order` FROM {tags} WHERE entity_id=? AND entity_type=?"
+        let tags = self.table("tags");
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {tags} (entity_id,entity_type,name,value,\"order\")
+             SELECT ?,?,name,value,\"order\" FROM {tags} WHERE entity_id=? AND entity_type=?"
         )))
         .bind(id)
         .bind(kind.as_str())
@@ -2764,30 +2800,31 @@ impl Repository {
         .bind(source.key.kind.as_str())
         .execute(&mut *db)
         .await?;
-        Ok(sqlx::query_as(AssertSqlSafe(format!(
+        let entities = self.table("entities");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {entities} WHERE id=? AND type=?"
         )))
         .bind(id)
         .bind(kind.as_str())
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await?)
     }
 
     async fn copy_conversion_permissions(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         source: EntityKey,
         target: EntityKey,
     ) -> DomainResult<u64> {
-        let permissions = self.prefix.table("entity_permissions");
-        Ok(sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {permissions} (entity_id,entity_type,role_id,`view`,`create`,`update`,`delete`)
-             SELECT ?,?,role_id,`view`,`create`,`update`,`delete` FROM {permissions} WHERE entity_id=? AND entity_type=?"
+        let permissions = self.table("entity_permissions");
+        Ok(crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {permissions} (entity_id,entity_type,role_id,\"view\",\"create\",\"update\",\"delete\")
+             SELECT ?,?,role_id,\"view\",\"create\",\"update\",\"delete\" FROM {permissions} WHERE entity_id=? AND entity_type=?"
         ))).bind(target.id).bind(target.kind.as_str()).bind(source.id).bind(source.kind.as_str())
-            .execute(db).await?.rows_affected())
+            .execute(&mut *db).await?.rows_affected())
     }
 
-    async fn remove_converted_source(&self, db: &mut MySqlConnection, source: &Entity) -> DomainResult<()> {
+    async fn remove_converted_source(&self, db: &mut DbConn, source: &Entity) -> DomainResult<()> {
         crate::trash::TrashCan::new(self).delete_rows(db, source).await?;
         self.emit_entity_event(db, EntityEvent::PermanentlyDeleted(source.key))
             .await

@@ -1,8 +1,9 @@
 //! Typed application and per-user settings backed by BookStack's settings table.
 
+use crate::db::DbConn;
 use crate::{models::Setting, repository::Repository};
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 const REGISTRATION_ROLE: &str = "registration-role";
 const REGISTRATION_DEFAULT_ROLE: &str = "registration-default-role";
@@ -114,26 +115,21 @@ impl<'a> SettingsRepo<'a> {
         })
     }
 
-    pub(crate) async fn get_on(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<Value> {
+    pub(crate) async fn get_on(&self, db: &mut DbConn, key: &str) -> sqlx::Result<Value> {
         Ok(match self.read_on(db, key, false).await? {
             Some(row) => coerce(&row.value, &row.value_type, default_value(key)),
             None => default_value(key),
         })
     }
 
-    async fn read_on(
-        &self,
-        db: &mut MySqlConnection,
-        key: &str,
-        lock: bool,
-    ) -> sqlx::Result<Option<Setting>> {
-        let table = self.0.prefix.table("settings");
+    async fn read_on(&self, db: &mut DbConn, key: &str, lock: bool) -> sqlx::Result<Option<Setting>> {
+        let table = self.0.table("settings");
         let locking = if lock { " FOR UPDATE" } else { "" };
-        sqlx::query_as(AssertSqlSafe(format!(
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE setting_key=?{locking}"
         )))
         .bind(key)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await
     }
 
@@ -147,24 +143,17 @@ impl<'a> SettingsRepo<'a> {
     /// ```
     pub async fn effective_registration_role_id(&self) -> sqlx::Result<Option<u32>> {
         Ok(self
-            .registration_roles_on(&mut *self.0.pool.acquire().await?, false)
+            .registration_roles_on(&mut self.0.pool.acquire().await?, false)
             .await?
             .effective)
     }
 
     // Lock both keys so registration and role deletion see the same precedence and references.
-    pub(crate) async fn registration_roles(
-        &self,
-        db: &mut MySqlConnection,
-    ) -> sqlx::Result<RegistrationRoles> {
+    pub(crate) async fn registration_roles(&self, db: &mut DbConn) -> sqlx::Result<RegistrationRoles> {
         self.registration_roles_on(db, true).await
     }
 
-    async fn registration_roles_on(
-        &self,
-        db: &mut MySqlConnection,
-        lock: bool,
-    ) -> sqlx::Result<RegistrationRoles> {
+    async fn registration_roles_on(&self, db: &mut DbConn, lock: bool) -> sqlx::Result<RegistrationRoles> {
         let primary = self.read_on(db, REGISTRATION_ROLE, lock).await?;
         let default = self.read_on(db, REGISTRATION_DEFAULT_ROLE, lock).await?;
         let role_id = |row: Setting| {
@@ -189,7 +178,7 @@ impl<'a> SettingsRepo<'a> {
 
     /// Writes a value in BookStack's string or JSON array encoding.
     pub async fn set(&self, key: &str, value: &Value) -> sqlx::Result<()> {
-        let mut tx = self.0.pool.begin().await?;
+        let mut tx = self.0.pool.begin_write().await?;
         // Serialize app-name changes with consent, including equivalent keys
         // under the settings table's collation.
         self.0.lock_domain(&mut tx).await?;
@@ -198,13 +187,8 @@ impl<'a> SettingsRepo<'a> {
     }
 
     // The caller must hold the domain lock when writing app-name.
-    pub(crate) async fn set_on(
-        &self,
-        db: &mut MySqlConnection,
-        key: &str,
-        value: &Value,
-    ) -> sqlx::Result<()> {
-        let table = self.0.prefix.table("settings");
+    pub(crate) async fn set_on(&self, db: &mut DbConn, key: &str, value: &Value) -> sqlx::Result<()> {
+        let table = self.0.table("settings");
         let (encoded, kind) = match value {
             Value::String(s) => (s.clone(), "string"),
             Value::Array(items) => {
@@ -222,40 +206,44 @@ impl<'a> SettingsRepo<'a> {
             Value::Null => (String::new(), "string"),
             value => (value.to_string(), "string"),
         };
-        sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (setting_key,value,type,created_at,updated_at) VALUES (?,?,?,NOW(),NOW()) ON DUPLICATE KEY UPDATE value=VALUES(value),type=VALUES(type),updated_at=NOW()")))
-            .bind(key).bind(encoded).bind(kind).execute(db).await?;
+        let conflict = if db.kind().mysql_family() {
+            "ON DUPLICATE KEY UPDATE value=VALUES(value),type=VALUES(type),updated_at=CURRENT_TIMESTAMP"
+        } else {
+            "ON CONFLICT (setting_key) DO UPDATE SET value=excluded.value,type=excluded.type,updated_at=CURRENT_TIMESTAMP"
+        };
+        crate::db::query(AssertSqlSafe(format!("INSERT INTO {table} (setting_key,value,type,created_at,updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) {conflict}")))
+            .bind(key).bind(encoded).bind(kind).execute(&mut *db).await?;
         Ok(())
     }
 
     /// Removes an explicit setting so its default applies again.
     pub async fn remove(&self, key: &str) -> sqlx::Result<()> {
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         self.remove_on(&mut tx, key).await?;
         tx.commit().await
     }
 
-    async fn remove_on(&self, db: &mut MySqlConnection, key: &str) -> sqlx::Result<()> {
-        let table = self.0.prefix.table("settings");
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
+    async fn remove_on(&self, db: &mut DbConn, key: &str) -> sqlx::Result<()> {
+        let table = self.0.table("settings");
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE setting_key=?")))
             .bind(key)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
         Ok(())
     }
 
     /// Lists stored app settings or the settings for one user.
     pub async fn list(&self, user: Option<u32>) -> sqlx::Result<Vec<Setting>> {
-        let table = self.0.prefix.table("settings");
+        let table = self.0.table("settings");
         Ok(if let Some(id) = user {
-            sqlx::query_as(AssertSqlSafe(format!(
+            crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {table} WHERE setting_key LIKE ? ORDER BY setting_key"
             )))
             .bind(format!("user:{id}:%"))
             .fetch_all(&self.0.pool)
             .await?
         } else {
-            sqlx::query_as(AssertSqlSafe(format!(
+            crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT * FROM {table} WHERE setting_key NOT LIKE ? ORDER BY setting_key"
             )))
             .bind("user:%")
@@ -275,12 +263,7 @@ impl<'a> SettingsRepo<'a> {
         self.get_with_default(&format!("user:{id}:{key}"), fallback).await
     }
 
-    pub(crate) async fn get_user_on(
-        &self,
-        db: &mut MySqlConnection,
-        id: u32,
-        key: &str,
-    ) -> sqlx::Result<Value> {
+    pub(crate) async fn get_user_on(&self, db: &mut DbConn, id: u32, key: &str) -> sqlx::Result<Value> {
         let fallback = self
             .0
             .setting_defaults
@@ -298,7 +281,7 @@ impl<'a> SettingsRepo<'a> {
     /// Writes a persisted user setting.
     pub async fn set_user(&self, id: u32, key: &str, value: &str) -> sqlx::Result<()> {
         self.set_on(
-            &mut *self.0.pool.acquire().await?,
+            &mut self.0.pool.acquire().await?,
             &format!("user:{id}:{key}"),
             &json!(value),
         )
@@ -307,7 +290,7 @@ impl<'a> SettingsRepo<'a> {
 
     /// Removes a persisted user setting.
     pub async fn remove_user(&self, id: u32, key: &str) -> sqlx::Result<()> {
-        self.remove_on(&mut *self.0.pool.acquire().await?, &format!("user:{id}:{key}"))
+        self.remove_on(&mut self.0.pool.acquire().await?, &format!("user:{id}:{key}"))
             .await
     }
 }
@@ -356,8 +339,7 @@ impl SettingsRepo<'_> {
             permissions::Permission,
         };
         actor.require(Permission::SettingsManage)?;
-        let mut tx = self.0.pool.begin().await?;
-        self.0.lock_domain(&mut tx).await?;
+        let mut tx = self.0.begin_domain().await?;
         let mut previous = std::collections::BTreeMap::new();
         for (key, value) in changes {
             if !previous.contains_key(*key) {
@@ -382,7 +364,7 @@ impl SettingsRepo<'_> {
 
     pub(crate) async fn notification_preference_on(
         &self,
-        db: &mut MySqlConnection,
+        db: &mut DbConn,
         id: u32,
         key: &str,
     ) -> sqlx::Result<bool> {
@@ -406,7 +388,7 @@ impl SettingsRepo<'_> {
         changes: &[(&str, bool)],
     ) -> crate::DomainResult<()> {
         actor.require(crate::permissions::Permission::ReceiveNotifications)?;
-        let mut tx = self.0.pool.begin().await?;
+        let mut tx = self.0.pool.begin_write().await?;
         for (key, enabled) in changes {
             if crate::notifications::PREFERENCES.contains(key) {
                 self.set_on(

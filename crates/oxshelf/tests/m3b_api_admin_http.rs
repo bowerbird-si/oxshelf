@@ -763,7 +763,7 @@ async fn content_permissions_and_recycle_bin_keep_domain_guards() -> Result {
         assert_eq!(result,json!({"delete_count":2}));
         h.assert_audit("recycle_bin_destroy", format!("Deletion ({deletion}) for book ({}) Retention",book.key.id)).await?;
 
-        let mut tx = f.pool.begin().await?;
+        let mut tx = oxshelf_core::db::DbPool::from(f.pool.clone()).begin_write().await?;
         h.repo.record_activity_with_ip(&mut tx,1,ActivityType::AUTH_LOGIN,ActivityDetail::Text("Log in".into()),Some("203.0.113.0")).await?;
         tx.commit().await?;
         let audit = api_json(h.api_as(&reader_auth,Method::GET,"/api/audit-log?filter[type]=auth_login",None).await?,200,"audit").await?;

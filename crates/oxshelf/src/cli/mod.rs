@@ -4,6 +4,7 @@ mod database;
 mod module;
 mod upgrade;
 
+use oxshelf_core::db::{DbBackend, DbPool, query, query_scalar};
 use oxshelf_core::{
     auth::UserContext,
     config::OxShelfConfig,
@@ -374,18 +375,27 @@ impl Drop for TerminalEcho {
 struct Context<'a> {
     config: &'a OxShelfConfig,
     root: &'a Path,
-    pool: &'a MySqlPool,
+    pool: &'a DbPool,
     repo: Repository,
 }
 
 impl Context<'_> {
     fn table(&self, name: &str) -> String {
-        format!("`{}{name}`", self.config.table_prefix().as_str())
+        self.config.table_prefix().quoted_table(self.pool.kind(), name)
+    }
+
+    fn mysql_pool(&self) -> Result<&MySqlPool> {
+        match self.pool.backend() {
+            DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => Ok(pool),
+            _ => Err(invalid(
+                "this BookStack maintenance command requires MySQL or MariaDB",
+            )),
+        }
     }
 
     async fn admin(&self) -> Result<UserContext> {
         let (roles, users, pivot) = (self.table("roles"), self.table("users"), self.table("role_user"));
-        let id: u32 = sqlx::query_scalar(AssertSqlSafe(format!(
+        let id: u32 = query_scalar(AssertSqlSafe(format!(
             "SELECT u.id FROM {users} u JOIN {pivot} p ON p.user_id=u.id JOIN {roles} r ON r.id=p.role_id
              WHERE r.system_name='admin' AND u.system_name IS NULL ORDER BY u.id LIMIT 1"
         )))
@@ -404,14 +414,14 @@ impl Context<'_> {
         let users = self.table("users");
         let value = args.value(filter).unwrap_or_default();
         let id: Option<u32> = if filter == "id" {
-            sqlx::query_scalar(AssertSqlSafe(format!(
+            query_scalar(AssertSqlSafe(format!(
                 "SELECT id FROM {users} WHERE id=? AND system_name IS NULL"
             )))
             .bind(parse_id(value)?)
             .fetch_optional(self.pool)
             .await?
         } else {
-            sqlx::query_scalar(AssertSqlSafe(format!(
+            query_scalar(AssertSqlSafe(format!(
                 "SELECT id FROM {users} WHERE email=? AND system_name IS NULL"
             )))
             .bind(value)
@@ -425,9 +435,7 @@ impl Context<'_> {
         if let Some(name) = args.value("database")
             && name != self.config.get("DB_CONNECTION").unwrap_or("mysql")
         {
-            return Err(invalid(
-                "--database must name the configured connection (mysql or mariadb)",
-            ));
+            return Err(invalid("--database must name the configured connection"));
         }
         Ok(())
     }
@@ -459,7 +467,7 @@ pub async fn run(
     arguments: &[String],
     config: &OxShelfConfig,
     root: &Path,
-    pool: Option<&MySqlPool>,
+    pool: Option<&DbPool>,
     input: &mut (dyn BufRead + Send),
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
@@ -511,7 +519,7 @@ async fn run_console(
     arguments: &[String],
     config: &OxShelfConfig,
     root: &Path,
-    pool: Option<&MySqlPool>,
+    pool: Option<&DbPool>,
     mut console: Console<'_>,
 ) -> Result<u8> {
     let (command, rest) = arguments
@@ -548,7 +556,7 @@ async fn run_console(
     let pool = if let Some(pool) = pool {
         pool
     } else {
-        owned = config.connect_pool().await?;
+        owned = config.database().connect(4).await?;
         &owned
     };
     let repo = Repository::new(pool.clone(), config.table_prefix().clone())
@@ -563,8 +571,7 @@ async fn run_console(
 
     match command {
         "migrate" | "reindex-search" => {
-            let baseline = schema::migrate(pool, config.table_prefix()).await?;
-            schema::migrate_oxshelf(pool, config.table_prefix()).await?;
+            let baseline = schema::migrate_db(pool, config.table_prefix()).await?;
             if command == "migrate" {
                 writeln!(console.out, "{baseline:?}")?;
             } else {
@@ -615,7 +622,7 @@ async fn run_console(
             let mut last = 0u32;
             let mut count = 0;
             loop {
-                let ids: Vec<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                let ids: Vec<u32> = query_scalar(AssertSqlSafe(format!(
                     "SELECT id FROM {users} WHERE id>? AND system_name IS NULL ORDER BY id LIMIT 100"
                 )))
                 .bind(last)
@@ -819,7 +826,7 @@ async fn assign_sort(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<'
     let mut last = 0u64;
     let mut count = 0;
     loop {
-        let ids: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let ids: Vec<u64> = query_scalar(AssertSqlSafe(format!(
             "SELECT e.id FROM {entities} e JOIN {containers} c ON c.entity_id=e.id AND c.entity_type=e.type
              WHERE e.type='book' AND e.deleted_at IS NULL AND e.id>? AND
              (? OR (? AND c.sort_rule_id IS NULL) OR c.sort_rule_id=?) ORDER BY e.id LIMIT 10"
@@ -849,7 +856,7 @@ async fn copy_shelves(ctx: &Context<'_>, args: &Args<'_>, console: &mut Console<
     let admin = ctx.admin().await?;
     let updater = PermissionsUpdater::new(&ctx.repo);
     let entities = ctx.table("entities");
-    let ids: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+    let ids: Vec<u64> = query_scalar(AssertSqlSafe(format!(
         "SELECT id FROM {entities} WHERE type='bookshelf' AND deleted_at IS NULL AND (? OR slug=?) ORDER BY id"
     ))).bind(selector == "all").bind(args.value("slug")).fetch_all(ctx.pool).await?;
     for &id in &ids {
@@ -871,7 +878,7 @@ async fn refresh_avatar(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
         "id" | "email" => Some(ctx.single_user(args).await?),
         _ => None,
     };
-    let records: Vec<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+    let records = query(AssertSqlSafe(format!(
         "SELECT u.id,u.email FROM {users} u LEFT JOIN {images} i ON i.id=u.image_id AND i.type='user'
          WHERE u.system_name IS NULL AND (? OR (? AND i.id IS NULL) OR u.id=?) ORDER BY u.id"
     )))
@@ -880,6 +887,10 @@ async fn refresh_avatar(ctx: &Context<'_>, args: &Args<'_>, console: &mut Consol
     .bind(selected)
     .fetch_all(ctx.pool)
     .await?;
+    let records = records
+        .iter()
+        .map(|row| Ok((row.try_get::<u32, _>(0)?, row.try_get::<String, _>(1)?)))
+        .collect::<sqlx::Result<Vec<_>>>()?;
     writeln!(
         console.out,
         "{} user(s) found to update avatars for.",

@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Fixture, Result, live};
+use oxshelf_core::db::DbConn;
 use oxshelf_core::{
     DomainError,
     auth::UserContext,
@@ -21,7 +22,7 @@ use oxshelf_core::{
     sorting::{BookSorter, SortItem, SortRuleOperation, SortRules},
     users::UserInput,
 };
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 fn container(name: &str) -> ContainerInput<'_> {
     ContainerInput {
@@ -100,7 +101,7 @@ struct ObserveChanges;
 impl DomainHook for ObserveChanges {
     fn on_entity_event<'a>(
         &'a self,
-        db: &'a mut MySqlConnection,
+        db: &'a mut DbConn,
         prefix: &'a TablePrefix,
         event: EntityEvent<'a>,
     ) -> HookFuture<'a> {
@@ -111,19 +112,19 @@ impl DomainHook for ObserveChanges {
                 _ => return Ok(()),
             };
             let table = prefix.as_str();
-            let value: u64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            let value: u64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT CAST(COUNT(*) AS UNSIGNED) FROM `{table}tags` WHERE entity_id=? AND entity_type=?",
             )))
             .bind(key.id)
             .bind(key.kind.as_str())
             .fetch_one(&mut *db)
             .await?;
-            sqlx::query(AssertSqlSafe(format!(
+            oxshelf_core::db::query(AssertSqlSafe(format!(
                 "INSERT INTO `{table}settings` (setting_key,value) VALUES (?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)"
             )))
             .bind(format!("{kind}:{}", key.id)).bind(value.to_string()).execute(&mut *db).await?;
             if kind == "updated" {
-                sqlx::query(AssertSqlSafe(format!(
+                oxshelf_core::db::query(AssertSqlSafe(format!(
                     "INSERT INTO `{table}settings` (setting_key,value) VALUES (?,'1')
                      ON DUPLICATE KEY UPDATE value=CAST(value AS UNSIGNED)+1"
                 )))

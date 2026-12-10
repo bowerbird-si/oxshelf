@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Result, live};
+use oxshelf_core::db::DbConn;
 use oxshelf_core::{
     DomainError,
     entities::ContainerInput,
@@ -10,21 +11,21 @@ use oxshelf_core::{
     schema::TablePrefix,
     trash::TrashCan,
 };
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 struct TestIndex;
 
 impl DomainHook for TestIndex {
     fn on_entity_event<'a>(
         &'a self,
-        db: &'a mut MySqlConnection,
+        db: &'a mut DbConn,
         prefix: &'a TablePrefix,
         event: EntityEvent<'a>,
     ) -> HookFuture<'a> {
         Box::pin(async move {
             let key = event.key();
             let prefix = prefix.as_str();
-            let name: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let name: Option<String> = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
                 "SELECT name FROM `{prefix}entities` WHERE id=? AND type=? AND deleted_at IS NULL"
             )))
             .bind(key.id)
@@ -44,7 +45,7 @@ impl DomainHook for TestIndex {
             };
             let setting = format!("hook:{label}:{}", key.id);
             let name = name.as_deref().unwrap_or("not visible");
-            sqlx::query(AssertSqlSafe(format!(
+            oxshelf_core::db::query(AssertSqlSafe(format!(
                 "INSERT INTO `{prefix}settings` (setting_key,value) VALUES (?,?)"
             )))
             .bind(setting)
@@ -123,7 +124,7 @@ async fn ownership_changes_in_permissions_and_user_delete_notify_hooks() -> Resu
     impl DomainHook for OwnerHook {
         fn on_entity_event<'a>(
             &'a self,
-            db: &'a mut MySqlConnection,
+            db: &'a mut DbConn,
             prefix: &'a TablePrefix,
             event: EntityEvent<'a>,
         ) -> HookFuture<'a> {
@@ -132,7 +133,7 @@ async fn ownership_changes_in_permissions_and_user_delete_notify_hooks() -> Resu
                     return Ok(());
                 };
                 let prefix = prefix.as_str();
-                let after_owner: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+                let after_owner: Option<u32> = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
                     "SELECT owned_by FROM `{prefix}entities` WHERE id=? AND type=?"
                 )))
                 .bind(before.key.id)

@@ -960,7 +960,8 @@ impl OxShelfConfig {
     pub(crate) fn database_options(&self) -> sqlx::Result<MySqlConnectOptions> {
         if !self.db_kind.mysql_family() {
             return Err(sqlx::Error::Protocol(
-                "the v1 repository supports only MySQL and MariaDB; use the v2 database APIs".into(),
+                "this legacy connection method supports only MySQL and MariaDB; use database().connect()"
+                    .into(),
             ));
         }
         let mut options = MySqlConnectOptions::new()
@@ -1257,7 +1258,7 @@ impl DatabaseConfig<'_> {
                 .max_connections(max_connections)
                 .connect_with(self.0.database_options()?)
                 .await?;
-            DbPool::from_mysql(self.kind(), pool)
+            DbPool::detect_mysql(pool).await
         } else {
             let url = self
                 .url()

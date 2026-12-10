@@ -1,8 +1,8 @@
 //! Shared parsing and SQL application for the BookStack API listing convention.
 
 use crate::config::OxShelfConfig;
+use crate::db::{DbKind, QueryBuilder};
 use serde::Serialize;
-use sqlx::{MySql, QueryBuilder};
 
 /// Comparison operators supported by BookStack listing filters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +59,7 @@ pub struct ListingSort {
 /// A filter resolved against an endpoint's allowlist, with a bound value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListingFilter {
+    field: &'static str,
     column: &'static str,
     operator: ListingOperator,
     value: String,
@@ -142,7 +143,7 @@ impl ListingQuery {
                     };
                     let mut parts = key.split(':');
                     let field = parts.next().unwrap_or_default().to_ascii_lowercase();
-                    let Some((_, column)) = spec
+                    let Some((field, column)) = spec
                         .filterable_fields
                         .unwrap_or(spec.fields)
                         .iter()
@@ -152,6 +153,7 @@ impl ListingQuery {
                     };
                     let operator = ListingOperator::parse(parts.next().unwrap_or_default());
                     let filter = ListingFilter {
+                        field,
                         column,
                         operator,
                         value: value.trim().to_owned(),
@@ -186,7 +188,7 @@ impl ListingQuery {
     /// Appends bound predicates to a query that already has a WHERE condition.
     ///
     /// Apply to both the row query and its total-count query.
-    pub fn push_filters(&self, query: &mut QueryBuilder<MySql>) {
+    pub fn push_filters(&self, query: &mut QueryBuilder) {
         for filter in &self.filters {
             query
                 .push(" AND ")
@@ -196,8 +198,85 @@ impl ListingQuery {
         }
     }
 
+    pub(crate) fn push_filters_for(&self, query: &mut QueryBuilder, kind: DbKind) {
+        if kind.mysql_family() {
+            self.push_filters(query);
+            return;
+        }
+        for filter in &self.filters {
+            query.push(" AND ");
+            if filter.operator == ListingOperator::Like {
+                query
+                    .push("LOWER(CAST(")
+                    .push(filter.column)
+                    .push(" AS TEXT)) LIKE LOWER(")
+                    .push_bind(&filter.value)
+                    .push(")");
+            } else if matches!(filter.field, "draft" | "template" | "external" | "mfa_enforced") {
+                let value = match filter.value.to_ascii_lowercase().as_str() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => {
+                        query.push("FALSE");
+                        continue;
+                    }
+                };
+                query
+                    .push(filter.column)
+                    .push(filter.operator.sql())
+                    .push_bind(value);
+            } else if filter.field == "id"
+                || filter.field.ends_with("_id")
+                || filter.field.ends_with("_count")
+                || matches!(
+                    filter.field,
+                    "created_by"
+                        | "updated_by"
+                        | "owned_by"
+                        | "deleted_by"
+                        | "uploaded_to"
+                        | "priority"
+                        | "order"
+                        | "size"
+                        | "usages"
+                        | "values"
+                )
+            {
+                if let Ok(value) = filter.value.parse::<i64>() {
+                    query
+                        .push(filter.column)
+                        .push(filter.operator.sql())
+                        .push_bind(value);
+                } else if let Some(value) = finite_number(&filter.value) {
+                    query
+                        .push(filter.column)
+                        .push(filter.operator.sql())
+                        .push_bind(value);
+                } else {
+                    query.push("FALSE");
+                }
+            } else if filter.field.ends_with("_at") && kind == DbKind::Postgres {
+                query
+                    .push("CAST(")
+                    .push(filter.column)
+                    .push(" AS TEXT)")
+                    .push(filter.operator.sql())
+                    .push_bind(&filter.value);
+            } else {
+                query
+                    .push("LOWER(")
+                    .push(filter.column)
+                    .push(")")
+                    .push(filter.operator.sql())
+                    .push("LOWER(")
+                    .push_bind(&filter.value)
+                    .push(")");
+            }
+        }
+    }
+
     /// Appends ordering, limit, and offset to the row query only.
-    pub fn push_page(&self, query: &mut QueryBuilder<MySql>) {
+    pub fn push_page(&self, query: &mut QueryBuilder) {
         if let Some(sort) = self.sort {
             query
                 .push(" ORDER BY ")

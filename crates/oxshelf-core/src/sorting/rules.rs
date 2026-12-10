@@ -1,4 +1,5 @@
 use super::{BookSorter, SortRuleOperation};
+use crate::db::DbConn;
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
@@ -7,7 +8,7 @@ use crate::{
     settings::{SettingsRepo, integer},
 };
 use serde::Serialize;
-use sqlx::{AssertSqlSafe, MySqlConnection};
+use sqlx::AssertSqlSafe;
 
 /// A persisted sort rule together with the number of books currently assigned to it.
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -21,6 +22,12 @@ pub struct SortRule {
     /// Number of books using this rule.
     pub books_count: u64,
 }
+crate::db::row_projection!(SortRule {
+    id,
+    name,
+    sequence,
+    books_count,
+});
 
 impl SortRule {
     /// Parses the stored operation sequence, ignoring obsolete/unrecognized operations.
@@ -41,7 +48,7 @@ impl<'a> SortRules<'a> {
     /// Lists available rules by name.
     pub async fn list(&self) -> DomainResult<Vec<SortRule>> {
         Ok(
-            sqlx::query_as(AssertSqlSafe(select(self.0, "ORDER BY s.name,s.id")))
+            crate::db::query_as(AssertSqlSafe(select(self.0, "ORDER BY s.name,s.id")))
                 .fetch_all(&self.0.pool)
                 .await?,
         )
@@ -49,7 +56,7 @@ impl<'a> SortRules<'a> {
 
     /// Loads a rule or returns NotFound.
     pub async fn get(&self, id: u32) -> DomainResult<SortRule> {
-        rule_on(self.0, &mut *self.0.pool.acquire().await?, id)
+        rule_on(self.0, &mut self.0.pool.acquire().await?, id)
             .await?
             .ok_or(DomainError::NotFound)
     }
@@ -64,7 +71,7 @@ impl<'a> SortRules<'a> {
     ) -> DomainResult<u32> {
         actor.require(Permission::SettingsManage)?;
         let repo = self.0;
-        let table = repo.prefix.table("sort_rules");
+        let table = repo.table("sort_rules");
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 191 {
             return Err(DomainError::Invalid(
@@ -80,8 +87,8 @@ impl<'a> SortRules<'a> {
         let mut tx = repo.begin_domain_transaction().await?;
         let (id, event) = if let Some(id) = id {
             let previous = rule_on(repo, tx.conn(), id).await?.ok_or(DomainError::NotFound)?;
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET name=?,sequence=?,updated_at=NOW() WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET name=?,sequence=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
             )))
             .bind(name)
             .bind(&sequence)
@@ -89,9 +96,9 @@ impl<'a> SortRules<'a> {
             .execute(tx.conn())
             .await?;
             if previous.sequence != sequence {
-                let containers = repo.prefix.table("entity_container_data");
-                let entities = repo.prefix.table("entities");
-                let books: Vec<u64> = sqlx::query_scalar(AssertSqlSafe(format!(
+                let containers = repo.table("entity_container_data");
+                let entities = repo.table("entities");
+                let books: Vec<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
                     "SELECT e.id FROM {containers} c JOIN {entities} e ON e.id=c.entity_id AND e.type=c.entity_type WHERE c.sort_rule_id=? AND e.type='book' AND e.deleted_at IS NULL ORDER BY e.id"
                 )))
                 .bind(id).fetch_all(tx.conn()).await?;
@@ -101,14 +108,14 @@ impl<'a> SortRules<'a> {
             }
             (id, "sort_rule_update")
         } else {
-            let id = sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {table} (name,sequence,created_at,updated_at) VALUES (?,?,NOW(),NOW())"
+            let id = crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (name,sequence,created_at,updated_at) VALUES (?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
             )))
             .bind(name)
             .bind(&sequence)
-            .execute(tx.conn())
+            .insert_id(tx.conn())
             .await?
-            .last_insert_id();
+            ;
             (
                 u32::try_from(id).map_err(|_| DomainError::Invalid("sort rule ID is out of range"))?,
                 "sort_rule_create",
@@ -123,20 +130,20 @@ impl<'a> SortRules<'a> {
         Ok(id)
     }
 
-    pub(crate) async fn assign_default_on(&self, db: &mut MySqlConnection, book: u64) -> DomainResult<()> {
+    pub(crate) async fn assign_default_on(&self, db: &mut DbConn, book: u64) -> DomainResult<()> {
         let repo = self.0;
         let settings = SettingsRepo::new(repo);
         let id = integer(&settings.get_on(db, "sorting-book-default").await?)
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or_default();
         if let Some(rule) = rule_on(repo, db, id).await? {
-            let table = repo.prefix.table("entity_container_data");
-            sqlx::query(AssertSqlSafe(format!(
+            let table = repo.table("entity_container_data");
+            crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {table} SET sort_rule_id=? WHERE entity_type='book' AND entity_id=?"
             )))
             .bind(rule.id)
             .bind(book)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
         }
         Ok(())
@@ -186,23 +193,23 @@ impl<'a> SortRules<'a> {
             tx.rollback().await?;
             return Ok(false);
         }
-        let containers = repo.prefix.table("entity_container_data");
-        let table = repo.prefix.table("sort_rules");
-        sqlx::query(AssertSqlSafe(format!(
+        let containers = repo.table("entity_container_data");
+        let table = repo.table("sort_rules");
+        crate::db::query(AssertSqlSafe(format!(
             "UPDATE {containers} SET sort_rule_id=NULL WHERE sort_rule_id=?"
         )))
         .bind(id)
         .execute(tx.conn())
         .await?;
         if default {
-            let settings = repo.prefix.table("settings");
-            sqlx::query(AssertSqlSafe(format!(
+            let settings = repo.table("settings");
+            crate::db::query(AssertSqlSafe(format!(
                 "DELETE FROM {settings} WHERE setting_key='sorting-book-default'"
             )))
             .execute(tx.conn())
             .await?;
         }
-        sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
             .execute(tx.conn())
             .await?;
@@ -223,24 +230,20 @@ impl<'a> SortRules<'a> {
 }
 
 fn select(repo: &Repository, tail: &'static str) -> String {
-    let table = repo.prefix.table("sort_rules");
-    let containers = repo.prefix.table("entity_container_data");
+    let table = repo.table("sort_rules");
+    let containers = repo.table("entity_container_data");
     format!(
-        "SELECT s.id,s.name,s.sequence,CAST((SELECT COUNT(*) FROM {containers} c WHERE c.entity_type='book' AND c.sort_rule_id=s.id) AS UNSIGNED) AS books_count FROM {table} s {tail}"
+        "SELECT s.id,s.name,s.sequence,(SELECT COUNT(*) FROM {containers} c WHERE c.entity_type='book' AND c.sort_rule_id=s.id) AS books_count FROM {table} s {tail}"
     )
 }
 
-pub(super) async fn rule_on(
-    repo: &Repository,
-    db: &mut MySqlConnection,
-    id: u32,
-) -> DomainResult<Option<SortRule>> {
+pub(super) async fn rule_on(repo: &Repository, db: &mut DbConn, id: u32) -> DomainResult<Option<SortRule>> {
     if id == 0 {
         return Ok(None);
     }
-    Ok(sqlx::query_as(AssertSqlSafe(select(repo, "WHERE s.id=?")))
+    Ok(crate::db::query_as(AssertSqlSafe(select(repo, "WHERE s.id=?")))
         .bind(id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?)
 }
 

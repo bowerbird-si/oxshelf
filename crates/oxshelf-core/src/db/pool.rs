@@ -70,7 +70,7 @@ pub enum DbBackend {
 #[derive(Clone, Debug)]
 pub struct DbPool(DbBackend);
 
-/// A checked-out connection with its native driver available for dialect-specific work.
+/// A checked-out connection, also used to lend a transaction's session.
 ///
 /// ```no_run
 /// # async fn example(pool: &oxshelf_core::db::DbPool) -> sqlx::Result<()> {
@@ -79,125 +79,91 @@ pub struct DbPool(DbBackend);
 /// # Ok(())
 /// # }
 /// ```
-pub enum DbConn {
-    /// A MySQL session.
-    ///
-    /// ```
-    /// # fn example(conn: &oxshelf_core::db::DbConn) {
-    /// assert_eq!(matches!(conn, oxshelf_core::db::DbConn::MySql(_)), conn.kind() == oxshelf_core::db::DbKind::MySql);
-    /// # }
-    /// ```
-    MySql(PoolConnection<MySql>),
-    /// A MariaDB session.
-    ///
-    /// ```
-    /// # fn example(conn: &oxshelf_core::db::DbConn) {
-    /// assert_eq!(matches!(conn, oxshelf_core::db::DbConn::MariaDb(_)), conn.kind() == oxshelf_core::db::DbKind::MariaDb);
-    /// # }
-    /// ```
-    MariaDb(PoolConnection<MySql>),
-    /// A PostgreSQL session.
-    ///
-    /// ```
-    /// # fn example(conn: &oxshelf_core::db::DbConn) {
-    /// assert_eq!(matches!(conn, oxshelf_core::db::DbConn::Postgres(_)), conn.kind() == oxshelf_core::db::DbKind::Postgres);
-    /// # }
-    /// ```
-    Postgres(PoolConnection<Postgres>),
-    /// A SQLite session.
-    ///
-    /// ```
-    /// # fn example(conn: &oxshelf_core::db::DbConn) {
-    /// assert_eq!(matches!(conn, oxshelf_core::db::DbConn::Sqlite(_)), conn.kind() == oxshelf_core::db::DbKind::Sqlite);
-    /// # }
-    /// ```
-    Sqlite(PoolConnection<Sqlite>),
+pub struct DbConn {
+    kind: DbKind,
+    pub(super) session: Session,
+}
+
+pub(super) enum Session {
+    MySql(Native<MySql>),
+    Postgres(Native<Postgres>),
+    Sqlite(Native<Sqlite>),
+}
+
+pub(super) enum Native<D: sqlx::Database> {
+    Connection(PoolConnection<D>),
+    Transaction(Transaction<'static, D>),
+}
+
+impl<D: sqlx::Database> std::ops::Deref for Native<D> {
+    type Target = D::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Connection(conn) => conn,
+            Self::Transaction(tx) => tx,
+        }
+    }
+}
+
+impl<D: sqlx::Database> std::ops::DerefMut for Native<D> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Connection(conn) => conn,
+            Self::Transaction(tx) => tx,
+        }
+    }
 }
 
 /// An owned, single-session transaction. Dropping it rolls it back.
 ///
 /// ```no_run
 /// # async fn example(pool: &oxshelf_core::db::DbPool) -> sqlx::Result<()> {
-/// let tx = pool.begin_write().await?;
-/// tx.commit().await
+/// pool.begin_write().await?.commit().await
 /// # }
 /// ```
-pub enum DbTx {
-    /// A MySQL transaction.
-    ///
-    /// ```
-    /// # fn example(tx: &oxshelf_core::db::DbTx) {
-    /// assert_eq!(matches!(tx, oxshelf_core::db::DbTx::MySql(_)), tx.kind() == oxshelf_core::db::DbKind::MySql);
-    /// # }
-    /// ```
-    MySql(Transaction<'static, MySql>),
-    /// A MariaDB transaction.
-    ///
-    /// ```
-    /// # fn example(tx: &oxshelf_core::db::DbTx) {
-    /// assert_eq!(matches!(tx, oxshelf_core::db::DbTx::MariaDb(_)), tx.kind() == oxshelf_core::db::DbKind::MariaDb);
-    /// # }
-    /// ```
-    MariaDb(Transaction<'static, MySql>),
-    /// A PostgreSQL transaction.
-    ///
-    /// ```
-    /// # fn example(tx: &oxshelf_core::db::DbTx) {
-    /// assert_eq!(matches!(tx, oxshelf_core::db::DbTx::Postgres(_)), tx.kind() == oxshelf_core::db::DbKind::Postgres);
-    /// # }
-    /// ```
-    Postgres(Transaction<'static, Postgres>),
-    /// A SQLite transaction.
-    ///
-    /// ```
-    /// # fn example(tx: &oxshelf_core::db::DbTx) {
-    /// assert_eq!(matches!(tx, oxshelf_core::db::DbTx::Sqlite(_)), tx.kind() == oxshelf_core::db::DbKind::Sqlite);
-    /// # }
-    /// ```
-    Sqlite(Transaction<'static, Sqlite>),
+pub struct DbTx(DbConn);
+
+impl std::ops::Deref for DbTx {
+    type Target = DbConn;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-macro_rules! kind {
-    () => {
-        /// Returns the dialect for this handle.
-        ///
-        /// ```no_run
-        /// # async fn example(pool: &oxshelf_core::db::DbPool) -> sqlx::Result<()> {
-        /// let conn = pool.acquire().await?;
-        /// assert_eq!(pool.kind(), conn.kind());
-        /// assert_eq!(pool.kind(), pool.begin_write().await?.kind());
-        /// # Ok(())
-        /// # }
-        /// ```
-        pub const fn kind(&self) -> DbKind {
-            match self {
-                Self::MySql(_) => DbKind::MySql,
-                Self::MariaDb(_) => DbKind::MariaDb,
-                Self::Postgres(_) => DbKind::Postgres,
-                Self::Sqlite(_) => DbKind::Sqlite,
-            }
-        }
-    };
+impl std::ops::DerefMut for DbTx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl DbConn {
-    kind!();
+    /// Returns the dialect for this session.
+    ///
+    /// ```no_run
+    /// # async fn example(pool: &oxshelf_core::db::DbPool) -> sqlx::Result<()> {
+    /// assert_eq!(pool.kind(), pool.acquire().await?.kind());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub const fn kind(&self) -> DbKind {
+        self.kind
+    }
 }
 
 impl DbTx {
-    kind!();
-
     pub(crate) async fn run_ddl(&mut self, sql: String) -> sqlx::Result<()> {
         let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
-        match self {
-            Self::MySql(tx) | Self::MariaDb(tx) => {
-                sql.execute(&mut **tx).await?;
+        match &mut self.0.session {
+            Session::MySql(db) => {
+                sql.execute(&mut **db).await?;
             }
-            Self::Postgres(tx) => {
-                sql.execute(&mut **tx).await?;
+            Session::Postgres(db) => {
+                sql.execute(&mut **db).await?;
             }
-            Self::Sqlite(tx) => {
-                sql.execute(&mut **tx).await?;
+            Session::Sqlite(db) => {
+                sql.execute(&mut **db).await?;
             }
         }
         Ok(())
@@ -211,10 +177,11 @@ impl DbTx {
     /// # }
     /// ```
     pub async fn commit(self) -> sqlx::Result<()> {
-        match self {
-            Self::MySql(tx) | Self::MariaDb(tx) => tx.commit().await,
-            Self::Postgres(tx) => tx.commit().await,
-            Self::Sqlite(tx) => tx.commit().await,
+        match self.0.session {
+            Session::MySql(Native::Transaction(tx)) => tx.commit().await,
+            Session::Postgres(Native::Transaction(tx)) => tx.commit().await,
+            Session::Sqlite(Native::Transaction(tx)) => tx.commit().await,
+            _ => Err(sqlx::Error::Protocol("invalid transaction state".into())),
         }
     }
 
@@ -226,10 +193,11 @@ impl DbTx {
     /// # }
     /// ```
     pub async fn rollback(self) -> sqlx::Result<()> {
-        match self {
-            Self::MySql(tx) | Self::MariaDb(tx) => tx.rollback().await,
-            Self::Postgres(tx) => tx.rollback().await,
-            Self::Sqlite(tx) => tx.rollback().await,
+        match self.0.session {
+            Session::MySql(Native::Transaction(tx)) => tx.rollback().await,
+            Session::Postgres(Native::Transaction(tx)) => tx.rollback().await,
+            Session::Sqlite(Native::Transaction(tx)) => tx.rollback().await,
+            _ => Err(sqlx::Error::Protocol("invalid transaction state".into())),
         }
     }
 }
@@ -250,13 +218,13 @@ impl DbPool {
                 let options = MySqlConnectOptions::from_str(url)?
                     .charset("utf8mb4")
                     .collation("utf8mb4_unicode_ci");
-                Self::from_mysql(
-                    kind,
+                Self::detect_mysql(
                     MySqlPoolOptions::new()
                         .max_connections(max_connections)
                         .connect_with(options)
                         .await?,
                 )
+                .await
             }
             DbKind::Postgres => {
                 Self::connect_postgres(PgConnectOptions::from_str(url)?, max_connections).await
@@ -284,6 +252,16 @@ impl DbPool {
         }
     }
 
+    pub(crate) async fn detect_mysql(pool: MySqlPool) -> sqlx::Result<Self> {
+        let version: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&pool).await?;
+        let kind = if version.contains("MariaDB") {
+            DbKind::MariaDb
+        } else {
+            DbKind::MySql
+        };
+        Self::from_mysql(kind, pool)
+    }
+
     pub(crate) async fn connect_postgres(options: PgConnectOptions, max: u32) -> sqlx::Result<Self> {
         PgPoolOptions::new()
             .max_connections(max)
@@ -297,6 +275,7 @@ impl DbPool {
         let options = options
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
+            .with_regexp()
             .busy_timeout(Duration::from_secs(5))
             .synchronous(SqliteSynchronous::Normal);
         SqlitePoolOptions::new()
@@ -345,12 +324,17 @@ impl DbPool {
     /// # }
     /// ```
     pub async fn acquire(&self) -> sqlx::Result<DbConn> {
-        match &self.0 {
-            DbBackend::MySql(p) => p.acquire().await.map(DbConn::MySql),
-            DbBackend::MariaDb(p) => p.acquire().await.map(DbConn::MariaDb),
-            DbBackend::Postgres(p) => p.acquire().await.map(DbConn::Postgres),
-            DbBackend::Sqlite(p) => p.acquire().await.map(DbConn::Sqlite),
-        }
+        let session = match &self.0 {
+            DbBackend::MySql(p) | DbBackend::MariaDb(p) => {
+                Session::MySql(Native::Connection(Box::pin(p.acquire()).await?))
+            }
+            DbBackend::Postgres(p) => Session::Postgres(Native::Connection(Box::pin(p.acquire()).await?)),
+            DbBackend::Sqlite(p) => Session::Sqlite(Native::Connection(Box::pin(p.acquire()).await?)),
+        };
+        Ok(DbConn {
+            kind: self.kind(),
+            session,
+        })
     }
 
     /// Starts a write transaction. SQLite acquires its writer lock up front.
@@ -363,12 +347,17 @@ impl DbPool {
     /// # }
     /// ```
     pub async fn begin_write(&self) -> sqlx::Result<DbTx> {
-        match &self.0 {
-            DbBackend::MySql(p) => p.begin().await.map(DbTx::MySql),
-            DbBackend::MariaDb(p) => p.begin().await.map(DbTx::MariaDb),
-            DbBackend::Postgres(p) => p.begin().await.map(DbTx::Postgres),
-            DbBackend::Sqlite(p) => begin_immediate(p).await.map(DbTx::Sqlite),
-        }
+        let session = match &self.0 {
+            DbBackend::MySql(p) | DbBackend::MariaDb(p) => {
+                Session::MySql(Native::Transaction(Box::pin(p.begin()).await?))
+            }
+            DbBackend::Postgres(p) => Session::Postgres(Native::Transaction(Box::pin(p.begin()).await?)),
+            DbBackend::Sqlite(p) => Session::Sqlite(Native::Transaction(Box::pin(begin_immediate(p)).await?)),
+        };
+        Ok(DbTx(DbConn {
+            kind: self.kind(),
+            session,
+        }))
     }
 
     /// Starts a write transaction serialized with all mutations for the namespace.
@@ -387,7 +376,7 @@ impl DbPool {
     pub async fn begin_domain(&self, prefix: &TablePrefix) -> sqlx::Result<DbTx> {
         match self.backend() {
             DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => {
-                let mut conn = pool.acquire().await?;
+                let mut conn = Box::pin(pool.acquire()).await?;
                 // Mark before querying so cancellation can't leave a pooled session locked.
                 conn.close_on_drop();
                 let locked: Option<i64> = sqlx::query_scalar(
@@ -402,17 +391,16 @@ impl DbPool {
                     ));
                 }
                 let roles = prefix.quoted_table(self.kind(), "roles");
-                let mut tx = Transaction::begin(conn, None).await?;
+                let mut tx = Box::pin(Transaction::begin(conn, None)).await?;
                 sqlx::query_scalar::<_, u32>(sqlx::AssertSqlSafe(format!(
                     "SELECT id FROM {roles} WHERE system_name='admin' FOR UPDATE"
                 )))
                 .fetch_one(&mut *tx)
                 .await?;
-                Ok(if self.kind() == DbKind::MySql {
-                    DbTx::MySql(tx)
-                } else {
-                    DbTx::MariaDb(tx)
-                })
+                Ok(DbTx(DbConn {
+                    kind: self.kind(),
+                    session: Session::MySql(Native::Transaction(tx)),
+                }))
             }
             DbBackend::Postgres(_) => {
                 let mut tx = self.begin_write().await?;
@@ -424,7 +412,7 @@ impl DbPool {
     }
 }
 
-pub(crate) async fn postgres_lock(tx: &mut DbTx, prefix: &TablePrefix, purpose: &str) -> sqlx::Result<()> {
+pub(crate) async fn postgres_lock(tx: &mut DbConn, prefix: &TablePrefix, purpose: &str) -> sqlx::Result<()> {
     // Advisory locks are database-local. Include the current schema to isolate namespaces.
     tx.execute(Sql::new(
         "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':oxshelf:' || ? || ':' || ?, 0))",
@@ -450,4 +438,10 @@ fn sqlite_write_busy(error: &sqlx::Error) -> bool {
         // Extended SQLite result codes keep the primary result in the low byte.
         Some(code) if matches!(code & 0xff, 5 | 6)
     )
+}
+
+impl From<MySqlPool> for DbPool {
+    fn from(pool: MySqlPool) -> Self {
+        Self(DbBackend::MySql(pool))
+    }
 }

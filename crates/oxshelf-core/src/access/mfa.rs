@@ -943,8 +943,8 @@ impl<'a> MfaValueRepo<'a> {
         ciphertext: &str,
         expected_security_epoch: Option<u64>,
     ) -> Result<(), MfaError> {
-        let table = self.0.prefix.table("mfa_values");
-        let mut tx = self.0.pool.begin().await?;
+        let table = self.0.table("mfa_values");
+        let mut tx = self.0.pool.begin_write().await?;
         // Match reset_user_mfa: domain, account, then enrollment rows.
         self.0.lock_domain(&mut tx).await?;
         match self.0.lock_account(&mut tx, user_id).await {
@@ -958,7 +958,7 @@ impl<'a> MfaValueRepo<'a> {
         {
             return Err(MfaError::StaleSession);
         }
-        let existing: Option<u32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let existing: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE user_id=? AND method=? ORDER BY id LIMIT 1 FOR UPDATE"
         )))
         .bind(user_id)
@@ -967,15 +967,15 @@ impl<'a> MfaValueRepo<'a> {
         .await?;
 
         if let Some(id) = existing {
-            sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {table} SET value=?, updated_at=NOW() WHERE id=?"
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET value=?, updated_at=CURRENT_TIMESTAMP WHERE id=?"
             )))
             .bind(ciphertext)
             .bind(id)
             .execute(&mut *tx)
             .await?;
             // Clean up any duplicate rows if an older database somehow contained more than one.
-            sqlx::query(AssertSqlSafe(format!(
+            crate::db::query(AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE user_id=? AND method=? AND id<>?"
             )))
             .bind(user_id)
@@ -984,8 +984,8 @@ impl<'a> MfaValueRepo<'a> {
             .execute(&mut *tx)
             .await?;
         } else {
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {table} (user_id, method, value, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())"
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (user_id, method, value, created_at, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
             )))
             .bind(user_id)
             .bind(method.as_str())
@@ -1026,8 +1026,8 @@ impl<'a> MfaValueRepo<'a> {
     }
 
     async fn get_raw(&self, user_id: u32, method: MfaMethod) -> Result<Option<String>, MfaError> {
-        let table = self.0.prefix.table("mfa_values");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.0.table("mfa_values");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT value FROM {table} WHERE user_id=? AND method=? ORDER BY id LIMIT 1"
         )))
         .bind(user_id)
@@ -1067,9 +1067,9 @@ impl<'a> MfaValueRepo<'a> {
     ) -> Result<bool, MfaError> {
         let key = app_key.ok_or(MfaError::EncryptionUnavailable)?;
         let encrypter = AppKeyEncrypter::new(key);
-        let table = self.0.prefix.table("mfa_values");
-        let mut tx = self.0.pool.begin().await?;
-        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.0.table("mfa_values");
+        let mut tx = self.0.pool.begin_write().await?;
+        let row: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, value FROM {table} WHERE user_id=? AND method=? ORDER BY id LIMIT 1 FOR UPDATE"
         )))
         .bind(user_id)
@@ -1087,8 +1087,8 @@ impl<'a> MfaValueRepo<'a> {
         };
         let updated_record = TotpRecord::new(record.secret(), Some(matched_step))?;
         let updated_value = encrypter.encrypt_totp_v1(user_id, &updated_record)?;
-        let res = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET value=?, updated_at=NOW() WHERE id=? AND value=?"
+        let res = crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET value=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND value=?"
         )))
         .bind(&updated_value)
         .bind(id)
@@ -1116,9 +1116,9 @@ impl<'a> MfaValueRepo<'a> {
     ) -> Result<Option<usize>, MfaError> {
         let key = app_key.ok_or(MfaError::EncryptionUnavailable)?;
         let encrypter = AppKeyEncrypter::new(key);
-        let table = self.0.prefix.table("mfa_values");
-        let mut tx = self.0.pool.begin().await?;
-        let row: Option<(u32, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.0.table("mfa_values");
+        let mut tx = self.0.pool.begin_write().await?;
+        let row: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, value FROM {table} WHERE user_id=? AND method=? ORDER BY id LIMIT 1 FOR UPDATE"
         )))
         .bind(user_id)
@@ -1137,8 +1137,8 @@ impl<'a> MfaValueRepo<'a> {
         let remaining_count = deduped.len();
         let updated_record = BackupCodesRecord::new(deduped)?;
         let updated_value = encrypter.encrypt_backup_codes_v1(user_id, &updated_record)?;
-        let res = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET value=?, updated_at=NOW() WHERE id=? AND value=?"
+        let res = crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {table} SET value=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND value=?"
         )))
         .bind(&updated_value)
         .bind(id)
@@ -1154,8 +1154,8 @@ impl<'a> MfaValueRepo<'a> {
 
     /// Deletes a single MFA method for `user_id`.
     pub async fn delete_method(&self, user_id: u32, method: MfaMethod) -> DomainResult<u64> {
-        let table = self.0.prefix.table("mfa_values");
-        Ok(sqlx::query(AssertSqlSafe(format!(
+        let table = self.0.table("mfa_values");
+        Ok(crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE user_id=? AND method=?"
         )))
         .bind(user_id)
@@ -1167,9 +1167,9 @@ impl<'a> MfaValueRepo<'a> {
 
     /// Deletes all MFA rows for `user_id`.
     pub async fn delete_all_for_user(&self, user_id: u32) -> DomainResult<u64> {
-        let table = self.0.prefix.table("mfa_values");
+        let table = self.0.table("mfa_values");
         Ok(
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id=?")))
                 .bind(user_id)
                 .execute(&self.0.pool)
                 .await?
@@ -1179,8 +1179,8 @@ impl<'a> MfaValueRepo<'a> {
 
     /// Returns `true` if `user_id` has at least one row in `mfa_values`.
     pub async fn has_any_for_user(&self, user_id: u32) -> DomainResult<bool> {
-        let table = self.0.prefix.table("mfa_values");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.0.table("mfa_values");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {table} WHERE user_id=?)"
         )))
         .bind(user_id)
@@ -1190,8 +1190,8 @@ impl<'a> MfaValueRepo<'a> {
 
     /// Lists distinct configured MFA methods for `user_id`, reverse-sorted (`totp` before `backup_codes`).
     pub async fn list_methods_for_user(&self, user_id: u32) -> DomainResult<Vec<MfaMethod>> {
-        let table = self.0.prefix.table("mfa_values");
-        let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let table = self.0.table("mfa_values");
+        let rows: Vec<String> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT DISTINCT method FROM {table} WHERE user_id=? ORDER BY method DESC"
         )))
         .bind(user_id)
@@ -1202,8 +1202,8 @@ impl<'a> MfaValueRepo<'a> {
 
     /// Counts total rows in `mfa_values` (used to warn on startup when `APP_KEY` is missing).
     pub async fn count_rows(&self) -> DomainResult<u64> {
-        let table = self.0.prefix.table("mfa_values");
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+        let table = self.0.table("mfa_values");
+        let count: i64 = crate::db::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
             .fetch_one(&self.0.pool)
             .await?;
         Ok(u64::try_from(count).unwrap_or(0))
@@ -1394,7 +1394,7 @@ impl<'a> MfaSession<'a> {
         Self(repo)
     }
 
-    /// Returns `true` when `user_id` has enrolled MFA methods OR holds a role with `mfa_enforced = 1`.
+    /// Returns `true` when `user_id` has enrolled MFA methods OR holds a role with `mfa_enforced=TRUE`.
     pub async fn is_required_for_user(&self, user_id: u32) -> DomainResult<bool> {
         Ok(MfaValueRepo::new(self.0).has_any_for_user(user_id).await?
             || self.user_role_enforces_mfa(user_id).await?)
@@ -1409,12 +1409,12 @@ impl<'a> MfaSession<'a> {
         self.user_role_enforces_mfa(user_id).await
     }
 
-    /// Returns `true` when any role assigned to `user_id` has `mfa_enforced = 1`.
+    /// Returns `true` when any role assigned to `user_id` has `mfa_enforced=TRUE`.
     pub async fn user_role_enforces_mfa(&self, user_id: u32) -> DomainResult<bool> {
-        let roles = self.0.prefix.table("roles");
-        let membership = self.0.prefix.table("role_user");
-        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=? AND r.mfa_enforced=1)"
+        let roles = self.0.table("roles");
+        let membership = self.0.table("role_user");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {roles} r JOIN {membership} m ON m.role_id=r.id WHERE m.user_id=? AND r.mfa_enforced=TRUE)"
         )))
         .bind(user_id)
         .fetch_one(&self.0.pool)

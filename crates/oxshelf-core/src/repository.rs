@@ -3,14 +3,14 @@
 //! Raw reads such as [Repository::page] do not enforce user visibility. Use the
 //! `visible_*` methods for request-facing content queries.
 
+use crate::db::{DbKind, DbPool, DbTx, QueryBuilder};
 use crate::models::{
     Activity, ApiToken, Book, Chapter, Entity, EntityKey, EntityType, JointPermission, MfaValue, Page, Role,
     SearchTerm, Setting, Shelf, User,
 };
 use crate::schema::{self, Baseline, MigrationError, TablePrefix};
 use crate::{api_tokens::TOKEN_COLUMNS, config::OxShelfConfig};
-use sqlx::mysql::{MySqlPoolOptions, MySqlRow};
-use sqlx::{AssertSqlSafe, FromRow, MySqlPool};
+use sqlx::{AssertSqlSafe, FromRow};
 
 /// Enriched public profile fields for rendering user badges, avatars, and activity metadata.
 #[derive(Clone, Debug, FromRow)]
@@ -30,11 +30,20 @@ pub struct UserProfileInfo {
     /// Timestamp of the user's most recent recorded activity, if any.
     pub last_activity_at: Option<time::OffsetDateTime>,
 }
+crate::db::row_projection!(UserProfileInfo {
+    id,
+    name,
+    slug,
+    image_id,
+    avatar_path,
+    created_at,
+    last_activity_at,
+});
 
 /// Repository for typed, bound queries against a single BookStack namespace.
 ///
 /// ```no_run
-/// # async fn example(pool: sqlx::MySqlPool) -> Result<(), sqlx::Error> {
+/// # async fn example(pool: oxshelf_core::db::DbPool) -> Result<(), sqlx::Error> {
 /// use oxshelf_core::{repository::Repository, schema::TablePrefix};
 /// let repo = Repository::new(pool, TablePrefix::default());
 /// let book = repo.book(42).await?;
@@ -43,7 +52,7 @@ pub struct UserProfileInfo {
 /// ```
 #[derive(Clone)]
 pub struct Repository {
-    pub(crate) pool: MySqlPool,
+    pub(crate) pool: DbPool,
     pub(crate) activity_dispatcher: Option<std::sync::Arc<dyn crate::activity::ActivityDispatcher>>,
     pub(crate) activity_listeners: std::sync::Arc<Vec<std::sync::Arc<dyn crate::activity::ActivityListener>>>,
     pub(crate) domain_hooks: std::sync::Arc<Vec<std::sync::Arc<dyn crate::hooks::DomainHook>>>,
@@ -63,9 +72,9 @@ impl Repository {
     /// # }
     /// ```
     pub async fn has_migration_ledger(&self) -> bool {
-        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        crate::db::query_scalar::<i64>(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {}",
-            self.prefix.table("migrations")
+            self.table("migrations")
         )))
         .fetch_one(&self.pool)
         .await
@@ -84,11 +93,8 @@ impl Repository {
     /// ```
     pub async fn boot(config: &OxShelfConfig) -> Result<(Self, Baseline), MigrationError> {
         // SQLx pools expose their original connect options, so keep the pool private.
-        let pool = MySqlPoolOptions::new()
-            .connect_with(config.database_options()?)
-            .await?;
-        let baseline = schema::migrate(&pool, config.table_prefix()).await?;
-        schema::migrate_oxshelf(&pool, config.table_prefix()).await?;
+        let pool = config.database().connect(10).await?;
+        let baseline = schema::migrate_db(&pool, config.table_prefix()).await?;
         Ok((
             Self::new(pool, config.table_prefix().clone())
                 .with_content_options(crate::entities::ContentOptions::from_config(config))
@@ -98,10 +104,48 @@ impl Repository {
         ))
     }
 
+    pub(crate) fn table(&self, name: &str) -> String {
+        self.prefix.quoted_table(self.pool.kind(), name)
+    }
+
+    pub(crate) const fn kind(&self) -> DbKind {
+        self.pool.kind()
+    }
+
+    pub(crate) async fn begin_domain(&self) -> sqlx::Result<DbTx> {
+        self.pool.begin_domain(&self.prefix).await
+    }
+
+    pub(crate) async fn entity_insert(
+        &self,
+        db: &mut crate::db::DbConn,
+        columns: &str,
+        values: &str,
+    ) -> sqlx::Result<crate::db::DbQuery<crate::db::DbRow>> {
+        let table = self.table("entities");
+        if self.kind() == DbKind::Sqlite {
+            let id = db.sqlite_entity_id(&self.prefix).await?;
+            Ok(crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (id,{columns}) VALUES (?,{values})"
+            )))
+            .bind(id))
+        } else {
+            Ok(crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {table} ({columns}) VALUES ({values})"
+            ))))
+        }
+    }
+
     /// Wraps a pool and validated prefix.
-    pub fn new(pool: MySqlPool, prefix: TablePrefix) -> Self {
+    ///
+    /// ```
+    /// # fn example(pool: oxshelf_core::db::DbPool) {
+    /// let _ = oxshelf_core::repository::Repository::new(pool, Default::default());
+    /// # }
+    /// ```
+    pub fn new(pool: impl Into<DbPool>, prefix: TablePrefix) -> Self {
         Self {
-            pool,
+            pool: pool.into(),
             prefix,
             activity_dispatcher: None,
             activity_listeners: Default::default(),
@@ -115,8 +159,8 @@ impl Repository {
 
     /// Looks up a non-deleted entity by both key components.
     pub async fn entity(&self, key: EntityKey) -> sqlx::Result<Option<Entity>> {
-        let table = self.prefix.table("entities");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("entities");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE id = ? AND type = ? AND deleted_at IS NULL",
         )))
         .bind(key.id)
@@ -142,9 +186,9 @@ impl Repository {
 
     /// Loads a non-deleted page, including drafts. This does not check permissions.
     pub async fn page(&self, id: u64) -> sqlx::Result<Option<Page>> {
-        let entities = self.prefix.table("entities");
-        let page = self.prefix.table("entity_page_data");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let entities = self.table("entities");
+        let page = self.table("entity_page_data");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT e.*, p.* FROM {entities} e JOIN {page} p ON p.page_id = e.id
              WHERE e.id = ? AND e.type = ? AND e.deleted_at IS NULL",
         )))
@@ -156,8 +200,8 @@ impl Repository {
 
     /// Looks up public account metadata by ID.
     pub async fn user(&self, id: u32) -> sqlx::Result<Option<User>> {
-        let table = self.prefix.table("users");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("users");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT id, name, email, slug, external_auth_id, system_name, email_confirmed
              FROM {table} WHERE id = ?",
         )))
@@ -178,9 +222,8 @@ impl Repository {
         if ids.is_empty() {
             return Ok(Default::default());
         }
-        let table = self.prefix.table("users");
-        let mut query =
-            sqlx::QueryBuilder::<sqlx::MySql>::new(format!("SELECT id,name FROM {table} WHERE id IN ("));
+        let table = self.table("users");
+        let mut query = QueryBuilder::new(format!("SELECT id,name FROM {table} WHERE id IN ("));
         let mut values = query.separated(",");
         for &id in ids {
             values.push_bind(id);
@@ -198,9 +241,9 @@ impl Repository {
         if ids.is_empty() {
             return Ok(Default::default());
         }
-        let users = self.prefix.table("users");
-        let images = self.prefix.table("images");
-        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+        let users = self.table("users");
+        let images = self.table("images");
+        let mut query = QueryBuilder::new(format!(
             "SELECT u.id, u.name, u.slug, u.image_id, i.path AS avatar_path, u.created_at, \
              NULL AS last_activity_at \
              FROM {users} u \
@@ -224,8 +267,8 @@ impl Repository {
         if ids.is_empty() {
             return Ok(Default::default());
         }
-        let activities = self.prefix.table("activities");
-        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+        let activities = self.table("activities");
+        let mut query = QueryBuilder::new(format!(
             "SELECT user_id, MAX(created_at) FROM {activities} WHERE user_id IN ("
         ));
         let mut values = query.separated(",");
@@ -247,15 +290,15 @@ impl Repository {
         keys: &[EntityKey],
     ) -> sqlx::Result<std::collections::HashMap<EntityKey, String>> {
         let mut out = std::collections::HashMap::new();
-        let containers = self.prefix.table("entity_container_data");
-        let images = self.prefix.table("images");
+        let containers = self.table("entity_container_data");
+        let images = self.table("images");
         for kind in [EntityType::Book, EntityType::Shelf] {
             let ids: Vec<u64> = keys.iter().filter(|k| k.kind == kind).map(|k| k.id).collect();
             if ids.is_empty() {
                 continue;
             }
             let image_kind = format!("cover_{}", kind.as_str());
-            let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(format!(
+            let mut query = QueryBuilder::new(format!(
                 "SELECT c.entity_id, i.path FROM {containers} c \
                  JOIN {images} i ON i.id = c.image_id AND i.type = "
             ));
@@ -279,8 +322,8 @@ impl Repository {
 
     /// Looks up a role by ID.
     pub async fn role(&self, id: u32) -> sqlx::Result<Option<Role>> {
-        let table = self.prefix.table("roles");
-        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id = ?")))
+        let table = self.table("roles");
+        crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id = ?")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -292,8 +335,8 @@ impl Repository {
         role_id: i32,
         key: EntityKey,
     ) -> sqlx::Result<Option<JointPermission>> {
-        let table = self.prefix.table("joint_permissions");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("joint_permissions");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE role_id = ? AND entity_type = ? AND entity_id = ?",
         )))
         .bind(role_id)
@@ -305,8 +348,8 @@ impl Repository {
 
     /// Returns a setting by its primary key.
     pub async fn setting(&self, key: &str) -> sqlx::Result<Option<Setting>> {
-        let table = self.prefix.table("settings");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("settings");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE setting_key = ?"
         )))
         .bind(key)
@@ -316,8 +359,8 @@ impl Repository {
 
     /// Loads one activity row by ID.
     pub async fn activity(&self, id: u32) -> sqlx::Result<Option<Activity>> {
-        let table = self.prefix.table("activities");
-        sqlx::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id = ?")))
+        let table = self.table("activities");
+        crate::db::query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE id = ?")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -325,8 +368,8 @@ impl Repository {
 
     /// Lists the indexed terms for an entity in insertion order.
     pub async fn search_terms(&self, key: EntityKey) -> sqlx::Result<Vec<SearchTerm>> {
-        let table = self.prefix.table("search_terms");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("search_terms");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE entity_type = ? AND entity_id = ? ORDER BY id",
         )))
         .bind(key.kind.as_str())
@@ -337,9 +380,10 @@ impl Repository {
 
     /// Looks up a token record by public identifier, without validating it.
     pub async fn api_token(&self, token_id: &str) -> sqlx::Result<Option<ApiToken>> {
-        let table = self.prefix.table("api_tokens");
-        sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {TOKEN_COLUMNS} FROM {table} WHERE token_id = ?"
+        let table = self.table("api_tokens");
+        let collation = self.kind().exact_collation();
+        crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT {TOKEN_COLUMNS} FROM {table} WHERE token_id COLLATE {collation} = ?"
         )))
         .bind(token_id)
         .fetch_optional(&self.pool)
@@ -348,8 +392,8 @@ impl Repository {
 
     /// Returns opaque MFA rows for a user in insertion order.
     pub async fn mfa_values(&self, user_id: i32) -> sqlx::Result<Vec<MfaValue>> {
-        let table = self.prefix.table("mfa_values");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let table = self.table("mfa_values");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE user_id = ? ORDER BY id"
         )))
         .bind(user_id)
@@ -359,11 +403,11 @@ impl Repository {
 
     async fn container<T>(&self, key: EntityKey) -> sqlx::Result<Option<T>>
     where
-        T: for<'r> FromRow<'r, MySqlRow> + Send + Unpin,
+        T: crate::db::FromDbRow + Send + Unpin,
     {
-        let entities = self.prefix.table("entities");
-        let extra = self.prefix.table("entity_container_data");
-        sqlx::query_as(AssertSqlSafe(format!(
+        let entities = self.table("entities");
+        let extra = self.table("entity_container_data");
+        crate::db::query_as(AssertSqlSafe(format!(
             "SELECT e.*, c.* FROM {entities} e JOIN {extra} c ON c.entity_id = e.id AND c.entity_type = e.type
              WHERE e.id = ? AND e.type = ? AND e.deleted_at IS NULL",
         )))
