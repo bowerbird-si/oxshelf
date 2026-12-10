@@ -231,10 +231,24 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         escaped_doc.doc.as_json()
     );
     let escaped_rendered_html = render_html(&escaped_doc.doc)?;
+    let empty_cache = std::collections::HashMap::new();
+    let section_cache =
+        std::collections::HashMap::from([(123, Some("<p id=\"section\">SECRET INCLUDE</p>".into()))]);
+    let (expanded_md_empty, needed_md_empty) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        &escaped_rendered_html,
+        1,
+        &empty_cache,
+        65536,
+    )?;
+    assert!(needed_md_empty.is_empty(), "{needed_md_empty:?}");
+    assert!(
+        render_plain_text(&from_html(&expanded_md_empty).doc).contains("{{@123#section}}"),
+        "{expanded_md_empty}"
+    );
     let (expanded_md, needed_md) = oxshelf_core::references::PageIncludeParser::render_fragment(
         &escaped_rendered_html,
         1,
-        &std::collections::HashMap::from([(123, Some("<p>SECRET INCLUDE</p>".into()))]),
+        &section_cache,
         65536,
     )?;
     assert!(
@@ -246,7 +260,7 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     let (_, needed_active) = oxshelf_core::references::PageIncludeParser::render_fragment(
         &unescaped_html,
         1,
-        &std::collections::HashMap::new(),
+        &empty_cache,
         65536,
     )?;
     assert_eq!(needed_active, vec![123]);
@@ -267,16 +281,109 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             .collect();
     assert_eq!(html_targets, vec!["Real"]);
     let escaped_html_out = render_html(&escaped_html.doc)?;
+    let (expanded_html_empty, needed_html_empty) =
+        oxshelf_core::references::PageIncludeParser::render_fragment(
+            &escaped_html_out,
+            1,
+            &empty_cache,
+            65536,
+        )?;
+    assert!(needed_html_empty.is_empty(), "{needed_html_empty:?}");
+    assert!(
+        render_plain_text(&from_html(&expanded_html_empty).doc).contains("\\{{@123#section}}"),
+        "{expanded_html_empty}"
+    );
     let (expanded_html, needed_html) = oxshelf_core::references::PageIncludeParser::render_fragment(
         &escaped_html_out,
         1,
-        &std::collections::HashMap::from([(123, Some("<p>SECRET INCLUDE</p>".into()))]),
+        &section_cache,
         65536,
     )?;
     assert!(
         needed_html.is_empty() && !expanded_html.contains("SECRET INCLUDE"),
         "{expanded_html}"
     );
+
+    // Three or more adjacent unmarked text nodes forming `{{@123}}` must never
+    // activate transclusion, nor may literal `{{@123}}` inside inline code,
+    // code blocks, details summaries, mentions, drawings, or Mermaid blocks.
+    let split_and_literal = validate(&root(vec![
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "{"},
+                {"type": "text", "text": "{"},
+                {"type": "text", "text": "@123}}"},
+                {"type": "text", "text": " "},
+                {"type": "text", "text": "{{@123}}", "marks": [{"type": "code"}]},
+                {"type": "text", "text": " "},
+                {"type": "mention", "attrs": {"userId": 7, "label": "{{@123}}"}}
+            ]
+        }),
+        json!({
+            "type": "codeBlock",
+            "content": [
+                {"type": "text", "text": "{"},
+                {"type": "text", "text": "{"},
+                {"type": "text", "text": "@123}}"}
+            ]
+        }),
+        json!({
+            "type": "details",
+            "attrs": {"open": true, "summary": "See {{@123}}"},
+            "content": [p("Inside")]
+        }),
+        json!({
+            "type": "drawing",
+            "attrs": {"kind": "drawio", "alt": "Alt {{@123}}"}
+        }),
+        json!({
+            "type": "mermaid",
+            "attrs": {"code": "flowchart TD\nA[{{@123}}]"}
+        }),
+    ]))?;
+    let literal_html = render_html(&split_and_literal)?;
+    let (literal_expanded, literal_needed) =
+        oxshelf_core::references::PageIncludeParser::render_fragment(&literal_html, 1, &empty_cache, 65536)?;
+    assert!(literal_needed.is_empty(), "{literal_needed:?} in {literal_html}");
+    let literal_roundtrip = from_html(&literal_expanded);
+    assert!(literal_roundtrip.lossless, "{:?}", literal_roundtrip.warnings);
+    assert!(
+        !literal_roundtrip
+            .doc
+            .as_json()
+            .to_string()
+            .contains("\"includeTag\""),
+        "{}",
+        literal_roundtrip.doc.as_json()
+    );
+    assert!(
+        render_plain_text(&literal_roundtrip.doc).contains("{{@123}}"),
+        "{}",
+        render_plain_text(&literal_roundtrip.doc)
+    );
+
+    // Escaped include sitting right on the 128 KiB text-node chunk boundary
+    // must keep its escape state instead of creating an active IncludeTag.
+    let boundary_html = format!("<p>{}\\{{{{@123#section}}}}</p>", "a".repeat(131_071));
+    let boundary_conv = from_html(&boundary_html);
+    assert!(
+        boundary_conv
+            .warnings
+            .iter()
+            .any(|w| w.message().contains("128 KiB")),
+        "{:?}",
+        boundary_conv.warnings
+    );
+    assert!(!boundary_conv.doc.as_json().to_string().contains("\"includeTag\""));
+    let boundary_rendered = render_html(&boundary_conv.doc)?;
+    let (_, boundary_needed) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        &boundary_rendered,
+        1,
+        &empty_cache,
+        262_144,
+    )?;
+    assert!(boundary_needed.is_empty(), "{boundary_needed:?}");
 
     // Adversarial inputs with thousands of colliding internal escape tags must
     // still select a fresh escape tag in linear time without forging escapes.

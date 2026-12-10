@@ -79,23 +79,37 @@ fn escaped_html_prose(out: &mut Output, value: &str, split_trailing_brace: bool)
     }
 }
 
-fn escaped_markdown_html(out: &mut Output, value: &str) -> fmt::Result {
-    let mut rest = value;
-    while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\']) {
-        out.write_str(&rest[..i])?;
-        out.write_str(match rest.as_bytes()[i] {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            b'[' => "&#91;",
-            b'{' => "&#123;",
-            _ => "&#92;",
-        })?;
-        rest = &rest[i + 1..];
+fn escaped_markdown_html(out: &mut Output, value: &str, split_trailing_brace: bool) -> fmt::Result {
+    fn write_escaped(out: &mut Output, value: &str) -> fmt::Result {
+        let mut rest = value;
+        while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\']) {
+            out.write_str(&rest[..i])?;
+            out.write_str(match rest.as_bytes()[i] {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                b'\'' => "&#39;",
+                b'[' => "&#91;",
+                b'{' => "&#123;",
+                _ => "&#92;",
+            })?;
+            rest = &rest[i + 1..];
+        }
+        out.write_str(rest)
     }
-    out.write_str(rest)
+    let mut rest = value;
+    while let Some(i) = rest.find("{{@") {
+        write_escaped(out, &rest[..i])?;
+        out.write_str("<span>&#123;</span>&#123;@")?;
+        rest = &rest[i + 3..];
+    }
+    if split_trailing_brace && let Some(prefix) = rest.strip_suffix('{') {
+        write_escaped(out, prefix)?;
+        out.write_str("<span>&#123;</span>")
+    } else {
+        write_escaped(out, rest)
+    }
 }
 
 fn attribute(out: &mut Output, key: &str, value: Option<&str>) -> fmt::Result {
@@ -162,11 +176,9 @@ fn html(
             }
             let has_code = in_code || node.marks.iter().any(|mark| mark.kind == MarkKind::Code);
             if escape_symbols && !has_code {
-                escaped_markdown_html(out, &node.text)?;
-            } else if !has_code {
-                escaped_html_prose(out, &node.text, split_trailing_brace)?;
+                escaped_markdown_html(out, &node.text, split_trailing_brace)?;
             } else {
-                escaped(out, &node.text)?;
+                escaped_html_prose(out, &node.text, split_trailing_brace)?;
             }
             for mark in node.marks.iter().rev() {
                 write!(out, "</{}>", tag(mark))?;
@@ -184,9 +196,9 @@ fn html(
             )?;
             let label = node.attrs.label.as_deref().unwrap_or_default();
             if escape_symbols {
-                escaped_markdown_html(out, label)?;
+                escaped_markdown_html(out, label, false)?;
             } else {
-                escaped(out, label)?;
+                escaped_html_prose(out, label, false)?;
             }
             return out.write_str("</span>");
         }
@@ -205,16 +217,16 @@ fn html(
             } else {
                 let alt = node.attrs.alt.as_deref().unwrap_or_default();
                 if escape_symbols {
-                    escaped_markdown_html(out, alt)?;
+                    escaped_markdown_html(out, alt, false)?;
                 } else {
-                    escaped(out, alt)?;
+                    escaped_html_prose(out, alt, false)?;
                 }
             }
             return out.write_str("</div>");
         }
         Mermaid => {
             out.write_str("<pre class=\"ox-mermaid\"><code>")?;
-            escaped(out, node.attrs.code.as_deref().unwrap_or_default())?;
+            escaped_html_prose(out, node.attrs.code.as_deref().unwrap_or_default(), false)?;
             return out.write_str("</code></pre>");
         }
         Heading => match node.attrs.level.unwrap_or(1) {
@@ -277,9 +289,9 @@ fn html(
             out.write_str("<summary>")?;
             let summary = node.attrs.summary.as_deref().unwrap_or_default();
             if escape_symbols {
-                escaped_markdown_html(out, summary)?;
+                escaped_markdown_html(out, summary, false)?;
             } else {
-                escaped(out, summary)?;
+                escaped_html_prose(out, summary, false)?;
             }
             out.write_str("</summary>")?;
         }
@@ -299,19 +311,50 @@ fn html(
     write!(out, "</{element}>")
 }
 
+fn next_unmarked_text_prefix(siblings: &[Node]) -> ([u8; 2], usize) {
+    let mut buf = [0u8; 2];
+    let mut len = 0;
+    for node in siblings {
+        if node.kind != Kind::Text || !node.marks.is_empty() {
+            break;
+        }
+        for &b in node.text.as_bytes() {
+            buf[len] = b;
+            len += 1;
+            if len == 2 {
+                return (buf, len);
+            }
+        }
+    }
+    (buf, len)
+}
+
 fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> fmt::Result {
+    let mut open_braces = 0usize;
     for (idx, child) in node.children.iter().enumerate() {
-        let split_trailing_brace = !escape_symbols
-            && !in_code
-            && child.kind == Kind::Text
-            && child.marks.is_empty()
-            && child.text.ends_with('{')
-            && node.children.get(idx + 1).is_some_and(|next| {
-                next.kind == Kind::Text
-                    && next.marks.is_empty()
-                    && (next.text.starts_with("{@")
-                        || (child.text.ends_with("{{") && next.text.starts_with('@')))
-            });
+        let mut split_trailing_brace = false;
+        if child.kind == Kind::Text && child.marks.is_empty() {
+            let trailing = child
+                .text
+                .as_bytes()
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'{')
+                .count();
+            let run_braces = if trailing == child.text.len() {
+                open_braces.saturating_add(trailing)
+            } else {
+                trailing
+            };
+            if trailing > 0 {
+                let (next_bytes, next_len) = next_unmarked_text_prefix(&node.children[idx + 1..]);
+                split_trailing_brace = (next_len >= 2 && &next_bytes[..2] == b"{@")
+                    || (run_braces >= 2 && next_len >= 1 && next_bytes[0] == b'@');
+            }
+            open_braces = if split_trailing_brace { 0 } else { run_braces };
+        } else {
+            open_braces = 0;
+        }
         html(out, child, escape_symbols, in_code, split_trailing_brace)?;
     }
     Ok(())
@@ -352,12 +395,33 @@ pub fn render_markdown(doc: &Doc) -> DomainResult<String> {
     Ok(out.0)
 }
 
+fn children_form_include_opener(children: &[Node]) -> bool {
+    let mut open_braces = 0usize;
+    for child in children {
+        if child.kind == Kind::Text && child.marks.is_empty() {
+            for &b in child.text.as_bytes() {
+                if b == b'{' {
+                    open_braces = open_braces.saturating_add(1);
+                } else if b == b'@' && open_braces >= 2 {
+                    return true;
+                } else {
+                    open_braces = 0;
+                }
+            }
+        } else {
+            open_braces = 0;
+        }
+    }
+    false
+}
+
 fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
     use Kind::*;
     match node.kind {
         Paragraph | Heading
             if node.attrs.id.as_deref().is_none()
                 && !node.children.is_empty()
+                && !children_form_include_opener(&node.children)
                 && node.children.iter().all(|n| {
                     n.kind != Text
                         || (!n.text.starts_with(char::is_whitespace) && !n.text.contains(['\n', '\r']))

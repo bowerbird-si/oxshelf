@@ -368,6 +368,13 @@ fn name(node: NodeRef<'_>, expected: &str) -> bool {
     node.node_name().is_some_and(|n| n.as_ref() == expected)
 }
 
+fn is_include_guard_span(node: NodeRef<'_>) -> bool {
+    name(node, "span")
+        && node.attrs().is_empty()
+        && node.children_it(false).all(|child| child.is_text())
+        && node.text().as_ref() == "{"
+}
+
 fn checkbox(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
     let first = node.children_it(false).find(|n| !n.is_ascii_empty())?;
     let input = if name(first, "p") {
@@ -606,16 +613,8 @@ impl Converter<'_> {
             let text = n.text();
             if text.len() > MAX_TEXT_NODE {
                 self.warn("Legacy text node exceeds 128 KiB");
-                // Split at UTF-8 boundaries without losing readable content.
-                let mut rest = text.as_ref();
-                while !rest.is_empty() {
-                    let end = rest.floor_char_boundary(MAX_TEXT_NODE.min(rest.len()));
-                    self.text(&rest[..end], marks, out)?;
-                    rest = &rest[end..];
-                }
-            } else {
-                self.text(&text, marks, out)?;
             }
+            self.text(&text, marks, out)?;
             return Ok(());
         }
         if n.is_comment() {
@@ -654,7 +653,10 @@ impl Converter<'_> {
                     self.attrs(n, &["class"], |s| {
                         s == "ox-mention" || s == format!("ox-user-{id}")
                     });
-                    if !marks.is_empty() || n.children_it(false).any(|c| !c.is_text()) {
+                    if !marks.is_empty()
+                        || n.children_it(false)
+                            .any(|c| !c.is_text() && !is_include_guard_span(c))
+                    {
                         self.warn("Mention formatting cannot be represented");
                     }
                     let label = self.flattened_attr(n, "label", 4096);
@@ -728,12 +730,22 @@ impl Converter<'_> {
         Ok(())
     }
 
+    fn text_chunks(&mut self, text: &str, marks: &[&Mark], out: &mut Vec<Emitted>) -> Bounded<()> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let end = rest.floor_char_boundary(MAX_TEXT_NODE.min(rest.len()));
+            self.text_node(&rest[..end], marks, out)?;
+            rest = &rest[end..];
+        }
+        Ok(())
+    }
+
     fn text(&mut self, text: &str, marks: &[&Mark], out: &mut Vec<Emitted>) -> Bounded<()> {
         if text.is_empty() {
             return Ok(());
         }
         if !marks.is_empty() {
-            return self.text_node(text, marks, out);
+            return self.text_chunks(text, marks, out);
         }
         // Scan symbolic syntax, without looking up any page or expanding tags.
         // Check no more than 516 bytes per candidate even on malformed input.
@@ -790,7 +802,7 @@ impl Converter<'_> {
             };
             if let Some((length, kind, target, label)) = matched {
                 if start > last {
-                    self.text_node(&text[last..start], marks, out)?;
+                    self.text_chunks(&text[last..start], marks, out)?;
                 }
                 let mut attrs = Attrs::new();
                 self.string_attr(&mut attrs, "target", target)?;
@@ -802,7 +814,7 @@ impl Converter<'_> {
             }
         }
         if last < text.len() {
-            self.text_node(&text[last..], marks, out)?;
+            self.text_chunks(&text[last..], marks, out)?;
         }
         Ok(())
     }
@@ -859,7 +871,7 @@ impl Converter<'_> {
                 let text = summary.map_or_else(String::new, |s| {
                     self.attrs(s, &[], |_| false);
                     if s.children_it(false)
-                        .any(|c| !c.is_text() && !self.is_escape_node(c))
+                        .any(|c| !c.is_text() && !self.is_escape_node(c) && !is_include_guard_span(c))
                     {
                         self.warn("Summary formatting cannot be represented");
                     }
@@ -985,7 +997,10 @@ impl Converter<'_> {
                 let code = n.first_element_child().filter(|c| name(*c, "code"));
                 if let Some(code) = code {
                     self.attrs(code, &["class"], |s| lang(s).is_some());
-                    if code.children_it(false).any(|c| !c.is_text()) {
+                    if code
+                        .children_it(false)
+                        .any(|c| !c.is_text() && !is_include_guard_span(c))
+                    {
                         self.warn("Unsupported code block markup");
                     }
                 }
@@ -1085,7 +1100,9 @@ impl Converter<'_> {
                 } else {
                     let alt = self.flattened_attr(n, "alt", 4096);
                     self.string_attr(&mut attrs, "alt", &alt)?;
-                    if n.children_it(false).any(|c| !c.is_text()) {
+                    if n.children_it(false)
+                        .any(|c| !c.is_text() && !is_include_guard_span(c))
+                    {
                         self.warn("Unsupported drawing wrapper content");
                     }
                 }
