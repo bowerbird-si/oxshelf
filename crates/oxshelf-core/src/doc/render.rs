@@ -32,7 +32,7 @@ impl Write for Output {
 /// ```
 pub fn render_html(doc: &Doc) -> DomainResult<String> {
     let mut out = Output::default();
-    html(&mut out, &doc.root, false, false, false)
+    html(&mut out, &doc.root, false, false, SplitTrailing::default())
         .map_err(|_| DomainError::Invalid("rendered HTML byte limit exceeded"))?;
     let result = crate::entities::purify_wiki(&out.0).map_err(|err| match err {
         DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit) => {
@@ -44,6 +44,12 @@ pub fn render_html(doc: &Doc) -> DomainResult<String> {
         return Err(DomainError::Invalid("rendered HTML byte limit exceeded"));
     }
     Ok(result)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SplitTrailing {
+    brace: bool,
+    bracket: bool,
 }
 
 fn escaped(out: &mut Output, value: &str) -> fmt::Result {
@@ -62,53 +68,81 @@ fn escaped(out: &mut Output, value: &str) -> fmt::Result {
     out.write_str(rest)
 }
 
-/// Escapes literal prose text in HTML while splitting any `{{@` sequence across
-/// a neutral `<span>` so `PageIncludeParser` never expands escaped include text.
-fn escaped_html_prose(out: &mut Output, value: &str, split_trailing_brace: bool) -> fmt::Result {
+fn escaped_markdown_plain(out: &mut Output, value: &str) -> fmt::Result {
     let mut rest = value;
-    while let Some(i) = rest.find("{{@") {
-        escaped(out, &rest[..i])?;
-        out.write_str("<span>{</span>{@")?;
-        rest = &rest[i + 3..];
+    while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\']) {
+        out.write_str(&rest[..i])?;
+        out.write_str(match rest.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'[' => "&#91;",
+            b'{' => "&#123;",
+            _ => "&#92;",
+        })?;
+        rest = &rest[i + 1..];
     }
-    if split_trailing_brace && let Some(prefix) = rest.strip_suffix('{') {
-        escaped(out, prefix)?;
-        out.write_str("<span>{</span>")
-    } else {
-        escaped(out, rest)
-    }
+    out.write_str(rest)
 }
 
-fn escaped_markdown_html(out: &mut Output, value: &str, split_trailing_brace: bool) -> fmt::Result {
-    fn write_escaped(out: &mut Output, value: &str) -> fmt::Result {
-        let mut rest = value;
-        while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\']) {
-            out.write_str(&rest[..i])?;
-            out.write_str(match rest.as_bytes()[i] {
-                b'&' => "&amp;",
-                b'<' => "&lt;",
-                b'>' => "&gt;",
-                b'"' => "&quot;",
-                b'\'' => "&#39;",
-                b'[' => "&#91;",
-                b'{' => "&#123;",
-                _ => "&#92;",
-            })?;
-            rest = &rest[i + 1..];
-        }
-        out.write_str(rest)
-    }
-    let mut rest = value;
-    while let Some(i) = rest.find("{{@") {
-        write_escaped(out, &rest[..i])?;
-        out.write_str("<span>&#123;</span>&#123;@")?;
-        rest = &rest[i + 3..];
-    }
-    if split_trailing_brace && let Some(prefix) = rest.strip_suffix('{') {
-        write_escaped(out, prefix)?;
-        out.write_str("<span>&#123;</span>")
+/// Escapes literal text while splitting `{{@` (and optionally `[[`) across
+/// neutral `<span>` elements so `PageIncludeParser`, `parse_wikilinks`, and
+/// HTML/Markdown re-import never promote literal text into active symbols.
+fn write_guarded_text(
+    out: &mut Output,
+    value: &str,
+    split_brackets: bool,
+    split_trailing: SplitTrailing,
+    markdown_html: bool,
+) -> fmt::Result {
+    let write_plain = if markdown_html {
+        escaped_markdown_plain
     } else {
-        write_escaped(out, rest)
+        escaped
+    };
+    let brace_guard = if markdown_html {
+        "<span>&#123;</span>"
+    } else {
+        "<span>{</span>"
+    };
+    let bracket_guard = if markdown_html {
+        "<span>&#91;</span>"
+    } else {
+        "<span>[</span>"
+    };
+    let mut rest = value;
+    loop {
+        let next_include = rest.find("{{@");
+        let next_wiki = if split_brackets { rest.find("[[") } else { None };
+        let next = match (next_include, next_wiki) {
+            (Some(a), Some(b)) if a <= b => Some((a, true)),
+            (Some(_), Some(b)) => Some((b, false)),
+            (Some(a), None) => Some((a, true)),
+            (None, Some(b)) => Some((b, false)),
+            (None, None) => None,
+        };
+        let Some((i, is_include)) = next else {
+            break;
+        };
+        write_plain(out, &rest[..i])?;
+        out.write_str(if is_include { brace_guard } else { bracket_guard })?;
+        rest = &rest[i + 1..];
+    }
+    if split_trailing.brace
+        && let Some(prefix) = rest.strip_suffix('{')
+    {
+        write_plain(out, prefix)?;
+        out.write_str(brace_guard)
+    } else if split_brackets
+        && split_trailing.bracket
+        && let Some(prefix) = rest.strip_suffix('[')
+    {
+        write_plain(out, prefix)?;
+        out.write_str(bracket_guard)
+    } else {
+        write_plain(out, rest)
     }
 }
 
@@ -156,7 +190,7 @@ fn html(
     node: &Node,
     escape_symbols: bool,
     in_code: bool,
-    split_trailing_brace: bool,
+    split_trailing: SplitTrailing,
 ) -> fmt::Result {
     use Kind::*;
     let element = match node.kind {
@@ -175,11 +209,13 @@ fn html(
                 out.write_char('>')?;
             }
             let has_code = in_code || node.marks.iter().any(|mark| mark.kind == MarkKind::Code);
-            if escape_symbols && !has_code {
-                escaped_markdown_html(out, &node.text, split_trailing_brace)?;
-            } else {
-                escaped_html_prose(out, &node.text, split_trailing_brace)?;
-            }
+            write_guarded_text(
+                out,
+                &node.text,
+                !has_code,
+                split_trailing,
+                escape_symbols && !has_code,
+            )?;
             for mark in node.marks.iter().rev() {
                 write!(out, "</{}>", tag(mark))?;
             }
@@ -195,11 +231,7 @@ fn html(
                 node.attrs.user_id.unwrap_or_default()
             )?;
             let label = node.attrs.label.as_deref().unwrap_or_default();
-            if escape_symbols {
-                escaped_markdown_html(out, label, false)?;
-            } else {
-                escaped_html_prose(out, label, false)?;
-            }
+            write_guarded_text(out, label, true, SplitTrailing::default(), escape_symbols)?;
             return out.write_str("</span>");
         }
         Image => return image(out, node),
@@ -216,17 +248,19 @@ fn html(
                 image(out, node)?;
             } else {
                 let alt = node.attrs.alt.as_deref().unwrap_or_default();
-                if escape_symbols {
-                    escaped_markdown_html(out, alt, false)?;
-                } else {
-                    escaped_html_prose(out, alt, false)?;
-                }
+                write_guarded_text(out, alt, true, SplitTrailing::default(), escape_symbols)?;
             }
             return out.write_str("</div>");
         }
         Mermaid => {
             out.write_str("<pre class=\"ox-mermaid\"><code>")?;
-            escaped_html_prose(out, node.attrs.code.as_deref().unwrap_or_default(), false)?;
+            write_guarded_text(
+                out,
+                node.attrs.code.as_deref().unwrap_or_default(),
+                false,
+                SplitTrailing::default(),
+                false,
+            )?;
             return out.write_str("</code></pre>");
         }
         Heading => match node.attrs.level.unwrap_or(1) {
@@ -288,11 +322,7 @@ fn html(
         Details => {
             out.write_str("<summary>")?;
             let summary = node.attrs.summary.as_deref().unwrap_or_default();
-            if escape_symbols {
-                escaped_markdown_html(out, summary, false)?;
-            } else {
-                escaped_html_prose(out, summary, false)?;
-            }
+            write_guarded_text(out, summary, true, SplitTrailing::default(), escape_symbols)?;
             out.write_str("</summary>")?;
         }
         TaskItem => out.write_str(if node.attrs.checked {
@@ -332,30 +362,33 @@ fn next_unmarked_text_prefix(siblings: &[Node]) -> ([u8; 2], usize) {
 fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> fmt::Result {
     let mut open_braces = 0usize;
     for (idx, child) in node.children.iter().enumerate() {
-        let mut split_trailing_brace = false;
+        let mut split = SplitTrailing::default();
         if child.kind == Kind::Text && child.marks.is_empty() {
-            let trailing = child
+            let trailing_braces = child
                 .text
                 .as_bytes()
                 .iter()
                 .rev()
                 .take_while(|&&b| b == b'{')
                 .count();
-            let run_braces = if trailing == child.text.len() {
-                open_braces.saturating_add(trailing)
+            let run_braces = if trailing_braces == child.text.len() {
+                open_braces.saturating_add(trailing_braces)
             } else {
-                trailing
+                trailing_braces
             };
-            if trailing > 0 {
-                let (next_bytes, next_len) = next_unmarked_text_prefix(&node.children[idx + 1..]);
-                split_trailing_brace = (next_len >= 2 && &next_bytes[..2] == b"{@")
+            let (next_bytes, next_len) = next_unmarked_text_prefix(&node.children[idx + 1..]);
+            if trailing_braces > 0 {
+                split.brace = (next_len >= 2 && &next_bytes[..2] == b"{@")
                     || (run_braces >= 2 && next_len >= 1 && next_bytes[0] == b'@');
             }
-            open_braces = if split_trailing_brace { 0 } else { run_braces };
+            if !in_code && child.text.ends_with('[') && next_len >= 1 && next_bytes[0] == b'[' {
+                split.bracket = true;
+            }
+            open_braces = if split.brace { 0 } else { run_braces };
         } else {
             open_braces = 0;
         }
-        html(out, child, escape_symbols, in_code, split_trailing_brace)?;
+        html(out, child, escape_symbols, in_code, split)?;
     }
     Ok(())
 }
@@ -450,13 +483,13 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
                     }
                     IncludeTag | Wikilink => symbol(out, child, false)?,
                     HardBreak => out.write_str("  \n")?,
-                    _ => html(out, child, true, false, false)?,
+                    _ => html(out, child, true, false, SplitTrailing::default())?,
                 }
             }
             Ok(())
         }
         HorizontalRule => out.write_str("---"),
-        _ => html(out, node, true, false, false),
+        _ => html(out, node, true, false, SplitTrailing::default()),
     }
 }
 

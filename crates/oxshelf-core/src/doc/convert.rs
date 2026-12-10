@@ -372,7 +372,7 @@ fn is_include_guard_span(node: NodeRef<'_>) -> bool {
     name(node, "span")
         && node.attrs().is_empty()
         && node.children_it(false).all(|child| child.is_text())
-        && node.text().as_ref() == "{"
+        && matches!(node.text().as_ref(), "{" | "[")
 }
 
 fn checkbox(node: NodeRef<'_>) -> Option<NodeRef<'_>> {

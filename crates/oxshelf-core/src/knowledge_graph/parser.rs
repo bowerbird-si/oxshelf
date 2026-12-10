@@ -395,7 +395,8 @@ fn scan_prose(
 
 pub(crate) fn valid_doc_wikilink(raw: &str, label: Option<&str>) -> bool {
     !raw.contains('|')
-        && label.is_none_or(|s| !s.contains('|') && part(s).is_some())
+        && !raw.contains("{{@")
+        && label.is_none_or(|s| !s.contains('|') && !s.contains("{{@") && part(s).is_some())
         && raw.len() + label.map_or(0, |s| s.len() + 1) <= MAX_TARGET
         && target(raw).is_some()
 }

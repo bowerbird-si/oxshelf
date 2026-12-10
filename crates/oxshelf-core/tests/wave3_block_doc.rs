@@ -304,8 +304,8 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "{expanded_html}"
     );
 
-    // Three or more adjacent unmarked text nodes forming `{{@123}}` must never
-    // activate transclusion, nor may literal `{{@123}}` inside inline code,
+    // Three or more adjacent unmarked text nodes forming `{{@…}}` must never
+    // activate transclusion, nor may literal `{{@…}}` inside inline code,
     // code blocks, details summaries, mentions, drawings, or Mermaid blocks.
     let split_and_literal = validate(&root(vec![
         json!({
@@ -313,11 +313,11 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             "content": [
                 {"type": "text", "text": "{"},
                 {"type": "text", "text": "{"},
-                {"type": "text", "text": "@123}}"},
+                {"type": "text", "text": "@101}}"},
                 {"type": "text", "text": " "},
-                {"type": "text", "text": "{{@123}}", "marks": [{"type": "code"}]},
+                {"type": "text", "text": "{{@102}}", "marks": [{"type": "code"}]},
                 {"type": "text", "text": " "},
-                {"type": "mention", "attrs": {"userId": 7, "label": "{{@123}}"}}
+                {"type": "mention", "attrs": {"userId": 7, "label": "{{@103}}"}}
             ]
         }),
         json!({
@@ -325,21 +325,21 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             "content": [
                 {"type": "text", "text": "{"},
                 {"type": "text", "text": "{"},
-                {"type": "text", "text": "@123}}"}
+                {"type": "text", "text": "@104}}"}
             ]
         }),
         json!({
             "type": "details",
-            "attrs": {"open": true, "summary": "See {{@123}}"},
+            "attrs": {"open": true, "summary": "See {{@105}}"},
             "content": [p("Inside")]
         }),
         json!({
             "type": "drawing",
-            "attrs": {"kind": "drawio", "alt": "Alt {{@123}}"}
+            "attrs": {"kind": "drawio", "alt": "Alt {{@106}}"}
         }),
         json!({
             "type": "mermaid",
-            "attrs": {"code": "flowchart TD\nA[{{@123}}]"}
+            "attrs": {"code": "flowchart TD\nA[{{@107}}]"}
         }),
     ]))?;
     let literal_html = render_html(&split_and_literal)?;
@@ -357,11 +357,51 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "{}",
         literal_roundtrip.doc.as_json()
     );
+    let literal_plain = render_plain_text(&literal_roundtrip.doc);
+    for expected in [
+        "{{@101}}", "{{@102}}", "{{@103}}", "{{@104}}", "{{@105}}", "{{@106}}", "{{@107}}",
+    ] {
+        assert!(
+            literal_plain.contains(expected),
+            "missing {expected} in {literal_plain}"
+        );
+    }
+
+    // Wikilink target and label fields must reject include openers so a
+    // wikilink cannot trigger PageIncludeParser expansion.
+    for bad in [
+        json!({"type": "wikilink", "attrs": {"target": "Page {{@123}}"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "See {{@123}}"}}),
+    ] {
+        assert!(validate(&root(vec![json!({"type": "paragraph", "content": [bad]})])).is_err());
+    }
+
+    // Derived Markdown and HTML re-import of a paragraph containing BOTH
+    // literal `[[Guide]]` and literal `{{@123}}` must never promote either
+    // literal sequence into an active wikilink or include.
+    let combined_literal = validate(&root(vec![p("[[Guide]] and {{@123}}")]))?;
+    let combined_md = render_markdown(&combined_literal)?;
+    assert!(oxshelf_core::knowledge_graph::parse_wikilinks(&combined_md).is_empty());
+    let reimported_md = from_markdown(&combined_md);
+    assert!(reimported_md.lossless, "{:?}", reimported_md.warnings);
+    let reimported_md_json = reimported_md.doc.as_json().to_string();
     assert!(
-        render_plain_text(&literal_roundtrip.doc).contains("{{@123}}"),
-        "{}",
-        render_plain_text(&literal_roundtrip.doc)
+        !reimported_md_json.contains("\"wikilink\"") && !reimported_md_json.contains("\"includeTag\""),
+        "{reimported_md_json}"
     );
+    assert_eq!(render_plain_text(&reimported_md.doc), "[[Guide]] and {{@123}}");
+    let combined_html = render_html(&combined_literal)?;
+    let (combined_expanded, combined_needed) =
+        oxshelf_core::references::PageIncludeParser::render_fragment(&combined_html, 1, &empty_cache, 65536)?;
+    assert!(combined_needed.is_empty(), "{combined_needed:?}");
+    let reimported_html = from_html(&combined_expanded);
+    assert!(reimported_html.lossless, "{:?}", reimported_html.warnings);
+    let reimported_html_json = reimported_html.doc.as_json().to_string();
+    assert!(
+        !reimported_html_json.contains("\"wikilink\"") && !reimported_html_json.contains("\"includeTag\""),
+        "{reimported_html_json}"
+    );
+    assert_eq!(render_plain_text(&reimported_html.doc), "[[Guide]] and {{@123}}");
 
     // Escaped include sitting right on the 128 KiB text-node chunk boundary
     // must keep its escape state instead of creating an active IncludeTag.
@@ -398,7 +438,7 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
 
     // A valid document whose HTML-fallback Markdown expands past 4 MiB must
     // return an error instead of silently persisting an empty Markdown string.
-    let chunk = "[".repeat(100_000);
+    let chunk = "\\".repeat(100_000);
     let bold_paras: Vec<serde_json::Value> = (0..10)
         .map(|_| {
             json!({
