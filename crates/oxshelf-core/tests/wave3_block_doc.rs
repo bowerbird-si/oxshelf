@@ -1,0 +1,857 @@
+//! Wave 3 document authority and migration acceptance tests.
+
+#[path = "common/multi_engine.rs"]
+mod multi_engine;
+
+use futures_util::FutureExt;
+use multi_engine::{Namespace, close};
+use oxshelf_core::{
+    DomainError,
+    auth::UserContext,
+    db::{
+        DbKind, DbPool, Sql,
+        cutover::{Mode, cutover},
+    },
+    doc::{
+        PageDocDraftInput, PageDocPublishInput, from_html, from_markdown, parse_and_validate, render_html,
+        render_markdown, render_plain_text, source_hash, validate,
+    },
+    entities::ContainerInput,
+    references::{CrossLinkParser, ReferenceUpdater},
+    repository::Repository,
+    revisions::PageInput,
+    schema::{self, TablePrefix},
+    search::SearchIndex,
+    trash::TrashCan,
+    users::UserInput,
+};
+use serde_json::{Value, json};
+use sqlx::AssertSqlSafe;
+use std::panic::{AssertUnwindSafe, resume_unwind};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const BATCH: &str = "2026_12_10_000003_add_block_editor_docs";
+
+fn root(nodes: Vec<Value>) -> Value {
+    json!({"type":"doc","content":nodes})
+}
+
+fn p(text: &str) -> Value {
+    json!({"type":"paragraph","content":[{"type":"text","text":text}]})
+}
+
+#[test]
+fn rejects_unknown_fields_and_types_and_unsafe_values() {
+    for bad in [
+        json!({"type":"bogus"}),
+        json!({"type":"paragraph","attrs":{"style":"color:red"}}),
+        json!({"type":"text","text":"not a block"}),
+        json!({"type":"tableCell","content":[p("outside row")]}),
+        json!({"type":"listItem","content":[p("outside list")]}),
+        json!({"type":"heading","attrs":{"level":7}}),
+        json!({"type":"heading","attrs":{"level":"2"}}),
+        json!({"type":"heading","attrs":{"level":2, "id":"a bad ID"}}),
+        json!({"type":"details","attrs":{"summary":"Info","open":1},"content":[p("x")]}),
+        json!({"type":"callout","attrs":{"kind":"unknown"},"content":[p("x")]}),
+        json!({"type":"image","attrs":{"src":"data:image/svg+xml,bad"}}),
+        json!({"type":"image","attrs":{"src":"//example.test/x"}}),
+        json!({"type":"paragraph","content":[{"type":"includeTag","attrs":{"target":"{{@1#bad section}}"}}]}),
+        json!({"type":"paragraph","content":[{"type":"wikilink","attrs":{"target":"Name|Fake"}}]}),
+        json!({"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"color"}]}]}),
+        json!({"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"bold","attrs":{"extra":1}}]}]}),
+        json!({"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"link","attrs":{"href":"/okay","target":"named"}}]}]}),
+    ] {
+        let doc = root(vec![bad]);
+        assert!(validate(&doc).is_err(), "{doc}");
+    }
+    for href in [
+        "javascript:alert(1)",
+        "vbscript:x",
+        "java\tscript:x",
+        " https://example.test",
+        "https:///not-a-host",
+        "data:text/html,bad",
+        "/\\example.test",
+    ] {
+        let doc = root(vec![
+            json!({"type":"paragraph","content":[{"type":"text","text":"a","marks":[{"type":"link","attrs":{"href":href}}]}]}),
+        ]);
+        assert!(validate(&doc).is_err(), "{href}");
+    }
+    assert!(parse_and_validate(&[0xff]).is_err());
+    assert!(validate(&root(vec![root(vec![])])).is_err());
+}
+
+#[test]
+fn enforces_resource_limits() -> Result {
+    assert!(parse_and_validate(&vec![b' '; 2 * 1024 * 1024 + 1]).is_err());
+    let nested = (0..32).fold(p("x"), |child, _| json!({"type":"blockquote","content":[child]}));
+    assert!(validate(&root(vec![nested])).is_err());
+    assert!(validate(&root(vec![p("x"); 5_000])).is_err());
+    assert!(validate(&root(vec![p(&"é".repeat(65_537))])).is_err());
+    assert!(validate(&root(vec![p(&"x".repeat(128 * 1024)); 17])).is_err());
+    assert!(
+        validate(&root(vec![
+            json!({"type":"mermaid","attrs":{"code":"x".repeat(64*1024+1)}})
+        ]))
+        .is_err()
+    );
+    assert!(
+        validate(&root(vec![
+            json!({"type":"drawing","attrs":{"kind":"drawio","scene":{"data":"x".repeat(512*1024)}}})
+        ]))
+        .is_err()
+    );
+    let cell = |colspan, rowspan| json!({"type":"tableCell","attrs":{"colspan":colspan,"rowspan":rowspan},"content":[{"type":"paragraph"}]});
+    let row = |cells| json!({"type":"tableRow","content":cells});
+    let table = |rows| root(vec![json!({"type":"table","content":rows})]);
+    assert!(validate(&table(vec![row(vec![cell(1, 1)]); 501])).is_err());
+    assert!(validate(&table(vec![row(vec![cell(1, 1); 65])])).is_err());
+    assert!(validate(&table(vec![row(vec![cell(65, 1)])])).is_err());
+    assert!(validate(&table(vec![row(vec![cell(1, 65)]); 65])).is_err());
+    assert!(validate(&table(vec![row(vec![cell(1, 1); 51]); 99])).is_err());
+    assert!(validate(&table(vec![row(vec![cell(64, 1)])])).is_ok());
+    let html_overflow = validate(&root(vec![p(&"&".repeat(128 * 1024)); 7]))?;
+    assert!(matches!(
+        render_html(&html_overflow),
+        Err(DomainError::Invalid("rendered HTML byte limit exceeded"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
+    let lexical = from_html(concat!(
+        "<h2 id=\"bkmrk-resume\">Résumé</h2>",
+        "<p><strong>Bonjour</strong> {{@123#section}} [[Guide|Read]]</p>",
+        "<p class=\"callout info\">Notice</p>"
+    ));
+    assert!(lexical.lossless, "{:?}", lexical.warnings);
+    let html = render_html(&lexical.doc)?;
+    assert!(
+        html.contains("id=\"bkmrk-resume\"") && html.contains("class=\"callout info\""),
+        "{html}"
+    );
+    for projection in [
+        html,
+        render_markdown(&lexical.doc),
+        render_plain_text(&lexical.doc),
+    ] {
+        assert!(
+            projection.contains("{{@123#section}}") && projection.contains("[[Guide|Read]]"),
+            "{projection}"
+        );
+    }
+    let tiny = from_html(concat!(
+        "<details open><summary>More</summary><p id=\"bkmrk-body\">Body</p></details>",
+        "<div drawio-diagram=\"42\"><img src=\"/uploads/gallery/example.png\" alt=\"Diagram\"></div>",
+        "<table><tr><th colspan=\"2\">Head</th></tr><tr><td rowspan=\"2\">A</td><td>B</td></tr><tr><td>C</td></tr></table>",
+        "<pre><code class=\"language-rust\">let x = 1;</code></pre>"
+    ));
+    assert!(tiny.lossless, "{:?}", tiny.warnings);
+    assert_eq!(tiny.doc.as_json()["content"][1]["attrs"]["scene"], "42");
+    let tiny_html = render_html(&tiny.doc)?;
+    for marker in [
+        "<summary>More</summary>",
+        "id=\"bkmrk-body\"",
+        "/uploads/gallery/example.png",
+        "colspan=\"2\"",
+        "rowspan=\"2\"",
+        "language-rust",
+    ] {
+        assert!(tiny_html.contains(marker), "missing {marker} in {tiny_html}");
+    }
+    let markdown = from_markdown(
+        "## Notes {#bkmrk-notes}\n\n- [x] résumé\n- [ ] {{@123#section}}\n\n| A | B |\n|---|---|\n| [[Guide]] | data |",
+    );
+    assert!(markdown.lossless, "{:?}", markdown.warnings);
+    let markdown_html = render_html(&markdown.doc)?;
+    for marker in [
+        "bkmrk-notes",
+        "type=\"checkbox\"",
+        "checked",
+        "disabled",
+        "{{@123#section}}",
+        "[[Guide]]",
+        "<table>",
+    ] {
+        assert!(
+            markdown_html.contains(marker),
+            "missing {marker} in {markdown_html}"
+        );
+    }
+    let reimport = from_html(&markdown_html);
+    assert!(reimport.lossless, "{:?}", reimport.warnings);
+    assert_eq!(render_html(&reimport.doc)?, markdown_html);
+    let lossy = from_html(
+        "<p style=\"color:red\" class=\"custom\" data-foreign=\"1\"><a href=\"javasc&#x72;ipt:x\">Safe text</a></p><iframe></iframe><form></form>",
+    );
+    assert!(!lossy.lossless);
+    for marker in ["style", "custom", "data-foreign", "URL", "iframe", "form"] {
+        assert!(
+            lossy.warnings.iter().any(|w| w.message().contains(marker)),
+            "missing {marker} in {:?}",
+            lossy.warnings
+        );
+    }
+    assert_eq!(render_html(&lossy.doc)?, "<p>Safe text</p>");
+    Ok(())
+}
+
+#[test]
+fn unsafe_markup_is_escaped_in_renderer_and_source_hash_is_framed() -> Result {
+    let doc = validate(&root(vec![
+        json!({"type":"mermaid","attrs":{"code":"flowchart TD\n<script>bad</script>"}}),
+        p("<img onerror=bad>"),
+    ]))?;
+    let html = render_html(&doc)?;
+    assert!(
+        html.contains("class=\"ox-mermaid\"") && html.contains("&lt;script&gt;"),
+        "{html}"
+    );
+    assert!(!html.contains("<script") && !html.contains("<img"), "{html}");
+    let link = from_html("<p><a href=\"https://example.test/\" target=\"_blank\">Website</a></p>");
+    let html = render_html(&link.doc)?;
+    assert!(
+        html.contains("target=\"_blank\"") && html.contains("noopener") && html.contains("noreferrer"),
+        "{html}"
+    );
+    assert_ne!(source_hash("ab", "c"), source_hash("a", "bc"));
+    assert_eq!(source_hash("a", "bc").len(), 64);
+    Ok(())
+}
+
+struct Fixture {
+    pool: DbPool,
+    prefix: TablePrefix,
+    repo: Repository,
+    admin: UserContext,
+}
+
+impl Fixture {
+    async fn new(pool: DbPool) -> Result<Self> {
+        let prefix = TablePrefix::new("document_authority_matrix1_")?;
+        assert_eq!(prefix.as_str().len(), 27);
+        schema::migrate_db(&pool, &prefix).await?;
+        let repo = Repository::new(pool.clone(), prefix.clone())
+            .with_domain_hook(ReferenceUpdater::default())
+            .with_domain_hook(SearchIndex);
+        let admin = repo.user_context(1).await?;
+        Ok(Self {
+            pool,
+            prefix,
+            repo,
+            admin,
+        })
+    }
+
+    fn table(&self, name: &str) -> String {
+        self.prefix.quoted_table(self.pool.kind(), name)
+    }
+
+    async fn run(&self, sql: String) -> Result {
+        self.pool
+            .acquire()
+            .await?
+            .execute(Sql::new(AssertSqlSafe(sql)))
+            .await?;
+        Ok(())
+    }
+
+    async fn scalar(&self, sql: String) -> Result<i64> {
+        let row = self
+            .pool
+            .acquire()
+            .await?
+            .fetch_optional(Sql::new(AssertSqlSafe(sql)))
+            .await?
+            .ok_or("missing count")?;
+        Ok(row.integer(0)?)
+    }
+
+    async fn count(&self, table: &str) -> Result<i64> {
+        self.scalar(format!("SELECT COUNT(*) FROM {}", self.table(table)))
+            .await
+    }
+
+    async fn book(&self) -> Result<u64> {
+        Ok(self
+            .repo
+            .create_book(
+                &self.admin,
+                &ContainerInput {
+                    name: "Document notes",
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity
+            .key
+            .id)
+    }
+
+    async fn page(&self, book: u64) -> Result<u64> {
+        Ok(self
+            .repo
+            .create_page(
+                &self.admin,
+                book,
+                None,
+                &PageInput {
+                    name: Some("Page source"),
+                    html: Some("<p id=\"bkmrk-before\">Legacy original</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity
+            .key
+            .id)
+    }
+
+    async fn wave2_schema(&self) -> Result {
+        self.run(format!("DROP TABLE {}", self.table("oxshelf_revision_docs")))
+            .await?;
+        for column in ["doc", "doc_schema_version", "doc_source_hash"] {
+            self.run(format!(
+                "ALTER TABLE {} DROP COLUMN {column}",
+                self.table("oxshelf_page_extensions")
+            ))
+            .await?;
+        }
+        self.run(format!(
+            "DELETE FROM {} WHERE migration='{BATCH}'",
+            self.table("oxshelf_migrations")
+        ))
+        .await?;
+        Ok(())
+    }
+}
+
+async fn workflow(f: &Fixture) -> Result {
+    let repo = &f.repo;
+    let actor = &f.admin;
+    let other = repo
+        .create_user(
+            actor,
+            &UserInput {
+                name: "Jane Van Placeholder",
+                email: "another-editor@example.test",
+                password: None,
+                role_ids: &[1],
+            },
+        )
+        .await?;
+    let other = repo.user_context(other.id).await?;
+    let book = f.book().await?;
+    let id = f.page(book).await?;
+    let before = repo
+        .visible_page(&other, id)
+        .await?
+        .ok_or("missing published page")?;
+    let state = repo.load_page_doc_for_edit(actor, id).await?;
+    let original = repo.list_revisions(actor, id).await?[0].id;
+    assert!(state.lossless && !state.has_draft);
+    assert_eq!(state.draft_generation, 0);
+    let own = root(vec![p("private notes {{@123#section}}")]);
+    let other_doc = root(vec![p("other editor")]);
+    let saved = repo
+        .save_page_doc_draft(actor, id, &PageDocDraftInput::new(own.clone(), 0))
+        .await?;
+    assert_eq!(saved.draft_generation, 1);
+    let saved_other = repo
+        .save_page_doc_draft(&other, id, &PageDocDraftInput::new(other_doc.clone(), 0))
+        .await?;
+    assert_eq!(saved_other.draft_generation, 1);
+    let reader = repo
+        .visible_page(&other, id)
+        .await?
+        .ok_or("draft hid published page")?;
+    assert_eq!(
+        (reader.html, reader.markdown, reader.revision_count),
+        (before.html.clone(), before.markdown, before.revision_count)
+    );
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {} WHERE doc IS NOT NULL",
+            f.table("oxshelf_page_extensions")
+        ))
+        .await?,
+        0
+    );
+    assert_eq!(repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(), &own);
+    assert_eq!(
+        repo.load_page_doc_for_edit(&other, id).await?.doc.as_json(),
+        &other_doc
+    );
+    assert!(matches!(
+        repo.save_page_doc_draft(actor, id, &PageDocDraftInput::new(root(vec![p("late")]), 0))
+            .await,
+        Err(DomainError::RevisionConflict {
+            expected: 0,
+            actual: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        repo.save_page_doc_draft(actor, id, &PageDocDraftInput::new(own.clone(), 1))
+            .await?
+            .draft_generation,
+        2
+    );
+    let mut stale_tab = PageDocPublishInput::new(own.clone(), state.revision_count);
+    stale_tab.expected_draft_generation = Some(1);
+    assert!(matches!(
+        repo.publish_page_doc(actor, id, &stale_tab).await,
+        Err(DomainError::RevisionConflict {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert!(repo.discard_page_doc_draft(actor, id).await?);
+    assert!(!repo.discard_page_doc_draft(actor, id).await?);
+    assert_eq!(
+        repo.visible_page(&other, id)
+            .await?
+            .ok_or("missing reader page")?
+            .html,
+        before.html
+    );
+    assert!(repo.load_page_doc_for_edit(&other, id).await?.has_draft);
+    assert_eq!(f.count("oxshelf_revision_docs").await?, 1);
+
+    let scene = |version| {
+        root(vec![
+            json!({"type":"paragraph","content":[
+                {"type":"text","text":"Published "},
+                {"type":"includeTag","attrs":{"target":"{{@123#section}}"}},
+                {"type":"text","text":" "},
+                {"type":"wikilink","attrs":{"target":"Missing","label":"Title"}}
+            ]}),
+            json!({"type":"drawing","attrs":{"kind":"drawio","scene":{"version":version},"src":"/uploads/example.png"}}),
+        ])
+    };
+    let published = repo
+        .publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(scene(1), before.revision_count),
+        )
+        .await?
+        .page;
+    assert!(published.html.contains("{{@123#section}}") && published.text.contains("{{@123#section}}"));
+    assert_eq!(f.count("oxshelf_wikilinks").await?, 1);
+    let old_doc_revision = repo.list_revisions(actor, id).await?[0].id;
+    let updated = repo
+        .publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(scene(2), published.revision_count),
+        )
+        .await?
+        .page;
+    assert_eq!(updated.html, published.html);
+    assert_eq!(updated.markdown, published.markdown);
+    assert_eq!(updated.revision_count, published.revision_count + 1);
+    assert_eq!(
+        repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+        &scene(2)
+    );
+    assert_eq!(f.count("oxshelf_revision_docs").await?, 3);
+
+    let external = repo
+        .api_update_page(
+            actor,
+            id,
+            &PageInput {
+                html: Some("<p>REST content</p>"),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(external.revision_count, updated.revision_count + 1);
+    assert!(matches!(
+        repo.publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(scene(3), updated.revision_count)
+        )
+        .await,
+        Err(DomainError::RevisionConflict { .. })
+    ));
+    assert_eq!(
+        repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+        &root(vec![p("REST content")])
+    );
+    assert_eq!(f.scalar(format!("SELECT COUNT(*) FROM {} WHERE doc IS NOT NULL OR doc_schema_version IS NOT NULL OR doc_source_hash IS NOT NULL",f.table("oxshelf_page_extensions"))).await?,0);
+
+    let restored = repo.restore_revision(actor, id, old_doc_revision).await?;
+    assert_eq!(restored.html, published.html);
+    assert_eq!(
+        repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+        &scene(1)
+    );
+    assert_eq!(f.count("oxshelf_revision_docs").await?, 4);
+    repo.delete_revision(actor, id, old_doc_revision).await?;
+    assert_eq!(f.count("oxshelf_revision_docs").await?, 3);
+    repo.restore_revision(actor, id, original).await?;
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {} WHERE doc IS NOT NULL",
+            f.table("oxshelf_page_extensions")
+        ))
+        .await?,
+        0
+    );
+    let trash = TrashCan::new(repo);
+    let deletion = trash.soft_destroy_page(actor, id).await?;
+    trash.destroy_from_deletion(actor, deletion).await?;
+    assert_eq!(f.count("oxshelf_revision_docs").await?, 0);
+    assert_eq!(f.count("oxshelf_page_extensions").await?, 0);
+
+    let draft = repo.create_draft_page(actor, book, None).await?;
+    let id = draft.entity.key.id;
+    assert!(matches!(
+        repo.load_page_doc_for_edit(&other, id).await,
+        Err(DomainError::NotFound)
+    ));
+    let saved = repo
+        .save_page_doc_draft(actor, id, &PageDocDraftInput::new(own.clone(), 0))
+        .await?;
+    assert_eq!(saved.draft_generation, 1);
+    assert!(repo.visible_page(&other, id).await?.is_none());
+    let mut input = PageDocPublishInput::new(own, saved.revision_count);
+    input.expected_draft_generation = Some(saved.draft_generation);
+    let page = repo.publish_page_doc(actor, id, &input).await?.page;
+    assert!(!page.draft);
+    assert_eq!(page.entity.slug, "new-page");
+    assert_eq!(page.revision_count, 1);
+    assert!(repo.visible_page(&other, id).await?.is_some());
+    source_authority(f, book).await
+}
+
+struct RejectPublish;
+
+impl oxshelf_core::hooks::DomainHook for RejectPublish {
+    fn on_entity_event<'a>(
+        &'a self,
+        _: &'a mut oxshelf_core::db::DbConn,
+        _: &'a TablePrefix,
+        _: oxshelf_core::hooks::EntityEvent<'a>,
+    ) -> oxshelf_core::hooks::HookFuture<'a> {
+        Box::pin(async { Err(DomainError::Invalid("fixture hook rejected publish")) })
+    }
+}
+
+async fn source_authority(f: &Fixture, book: u64) -> Result {
+    let repo = &f.repo;
+    let actor = &f.admin;
+    let page = repo
+        .create_page(
+            actor,
+            book,
+            None,
+            &PageInput {
+                name: Some("Rich original"),
+                html: Some("<p style=\"color:red\">Preserve me</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let id = page.entity.key.id;
+    let state = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(!state.lossless);
+    let unchanged = repo
+        .publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(state.doc.as_json().clone(), state.revision_count),
+        )
+        .await?
+        .page;
+    assert_eq!(
+        (unchanged.revision_count, &unchanged.html),
+        (page.revision_count, &page.html)
+    );
+    assert!(unchanged.html.contains("style="));
+
+    let target = repo
+        .create_page(
+            actor,
+            book,
+            None,
+            &PageInput {
+                name: Some("Target"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let link = from_html("<p><a href=\"/books/document-notes/page/target\">Read target</a></p>")
+        .doc
+        .as_json()
+        .clone();
+    let draft = repo
+        .save_page_doc_draft(actor, id, &PageDocDraftInput::new(link.clone(), 0))
+        .await?;
+    let mut input = PageDocPublishInput::new(link.clone(), unchanged.revision_count);
+    input.expected_draft_generation = Some(draft.draft_generation);
+    let broken = repo.clone().with_domain_hook(RejectPublish);
+    assert!(matches!(
+        broken.publish_page_doc(actor, id, &input).await,
+        Err(DomainError::Invalid("fixture hook rejected publish"))
+    ));
+    let state = repo.load_page_doc_for_edit(actor, id).await?;
+    assert_eq!(
+        (state.revision_count, state.draft_generation, state.doc.as_json()),
+        (unchanged.revision_count, draft.draft_generation, &link)
+    );
+
+    let published = repo.publish_page_doc(actor, id, &input).await?.page;
+    repo.update_page(
+        actor,
+        target.entity.key.id,
+        &PageInput {
+            name: Some("Renamed target"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let changed = repo.visible_page(actor, id).await?.ok_or("lost link source")?;
+    assert_eq!(changed.revision_count, published.revision_count + 1);
+    assert!(changed.html.contains("/page/renamed-target"), "{}", changed.html);
+    let table = f.table("oxshelf_page_extensions");
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {table} WHERE page_id={id} AND doc IS NULL"
+        ))
+        .await?,
+        1
+    );
+
+    // Direct external changes, even ones that bypass the repository's hooks,
+    // are detected by the stored source hash during an editor read.
+    repo.publish_page_doc(
+        actor,
+        id,
+        &PageDocPublishInput::new(root(vec![p("Canonical")]), changed.revision_count),
+    )
+    .await?;
+    let table = f.table("entity_page_data");
+    f.run(format!(
+        "UPDATE {table} SET html='<p>Out of band</p>',markdown='' WHERE page_id={id}"
+    ))
+    .await?;
+    assert_eq!(
+        repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+        &root(vec![p("Out of band")])
+    );
+    Ok(())
+}
+
+async fn install(f: &Fixture) -> Result {
+    f.wave2_schema().await?;
+    // A restart after a partially applied MySQL-family DDL batch must succeed.
+    f.run(format!(
+        "ALTER TABLE {} ADD COLUMN doc TEXT NULL",
+        f.table("oxshelf_page_extensions")
+    ))
+    .await?;
+    for _ in 0..2 {
+        assert_eq!(
+            schema::migrate_db(&f.pool, &f.prefix).await?,
+            schema::Baseline::Existing
+        );
+    }
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {} WHERE migration='{BATCH}'",
+            f.table("oxshelf_migrations")
+        ))
+        .await?,
+        1
+    );
+    let extensions = f.table("oxshelf_page_extensions");
+    assert_eq!(f.scalar(format!("SELECT COUNT(*) FROM {extensions} WHERE doc IS NULL AND doc_schema_version IS NULL AND doc_source_hash IS NULL")).await?,0);
+    assert_eq!(f.count("oxshelf_revision_docs").await?, 0);
+    Ok(())
+}
+
+async fn transfer(f: &Fixture, source: &Namespace, kind: DbKind, legacy: bool) -> Result {
+    let id = f.page(f.book().await?).await?;
+    let current = f.repo.load_page_doc_for_edit(&f.admin, id).await?;
+    let draft = root(vec![p("Private projection")]);
+    if legacy {
+        f.wave2_schema().await?;
+    } else {
+        let doc = root(vec![p("Canonical [[Missing]] {{@77#notes}}")]);
+        f.repo
+            .publish_page_doc(
+                &f.admin,
+                id,
+                &PageDocPublishInput::new(doc, current.revision_count),
+            )
+            .await?;
+        f.repo
+            .save_page_doc_draft(&f.admin, id, &PageDocDraftInput::new(draft.clone(), 0))
+            .await?;
+    }
+    let target = Namespace::create(kind).await?;
+    let result = AssertUnwindSafe(async {
+        let from = Some((source.url.as_str(), &f.prefix));
+        let to = (target.url.as_str(), &f.prefix);
+        let parser = CrossLinkParser::default();
+        cutover(
+            from,
+            to,
+            Mode::Copy {
+                confirm_offline_source: true,
+                verify: true,
+            },
+            &parser,
+        )
+        .await?;
+        cutover(from, to, Mode::VerifyOnly, &parser).await?;
+        let pool = DbPool::connect(target.kind, target.url.as_str(), 2).await?;
+        let repo = Repository::new(pool.clone(), f.prefix.clone());
+        let actor = repo.user_context(1).await?;
+        let state = repo.load_page_doc_for_edit(&actor, id).await?;
+        assert_eq!(
+            state.doc.as_json(),
+            if legacy { current.doc.as_json() } else { &draft }
+        );
+        assert_eq!(state.draft_generation, if legacy { 0 } else { 1 });
+        if legacy {
+            // The verification must inspect columns even though this table is empty.
+            let table = f.prefix.quoted_table(kind, "oxshelf_revision_docs");
+            pool.acquire()
+                .await?
+                .execute(Sql::new(AssertSqlSafe(format!(
+                    "ALTER TABLE {table} DROP COLUMN draft_generation"
+                ))))
+                .await?;
+            let error = cutover(from, to, Mode::VerifyOnly, &parser)
+                .await
+                .err()
+                .ok_or("missing catalog verification")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("oxshelf_revision_docs.draft_generation"),
+                "{error}"
+            );
+        }
+        close(&pool).await;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleaned = target.clean().await;
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
+    cleaned
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Workflow,
+    Upgrade,
+    Cutover { target: DbKind, legacy: bool },
+}
+
+async fn run(kind: DbKind, case: Case) -> Result {
+    let source = Namespace::create(kind).await?;
+    let pool = DbPool::connect(kind, source.url.as_str(), 4).await?;
+    let result = AssertUnwindSafe(async {
+        let fixture = Fixture::new(pool.clone()).await?;
+        match case {
+            Case::Workflow => workflow(&fixture).await,
+            Case::Upgrade => install(&fixture).await,
+            Case::Cutover { target, legacy } => transfer(&fixture, &source, target, legacy).await,
+        }
+    })
+    .catch_unwind()
+    .await;
+    close(&pool).await;
+    let cleaned = source.clean().await;
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
+    cleaned
+}
+
+macro_rules! matrix {
+    ($(#[$attr:meta])* $module:ident, $kind:ident => $target:ident) => {
+        mod $module {
+            use super::*;
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn draft_publish_restore_and_delete() -> Result {
+                run(DbKind::$kind,Case::Workflow).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn additive_upgrade_and_restart() -> Result {
+                run(DbKind::$kind,Case::Upgrade).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn wave2_cutover_and_verify_empty() -> Result {
+                run(DbKind::$kind,Case::Cutover { target: DbKind::$target, legacy:true }).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn document_cutover() -> Result {
+                run(DbKind::$kind,Case::Cutover { target: DbKind::$target, legacy:false }).await
+            }
+        }
+    };
+}
+
+matrix!(sqlite, Sqlite => Sqlite);
+matrix!(#[ignore = "requires TEST_MYSQL_URL"] mysql, MySql => Sqlite);
+matrix!(#[ignore = "requires TEST_MARIADB_URL"] mariadb, MariaDb => Sqlite);
+matrix!(#[ignore = "requires TEST_POSTGRES_URL"] postgres, Postgres => Sqlite);
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn sqlite_to_mysql_docs() -> Result {
+    run(
+        DbKind::Sqlite,
+        Case::Cutover {
+            target: DbKind::MySql,
+            legacy: false,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MARIADB_URL"]
+async fn sqlite_to_mariadb_docs() -> Result {
+    run(
+        DbKind::Sqlite,
+        Case::Cutover {
+            target: DbKind::MariaDb,
+            legacy: false,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn sqlite_to_postgres_docs() -> Result {
+    run(
+        DbKind::Sqlite,
+        Case::Cutover {
+            target: DbKind::Postgres,
+            legacy: false,
+        },
+    )
+    .await
+}

@@ -54,6 +54,7 @@ const ADDITIVE: &[&str] = &[
     "oxshelf_page_extensions",
     "oxshelf_page_ancestors",
     "oxshelf_wikilinks",
+    "oxshelf_revision_docs",
 ];
 const GRAPH_TABLES: &[&str] = &[
     "oxshelf_page_extensions",
@@ -61,12 +62,24 @@ const GRAPH_TABLES: &[&str] = &[
     "oxshelf_wikilinks",
 ];
 const GRAPH_BATCH: &str = crate::mcp::schema::KNOWLEDGE_GRAPH;
+const REVISION_DOCS: &str = "oxshelf_revision_docs";
+const BLOCK_DOCS: &str = crate::mcp::schema::BLOCK_DOCS;
+const WAVE2_EXT_COLUMNS: &[&str] = &[
+    "page_id",
+    "parent_page_id",
+    "workflow_status",
+    "frontmatter",
+    "updated_at",
+    "status_updated_at",
+    "status_updated_by",
+];
 const STATUS_AUDIT: &str = crate::mcp::schema::STATUS_AUDIT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     BookStack,
     LegacyOxShelf,
+    Wave2,
     OxShelf,
 }
 const SEMANTIC: &[(&str, &[&str])] = &[
@@ -354,10 +367,21 @@ fn owned_tables() -> impl DoubleEndedIterator<Item = &'static str> {
 fn authority(source: Source) -> Vec<&'static str> {
     schema::table_names()
         .filter(|table| !SEMANTIC.iter().any(|(name, _)| name == table))
-        .chain(ADDITIVE.iter().copied().filter(|table| {
-            source == Source::OxShelf || (source == Source::LegacyOxShelf && !GRAPH_TABLES.contains(table))
+        .chain(ADDITIVE.iter().copied().filter(|table| match source {
+            Source::OxShelf => true,
+            Source::Wave2 => *table != REVISION_DOCS,
+            Source::LegacyOxShelf => *table != REVISION_DOCS && !GRAPH_TABLES.contains(table),
+            Source::BookStack => false,
         }))
         .collect()
+}
+
+fn copy_columns(source: Source, table: &str) -> &'static [&'static str] {
+    if source == Source::Wave2 && table == "oxshelf_page_extensions" {
+        WAVE2_EXT_COLUMNS
+    } else {
+        &[]
+    }
 }
 
 fn source_kind(source: Source) -> &'static str {
@@ -568,13 +592,16 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     let (batches, _) = schema::additive_migrations();
     let applied = ledger(db, prefix, "oxshelf_migrations").await?;
     let graph = applied.iter().any(|name| name == GRAPH_BATCH);
-    if ADDITIVE.iter().any(|t| {
-        if GRAPH_TABLES.contains(t) && !graph {
-            tables.contains_key(t)
-        } else {
-            tables.get(t) != Some(&true)
-        }
-    }) {
+    let docs = applied.iter().any(|name| name == BLOCK_DOCS);
+    if (docs && !graph)
+        || ADDITIVE.iter().any(|t| {
+            if (GRAPH_TABLES.contains(t) && !graph) || (*t == REVISION_DOCS && !docs) {
+                tables.contains_key(t)
+            } else {
+                tables.get(t) != Some(&true)
+            }
+        })
+    {
         return Err(Error::new("source has an incomplete OxShelf additive schema"));
     }
     check_source_ledger(
@@ -584,11 +611,17 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
         batches
             .iter()
             .copied()
-            .filter(|name| graph || !matches!(*name, GRAPH_BATCH | STATUS_AUDIT)),
+            .filter(|name| graph || !matches!(*name, GRAPH_BATCH | STATUS_AUDIT))
+            .filter(|name| docs || *name != BLOCK_DOCS),
     )
     .await?;
-    Ok(if graph {
+    if docs {
+        objects::verify_required_columns(db, prefix).await?;
+    }
+    Ok(if docs {
         Source::OxShelf
+    } else if graph {
+        Source::Wave2
     } else {
         Source::LegacyOxShelf
     })
@@ -677,7 +710,7 @@ async fn import(
     }
     let copied = async {
         for table in tables {
-            rows::copy(from, &mut tx, prefixes, table, &[]).await?;
+            rows::copy(from, &mut tx, prefixes, table, copy_columns(source, table)).await?;
         }
         // The resolver can use an existing edge to disambiguate a reused slug.
         // Transfer edge keys only, never the derived surrogate IDs.
@@ -790,26 +823,37 @@ async fn verify(
             permission_id(to, prefixes.to).await?,
         )
     };
-    let source_version_is_legacy = source == Source::LegacyOxShelf;
-    let ignore = |table, id: Option<i64>, source: bool| match (table, id) {
-        ("oxshelf_migrations", _) if source_version_is_legacy && !source => {
-            format!(" WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}')")
+    let ignore = |table, id: Option<i64>, is_source: bool| match (table, id) {
+        ("oxshelf_migrations", _) if source == Source::LegacyOxShelf && !is_source => {
+            format!(" WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}','{BLOCK_DOCS}')")
+        }
+        ("oxshelf_migrations", _) if source == Source::Wave2 && !is_source => {
+            format!(" WHERE migration <> '{BLOCK_DOCS}'")
         }
         ("permission_role", Some(id)) => format!(" WHERE permission_id <> {id}"),
-        ("role_permissions", Some(id)) if !source && from_id.is_none() => format!(" WHERE id <> {id}"),
+        ("role_permissions", Some(id)) if !is_source && from_id.is_none() => format!(" WHERE id <> {id}"),
         _ => String::new(),
     };
     for &table in tables {
+        let columns = copy_columns(source, table);
         let src = rows::fingerprint(
             from,
             prefixes.from,
             table,
-            &[],
+            columns,
             &ignore(table, from_id, true),
             false,
         )
         .await?;
-        let dst = rows::fingerprint(to, prefixes.to, table, &[], &ignore(table, to_id, false), false).await?;
+        let dst = rows::fingerprint(
+            to,
+            prefixes.to,
+            table,
+            columns,
+            &ignore(table, to_id, false),
+            false,
+        )
+        .await?;
         if src != dst {
             mismatches.push(table);
         }
@@ -829,13 +873,19 @@ async fn verify(
             semantic.insert(name, json!({"matched": src == dst, "source": src, "target": dst}));
         }
     }
-    if source == Source::LegacyOxShelf {
+    if matches!(source, Source::LegacyOxShelf | Source::Wave2) {
         let (batches, _) = schema::additive_migrations();
         let applied = ledger(to, prefixes.to, "oxshelf_migrations").await?;
         if applied.len() != batches.len() || !batches.iter().all(|b| applied.iter().any(|a| a == b)) {
             mismatches.push("oxshelf_additive_upgrade");
         }
-        for &table in GRAPH_TABLES {
+        let missing = [REVISION_DOCS].into_iter().chain(
+            GRAPH_TABLES
+                .iter()
+                .copied()
+                .filter(|_| source == Source::LegacyOxShelf),
+        );
+        for table in missing {
             let quoted = prefixes.to.quoted_table(to.kind(), table);
             if to
                 .fetch_optional(sql(format!("SELECT 1 FROM {quoted} LIMIT 1")))
@@ -844,6 +894,14 @@ async fn verify(
             {
                 mismatches.push(table);
             }
+        }
+    }
+    if source == Source::Wave2 {
+        let table = prefixes.to.quoted_table(to.kind(), "oxshelf_page_extensions");
+        if to.fetch_optional(sql(format!(
+            "SELECT 1 FROM {table} WHERE doc IS NOT NULL OR doc_schema_version IS NOT NULL OR doc_source_hash IS NOT NULL LIMIT 1"
+        ))).await?.is_some() {
+            mismatches.push("oxshelf_page_extensions");
         }
     }
     let raw_additions = if source != Source::BookStack {

@@ -1316,12 +1316,12 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace, target_kind: DbKind) -> Resu
     let roles = f.table("role_permissions");
     f.run(format!("DELETE FROM {permission_role} WHERE permission_id IN (SELECT id FROM {roles} WHERE name='access-mcp')")).await?;
     let bookstack_batches = f.count("migrations").await?;
-    for table in GRAPH_TABLES {
+    for table in GRAPH_TABLES.into_iter().chain(["oxshelf_revision_docs"]) {
         f.run(format!("DROP TABLE {}", f.table(table))).await?;
     }
     let ledger = f.table("oxshelf_migrations");
     f.run(format!(
-        "DELETE FROM {ledger} WHERE migration IN ('{GRAPH_BATCH}','{AUDIT_BATCH}')"
+        "DELETE FROM {ledger} WHERE migration IN ('{GRAPH_BATCH}','{AUDIT_BATCH}','2026_12_10_000003_add_block_editor_docs')"
     ))
     .await?;
     let legacy_target = Namespace::create(target_kind).await?;

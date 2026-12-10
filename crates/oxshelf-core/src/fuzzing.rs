@@ -704,3 +704,77 @@ fn is_valid_svg_passive_paint(value: &str) -> bool {
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
 }
+
+/// Exercises validation and all projections for an arbitrary ProseMirror input.
+///
+/// ```
+/// oxshelf_core::fuzzing::doc_validate_render(br#"{"type":"doc"}"#);
+/// ```
+pub fn doc_validate_render(data: &[u8]) {
+    if let Ok(doc) = crate::doc::parse_and_validate(data) {
+        let _ = crate::doc::render_plain_text(&doc);
+        let _ = crate::doc::render_markdown(&doc);
+        if let Ok(html) = crate::doc::render_html(&doc) {
+            assert_safe_doc_html(&html);
+            assert_eq!(crate::doc::render_html(&doc).ok().as_deref(), Some(html.as_str()));
+        }
+    }
+}
+
+/// Exercises conversions from arbitrary UTF-8 legacy content and verifies
+/// that repeated editor round trips cannot introduce executable markup.
+///
+/// ```
+/// oxshelf_core::fuzzing::doc_roundtrip(b"# Notes");
+/// ```
+pub fn doc_roundtrip(data: &[u8]) {
+    let Ok(input) = std::str::from_utf8(data) else {
+        return;
+    };
+    for result in [crate::doc::from_html(input), crate::doc::from_markdown(input)] {
+        assert_eq!(result.lossless, result.warnings.is_empty());
+        assert!(crate::doc::validate(result.doc.as_json()).is_ok());
+        if let Ok(html) = crate::doc::render_html(&result.doc) {
+            assert_safe_doc_html(&html);
+            let second = crate::doc::from_html(&html);
+            assert!(crate::doc::validate(second.doc.as_json()).is_ok());
+            if let Ok(second_html) = crate::doc::render_html(&second.doc) {
+                assert_safe_doc_html(&second_html);
+            }
+        }
+    }
+}
+
+fn assert_safe_doc_html(html: &str) {
+    assert!(html.len() <= 4 * 1024 * 1024);
+    let dom = dom_query::Document::fragment(html);
+    assert!(
+        dom.select("script,iframe,object,embed,form,svg,math,style,base,meta,link")
+            .nodes()
+            .is_empty()
+    );
+    for node in dom.select("*").nodes() {
+        for attr in node.attrs() {
+            let name: &str = attr.name.local.as_ref();
+            assert!(!name.starts_with("on"));
+            assert!(!matches!(
+                name,
+                "style" | "srcdoc" | "srcset" | "action" | "formaction"
+            ));
+            if matches!(name, "href" | "src") {
+                let url = attr.value.trim().to_ascii_lowercase();
+                assert!(!url.starts_with("//"));
+                assert!(
+                    url.starts_with(['/', '#'])
+                        || ["https://", "http://", "mailto:"]
+                            .iter()
+                            .any(|prefix| url.starts_with(prefix))
+                );
+            }
+        }
+        if node.node_name().is_some_and(|n| n.as_ref() == "input") {
+            assert!(node.has_attr("disabled"));
+            assert!(node.attr("type").is_some_and(|t| t.as_ref() == "checkbox"));
+        }
+    }
+}

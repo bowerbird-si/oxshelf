@@ -742,6 +742,7 @@ impl<'a> TrashCan<'a> {
         let membership = prefix.quoted_table(db.kind(), "bookshelves_books");
 
         if key.kind == EntityType::Page {
+            // The page and revision foreign keys cascade to their v2 sidecars.
             for (table, field) in [
                 ("entity_page_data", "page_id"),
                 ("page_revisions", "page_id"),

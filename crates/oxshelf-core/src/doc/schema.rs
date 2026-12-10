@@ -1,0 +1,216 @@
+use serde_json::{Map, Value};
+
+/// A schema-v1 document that has passed structural and resource validation.
+///
+/// ```
+/// let doc = oxshelf_core::doc::parse_and_validate(br#"{"type":"doc"}"#)?;
+/// assert_eq!(doc.as_json()["type"], "doc");
+/// # Ok::<(), oxshelf_core::doc::DocValidationError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Doc {
+    pub(super) json: Value,
+    pub(super) root: Node,
+}
+
+impl PartialEq for Doc {
+    fn eq(&self, other: &Self) -> bool {
+        self.json == other.json
+    }
+}
+
+impl Eq for Doc {}
+
+impl Doc {
+    /// Borrows the validated ProseMirror representation.
+    ///
+    /// ```
+    /// let result = oxshelf_core::doc::from_html("<p>Hello</p>");
+    /// assert_eq!(result.doc.as_json()["type"], "doc");
+    /// ```
+    pub fn as_json(&self) -> &Value {
+        &self.json
+    }
+
+    pub(super) fn empty() -> Self {
+        Self {
+            json: serde_json::json!({"type": "doc"}),
+            root: Node {
+                kind: Kind::Doc,
+                attrs: Attributes::default(),
+                text: String::new(),
+                marks: vec![],
+                children: vec![],
+            },
+        }
+    }
+}
+
+macro_rules! names {
+    ($name:ident { $($variant:ident => $spelling:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum $name { $($variant),+ }
+
+        impl $name {
+            pub(super) fn parse(value: &str) -> Option<Self> {
+                match value { $($spelling => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+names!(Kind {
+    Doc => "doc", Paragraph => "paragraph", Heading => "heading", BulletList => "bulletList",
+    OrderedList => "orderedList", ListItem => "listItem", TaskList => "taskList", TaskItem => "taskItem",
+    Blockquote => "blockquote", CodeBlock => "codeBlock", HorizontalRule => "horizontalRule",
+    Table => "table", TableRow => "tableRow", TableHeader => "tableHeader", TableCell => "tableCell",
+    Image => "image", Callout => "callout", Details => "details", Drawing => "drawing",
+    IncludeTag => "includeTag", Wikilink => "wikilink", Mention => "mention", Mermaid => "mermaid",
+    Text => "text", HardBreak => "hardBreak",
+});
+names!(MarkKind {
+    Bold => "bold", Italic => "italic", Strike => "strike", Code => "code", Underline => "underline", Link => "link",
+});
+
+names!(CalloutKind {
+    Info => "info", Success => "success", Warning => "warning", Danger => "danger",
+});
+names!(DrawingKind { Excalidraw => "excalidraw", Drawio => "drawio" });
+names!(LinkTarget { Blank => "_blank", Same => "_self" });
+
+impl CalloutKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Danger => "danger",
+        }
+    }
+}
+
+impl DrawingKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Excalidraw => "excalidraw",
+            Self::Drawio => "drawio",
+        }
+    }
+}
+
+impl LinkTarget {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Blank => "_blank",
+            Self::Same => "_self",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct LinkAttributes {
+    pub(super) href: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) target: Option<LinkTarget>,
+}
+
+impl LinkAttributes {
+    pub(super) fn from_validated(attrs: &Map<String, Value>) -> Self {
+        Self {
+            href: string(attrs, "href"),
+            title: string(attrs, "title"),
+            target: attrs
+                .get("target")
+                .and_then(Value::as_str)
+                .and_then(LinkTarget::parse),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Mark {
+    pub(super) kind: MarkKind,
+    pub(super) link: Option<LinkAttributes>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Node {
+    pub(super) kind: Kind,
+    pub(super) attrs: Attributes,
+    pub(super) text: String,
+    pub(super) marks: Vec<Mark>,
+    pub(super) children: Vec<Node>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Attributes {
+    pub(super) id: Option<String>,
+    pub(super) language: Option<String>,
+    pub(super) src: Option<String>,
+    pub(super) alt: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) target: Option<String>,
+    pub(super) label: Option<String>,
+    pub(super) summary: Option<String>,
+    pub(super) code: Option<String>,
+    pub(super) callout: Option<CalloutKind>,
+    pub(super) drawing: Option<DrawingKind>,
+    pub(super) diagram_id: Option<String>,
+    pub(super) level: Option<u32>,
+    pub(super) start: Option<u32>,
+    pub(super) colspan: Option<u32>,
+    pub(super) rowspan: Option<u32>,
+    pub(super) user_id: Option<u32>,
+    pub(super) checked: bool,
+    pub(super) open: bool,
+}
+
+impl Attributes {
+    pub(super) fn from_validated(kind: Kind, attrs: &Map<String, Value>) -> Self {
+        let number = |key| {
+            attrs
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        let flag = |key| attrs.get(key).and_then(Value::as_bool).unwrap_or_default();
+        let kind_attr = attrs.get("kind").and_then(Value::as_str);
+        let callout = kind_attr
+            .filter(|_| kind == Kind::Callout)
+            .and_then(CalloutKind::parse);
+        let drawing = kind_attr
+            .filter(|_| kind == Kind::Drawing)
+            .and_then(DrawingKind::parse);
+        Self {
+            id: string(attrs, "id"),
+            language: string(attrs, "language"),
+            src: string(attrs, "src"),
+            alt: string(attrs, "alt"),
+            title: string(attrs, "title"),
+            target: string(attrs, "target"),
+            label: string(attrs, "label"),
+            summary: string(attrs, "summary"),
+            code: string(attrs, "code"),
+            callout,
+            drawing,
+            // Arbitrary scene JSON is retained only in the document source.
+            // Only a numeric legacy diagram ID reaches the reader projection.
+            diagram_id: attrs
+                .get("scene")
+                .and_then(Value::as_str)
+                .filter(|s| drawing == Some(DrawingKind::Drawio) && s.parse::<u64>().is_ok())
+                .map(str::to_owned),
+            level: number("level"),
+            start: number("start"),
+            colspan: number("colspan"),
+            rowspan: number("rowspan"),
+            user_id: number("userId"),
+            checked: flag("checked"),
+            open: flag("open"),
+        }
+    }
+}
+
+fn string(attrs: &Map<String, Value>, key: &str) -> Option<String> {
+    attrs.get(key).and_then(Value::as_str).map(str::to_owned)
+}

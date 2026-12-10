@@ -9,6 +9,7 @@ pub mod api_content;
 pub mod api_tokens;
 pub mod config;
 pub mod db;
+pub mod doc;
 pub mod jobs;
 pub mod knowledge_graph;
 pub mod listing;

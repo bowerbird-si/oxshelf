@@ -139,6 +139,11 @@ pub struct PageExtension {
     pub updated_at: OffsetDateTime,
 }
 
+// Keep metadata reads independent of document payloads and physical column
+// order, including for cached prepared statements on an upgraded namespace.
+const EXTENSION_METADATA: &str =
+    "page_id,parent_page_id,workflow_status,status_updated_at,status_updated_by,frontmatter,updated_at";
+
 impl crate::db::FromDbRow for PageExtension {
     fn from_row(row: &crate::db::DbRow) -> sqlx::Result<Self> {
         Ok(Self {
@@ -250,7 +255,9 @@ impl Repository {
         let table = self.table("oxshelf_page_extensions");
         let mut results = BTreeMap::new();
         for batch in pages.chunks(256) {
-            let mut query = QueryBuilder::new(format!("SELECT * FROM {table} WHERE page_id IN ("));
+            let mut query = QueryBuilder::new(format!(
+                "SELECT {EXTENSION_METADATA} FROM {table} WHERE page_id IN ("
+            ));
             let mut ids = query.separated(",");
             for &id in batch {
                 ids.push_bind(id);
@@ -434,7 +441,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) async fn ensure_page_extension(&self, db: &mut DbConn, page: u64) -> sqlx::Result<()> {
+    pub(crate) async fn ensure_page_extension(&self, db: &mut DbConn, page: u64) -> sqlx::Result<()> {
         let table = self.table("oxshelf_page_extensions");
         if self.page_extension_on(db, page).await?.is_none() {
             query(AssertSqlSafe(format!("INSERT INTO {table} (page_id) VALUES (?)")))
@@ -451,9 +458,11 @@ impl Repository {
         page: u64,
     ) -> sqlx::Result<Option<PageExtension>> {
         let table = self.table("oxshelf_page_extensions");
-        query_as(AssertSqlSafe(format!("SELECT * FROM {table} WHERE page_id=?")))
-            .bind(page)
-            .fetch_optional(db)
-            .await
+        query_as(AssertSqlSafe(format!(
+            "SELECT {EXTENSION_METADATA} FROM {table} WHERE page_id=?"
+        )))
+        .bind(page)
+        .fetch_optional(db)
+        .await
     }
 }

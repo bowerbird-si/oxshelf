@@ -1,0 +1,1 @@
+{"type": "doc", "content": [{"type": "heading", "attrs": {"id": "bkmrk-resume", "level": 2}, "content": [{"type": "text", "text": "Résumé 日本語"}]}, {"type": "paragraph", "content": [{"type": "includeTag", "attrs": {"target": "{{@123#section}}"}}, {"type": "wikilink", "attrs": {"target": "Book/Notes#Start", "label": "Read"}}]}]}

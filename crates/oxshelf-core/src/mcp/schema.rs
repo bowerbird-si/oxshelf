@@ -12,10 +12,20 @@ pub(crate) const KNOWLEDGE_GRAPH: &str = "2026_12_10_000001_create_knowledge_gra
 
 pub(crate) const STATUS_AUDIT: &str = "2026_12_10_000002_add_page_extension_status_audit";
 
+pub(crate) const BLOCK_DOCS: &str = "2026_12_10_000003_add_block_editor_docs";
+
 const STATUS_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("status_updated_at", "TIMESTAMP(6) NULL"),
     ("status_updated_by", "INT UNSIGNED NULL"),
 ];
+
+fn doc_columns(collation: &str) -> [(&'static str, String); 3] {
+    [
+        ("doc", "LONGTEXT NULL".into()),
+        ("doc_schema_version", "INT UNSIGNED NULL".into()),
+        ("doc_source_hash", format!("VARCHAR(64) COLLATE {collation} NULL")),
+    ]
+}
 
 pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
     (
@@ -27,6 +37,7 @@ pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
             TOKEN_SCOPES,
             KNOWLEDGE_GRAPH,
             STATUS_AUDIT,
+            BLOCK_DOCS,
         ],
         PERMISSION,
     )
@@ -113,9 +124,26 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             .execute(&mut *db)
             .await?;
     }
-    if !applied.iter().any(|name| name == STATUS_AUDIT) {
+    for (batch, columns) in [
+        (
+            STATUS_AUDIT,
+            STATUS_AUDIT_COLUMNS
+                .iter()
+                .map(|&(n, d)| (n, d.to_owned()))
+                .collect::<Vec<_>>(),
+        ),
+        (BLOCK_DOCS, doc_columns(collation).into()),
+    ] {
+        if applied.iter().any(|name| name == batch) {
+            continue;
+        }
+        if batch == BLOCK_DOCS {
+            sqlx::query(AssertSqlSafe(table_ddl(prefix, REVISION_DOC_DDL[0], collation)))
+                .execute(&mut *db)
+                .await?;
+        }
         let table = prefix.table("oxshelf_page_extensions");
-        for &(name, definition) in STATUS_AUDIT_COLUMNS {
+        for (name, definition) in columns {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM information_schema.columns
                  WHERE table_schema=DATABASE() AND table_name=? AND column_name=?)",
@@ -133,7 +161,7 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             }
         }
         sqlx::query(AssertSqlSafe(record.as_str()))
-            .bind(STATUS_AUDIT)
+            .bind(batch)
             .execute(&mut *db)
             .await?;
     }
@@ -168,6 +196,7 @@ pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<I
                 ATTRIBUTION_DDL,
                 GRANT_IDENTITIES_DDL,
                 KNOWLEDGE_GRAPH_DDL,
+                REVISION_DOC_DDL,
             ]
             .into_iter()
             .flatten()
@@ -176,9 +205,15 @@ pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<I
         .chain(std::iter::once(format!(
             "ALTER TABLE {tokens} ADD COLUMN scopes JSON NULL"
         )))
-        .chain(STATUS_AUDIT_COLUMNS.iter().map(move |(name, definition)| {
-            format!("ALTER TABLE {extensions} ADD COLUMN {name} {definition}")
-        }))
+        .chain(
+            STATUS_AUDIT_COLUMNS
+                .iter()
+                .map(|&(n, d)| (n, d.to_owned()))
+                .chain(doc_columns(kind.exact_collation()))
+                .map(move |(name, definition)| {
+                    format!("ALTER TABLE {extensions} ADD COLUMN {name} {definition}")
+                }),
+        )
 }
 
 fn ledger_ddl(prefix: &TablePrefix) -> String {
@@ -328,3 +363,14 @@ const KNOWLEDGE_GRAPH_DDL: &[&str] = &[
             REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
     )",
 ];
+
+const REVISION_DOC_DDL: &[&str] = &["`__P__oxshelf_revision_docs` (
+    revision_id INT UNSIGNED PRIMARY KEY,
+    doc LONGTEXT NOT NULL,
+    doc_schema_version INT UNSIGNED NOT NULL,
+    draft_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT `__P__oxshelf_revision_doc_fk` FOREIGN KEY (revision_id)
+        REFERENCES `__P__page_revisions` (id) ON DELETE CASCADE
+)"];

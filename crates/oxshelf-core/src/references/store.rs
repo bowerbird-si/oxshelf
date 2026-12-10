@@ -724,6 +724,7 @@ impl ReferenceUpdater {
             .bind(id)
             .execute(&mut *db)
             .await?;
+            crate::doc::storage::invalidate_page_doc(db, prefix, id).await?;
             crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {versions} (page_id,name,html,text,created_by,created_at,updated_at,slug,book_slug,type,markdown,summary,revision_number)
                  VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,?,'version',?,'System auto-update of internal links',?)"
@@ -733,7 +734,7 @@ impl ReferenceUpdater {
             if let Some(limit) = self.content.revision_limit {
                 crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {versions} WHERE id IN (SELECT id FROM
-                     (SELECT id FROM {versions} WHERE page_id=? ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?) excess)", db.kind().desc()
+                     (SELECT id FROM {versions} WHERE page_id=? AND type='version' ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?) excess)", db.kind().desc()
                 ))).bind(id).bind(limit).execute(&mut *db).await?;
             }
         } else {

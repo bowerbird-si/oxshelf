@@ -14,6 +14,8 @@ use crate::{
 };
 use sqlx::AssertSqlSafe;
 use time::OffsetDateTime;
+#[path = "doc/storage.rs"]
+pub(crate) mod block_doc;
 
 /// Inputs to a page edit. Omitted fields keep their current values.
 ///
@@ -537,6 +539,10 @@ impl Repository {
         self.apply_page_input(actor, &mut page, input)?;
         let saved = if page.draft {
             self.write_page(&mut tx, actor, &page).await?;
+            if input.html.is_some() || input.markdown.is_some() {
+                block_doc::invalidate_page_doc(&mut tx, &self.prefix, page_id).await?;
+                self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
+            }
             let draft = self.page_on(&mut tx, page_id).await?;
             self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
                 .await?;
@@ -574,6 +580,11 @@ impl Repository {
                 self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
                     .await?
             };
+            let docs = self.table("oxshelf_revision_docs");
+            crate::db::query(AssertSqlSafe(format!("DELETE FROM {docs} WHERE revision_id=?")))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             SavedDraft::Update(self.revision_on(&mut tx, page_id, id, "update_draft").await?)
         };
         tx.commit().await?;
@@ -661,6 +672,8 @@ impl Repository {
         page.draft = false;
         page.revision_count = 1;
         self.write_page(db, actor, &page).await?;
+        block_doc::invalidate_page_doc(db, &self.prefix, page_id).await?;
+        self.clear_update_draft(db, actor.id(), page_id).await?;
         JointPermissionBuilder(self)
             .rebuild(db, Some(key(page_id)), None)
             .await?;
@@ -745,7 +758,9 @@ impl Repository {
             editor,
             ..input.clone()
         };
-        let (page, activity) = self.update_version(&mut tx, actor, page, &input, false).await?;
+        let (page, activity) = self
+            .update_version(&mut tx, actor, page, &input, false, None)
+            .await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
@@ -766,6 +781,7 @@ impl Repository {
         mut page: Page,
         input: &PageInput<'_>,
         restore: bool,
+        restore_doc: Option<&crate::doc::Doc>,
     ) -> DomainResult<(Page, ActivityEvent)> {
         if page.draft && restore {
             return Err(DomainError::Invalid("page is not published"));
@@ -776,7 +792,13 @@ impl Repository {
         if let Some(name) = input.name {
             self.rename(db, &mut page.entity, name).await?;
         }
-        self.apply_page_input(actor, &mut page, input)?;
+        if let Some(doc) = restore_doc {
+            page.html = input.html.unwrap_or_default().into();
+            page.markdown = input.markdown.unwrap_or_default().into();
+            page.text = crate::doc::render_plain_text(doc);
+        } else {
+            self.apply_page_input(actor, &mut page, input)?;
+        }
         let changed = restore
             || !summary.is_empty()
             || old.0 != page.entity.name
@@ -788,9 +810,27 @@ impl Repository {
             .ok_or(DomainError::Invalid("revision limit exceeded"))?;
         self.write_page(db, actor, &page).await?;
         self.clear_update_draft(db, actor.id(), id).await?;
-        if changed {
-            self.insert_revision(db, actor.id(), &page, "version", Some(summary))
+        let content_written = restore || input.html.is_some() || input.markdown.is_some();
+        let mut invalidated = false;
+        let retained_doc;
+        let revision_doc = if let Some(doc) = restore_doc {
+            self.write_canonical_doc(db, &page, doc).await?;
+            Some(doc)
+        } else if content_written {
+            invalidated = block_doc::invalidate_page_doc(db, &self.prefix, id).await?;
+            None
+        } else {
+            retained_doc = self.canonical_doc_on(db, &page).await?;
+            retained_doc.as_ref()
+        };
+        if changed || invalidated {
+            let revision = self
+                .insert_revision_row(db, actor.id(), &page, "version", Some(summary))
                 .await?;
+            if let Some(doc) = revision_doc {
+                self.write_revision_doc(db, revision, doc, 0).await?;
+            }
+            self.prune_revisions(db, id).await?;
         }
         let event = if restore { "page_restore" } else { "page_update" };
         let activity = self.record_activity(db, actor.id(), event, key(id), "").await?;
@@ -904,6 +944,21 @@ impl Repository {
         kind: &'static str,
         summary: Option<&str>,
     ) -> DomainResult<u32> {
+        let id = self.insert_revision_row(db, actor, page, kind, summary).await?;
+        if kind == "version" {
+            self.prune_revisions(db, page.entity.key.id).await?;
+        }
+        Ok(id)
+    }
+
+    async fn insert_revision_row(
+        &self,
+        db: &mut DbConn,
+        actor: u32,
+        page: &Page,
+        kind: &'static str,
+        summary: Option<&str>,
+    ) -> DomainResult<u32> {
         let table = self.table("page_revisions");
         let book = self
             .book_slug(db, page.entity.book_id)
@@ -920,9 +975,6 @@ impl Repository {
             .bind(kind).bind(&page.markdown).bind(summary).bind(number).insert_id(&mut *db).await?;
         self.insert_mcp_attribution(db, crate::mcp::attribution::Target::Revision, id)
             .await?;
-        if kind == "version" {
-            self.prune_revisions(db, page.entity.key.id).await?;
-        }
         u32::try_from(id).map_err(|_| DomainError::Invalid("revision ID exceeds storage range"))
     }
 
@@ -951,7 +1003,7 @@ impl Repository {
         };
         let table = self.table("page_revisions");
         let excess: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
-            "SELECT id FROM {table} WHERE page_id=? ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?",
+            "SELECT id FROM {table} WHERE page_id=? AND type='version' ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?",
             self.kind().desc()
         )))
         .bind(page)
@@ -1150,7 +1202,10 @@ impl Repository {
             ..Default::default()
         };
         let previous = current.entity.clone();
-        let (mut out, restored) = self.update_version(&mut tx, actor, current, &input, true).await?;
+        let doc = self.restorable_doc(&mut tx, &old).await?;
+        let (mut out, restored) = self
+            .update_version(&mut tx, actor, current, &input, true, doc.as_ref())
+            .await?;
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(&mut tx, out.entity.book_id, &[out.entity.key])
             .await?;
@@ -1254,9 +1309,9 @@ impl Repository {
         Ok(())
     }
 
-    async fn clear_update_draft(&self, db: &mut DbConn, actor: u32, page: u64) -> sqlx::Result<()> {
+    async fn clear_update_draft(&self, db: &mut DbConn, actor: u32, page: u64) -> sqlx::Result<bool> {
         let table = self.table("page_revisions");
-        crate::db::query(AssertSqlSafe(format!(
+        let removed = crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE page_id=? AND created_by=? AND type=?"
         )))
         .bind(page)
@@ -1264,7 +1319,7 @@ impl Repository {
         .bind("update_draft")
         .execute(&mut *db)
         .await?;
-        Ok(())
+        Ok(removed.rows_affected() != 0)
     }
 }
 

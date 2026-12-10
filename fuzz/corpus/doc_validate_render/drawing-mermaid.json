@@ -1,0 +1,1 @@
+{"type": "doc", "content": [{"type": "drawing", "attrs": {"kind": "drawio", "scene": {"version": 1}, "src": "/uploads/gallery.png", "alt": "drawing"}}, {"type": "mermaid", "attrs": {"code": "graph TD\nA-->B"}}]}

@@ -186,3 +186,20 @@ CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_state_idx" ON "__PREFIX__
 -- batch
 ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN status_updated_at TEXT;
 ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN status_updated_by INTEGER;
+
+-- batch
+ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN doc TEXT;
+ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN doc_schema_version INTEGER;
+ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN doc_source_hash TEXT COLLATE BINARY;
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_revision_docs" (
+    revision_id INTEGER NOT NULL,
+    doc TEXT NOT NULL,
+    doc_schema_version INTEGER NOT NULL,
+    draft_generation INTEGER NOT NULL DEFAULT 0 CHECK (draft_generation >= 0),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (revision_id),
+    CONSTRAINT "__PREFIX__oxshelf_revision_doc_fk" FOREIGN KEY (revision_id)
+        REFERENCES "__PREFIX__page_revisions" (id) ON DELETE CASCADE
+) STRICT;

@@ -201,7 +201,7 @@ impl ContentOptions {
 // attributes in inert namespaces. Transport just the two BookStack data fields
 // through the sanitizer. Restore fixed disabled controls and serialized DOM
 // attributes, never raw user markup.
-fn purify_wiki(input: &str) -> DomainResult<String> {
+pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     // Match the purifier's input bound before parsing the transport DOM.
     if input.len() > 1024 * 1024 {
         return Ok(wiki_purifier()?.clean(input, None)?);
@@ -270,14 +270,15 @@ fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_r
         let policy = DirectiveMap::from_iter([
             ("HTML.Doctype".into(), json!("HTML 4.01 Transitional")),
             ("HTML.Allowed".into(), json!(concat!(
-                "a[href|title|rel],abbr[title],b,blockquote[cite],br,caption,code[class],col[span],colgroup[span],",
-                "dd,del[class],details[open],div[class|id|style|data-oxshelf-diagram],dl,dt,em,figcaption,figure[class],",
+                "a[href|title|rel|target],abbr[title],b,blockquote[cite|id],br,caption,code[class],col[span],colgroup[span],",
+                "dd,del[class],details[open|id],div[class|id|style|data-oxshelf-diagram],dl,dt,em,figcaption,figure[class],",
                 "h1[id],h2[id],h3[id],h4[id],h5[id],h6[id],hr,i,img[src|alt|width|height|title],ins[class],kbd,",
                 "li[value|class],mark,ol[start|reversed|id],p[id|style|class],pre[class|id],q[cite],s,samp,small,",
                 "span[class|style|id|data-oxshelf-checkbox],strong,sub,summary,sup,table[class|style|id],tbody,td[colspan|rowspan|style],",
-                "tfoot,th[colspan|rowspan|scope|style],thead,tr,u,ul[id],var"
+                "tfoot,th[colspan|rowspan|scope|style],thead,tr,u,ul[id|class],var"
             ))),
             ("Attr.EnableID".into(), json!(true)),
+            ("Attr.AllowedFrameTargets".into(), json!(["_blank", "_self"])),
             ("CSS.AllowedProperties".into(), json!(["color","background-color","font-weight","font-style","text-decoration","text-align","padding-left"])),
         ]);
         let config = PurifierConfig::from_settings(Some(&json!({

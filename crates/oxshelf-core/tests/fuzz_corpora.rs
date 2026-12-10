@@ -19,7 +19,7 @@ use oxshelf_core::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const EXPECTED_TARGETS: [&str; 12] = [
+const EXPECTED_TARGETS: [&str; 14] = [
     "mfa_legacy_envelope",
     "search_options",
     "page_includes",
@@ -32,6 +32,8 @@ const EXPECTED_TARGETS: [&str; 12] = [
     "url_mount_confinement",
     "svg_sanitizer",
     "wikilinks",
+    "doc_validate_render",
+    "doc_roundtrip",
 ];
 
 fn fuzz_root() -> PathBuf {
@@ -237,6 +239,22 @@ fn replay_wikilinks_corpus() -> TestResult {
                 assert!(link.raw_target().len() <= 512);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_doc_validate_render_corpus() -> TestResult {
+    for (_, data) in load_corpus("doc_validate_render")? {
+        fuzzing::doc_validate_render(&data);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_doc_roundtrip_corpus() -> TestResult {
+    for (_, data) in load_corpus("doc_roundtrip")? {
+        fuzzing::doc_roundtrip(&data);
     }
     Ok(())
 }

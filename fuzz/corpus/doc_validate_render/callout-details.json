@@ -1,0 +1,1 @@
+{"type": "doc", "content": [{"type": "details", "attrs": {"summary": "A & B", "open": true}, "content": [{"type": "callout", "attrs": {"kind": "warning"}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "<safe text>"}]}]}]}]}

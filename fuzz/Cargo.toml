@@ -101,3 +101,17 @@ path = "fuzz_targets/wikilinks.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "doc_validate_render"
+path = "fuzz_targets/doc_validate_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "doc_roundtrip"
+path = "fuzz_targets/doc_roundtrip.rs"
+test = false
+doc = false
+bench = false

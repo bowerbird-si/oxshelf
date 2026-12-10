@@ -182,8 +182,11 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
     {
         if !applied.contains(name) {
             let ddl = ddl.replace(MARKER, prefix.as_str());
-            if name == crate::mcp::schema::STATUS_AUDIT {
-                add_status_audit(tx, prefix, &ddl).await?;
+            if matches!(
+                name,
+                crate::mcp::schema::STATUS_AUDIT | crate::mcp::schema::BLOCK_DOCS
+            ) {
+                add_page_extension_columns(tx, prefix, &ddl).await?;
             } else {
                 tx.run_ddl(ddl).await?;
             }
@@ -196,7 +199,7 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
 
 // Native DDL is transactional, but the columns may already exist on
 // installations that received them in the original graph batch.
-async fn add_status_audit(tx: &mut DbTx, prefix: &TablePrefix, ddl: &str) -> sqlx::Result<()> {
+async fn add_page_extension_columns(tx: &mut DbTx, prefix: &TablePrefix, ddl: &str) -> sqlx::Result<()> {
     let table = format!("{}oxshelf_page_extensions", prefix.as_str());
     let catalog = if tx.kind() == DbKind::Postgres {
         "SELECT column_name::text FROM information_schema.columns
@@ -209,14 +212,14 @@ async fn add_status_audit(tx: &mut DbTx, prefix: &TablePrefix, ddl: &str) -> sql
         .iter()
         .map(|row| row.text(0))
         .collect::<sqlx::Result<BTreeSet<_>>>()?;
-    for statement in ddl.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let column = statement
-            .split_once(" ADD COLUMN ")
-            .and_then(|(_, def)| def.split_whitespace().next())
-            .ok_or_else(|| sqlx::Error::Protocol("invalid status audit DDL".into()))?;
-        if !existing.contains(column) {
-            tx.run_ddl(statement.to_owned()).await?;
+    for statement in ddl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((_, def)) = statement.split_once(" ADD COLUMN ")
+            && let Some(column) = def.split_whitespace().next()
+            && existing.contains(column)
+        {
+            continue;
         }
+        tx.run_ddl(statement.to_owned()).await?;
     }
     Ok(())
 }

@@ -1,0 +1,371 @@
+use std::fmt::{self, Write};
+
+use sha2::{Digest, Sha256};
+
+use super::schema::{CalloutKind, Doc, DrawingKind, Kind, LinkTarget, Mark, MarkKind, Node};
+use crate::{DomainError, DomainResult};
+
+pub(super) const MAX_HTML: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct Output(String);
+
+impl Write for Output {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if self.0.len() + text.len() > MAX_HTML {
+            return Err(fmt::Error);
+        }
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
+/// Renders deterministic semantic HTML, always through the wiki purifier.
+///
+/// Output is capped at 4 MiB. The wiki purifier can additionally reject input
+/// that exceeds its own resource limits.
+///
+/// ```
+/// use oxshelf_core::doc::{from_html, render_html};
+/// assert_eq!(render_html(&from_html("<p>Welcome</p>").doc)?, "<p>Welcome</p>");
+/// # Ok::<(), oxshelf_core::DomainError>(())
+/// ```
+pub fn render_html(doc: &Doc) -> DomainResult<String> {
+    let mut out = Output::default();
+    html(&mut out, &doc.root).map_err(|_| DomainError::Invalid("rendered HTML byte limit exceeded"))?;
+    let result = crate::entities::purify_wiki(&out.0).map_err(|err| match err {
+        DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit) => {
+            DomainError::Invalid("wiki purifier resource limit exceeded")
+        }
+        err => err,
+    })?;
+    if result.len() > MAX_HTML {
+        return Err(DomainError::Invalid("rendered HTML byte limit exceeded"));
+    }
+    Ok(result)
+}
+
+fn escaped(out: &mut Output, value: &str) -> fmt::Result {
+    let mut rest = value;
+    while let Some(i) = rest.find(['&', '<', '>', '"', '\'']) {
+        out.write_str(&rest[..i])?;
+        out.write_str(match rest.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => "&#39;",
+        })?;
+        rest = &rest[i + 1..];
+    }
+    out.write_str(rest)
+}
+
+fn attribute(out: &mut Output, key: &str, value: Option<&str>) -> fmt::Result {
+    if let Some(value) = value {
+        write!(out, " {key}=\"")?;
+        escaped(out, value)?;
+        out.write_char('"')?;
+    }
+    Ok(())
+}
+
+fn symbol(out: &mut Output, node: &Node, escape: bool) -> fmt::Result {
+    let put = if escape {
+        escaped
+    } else {
+        |out: &mut Output, text: &str| out.write_str(text)
+    };
+    let target = node.attrs.target.as_deref().unwrap_or_default();
+    if node.kind == Kind::IncludeTag {
+        return put(out, target);
+    }
+    out.write_str("[[")?;
+    put(out, target)?;
+    if let Some(label) = node.attrs.label.as_deref() {
+        out.write_char('|')?;
+        put(out, label)?;
+    }
+    out.write_str("]]")
+}
+
+fn tag(mark: &Mark) -> &'static str {
+    match mark.kind {
+        MarkKind::Bold => "strong",
+        MarkKind::Italic => "em",
+        MarkKind::Strike => "s",
+        MarkKind::Code => "code",
+        MarkKind::Underline => "u",
+        MarkKind::Link => "a",
+    }
+}
+
+fn html(out: &mut Output, node: &Node) -> fmt::Result {
+    use Kind::*;
+    let element = match node.kind {
+        Doc => return children(out, node),
+        Text => {
+            for mark in &node.marks {
+                write!(out, "<{}", tag(mark))?;
+                if let Some(link) = &mark.link {
+                    attribute(out, "href", link.href.as_deref())?;
+                    attribute(out, "title", link.title.as_deref())?;
+                    attribute(out, "target", link.target.map(LinkTarget::as_str))?;
+                    if link.target == Some(LinkTarget::Blank) {
+                        out.write_str(" rel=\"noopener noreferrer\"")?;
+                    }
+                }
+                out.write_char('>')?;
+            }
+            escaped(out, &node.text)?;
+            for mark in node.marks.iter().rev() {
+                write!(out, "</{}>", tag(mark))?;
+            }
+            return Ok(());
+        }
+        HardBreak => return out.write_str("<br>"),
+        HorizontalRule => return out.write_str("<hr>"),
+        IncludeTag | Wikilink => return symbol(out, node, true),
+        Mention => {
+            write!(
+                out,
+                "<span class=\"ox-mention ox-user-{}\">",
+                node.attrs.user_id.unwrap_or_default()
+            )?;
+            escaped(out, node.attrs.label.as_deref().unwrap_or_default())?;
+            return out.write_str("</span>");
+        }
+        Image => return image(out, node),
+        Drawing => {
+            write!(
+                out,
+                "<div class=\"ox-drawing {}\"",
+                node.attrs.drawing.map(DrawingKind::as_str).unwrap_or("drawio")
+            )?;
+            attribute(out, "id", node.attrs.id.as_deref())?;
+            attribute(out, "drawio-diagram", node.attrs.diagram_id.as_deref())?;
+            out.write_char('>')?;
+            if node.attrs.src.as_deref().is_some() {
+                image(out, node)?;
+            } else {
+                escaped(out, node.attrs.alt.as_deref().unwrap_or_default())?;
+            }
+            return out.write_str("</div>");
+        }
+        Mermaid => {
+            out.write_str("<pre class=\"ox-mermaid\"><code>")?;
+            escaped(out, node.attrs.code.as_deref().unwrap_or_default())?;
+            return out.write_str("</code></pre>");
+        }
+        Heading => match node.attrs.level.unwrap_or(1) {
+            1 => "h1",
+            2 => "h2",
+            3 => "h3",
+            4 => "h4",
+            5 => "h5",
+            _ => "h6",
+        },
+        Paragraph => "p",
+        BulletList | TaskList => "ul",
+        OrderedList => "ol",
+        ListItem | TaskItem => "li",
+        Blockquote => "blockquote",
+        CodeBlock => "pre",
+        Table => "table",
+        TableRow => "tr",
+        TableHeader => "th",
+        TableCell => "td",
+        Callout => "div",
+        Details => "details",
+    };
+    write!(out, "<{element}")?;
+    attribute(out, "id", node.attrs.id.as_deref())?;
+    match node.kind {
+        Callout => write!(
+            out,
+            " class=\"callout {}\"",
+            node.attrs.callout.map(CalloutKind::as_str).unwrap_or("info")
+        )?,
+        Details if node.attrs.open => out.write_str(" open")?,
+        TaskList => out.write_str(" class=\"task-list\"")?,
+        TaskItem => out.write_str(" class=\"task-list-item\"")?,
+        OrderedList => {
+            if let Some(start) = node.attrs.start {
+                write!(out, " start=\"{start}\"")?;
+            }
+        }
+        TableCell | TableHeader => {
+            for (key, value) in [("colspan", node.attrs.colspan), ("rowspan", node.attrs.rowspan)] {
+                if let Some(value) = value {
+                    write!(out, " {key}=\"{value}\"")?;
+                }
+            }
+        }
+        _ => {}
+    }
+    out.write_char('>')?;
+    match node.kind {
+        CodeBlock => {
+            out.write_str("<code")?;
+            if let Some(lang) = node.attrs.language.as_deref() {
+                write!(out, " class=\"language-{lang}\"")?;
+            }
+            out.write_char('>')?;
+        }
+        Table => out.write_str("<tbody>")?,
+        Details => {
+            out.write_str("<summary>")?;
+            escaped(out, node.attrs.summary.as_deref().unwrap_or_default())?;
+            out.write_str("</summary>")?;
+        }
+        TaskItem => out.write_str(if node.attrs.checked {
+            "<input type=\"checkbox\" checked disabled>"
+        } else {
+            "<input type=\"checkbox\" disabled>"
+        })?,
+        _ => {}
+    }
+    children(out, node)?;
+    match node.kind {
+        CodeBlock => out.write_str("</code>")?,
+        Table => out.write_str("</tbody>")?,
+        _ => {}
+    }
+    write!(out, "</{element}>")
+}
+
+fn children(out: &mut Output, node: &Node) -> fmt::Result {
+    for child in &node.children {
+        html(out, child)?;
+    }
+    Ok(())
+}
+
+fn image(out: &mut Output, node: &Node) -> fmt::Result {
+    out.write_str("<img")?;
+    attribute(out, "src", node.attrs.src.as_deref())?;
+    attribute(out, "alt", node.attrs.alt.as_deref())?;
+    attribute(out, "title", node.attrs.title.as_deref())?;
+    out.write_char('>')
+}
+
+/// Renders derived Markdown, using semantic HTML for constructs without a
+/// faithful Markdown spelling. Include tags and wikilinks stay symbolic.
+///
+/// ```
+/// use oxshelf_core::doc::{from_html, render_markdown};
+/// assert_eq!(render_markdown(&from_html("<p>{{@123#section}}</p>").doc), "{{@123#section}}");
+/// ```
+pub fn render_markdown(doc: &Doc) -> String {
+    let mut out = Output::default();
+    for child in &doc.root.children {
+        let checkpoint = out.0.len();
+        let result = if checkpoint > 0 {
+            out.write_str("\n\n")
+        } else {
+            Ok(())
+        }
+        .and_then(|()| markdown_block(&mut out, child));
+        if result.is_err() {
+            // A document whose Markdown projection cannot fit is not publishable.
+            // Returning an empty projection avoids persisting truncated markup.
+            return String::new();
+        }
+    }
+    out.0
+}
+
+fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
+    use Kind::*;
+    match node.kind {
+        Paragraph | Heading
+            if node.attrs.id.as_deref().is_none()
+                && !node.children.is_empty()
+                && node.children.iter().all(|n| {
+                    n.kind != Text
+                        || (!n.text.starts_with(char::is_whitespace) && !n.text.contains(['\n', '\r']))
+                }) =>
+        {
+            if node.kind == Heading {
+                for _ in 0..node.attrs.level.unwrap_or(1) {
+                    out.write_char('#')?;
+                }
+                out.write_char(' ')?;
+            }
+            for child in &node.children {
+                match child.kind {
+                    Text if child.marks.is_empty() => {
+                        for c in child.text.chars() {
+                            if c.is_ascii_punctuation() && !matches!(c, '&' | '<' | '>') {
+                                out.write_char('\\')?;
+                            }
+                            match c {
+                                '&' => out.write_str("&amp;")?,
+                                '<' => out.write_str("&lt;")?,
+                                '>' => out.write_str("&gt;")?,
+                                _ => out.write_char(c)?,
+                            }
+                        }
+                    }
+                    IncludeTag | Wikilink => symbol(out, child, false)?,
+                    HardBreak => out.write_str("  \n")?,
+                    _ => html(out, child)?,
+                }
+            }
+            Ok(())
+        }
+        HorizontalRule => out.write_str("---"),
+        _ => html(out, node),
+    }
+}
+
+/// Extracts readable text without rendering or expanding includes.
+///
+/// ```
+/// use oxshelf_core::doc::{from_html, render_plain_text};
+/// assert_eq!(render_plain_text(&from_html("<p>Hello {{@123#section}}</p>").doc), "Hello {{@123#section}}");
+/// ```
+pub fn render_plain_text(doc: &Doc) -> String {
+    fn plain(out: &mut Output, node: &Node) -> fmt::Result {
+        use Kind::*;
+        match node.kind {
+            Text => return out.write_str(&node.text),
+            HardBreak => return out.write_char('\n'),
+            IncludeTag | Wikilink => return symbol(out, node, false),
+            Mention => return out.write_str(node.attrs.label.as_deref().unwrap_or_default()),
+            Image | Drawing => return out.write_str(node.attrs.alt.as_deref().unwrap_or_default()),
+            Mermaid => return out.write_str(node.attrs.code.as_deref().unwrap_or_default()),
+            Details => {
+                out.write_str(node.attrs.summary.as_deref().unwrap_or_default())?;
+                out.write_char('\n')?;
+            }
+            _ => {}
+        }
+        for (i, child) in node.children.iter().enumerate() {
+            if i > 0 && !matches!(node.kind, Paragraph | Heading | CodeBlock) {
+                out.write_char(if node.kind == TableRow { '\t' } else { '\n' })?;
+            }
+            plain(out, child)?;
+        }
+        Ok(())
+    }
+    let mut out = Output::default();
+    // Text and attribute bytes already fit into the validated JSON byte budget.
+    let _ = plain(&mut out, &doc.root);
+    out.0
+}
+
+/// SHA-256 of the length-delimited HTML and Markdown pair, in lowercase hex.
+///
+/// ```
+/// use oxshelf_core::doc::source_hash;
+/// assert_ne!(source_hash("ab", "c"), source_hash("a", "bc"));
+/// ```
+pub fn source_hash(html: &str, markdown: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update((html.len() as u64).to_be_bytes());
+    digest.update(html.as_bytes());
+    digest.update((markdown.len() as u64).to_be_bytes());
+    digest.update(markdown.as_bytes());
+    hex::encode(digest.finalize())
+}
