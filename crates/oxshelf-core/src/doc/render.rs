@@ -32,7 +32,7 @@ impl Write for Output {
 /// ```
 pub fn render_html(doc: &Doc) -> DomainResult<String> {
     let mut out = Output::default();
-    html(&mut out, &doc.root, false, false)
+    html(&mut out, &doc.root, false, false, false)
         .map_err(|_| DomainError::Invalid("rendered HTML byte limit exceeded"))?;
     let result = crate::entities::purify_wiki(&out.0).map_err(|err| match err {
         DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit) => {
@@ -60,6 +60,23 @@ fn escaped(out: &mut Output, value: &str) -> fmt::Result {
         rest = &rest[i + 1..];
     }
     out.write_str(rest)
+}
+
+/// Escapes literal prose text in HTML while splitting any `{{@` sequence across
+/// a neutral `<span>` so `PageIncludeParser` never expands escaped include text.
+fn escaped_html_prose(out: &mut Output, value: &str, split_trailing_brace: bool) -> fmt::Result {
+    let mut rest = value;
+    while let Some(i) = rest.find("{{@") {
+        escaped(out, &rest[..i])?;
+        out.write_str("<span>{</span>{@")?;
+        rest = &rest[i + 3..];
+    }
+    if split_trailing_brace && let Some(prefix) = rest.strip_suffix('{') {
+        escaped(out, prefix)?;
+        out.write_str("<span>{</span>")
+    } else {
+        escaped(out, rest)
+    }
 }
 
 fn escaped_markdown_html(out: &mut Output, value: &str) -> fmt::Result {
@@ -120,7 +137,13 @@ fn tag(mark: &Mark) -> &'static str {
     }
 }
 
-fn html(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> fmt::Result {
+fn html(
+    out: &mut Output,
+    node: &Node,
+    escape_symbols: bool,
+    in_code: bool,
+    split_trailing_brace: bool,
+) -> fmt::Result {
     use Kind::*;
     let element = match node.kind {
         Doc => return children(out, node, escape_symbols, in_code),
@@ -140,6 +163,8 @@ fn html(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> f
             let has_code = in_code || node.marks.iter().any(|mark| mark.kind == MarkKind::Code);
             if escape_symbols && !has_code {
                 escaped_markdown_html(out, &node.text)?;
+            } else if !has_code {
+                escaped_html_prose(out, &node.text, split_trailing_brace)?;
             } else {
                 escaped(out, &node.text)?;
             }
@@ -275,8 +300,19 @@ fn html(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> f
 }
 
 fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> fmt::Result {
-    for child in &node.children {
-        html(out, child, escape_symbols, in_code)?;
+    for (idx, child) in node.children.iter().enumerate() {
+        let split_trailing_brace = !escape_symbols
+            && !in_code
+            && child.kind == Kind::Text
+            && child.marks.is_empty()
+            && child.text.ends_with('{')
+            && node.children.get(idx + 1).is_some_and(|next| {
+                next.kind == Kind::Text
+                    && next.marks.is_empty()
+                    && (next.text.starts_with("{@")
+                        || (child.text.ends_with("{{") && next.text.starts_with('@')))
+            });
+        html(out, child, escape_symbols, in_code, split_trailing_brace)?;
     }
     Ok(())
 }
@@ -292,11 +328,14 @@ fn image(out: &mut Output, node: &Node) -> fmt::Result {
 /// Renders derived Markdown, using semantic HTML for constructs without a
 /// faithful Markdown spelling. Include tags and wikilinks stay symbolic.
 ///
+/// Output is capped at 4 MiB.
+///
 /// ```
 /// use oxshelf_core::doc::{from_html, render_markdown};
-/// assert_eq!(render_markdown(&from_html("<p>{{@123#section}}</p>").doc), "{{@123#section}}");
+/// assert_eq!(render_markdown(&from_html("<p>{{@123#section}}</p>").doc)?, "{{@123#section}}");
+/// # Ok::<(), oxshelf_core::DomainError>(())
 /// ```
-pub fn render_markdown(doc: &Doc) -> String {
+pub fn render_markdown(doc: &Doc) -> DomainResult<String> {
     let mut out = Output::default();
     for child in &doc.root.children {
         let checkpoint = out.0.len();
@@ -307,12 +346,10 @@ pub fn render_markdown(doc: &Doc) -> String {
         }
         .and_then(|()| markdown_block(&mut out, child));
         if result.is_err() {
-            // A document whose Markdown projection cannot fit is not publishable.
-            // Returning an empty projection avoids persisting truncated markup.
-            return String::new();
+            return Err(DomainError::Invalid("rendered Markdown byte limit exceeded"));
         }
     }
-    out.0
+    Ok(out.0)
 }
 
 fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
@@ -349,13 +386,13 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
                     }
                     IncludeTag | Wikilink => symbol(out, child, false)?,
                     HardBreak => out.write_str("  \n")?,
-                    _ => html(out, child, true, false)?,
+                    _ => html(out, child, true, false, false)?,
                 }
             }
             Ok(())
         }
         HorizontalRule => out.write_str("---"),
-        _ => html(out, node, true, false),
+        _ => html(out, node, true, false, false),
     }
 }
 

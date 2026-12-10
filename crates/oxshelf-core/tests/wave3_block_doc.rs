@@ -146,7 +146,7 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     );
     for projection in [
         html,
-        render_markdown(&lexical.doc),
+        render_markdown(&lexical.doc)?,
         render_plain_text(&lexical.doc),
     ] {
         assert!(
@@ -219,7 +219,7 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     );
     let escaped_doc = from_markdown(escaped_md);
     assert!(escaped_doc.lossless, "{:?}", escaped_doc.warnings);
-    let rendered_md = render_markdown(&escaped_doc.doc);
+    let rendered_md = render_markdown(&escaped_doc.doc)?;
     let parsed_targets: Vec<String> = oxshelf_core::knowledge_graph::parse_wikilinks(&rendered_md)
         .into_iter()
         .map(|link| link.raw_target().to_owned())
@@ -230,14 +230,82 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "{}",
         escaped_doc.doc.as_json()
     );
-    let escaped_html = from_html("<p>\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and [[Real]]</p>");
+    let escaped_rendered_html = render_html(&escaped_doc.doc)?;
+    let (expanded_md, needed_md) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        &escaped_rendered_html,
+        1,
+        &std::collections::HashMap::from([(123, Some("<p>SECRET INCLUDE</p>".into()))]),
+        65536,
+    )?;
+    assert!(
+        needed_md.is_empty() && !expanded_md.contains("SECRET INCLUDE"),
+        "{expanded_md}"
+    );
+    let unescaped_include = from_markdown("{{@123#section}}");
+    let unescaped_html = render_html(&unescaped_include.doc)?;
+    let (_, needed_active) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        &unescaped_html,
+        1,
+        &std::collections::HashMap::new(),
+        65536,
+    )?;
+    assert_eq!(needed_active, vec![123]);
+
+    let escaped_html = from_html(
+        "<p>\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and \\{{@123#section}} and [[Real]]</p>",
+    );
     assert!(escaped_html.lossless, "{:?}", escaped_html.warnings);
+    assert!(
+        !escaped_html.doc.as_json().to_string().contains("\"includeTag\""),
+        "{}",
+        escaped_html.doc.as_json()
+    );
     let html_targets: Vec<String> =
-        oxshelf_core::knowledge_graph::parse_wikilinks(&render_markdown(&escaped_html.doc))
+        oxshelf_core::knowledge_graph::parse_wikilinks(&render_markdown(&escaped_html.doc)?)
             .into_iter()
             .map(|link| link.raw_target().to_owned())
             .collect();
     assert_eq!(html_targets, vec!["Real"]);
+    let escaped_html_out = render_html(&escaped_html.doc)?;
+    let (expanded_html, needed_html) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        &escaped_html_out,
+        1,
+        &std::collections::HashMap::from([(123, Some("<p>SECRET INCLUDE</p>".into()))]),
+        65536,
+    )?;
+    assert!(
+        needed_html.is_empty() && !expanded_html.contains("SECRET INCLUDE"),
+        "{expanded_html}"
+    );
+
+    // Adversarial inputs with thousands of colliding internal escape tags must
+    // still select a fresh escape tag in linear time without forging escapes.
+    let mut colliding = String::new();
+    for k in 1..=2000 {
+        colliding.push_str(&format!("ox-md-esc-{k}z "));
+    }
+    colliding.push_str("\\[[Guide]]");
+    let colliding_doc = from_markdown(&colliding);
+    assert!(colliding_doc.lossless, "{:?}", colliding_doc.warnings);
+    assert!(oxshelf_core::knowledge_graph::parse_wikilinks(&render_markdown(&colliding_doc.doc)?).is_empty());
+
+    // A valid document whose HTML-fallback Markdown expands past 4 MiB must
+    // return an error instead of silently persisting an empty Markdown string.
+    let chunk = "[".repeat(100_000);
+    let bold_paras: Vec<serde_json::Value> = (0..10)
+        .map(|_| {
+            json!({
+                "type": "paragraph",
+                "content": [{"type": "text", "text": chunk, "marks": [{"type": "bold"}]}]
+            })
+        })
+        .collect();
+    let big_doc = validate(&root(bold_paras))?;
+    assert!(render_html(&big_doc).is_ok());
+    assert!(matches!(
+        render_markdown(&big_doc),
+        Err(DomainError::Invalid(msg)) if msg.contains("Markdown")
+    ));
 
     // Mixed bullet and task lists must report a conversion warning instead of
     // silently adding checkboxes to ordinary bullets.
@@ -1350,9 +1418,26 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
             assert_eq!(reopened3.title, "Private Legacy Title v3");
             assert_eq!(reopened3.doc.as_json(), &block2);
             assert!(!reopened3.lossless && !reopened3.conversion_warnings.is_empty());
+            // A subsequent body-only legacy save (name omitted) must preserve
+            // the existing private draft title rather than reverting to the
+            // published page title.
+            repo.save_draft(
+                actor,
+                id,
+                &PageInput {
+                    html: Some("<p style=\"color:red\">Body-only legacy update</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let reopened4 = repo.load_page_doc_for_edit(actor, id).await?;
+            assert!(reopened4.draft_generation > reopened3.draft_generation);
+            assert_eq!(reopened4.title, "Private Legacy Title v3");
+            assert_eq!(reopened4.doc.as_json(), &root(vec![p("Body-only legacy update")]));
+            assert!(!reopened4.lossless && !reopened4.conversion_warnings.is_empty());
             let mut publish_input =
-                PageDocPublishInput::new(block2, reopened3.revision_count, reopened3.draft_generation);
-            publish_input.name = Some(reopened3.title.clone());
+                PageDocPublishInput::new(block2, reopened4.revision_count, reopened4.draft_generation);
+            publish_input.name = Some(reopened4.title.clone());
             let published = repo.publish_page_doc(actor, id, &publish_input).await?.page;
             assert_eq!(published.entity.name, "Private Legacy Title v3");
             let after_publish = repo.load_page_doc_for_edit(actor, id).await?;
@@ -1360,20 +1445,22 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
         }
     }
 
-    // Publishing an unrelated edit to a Markdown page with an escaped wikilink
-    // must not turn the escaped text into an active knowledge-graph link.
-    let _guide = repo
+    // Publishing an unrelated edit to a Markdown page with escaped wikilinks
+    // and includes must not activate graph links or transclusion.
+    let guide = repo
         .create_page(
             actor,
             book,
             None,
             &PageInput {
                 name: Some("Guide"),
-                markdown: Some("Target page"),
+                markdown: Some("Target secret include body"),
                 ..Default::default()
             },
         )
         .await?;
+    let guide_id = guide.entity.key.id;
+    let escaped_md = format!("\\[[Guide]] and \\{{{{@{guide_id}}}}}\n\nOriginal paragraph");
     let escaped_page = repo
         .create_page(
             actor,
@@ -1381,7 +1468,7 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
             None,
             &PageInput {
                 name: Some("Escaped Markdown"),
-                markdown: Some("\\[[Guide]]\n\nOriginal paragraph"),
+                markdown: Some(&escaped_md),
                 ..Default::default()
             },
         )
@@ -1392,17 +1479,26 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
     assert!(loaded_escaped.lossless);
     let mut edited_doc = loaded_escaped.doc.as_json().clone();
     edited_doc["content"][1]["content"][0]["text"] = json!("Updated paragraph");
-    repo.publish_page_doc(
-        actor,
-        escaped_id,
-        &PageDocPublishInput::new(
-            edited_doc,
-            loaded_escaped.revision_count,
-            loaded_escaped.draft_generation,
-        ),
-    )
-    .await?;
+    let published_escaped = repo
+        .publish_page_doc(
+            actor,
+            escaped_id,
+            &PageDocPublishInput::new(
+                edited_doc,
+                loaded_escaped.revision_count,
+                loaded_escaped.draft_generation,
+            ),
+        )
+        .await?
+        .page;
     assert!(repo.visible_wikilinks(actor, escaped_id).await?.is_empty());
+    let rendered_with_includes = oxshelf_core::references::PageIncludeParser::new(repo, actor)
+        .render(&published_escaped)
+        .await?;
+    assert!(
+        !rendered_with_includes.contains("Target secret include body"),
+        "{rendered_with_includes}"
+    );
 
     // Legacy autosave on an unpublished draft page must also advance the shared
     // generation, preserve conversion warnings across block autosaves until

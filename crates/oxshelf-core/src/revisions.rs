@@ -626,10 +626,17 @@ impl Repository {
                 id
             } else {
                 let id = if let Some(id) = id {
+                    let title = if input.name.is_some() {
+                        page.entity.name.as_str()
+                    } else {
+                        existing
+                            .as_ref()
+                            .map_or(page.entity.name.as_str(), |draft| draft.title())
+                    };
                     crate::db::query(AssertSqlSafe(format!(
                         "UPDATE {table} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                     )))
-                    .bind(&page.entity.name)
+                    .bind(title)
                     .bind(&page.html)
                     .bind(&page.text)
                     .bind(&page.markdown)

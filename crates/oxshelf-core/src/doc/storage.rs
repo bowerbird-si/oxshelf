@@ -330,7 +330,7 @@ struct Projection {
 impl Projection {
     fn new(doc: &Doc) -> DomainResult<Self> {
         let html = doc::render_html(doc)?;
-        let markdown = doc::render_markdown(doc);
+        let markdown = doc::render_markdown(doc)?;
         Ok(Self {
             hash: doc::source_hash(&html, &markdown),
             html,
@@ -816,7 +816,7 @@ impl Repository {
             .and_then(|(version, json)| read_doc(version, &json))
             .filter(|doc| {
                 doc::render_html(doc).is_ok_and(|html| html == old.html)
-                    && doc::render_markdown(doc) == old.markdown
+                    && doc::render_markdown(doc).is_ok_and(|md| md == old.markdown)
             }))
     }
 

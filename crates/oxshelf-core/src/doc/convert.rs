@@ -188,23 +188,43 @@ fn from_html_inner(html: &str, escape_tag: Option<&str>) -> ConversionResult {
     result(doc, converter.warnings)
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
 fn unique_escape_tag(markdown: &str) -> String {
-    let mut tag = String::from("ox-md-esc");
-    let mut suffix = 0u64;
-    while contains_ascii_case_insensitive(markdown, &tag) {
-        suffix += 1;
-        tag = format!("ox-md-esc-{suffix}");
+    const PREFIX: &[u8] = b"ox-md-esc-";
+    const MAX_TRACKED: usize = 262_144;
+    let bytes = markdown.as_bytes();
+    let mut used = vec![false; (bytes.len() / PREFIX.len()).min(MAX_TRACKED) + 2];
+    let mut i = 0;
+    while i + PREFIX.len() < bytes.len() {
+        if bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            let mut j = i + PREFIX.len();
+            let mut value = 0usize;
+            let mut has_digits = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                has_digits = true;
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(bytes[j] - b'0'));
+                j += 1;
+            }
+            if has_digits && j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'z') {
+                if let Some(slot) = used.get_mut(value) {
+                    *slot = true;
+                }
+                i = j + 1;
+                continue;
+            }
+            i += PREFIX.len();
+        } else {
+            i += 1;
+        }
     }
-    tag
+    let id = used
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(k, &taken)| (!taken).then_some(k))
+        .unwrap_or(used.len());
+    format!("ox-md-esc-{id}z")
 }
 
 fn escape_inline_html(text: &str) -> String {
@@ -732,11 +752,11 @@ impl Converter<'_> {
                 .count()
                 % 2
                 == 1;
-            if escaped_opener && candidate.starts_with("[[") {
+            if escaped_opener && (candidate.starts_with("[[") || candidate.starts_with("{{@")) {
                 skip_until = start + 2;
                 continue;
             }
-            let matched = if candidate.starts_with("{{@") {
+            let matched = if !escaped_opener && candidate.starts_with("{{@") {
                 candidate
                     .find("}}")
                     .map(|end| &candidate[..end + 2])
