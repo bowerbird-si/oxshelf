@@ -520,9 +520,9 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     }
 
     // Valid wikilinks with Markdown-active characters (math `$x$`, emphasis
-    // `*Read*`, quotes, dashes) — including after a blank line (`\n\n`) in the
-    // preceding text node — must preserve exact target, label, and graph
-    // extraction in BOTH HTML and Markdown projections.
+    // `*Read*`, quotes, dashes) — including after a blank line (`\n\n`) in
+    // unmarked OR inline-code text — must preserve exact target, label, and
+    // graph extraction in BOTH HTML and Markdown projections.
     let special_wiki = validate(&root(vec![
         json!({
             "type": "paragraph",
@@ -534,6 +534,13 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             "type": "paragraph",
             "content": [
                 {"type": "text", "text": "Intro\n\n"},
+                {"type": "wikilink", "attrs": {"target": "Cost $x$"}}
+            ]
+        }),
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "Intro\n\n", "marks": [{"type": "code"}]},
                 {"type": "wikilink", "attrs": {"target": "Cost $x$"}}
             ]
         }),
@@ -550,10 +557,11 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             oxshelf_core::knowledge_graph::wikilink_spans(&special_md, true),
         ),
     ] {
-        assert_eq!(links.len(), 2, "{format}: {links:?} in {special_md}");
+        assert_eq!(links.len(), 3, "{format}: {links:?} in {special_md}");
         assert_eq!(links[0].1.raw_target(), "Cost $x$ -- v1.2", "{format}");
         assert_eq!(links[0].1.alias(), Some("*Read* \"now\" 'ok'"), "{format}");
         assert_eq!(links[1].1.raw_target(), "Cost $x$", "{format}");
+        assert_eq!(links[2].1.raw_target(), "Cost $x$", "{format}");
     }
     for (format, reimported) in [
         ("html", from_html(&special_html)),
@@ -568,17 +576,24 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert_eq!(p2[0]["text"], "Intro\n\n", "{format}: {p2}");
         assert_eq!(p2[1]["type"], "wikilink", "{format}: {p2}");
         assert_eq!(p2[1]["attrs"]["target"], "Cost $x$", "{format}: {p2}");
+        let p3 = &reimported.doc.as_json()["content"][2]["content"];
+        assert_eq!(p3[0]["text"], "Intro\n\n", "{format}: {p3}");
+        assert_eq!(p3[0]["marks"][0]["type"], "code", "{format}: {p3}");
+        assert_eq!(p3[1]["type"], "wikilink", "{format}: {p3}");
+        assert_eq!(p3[1]["attrs"]["target"], "Cost $x$", "{format}: {p3}");
     }
 
     // Legacy HTML containing an active graph wikilink or active legacy include
-    // (including spaced `{{@ 42}}` inside formatting or prose) that doc schema
-    // v1 cannot preserve must report conversion loss, while code/anchor
-    // exclusions and entity-encoded brackets stay clean.
+    // (including spaced `{{@ 42}}`, trailing newlines, >516-byte sections, and
+    // guarded entities inside active wikilinks) that doc schema v1 cannot
+    // preserve must report conversion loss, while code/anchor exclusions and
+    // entity-encoded brackets stay clean.
     for lossy_link_html in [
         "<p>[[Ops\\Guide]]</p>",
         "<p><strong>[[Ops\\Guide]]</strong></p>",
         "<p><strong>[[Guide]]</strong></p>",
         "<p>[[R&amp;D]]</p>",
+        "<p>[[Guide&lbrace;v2]]</p>",
     ] {
         let conv = from_html(lossy_link_html);
         assert!(!conv.lossless, "expected loss warning for {lossy_link_html}");
@@ -590,13 +605,22 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             conv.warnings
         );
     }
+    let long_include_html = format!("<p>{{{{@42#{}}}}}</p>", "a".repeat(600));
+    let long_bold_include_html = format!("<p><strong>{{{{@42#{}}}}}</strong></p>", "a".repeat(600));
     for (lossy_inc_html, marker) in [
         ("<p><strong>{{@ 42}}</strong></p>", "Formatted include tag"),
         (
             "<p><strong>{{@42#Section One}}</strong></p>",
             "Formatted include tag",
         ),
+        (
+            "<p><strong>{{@42#Section\n}}</strong></p>",
+            "Formatted include tag",
+        ),
         ("<p>{{@ 42}}</p>", "Unsupported include tag"),
+        ("<p>{{@42#Section\n}}</p>", "Unsupported include tag"),
+        (long_include_html.as_str(), "Unsupported include tag"),
+        (long_bold_include_html.as_str(), "Unsupported include tag"),
     ] {
         let conv = from_html(lossy_inc_html);
         assert!(!conv.lossless, "expected loss warning for {lossy_inc_html}");
@@ -615,10 +639,12 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert!(conv.lossless, "{excluded_html}: {:?}", conv.warnings);
     }
 
-    // Entity-encoded HTML brackets/braces are not active raw-byte graph links
-    // or includes; conversion must keep them literal without activating links.
+    // Entity-encoded HTML brackets/braces (including >32 leading zeros and
+    // entities following raw-text elements containing `<!--`) are not active
+    // raw-byte graph links or includes; conversion must keep them literal.
     for encoded_html in [
         "<p>&#91;&#91;Guide]]</p>",
+        "<p>&#000000000000000000000000000000000000000091;&#000000000000000000000000000000000000000091;Guide]]</p>",
         "<p>&lbrack;[Guide]]</p>",
         "<p>&#x5b;&#x5b;Guide]]</p>",
         "<p>[[Guide&#93;]</p>",
@@ -634,6 +660,24 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert!(oxshelf_core::knowledge_graph::wikilink_spans(&render_html(&conv.doc)?, false).is_empty());
         assert!(oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&conv.doc)?, true).is_empty());
     }
+    let after_textarea_comment = from_html("<textarea><!--</textarea><p>&#91;&#91;Guide]]</p>");
+    assert!(
+        !after_textarea_comment
+            .doc
+            .as_json()
+            .to_string()
+            .contains("\"wikilink\""),
+        "{}",
+        after_textarea_comment.doc.as_json()
+    );
+    assert!(
+        oxshelf_core::knowledge_graph::wikilink_spans(&render_html(&after_textarea_comment.doc)?, false)
+            .is_empty()
+    );
+    assert!(
+        oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&after_textarea_comment.doc)?, true)
+            .is_empty()
+    );
     let encoded_inc = from_html("<p>&#123;&#123;@123}}</p>");
     assert!(encoded_inc.lossless, "{:?}", encoded_inc.warnings);
     assert!(!encoded_inc.doc.as_json().to_string().contains("\"includeTag\""));

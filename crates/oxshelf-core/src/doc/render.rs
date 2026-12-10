@@ -90,6 +90,24 @@ fn escaped_markdown_plain(out: &mut Output, value: &str) -> fmt::Result {
     out.write_str(rest)
 }
 
+fn escaped_with_newlines(out: &mut Output, value: &str) -> fmt::Result {
+    let mut rest = value;
+    while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '\n', '\r']) {
+        out.write_str(&rest[..i])?;
+        out.write_str(match rest.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'\n' => "&#10;",
+            _ => "&#13;",
+        })?;
+        rest = &rest[i + 1..];
+    }
+    out.write_str(rest)
+}
+
 /// Escapes literal text while splitting `{{@` (and optionally `[[`) across
 /// neutral `<span>` elements so `PageIncludeParser`, `parse_wikilinks`, and
 /// HTML/Markdown re-import never promote literal text into active symbols.
@@ -99,9 +117,12 @@ fn write_guarded_text(
     split_brackets: bool,
     split_trailing: SplitTrailing,
     markdown_html: bool,
+    escape_newlines: bool,
 ) -> fmt::Result {
     let write_plain = if markdown_html {
         escaped_markdown_plain
+    } else if escape_newlines {
+        escaped_with_newlines
     } else {
         escaped
     };
@@ -244,6 +265,7 @@ fn html(
                 !has_code,
                 split_trailing,
                 escape_symbols && !has_code,
+                escape_symbols && !in_code,
             )?;
             for mark in node.marks.iter().rev() {
                 write!(out, "</{}>", tag(mark))?;
@@ -260,7 +282,14 @@ fn html(
                 node.attrs.user_id.unwrap_or_default()
             )?;
             let label = node.attrs.label.as_deref().unwrap_or_default();
-            write_guarded_text(out, label, true, SplitTrailing::default(), escape_symbols)?;
+            write_guarded_text(
+                out,
+                label,
+                true,
+                SplitTrailing::default(),
+                escape_symbols,
+                escape_symbols,
+            )?;
             return out.write_str("</span>");
         }
         Image => return image(out, node),
@@ -277,7 +306,14 @@ fn html(
                 image(out, node)?;
             } else {
                 let alt = node.attrs.alt.as_deref().unwrap_or_default();
-                write_guarded_text(out, alt, true, SplitTrailing::default(), escape_symbols)?;
+                write_guarded_text(
+                    out,
+                    alt,
+                    true,
+                    SplitTrailing::default(),
+                    escape_symbols,
+                    escape_symbols,
+                )?;
             }
             return out.write_str("</div>");
         }
@@ -288,6 +324,7 @@ fn html(
                 node.attrs.code.as_deref().unwrap_or_default(),
                 false,
                 SplitTrailing::default(),
+                false,
                 false,
             )?;
             return out.write_str("</code></pre>");
@@ -351,7 +388,14 @@ fn html(
         Details => {
             out.write_str("<summary>")?;
             let summary = node.attrs.summary.as_deref().unwrap_or_default();
-            write_guarded_text(out, summary, true, SplitTrailing::default(), escape_symbols)?;
+            write_guarded_text(
+                out,
+                summary,
+                true,
+                SplitTrailing::default(),
+                escape_symbols,
+                escape_symbols,
+            )?;
             out.write_str("</summary>")?;
         }
         TaskItem => out.write_str(if node.attrs.checked {

@@ -148,7 +148,7 @@ fn rejected(reason: &str) -> ConversionResult {
 /// assert!(result.lossless);
 /// ```
 pub fn from_html(html: &str) -> ConversionResult {
-    from_html_inner(html, None)
+    from_html_inner(html, None, html, false)
 }
 
 fn decode_symbol_entity(bytes: &[u8]) -> Option<(usize, char)> {
@@ -178,7 +178,7 @@ fn decode_symbol_entity(bytes: &[u8]) -> Option<(usize, char)> {
     };
     let start_digits = j;
     let mut value: u32 = 0;
-    while j < bytes.len() && j - start_digits < 32 {
+    while j < bytes.len() {
         let d = match bytes[j] {
             b'0'..=b'9' => u32::from(bytes[j] - b'0'),
             b'a'..=b'f' if radix == 16 => u32::from(bytes[j] - b'a') + 10,
@@ -251,7 +251,8 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
             i += 1;
             continue;
         }
-        if bytes[i..].starts_with(b"<!--") {
+        let raw_text = matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp"));
+        if !raw_text && bytes[i..].starts_with(b"<!--") {
             in_comment = true;
             i += 4;
             continue;
@@ -272,7 +273,6 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
                 .get(name_end)
                 .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
             if valid_delim && let Some(matched) = blocked_html_tag(tag_name) {
-                let raw_text = matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp"));
                 if raw_text && !(close && blocked == Some(matched)) {
                     i += 1;
                     continue;
@@ -288,7 +288,7 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
                     blocked = Some(matched);
                     blocked_depth += 1;
                 }
-            } else if matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp")) {
+            } else if raw_text {
                 i += 1;
                 continue;
             }
@@ -328,7 +328,39 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::
     }
 }
 
-fn from_html_inner(html: &str, escape_tag: Option<&str>) -> ConversionResult {
+fn collect_doc_symbols(
+    node: &super::schema::Node,
+    wikilinks: &mut Vec<(String, Option<String>)>,
+    includes: &mut Vec<String>,
+) {
+    match node.kind {
+        super::schema::Kind::Wikilink => {
+            if let Some(target) = node.attrs.target.as_deref() {
+                wikilinks.push((
+                    target.trim().to_owned(),
+                    node.attrs.label.as_deref().map(|s| s.trim().to_owned()),
+                ));
+            }
+        }
+        super::schema::Kind::IncludeTag => {
+            if let Some(target) = node.attrs.target.as_deref() {
+                includes.push(target.to_owned());
+            }
+        }
+        _ => {
+            for child in &node.children {
+                collect_doc_symbols(child, wikilinks, includes);
+            }
+        }
+    }
+}
+
+fn from_html_inner(
+    html: &str,
+    escape_tag: Option<&str>,
+    raw_source: &str,
+    source_is_markdown: bool,
+) -> ConversionResult {
     if html.len() > MAX_BYTES {
         return rejected("HTML input exceeds 2 MiB");
     }
@@ -378,6 +410,29 @@ fn from_html_inner(html: &str, escape_tag: Option<&str>) -> ConversionResult {
             Doc::empty()
         }
     };
+    // Cross-check exact graph wikilinks and PageIncludeParser include tags
+    // against the converted document so no symbol can be silently dropped or
+    // newly activated without a conversion warning.
+    let mut doc_links = Vec::new();
+    let mut doc_includes = Vec::new();
+    collect_doc_symbols(&doc.root, &mut doc_links, &mut doc_includes);
+    let source_links: Vec<(String, Option<String>)> =
+        crate::knowledge_graph::wikilink_spans(raw_source, source_is_markdown)
+            .into_iter()
+            .map(|(_, link)| (link.raw_target().to_owned(), link.alias().map(str::to_owned)))
+            .collect();
+    let links_match = if source_links.len() == 256 && doc_links.len() > 256 {
+        doc_links[..256] == source_links[..]
+    } else {
+        doc_links == source_links
+    };
+    if !links_match {
+        converter.warn("Unsupported wikilink syntax cannot be preserved as a link");
+    }
+    let source_includes = crate::references::active_include_tags(root);
+    if doc_includes != source_includes {
+        converter.warn("Unsupported include tag syntax cannot be preserved as an include");
+    }
     result(doc, converter.warnings)
 }
 
@@ -532,7 +587,7 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
     if html::write_html_fmt(&mut output, parser).is_err() || exceeded {
         return rejected("Markdown exceeds conversion node or nesting limits");
     }
-    from_html_inner(&output.0, Some(&esc_tag))
+    from_html_inner(&output.0, Some(&esc_tag), markdown, true)
 }
 
 fn dom_fits(node: NodeRef<'_>, depth: usize, budget: &mut usize) -> bool {
@@ -574,6 +629,7 @@ fn is_legacy_include(s: &str) -> bool {
         return false;
     }
     let rest = &inner[digits_len..];
+    let rest = rest.trim_end();
     if rest.trim().is_empty() {
         return true;
     }
