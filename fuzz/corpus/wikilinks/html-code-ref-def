@@ -1,0 +1,11 @@
+<code>start
+
+[ref]: /url "</code>"
+
+[[Hidden]]</code> [[Visible]]
+<code>
+<span
+
+[ref]: /url '></code>'
+
+[[HiddenToo]]</code> [[VisibleToo]]

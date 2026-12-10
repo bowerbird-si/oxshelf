@@ -110,6 +110,25 @@ impl HtmlState {
         self.tag || self.comment || self.blocked.is_some()
     }
 
+    // Finish an already-open multiline tag or comment across skipped Markdown
+    // block markers (such as `>` on a split closing tag), stopping as soon as
+    // that delimiter closes or a blank line terminates an incomplete tag.
+    fn finish_delimited_gap(&mut self, gap: &str) {
+        let bytes = gap.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && (self.tag || self.comment) {
+            if self.tag && starts_blank_line(bytes, i) {
+                self.tag = false;
+                self.quote = None;
+                break;
+            }
+            let Some(n) = self.consume(&gap[i..]) else {
+                break;
+            };
+            i += n;
+        }
+    }
+
     fn consume(&mut self, tail: &str) -> Option<usize> {
         let bytes = tail.as_bytes();
         let byte = *bytes.first()?;
@@ -177,6 +196,17 @@ impl HtmlState {
     }
 }
 
+fn starts_blank_line(bytes: &[u8], i: usize) -> bool {
+    if bytes.get(i) != Some(&b'\n') {
+        return false;
+    }
+    let mut j = i + 1;
+    while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r')) {
+        j += 1;
+    }
+    bytes.get(j) == Some(&b'\n')
+}
+
 /// Parses wiki references outside code, HTML attributes, and escaped openers.
 ///
 /// Scans at most 4 MiB and returns at most 256 links. A complete target and alias
@@ -240,17 +270,14 @@ fn markdown_spans(input: &str, links: &mut Spans) {
         );
         if (text_or_html || opaque_leaf || opaque_start)
             && blocked == 0
-            && html.active()
+            && (html.tag || html.comment)
             && html_end < range.start
         {
             // CommonMark can interpret a line of a multiline closing tag as a
-            // block marker. Continue the HTML state through those source bytes
-            // while skipping opaque code, math, link, and image spans.
-            scan_prose(input, html_end..range.start, Some(&mut html), links);
+            // block marker. Finish only the already-open tag or comment without
+            // scanning skipped Markdown blocks such as reference definitions.
+            html.finish_delimited_gap(&input[html_end..range.start]);
             html_end = range.start;
-            if links.len() == MAX_LINKS {
-                return;
-            }
         }
         if matches!(event, Event::Text(_)) && blocked == 0 && !html.active() {
             if let Some(previous) = &mut prose
@@ -411,6 +438,14 @@ a link]]",
             ),
             (
                 "<code\n  class=\"x\">[[Ignored]]</code\n >\n`[[CodeSpan]]` [[Visible]]",
+                vec!["Visible"],
+            ),
+            (
+                "<code>start\n\n[ref]: /url \"</code>\"\n\n[[Hidden]]</code> [[Visible]]",
+                vec!["Visible"],
+            ),
+            (
+                "<code>\n<span\n\n[ref]: /url '></code>'\n\n[[Hidden]]</code> [[Visible]]",
                 vec!["Visible"],
             ),
             ("<code>`</code>` [[Ignored]]</code>", vec![]),

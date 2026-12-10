@@ -395,6 +395,10 @@ async fn hierarchy(f: &Fixture) -> Result {
     assert_eq!(root_summary.pages.len(), 16);
     assert_eq!(root_summary.pages[0].key, first_child);
     assert_eq!(root_summary.pages[15].key, previous);
+    // Restoring the root skips the independently trashed child subtree, so its
+    // restore preview must omit those 16 pages while destroy still lists them.
+    let root_restore_summary = trash.restore_summary(admin, root_record).await?;
+    assert!(root_restore_summary.pages.is_empty());
     let child_record = deletions
         .iter()
         .find(|row| row.id == child_deletion)
@@ -422,6 +426,8 @@ async fn hierarchy(f: &Fixture) -> Result {
         .ok_or("missing second root deletion record")?;
     let summary = trash.deletion_summary(admin, &record).await?;
     assert_eq!(summary.pages.len(), 16);
+    let restore_summary = trash.restore_summary(admin, &record).await?;
+    assert_eq!(restore_summary.pages.len(), 16);
     assert_eq!(trash.destroy_from_deletion(admin, deletion).await?, 17);
     assert_eq!(f.count("oxshelf_page_ancestors").await?, 0);
     assert_eq!(f.count("oxshelf_page_extensions").await?, 0);

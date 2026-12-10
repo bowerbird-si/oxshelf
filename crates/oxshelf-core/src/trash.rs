@@ -310,6 +310,30 @@ impl<'a> TrashCan<'a> {
         })
     }
 
+    /// Loads the recycle-bin summary filtered to the entities that restoring
+    /// this deletion will actually restore, skipping independently trashed
+    /// sub-pages.
+    ///
+    /// ```no_run
+    /// # async fn example(trash: &oxshelf_core::trash::TrashCan<'_>, actor: &oxshelf_core::auth::UserContext, deletion: &oxshelf_core::trash::Deletion) -> oxshelf_core::DomainResult<()> {
+    /// let summary = trash.restore_summary(actor, deletion).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn restore_summary(
+        &self,
+        actor: &UserContext,
+        deletion: &Deletion,
+    ) -> DomainResult<DeletionSummary> {
+        let mut summary = self.deletion_summary(actor, deletion).await?;
+        if deletion.deletable_type == EntityType::Page && !summary.pages.is_empty() {
+            let mut conn = self.0.pool.acquire().await?;
+            self.skip_independent_page_deletions(&mut conn, deletion.key(), &mut summary.pages)
+                .await?;
+        }
+        Ok(summary)
+    }
+
     /// Counts all trashed entities, including children of trashed books and chapters.
     pub async fn trashed_counts(&self, actor: &UserContext) -> DomainResult<HashMap<EntityType, u64>> {
         actor.require(Permission::SettingsManage)?;

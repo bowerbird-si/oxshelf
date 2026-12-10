@@ -1043,8 +1043,9 @@ async fn web_image_editor_reloads_revoked_grants_under_domain_lock() -> Result {
         )?;
         let pool: DbPool = f.pool.clone().into();
 
-        // Hold the domain lock, let an authenticated PUT wait on it with its
-        // pre-revocation UserContext, then revoke ImageUpdateAll before commit.
+        // Hold the domain lock, wait until the authenticated PUT has loaded its
+        // pre-revocation UserContext and is blocked in MySQL's GET_LOCK wait,
+        // then revoke the image grants before releasing the lock.
         let mut lock = pool.begin_domain(&prefix).await?;
         let mut rename_req = Box::pin(app.request(
             Method::PUT,
@@ -1053,11 +1054,30 @@ async fn web_image_editor_reloads_revoked_grants_under_domain_lock() -> Result {
             &[("content-type", "application/x-www-form-urlencoded")],
             Body::from("name=StaleRename"),
         ));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), &mut rename_req)
-                .await
-                .is_err()
-        );
+        let lock_pattern = format!("%:oxshelf:domain:%{}%", prefix.as_str());
+        let mut waited_on_lock = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let waiting: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(
+                "SELECT COUNT(*) FROM information_schema.processlist \
+                 WHERE ID <> CONNECTION_ID() AND STATE = 'User lock' AND INFO LIKE ?",
+            ))
+            .bind(&lock_pattern)
+            .fetch_one(&mut *lock)
+            .await?;
+            if waiting > 0 {
+                waited_on_lock = true;
+                break;
+            }
+            tokio::select! {
+                reply = &mut rename_req => {
+                    let reply = reply?;
+                    return Err(format!("rename completed before lock wait: {}", reply.0).into());
+                }
+                () = tokio::time::sleep(Duration::from_millis(15)) => {}
+            }
+        }
+        assert!(waited_on_lock, "rename request did not reach the domain-lock wait");
         oxshelf_core::db::query(AssertSqlSafe(format!(
             "DELETE FROM {permission_role} WHERE role_id=? AND permission_id IN (\
              SELECT id FROM {role_permissions} WHERE name IN ('image-create-all','image-update-all','image-delete-all'))"

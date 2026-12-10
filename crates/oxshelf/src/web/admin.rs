@@ -1305,9 +1305,18 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     Ok(req.redirect(&format!("/settings/{category}")))
 }
 
-async fn deletion_view(req: &WebRequest<'_>, trash: &TrashCan<'_>, row: &Deletion) -> Result<(Value, Value)> {
+async fn deletion_view(
+    req: &WebRequest<'_>,
+    trash: &TrashCan<'_>,
+    row: &Deletion,
+    restore: bool,
+) -> Result<(Value, Value)> {
     let repo = &req.app.repo;
-    let summary = trash.deletion_summary(req.actor()?, row).await?;
+    let summary = if restore {
+        trash.restore_summary(req.actor()?, row).await?
+    } else {
+        trash.deletion_summary(req.actor()?, row).await?
+    };
     let deleter = match row.deleted_by {
         Some(id) => {
             let mut u = repo.user(id).await?.map(|user| user_view(&user, &[]));
@@ -1379,7 +1388,7 @@ async fn recycle(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             let records = trash.list_deletions(actor).await?;
             let mut deletions = Vec::new();
             for record in &records {
-                let (view, _) = deletion_view(req, &trash, record).await?;
+                let (view, _) = deletion_view(req, &trash, record, false).await?;
                 deletions.push(view);
             }
             req.render(
@@ -1400,7 +1409,8 @@ async fn recycle(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 .into_iter()
                 .find(|row| row.id == id)
                 .ok_or_else(missing)?;
-            let (deletion, parent_deletion) = deletion_view(req, &trash, &record).await?;
+            let (deletion, parent_deletion) =
+                deletion_view(req, &trash, &record, *action == "restore").await?;
             req.render(
                 &format!("settings.recycle-bin.{action}"),
                 json!({"deletion":deletion,"parent_deletion":parent_deletion,"page_title":"Recycle Bin"}),

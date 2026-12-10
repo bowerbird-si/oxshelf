@@ -1156,13 +1156,53 @@ async fn mysql_recycle_bin_destroy_confirmation_lists_nested_subpages() -> Resul
         wiki.parent(&child, &root).await?;
         wiki.parent(&grandchild, &child).await?;
 
-        let deletion_id = TrashCan::new(&wiki.repo)
-            .soft_destroy_page(&wiki.admin, root.key.id)
+        let trash = TrashCan::new(&wiki.repo);
+        // When a child was trashed independently before its parent, permanent
+        // deletion destroys the full subtree while restoring the parent skips
+        // the independent child subtree.
+        let child_deletion_id = trash.soft_destroy_page(&wiki.admin, child.key.id).await?;
+        let root_deletion_id = trash.soft_destroy_page(&wiki.admin, root.key.id).await?;
+
+        let restore_confirm = wiki
+            .html(&format!("/settings/recycle-bin/{root_deletion_id}/restore"))
             .await?;
+        assert!(restore_confirm.contains("Root Deleted Page"), "{restore_confirm}");
+        assert!(
+            !restore_confirm.contains("Nested Child Page"),
+            "{restore_confirm}"
+        );
+        assert!(
+            !restore_confirm.contains("Nested Grandchild Page"),
+            "{restore_confirm}"
+        );
+
+        let destroy_confirm = wiki
+            .html(&format!("/settings/recycle-bin/{root_deletion_id}/destroy"))
+            .await?;
+        assert!(destroy_confirm.contains("Root Deleted Page"), "{destroy_confirm}");
+        assert!(destroy_confirm.contains("Nested Child Page"), "{destroy_confirm}");
+        assert!(
+            destroy_confirm.contains("Nested Grandchild Page"),
+            "{destroy_confirm}"
+        );
+
+        trash.restore_from_deletion(&wiki.admin, root_deletion_id).await?;
+        trash
+            .restore_from_deletion(&wiki.admin, child_deletion_id)
+            .await?;
+
+        let deletion_id = trash.soft_destroy_page(&wiki.admin, root.key.id).await?;
 
         let index = wiki.html("/settings/recycle-bin").await?;
         assert!(index.contains("Root Deleted Page"), "{index}");
         assert!(index.contains("2 Pages"), "{index}");
+
+        let restore_all = wiki
+            .html(&format!("/settings/recycle-bin/{deletion_id}/restore"))
+            .await?;
+        assert!(restore_all.contains("Root Deleted Page"), "{restore_all}");
+        assert!(restore_all.contains("Nested Child Page"), "{restore_all}");
+        assert!(restore_all.contains("Nested Grandchild Page"), "{restore_all}");
 
         let confirm = wiki
             .html(&format!("/settings/recycle-bin/{deletion_id}/destroy"))
