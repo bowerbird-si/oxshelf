@@ -9,7 +9,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
     routing::get,
 };
-use common::{Fixture, Result, live};
+use common::{Fixture, Result, live, live_bookstack};
 use laravel_rust_ldap_core::{LdapEntry, MockTransport};
 use oxshelf::{Services, WebApp, cli, web_router};
 use oxshelf_cache::{FileCache, FileSessions, SessionStore};
@@ -1487,7 +1487,7 @@ async fn module_install_rejects_bad_entries_and_never_uses_symlink_directories()
 
 #[tokio::test]
 async fn upgrade_dry_run_audits_mfa_and_apply_seeds_mcp_only_once() -> Result {
-    live(|f| async move {
+    live_bookstack(|f| async move {
         let root = tempfile::tempdir()?;
         let config = config(&f, &[("STORAGE_TYPE", "local_secure_restricted"), ("APP_THEME", "custom"), ("APP_KEY", KEY)])?;
         std::fs::create_dir_all(root.path().join("themes/custom"))?;

@@ -203,97 +203,117 @@ pub(super) fn parse(input: &str, markdown: bool) -> Vec<WikiLink> {
 /// ```
 pub fn wikilink_spans(input: &str, markdown: bool) -> Vec<(std::ops::Range<usize>, WikiLink)> {
     let end = input.floor_char_boundary(input.len().min(MAX_SCAN_BYTES));
+    let input = &input[..end];
     let mut links = Vec::new();
-    let mut html = HtmlState::default();
-    let mut fence = None;
-    for line in input[..end].split('\n') {
-        // Both slices belong to the same original string.
-        let offset = line.as_ptr() as usize - input.as_ptr() as usize;
-        let bytes = line.as_bytes();
-        if markdown && !html.tag && !html.comment && html.blocked.is_none() {
-            let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
-            let rest = &bytes[spaces..];
-            let marker = rest.first().copied().unwrap_or_default();
-            if spaces < 4 && matches!(marker, b'`' | b'~') {
-                let run = rest.iter().take_while(|&&b| b == marker).count();
-                if run >= 3 {
-                    match fence {
-                        None if marker != b'`' || !rest[run..].contains(&b'`') => {
-                            fence = Some((marker, run));
-                            continue;
-                        }
-                        Some((f, n))
-                            if f == marker && run >= n && rest[run..].iter().all(u8::is_ascii_whitespace) =>
-                        {
-                            fence = None;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
+    if markdown {
+        markdown_spans(input, &mut links);
+    } else {
+        let mut offset = 0;
+        let mut html = HtmlState::default();
+        for line in input.split('\n') {
+            scan_prose(input, offset..offset + line.len(), Some(&mut html), &mut links);
+            if links.len() == MAX_LINKS {
+                break;
             }
-            if fence.is_some() || spaces >= 4 || marker == b'\t' {
-                continue;
-            }
-        }
-        let mut code = None;
-        let mut escaped = false;
-        let mut opener = None;
-        let mut i = 0;
-        while i < bytes.len() {
-            // Non-ASCII bytes cannot contain delimiters. Only slice at ASCII boundaries.
-            if !bytes[i].is_ascii() {
-                escaped = false;
-                i += 1;
-                continue;
-            }
-            let tail = &line[i..];
-            if code.is_none()
-                && !escaped
-                && let Some(n) = html.consume(tail)
-            {
-                opener = None;
-                i += n;
-                continue;
-            }
-            if markdown && !escaped && bytes[i] == b'`' {
-                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                if code == Some(run) {
-                    code = None;
-                } else if code.is_none() {
-                    code = Some(run);
-                }
-                opener = None;
-                i += run;
-                continue;
-            }
-            if code.is_none() && !escaped && tail.starts_with("[[") {
-                opener = Some(i + 2);
-                i += 2;
-                continue;
-            }
-            if code.is_none() && !escaped && tail.starts_with("]]") {
-                if let Some(start) = opener.take()
-                    && i - start <= MAX_TARGET
-                    && let Some(link) = target(&line[start..i])
-                {
-                    links.push((offset + start - 2..offset + i + 2, link));
-                    if links.len() == MAX_LINKS {
-                        return links;
-                    }
-                }
-                i += 2;
-                continue;
-            }
-            if escaped && tail.starts_with("[[") {
-                opener = None;
-                escaped = false;
-                i += 2;
-                continue;
-            }
-            escaped = bytes[i] == b'\\' && !escaped;
-            i += 1;
+            offset += line.len() + 1;
         }
     }
     links
+}
+
+type Spans = Vec<(std::ops::Range<usize>, WikiLink)>;
+
+fn markdown_spans(input: &str, links: &mut Spans) {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut html = HtmlState::default();
+    let mut blocked = 0;
+    let mut prose: Option<std::ops::Range<usize>> = None;
+    // Keep wiki syntax as text so OxShelf, not the Markdown parser, owns
+    // target grammar, escapes and source byte spans.
+    let options = Options::all() - Options::ENABLE_WIKILINKS;
+    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+        if matches!(event, Event::Text(_)) && blocked == 0 && html.blocked.is_none() {
+            if let Some(previous) = &mut prose
+                && previous.end == range.start
+            {
+                previous.end = range.end;
+                continue;
+            }
+            if let Some(previous) = prose.replace(range) {
+                scan_prose(input, previous, None, links);
+            }
+        } else {
+            if let Some(previous) = prose.take() {
+                scan_prose(input, previous, None, links);
+            }
+            match event {
+                Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => blocked += 1,
+                Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => blocked -= 1,
+                // Raw HTML blocks can also contain ordinary prose after
+                // a closing tag. Track their HTML context across events.
+                Event::Html(_) | Event::InlineHtml(_) if blocked == 0 => {
+                    scan_prose(input, range, Some(&mut html), links);
+                }
+                _ => {}
+            }
+        }
+        if links.len() == MAX_LINKS {
+            return;
+        }
+    }
+    if let Some(previous) = prose {
+        scan_prose(input, previous, None, links);
+    }
+}
+
+fn scan_prose(
+    input: &str,
+    range: std::ops::Range<usize>,
+    mut html: Option<&mut HtmlState>,
+    links: &mut Spans,
+) {
+    let offset = range.start;
+    let line = &input[range];
+    let bytes = line.as_bytes();
+    // Offset events can omit the escape byte immediately before an opener.
+    let mut escaped = input.as_bytes()[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 1;
+    let mut opener = None;
+    let mut i = 0;
+    while i < bytes.len() && links.len() < MAX_LINKS {
+        if !bytes[i].is_ascii() {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        let tail = &line[i..];
+        if !escaped && let Some(n) = html.as_deref_mut().and_then(|state| state.consume(tail)) {
+            opener = None;
+            i += n;
+            continue;
+        }
+        if tail.starts_with("[[") {
+            opener = (!escaped).then_some(i + 2);
+            escaped = false;
+            i += 2;
+            continue;
+        }
+        if !escaped && tail.starts_with("]]") {
+            if let Some(start) = opener.take()
+                && i - start <= MAX_TARGET
+                && let Some(link) = target(&line[start..i])
+            {
+                links.push((offset + start - 2..offset + i + 2, link));
+            }
+            i += 2;
+            continue;
+        }
+        escaped = bytes[i] == b'\\' && !escaped;
+        i += 1;
+    }
 }

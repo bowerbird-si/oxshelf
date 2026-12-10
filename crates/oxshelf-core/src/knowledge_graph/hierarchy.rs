@@ -43,16 +43,14 @@ impl Repository {
             return Err(DomainError::NotFound);
         }
         if let Some(parent) = parent {
-            let target = self
-                .validate_sub_page_parent_on(
-                    &mut tx,
-                    actor,
-                    source.book_id.ok_or(DomainError::NotFound)?,
-                    normalized_chapter(&source),
-                    parent,
-                )
-                .await?;
-            access.require(&mut tx, &target, Permission::PageUpdate).await?;
+            self.validate_sub_page_parent_on(
+                &mut tx,
+                actor,
+                source.book_id.ok_or(DomainError::NotFound)?,
+                normalized_chapter(&source),
+                parent,
+            )
+            .await?;
         }
         self.reparent_page_on(&mut tx, page, parent).await?;
         tx.commit().await?;
@@ -76,6 +74,9 @@ impl Repository {
                 "parent must be in the same book and chapter",
             ));
         }
+        PermissionApplicator::new(self, actor)
+            .require(db, &target, Permission::PageUpdate)
+            .await?;
         Ok(target)
     }
 
@@ -119,7 +120,7 @@ impl Repository {
             .await?
             .ok_or(DomainError::Invalid("parent must be a visible published page"))?;
         let access = PermissionApplicator::new(self, actor);
-        access.require(&mut tx, &target, Permission::Update).await?;
+        access.require(&mut tx, &target, Permission::PageUpdate).await?;
         let book = target
             .book_id
             .ok_or(DomainError::Invalid("parent page has no book"))?;

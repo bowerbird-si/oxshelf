@@ -26,7 +26,7 @@ use axum::{
     extract::ConnectInfo,
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use common::{Fixture, Result, live};
+use common::{Fixture, Result, live_bookstack};
 use jiff::{Span, Timestamp};
 use laravel_rust_google2fa_core::Google2Fa;
 use laravel_rust_image::Image;
@@ -222,7 +222,7 @@ fn php_bcrypt(password: &str) -> Result<String> {
 
 #[tokio::test]
 async fn sequential_bookstack_to_oxshelf_upgrade_rehearsal() -> Result {
-    live(|f| async move {
+    live_bookstack(|f| async move {
         let prefix = prefix_of(&f);
         let root = tempfile::tempdir()?;
         for dir in ["resources/views", "resources/icons", "lang"] {
@@ -232,7 +232,7 @@ async fn sequential_bookstack_to_oxshelf_upgrade_rehearsal() -> Result {
         std::fs::copy(Path::new(SOURCE_ROOT).join("NOTICE"), root.path().join("NOTICE"))?;
 
         // Phase 1: Seed realistic pre-upgrade BookStack v26.09.3 database + storage/ tree.
-        // Note: `live()` has installed ONLY the 41 BookStack baseline tables + 103 migrations.
+        // Note: `live_bookstack()` has installed ONLY the 41 BookStack baseline tables + 103 migrations.
         let settings = SettingsRepo::new(&f.repo);
         settings.set("app-public", &json!(true)).await?;
         settings.set("app-name", &json!("CI Rehearsal Wiki")).await?;

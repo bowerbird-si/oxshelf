@@ -808,9 +808,18 @@ impl<'a> PermissionApplicator<'a> {
         }
     }
 
-    /// Appends an `AND` visibility predicate referencing entity alias `e` (`id`, \"type\").
+    /// Appends entity and ancestor visibility predicates for entity alias `e`.
+    ///
+    /// ```no_run
+    /// # use oxshelf_core::{auth::UserContext, db::QueryBuilder, permissions::PermissionApplicator, repository::Repository};
+    /// # fn scope(repo: &Repository, actor: &UserContext) {
+    /// let mut query = QueryBuilder::new("SELECT e.id FROM entities e WHERE TRUE");
+    /// PermissionApplicator::new(repo, actor).restrict_entity_sql(&mut query);
+    /// # }
+    /// ```
     pub fn restrict_entity_sql(&self, query: &mut QueryBuilder) {
         self.joint_sql(query, "e.id", "e.type");
+        self.restrict_page_ancestors_sql(query);
     }
 
     pub(crate) fn restrict_book_sql(&self, query: &mut QueryBuilder) {
@@ -831,13 +840,17 @@ impl<'a> PermissionApplicator<'a> {
     // A closure row is only safe if its ancestor has a live published entity
     // and both it and its book are navigable to the viewer. Missing
     // ancestor records also fail the inner existence check.
-    pub(crate) fn restrict_page_ancestors_sql(&self, q: &mut QueryBuilder) {
+    fn restrict_page_ancestors_sql(&self, q: &mut QueryBuilder) {
+        self.restrict_ancestors(q, "e.id", "e.type");
+    }
+
+    fn restrict_ancestors(&self, q: &mut QueryBuilder, id: &'static str, kind: &'static str) {
         let entities = self.repo.table("entities");
         let pages = self.repo.table("entity_page_data");
         let closure = self.repo.table("oxshelf_page_ancestors");
         q.push(format!(
-            " AND (e.type<>'page' OR NOT EXISTS (SELECT 1 FROM {closure} ac
-             WHERE ac.descendant_page_id=e.id AND NOT EXISTS (
+            " AND ({kind}<>'page' OR NOT EXISTS (SELECT 1 FROM {closure} ac
+             WHERE ac.descendant_page_id={id} AND NOT EXISTS (
                  SELECT 1 FROM {entities} a
                  JOIN {pages} ap ON ap.page_id=a.id AND ap.draft=FALSE
                  JOIN {entities} ab ON ab.id=a.book_id AND ab.type='book' AND ab.deleted_at IS NULL
@@ -957,6 +970,7 @@ impl<'a> PermissionApplicator<'a> {
 
     fn restrict_relation(&self, query: &mut QueryBuilder, id: &'static str, kind: &'static str) {
         self.joint_sql(query, id, kind);
+        self.restrict_ancestors(query, id, kind);
         let entities = self.repo.table("entities");
         let pages = self.repo.table("entity_page_data");
         query.push(format!(
@@ -1056,6 +1070,7 @@ impl<'a> PermissionsUpdater<'a> {
         access.require(&mut tx, &entity, Permission::View).await?;
         if key.kind == EntityType::Page {
             repo.require_draft_owner(&mut tx, actor, &entity).await?;
+            repo.require_page_hierarchy_on(&mut tx, actor, key.id).await?;
         }
         access
             .require(&mut tx, &entity, Permission::RestrictionsManage)

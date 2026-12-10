@@ -322,7 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn incompatible_engine_or_collation_never_writes_permission_rows_or_ledger() -> Result<()> {
-        live_fixture::live(|f| async move {
+        live_fixture::live_bookstack(|f| async move {
             let root = tempfile::tempdir()?;
             let users = f.table("users");
             let prefix = users.trim_matches('`').trim_end_matches("users");

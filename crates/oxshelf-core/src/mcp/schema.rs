@@ -251,6 +251,8 @@ const KNOWLEDGE_GRAPH_DDL: &[&str] = &[
         parent_page_id BIGINT UNSIGNED NULL,
         workflow_status VARCHAR(24) CHECK (workflow_status IN ('verified','in_review','outdated','draft')),
         frontmatter JSON NULL,
+        status_updated_at TIMESTAMP(6) NULL,
+        status_updated_by INT UNSIGNED NULL,
         updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
         KEY `__P__oxshelf_page_ext_parent_idx` (parent_page_id),
         KEY `__P__oxshelf_page_ext_status_idx` (workflow_status),

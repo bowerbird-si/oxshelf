@@ -143,6 +143,8 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_extensions" (
     parent_page_id INTEGER,
     workflow_status TEXT COLLATE BINARY CHECK (workflow_status IN ('verified','in_review','outdated','draft')),
     frontmatter TEXT,
+    status_updated_at TEXT,
+    status_updated_by INTEGER,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT "__PREFIX__oxshelf_page_ext_page_fk" FOREIGN KEY (page_id)
         REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE,

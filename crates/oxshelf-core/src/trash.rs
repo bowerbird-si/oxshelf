@@ -102,6 +102,13 @@ impl<'a> TrashCan<'a> {
     }
 
     /// Sends the specified composite entity to the recycle bin.
+    ///
+    /// ```no_run
+    /// # async fn example(trash: &oxshelf_core::trash::TrashCan<'_>, actor: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let deletion = trash.soft_destroy(actor, key).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn soft_destroy(&self, actor: &UserContext, key: EntityKey) -> DomainResult<u32> {
         let repo = self.0;
         let mut tx = repo.begin_domain().await?;
@@ -109,21 +116,21 @@ impl<'a> TrashCan<'a> {
         let access = PermissionApplicator::new(repo, actor);
         if key.kind == EntityType::Page {
             repo.require_draft_owner(&mut tx, actor, &root).await?;
+            repo.require_page_hierarchy_on(&mut tx, actor, key.id).await?;
         }
         access.require(&mut tx, &root, Permission::View).await?;
         access.require(&mut tx, &root, Permission::Delete).await?;
         let tree = self.tree(&mut tx, key).await?;
-        if key.kind == EntityType::Page && tree.len() > 1 {
-            for row in tree
-                .iter()
-                .filter(|row| row.key != key && row.deleted_at.is_none())
-            {
-                access.require(&mut tx, row, Permission::View).await?;
-                access.require(&mut tx, row, Permission::Delete).await?;
-                if repo.graph_entity_on(&mut tx, actor, row.key).await?.is_none() {
-                    return Err(DomainError::Forbidden);
-                }
+        for row in tree
+            .iter()
+            .filter(|row| row.key.kind == EntityType::Page && row.key != key && row.deleted_at.is_none())
+        {
+            // Flat pages in a book/chapter cascade keep BookStack semantics.
+            if key.kind != EntityType::Page && repo.page_parent_on(&mut tx, row.key.id).await?.is_none() {
+                continue;
             }
+            repo.require_graph_page_on(&mut tx, actor, row.key.id).await?;
+            access.require(&mut tx, row, Permission::Delete).await?;
         }
         self.guard_homepage(&mut tx, &tree).await?;
         let entities = repo.table("entities");

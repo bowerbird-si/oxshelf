@@ -13,6 +13,7 @@ use dom_query::Document;
 use oxshelf::{Services, WebApp};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
+    api_tokens::ApiTokenRepo,
     auth::UserContext,
     config::OxShelfConfig,
     db::{DbKind, DbPool, Sql},
@@ -26,6 +27,8 @@ use oxshelf_core::{
     roles::RoleInput,
     schema::{self, TablePrefix},
     search::SearchIndex,
+    settings::SettingsRepo,
+    trash::TrashCan,
     users::UserInput,
 };
 use serde_json::{Value, json};
@@ -128,6 +131,8 @@ impl Wiki {
                         Permission::BookViewAll,
                         Permission::ChapterViewAll,
                         Permission::PageViewAll,
+                        Permission::PageCreateAll,
+                        Permission::AccessApi,
                     ],
                     ..Default::default()
                 },
@@ -212,10 +217,13 @@ impl Wiki {
         headers: &[(&str, &str)],
         body: String,
     ) -> Result<Response<Body>> {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(format!("/wiki{path}"))
-            .header(header::COOKIE, format!("{}={SESSION}", self.cookie_name));
+        let mut req = Request::builder().method(method).uri(format!("/wiki{path}"));
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            req = req.header(header::COOKIE, format!("{}={SESSION}", self.cookie_name));
+        }
         for &(name, value) in headers {
             req = req.header(name, value);
         }
@@ -304,13 +312,25 @@ async fn json_body(response: Response<Body>) -> Result<Value> {
     Ok(serde_json::from_str(&data)?)
 }
 
-async fn previews(wiki: &Wiki) -> Result {
+async fn previews(wiki: &Wiki, f: &common::Fixture) -> Result {
     let book = wiki.book("Field Notes").await?;
     let parent = wiki.page(&book, "Private Parent", "<p>Parent</p>").await?;
     let page = wiki
         .page(&book, "A Safe Preview", &format!("<p>{XSS_ESCAPED}</p>"))
         .await?;
     wiki.parent(&page, &parent).await?;
+    // Keep this validator stable between requests even at a clock tick.
+    let pool: DbPool = f.pool.clone().into();
+    pool.acquire()
+        .await?
+        .execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "UPDATE {} SET updated_at='2001-02-03 04:05:06' WHERE type='page' AND id=?",
+                f.table("entities")
+            )))
+            .bind(i64::try_from(page.key.id)?),
+        )
+        .await?;
     let (reader, role) = wiki.reader().await?;
     wiki.sign_in(reader).await?;
     let url = format!("/ajax/hover-preview/page/{}", page.key.id);
@@ -320,6 +340,8 @@ async fn previews(wiki: &Wiki) -> Result {
     let etag = response.headers()[header::ETAG].to_str()?.to_owned();
     let data = json_body(response).await?;
     assert_eq!(data["excerpt"], XSS_TEXT);
+    let timestamp = data["updated_at"].as_str().ok_or("missing updated_at")?;
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)?;
     assert_eq!(
         data["breadcrumbs"],
         json!([{"label":"Field Notes"},{"label":"Private Parent"}])
@@ -334,6 +356,13 @@ async fn previews(wiki: &Wiki) -> Result {
     let cached = conditional(format!("W/{etag}")).await?;
     assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
     assert!(body(cached).await?.is_empty());
+    SettingsRepo::new(&wiki.repo)
+        .set_user(reader, "language", "fr")
+        .await?;
+    let localized = conditional(etag.clone()).await?;
+    assert_eq!(localized.status(), StatusCode::OK);
+    let etag = localized.headers()[header::ETAG].to_str()?.to_owned();
+    assert_eq!(json_body(localized).await?["updated_at"], data["updated_at"]);
     wiki.repo
         .update_page(
             &wiki.admin,
@@ -351,7 +380,37 @@ async fn previews(wiki: &Wiki) -> Result {
     let changed_acl = conditional(new_etag).await?;
     assert_eq!(changed_acl.status(), StatusCode::OK);
     let after_acl = changed_acl.headers()[header::ETAG].to_str()?.to_owned();
-    let expanded = snapshot(&wiki.html(&path(&book, &page)).await?, "nav-tree");
+    let token = ApiTokenRepo::new(&wiki.repo)
+        .create(&wiki.admin, reader, "Graph fixture", None)
+        .await?;
+    let auth = format!("Token {}:{}", token.token.token_id, token.secret);
+    let api_url = format!("/api/pages/{}", page.key.id);
+    let ajax = format!("/ajax/page/{}", page.key.id);
+    assert_eq!(
+        wiki.request(Method::GET, &api_url, &[("authorization", &auth)], String::new())
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(wiki.get(&ajax).await?.status(), StatusCode::OK);
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &wiki.admin,
+            page.key,
+            &[EntityPermissionRule {
+                role_id: role,
+                view: true,
+                create: false,
+                update: true,
+                delete: true,
+            }],
+            None,
+        )
+        .await?;
+    let page_html = wiki.html(&path(&book, &page)).await?;
+    let expanded = snapshot(&page_html, "nav-tree");
+    let status_component = snapshot(&page_html, "page-status");
+    assert!(!wiki.html(&path(&book, &parent)).await?.contains("New sub-page"));
     wiki.acl(parent.key, role, false).await?;
     let (updated, wire) = wiki
         .action(&expanded, "toggle_page", json!([parent.key.id]))
@@ -372,6 +431,55 @@ async fn previews(wiki: &Wiki) -> Result {
         .await?["excerpt"],
         "Graph handbook"
     );
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        assert_eq!(
+            wiki.request(
+                method.clone(),
+                &api_url,
+                &[("authorization", &auth), ("content-type", "application/json")],
+                json!({"name":"Hidden edit"}).to_string()
+            )
+            .await?
+            .status(),
+            StatusCode::NOT_FOUND,
+            "{method} {api_url}"
+        );
+    }
+    assert_eq!(wiki.get(&ajax).await?.status(), StatusCode::NOT_FOUND);
+    for (method, route) in [
+        (Method::PUT, path(&book, &page)),
+        (Method::POST, format!("{}/parent", path(&book, &page))),
+        (Method::PUT, format!("{ajax}/save-draft")),
+        (Method::DELETE, ajax),
+    ] {
+        assert_eq!(
+            wiki.request(
+                method,
+                &route,
+                &[
+                    ("x-csrf-token", CSRF),
+                    ("content-type", "application/x-www-form-urlencoded")
+                ],
+                "name=Hidden+edit".to_owned()
+            )
+            .await?
+            .status(),
+            StatusCode::NOT_FOUND,
+            "{route}"
+        );
+    }
+    let (status, _) = wiki
+        .action(&status_component, "set_status", json!(["verified"]))
+        .await?;
+    assert!(matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN));
+    assert!(
+        wiki.repo
+            .page_extension(page.key.id)
+            .await?
+            .ok_or("missing hierarchy")?
+            .workflow_status
+            .is_none()
+    );
     let hidden = wiki.get(&path(&book, &page)).await?;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
     assert!(!body(hidden).await?.contains("Private Parent"));
@@ -388,7 +496,7 @@ async fn previews(wiki: &Wiki) -> Result {
 
 #[tokio::test]
 async fn mysql_preview_revalidates_content_acl_and_ancestors() -> Result {
-    live(|f| async move { previews(&Wiki::mysql(&f, "https://example.test/wiki").await?).await }).await
+    live(|f| async move { previews(&Wiki::mysql(&f, "https://example.test/wiki").await?, &f).await }).await
 }
 
 #[tokio::test]
@@ -522,6 +630,56 @@ async fn mysql_wikilinks_backlinks_and_graph_exclude_hidden_hops() -> Result {
         assert_eq!(ids, [original.key.id, replacement.key.id]);
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn mysql_wikilink_states_do_not_reveal_private_matches_or_trash() -> Result {
+    live(|f| async move {
+        let wiki = Wiki::mysql(&f, "https://example.test/wiki").await?;
+        let source_book = wiki.book("Source book").await?;
+        let one = wiki.book("One private book").await?;
+        let two = wiki.book("Another private book").await?;
+        wiki.page(&one, "Duplicate", "").await?;
+        wiki.page(&two, "Duplicate", "").await?;
+        let private = wiki.page(&one, "Private", "").await?;
+        let source = wiki
+            .page(
+                &source_book,
+                "Link states",
+                "[[Absent|none]] [[Duplicate|duplicates]] [[Private|trashed]]",
+            )
+            .await?;
+        let (reader, role) = wiki.reader().await?;
+        wiki.acl(one.key, role, false).await?;
+        wiki.acl(two.key, role, false).await?;
+        wiki.sign_in(reader).await?;
+        let route = path(&source_book, &source);
+        for deleted in [false, true] {
+            if deleted {
+                TrashCan::new(&wiki.repo)
+                    .soft_destroy_page(&wiki.admin, private.key.id)
+                    .await?;
+            }
+            let html = wiki.html(&route).await?;
+            let doc = Document::from(html);
+            let states = doc.select("#prose span.ox-wikilink-unresolved[data-state=unresolved]");
+            assert_eq!(states.length(), 3);
+            assert_eq!(doc.select("#prose a.ox-wikilink").length(), 0);
+        }
+        wiki.sign_in(1).await?;
+        let html = wiki.html(&route).await?;
+        let doc = Document::from(html);
+        assert_eq!(
+            doc.select("#prose [data-state=deleted]").text().as_ref(),
+            "trashed"
+        );
+        assert_eq!(
+            doc.select("#prose [data-state=ambiguous]").text().as_ref(),
+            "duplicates"
+        );
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

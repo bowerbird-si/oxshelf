@@ -7,7 +7,9 @@ use futures_util::FutureExt;
 use multi_engine::{Namespace, close};
 use oxshelf_core::{
     DomainError,
+    attachments::AttachmentService,
     auth::UserContext,
+    collaboration::CommentRepo,
     config::OxShelfConfig,
     db::{
         DbKind, DbPool, Sql,
@@ -18,13 +20,15 @@ use oxshelf_core::{
     knowledge_graph::{MAX_SUBPAGE_DEPTH, WorkflowStatus, parse_wikilinks, validate_frontmatter},
     media::MediaStorage,
     models::{Entity, EntityKey, EntityType},
-    permissions::{EntityPermissionRule, JointPermissionBuilder, PermissionsUpdater},
+    permissions::{EntityPermissionRule, JointPermissionBuilder, Permission, PermissionsUpdater},
     references::{CrossLinkParser, ReferenceStore, ReferenceUpdater},
     repository::Repository,
     revisions::PageInput,
+    roles::RoleInput,
     schema::{self, TablePrefix},
-    search::SearchIndex,
+    search::{SearchIndex, SearchOptions, SearchRunner, SearchScope},
     trash::TrashCan,
+    users::UserInput,
 };
 use serde_json::json;
 use sqlx::AssertSqlSafe;
@@ -152,6 +156,41 @@ impl Fixture {
         Ok(())
     }
 
+    async fn editor(&self, email: &str) -> Result<(UserContext, u32)> {
+        let role = self
+            .repo
+            .create_role(
+                &self.admin,
+                &RoleInput {
+                    name: "Graph Test Editor",
+                    permissions: &[
+                        Permission::BookViewAll,
+                        Permission::PageViewAll,
+                        Permission::PageCreateAll,
+                        Permission::PageUpdateAll,
+                        Permission::PageDeleteAll,
+                        Permission::CommentCreateAll,
+                        Permission::AttachmentCreateAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = self
+            .repo
+            .create_user(
+                &self.admin,
+                &UserInput {
+                    name: "Jane Van Placeholder",
+                    email,
+                    password: Some("fixture-only password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        Ok((self.repo.user_context(user.id).await?, role.id))
+    }
+
     async fn link_state(&self, from: u64, raw: &str) -> Result<(String, Option<u64>)> {
         let table = self.table("oxshelf_wikilinks");
         let row = self
@@ -186,6 +225,7 @@ enum Case {
     Links,
     Metadata,
     Cutover,
+    WriteAuthorization,
 }
 
 async fn run(kind: DbKind, case: Case) -> Result {
@@ -199,6 +239,7 @@ async fn run(kind: DbKind, case: Case) -> Result {
             Case::Links => links(&f).await,
             Case::Metadata => metadata(&f).await,
             Case::Cutover => cutover_graph(&f, &ns).await,
+            Case::WriteAuthorization => write_authorization(&f).await,
         }
     })
     .catch_unwind()
@@ -359,6 +400,179 @@ async fn hierarchy(f: &Fixture) -> Result {
     Ok(())
 }
 
+async fn write_authorization(f: &Fixture) -> Result {
+    let repo = &f.repo;
+    let (editor, role) = f.editor("editor@example.test").await?;
+    let book = f.book("Write authorization").await?;
+    let parent = f.page(&book, None, "Parent", "").await?.key;
+    let child = f.page(&book, None, "Child", "Original").await?.key;
+    let grandchild = f.page(&book, None, "Grandchild", "").await?.key;
+    let allow = EntityPermissionRule {
+        role_id: role,
+        view: true,
+        update: true,
+        delete: true,
+        create: false,
+    };
+    let restricted = EntityPermissionRule {
+        update: false,
+        ..allow
+    };
+    f.rule(parent, restricted).await?;
+    let content = input("Draft", "Draft body");
+    for draft in [true, false] {
+        assert!(matches!(
+            repo.create_sub_page(&editor, (book.key.id, None), parent.id, &content, draft)
+                .await,
+            Err(DomainError::Forbidden)
+        ));
+    }
+    let flat = repo
+        .create_draft_page_with_input(&editor, book.key.id, None, &content)
+        .await?;
+    assert!(matches!(
+        repo.publish_draft_under(&editor, flat.entity.key.id, &content, Some(parent.id))
+            .await,
+        Err(DomainError::Forbidden)
+    ));
+    assert!(matches!(
+        repo.set_page_parent(&editor, child.id, Some(parent.id)).await,
+        Err(DomainError::Forbidden)
+    ));
+
+    repo.set_page_parent(&f.admin, child.id, Some(parent.id)).await?;
+    repo.set_page_parent(&f.admin, grandchild.id, Some(child.id))
+        .await?;
+    f.rule(child, allow).await?;
+    f.rule(parent, EntityPermissionRule { view: false, ..allow })
+        .await?;
+    assert!(matches!(
+        repo.update_page(&editor, child.id, &content).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        repo.save_draft(&editor, child.id, &content).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        repo.set_page_parent(&editor, child.id, None).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        repo.set_page_status(&editor, child.id, Some(WorkflowStatus::Verified))
+            .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        repo.set_page_frontmatter(&editor, child.id, Some(&json!({"state": "no"})))
+            .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        repo.move_page(&editor, child.id, book.key.id, None).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        TrashCan::new(repo).soft_destroy_page(&editor, child.id).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        repo.copy_entity(
+            &editor,
+            child,
+            &oxshelf_core::entities::CopyInput {
+                name: "Copied child",
+                book_id: Some(book.key.id),
+                chapter_id: None,
+            },
+            &ReferenceUpdater::default()
+        )
+        .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        CommentRepo::new(repo)
+            .api_create(&editor, child.id, "<p>Hidden comment</p>", None, "")
+            .await,
+        Err(DomainError::NotFound)
+    ));
+    let dir = tempfile::tempdir()?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
+    let storage = MediaStorage::new(&config, dir.path())?;
+    assert!(matches!(
+        AttachmentService::new(repo, &storage)
+            .link(
+                &editor,
+                child.id,
+                "Hidden attachment",
+                "https://example.test/attachment"
+            )
+            .await,
+        Err(DomainError::NotFound)
+    ));
+    assert_eq!(repo.page(child.id).await?.ok_or("lost child")?.text, "Original");
+
+    repo.move_page(&f.admin, child.id, book.key.id, None).await?;
+    assert_eq!(
+        repo.page_extension(child.id)
+            .await?
+            .ok_or("lost extension")?
+            .parent_page_id,
+        None
+    );
+    assert!(
+        repo.page_ancestors(&f.admin, child.id)
+            .await?
+            .ok_or("hidden child")?
+            .is_empty()
+    );
+    assert_eq!(
+        repo.page_ancestors(&f.admin, grandchild.id)
+            .await?
+            .ok_or("hidden grandchild")?
+            .iter()
+            .map(|e| e.key)
+            .collect::<Vec<_>>(),
+        [child]
+    );
+    assert_eq!(f.count("oxshelf_page_ancestors").await?, 1);
+
+    let chapter = f.chapter(&book, "Same chapter").await?;
+    let chapter_parent = f.page(&book, Some(&chapter), "Chapter parent", "").await?.key;
+    let chapter_child = f.page(&book, Some(&chapter), "Chapter child", "").await?.key;
+    repo.set_page_parent(&f.admin, chapter_child.id, Some(chapter_parent.id))
+        .await?;
+    let moved = repo
+        .move_page(&f.admin, chapter_child.id, book.key.id, Some(chapter.key.id))
+        .await?;
+    assert_eq!(moved.chapter_id, Some(chapter.key.id));
+    assert_eq!(
+        repo.page_extension(chapter_child.id)
+            .await?
+            .ok_or("lost extension")?
+            .parent_page_id,
+        None
+    );
+    assert_eq!(f.count("oxshelf_page_ancestors").await?, 1);
+
+    f.rule(parent, allow).await?;
+    let draft = repo
+        .create_sub_page(&editor, (book.key.id, None), parent.id, &content, true)
+        .await?;
+    // Even an administrator cannot bypass another user's private draft.
+    assert!(
+        TrashCan::new(repo)
+            .soft_destroy_page(&f.admin, parent.id)
+            .await
+            .is_err()
+    );
+    assert!(repo.visible_page(&editor, draft.entity.key.id).await?.is_some());
+    TrashCan::new(repo).soft_destroy_page(&editor, parent.id).await?;
+    assert!(repo.visible_page(&editor, draft.entity.key.id).await?.is_none());
+    assert!(repo.visible_page(&editor, parent.id).await?.is_none());
+    Ok(())
+}
+
 async fn visibility(f: &Fixture) -> Result {
     let repo = &f.repo;
     let guest = repo.public_user().await?;
@@ -411,6 +625,33 @@ async fn visibility(f: &Fixture) -> Result {
     assert_ne!(preview.etag(), etag);
     assert!(!preview.breadcrumbs().iter().any(|e| e.key == ch.key));
     f.rule(middle, DENY_PUBLIC).await?;
+    assert!(repo.visible_page(&guest, leaf.id).await?.is_none());
+    assert!(repo.resolve_link(&guest, leaf.id).await?.is_none());
+    assert!(repo.visible_entity(&guest, leaf).await?.is_none());
+    let (count, recent) = repo
+        .visible_profile_content(&guest, f.admin.id(), EntityType::Page)
+        .await?;
+    assert_eq!(count, 2);
+    assert!(
+        recent
+            .iter()
+            .all(|row| row.entity.key != leaf && row.entity.key != middle)
+    );
+    assert!(
+        repo.visible_profile_activity(&guest, f.admin.id())
+            .await?
+            .iter()
+            .all(|row| row.target.entity.key != leaf && row.target.entity.key != middle)
+    );
+    for search in [
+        SearchRunner::new(repo, &guest),
+        SearchRunner::for_api(repo, &guest),
+    ] {
+        let results = search
+            .run(&SearchOptions::parse("subtree", false), SearchScope::All, 1, 10)
+            .await?;
+        assert_eq!(results.total, 0);
+    }
     let graph = repo
         .knowledge_graph(&guest, root, 2, 64, 128)
         .await?
@@ -502,6 +743,35 @@ async fn links(f: &Fixture) -> Result {
         f.link_state(markdown.id, "Book Two/Matching").await?,
         ("resolved".into(), Some(remote.id))
     );
+    let excluded = f.page(&one, None, "Code target", "").await?.key;
+    let code = repo
+        .create_page(
+            &f.admin,
+            one.key.id,
+            None,
+            &PageInput {
+                name: Some("Code sample"),
+                markdown: Some(
+                    "Outside `inline code\n[[Code target]]` after.\n\n> ```\n> [[Code target]]\n> ```",
+                ),
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity
+        .key;
+    assert!(f.link_state(code.id, "Code target").await.is_err());
+    assert_eq!(
+        ReferenceStore::new(repo)
+            .incoming_count(&f.admin, excluded)
+            .await?,
+        0
+    );
+    let code_graph = repo
+        .knowledge_graph(&f.admin, code, 1, 64, 128)
+        .await?
+        .ok_or("code sample hidden")?;
+    assert!(code_graph.edges().is_empty());
     let other_source = f.page(&three, None, "Other source", "[[Matching]]").await?.key;
     assert_eq!(
         f.link_state(source.id, "Matching").await?,
@@ -528,6 +798,38 @@ async fn links(f: &Fixture) -> Result {
         f.link_state(other_source.id, "Matching").await?,
         ("ambiguous".into(), None)
     );
+    let guest = repo.public_user().await?;
+    async fn projection(
+        repo: &Repository,
+        viewer: &UserContext,
+        source: EntityKey,
+    ) -> Result<(oxshelf_core::knowledge_graph::WikiLinkState, Option<Entity>)> {
+        Ok(repo.visible_wikilinks(viewer, source.id).await?["Matching"][0].clone())
+    }
+    f.rule(local, DENY_PUBLIC).await?;
+    f.rule(remote, DENY_PUBLIC).await?;
+    assert_eq!(
+        projection(repo, &guest, other_source).await?.0,
+        oxshelf_core::knowledge_graph::WikiLinkState::Unresolved
+    );
+    f.rule(remote, ALLOW_PUBLIC).await?;
+    for from in [other_source, source] {
+        let (state, target) = projection(repo, &guest, from).await?;
+        assert_eq!(state, oxshelf_core::knowledge_graph::WikiLinkState::Resolved);
+        assert_eq!(target.map(|e| e.key), Some(remote));
+    }
+    assert_eq!(ReferenceStore::new(repo).incoming_count(&guest, remote).await?, 3);
+    let projected_graph = repo
+        .knowledge_graph(&guest, other_source, 1, 64, 128)
+        .await?
+        .ok_or("source hidden")?;
+    assert_eq!(projected_graph.edges(), &[(other_source, remote)]);
+    f.rule(local, ALLOW_PUBLIC).await?;
+    assert_eq!(
+        projection(repo, &guest, other_source).await?.0,
+        oxshelf_core::knowledge_graph::WikiLinkState::Ambiguous
+    );
+
     let refs = ReferenceStore::new(repo);
     assert_eq!(refs.incoming_count(&f.admin, local).await?, 1);
     repo.update_page(&f.admin, local.id, &input("Renamed page", ""))
@@ -634,6 +936,25 @@ async fn metadata(f: &Fixture) -> Result {
             .key,
         book.key
     );
+    let status_write = repo.page_extension(page.id).await?.ok_or("extension not found")?;
+    assert!(status_write.status_updated_at.is_some());
+    assert_eq!(status_write.status_updated_by, Some(f.admin.id()));
+    // A distinguishable audit time catches same-second timestamp overwrites.
+    f.run(format!(
+        "UPDATE {} SET status_updated_at='2001-02-03 04:05:06' WHERE page_id={}",
+        f.table("oxshelf_page_extensions"),
+        page.id
+    ))
+    .await?;
+    let initial_audit = repo.page_extension(page.id).await?.ok_or("extension not found")?;
+    let (editor, _) = f.editor("metadata-editor@example.test").await?;
+    let parent = f.page(&book, None, "Workflow parent", "").await?.key;
+    repo.set_page_frontmatter(&editor, page.id, Some(&json!({"updated": true})))
+        .await?;
+    repo.set_page_parent(&editor, page.id, Some(parent.id)).await?;
+    let edited = repo.page_extension(page.id).await?.ok_or("extension not found")?;
+    assert_eq!(edited.status_updated_at, initial_audit.status_updated_at);
+    assert_eq!(edited.status_updated_by, initial_audit.status_updated_by);
     let after = repo
         .hover_preview(&f.admin, page.id)
         .await?
@@ -703,6 +1024,13 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace) -> Result {
     f.repo
         .set_page_frontmatter(&f.admin, 90, Some(&json!({"n":1.0,"body":"example"})))
         .await?;
+    let original = f
+        .repo
+        .page_extension(90)
+        .await?
+        .ok_or("missing source extension")?;
+    assert!(original.status_updated_at.is_some());
+    assert_eq!(original.status_updated_by, Some(f.admin.id()));
     let parent = EntityKey::new(93, EntityType::Page);
     let graph = f
         .repo
@@ -781,6 +1109,8 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace) -> Result {
         let copied = copied?.ok_or("missing copied extension")?;
         assert_eq!(copied.parent_page_id, Some(93));
         assert_eq!(copied.workflow_status, Some(WorkflowStatus::Verified));
+        assert_eq!(copied.status_updated_at, original.status_updated_at);
+        assert_eq!(copied.status_updated_by, original.status_updated_by);
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })
     .catch_unwind()
@@ -886,6 +1216,10 @@ macro_rules! matrix {
             #[tokio::test]
             async fn hierarchy_and_trash() -> Result {
                 run(DbKind::$kind, Case::Hierarchy).await
+            }
+            #[tokio::test]
+            async fn hierarchy_write_authorization() -> Result {
+                run(DbKind::$kind, Case::WriteAuthorization).await
             }
             #[tokio::test]
             async fn graph_visibility() -> Result {

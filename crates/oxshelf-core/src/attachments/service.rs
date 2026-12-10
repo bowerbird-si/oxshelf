@@ -410,17 +410,23 @@ impl<'a> AttachmentService<'a> {
 
     /// Changes attachment ordering atomically. All supplied entries must be on
     /// the specified page and editable by the actor.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::attachments::AttachmentService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// service.sort(actor, 7, &[2, 1]).await
+    /// # }
+    /// ```
     pub async fn sort(&self, actor: &UserContext, page: u64, order: &[u32]) -> DomainResult<()> {
-        self.page(actor, page, true).await?;
         if order.len() > 4096 || order.is_empty() || order.iter().collect::<HashSet<_>>().len() != order.len()
         {
             return Err(DomainError::Invalid("invalid attachment order"));
         }
         let table = self.repo.table("attachments");
-        let mut tx = self.repo.pool.begin_write().await?;
+        let mut tx = self.repo.begin_domain().await?;
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
             .await?;
+        self.page_on(&mut tx, actor, page, true).await?;
         for (position, id) in order.iter().copied().enumerate() {
             let row = self.row(&mut tx, id, true).await?;
             if row.uploaded_to != page {

@@ -105,6 +105,22 @@ pub struct PageExtension {
     /// # }
     /// ```
     pub workflow_status: Option<WorkflowStatus>,
+    /// Time of the last status write, including a status clear.
+    ///
+    /// ```
+    /// # fn example(ext: oxshelf_core::knowledge_graph::PageExtension) {
+    /// let changed_at = ext.status_updated_at;
+    /// # }
+    /// ```
+    pub status_updated_at: Option<OffsetDateTime>,
+    /// User who last changed or cleared the status.
+    ///
+    /// ```
+    /// # fn example(ext: oxshelf_core::knowledge_graph::PageExtension) {
+    /// let changed_by = ext.status_updated_by;
+    /// # }
+    /// ```
+    pub status_updated_by: Option<u32>,
     /// Validated JSON object, when present.
     ///
     /// ```
@@ -133,6 +149,8 @@ impl crate::db::FromDbRow for PageExtension {
                 .as_deref()
                 .map(WorkflowStatus::from_sql)
                 .transpose()?,
+            status_updated_at: row.try_get("status_updated_at")?,
+            status_updated_by: row.try_get("status_updated_by")?,
             frontmatter: row.try_get::<Option<Json<Value>>, _>("frontmatter")?.map(|v| v.0),
             updated_at: row.try_get("updated_at")?,
         })
@@ -262,10 +280,10 @@ impl Repository {
         self.authorize_page_extension(&mut tx, actor, page).await?;
         let table = self.table("oxshelf_page_extensions");
         query(AssertSqlSafe(format!(
-            "UPDATE {table} SET workflow_status=?,updated_at=? WHERE page_id=?"
+            "UPDATE {table} SET workflow_status=?,updated_at=CURRENT_TIMESTAMP,status_updated_at=CURRENT_TIMESTAMP,status_updated_by=? WHERE page_id=?"
         )))
         .bind(status.map(WorkflowStatus::as_str))
-        .bind(OffsetDateTime::now_utc())
+        .bind(actor.id())
         .bind(page)
         .execute(&mut *tx)
         .await?;
@@ -377,7 +395,6 @@ impl Repository {
             JOIN {p} p ON p.page_id=e.id WHERE e.deleted_at IS NULL AND x.workflow_status IS NOT NULL AND p.draft=FALSE"));
         let access = PermissionApplicator::new(self, viewer);
         access.restrict_navigation_sql(&mut q);
-        access.restrict_page_ancestors_sql(&mut q);
         q.push(" GROUP BY e.book_id,x.workflow_status ORDER BY e.book_id,x.workflow_status");
         let rows: Vec<(u64, String, i64)> = q.build_query_as().fetch_all(&self.pool).await?;
         let mut result = BTreeMap::<_, Vec<_>>::new();
@@ -412,13 +429,7 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &entity, Permission::View).await?;
         access.require(db, &entity, Permission::Update).await?;
-        let mut q = QueryBuilder::new("SELECT e.id");
-        self.graph_from(&mut q, actor, true);
-        q.push(" AND e.type='page' AND e.id=").push_bind(page);
-        q.build_query_scalar::<u64>()
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or(DomainError::NotFound)?;
+        self.require_graph_page_on(db, actor, page).await?;
         self.ensure_page_extension(db, page).await?;
         Ok(())
     }

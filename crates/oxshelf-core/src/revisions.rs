@@ -712,7 +712,9 @@ impl Repository {
                 .filter(|id| *id != 0)
                 .map(|id| EntityKey::new(id, EntityType::Chapter))
                 .or_else(|| page.entity.book_id.map(|id| EntityKey::new(id, EntityType::Book)));
-            if let Some(parent) = parent.filter(|parent| Some(*parent) != current) {
+            if let Some(parent) = parent
+                && (Some(parent) != current || self.page_parent_on(&mut tx, page_id).await?.is_some())
+            {
                 PermissionApplicator::new(self, actor)
                     .require(&mut tx, &page.entity, Permission::Delete)
                     .await?;
@@ -874,6 +876,7 @@ impl Repository {
         let row = self.lock_entity(db, key(id)).await?;
         let access = PermissionApplicator::new(self, actor);
         self.require_draft_owner(db, actor, &row).await?;
+        self.require_page_hierarchy_on(db, actor, id).await?;
         access.require(db, &row, Permission::View).await?;
         if action != Permission::View {
             access.require(db, &row, action).await?;

@@ -34,6 +34,9 @@ async fn visible_on(
     {
         return Err(DomainError::NotFound);
     }
+    if key.kind == crate::models::EntityType::Page {
+        repo.require_page_hierarchy_on(db, actor, key.id).await?;
+    }
     Ok(entity)
 }
 

@@ -77,7 +77,12 @@ pub(super) async fn preview(req: &WebRequest<'_>, kind: &str, id: &str) -> Resul
         .entity_hover_preview(req.actor()?, key)
         .await?
         .ok_or_else(missing)?;
-    let etag = format!("\"{}\"", preview.etag());
+    let now = jiff::ZonedDateTime::now();
+    let updated_relative = preview
+        .updated_at()
+        .and_then(|time| wiki::relative_activity_time(time, &now, &req.ctx.locale));
+    let validator = json!([preview.etag(), req.ctx.locale, updated_relative]).to_string();
+    let etag = format!("\"{}\"", oxshelf_core::auth::sha256_hex(validator.as_bytes()));
     let unchanged = req
         .headers
         .get_all(header::IF_NONE_MATCH)
@@ -88,13 +93,13 @@ pub(super) async fn preview(req: &WebRequest<'_>, kind: &str, id: &str) -> Resul
     let mut response = if unchanged {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        let now = jiff::ZonedDateTime::now();
         Json(json!({
             "title": preview.title(),
             "breadcrumbs": preview.breadcrumbs().iter().map(|e| json!({"label":e.name})).collect::<Vec<_>>(),
             "excerpt": preview.excerpt(),
             "status": preview.workflow_status().map(WorkflowStatus::as_str),
-            "updated_relative": preview.updated_at().and_then(|time| wiki::relative_activity_time(time, &now, &req.ctx.locale)),
+            "updated_at": preview.updated_at().and_then(|time| time.format(&time::format_description::well_known::Rfc3339).ok()),
+            "updated_relative": updated_relative,
         })).into_response()
     };
     response.headers_mut().insert(

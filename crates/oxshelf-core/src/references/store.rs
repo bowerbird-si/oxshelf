@@ -31,6 +31,13 @@ impl<'a> ReferenceStore<'a> {
     }
 
     /// Returns only published, visible sources of backlinks to a visible target.
+    ///
+    /// ```no_run
+    /// # async fn example(store: &oxshelf_core::references::ReferenceStore<'_>, actor: &oxshelf_core::auth::UserContext, key: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let backlinks = store.incoming(actor, key).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn incoming(
         &self,
         viewer: &UserContext,
@@ -38,8 +45,7 @@ impl<'a> ReferenceStore<'a> {
     ) -> DomainResult<Vec<(Entity, Option<String>)>> {
         let mut tx = self.0.begin_domain().await?;
         self.require_target(&mut tx, viewer, target).await?;
-        let mut q = QueryBuilder::new("SELECT e.*,b.slug AS book_slug");
-        self.incoming_query(&mut q, viewer, target);
+        let mut q = self.incoming_query("SELECT e.*,b.slug AS book_slug", viewer, target);
         q.push(" ORDER BY e.name,e.id,e.type");
         #[derive(sqlx::FromRow)]
         struct Source {
@@ -70,8 +76,7 @@ impl<'a> ReferenceStore<'a> {
     pub async fn incoming_count(&self, viewer: &UserContext, target: EntityKey) -> DomainResult<i64> {
         let mut tx = self.0.begin_domain().await?;
         self.require_target(&mut tx, viewer, target).await?;
-        let mut q = QueryBuilder::new("SELECT COUNT(*)");
-        self.incoming_query(&mut q, viewer, target);
+        let mut q = self.incoming_query("SELECT COUNT(*)", viewer, target);
         let count = q.build_query_scalar().fetch_one(&mut *tx).await?;
         tx.commit().await?;
         Ok(count)
@@ -90,24 +95,29 @@ impl<'a> ReferenceStore<'a> {
             .ok_or(DomainError::NotFound)
     }
 
-    fn incoming_query(&self, q: &mut QueryBuilder, viewer: &UserContext, target: EntityKey) {
-        self.0.graph_visible_from(q, viewer);
+    fn incoming_query(&self, select: &str, viewer: &UserContext, target: EntityKey) -> QueryBuilder {
+        let mut q = QueryBuilder::new("");
+        if target.kind == EntityType::Page {
+            self.0.projected_wiki_cte(&mut q, viewer, target, false);
+            q.push(" ");
+        }
+        q.push(select);
+        self.0.graph_visible_from(&mut q, viewer);
         let refs = self.0.table("references");
-        let wiki = self.0.table("oxshelf_wikilinks");
         q.push(format!(
             " AND (EXISTS (SELECT 1 FROM {refs} r WHERE r.from_id=e.id AND r.from_type=e.type AND r.to_id="
         ))
         .push_bind(target.id)
         .push(" AND r.to_type=")
         .push_bind(target.kind.as_str())
-        .push(format!(
-            ") OR (e.type='page' AND EXISTS (SELECT 1 FROM {wiki} w WHERE w.from_page_id=e.id
-             AND w.state='resolved' AND w.resolved_entity_id="
-        ))
-        .push_bind(target.id)
-        .push(" AND w.resolved_entity_type=")
-        .push_bind(target.kind.as_str())
-        .push(")))");
+        .push(")");
+        if target.kind == EntityType::Page {
+            q.push(" OR (e.type='page' AND EXISTS (SELECT 1 FROM projected_wiki w WHERE w.from_page_id=e.id AND w.target_id=")
+                .push_bind(target.id)
+                .push("))");
+        }
+        q.push(")");
+        q
     }
 
     /// Rebuilds the reference graph in short transactions. Requires settings management permission.

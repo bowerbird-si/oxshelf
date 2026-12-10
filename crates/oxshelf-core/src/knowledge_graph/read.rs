@@ -1,5 +1,5 @@
 use crate::{
-    DomainResult,
+    DomainError, DomainResult,
     auth::UserContext,
     db::{DbConn, QueryBuilder, query_as},
     models::{Entity, EntityKey, EntityType, Page},
@@ -171,7 +171,36 @@ impl Repository {
         } else {
             q.push(" AND (e.type<>'page' OR p.draft=FALSE)");
         }
-        access.restrict_page_ancestors_sql(q);
+    }
+
+    // Keep BookStack's flat-page mutation contract. For a nested page, the
+    // complete chain (and its book) must also be visible under the domain lock.
+    pub(crate) async fn require_page_hierarchy_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: u64,
+    ) -> DomainResult<()> {
+        if self.page_parent_on(db, page).await?.is_some() {
+            self.require_graph_page_on(db, actor, page).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn require_graph_page_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: u64,
+    ) -> DomainResult<()> {
+        let mut q = QueryBuilder::new("SELECT e.id");
+        self.graph_from(&mut q, actor, true);
+        q.push(" AND e.type='page' AND e.id=").push_bind(page);
+        q.build_query_scalar::<u64>()
+            .fetch_optional(db)
+            .await?
+            .ok_or(DomainError::NotFound)?;
+        Ok(())
     }
 
     pub(crate) async fn graph_entity_on(
@@ -540,11 +569,17 @@ impl Repository {
         node: EntityKey,
     ) -> sqlx::Result<Vec<Neighbor>> {
         let refs = self.table("references");
-        let wiki = self.table("oxshelf_wikilinks");
         let e = self.table("entities");
         let p = self.table("entity_page_data");
-        let mut q = QueryBuilder::new(format!(
-            "WITH edges AS (SELECT to_id AS id,to_type AS type,0 AS incoming_ref,1 AS outgoing_ref,0 AS incoming_wiki,0 AS outgoing_wiki FROM {refs} WHERE from_id="
+        let mut q = QueryBuilder::new("");
+        if node.kind == EntityType::Page {
+            self.projected_wiki_cte(&mut q, viewer, node, true);
+            q.push(", ");
+        } else {
+            q.push("WITH ");
+        }
+        q.push(format!(
+            "edges AS (SELECT to_id AS id,to_type AS type,0 AS incoming_ref,1 AS outgoing_ref,0 AS incoming_wiki,0 AS outgoing_wiki FROM {refs} WHERE from_id="
         ));
         q.push_bind(node.id)
             .push(" AND from_type=")
@@ -555,10 +590,10 @@ impl Repository {
             .push_bind(node.id)
             .push(" AND to_type=")
             .push_bind(node.kind.as_str());
-        q.push(format!(" UNION ALL SELECT from_page_id,'page',0,0,1,0 FROM {wiki} WHERE state='resolved' AND resolved_entity_id="))
-            .push_bind(node.id).push(" AND resolved_entity_type=").push_bind(node.kind.as_str());
         if node.kind == EntityType::Page {
-            q.push(format!(" UNION ALL SELECT resolved_entity_id,'page',0,0,0,1 FROM {wiki} WHERE state='resolved' AND resolved_entity_type='page' AND from_page_id="))
+            q.push(" UNION ALL SELECT from_page_id,'page',0,0,1,0 FROM projected_wiki WHERE target_id=")
+                .push_bind(node.id);
+            q.push(" UNION ALL SELECT target_id,'page',0,0,0,1 FROM projected_wiki WHERE from_page_id=")
                 .push_bind(node.id);
         }
         q.push(format!(

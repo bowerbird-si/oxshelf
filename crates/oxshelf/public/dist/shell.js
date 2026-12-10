@@ -875,6 +875,22 @@
     active = null;
   }
 
+  function previewRelativeTime(data) {
+    const seconds = (Date.parse(data.updated_at) - Date.now()) / 1000;
+    if (!Number.isFinite(seconds)) return data.updated_relative;
+    try {
+      const format = new Intl.RelativeTimeFormat(document.documentElement.lang || 'en', { numeric: 'auto' });
+      const magnitude = Math.abs(seconds);
+      const [unit, width] = [
+        ['year', 31536000], ['month', 2592000], ['week', 604800],
+        ['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1],
+      ].find(([, width]) => magnitude >= width) || ['second', 1];
+      return format.format(Math.trunc(seconds / width), unit);
+    } catch {
+      return data.updated_relative;
+    }
+  }
+
   function showPreview(anchor, data) {
     if (!anchor.isConnected) return;
     const card = element('div');
@@ -886,8 +902,9 @@
     card.append(element('strong', data.title));
     if (data.excerpt) card.append(element('p', data.excerpt));
     const status = statuses.get(data.status);
-    if (status || data.updated_relative) {
-      card.append(element('small', [status, data.updated_relative].filter(Boolean).join(' · ')));
+    const relative = previewRelativeTime(data);
+    if (status || relative) {
+      card.append(element('small', [status, relative].filter(Boolean).join(' · ')));
     }
     document.body.append(card);
     const rect = anchor.getBoundingClientRect();

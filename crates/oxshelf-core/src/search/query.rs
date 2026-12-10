@@ -144,7 +144,8 @@ impl<'a> SearchRunner<'a> {
         }
     }
 
-    /// Uses an entity's own visibility for API search, independent of parent book visibility.
+    /// Uses entity visibility for API search. Unlike navigation search, a flat
+    /// page does not additionally require its book to be visible.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
@@ -560,7 +561,6 @@ impl<'a> SearchRunner<'a> {
             permissions.restrict_entity_sql(q);
         } else {
             permissions.restrict_navigation_sql(q);
-            permissions.restrict_page_ancestors_sql(q);
         }
         permissions.restrict_drafts_sql(q);
     }

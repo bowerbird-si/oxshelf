@@ -2959,7 +2959,9 @@ async fn render_v2_page(
         })
         .collect();
     let mut new_sub_page_url = String::new();
-    if ancestors.len() < usize::from(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH) {
+    if ancestors.len() < usize::from(oxshelf_core::knowledge_graph::MAX_SUBPAGE_DEPTH)
+        && access(req, &page.entity, Permission::PageUpdate).await?
+    {
         let parent = if let Some(id) = page.entity.chapter_id.filter(|id| *id != 0) {
             repo.visible_graph_entity(actor, EntityKey::new(id, Chapter))
                 .await?

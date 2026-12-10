@@ -296,25 +296,58 @@ async fn resolve(
     qualifier: Option<&str>,
     name: &str,
 ) -> sqlx::Result<(Option<u64>, WikiLinkState)> {
+    candidate_resolution(
+        candidate_query(db, prefix, None, qualifier, name),
+        db,
+        source_book,
+        qualifier,
+    )
+    .await
+}
+
+fn candidate_query(
+    db: &DbConn,
+    prefix: &TablePrefix,
+    viewer: Option<(&crate::repository::Repository, &crate::auth::UserContext)>,
+    qualifier: Option<&str>,
+    name: &str,
+) -> QueryBuilder {
     let entities = prefix.quoted_table(db.kind(), "entities");
     let pages = prefix.quoted_table(db.kind(), "entity_page_data");
     let exact = |expression| db.kind().exact_text(expression);
-    let mut q = QueryBuilder::new(format!(
-        "SELECT e.id,e.book_id FROM {entities} e JOIN {pages} p ON p.page_id=e.id
-         JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
-         WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=FALSE AND {}=",
-        exact("e.name")
-    ));
-    q.push_bind(name);
+    let mut q = QueryBuilder::new("SELECT e.id,e.book_id");
+    if let Some((repo, viewer)) = viewer {
+        repo.graph_visible_from(&mut q, viewer);
+    } else {
+        q.push(format!(
+            " FROM {entities} e JOIN {pages} p ON p.page_id=e.id
+             JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+             WHERE e.deleted_at IS NULL AND p.draft=FALSE"
+        ));
+    }
+    q.push(format!(" AND e.type='page' AND {}=", exact("e.name")))
+        .push_bind(name);
     if let Some(book) = qualifier {
         q.push(format!(" AND ({}=", exact("b.slug")))
             .push_bind(book)
             .push(format!(" OR {}=", exact("b.name")))
             .push_bind(book)
             .push(")");
-    } else if let Some(book) = source_book {
-        // Sorting by book affinity lets two rows distinguish a unique local
-        // match, a unique global match, and all ambiguous cases.
+    }
+    q
+}
+
+async fn candidate_resolution(
+    mut q: QueryBuilder,
+    db: &mut DbConn,
+    source_book: Option<u64>,
+    qualifier: Option<&str>,
+) -> sqlx::Result<(Option<u64>, WikiLinkState)> {
+    if qualifier.is_none()
+        && let Some(book) = source_book
+    {
+        // Two rows distinguish a unique local match, a unique global
+        // match, and all ambiguous cases.
         q.push(" ORDER BY CASE WHEN e.book_id=")
             .push_bind(book)
             .push(" THEN 0 ELSE 1 END");
@@ -378,9 +411,59 @@ async fn refresh_pending(db: &mut DbConn, prefix: &TablePrefix, scope: PendingSc
 type VisibleResolutions = HashMap<String, VecDeque<(WikiLinkState, Option<crate::models::Entity>)>>;
 
 impl crate::repository::Repository {
-    /// Projects the wiki index for a visible page. Hidden resolutions become
-    /// unresolved entries without target metadata. Repeated occurrences
-    /// retain their individually indexed resolution in source order.
+    // Project the same visible bindings used in prose before counting or
+    // limiting graph peers. Limit the index scan to sources or names that
+    // could contribute to this particular neighborhood.
+    pub(crate) fn projected_wiki_cte(
+        &self,
+        q: &mut QueryBuilder,
+        viewer: &crate::auth::UserContext,
+        endpoint: EntityKey,
+        outgoing: bool,
+    ) {
+        let wiki = self.table("oxshelf_wikilinks");
+        let exact = |column| self.kind().exact_text(column);
+        q.push("WITH wiki_pages AS (SELECT e.id,e.name,e.book_id,b.slug AS book_slug,b.name AS book_name");
+        self.graph_visible_from(q, viewer);
+        q.push(" AND e.type='page'), wiki_candidates AS (");
+        q.push(format!(
+            "SELECT w.id,w.from_page_id,t.id AS target_id,
+                RANK() OVER (PARTITION BY w.id ORDER BY CASE
+                  WHEN bound.id IS NOT NULL THEN 0
+                  WHEN w.target_book_slug IS NULL AND s.book_id=t.book_id THEN 1 ELSE 2 END) AS affinity
+             FROM {wiki} w JOIN wiki_pages s ON s.id=w.from_page_id
+             LEFT JOIN wiki_pages bound ON bound.id=w.resolved_entity_id AND w.state='resolved'
+             JOIN wiki_pages t ON (t.id=bound.id OR (bound.id IS NULL AND {}={}
+               AND (w.target_book_slug IS NULL OR {}={} OR {}={})))
+             WHERE w.state<>'deleted' AND (w.resolved_entity_id=",
+            exact("t.name"),
+            exact("w.target_page_name"),
+            exact("t.book_slug"),
+            exact("w.target_book_slug"),
+            exact("t.book_name"),
+            exact("w.target_book_slug")
+        ));
+        q.push_bind(endpoint.id);
+        q.push(format!(
+            " OR EXISTS (SELECT 1 FROM wiki_pages endpoint_page WHERE {}={} AND endpoint_page.id=",
+            exact("endpoint_page.name"),
+            exact("w.target_page_name")
+        ))
+        .push_bind(endpoint.id)
+        .push(")");
+        if outgoing {
+            q.push(" OR w.from_page_id=").push_bind(endpoint.id);
+        }
+        q.push(
+            ")), projected_wiki AS (
+              SELECT from_page_id,MIN(target_id) AS target_id FROM wiki_candidates
+              WHERE affinity=1 GROUP BY id,from_page_id HAVING COUNT(*)=1
+             )",
+        );
+    }
+
+    /// Projects wikilinks in source order using only candidates the viewer can see.
+    /// A visible durable binding takes precedence over a fresh name match.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
@@ -394,19 +477,31 @@ impl crate::repository::Repository {
         source: u64,
     ) -> DomainResult<VisibleResolutions> {
         let mut tx = self.begin_domain().await?;
-        if self
-            .graph_entity_on(&mut tx, viewer, EntityKey::new(source, EntityType::Page))
+        let links = self.visible_wikilinks_on(&mut tx, viewer, source).await?;
+        tx.commit().await?;
+        Ok(links)
+    }
+
+    pub(super) async fn visible_wikilinks_on(
+        &self,
+        db: &mut DbConn,
+        viewer: &crate::auth::UserContext,
+        source: u64,
+    ) -> sqlx::Result<VisibleResolutions> {
+        let Some(source) = self
+            .graph_entity_on(db, viewer, EntityKey::new(source, EntityType::Page))
             .await?
-            .is_none()
-        {
+        else {
             return Ok(HashMap::new());
-        }
+        };
         let wiki = self.table("oxshelf_wikilinks");
-        let entries: Vec<(String, String, Option<u64>)> = query_as(AssertSqlSafe(format!(
-            "SELECT raw_target,state,resolved_entity_id FROM {wiki} WHERE from_page_id=? ORDER BY id"
+        type IndexedLink = (String, String, Option<u64>, Option<String>, String);
+        let entries: Vec<IndexedLink> = query_as(AssertSqlSafe(format!(
+            "SELECT raw_target,state,resolved_entity_id,target_book_slug,target_page_name
+             FROM {wiki} WHERE from_page_id=? ORDER BY id"
         )))
-        .bind(source)
-        .fetch_all(&mut *tx)
+        .bind(source.key.id)
+        .fetch_all(&mut *db)
         .await?;
         let mut q = QueryBuilder::new("SELECT e.*");
         self.graph_visible_from(&mut q, viewer);
@@ -414,28 +509,55 @@ impl crate::repository::Repository {
             " AND e.type='page' AND EXISTS (SELECT 1 FROM {wiki} w
             WHERE w.from_page_id="
         ))
-        .push_bind(source)
+        .push_bind(source.key.id)
         .push(" AND w.state='resolved' AND w.resolved_entity_type=e.type AND w.resolved_entity_id=e.id)");
-        let visible: Vec<crate::models::Entity> = q.build_query_as().fetch_all(&mut *tx).await?;
-        tx.commit().await?;
+        let visible: Vec<crate::models::Entity> = q.build_query_as().fetch_all(&mut *db).await?;
         let visible: HashMap<_, _> = visible
             .into_iter()
             .map(|entity| (entity.key.id, entity))
             .collect();
         let mut projected = VisibleResolutions::new();
-        for (raw, state, target) in entries {
-            let entity = if state == "resolved" {
-                target.and_then(|id| visible.get(&id).cloned())
+        let mut candidates: HashMap<_, (WikiLinkState, Option<crate::models::Entity>)> = HashMap::new();
+        for (raw, state, target, qualifier, name) in entries {
+            let resolution = if let Some(entity) = target
+                .and_then(|id| visible.get(&id))
+                .filter(|_| state == "resolved")
+            {
+                (WikiLinkState::Resolved, Some(entity.clone()))
+            } else if state == "deleted" {
+                let state = if viewer.has(crate::permissions::Permission::SettingsManage) {
+                    WikiLinkState::Deleted
+                } else {
+                    WikiLinkState::Unresolved
+                };
+                (state, None)
             } else {
-                None
+                // A hidden durable binding cannot override visible name matches.
+                let key = (qualifier, name);
+                match candidates.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let (qualifier, name) = slot.key();
+                        let q = candidate_query(
+                            db,
+                            &self.prefix,
+                            Some((self, viewer)),
+                            qualifier.as_deref(),
+                            name,
+                        );
+                        let (id, state) =
+                            candidate_resolution(q, db, source.book_id, qualifier.as_deref()).await?;
+                        let entity = if let Some(id) = id {
+                            self.graph_entity_on(db, viewer, EntityKey::new(id, EntityType::Page))
+                                .await?
+                        } else {
+                            None
+                        };
+                        slot.insert((state, entity)).clone()
+                    }
+                }
             };
-            let state = match state.as_str() {
-                "ambiguous" => WikiLinkState::Ambiguous,
-                "deleted" => WikiLinkState::Deleted,
-                _ if entity.is_some() => WikiLinkState::Resolved,
-                _ => WikiLinkState::Unresolved,
-            };
-            projected.entry(raw).or_default().push_back((state, entity));
+            projected.entry(raw).or_default().push_back(resolution);
         }
         Ok(projected)
     }

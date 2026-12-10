@@ -829,9 +829,6 @@ impl Repository {
             .push(" AND (e.type<>'page' OR p.draft=FALSE)");
         let access = PermissionApplicator::new(self, actor);
         access.restrict_navigation_sql(&mut query);
-        if kind == EntityType::Page {
-            access.restrict_page_ancestors_sql(&mut query);
-        }
         query
             .push(" ORDER BY ")
             .push(sort.0.column())
@@ -869,7 +866,6 @@ impl Repository {
             .push_bind(book);
         let access = PermissionApplicator::new(self, actor);
         access.restrict_navigation_sql(&mut query);
-        access.restrict_page_ancestors_sql(&mut query);
         access.restrict_drafts_sql(&mut query);
         query
             .push(" ORDER BY draft DESC,e.priority")
@@ -1716,6 +1712,7 @@ impl Repository {
         access.require(db, &source, Permission::Delete).await?;
         if key.kind == EntityType::Page {
             self.require_draft_owner(db, actor, &source).await?;
+            self.require_page_hierarchy_on(db, actor, key.id).await?;
         }
         let parent = self.lock_parent(db, book, chapter).await?;
         access.require(db, &parent, Permission::View).await?;
@@ -1730,7 +1727,9 @@ impl Repository {
                 },
             )
             .await?;
-        if (source.book_id, source.chapter_id.filter(|id| *id != 0)) == (Some(book), chapter) {
+        if (source.book_id, source.chapter_id.filter(|id| *id != 0)) == (Some(book), chapter)
+            && (key.kind != EntityType::Page || self.page_parent_on(db, key.id).await?.is_none())
+        {
             return Ok((source, None));
         }
         let moved_children = if key.kind == EntityType::Page {
@@ -1802,9 +1801,8 @@ impl Repository {
             PermissionApplicator::new(self, actor)
                 .require(db, &book, Permission::View)
                 .await?;
-            if self.graph_entity_on(db, actor, source.key).await?.is_none()
-                || !self.can_reparent_all(db, actor, &pages).await?
-            {
+            self.require_graph_page_on(db, actor, source.key.id).await?;
+            if !self.can_reparent_all(db, actor, &pages).await? {
                 return Err(DomainError::Forbidden);
             }
             // Detaching can only reduce the depth of this subtree.
@@ -1852,6 +1850,9 @@ impl Repository {
     ) -> DomainResult<bool> {
         let access = PermissionApplicator::new(self, actor);
         for row in rows {
+            if row.deleted_at.is_none() {
+                self.require_page_hierarchy_on(db, actor, row.key.id).await?;
+            }
             // View also enforces ownership of drafts, even for an administrator.
             for action in [Permission::View, Permission::Update, Permission::Delete] {
                 if !access.check_on(db, row, action).await? {
@@ -1891,6 +1892,9 @@ impl Repository {
         let source = self.lock_entity(db, key).await?;
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &source, Permission::View).await?;
+        if key.kind == EntityType::Page {
+            self.require_page_hierarchy_on(db, actor, key.id).await?;
+        }
         if let Some(book) = source.book_id {
             let book = self
                 .lock_entity(db, EntityKey::new(book, EntityType::Book))
@@ -2444,7 +2448,6 @@ impl Repository {
             }
             sep.push_unseparated(")");
             perms.restrict_navigation_sql(&mut query);
-            perms.restrict_page_ancestors_sql(&mut query);
             query.push(" GROUP BY e.book_id");
             let rows: Vec<(u64, u64)> = query.build_query_as().fetch_all(&self.pool).await?;
             for (book_id, count) in rows {
@@ -2535,7 +2538,6 @@ impl Repository {
             .push_bind(book)
             .push(" AND e.deleted_at IS NULL");
         access.restrict_navigation_sql(&mut pages);
-        access.restrict_page_ancestors_sql(&mut pages);
         if show_drafts {
             access.restrict_drafts_sql(&mut pages);
         } else {
@@ -2778,6 +2780,9 @@ impl Repository {
         source: &Entity,
     ) -> DomainResult<()> {
         let access = PermissionApplicator::new(self, actor);
+        if source.key.kind == EntityType::Page {
+            self.require_page_hierarchy_on(db, actor, source.key.id).await?;
+        }
         if let Some(book) = source.book_id {
             let parent = self
                 .lock_entity(db, EntityKey::new(book, EntityType::Book))

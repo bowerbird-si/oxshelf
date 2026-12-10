@@ -160,8 +160,14 @@ impl<'a> BookSorter<'a> {
         if !moved && row.priority == Some(item.position) {
             return Ok(None);
         }
-        if row.key.kind == EntityType::Page && repo.page_on(db, row.key.id).await?.draft {
-            return Ok(None);
+        if row.key.kind == EntityType::Page {
+            if repo.page_on(db, row.key.id).await?.draft {
+                return Ok(None);
+            }
+            match repo.require_page_hierarchy_on(db, actor, row.key.id).await {
+                Err(crate::DomainError::NotFound) => return Ok(None),
+                result => result?,
+            }
         }
 
         let Some(new_book) = existing(repo, db, EntityKey::new(item.book, EntityType::Book)).await? else {
