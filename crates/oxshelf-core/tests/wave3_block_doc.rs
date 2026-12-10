@@ -938,36 +938,38 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
     assert_eq!(stale_block.doc.as_json(), &second_doc);
     assert_eq!(stale_block.base_revision_count, Some(page.revision_count));
     assert_eq!(stale_block.draft_generation, third.draft_generation);
-    for generation in [0, stale_block.draft_generation] {
-        assert!(matches!(
-            repo.save_page_doc_draft(
-                actor,
-                id,
-                &autosave(first_doc.clone(), newer.revision_count, generation)?
-            )
-            .await,
-            Err(DomainError::StaleDraftConflict {
-                base_revision: Some(base),
-                current_revision,
-                draft_generation,
-            }) if base == page.revision_count
-                && current_revision == newer.revision_count
-                && draft_generation == third.draft_generation
-        ));
-        assert!(matches!(
-            repo.publish_page_doc(
-                actor,
-                id,
-                &PageDocPublishInput::new(first_doc.clone(), newer.revision_count, generation)
-            )
-            .await,
-            Err(DomainError::StaleDraftConflict {
-                current_revision,
-                draft_generation,
-                ..
-            }) if current_revision == newer.revision_count
-                && draft_generation == third.draft_generation
-        ));
+    for revision in [page.revision_count, newer.revision_count] {
+        for generation in [0, stale_block.draft_generation] {
+            assert!(matches!(
+                repo.save_page_doc_draft(
+                    actor,
+                    id,
+                    &autosave(first_doc.clone(), revision, generation)?
+                )
+                .await,
+                Err(DomainError::StaleDraftConflict {
+                    base_revision: Some(base),
+                    current_revision,
+                    draft_generation,
+                }) if base == page.revision_count
+                    && current_revision == newer.revision_count
+                    && draft_generation == third.draft_generation
+            ));
+            assert!(matches!(
+                repo.publish_page_doc(
+                    actor,
+                    id,
+                    &PageDocPublishInput::new(first_doc.clone(), revision, generation)
+                )
+                .await,
+                Err(DomainError::StaleDraftConflict {
+                    current_revision,
+                    draft_generation,
+                    ..
+                }) if current_revision == newer.revision_count
+                    && draft_generation == third.draft_generation
+            ));
+        }
     }
     assert!(
         repo.discard_page_doc_draft(actor, id, stale_block.draft_generation)
@@ -1014,6 +1016,18 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
             )
             .await?;
         assert_eq!(published_by_other.revision_count, base_rev + 1);
+        // A delayed legacy autosave from the stale tab must not stamp the
+        // existing stale draft with N+1 and make it publishable.
+        repo.save_draft(
+            actor,
+            legacy_page,
+            &PageInput {
+                name: Some("Stale Legacy Title"),
+                html: Some("<p>Delayed stale legacy body</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
         let state = repo.load_page_doc_for_edit(actor, legacy_page).await?;
         assert_eq!(state.doc.as_json(), &root(vec![p("Intervening coworker edit")]));
         let stale_legacy = state
@@ -1021,23 +1035,26 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
             .as_ref()
             .ok_or("expected stale legacy draft recovery state")?;
         assert_eq!(stale_legacy.title, "Stale Legacy Title");
+        assert_eq!(stale_legacy.base_revision_count, Some(base_rev));
         assert_eq!(
             stale_legacy.doc.as_json(),
-            &root(vec![p("Stale legacy draft body")])
+            &root(vec![p("Delayed stale legacy body")])
         );
-        assert!(matches!(
-            repo.publish_page_doc(
-                actor,
-                legacy_page,
-                &PageDocPublishInput::new(
-                    stale_legacy.doc.as_json().clone(),
-                    state.revision_count,
-                    stale_legacy.draft_generation,
+        for rev in [base_rev, state.revision_count] {
+            assert!(matches!(
+                repo.publish_page_doc(
+                    actor,
+                    legacy_page,
+                    &PageDocPublishInput::new(
+                        stale_legacy.doc.as_json().clone(),
+                        rev,
+                        stale_legacy.draft_generation,
+                    )
                 )
-            )
-            .await,
-            Err(DomainError::StaleDraftConflict { .. })
-        ));
+                .await,
+                Err(DomainError::StaleDraftConflict { .. })
+            ));
+        }
         assert!(
             repo.discard_page_doc_draft(actor, legacy_page, stale_legacy.draft_generation)
                 .await?
@@ -1045,6 +1062,58 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
         let clean = repo.load_page_doc_for_edit(actor, legacy_page).await?;
         assert!(clean.stale_draft.is_none() && !clean.has_draft);
     }
+
+    // A pre-Wave-3 sidecarless draft row reused *after* a newer published
+    // version (lower revision ID, strictly later timestamp) must stay current.
+    let reused_page = f.page(other_book_id).await?;
+    let SavedDraft::Update(reused_rev) = repo
+        .save_draft(
+            actor,
+            reused_page,
+            &PageInput {
+                name: Some("Reused Current Title"),
+                html: Some("<p>Reused current draft body</p>"),
+                ..Default::default()
+            },
+        )
+        .await?
+    else {
+        return Err("expected legacy update draft".into());
+    };
+    repo.update_page(
+        &coworker,
+        reused_page,
+        &PageInput {
+            html: Some("<p>Earlier coworker version</p>"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let docs = f.table("oxshelf_revision_docs");
+    let revs = f.table("page_revisions");
+    let entities = f.table("entities");
+    f.run(format!("DELETE FROM {docs} WHERE revision_id={}", reused_rev.id))
+        .await?;
+    f.run(format!(
+        "UPDATE {entities} SET updated_at='2026-01-01 00:00:00' WHERE id={reused_page} AND type='page'"
+    ))
+    .await?;
+    f.run(format!(
+        "UPDATE {revs} SET updated_at='2026-01-01 00:00:00' WHERE page_id={reused_page} AND type='version'"
+    ))
+    .await?;
+    f.run(format!(
+        "UPDATE {revs} SET updated_at='2026-01-01 00:05:00' WHERE id={}",
+        reused_rev.id
+    ))
+    .await?;
+    let reused_state = repo.load_page_doc_for_edit(actor, reused_page).await?;
+    assert!(reused_state.has_draft && reused_state.stale_draft.is_none());
+    assert_eq!(reused_state.title, "Reused Current Title");
+    assert_eq!(
+        reused_state.doc.as_json(),
+        &root(vec![p("Reused current draft body")])
+    );
     Ok(())
 }
 
@@ -1184,7 +1253,8 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
     }
 
     // Legacy autosave on an unpublished draft page must also advance the shared
-    // generation so an open block tab cannot overwrite the legacy edit.
+    // generation, preserve conversion warnings across block autosaves until
+    // publish, and keep title-only legacy saves visible on reopen.
     let initial = repo.create_draft_page(actor, book, None).await?;
     let draft_id = initial.entity.key.id;
     let opened_draft = repo.load_page_doc_for_edit(actor, draft_id).await?;
@@ -1192,13 +1262,14 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
         actor,
         draft_id,
         &PageInput {
-            html: Some("<p>Legacy unpublished edit</p>"),
+            html: Some("<p style=\"color:red\">Legacy unpublished edit</p>"),
             ..Default::default()
         },
     )
     .await?;
     let after_legacy = repo.load_page_doc_for_edit(actor, draft_id).await?;
     assert!(after_legacy.draft_generation > opened_draft.draft_generation);
+    assert!(!after_legacy.lossless && !after_legacy.conversion_warnings.is_empty());
     assert!(matches!(
         repo.save_page_doc_draft(
             actor,
@@ -1227,6 +1298,74 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
         Err(DomainError::DraftGenerationConflict { expected, actual })
             if expected == opened_draft.draft_generation && actual == after_legacy.draft_generation
     ));
+
+    // First block autosave on an unpublished legacy page must preserve its
+    // conversion warnings until explicit publish.
+    let block_unpublished = root(vec![p("Block autosave on unpublished legacy")]);
+    let saved_unpublished = repo
+        .save_page_doc_draft(
+            actor,
+            draft_id,
+            &autosave(
+                block_unpublished.clone(),
+                after_legacy.revision_count,
+                after_legacy.draft_generation,
+            )?,
+        )
+        .await?;
+    let reopened_unpublished = repo.load_page_doc_for_edit(actor, draft_id).await?;
+    assert_eq!(reopened_unpublished.doc.as_json(), &block_unpublished);
+    assert!(!reopened_unpublished.lossless && !reopened_unpublished.conversion_warnings.is_empty());
+
+    // Title-only legacy save on an unpublished page with a block autosave must
+    // advance the generation and surface the new title on reopen.
+    repo.save_draft(
+        actor,
+        draft_id,
+        &PageInput {
+            name: Some("Renamed Unpublished Draft"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let after_title_only = repo.load_page_doc_for_edit(actor, draft_id).await?;
+    assert!(after_title_only.draft_generation > saved_unpublished.draft_generation);
+    assert_eq!(after_title_only.title, "Renamed Unpublished Draft");
+    assert_eq!(after_title_only.doc.as_json(), &block_unpublished);
+    assert!(!after_title_only.lossless && !after_title_only.conversion_warnings.is_empty());
+
+    // Discarding the block autosave reverts to the untouched unpublished legacy
+    // source with its original conversion warnings intact.
+    assert!(
+        repo.discard_page_doc_draft(actor, draft_id, after_title_only.draft_generation)
+            .await?
+    );
+    let after_discard = repo.load_page_doc_for_edit(actor, draft_id).await?;
+    assert!(!after_discard.has_draft);
+    assert_eq!(after_discard.title, "Renamed Unpublished Draft");
+    assert_eq!(
+        after_discard.doc.as_json(),
+        &root(vec![p("Legacy unpublished edit")])
+    );
+    assert!(!after_discard.lossless && !after_discard.conversion_warnings.is_empty());
+
+    // Publishing converts the unpublished page and clears conversion warnings.
+    let published_draft = repo
+        .publish_page_doc(
+            actor,
+            draft_id,
+            &PageDocPublishInput::new(
+                block_unpublished.clone(),
+                after_discard.revision_count,
+                after_discard.draft_generation,
+            ),
+        )
+        .await?
+        .page;
+    assert!(!published_draft.draft);
+    assert_eq!(published_draft.entity.name, "Renamed Unpublished Draft");
+    let after_publish_draft = repo.load_page_doc_for_edit(actor, draft_id).await?;
+    assert!(after_publish_draft.lossless && after_publish_draft.conversion_warnings.is_empty());
     Ok(())
 }
 

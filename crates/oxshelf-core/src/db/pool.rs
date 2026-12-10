@@ -504,10 +504,6 @@ mod tests {
             .connect_with(options)
             .await
             .expect("connect pool");
-        let pool = match kind {
-            DbKind::MariaDb => DbPool(DbBackend::MariaDb(raw.clone())),
-            _ => DbPool(DbBackend::MySql(raw.clone())),
-        };
         let table = format!("`snap_rc_{}`", ulid::Ulid::new().to_string().to_ascii_lowercase());
         sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE {table} (id INT PRIMARY KEY, val INT NOT NULL) ENGINE=InnoDB"
@@ -522,7 +518,24 @@ mod tests {
         .await
         .expect("seed scratch table");
 
-        let mut snap = pool.begin_snapshot().await.expect("begin_snapshot");
+        let single_raw = MySqlPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(MySqlConnectOptions::from_str(&url).expect("valid MySQL URL"))
+            .await
+            .expect("connect single pool");
+        let single = match kind {
+            DbKind::MariaDb => DbPool(DbBackend::MariaDb(single_raw.clone())),
+            _ => DbPool(DbBackend::MySql(single_raw.clone())),
+        };
+        let mut snap = single.begin_snapshot().await.expect("begin_snapshot");
         let first: i64 =
             crate::db::query_scalar(AssertSqlSafe(format!("SELECT val FROM {table} WHERE id = 1")))
                 .fetch_one(&mut *snap)
@@ -547,21 +560,24 @@ mod tests {
         snap.commit().await.expect("commit snapshot");
 
         let after: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT val FROM {table} WHERE id = 1")))
-            .fetch_one(&raw)
+            .fetch_one(&single_raw)
             .await
             .expect("post-commit read");
         assert_eq!(after, 20);
 
+        // Single-connection pool guarantees this checks the exact connection
+        // that ran begin_snapshot.
         let iso_var = if kind == DbKind::MariaDb {
             "SELECT @@SESSION.tx_isolation"
         } else {
             "SELECT @@SESSION.transaction_isolation"
         };
         let session_iso: String = sqlx::query_scalar(iso_var)
-            .fetch_one(&raw)
+            .fetch_one(&single_raw)
             .await
             .expect("read session isolation");
         assert_eq!(session_iso, "READ-COMMITTED");
+        single_raw.close().await;
 
         sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
             .execute(&raw)
