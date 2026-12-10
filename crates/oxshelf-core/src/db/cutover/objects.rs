@@ -19,9 +19,10 @@ struct Objects {
 }
 
 impl Objects {
-    fn from_schema(kind: DbKind, prefix: &TablePrefix) -> Result<Self> {
+    fn from_schema(kind: DbKind, prefix: &TablePrefix, database_collation: Option<&str>) -> Result<Self> {
         let mut objects = Self::default();
         let mut collations = BTreeMap::new();
+        let mut table_collations = BTreeMap::new();
         for ddl in schema::cutover_ddl(kind, prefix) {
             let mut table = "";
             for line in ddl.lines().map(str::trim) {
@@ -39,9 +40,8 @@ impl Objects {
                         );
                     }
                     objects.names.insert(name);
-                } else if let Some(fields) = create_fields(line, "CREATE SEQUENCE ")
-                    .or_else(|| create_fields(line, "CREATE TRIGGER "))
-                    .or_else(|| create_fields(line, "CREATE VIEW "))
+                } else if let Some(fields) =
+                    create_fields(line, "CREATE SEQUENCE ").or_else(|| create_fields(line, "CREATE VIEW "))
                 {
                     objects.names.insert(relation_name(kind, identifier(fields[0])));
                 } else if !line.starts_with("--") {
@@ -52,7 +52,10 @@ impl Objects {
                         && matches!(column_type, Some("TEXT" | "INTEGER" | "REAL" | "BLOB"))
                         && let Some(collation) = collation_clause(line)
                     {
-                        collations.insert((relation_name(kind, table), normalize_key(column)), collation);
+                        collations.insert(
+                            (relation_name(kind, table), normalize_key(column)),
+                            Some(collation),
+                        );
                     }
                     if kind.mysql_family()
                         && let Some(fields) = create_fields(line, "CONSTRAINT ")
@@ -61,6 +64,24 @@ impl Objects {
                         objects
                             .foreign_keys
                             .insert(identifier(fields[0]).to_ascii_lowercase());
+                    }
+                    if database_collation.is_some() {
+                        if let Some((_, collation)) = line.split_once(" COLLATE=") {
+                            table_collations
+                                .insert(table.to_owned(), collation.trim_end_matches(';').to_owned());
+                        }
+                        // BookStack puts one column on each line. The additive DDL also
+                        // groups columns separated by comma-space, unlike its type arguments.
+                        for definition in line.split(", ") {
+                            let mut fields = definition.split_whitespace();
+                            let name = fields.next().unwrap_or("");
+                            if fields.next().is_some_and(mysql_collatable_type) {
+                                collations.insert(
+                                    (table.to_owned(), normalize_key(name)),
+                                    collation_clause(definition),
+                                );
+                            }
+                        }
                     }
                     if kind == DbKind::Postgres && line.contains(" AS IDENTITY") {
                         let column = line.split_whitespace().next().unwrap_or("");
@@ -94,20 +115,41 @@ impl Objects {
                 }
             }
         }
-        if kind == DbKind::Sqlite {
-            for ((table, _), columns) in &mut objects.unique {
-                for column in columns {
+        for ((table, _), columns) in &mut objects.unique {
+            for column in columns {
+                let collation = collations.get(&(table.clone(), column.name.clone()));
+                if kind == DbKind::Sqlite {
                     column.collation.get_or_insert_with(|| {
-                        collations
-                            .get(&(table.clone(), column.name.clone()))
+                        collation
                             .cloned()
+                            .flatten()
                             .unwrap_or_else(|| "BINARY".to_owned())
                     });
+                } else if let (Some(database_collation), Some(collation)) = (database_collation, collation) {
+                    // The OxShelf migration ledger inherits the database default.
+                    column.collation = Some(collation.clone().unwrap_or_else(|| {
+                        table_collations
+                            .get(table)
+                            .map(String::as_str)
+                            .unwrap_or(database_collation)
+                            .to_ascii_uppercase()
+                    }));
                 }
             }
         }
         Ok(objects)
     }
+}
+
+fn mysql_collatable_type(ty: &str) -> bool {
+    matches!(
+        ty.split(['(', ','])
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase()
+            .as_str(),
+        "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET"
+    )
 }
 
 // This is the layout of our checked-in DDL, not a parser for arbitrary SQL.
@@ -178,7 +220,8 @@ pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> 
             SELECT t.typname::text FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
             WHERE n.nspname=current_schema() AND t.typrelid=0"
         }
-        DbKind::Sqlite => "SELECT name FROM main.sqlite_schema",
+        // SQLite triggers have their own namespace, independent of relations.
+        DbKind::Sqlite => "SELECT name FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index')",
         DbKind::MySql | DbKind::MariaDb => {
             // MySQL 8 and MariaDB 10.6 scope foreign key names to the database.
             // Unlike table-local index names, they can collide on unrelated tables.
@@ -186,7 +229,7 @@ pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> 
              WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='FOREIGN KEY'"
         }
     };
-    let objects = Objects::from_schema(kind, prefix)?;
+    let objects = Objects::from_schema(kind, prefix, None)?;
     let required = if kind.mysql_family() {
         objects.foreign_keys
     } else {
@@ -242,9 +285,11 @@ pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) ->
         }
         DbKind::MySql | DbKind::MariaDb => {
             "
-            SELECT TABLE_NAME,INDEX_NAME,COLUMN_NAME,IF(SUB_PART IS NULL,0,1) FROM information_schema.statistics
-            WHERE TABLE_SCHEMA=DATABASE() AND NON_UNIQUE=0
-            ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX"
+            SELECT s.TABLE_NAME,s.INDEX_NAME,s.COLUMN_NAME,IF(s.SUB_PART IS NULL,0,1),COALESCE(c.COLLATION_NAME,'')
+            FROM information_schema.statistics s LEFT JOIN information_schema.columns c
+                ON c.TABLE_SCHEMA=s.TABLE_SCHEMA AND c.TABLE_NAME=s.TABLE_NAME AND c.COLUMN_NAME=s.COLUMN_NAME
+            WHERE s.TABLE_SCHEMA=DATABASE() AND s.NON_UNIQUE=0
+            ORDER BY s.TABLE_NAME,s.INDEX_NAME,s.SEQ_IN_INDEX"
         }
     };
     let mut actual = BTreeMap::<_, Vec<_>>::new();
@@ -252,15 +297,27 @@ pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) ->
         let key = (relation_name(kind, row.text(0)?), row.text(1)?.to_owned());
         actual.entry(key).or_default().push(KeyColumn {
             name: normalize_key(row.text(2).unwrap_or("")),
-            collation: if kind == DbKind::Sqlite {
-                row.text(3).ok().map(str::to_ascii_uppercase)
-            } else {
-                None
+            collation: match kind {
+                DbKind::Sqlite => row.text(3).ok().map(str::to_ascii_uppercase),
+                DbKind::MySql | DbKind::MariaDb => {
+                    let name = row.text(4)?;
+                    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+                }
+                DbKind::Postgres => None,
             },
             prefixed: kind.mysql_family() && row.integer(3)? != 0,
         });
     }
-    for ((table, key), columns) in Objects::from_schema(kind, prefix)?.unique {
+    let database_collation = if kind.mysql_family() {
+        db.fetch_optional(Sql::new(
+            "SELECT DEFAULT_COLLATION_NAME FROM information_schema.schemata WHERE SCHEMA_NAME=DATABASE()",
+        ))
+        .await?
+    } else {
+        None
+    };
+    let database_collation = database_collation.as_ref().map(|row| row.text(0)).transpose()?;
+    for ((table, key), columns) in Objects::from_schema(kind, prefix, database_collation)?.unique {
         if actual.get(&(table.clone(), key.clone())) != Some(&columns) {
             return Err(Error::new(format!(
                 "target is missing required unique key {key} on {table}, or its definition differs"

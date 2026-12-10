@@ -24,9 +24,8 @@ const SELECT: &str =
     "r.id,r.name,r.path,r.url,r.type,r.uploaded_to,r.created_by,r.updated_by,r.created_at,r.updated_at";
 const VARIANTS: [&str; 2] = ["thumbs-150-150", "scaled-1680-"];
 
-// Bind a literal Unicode caseless substring. Spell out simple-fold
-// equivalents so SQLite's ASCII-only LOWER and server collations do not
-// disagree on which names match, or equate accented and unaccented letters.
+// PostgreSQL and SQLite search literal substrings with explicit Unicode simple
+// folds, independent of the database locale or availability of Unicode LOWER.
 fn gallery_search_pattern(needle: &str) -> String {
     use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 
@@ -337,7 +336,9 @@ impl<'a> ImageService<'a> {
     }
 
     /// Returns visible images, with a sentinel indicating another page of results.
-    /// A search matches a literal substring of the name using Unicode simple case folding.
+    /// A search matches a literal substring of the name. MySQL and MariaDB use
+    /// the name column's collation, so `cafe` matches `Café` on the default schema.
+    /// PostgreSQL and SQLite use accent-sensitive Unicode simple case folding.
     ///
     /// ```no_run
     /// # async fn example(images: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
@@ -381,12 +382,24 @@ impl<'a> ImageService<'a> {
         }
         if let Some(search) = filter.search.filter(|s| !s.is_empty()) {
             use crate::db::DbKind;
-            q.push(match self.repo.kind() {
-                DbKind::MySql | DbKind::MariaDb => " AND r.name COLLATE utf8mb4_bin REGEXP ",
-                DbKind::Postgres => r#" AND r.name COLLATE "C" ~ "#,
-                DbKind::Sqlite => " AND r.name REGEXP ",
-            })
-            .push_bind(gallery_search_pattern(search));
+            match self.repo.kind() {
+                DbKind::MySql | DbKind::MariaDb => {
+                    // LIKE honors accent insensitivity for substrings where
+                    // INSTR and LOCATE fail (e.g. CAFE against Café).
+                    let literal = search.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+                    q.push(" AND r.name LIKE ")
+                        .push_bind(format!("%{literal}%"))
+                        .push(" ESCAPE '!'");
+                }
+                kind @ (DbKind::Postgres | DbKind::Sqlite) => {
+                    q.push(if kind == DbKind::Postgres {
+                        r#" AND r.name COLLATE "C" ~ "#
+                    } else {
+                        " AND r.name REGEXP "
+                    })
+                    .push_bind(gallery_search_pattern(search));
+                }
+            }
         }
         q.push(" ORDER BY r.created_at")
             .push(self.repo.kind().desc())

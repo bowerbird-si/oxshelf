@@ -1,6 +1,6 @@
 use sqlx::{AssertSqlSafe, Connection, MySqlConnection};
 
-use crate::schema::TablePrefix;
+use crate::{db::DbKind, schema::TablePrefix};
 
 const PERMISSION: &str = "2026_12_08_000001_add_access_mcp_permission";
 const OAUTH: &str = "2026_12_08_000002_create_mcp_oauth_tables";
@@ -100,37 +100,30 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
 
 // Provision the current physical schema without recording batches or granting permissions.
 pub(crate) async fn create_unseeded(db: &mut crate::db::DbConn, prefix: &TablePrefix) -> sqlx::Result<()> {
-    use crate::db::DbKind;
-    let collation = match db.kind() {
-        DbKind::MySql => "utf8mb4_0900_bin",
-        DbKind::MariaDb => "utf8mb4_nopad_bin",
-        _ => return Err(sqlx::Error::Protocol("expected MySQL-family backend".into())),
-    };
+    let kind = db.kind();
+    if !kind.mysql_family() {
+        return Err(sqlx::Error::Protocol("expected MySQL-family backend".into()));
+    }
     let timestamp_precision = |ddl: String| {
         ddl.replace(
             "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
             "TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
         )
     };
-    db.run_ddl(timestamp_precision(ledger_ddl(prefix))).await?;
-    for ddl in [OAUTH_DDL, ATTRIBUTION_DDL, GRANT_IDENTITIES_DDL]
-        .into_iter()
-        .flatten()
-    {
-        db.run_ddl(timestamp_precision(table_ddl(prefix, ddl, collation)))
-            .await?;
+    for ddl in cutover_ddl(prefix, kind) {
+        db.run_ddl(timestamp_precision(ddl)).await?;
     }
     let table = prefix.table("mcp_tokens");
     db.run_ddl(format!("ALTER TABLE {table} ADD COLUMN scopes JSON NULL"))
         .await
 }
 
-pub(crate) fn cutover_ddl(prefix: &TablePrefix) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<Item = String> + '_ {
     std::iter::once(ledger_ddl(prefix)).chain(
         [OAUTH_DDL, ATTRIBUTION_DDL, GRANT_IDENTITIES_DDL]
             .into_iter()
             .flatten()
-            .map(|table| table_ddl(prefix, table, "utf8mb4_bin")),
+            .map(move |table| table_ddl(prefix, table, kind.exact_collation())),
     )
 }
 

@@ -347,7 +347,8 @@ async fn inventory(db: &mut DbConn, prefix: &TablePrefix) -> Result<BTreeMap<&'s
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema()"
         }
         DbKind::Sqlite => {
-            "SELECT name, CASE WHEN type='table' THEN 'BASE TABLE' ELSE 'OTHER' END FROM main.sqlite_schema"
+            "SELECT name, CASE WHEN type='table' THEN 'BASE TABLE' ELSE 'OTHER' END
+             FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index')"
         }
     };
     let names = db.fetch_all(Sql::new(query)).await?;

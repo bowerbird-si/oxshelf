@@ -815,16 +815,20 @@ impl<'a> SearchRunner<'a> {
 // engines whose $ can match before a final newline reject trailing newlines.
 fn numeric_tag_value(q: &mut QueryBuilder, kind: crate::db::DbKind) {
     use crate::db::DbKind;
+    // Zero stays zero for any exponent, without casting either component.
+    const ZERO: &str = "^[+-]?(0+([.]0*)?|[.]0+)([eE][+-]?[0-9]+)?!$";
     const NUMBER: &str = "^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?0*[0-9]{1,3})?!$";
     match kind {
         DbKind::Postgres => q.push(format!(
-            "CASE WHEN (t.value || '!') ~ '{NUMBER}' THEN
+            "CASE WHEN (t.value || '!') ~ '{ZERO}' THEN CAST(0 AS DOUBLE PRECISION)
+                  WHEN (t.value || '!') ~ '{NUMBER}' THEN
                 CASE WHEN pg_input_is_valid(t.value, 'double precision') THEN CAST(t.value AS DOUBLE PRECISION)
                      WHEN ABS(CAST(t.value AS NUMERIC)) < 1e-323 THEN CAST(0 AS DOUBLE PRECISION) END
              END"
         )),
         DbKind::Sqlite => q.push(format!(
-            "CASE WHEN (t.value || '!') REGEXP '{NUMBER}' THEN
+            "CASE WHEN (t.value || '!') REGEXP '{ZERO}' THEN 0.0
+                  WHEN (t.value || '!') REGEXP '{NUMBER}' THEN
                 CASE WHEN ABS(CAST(t.value AS REAL)) <= 1.7976931348623157e308 THEN CAST(t.value AS REAL) END
              END"
         )),
@@ -846,8 +850,9 @@ fn numeric_tag_value(q: &mut QueryBuilder, kind: crate::db::DbKind) {
             // the significant digits as bytes resolves the boundary exactly.
             const OVERFLOW: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711";
             q.push(format!(
-                "CASE WHEN CONCAT(t.value,'!') REGEXP '{NUMBER}' THEN
-                    CASE WHEN {significant}='' OR {exponent} < -324 THEN 0e0
+                "CASE WHEN CONCAT(t.value,'!') REGEXP '{ZERO}' THEN 0e0
+                      WHEN CONCAT(t.value,'!') REGEXP '{NUMBER}' THEN
+                    CASE WHEN {exponent} < -324 THEN 0e0
                          WHEN {exponent} < 308 OR ({exponent}=308 AND CAST({significant} AS BINARY) < CAST('{OVERFLOW}' AS BINARY))
                          THEN t.value + 0e0 END
                  END"

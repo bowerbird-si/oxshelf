@@ -580,6 +580,85 @@ async fn mariadb_rejects_email_unique_index_with_prefixed_extra_column() -> Resu
     rejects_changed_email_key(DbKind::MariaDb).await
 }
 
+async fn rejects_changed_column_collation(kind: DbKind) -> Result {
+    pair(DbKind::Sqlite, kind, async |from, to| {
+        seed(from, true).await?;
+        let parser = parser()?;
+        let verify = async |mode| cutover(Some(from.endpoint()), to.endpoint(), mode, &parser).await;
+        assert_eq!(verify(VERIFIED_COPY).await?["matched"], true);
+        assert_eq!(verify(Mode::VerifyOnly).await?["matched"], true);
+
+        let users = to.table("users");
+        // Change just the column's collation, leaving the full unique key and rows intact.
+        to.execute(format!(
+            "ALTER TABLE {users} MODIFY email VARCHAR(191) COLLATE utf8mb4_bin NOT NULL"
+        ))
+        .await?;
+        let error = verify(Mode::VerifyOnly)
+            .await
+            .err()
+            .ok_or("binary email accepted")?;
+        assert!(error.to_string().contains("users_email_unique"), "{error}");
+        to.execute(format!(
+            "ALTER TABLE {users} MODIFY email VARCHAR(191) COLLATE utf8mb4_unicode_ci NOT NULL"
+        ))
+        .await?;
+        assert_eq!(verify(Mode::VerifyOnly).await?["matched"], true);
+
+        // A PAD SPACE binary collation is not equivalent to the pinned NO PAD one.
+        let codes = to.table("mcp_authorization_codes");
+        to.execute(format!(
+            "ALTER TABLE {codes} MODIFY code_hash CHAR(64) COLLATE utf8mb4_bin NOT NULL"
+        ))
+        .await?;
+        let error = verify(Mode::VerifyOnly)
+            .await
+            .err()
+            .ok_or("PAD SPACE code hash accepted")?;
+        assert!(error.to_string().contains("mcp_code_hash_unique"), "{error}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn mysql_rejects_wrong_collations_on_unique_columns() -> Result {
+    rejects_changed_column_collation(DbKind::MySql).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MARIADB_URL"]
+async fn mariadb_rejects_wrong_collations_on_unique_columns() -> Result {
+    rejects_changed_column_collation(DbKind::MariaDb).await
+}
+
+#[tokio::test]
+async fn sqlite_preflight_and_verify_accept_trigger_named_after_target_table() -> Result {
+    pair(DbKind::Sqlite, DbKind::Sqlite, async |from, to| {
+        seed(from, true).await?;
+        to.execute("CREATE TABLE unrelated (id INTEGER NOT NULL)".into())
+            .await?;
+        let users = to.table("users");
+        to.execute(format!(
+            "CREATE TRIGGER {users} AFTER INSERT ON unrelated BEGIN UPDATE unrelated SET id=2; END"
+        ))
+        .await?;
+        let parser = parser()?;
+        let verify = async |mode| cutover(Some(from.endpoint()), to.endpoint(), mode, &parser).await;
+        assert_eq!(verify(VERIFIED_COPY).await?["matched"], true);
+        assert_eq!(verify(Mode::VerifyOnly).await?["matched"], true);
+        assert_eq!(to.count("users").await?, from.count("users").await?);
+        to.execute("INSERT INTO unrelated VALUES (1)".into()).await?;
+        assert_eq!(
+            to.query("SELECT id FROM unrelated".into()).await?[0].integer(0)?,
+            2
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_MYSQL_URL"]
 async fn mysql_preflight_rejects_foreign_key_owned_by_unrelated_table() -> Result {

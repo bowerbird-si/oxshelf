@@ -783,10 +783,17 @@ async fn substrings(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
             .await?;
         assert_eq!(same.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), [url]);
     }
-    let (accent_mismatch, _) = images
-        .list(&admin, PageImageKind::Gallery, filter("CAFE [Progress]"))
+    let (accent_matches, _) = images
+        .list(&admin, PageImageKind::Gallery, filter("CAFE"))
         .await?;
-    assert!(accent_mismatch.is_empty());
+    if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
+        assert_eq!(
+            accent_matches.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(),
+            [url]
+        );
+    } else {
+        assert!(accent_matches.is_empty());
+    }
     let pages = prefix.quoted_table(kind, "entity_page_data");
     let set = format!("UPDATE {pages} SET html=? WHERE page_id=?");
     db.execute(
@@ -906,6 +913,38 @@ async fn numeric_tags(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
         .await?;
     assert_eq!(result.results.first().map(|r| r.entity.key), fraction);
     assert_eq!(result.total, 1);
+
+    let mut zeros = Vec::new();
+    for (title, value) in [
+        ("Zero with a large exponent", "0e1000"),
+        ("Negative zero with a large exponent", "-0.0e9999"),
+        (
+            "Fractional zero with a very large exponent",
+            "+.00e+99999999999999999999",
+        ),
+    ] {
+        let key = page(&repo, &admin, book, title).await?;
+        db.execute(sql(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,{order}) VALUES (?,'page','priority',?,0)"))
+            .bind(i64::try_from(key.id)?).bind(value)).await?;
+        zeros.push(key.id);
+    }
+    for query in [
+        "[priority=0]",
+        "[priority<0.0015]",
+        "[priority>-1] [priority<0.0015]",
+    ] {
+        let result = runner
+            .run(
+                &SearchOptions::parse(query, true),
+                SearchScope::Book(book.id),
+                1,
+                10,
+            )
+            .await?;
+        let mut actual = result.results.iter().map(|r| r.entity.key.id).collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, zeros, "{query}");
+    }
     Ok(())
 }
 
