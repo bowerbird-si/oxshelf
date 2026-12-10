@@ -503,35 +503,81 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "Open guide"
     );
 
+    // Entity-bearing wikilinks (`&`) are rejected by doc validation so HTML
+    // entity encoding can never diverge between rendered HTML, Markdown, and
+    // raw-byte graph indexing; legacy HTML/Markdown links with `&` or `\`
+    // report conversion loss instead of silently dropping graph links.
+    for bad in [
+        json!({"type": "wikilink", "attrs": {"target": "R&D"}}),
+        json!({"type": "wikilink", "attrs": {"target": "R&amp;D"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "A & B"}}),
+    ] {
+        assert!(validate(&root(vec![json!({"type": "paragraph", "content": [bad]})])).is_err());
+    }
+
+    // Valid wikilinks with Markdown-active characters (math `$x$`, emphasis
+    // `*Read*`, quotes, dashes) must preserve exact target, label, and graph
+    // extraction in BOTH HTML and Markdown projections.
     let special_wiki = validate(&root(vec![json!({
         "type": "paragraph",
         "content": [
-            {"type": "wikilink", "attrs": {"target": "R&amp;D", "label": "*Read*"}}
+            {"type": "wikilink", "attrs": {"target": "Cost $x$ -- v1.2", "label": "*Read* \"now\" 'ok'"}}
         ]
     })]))?;
+    let special_html = render_html(&special_wiki)?;
+    let special_md = render_markdown(&special_wiki)?;
+    for (format, links) in [
+        (
+            "html",
+            oxshelf_core::knowledge_graph::wikilink_spans(&special_html, false),
+        ),
+        (
+            "markdown",
+            oxshelf_core::knowledge_graph::wikilink_spans(&special_md, true),
+        ),
+    ] {
+        assert_eq!(links.len(), 1, "{format}: {links:?}");
+        assert_eq!(links[0].1.raw_target(), "Cost $x$ -- v1.2", "{format}");
+        assert_eq!(links[0].1.alias(), Some("*Read* \"now\" 'ok'"), "{format}");
+    }
     for (format, reimported) in [
-        ("html", from_html(&render_html(&special_wiki)?)),
-        ("markdown", from_markdown(&render_markdown(&special_wiki)?)),
+        ("html", from_html(&special_html)),
+        ("markdown", from_markdown(&special_md)),
     ] {
         assert!(reimported.lossless, "{format}: {:?}", reimported.warnings);
         let link = &reimported.doc.as_json()["content"][0]["content"][0];
         assert_eq!(link["type"], "wikilink", "{format}: {link}");
-        assert_eq!(link["attrs"]["target"], "R&amp;D", "{format}: {link}");
-        assert_eq!(link["attrs"]["label"], "*Read*", "{format}: {link}");
+        assert_eq!(link["attrs"]["target"], "Cost $x$ -- v1.2", "{format}: {link}");
+        assert_eq!(link["attrs"]["label"], "*Read* \"now\" 'ok'", "{format}: {link}");
     }
 
-    // Legacy HTML containing an active graph wikilink with a backslash must
-    // report conversion loss instead of silently dropping the graph reference.
-    let legacy_backslash_wiki = from_html("<p>[[Ops\\Guide]]</p>");
-    assert!(!legacy_backslash_wiki.lossless);
-    assert!(
-        legacy_backslash_wiki
-            .warnings
-            .iter()
-            .any(|w| w.message().contains("Unsupported wikilink syntax")),
-        "{:?}",
-        legacy_backslash_wiki.warnings
-    );
+    // Legacy HTML containing an active graph wikilink that doc schema v1
+    // cannot preserve (unformatted OR inside formatting tags like <strong>)
+    // must report conversion loss, while code and anchor exclusions stay clean.
+    for lossy_link_html in [
+        "<p>[[Ops\\Guide]]</p>",
+        "<p><strong>[[Ops\\Guide]]</strong></p>",
+        "<p><strong>[[Guide]]</strong></p>",
+        "<p>[[R&amp;D]]</p>",
+    ] {
+        let conv = from_html(lossy_link_html);
+        assert!(!conv.lossless, "expected loss warning for {lossy_link_html}");
+        assert!(
+            conv.warnings
+                .iter()
+                .any(|w| w.message().contains("Unsupported wikilink syntax")),
+            "{lossy_link_html}: {:?}",
+            conv.warnings
+        );
+    }
+    for excluded_html in [
+        "<p><code>[[Ops\\Guide]]</code></p>",
+        "<p><a href=\"/docs\">[[Ops\\Guide]]</a></p>",
+        "<p><strong>\\[[Ops\\Guide]]</strong></p>",
+    ] {
+        let conv = from_html(excluded_html);
+        assert!(conv.lossless, "{excluded_html}: {:?}", conv.warnings);
+    }
 
     // A literal `[` immediately before a Wikilink must preserve the graph
     // reference in BOTH HTML and Markdown projections and roundtrip cleanly.

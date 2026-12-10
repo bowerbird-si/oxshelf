@@ -168,9 +168,23 @@ fn attribute(out: &mut Output, key: &str, value: Option<&str>) -> fmt::Result {
     Ok(())
 }
 
+fn escaped_text(out: &mut Output, value: &str) -> fmt::Result {
+    let mut rest = value;
+    while let Some(i) = rest.find(['&', '<', '>']) {
+        out.write_str(&rest[..i])?;
+        out.write_str(match rest.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        })?;
+        rest = &rest[i + 1..];
+    }
+    out.write_str(rest)
+}
+
 fn symbol(out: &mut Output, node: &Node, escape: bool) -> fmt::Result {
     let put = if escape {
-        escaped
+        escaped_text
     } else {
         |out: &mut Output, text: &str| out.write_str(text)
     };
@@ -472,12 +486,24 @@ fn children_form_include_opener(children: &[Node]) -> bool {
     false
 }
 
+fn safe_native_md_symbol_str(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '/' | '#' | ','))
+}
+
 fn symbol_needs_html_in_markdown(node: &Node) -> bool {
     if node.kind != Kind::Wikilink {
         return false;
     }
-    let unsafe_md = |s: &str| s.contains(['&', '*', '_', '`', '~', '<', '>', '"', '\'', '{', '}']);
-    node.attrs.target.as_deref().is_some_and(unsafe_md) || node.attrs.label.as_deref().is_some_and(unsafe_md)
+    node.attrs
+        .target
+        .as_deref()
+        .is_some_and(|s| !safe_native_md_symbol_str(s))
+        || node
+            .attrs
+            .label
+            .as_deref()
+            .is_some_and(|s| !safe_native_md_symbol_str(s))
 }
 
 fn children_have_symbol_boundary(children: &[Node]) -> bool {

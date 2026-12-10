@@ -740,11 +740,66 @@ impl Converter<'_> {
         Ok(())
     }
 
+    fn warn_lost_formatted_symbols(&mut self, text: &str, marks: &[&Mark]) {
+        let check_wikilinks = !marks.iter().any(|m| matches!(m.kind, "code" | "link"));
+        let mut skip_until = 0;
+        for (start, _) in text.match_indices(['{', '[']) {
+            if start < skip_until {
+                continue;
+            }
+            let rest = &text[start..];
+            let candidate = &rest[..rest.floor_char_boundary(rest.len().min(516))];
+            let escaped_opener = text.as_bytes()[..start]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count()
+                % 2
+                == 1;
+            if escaped_opener && (candidate.starts_with("[[") || candidate.starts_with("{{@")) {
+                skip_until = start + 2;
+                continue;
+            }
+            if !escaped_opener && candidate.starts_with("{{@") {
+                if candidate
+                    .find("}}")
+                    .map(|end| &candidate[..end + 2])
+                    .is_some_and(include)
+                {
+                    self.warn("Formatted include tag cannot be preserved as an include");
+                }
+            } else if check_wikilinks
+                && !escaped_opener
+                && let Some(tail) = candidate.strip_prefix("[[")
+            {
+                let mut offset = 0;
+                while let Some(pos) = tail[offset..].find("]]") {
+                    let end = offset + pos;
+                    let escaped_close = tail.as_bytes()[..end]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'\\')
+                        .count()
+                        % 2
+                        == 1;
+                    if !escaped_close {
+                        if crate::knowledge_graph::is_graph_wikilink(&tail[..end]) {
+                            self.warn("Unsupported wikilink syntax cannot be preserved as a link");
+                        }
+                        break;
+                    }
+                    offset = end + 2;
+                }
+            }
+        }
+    }
+
     fn text(&mut self, text: &str, marks: &[&Mark], out: &mut Vec<Emitted>) -> Bounded<()> {
         if text.is_empty() {
             return Ok(());
         }
         if !marks.is_empty() {
+            self.warn_lost_formatted_symbols(text, marks);
             return self.text_chunks(text, marks, out);
         }
         // Scan symbolic syntax, without looking up any page or expanding tags.
