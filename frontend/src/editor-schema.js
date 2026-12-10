@@ -59,8 +59,16 @@ const control = (tag, props, label) => {
 // Only our own controls can change node attributes. A node view reads the
 // current node from update(), so surrounding transactions never restore stale attributes.
 function view(make) {
-  return () => ({ node: current, updateAttributes, editor }) => {
-    const { dom, contentDOM, sync, destroy } = make(current, updateAttributes, editor);
+  return () => ({ node: current, getPos, view: editorView, editor }) => {
+    const apply = (patch) => {
+      if (typeof getPos !== 'function') return;
+      const pos = getPos();
+      if (typeof pos !== 'number') return;
+      const live = editorView.state.doc.nodeAt(pos);
+      if (!live || live.type !== current.type) return;
+      editorView.dispatch(editorView.state.tr.setNodeMarkup(pos, undefined, { ...live.attrs, ...patch }));
+    };
+    const { dom, contentDOM, sync, destroy } = make(current, apply, editor);
     return {
       dom, contentDOM, destroy,
       stopEvent: ({ target }) => !contentDOM?.contains(target),
@@ -148,7 +156,7 @@ export function schemaExtensions(renderMermaid) {
       addAttributes: () => attrs(id),
       addInputRules() { return [wrappingInputRule({ find: /^> $/, type: this.type })]; },
     }),
-    node('codeBlock', { ...block('text*'), code: true, defining: true }, 'pre',
+    node('codeBlock', { ...block('text*'), marks: '', code: true, defining: true }, 'pre',
       (e) => ({ ...getId(e), language: e.firstElementChild?.className.match(/^language-([\w+-]+)$/u)?.[1] }), {
         addAttributes: () => attrs({ ...id, language: null }),
         parseHTML: () => [{ tag: 'pre', preserveWhitespace: 'full', getAttrs: (e) => ({
@@ -317,17 +325,25 @@ export function toEditor(value, parent) {
   return { ...value, type, ...(value.content && { content: value.content.map((child) => toEditor(child, type)) }) };
 }
 
-export function toWire({ type, attrs: attributes, content, marks, text }) {
+export function toWire({ type, attrs: attributes, content, marks, text }, parentType) {
   // getJSON includes nullable ProseMirror defaults, which are not schema-v1
-  // attributes. Keep legitimate falsy values such as checked=false and userId=0.
+  // attributes. Keep legitimate falsy values such as checked=false and userId=0,
+  // while omitting unit defaults (start=1, colspan=1, rowspan=1) so untouched
+  // legacy lists and tables publish as no-ops.
+  const wireType = type === 'blockImage' ? 'image' : type;
   const filtered = Object.fromEntries(Object.entries(attributes ?? {}).filter(([key, value]) =>
-    value != null && !['colwidth'].includes(key) && !(value === '' && ['id', 'language'].includes(key))
+    value != null
+    && !['colwidth'].includes(key)
+    && !(value === '' && ['id', 'language'].includes(key))
+    && !(wireType === 'orderedList' && key === 'start' && value === 1)
+    && !((wireType === 'tableCell' || wireType === 'tableHeader') && (key === 'colspan' || key === 'rowspan') && value === 1)
   ));
+  const allowMarks = wireType === 'text' && parentType !== 'codeBlock';
   return {
-    type: type === 'blockImage' ? 'image' : type,
+    type: wireType,
     ...(Object.keys(filtered).length && { attrs: filtered }),
-    ...(content?.length && { content: content.map(toWire) }),
-    ...(marks?.length && { marks: marks.map(toWire) }),
+    ...(content?.length && { content: content.map((child) => toWire(child, wireType)) }),
+    ...(allowMarks && marks?.length && { marks: marks.map((m) => toWire(m, wireType)) }),
     ...(text !== undefined && { text }),
   };
 }

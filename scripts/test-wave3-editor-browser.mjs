@@ -291,8 +291,18 @@ async function run() {
   await clickText('Publish');
   await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", 'Markdown lossy conversion confirmation');
   await clickText('Go back');
+  // Editing only the title in Blocks on a lossy Markdown page and switching back
+  // must preserve the original lossless Markdown without overwriting the draft.
+  await cdp.eval(`(() => {
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Markdown Title Only';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
   await clickText('Switch to Markdown');
   await cdp.waitFor(markdownVisible, 'CodeMirror source mode restored');
+  assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('Legacy Markdown')`),
+    'title-only block switch preserved original lossless Markdown');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-title')?.value"), 'Markdown Title Only');
   await cdp.eval(`${markdownContent}.focus()`);
   await keys('a', 'KeyA', 2);
   await cdp.send('Input.insertText', { text: '# Source edit\n\nMarkdown **body**' });
@@ -302,19 +312,60 @@ async function run() {
   assert.equal(await cdp.eval("document.querySelector('#prose strong')?.textContent"), 'body');
 
   phase = 'diagram';
-  await navigate(fixture.diagram, "document.querySelector('#prose .ox-mermaid-output svg') !== null");
+  await navigate(fixture.diagram, "document.querySelectorAll('#prose .ox-mermaid-output svg').length >= 2");
   assert.equal(await cdp.eval(`performance.getEntriesByType('resource').filter(
     entry => /\\/dist\\/editor[^/]*\\.js(?:\\?|$)/u.test(entry.name)).length`), 0);
 
   assert.ok(await cdp.eval(`(() => {
-    const output = document.querySelector('#prose .ox-mermaid-output');
-    return output.textContent.includes('Finish')
-      && !output.querySelector('script,style,foreignObject,image,img,a')
-      && ![...output.querySelectorAll('*')].some(node => [...node.attributes].some(
-        attr => attr.name.startsWith('on') || /javascript:|data:/i.test(attr.value)));
+    const outputs = [...document.querySelectorAll('#prose .ox-mermaid-output')];
+    return outputs.length >= 2
+      && outputs[0].textContent.includes('Finish')
+      && outputs[1].textContent.includes('Step Done')
+      && outputs.every(output =>
+        !output.querySelector('script,style,foreignObject,image,img,a')
+        && ![...output.querySelectorAll('*')].some(node => [...node.attributes].some(
+          attr => attr.name.startsWith('on') || /javascript:|data:/i.test(attr.value))));
   })()`));
   await click('a[data-ox-edit-href]');
-  await cdp.waitFor("document.querySelector('.ox-edit-mermaid .ox-mermaid-output svg') !== null", 'Mermaid editor preview');
+  await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'Mermaid editor preview');
+  // Custom node-view controls must dispatch ProseMirror transactions that persist across reload.
+  await cdp.eval(`(() => {
+    const mermaidInput = document.querySelector('.ox-edit-mermaid textarea');
+    mermaidInput.value = 'flowchart LR\\n  X[Updated] --> Y[Persisted]';
+    mermaidInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const taskCheck = document.querySelector('.ox-edit-task input[type="checkbox"]');
+    taskCheck.checked = true;
+    taskCheck.dispatchEvent(new Event('change', { bubbles: true }));
+    const calloutSelect = document.querySelector('.ox-edit-callout select');
+    calloutSelect.value = 'warning';
+    calloutSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    const detailsInput = document.querySelector('.ox-edit-details input[placeholder="Details summary"]');
+    detailsInput.value = 'Updated summary';
+    detailsInput.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  // Selecting text in a codeBlock must keep the formatting toolbar hidden and never trigger 422 on Mod-b.
+  await cdp.eval(`(() => {
+    const code = document.querySelector('.tiptap pre code');
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+  })()`);
+  await keys('b', 'KeyB', 2);
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-format')?.hidden"), true);
+  await cdp.waitFor(status('Draft saved'), 'custom block controls & codeBlock autosave');
+  await cdp.waitFor("document.querySelector('.ox-edit-mermaid .ox-mermaid-output svg')?.textContent.includes('Persisted')", 'updated Mermaid preview');
+  // Reopen the editor to confirm every custom block control persisted in the saved draft.
+  await clickText('Cancel');
+  await cdp.waitFor(visible('#prose'), 'returned to reader view');
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopened Mermaid editor');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-mermaid textarea')?.value.includes('Persisted')"), true);
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-task input[type=\"checkbox\"]')?.checked"), true);
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-callout select')?.value"), 'warning');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-details input[placeholder=\"Details summary\"]')?.value"), 'Updated summary');
   await cdp.eval(`window.wave3Navigations = 0;
     document.addEventListener('livewire:navigated', () => window.wave3Navigations++);`);
   phase = 'wire navigation';

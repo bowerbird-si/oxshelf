@@ -32,6 +32,10 @@ impl Doc {
         &self.json
     }
 
+    pub(crate) fn semantically_eq(&self, other: &Self) -> bool {
+        node_json_semantically_eq(&self.json, &other.json)
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             json: serde_json::json!({"type": "doc"}),
@@ -213,4 +217,50 @@ impl Attributes {
 
 fn string(attrs: &Map<String, Value>, key: &str) -> Option<String> {
     attrs.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn is_unit_default_attr(kind: &str, key: &str, value: &Value) -> bool {
+    value.as_u64() == Some(1)
+        && ((kind == "orderedList" && key == "start")
+            || (matches!(kind, "tableCell" | "tableHeader") && matches!(key, "colspan" | "rowspan")))
+}
+
+fn attrs_semantically_eq(kind: &str, a: Option<&Value>, b: Option<&Value>) -> bool {
+    let empty = Map::new();
+    let a = a.and_then(Value::as_object).unwrap_or(&empty);
+    let b = b.and_then(Value::as_object).unwrap_or(&empty);
+    let keys_match = |left: &Map<String, Value>, right: &Map<String, Value>| {
+        left.iter().all(|(k, lv)| match right.get(k) {
+            Some(rv) => lv == rv,
+            None => is_unit_default_attr(kind, k, lv),
+        })
+    };
+    keys_match(a, b) && keys_match(b, a)
+}
+
+fn node_json_semantically_eq(a: &Value, b: &Value) -> bool {
+    let (Some(ao), Some(bo)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let kind = ao.get("type").and_then(Value::as_str).unwrap_or_default();
+    if ao.get("type") != bo.get("type")
+        || ao.get("text") != bo.get("text")
+        || ao.get("marks") != bo.get("marks")
+        || !attrs_semantically_eq(kind, ao.get("attrs"), bo.get("attrs"))
+    {
+        return false;
+    }
+    let ac = ao.get("content").and_then(Value::as_array);
+    let bc = bo.get("content").and_then(Value::as_array);
+    match (ac, bc) {
+        (Some(ac), Some(bc)) => {
+            ac.len() == bc.len()
+                && ac
+                    .iter()
+                    .zip(bc.iter())
+                    .all(|(x, y)| node_json_semantically_eq(x, y))
+        }
+        (None, None) => true,
+        (Some(list), None) | (None, Some(list)) => list.is_empty(),
+    }
 }

@@ -532,6 +532,137 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             .contains("<strong>preserved</strong>")
     );
     assert_eq!(result["headings"][0]["text"], "Markdown changed");
+
+    // Switching from a lossy block autosave back to Markdown must preserve the
+    // conversion-loss confirmation gate even after subsequent Markdown edits,
+    // while discarding the draft clears the gate cleanly.
+    let lossy_md = wiki
+        .page(
+            "Lossy Markdown Switch",
+            "markdown",
+            "",
+            Some("# Original\n\n<sub>Keep me</sub>"),
+        )
+        .await?;
+    let lossy_doc = route(&lossy_md);
+    let lossy_draft = format!("{lossy_doc}-draft");
+    let lossy_publish = format!("{lossy_doc}-publish");
+    let state = wiki.editor(Method::GET, &lossy_doc, None, StatusCode::OK).await?;
+    assert_eq!(state["lossless"], false);
+    assert_eq!(state["draft_has_conversion_loss"], false);
+    let block_saved = wiki
+        .editor(
+            Method::POST,
+            &lossy_draft,
+            Some(edit(&state, document("Derived block text"))),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(block_saved["draft_has_conversion_loss"], true);
+    let md_saved = wiki
+        .editor(
+            Method::POST,
+            &lossy_draft,
+            Some(json!({
+                "expected_revision_count": state["revision_count"],
+                "expected_draft_generation": block_saved["draft_generation"],
+                "markdown": "Derived block text edited in CodeMirror",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(md_saved["draft_has_conversion_loss"], true);
+    let blocked = wiki
+        .editor(
+            Method::POST,
+            &lossy_publish,
+            Some(json!({
+                "expected_revision_count": state["revision_count"],
+                "expected_draft_generation": md_saved["draft_generation"],
+                "markdown": "Derived block text edited in CodeMirror",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(blocked["code"], "conversion_loss_confirmation_required");
+    let discarded = wiki
+        .editor(
+            Method::DELETE,
+            &lossy_draft,
+            Some(json!({"expected_draft_generation": md_saved["draft_generation"]})),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(discarded["page"]["draft_has_conversion_loss"], false);
+    assert!(
+        discarded["page"]["raw_markdown"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<sub>Keep me</sub>")
+    );
+    let published_clean = wiki
+        .editor(
+            Method::POST,
+            &lossy_publish,
+            Some(json!({
+                "expected_revision_count": discarded["page"]["revision_count"],
+                "expected_draft_generation": discarded["draft_generation"],
+                "markdown": "# Original\n\n<sub>Keep me</sub>\n\nAppended",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert!(
+        published_clean["html"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Appended")
+    );
+
+    // Untouched legacy ordered lists and tables must publish as a no-op whether
+    // unit defaults (`start: 1`, `colspan: 1`, `rowspan: 1`) are omitted or explicit.
+    let legacy_list = wiki
+        .page(
+            "Legacy List Table",
+            "wysiwyg",
+            "<ol><li>One</li></ol><table><tr><td>Cell</td></tr></table>",
+            None,
+        )
+        .await?;
+    let list_doc = route(&legacy_list);
+    let list_publish = format!("{list_doc}-publish");
+    let list_state = wiki.editor(Method::GET, &list_doc, None, StatusCode::OK).await?;
+    let rev_before = list_state["revision_count"].clone();
+    let explicit_defaults = json!({
+        "type": "doc",
+        "content": [
+            {
+                "type": "orderedList",
+                "attrs": {"start": 1},
+                "content": [{"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "One"}]}]}]
+            },
+            {
+                "type": "table",
+                "content": [{
+                    "type": "tableRow",
+                    "content": [{
+                        "type": "tableCell",
+                        "attrs": {"colspan": 1, "rowspan": 1},
+                        "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Cell"}]}]
+                    }]
+                }]
+            }
+        ]
+    });
+    let noop = wiki
+        .editor(
+            Method::POST,
+            &list_publish,
+            Some(edit(&list_state, explicit_defaults)),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(noop["revision_count"], rev_before);
     Ok(())
 }
 
@@ -590,9 +721,20 @@ async fn chromium(strict: bool) -> Result {
         .load_page_doc_for_edit(&wiki.admin, diagram.entity.key.id)
         .await?;
     wiki.repo.publish_page_doc(&wiki.admin, diagram.entity.key.id, &PageDocPublishInput::new(
-        json!({"type":"doc","content":[{"type":"mermaid","attrs":{
-            "code":"flowchart LR\n A[\"<img src=x onerror=alert(1)>\"] --> B[Finish]\n click A \"javascript:alert(1)\""
-        }}]}), opened.revision_count, opened.draft_generation,
+        json!({"type":"doc","content":[
+            {"type":"mermaid","attrs":{
+                "code":"flowchart LR\n A[\"<img src=x onerror=alert(1)>\"] --> B[Finish]\n click A \"javascript:alert(1)\""
+            }},
+            {"type":"mermaid","attrs":{
+                "code":"flowchart LR\n S1[Start] e1@--> S2[Step Done]\n e1@{ step: 1 }"
+            }},
+            {"type":"taskList","content":[
+                {"type":"taskItem","attrs":{"checked":false},"content":[{"type":"paragraph","content":[{"type":"text","text":"Check task"}]}]}
+            ]},
+            {"type":"callout","attrs":{"kind":"info"},"content":[{"type":"paragraph","content":[{"type":"text","text":"Note body"}]}]},
+            {"type":"details","attrs":{"summary":"Initial summary","open":false},"content":[{"type":"paragraph","content":[{"type":"text","text":"Detail body"}]}]},
+            {"type":"codeBlock","attrs":{"language":"rust"},"content":[{"type":"text","text":"let code_value = 1;"}]}
+        ]}), opened.revision_count, opened.draft_generation,
     )).await?;
     let (reader, _) = wiki.account(false).await?;
     const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";

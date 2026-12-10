@@ -86,6 +86,7 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
         "lossless": page.lossless,
         "raw_markdown": (page.editor == "markdown").then_some(&page.raw_markdown),
         "draft_mode": if page.block_source { "blocks" } else { "markdown" },
+        "draft_has_conversion_loss": page.draft_has_conversion_loss,
         "page_url": req.app.location(&path),
         "edit_url": req.app.location(&edit_path),
         "updated_relative": updated(req, &link.page.entity)
@@ -196,7 +197,9 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             input.name = edit.name;
             return match repo.save_page_doc_draft(actor, id, &input).await {
                 Ok(saved) => Ok(Json(json!({
-                    "revision_count": saved.revision_count, "draft_generation": saved.draft_generation
+                    "revision_count": saved.revision_count,
+                    "draft_generation": saved.draft_generation,
+                    "draft_has_conversion_loss": saved.draft_has_conversion_loss
                 }))
                 .into_response()),
                 Err(error) => conflict(req, id, error).await,
@@ -211,11 +214,56 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             ..Default::default()
         };
         if publish {
+            if let Some(stale) = &current.stale_draft {
+                return conflict(
+                    req,
+                    id,
+                    DomainError::StaleDraftConflict {
+                        base_revision: stale.base_revision_count,
+                        current_revision: current.revision_count,
+                        draft_generation: current.draft_generation,
+                    },
+                )
+                .await;
+            }
+            if current.revision_count != revision {
+                return conflict(
+                    req,
+                    id,
+                    DomainError::RevisionConflict {
+                        expected: revision,
+                        actual: current.revision_count,
+                        updated_at: None,
+                    },
+                )
+                .await;
+            }
+            if current.draft_generation != generation {
+                return conflict(
+                    req,
+                    id,
+                    DomainError::DraftGenerationConflict {
+                        expected: generation,
+                        actual: current.draft_generation,
+                    },
+                )
+                .await;
+            }
+            if !edit.confirm_conversion_loss && current.draft_has_conversion_loss {
+                return Ok(response(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "code": "conversion_loss_confirmation_required", "warnings": warnings(&current)
+                    }),
+                ));
+            }
             repo.publish_markdown_doc(actor, id, &input, generation).await
         } else {
             return match repo.save_markdown_doc_draft(actor, id, &input, generation).await {
                 Ok(saved_generation) => Ok(Json(json!({
-                    "revision_count": revision, "draft_generation": saved_generation
+                    "revision_count": revision,
+                    "draft_generation": saved_generation,
+                    "draft_has_conversion_loss": current.draft_has_conversion_loss
                 }))
                 .into_response()),
                 Err(error) => conflict(req, id, error).await,

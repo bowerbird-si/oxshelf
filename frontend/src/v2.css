@@ -79,6 +79,11 @@
 }
 :is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.flowchart-link, .messageLine0, .messageLine1) { fill: none; stroke: currentColor; }
 :is(.ox-mermaid-output, .ox-mermaid-measure) svg marker path { fill: currentColor; }
+@media (prefers-reduced-motion: reduce) {
+  :is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.edge-step-dot, .edge-step-highlight) {
+    display: none;
+  }
+}
 @media (max-width: 767px) {
   .ox-edit-handle { position: static; margin-block-end: .375rem; }
   .ox-editor-topbar .ox-edit-status { min-width: 0; }

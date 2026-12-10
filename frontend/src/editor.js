@@ -51,6 +51,7 @@ export async function mountEditor(options) {
   let flight;
   let version = 0;
   let saved = 0;
+  let blockBodyDirty = false;
   let busy = false;
   let failed = false;
   let conflict;
@@ -113,8 +114,10 @@ export async function mountEditor(options) {
       }));
       node.append(button('Discard draft', () => void discard()));
     }
-    if (mode === 'blocks' && !state.lossless) {
-      const node = banner('Some legacy formatting cannot be represented in blocks.');
+    if ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss) {
+      const node = banner(mode === 'blocks'
+        ? 'Some legacy formatting cannot be represented in blocks.'
+        : 'This draft was derived from a lossy block conversion; some legacy formatting may be lost.');
       warningList(node, state.conversion_warnings);
       const old = element('a', { href: legacyUrl }, 'Open the legacy editor');
       node.append(old);
@@ -153,7 +156,28 @@ export async function mountEditor(options) {
     }
   }
 
-  function payload() {
+  function draftPayload() {
+    // On a lossy Markdown page, a title-only edit in Blocks mode must not
+    // overwrite the private draft's lossless Markdown with derived block output.
+    const preserveSourceMarkdown = mode === 'blocks'
+      && state.editor === 'markdown'
+      && !state.lossless
+      && !state.draft_has_conversion_loss
+      && !blockBodyDirty
+      && state.raw_markdown != null;
+    return {
+      name: title.value,
+      expected_revision_count: state.revision_count,
+      expected_draft_generation: state.draft_generation,
+      ...(preserveSourceMarkdown
+        ? { markdown: state.raw_markdown }
+        : mode === 'blocks'
+          ? { doc: toWire(blocks.getJSON()) }
+          : { markdown: source.state.doc.toString() }),
+    };
+  }
+
+  function publishPayload() {
     return {
       name: title.value,
       expected_revision_count: state.revision_count,
@@ -171,7 +195,7 @@ export async function mountEditor(options) {
     }
     if (signal.aborted || conflict || version === saved || (busy && !force)) return;
     const sending = version;
-    const data = payload();
+    const data = draftPayload();
     setStatus('Saving…');
     flight = (async () => {
       try {
@@ -180,6 +204,9 @@ export async function mountEditor(options) {
         state.draft_generation = result.draft_generation;
         state.revision_count = result.revision_count;
         state.has_private_draft = true;
+        if (typeof result.draft_has_conversion_loss === 'boolean') {
+          state.draft_has_conversion_loss = result.draft_has_conversion_loss;
+        }
         saved = sending;
         setStatus(saved === version ? 'Draft saved' : 'Unsaved');
       } catch (error) {
@@ -264,7 +291,7 @@ export async function mountEditor(options) {
 
   async function submit(confirm = false) {
     if (busy || conflict || signal.aborted) return;
-    if (mode === 'blocks' && !state.lossless && !confirm) {
+    if (((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss) && !confirm) {
       confirmConversion();
       return;
     }
@@ -277,7 +304,7 @@ export async function mountEditor(options) {
       signal.throwIfAborted();
       if (conflict) return;
       setStatus('Publishing…');
-      const result = await request(publishUrl, 'POST', { ...payload(), confirm_conversion_loss: confirm });
+      const result = await request(publishUrl, 'POST', { ...publishPayload(), confirm_conversion_loss: confirm });
       signal.throwIfAborted();
       version = saved = 0;
       onPublish(result);
@@ -438,8 +465,8 @@ export async function mountEditor(options) {
 
   function updateMenus() {
     if (!blocks || dialog?.open) return;
-    const { empty } = blocks.state.selection;
-    format.hidden = empty || !blocks.state.selection.$from.parent.isTextblock;
+    const { empty, $from } = blocks.state.selection;
+    format.hidden = empty || !$from.parent.isTextblock || Boolean($from.parent.type.spec.code);
     for (const mark of labels) format.querySelector(`[data-mark="${mark}"]`)?.setAttribute('aria-pressed', String(blocks.isActive(mark)));
     const trigger = getTrigger();
     if (!trigger) { dismiss(); return; }
@@ -491,6 +518,7 @@ export async function mountEditor(options) {
 
   function renderEditor() {
     dismiss();
+    blockBodyDirty = false;
     format.hidden = true;
     blocks?.destroy();
     source?.destroy();
@@ -504,7 +532,7 @@ export async function mountEditor(options) {
         content: state.doc.content?.length ? toEditor(state.doc) : wrap('doc'),
         injectCSS: false,
         editorProps: { attributes: { 'aria-label': 'Page body', spellcheck: 'true' } },
-        onUpdate() { changed(); updateMenus(); },
+        onUpdate() { blockBodyDirty = true; changed(); updateMenus(); },
         onSelectionUpdate: updateMenus,
       });
     } else {

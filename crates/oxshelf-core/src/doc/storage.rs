@@ -287,6 +287,15 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub block_source: bool,
+    /// Whether the active private draft carries lossy block-conversion warnings
+    /// that require confirmation before publishing in either editor mode.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let needs_confirm: bool = state.draft_has_conversion_loss;
+    /// # }
+    /// ```
+    pub draft_has_conversion_loss: bool,
 }
 
 /// Successful private autosave.
@@ -314,6 +323,14 @@ pub struct PageDocDraftSaved {
     /// # }
     /// ```
     pub revision_count: u32,
+    /// Whether this saved private draft carries lossy conversion warnings.
+    ///
+    /// ```
+    /// # fn example(saved: &oxshelf_core::doc::PageDocDraftSaved) {
+    /// let _ = saved.draft_has_conversion_loss;
+    /// # }
+    /// ```
+    pub draft_has_conversion_loss: bool,
 }
 
 /// Page state after a document publish.
@@ -729,15 +746,19 @@ impl Repository {
         known_stale: bool,
     ) -> DomainResult<u64> {
         let docs = self.table("oxshelf_revision_docs");
-        let existing: Option<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
-            "SELECT draft_generation FROM {docs} WHERE revision_id=?"
+        let existing: Option<(u64, Option<String>)> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT draft_generation,conversion_warnings FROM {docs} WHERE revision_id=?"
         )))
         .bind(revision)
         .fetch_optional(&mut *db)
         .await?;
+        let (existing_gen, preserved_warnings) = match existing {
+            Some((gen_val, warnings)) => (Some(gen_val), warnings),
+            None => (None, None),
+        };
         let high_water = self.draft_high_water_on(db, page).await?;
         let actor_high_water = self.actor_draft_generation_on(db, page, user_id).await?;
-        let current = existing.unwrap_or(u64::from(revision));
+        let current = existing_gen.unwrap_or(u64::from(revision));
         let generation = self
             .advance_draft_generation(db, page, user_id, high_water, actor_high_water, current)
             .await?;
@@ -749,7 +770,7 @@ impl Repository {
             generation,
             base_revision,
             known_stale,
-            None,
+            preserved_warnings.as_deref(),
         )
         .await?;
         Ok(generation)
@@ -985,10 +1006,14 @@ impl Repository {
                     editor: page.editor,
                     raw_markdown: page.markdown,
                     block_source: canonical_blocks,
+                    draft_has_conversion_loss: false,
                 })
             }
             Some(draft) => {
                 let mut active = draft.project();
+                let draft_warnings = decode_warnings(draft.warnings_json.as_deref());
+                let draft_has_conversion_loss = !draft_warnings.is_empty();
+                active.warnings.extend(draft_warnings);
                 active.warnings.append(&mut base.warnings);
                 active.warnings.sort_unstable();
                 active.warnings.dedup();
@@ -1005,6 +1030,7 @@ impl Repository {
                     editor: page.editor,
                     raw_markdown: draft.markdown,
                     block_source: draft.json.is_some(),
+                    draft_has_conversion_loss,
                 })
             }
             None => Ok(PageDocEditorState {
@@ -1019,6 +1045,7 @@ impl Repository {
                 editor: page.editor,
                 raw_markdown: page.markdown,
                 block_source: canonical_blocks,
+                draft_has_conversion_loss: false,
             }),
         }
     }
@@ -1065,26 +1092,34 @@ impl Repository {
         let doc = doc::validate(&input.doc)?;
         let mut projection = Projection::new(&doc)?;
 
-        // Compute conversion warnings from any legacy private draft outside the
-        // domain lock. Unpublished pages stay intact on entity_page_data until
-        // publish, so their base warnings remain visible on reload and discard.
-        let preflight_legacy = {
+        // Compute conversion warnings from any legacy private draft or non-canonical
+        // base page outside the domain lock so lossy block autosaves always carry
+        // their warnings even if the author later switches back to Markdown mode.
+        let (preflight_legacy, preflight_base) = {
             let mut db = self.pool.begin_snapshot().await?;
             let (snap_actor, snap_page) = self.block_editor_on(&mut db, actor, page_id).await?;
             let private = self.private_doc_on(&mut db, &snap_actor, &snap_page).await?;
+            let canonical = self.canonical_row_on(&mut db, page_id).await?;
             db.commit().await?;
-            private
+            let legacy_draft = private
                 .as_ref()
                 .filter(|draft| draft.json.is_none())
                 .map(|draft| {
-                    let warnings = encode_warnings(&legacy_projection(&draft.html, &draft.markdown).warnings);
+                    let warnings = legacy_projection(&draft.html, &draft.markdown).warnings;
                     (
                         draft.revision_id,
                         draft.html.clone(),
                         draft.markdown.clone(),
                         warnings,
                     )
-                })
+                });
+            let base_warnings = if read_canonical(canonical, &snap_page).is_none() {
+                let warnings = legacy_projection(&snap_page.html, &snap_page.markdown).warnings;
+                Some((snap_page.html, snap_page.markdown, warnings))
+            } else {
+                None
+            };
+            (legacy_draft, base_warnings)
         };
 
         let mut tx = self.begin_domain().await?;
@@ -1127,18 +1162,33 @@ impl Repository {
             .or_else(|| private.as_ref().map(|d| d.title.as_str()))
             .unwrap_or(&page.entity.name)
             .to_owned();
-        let preserved_warnings = match private.as_ref() {
-            Some(draft) if draft.json.is_some() => draft.warnings_json.clone(),
-            Some(draft) => match &preflight_legacy {
-                Some((rid, html, md, warnings))
-                    if *rid == draft.revision_id && html == &draft.html && md == &draft.markdown =>
-                {
-                    warnings.clone()
-                }
-                _ => encode_warnings(&legacy_projection(&draft.html, &draft.markdown).warnings),
-            },
-            None => None,
+        let mut combined_warnings = match private.as_ref() {
+            Some(draft) if draft.json.is_some() => decode_warnings(draft.warnings_json.as_deref()),
+            Some(draft) => {
+                let mut warnings = decode_warnings(draft.warnings_json.as_deref());
+                let converted = match &preflight_legacy {
+                    Some((rid, html, md, cached))
+                        if *rid == draft.revision_id && html == &draft.html && md == &draft.markdown =>
+                    {
+                        cached.clone()
+                    }
+                    _ => legacy_projection(&draft.html, &draft.markdown).warnings,
+                };
+                warnings.extend(converted);
+                warnings
+            }
+            None => Vec::new(),
         };
+        if self.canonical_doc_on(&mut tx, &page).await?.is_none() {
+            let base_warnings = match &preflight_base {
+                Some((html, md, cached)) if html == &page.html && md == &page.markdown => cached.clone(),
+                _ => legacy_projection(&page.html, &page.markdown).warnings,
+            };
+            combined_warnings.extend(base_warnings);
+        }
+        combined_warnings.sort_unstable();
+        combined_warnings.dedup();
+        let preserved_warnings = encode_warnings(&combined_warnings);
 
         projection.apply(&mut page);
         let id = match private {
@@ -1175,6 +1225,7 @@ impl Repository {
         Ok(PageDocDraftSaved {
             draft_generation: generation,
             revision_count: page.revision_count,
+            draft_has_conversion_loss: preserved_warnings.is_some(),
         })
     }
 
@@ -1250,8 +1301,12 @@ impl Repository {
         let canonical = read_canonical(stored, &base);
         let unchanged_content = !base.draft
             && canonical.as_ref().map_or_else(
-                || legacy_projection(&base.html, &base.markdown).doc == doc,
-                |current| current == &doc,
+                || {
+                    legacy_projection(&base.html, &base.markdown)
+                        .doc
+                        .semantically_eq(&doc)
+                },
+                |current| current.semantically_eq(&doc),
             );
 
         let mut tx = self.begin_domain().await?;

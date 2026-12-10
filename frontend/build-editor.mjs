@@ -15,6 +15,40 @@ const mermaidPatch = {
       // Dagre when a document requests a layout that was not registered.
       return { contents: contents.replace(registration, '').replace('      ...elkLayoutLoaders()', ''), loader: 'js' };
     });
+    build.onLoad({ filter: /[/\\]chunk-MDAHDJXZ\.mjs$/ }, async ({ path }) => {
+      const contents = await readFile(path, 'utf8');
+      const needle = `var ensureReducedMotionStyle = /* @__PURE__ */ __name((elem, diagramId) => {
+  const node = elem.node();
+  const svg = node?.ownerSVGElement ?? node?.closest?.("svg") ?? node;
+  const scopeId = diagramId || svg?.getAttribute("id");
+  if (!svg || !scopeId || svg.querySelector("style.edge-step-style")) {
+    return;
+  }
+  const scope = \`#\${escapeCssIdentifier(scopeId)} \`;
+  const style = svg.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "style");
+  style.setAttribute("class", "edge-step-style");
+  style.textContent = \`@media (prefers-reduced-motion: reduce) { \${scope}.edge-step-dot, \${scope}.edge-step-highlight { display: none; } }\`;
+  svg.appendChild(style);
+}, "ensureReducedMotionStyle");`;
+      if (contents.split(needle).length !== 2) throw new Error('Recheck Mermaid reduced-motion step-edge style injection');
+      // Reduced-motion step-edge hiding lives in the static v2 stylesheet so
+      // Mermaid never injects an unnonced <style> into the measurement SVG.
+      return {
+        contents: contents.replace(needle, 'var ensureReducedMotionStyle = /* @__PURE__ */ __name(() => {}, "ensureReducedMotionStyle");'),
+        loader: 'js',
+      };
+    });
+    build.onLoad({ filter: /[/\\]cytoscape[/\\]dist[/\\]cytoscape\.esm\.mjs$/ }, async ({ path }) => {
+      const contents = await readFile(path, 'utf8');
+      const needle = `    if (!stylesheetAlreadyExists) {
+      var stylesheet = document.createElement('style');
+      stylesheet.id = stylesheetId;
+      stylesheet.textContent = '.' + className + ' { position: relative; }';
+      head.insertBefore(stylesheet, head.children[0]); // first so lowest priority
+    }`;
+      if (contents.split(needle).length !== 2) throw new Error('Recheck Cytoscape runtime stylesheet injection');
+      return { contents: contents.replace(needle, ''), loader: 'js' };
+    });
     build.onLoad({ filter: /[/\\]d3-selection\.mjs$/ }, async ({ path }) => {
       const contents = await readFile(path, 'utf8');
       const entry = 'function selection_attr(name, value) {';
@@ -72,7 +106,15 @@ const results = await Promise.all([
     chunkNames: 'mermaid-chunk-[hash]', plugins: [mermaidPatch] }),
 ]);
 
-const packages = new Set();
+// Fail the build if any emitted Mermaid bundle tries to inject a runtime <style>.
+for (const file of results[1].outputFiles) {
+  const code = Buffer.from(file.contents).toString('utf8');
+  if (/createElement(?:NS)?\([^)]*["']style["']/u.test(code)) {
+    throw new Error(`Unexpected runtime <style> creation in emitted Mermaid asset ${file.path}`);
+  }
+}
+
+const packageInputs = new Map();
 const parserInputs = new Set();
 for (const { metafile } of results) {
   for (const output of Object.values(metafile.outputs)) {
@@ -80,19 +122,45 @@ for (const { metafile } of results) {
       if (!bytesInOutput || !input.includes('node_modules/')) continue;
       if (input.includes('node_modules/@mermaid-js/parser/') && input.endsWith('.mjs')) parserInputs.add(input);
       const match = input.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//u);
-      if (match) packages.add(match[1]);
+      if (match) {
+        if (!packageInputs.has(match[1])) packageInputs.set(match[1], new Set());
+        packageInputs.get(match[1]).add(input);
+      }
     }
   }
 }
+
+function extractEmbeddedNotices(source) {
+  const notices = [];
+  for (const match of source.matchAll(/\/\*[\s\S]{0,2000}?\*\//gu)) {
+    const text = match[0].trim();
+    const isBang = text.startsWith('/*!');
+    const legal = /(?:copyright\b|permission is hereby granted|licensed under|released under|\bmit license\b|\bapache license\b|\bbsd\b|\bisc license\b)/iu.test(text);
+    if (!legal) continue;
+    if (!isBang && /@(?:param|returns|see|example)\b/u.test(text)) continue;
+    notices.push(text);
+  }
+  for (const line of source.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('//')) continue;
+    if (trimmed.includes('\\copyright') || trimmed.includes('\\textcopyright')) continue;
+    if (/(?:copyright\b|\bisc license\b|\bmit license\b|apache 2 license|adapted from )/iu.test(trimmed)) {
+      notices.push(trimmed);
+    }
+  }
+  return notices;
+}
+
 const texts = [];
 const licenseId = (pkg) => pkg.license ?? (pkg.name === 'khroma' && pkg.version === '2.1.0' ? 'MIT' : null);
-for (const dir of packages) {
+for (const [dir, inputs] of packageInputs.entries()) {
   const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
   const files = (await readdir(dir)).filter((file) => /^(?:licen[cs]e|copying|notice|third_party_notices)(?:\.|$)/iu.test(file));
+  let body;
   if (!files.length) {
     const fallback = join('licenses', `${pkg.name.replace('/', '+')}@${pkg.version}.txt`);
     try {
-      texts.push([`${pkg.name}@${pkg.version} (${licenseId(pkg)})`, await readFile(fallback, 'utf8')]);
+      body = await readFile(fallback, 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       throw new Error(`Verbatim license required for ${pkg.name}@${pkg.version} (expected ${fallback})`);
@@ -100,8 +168,19 @@ for (const dir of packages) {
   } else {
     const license = await Promise.all(files.sort().map(async (file) =>
       `--- ${file} ---\n${await readFile(join(dir, file), 'utf8')}`));
-    texts.push([`${pkg.name}@${pkg.version} (${licenseId(pkg)})`, license.join('\n')]);
+    body = license.join('\n');
   }
+  const embeddedNotices = new Set();
+  for (const input of [...inputs].sort()) {
+    const raw = await readFile(input, 'utf8');
+    for (const notice of extractEmbeddedNotices(raw)) {
+      embeddedNotices.add(notice);
+    }
+  }
+  if (embeddedNotices.size) {
+    body = `${body.trimEnd()}\n\n--- embedded source notices ---\n${[...embeddedNotices].join('\n\n')}\n`;
+  }
+  texts.push([`${pkg.name}@${pkg.version} (${licenseId(pkg)})`, body]);
 }
 // The Mermaid parser's published core module is itself an npm bundle.
 // esbuild sees that entire module as one input, so inventory the embedded
