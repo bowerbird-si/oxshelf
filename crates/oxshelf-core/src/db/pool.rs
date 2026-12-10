@@ -152,10 +152,10 @@ impl DbConn {
     }
 }
 
-impl DbTx {
+impl DbConn {
     pub(crate) async fn run_ddl(&mut self, sql: String) -> sqlx::Result<()> {
         let sql = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
-        match &mut self.0.session {
+        match &mut self.session {
             Session::MySql(db) => {
                 sql.execute(&mut **db).await?;
             }
@@ -168,7 +168,9 @@ impl DbTx {
         }
         Ok(())
     }
+}
 
+impl DbTx {
     /// Commits the transaction, releasing its lock if it holds one.
     ///
     /// ```no_run
@@ -203,6 +205,10 @@ impl DbTx {
 }
 
 impl DbPool {
+    pub(super) fn from_cutover_sqlite(pool: SqlitePool) -> Self {
+        Self(DbBackend::Sqlite(pool))
+    }
+
     /// Opens a native pool from a SQLx connection URL. Use a file path for SQLite WAL.
     ///
     /// ```no_run

@@ -117,6 +117,23 @@ impl<'a> ReferenceStore<'a> {
         if viewer.is_guest() || !viewer.has(Permission::SettingsManage) {
             return Err(DomainError::Forbidden);
         }
+        self.rebuild_graph(parser).await?;
+        let mut tx = self.0.begin_domain_transaction().await?;
+        let activity = self
+            .0
+            .record_activity_on(
+                tx.conn(),
+                viewer.id(),
+                "maintenance_action_run",
+                (0, ""),
+                "regenerate-references",
+            )
+            .await?;
+        tx.commit_with_activities([&activity]).await?;
+        Ok(())
+    }
+    // Offline cutover must not append a maintenance activity to the copied history.
+    pub(crate) async fn rebuild_graph(&self, parser: &CrossLinkParser) -> DomainResult<()> {
         let mut cursor = None;
         loop {
             let mut tx = self.0.begin_domain_transaction().await?;
@@ -133,18 +150,6 @@ impl<'a> ReferenceStore<'a> {
         let table = self.0.table("references");
         prune_orphans(self.0, &table, "from_id", "from_type").await?;
         prune_orphans(self.0, &table, "to_id", "to_type").await?;
-        let mut tx = self.0.begin_domain_transaction().await?;
-        let activity = self
-            .0
-            .record_activity_on(
-                tx.conn(),
-                viewer.id(),
-                "maintenance_action_run",
-                (0, ""),
-                "regenerate-references",
-            )
-            .await?;
-        tx.commit_with_activities([&activity]).await?;
         Ok(())
     }
 }

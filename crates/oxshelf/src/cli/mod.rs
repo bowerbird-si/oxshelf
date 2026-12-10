@@ -1,6 +1,7 @@
 //! Operator commands. Maintenance commands never implicitly install a database.
 
 mod database;
+mod migrate_db;
 mod module;
 mod upgrade;
 
@@ -31,6 +32,12 @@ type Result<T> = std::result::Result<T, Error>;
 const COMMANDS: &[(&str, &str, usize, usize)] = &[
     ("serve", "", 0, 0),
     ("migrate", "", 0, 0),
+    (
+        "migrate-db",
+        "--to=<url> [--from=<url>] [--from-prefix=<pfx>] [--to-prefix=<pfx>] [--app-url=<url>] [--confirm-offline-source] [--verify|--verify-only|--abort-cleanup]",
+        0,
+        0,
+    ),
     ("reindex-search", "", 0, 0),
     ("theme-migrate", "--preflight [path] [--json]", 0, 1),
     (
@@ -224,6 +231,43 @@ pub fn help(mut out: impl Write) -> io::Result<()> {
 /// ```
 pub fn theme_preflight(args: &[String], root: &Path, out: impl Write) -> Result<bool> {
     crate::theme_migrate::run(args, None, root, out)
+}
+
+/// Runs the database cutover command independently of the server configuration.
+///
+/// Returns zero for success, one for operational failures, two for usage errors,
+/// and three for verification mismatches.
+///
+/// ```no_run
+/// # async fn example() -> std::io::Result<()> {
+/// let code = oxshelf::cli::run_migrate_db(&["--help".into()], &mut std::io::stdout(), &mut std::io::stderr()).await?;
+/// assert_eq!(code, 0);
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_migrate_db(
+    arguments: &[String],
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> io::Result<u8> {
+    let Some(spec) = COMMANDS.iter().find(|row| row.0 == "migrate-db") else {
+        return Err(io::Error::other("missing migrate-db command specification"));
+    };
+    if matches!(arguments, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+        writeln!(out, "Usage: oxshelf {} {}", spec.0, spec.1)?;
+        writeln!(
+            out,
+            "Copy requires --from and --confirm-offline-source. Keep both applications offline."
+        )?;
+        return Ok(0);
+    }
+    match Args::parse(spec, arguments) {
+        Ok(args) => migrate_db::execute(&args, out, err).await,
+        Err(error) => {
+            writeln!(err, "migrate-db: {error}; see oxshelf migrate-db --help")?;
+            Ok(2)
+        }
+    }
 }
 
 struct Console<'a> {
@@ -528,6 +572,9 @@ async fn run_console(
     if matches!(command, "help" | "--help" | "-h") && rest.is_empty() {
         help(&mut console.out)?;
         return Ok(0);
+    }
+    if command == "migrate-db" {
+        return Ok(run_migrate_db(rest, console.out, console.err).await?);
     }
     let spec = COMMANDS
         .iter()

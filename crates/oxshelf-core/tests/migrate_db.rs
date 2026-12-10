@@ -1,0 +1,467 @@
+//! Cutover rehearsals against the live engine matrix. Missing URL variables fail server tests.
+//! Run with `cargo test -p oxshelf-core --test migrate_db -- --include-ignored`.
+
+use std::panic::{AssertUnwindSafe, resume_unwind};
+
+use futures_util::FutureExt;
+#[path = "common/multi_engine.rs"]
+mod multi_engine;
+
+use multi_engine::{Namespace, close};
+use oxshelf_core::{
+    config::OxShelfConfig,
+    db::{
+        DbBackend, DbConn, DbKind, DbPool, DbRow, Sql,
+        cutover::{Mode, cutover},
+    },
+    permissions::JointPermissionBuilder,
+    references::{CrossLinkParser, ReferenceStore},
+    repository::Repository,
+    schema::{self, TablePrefix},
+    search::SearchIndex,
+};
+use sqlx::AssertSqlSafe;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const VERIFIED_COPY: Mode = Mode::Copy {
+    confirm_offline_source: true,
+    verify: true,
+};
+
+struct Site {
+    ns: Namespace,
+    pool: DbPool,
+    prefix: TablePrefix,
+}
+
+impl Site {
+    async fn create(kind: DbKind, prefix: &str) -> Result<Self> {
+        let ns = Namespace::create(kind).await?;
+        let pool = DbPool::connect(ns.kind, ns.url.as_str(), 4).await?;
+        Ok(Self {
+            ns,
+            pool,
+            prefix: TablePrefix::new(prefix)?,
+        })
+    }
+
+    fn endpoint(&self) -> (&str, &TablePrefix) {
+        (self.ns.url.as_str(), &self.prefix)
+    }
+
+    fn table(&self, name: &str) -> String {
+        self.prefix.quoted_table(self.pool.kind(), name)
+    }
+
+    fn repo(&self) -> Repository {
+        Repository::new(self.pool.clone(), self.prefix.clone())
+    }
+
+    async fn execute(&self, statement: String) -> Result<u64> {
+        Ok(self.pool.acquire().await?.execute(sql(statement)).await?)
+    }
+
+    async fn query(&self, statement: String) -> Result<Vec<DbRow>> {
+        Ok(self.pool.acquire().await?.fetch_all(sql(statement)).await?)
+    }
+
+    async fn count(&self, name: &str) -> Result<i64> {
+        one(
+            &mut self.pool.acquire().await?,
+            sql(format!("SELECT COUNT(*) FROM {}", self.table(name))),
+        )
+        .await?
+        .integer(0)
+        .map_err(Into::into)
+    }
+
+    async fn exists(&self, table: &str) -> Result<bool> {
+        let query = match self.pool.kind() {
+            DbKind::MySql | DbKind::MariaDb => {
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?"
+            }
+            DbKind::Postgres => {
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?"
+            }
+            DbKind::Sqlite => "SELECT COUNT(*) FROM sqlite_schema WHERE name=?",
+        };
+        let name = format!("{}{table}", self.prefix.as_str());
+        Ok(one(
+            &mut self.pool.acquire().await?,
+            Sql::new(query).bind(name.as_str()),
+        )
+        .await?
+        .integer(0)?
+            != 0)
+    }
+
+    async fn clean(self) -> Result {
+        close(&self.pool).await;
+        self.ns.clean().await
+    }
+}
+
+fn sql(statement: String) -> Sql<'static> {
+    Sql::new(AssertSqlSafe(statement))
+}
+
+async fn one(db: &mut DbConn, sql: Sql<'_>) -> Result<DbRow> {
+    Ok(db.fetch_optional(sql).await?.ok_or(sqlx::Error::RowNotFound)?)
+}
+
+fn parser() -> Result<CrossLinkParser> {
+    Ok(CrossLinkParser::from_config(&OxShelfConfig::from_pairs([(
+        "APP_URL",
+        "https://wiki.example.test/kb",
+    )])?))
+}
+
+async fn seed(site: &Site, upgraded: bool) -> Result {
+    if upgraded {
+        schema::migrate_db(&site.pool, &site.prefix).await?;
+    } else {
+        let (DbBackend::MySql(pool) | DbBackend::MariaDb(pool)) = site.pool.backend() else {
+            return Err("raw fixture requires a MySQL-family engine".into());
+        };
+        // This is the captured PHP v26.09.3 DDL/ledger, with no OxShelf migrations applied.
+        schema::migrate(pool, &site.prefix).await?;
+        assert!(!site.exists("oxshelf_migrations").await?);
+    }
+    let t = |table| site.table(table);
+    let ord = TablePrefix::default().quoted_table(site.pool.kind(), "order");
+    let view = TablePrefix::default().quoted_table(site.pool.kind(), "view");
+    let col = TablePrefix::default().quoted_table(site.pool.kind(), "create");
+    let settings = t("settings");
+    let statements = [
+        format!("INSERT INTO {} (id,type,name,slug,book_id,created_by,owned_by) VALUES
+          (110,'bookshelf','Café shelf','shelf',NULL,1,1),
+          (90,'book','Shared book 🪶','shared',NULL,1,1),
+          (90,'page','Overlap page 🐈','overlap',90,1,1),
+          (93,'page','Restricted page','restricted',90,1,1)", t("entities")),
+        format!("INSERT INTO {} (entity_id,entity_type,description,description_html)
+          VALUES (110,'bookshelf','',''),(90,'book','Café notebook','<a href=\"/kb/link/90\">Read</a>')", t("entity_container_data")),
+        format!("INSERT INTO {} (page_id,draft,template,revision_count,editor,html,text,markdown) VALUES
+          (90,FALSE,FALSE,1,'markdown','<a href=\"https://wiki.example.test/kb/books/shared\">Book</a> Body 🐈','Body 🐈',''),
+          (93,FALSE,FALSE,0,'wysiwyg','<p>Confidential</p>','Confidential','')", t("entity_page_data")),
+        format!("INSERT INTO {} (bookshelf_id,book_id,{ord}) VALUES (110,90,7)", t("bookshelves_books")),
+        format!("INSERT INTO {} (entity_id,entity_type,role_id,{view},{col}) VALUES (93,'page',4,FALSE,FALSE)", t("entity_permissions")),
+        format!("INSERT INTO {} (id,entity_id,entity_type,name,value,{ord}) VALUES (78,90,'page','Topic','Résumé',0)", t("tags")),
+        format!("INSERT INTO {} (name,path,extension,uploaded_to,external,{ord}) VALUES
+          ('Résumé','/storage/添付.txt','txt',90,FALSE,0)", t("attachments")),
+        format!("INSERT INTO {} (commentable_id,commentable_type,html,content_ref,archived) VALUES
+          (90,'page',NULL,'a',FALSE),(90,'page','','b',FALSE)", t("comments")),
+        format!("INSERT INTO {} (page_id,name,html,text,slug,book_slug,markdown,revision_number,summary)
+          VALUES (90,'Initial','<p>First</p>','First','overlap','shared','',1,NULL)", t("page_revisions")),
+        format!("INSERT INTO {} (user_id,method,value) VALUES (1,'totp','fixture-encrypted-value')", t("mfa_values")),
+        format!("INSERT INTO {settings} (setting_key,value,type) VALUES ('app-custom-head','<meta name=\"fixture\">','string')"),
+        format!("INSERT INTO {} (uuid,connection,queue,payload,exception) VALUES
+          ('fixture-failed-job','database','mail','{{}}','failed')", t("failed_jobs")),
+        format!("INSERT INTO {} (name,token_id,secret,user_id,expires_at) VALUES
+          ('test token','01234567890123456789012345678901','fixture',1,'2030-01-02')", t("api_tokens")),
+    ];
+    for statement in statements {
+        site.execute(statement).await?;
+    }
+
+    let repo = site.repo();
+    let admin = repo.user_context(1).await?;
+    JointPermissionBuilder::new(&repo).rebuild_for_all().await?;
+    ReferenceStore::new(&repo).regenerate(&admin, &parser()?).await?;
+    SearchIndex::backfill(&repo).await?;
+    assert_eq!(site.count("references").await?, 2);
+    assert!(site.count("search_terms").await? > 0);
+    assert!(site.count("joint_permissions").await? > 0);
+    if upgraded {
+        let p = t("role_permissions");
+        let g = t("permission_role");
+        assert_eq!(site.execute(format!(
+            "DELETE FROM {g} WHERE role_id=1 AND permission_id IN (SELECT id FROM {p} WHERE name='access-mcp')"
+        )).await?, 1);
+        let c = t("mcp_oauth_clients");
+        // Exercise real JSON parsing and fractional UTC timestamps.
+        for (id, client_id) in [
+            ("01J00000000000000000000001", "cid"),
+            ("01J00000000000000000000002", "cid "),
+        ] {
+            let time = time::OffsetDateTime::from_unix_timestamp_nanos(1_767_323_045_123_456_000)?;
+            site.pool
+                .acquire()
+                .await?
+                .execute(
+                    sql(format!(
+                        "INSERT INTO {c} (id,client_id,registration,redirect_uris,family,created_at)
+                 VALUES (?,?,'dcr',?,'other',?)"
+                    ))
+                    .bind(id)
+                    .bind(client_id)
+                    .bind(oxshelf_core::db::DbValue::Json(&serde_json::json!([
+                        "https://example.test/return"
+                    ])))
+                    .bind(oxshelf_core::db::DbValue::Timestamp(time)),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn rehearse(from: &Site, to: &Site, upgraded: bool) -> Result {
+    seed(from, upgraded).await?;
+    let report = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?).await?;
+    assert_eq!(report["mismatches"], serde_json::json!([]), "{report}");
+    assert_eq!(report["mismatch_count"], 0);
+    assert_eq!(report["source"], if upgraded { "oxshelf" } else { "bookstack" });
+    assert_eq!(
+        report["authoritative"].as_object().map(|m| m.len()),
+        Some(if upgraded { 47 } else { 38 })
+    );
+    for name in ["joint_permissions", "references", "search_terms"] {
+        assert_eq!(report["semantic"][name]["matched"], true);
+        assert!(
+            report["semantic"][name]["target"]["rows"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+        );
+    }
+    let again = cutover(Some(from.endpoint()), to.endpoint(), Mode::VerifyOnly, &parser()?).await?;
+    assert_eq!(again["matched"], true, "{again}");
+    let target_comments = to
+        .query(format!(
+            "SELECT CASE WHEN html IS NULL THEN 1 ELSE 0 END,html FROM {} ORDER BY id",
+            to.table("comments")
+        ))
+        .await?;
+    assert_eq!(target_comments[0].integer(0)?, 1);
+    assert_eq!(target_comments[1].integer(0)?, 0);
+    assert_eq!(target_comments[1].text(1)?, "");
+    let grants = to.query(format!(
+        "SELECT g.role_id FROM {} g JOIN {} p ON p.id=g.permission_id WHERE p.name='access-mcp' AND g.role_id=1",
+        to.table("permission_role"), to.table("role_permissions")
+    )).await?;
+    assert_eq!(grants.is_empty(), upgraded);
+    if upgraded {
+        let repo = to.repo();
+        let oauth = repo.mcp_oauth();
+        let a = oauth.find_client("cid").await?.ok_or("missing cid")?;
+        let b = oauth
+            .find_client("cid ")
+            .await?
+            .ok_or("missing cid with trailing space")?;
+        assert_ne!(a.id, b.id);
+        assert_eq!(b.client_id, "cid ");
+        assert!(oauth.find_client("cid  ").await?.is_none());
+    }
+    if to.pool.kind() == DbKind::Postgres {
+        let tags = to.table("tags");
+        let history = to.table("slug_history");
+        let populated = to.query(format!(
+            "INSERT INTO {tags} (entity_id,entity_type,name,value,\"order\") VALUES (90,'page','new','tag',1) RETURNING id"
+        )).await?;
+        assert_eq!(populated[0].integer(0)?, 79);
+        let empty = to.query(format!(
+            "INSERT INTO {history} (sluggable_type,sluggable_id,slug) VALUES ('page',90,'old') RETURNING id"
+        )).await?;
+        assert_eq!(empty[0].integer(0)?, 1);
+    }
+    Ok(())
+}
+
+async fn pair(from: DbKind, to: DbKind, test: impl AsyncFnOnce(&Site, &Site) -> Result) -> Result {
+    let source = Site::create(from, "old_").await?;
+    let target = Site::create(to, "new_").await?;
+    let result = AssertUnwindSafe(test(&source, &target)).catch_unwind().await;
+    let cleanup = (source.clean().await, target.clean().await);
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
+    cleanup.0?;
+    cleanup.1
+}
+
+macro_rules! rehearsal {
+    ($name:ident, $from:ident, $to:ident, $upgraded:literal) => {
+        #[tokio::test]
+        #[ignore = "requires live database test URLs"]
+        async fn $name() -> Result {
+            pair(DbKind::$from, DbKind::$to, async |from, to| {
+                rehearse(from, to, $upgraded).await
+            })
+            .await
+        }
+    };
+}
+
+rehearsal!(raw_mysql_to_plain_postgres, MySql, Postgres, false);
+rehearsal!(raw_mysql_to_file_sqlite, MySql, Sqlite, false);
+rehearsal!(upgraded_mysql_to_plain_postgres, MySql, Postgres, true);
+rehearsal!(upgraded_mysql_to_file_sqlite, MySql, Sqlite, true);
+rehearsal!(raw_mariadb_to_plain_postgres, MariaDb, Postgres, false);
+rehearsal!(upgraded_mariadb_to_file_sqlite, MariaDb, Sqlite, true);
+rehearsal!(upgraded_plain_postgres_to_mysql, Postgres, MySql, true);
+rehearsal!(upgraded_file_sqlite_to_mariadb, Sqlite, MariaDb, true);
+
+#[tokio::test]
+#[ignore = "requires live database test URLs"]
+async fn guards_cleanup_and_restart() -> Result {
+    pair(DbKind::MySql, DbKind::Sqlite, async |from, to| {
+        seed(from, false).await?;
+        let parser = parser()?;
+        let missing = Mode::Copy {
+            confirm_offline_source: false,
+            verify: true,
+        };
+        let error = cutover(Some(from.endpoint()), to.endpoint(), missing, &parser)
+            .await
+            .err()
+            .ok_or("missing confirmation must fail")?;
+        assert!(
+            error
+                .to_string()
+                .contains("coordinated database, media and configuration backup")
+        );
+        assert!(!to.exists("users").await?);
+        to.execute(format!("CREATE TABLE {} (kept INTEGER)", to.table("mcp_grants")))
+            .await?;
+        to.execute(format!("INSERT INTO {} VALUES (1)", to.table("mcp_grants")))
+            .await?;
+        let error = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser)
+            .await
+            .err()
+            .ok_or("non-empty target must fail")?;
+        assert!(error.to_string().contains("not empty"), "{error}");
+        assert_eq!(to.count("mcp_grants").await?, 1);
+        assert!(
+            cutover(None, to.endpoint(), Mode::AbortCleanup, &parser)
+                .await
+                .is_err()
+        );
+        assert_eq!(to.count("mcp_grants").await?, 1);
+        to.execute(format!("DROP TABLE {}", to.table("mcp_grants")))
+            .await?;
+        let jobs = from.table("jobs");
+        from.execute(format!(
+            "INSERT INTO {jobs} (id,queue,payload,attempts,reserved_at,available_at,created_at)
+                              VALUES (44,'default','test',1,1,1,1)"
+        ))
+        .await?;
+        let error = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser)
+            .await
+            .err()
+            .ok_or("leased job must fail")?;
+        assert!(error.to_string().contains("1 pending or leased jobs"), "{error}");
+        assert_eq!(from.count("jobs").await?, 1);
+        from.execute(format!("DELETE FROM {jobs} WHERE id=44")).await?;
+        let entities = from.table("entities");
+        from.execute(format!(
+            "INSERT INTO {entities} (id,type,name,slug)
+                             VALUES (9223372036854775808,'book','Too large','too-large')"
+        ))
+        .await?;
+        let error = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser)
+            .await
+            .err()
+            .ok_or("range overflow must fail")?;
+        assert!(
+            error
+                .to_string()
+                .contains("unsigned value exceeds i64::MAX in entities.id at scan row"),
+            "{error}"
+        );
+        assert_eq!(from.count("entities").await?, 5);
+        assert!(!to.exists("entities").await?);
+        assert!(!to.exists("oxshelf_cutover_in_progress_v1").await?);
+        from.execute(format!("DELETE FROM {entities} WHERE slug='too-large'"))
+            .await?;
+        let marker = to.table("oxshelf_cutover_in_progress_v1");
+        to.execute(format!(
+            "CREATE TABLE {marker} (cutover_ownership_v1 INTEGER NOT NULL)"
+        ))
+        .await?;
+        to.execute(format!("CREATE TABLE {} (copied INTEGER)", to.table("entities")))
+            .await?;
+        to.execute("CREATE TABLE unrelated (must_survive INTEGER)".into())
+            .await?;
+        let cleanup = cutover(None, to.endpoint(), Mode::AbortCleanup, &parser).await?;
+        assert_eq!(cleanup["removed_interrupted_import"], true);
+        assert!(!to.exists("entities").await?);
+        assert!(!to.exists("oxshelf_cutover_in_progress_v1").await?);
+        to.execute("INSERT INTO unrelated VALUES (1)".into()).await?;
+        let report = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser).await?;
+        assert_eq!(report["matched"], true, "{report}");
+        assert_eq!(from.count("entities").await?, 4);
+        assert!(!from.exists("oxshelf_migrations").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires live database test URLs"]
+async fn detects_in_place_source_mutation_without_timestamp_or_id_change() -> Result {
+    pair(DbKind::MySql, DbKind::Sqlite, async |from, to| {
+        seed(from, false).await?;
+        let cache = from.table("cache");
+        let migrations = from.table("migrations");
+        from.execute(format!(
+            "INSERT INTO {cache} (`key`,value,expiration)
+            SELECT CONCAT(a.id,'-',b.id),'original',0 FROM {migrations} a CROSS JOIN {migrations} b"
+        ))
+        .await?;
+        let mutate = async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    if to.exists("oxshelf_cutover_in_progress_v1").await? {
+                        let settings = from.table("settings");
+                        from.execute(format!(
+                            "UPDATE {settings} SET value='online write' WHERE setting_key='app-custom-head'"
+                        ))
+                        .await?;
+                        return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await??;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let parser = parser()?;
+        let (result, writer) = tokio::join!(
+            cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser),
+            mutate
+        );
+        writer?;
+        let err = result.err().ok_or("mixed source must fail")?;
+        assert!(err.to_string().contains("source-not-quiesced"), "{err}");
+        assert!(!to.exists("settings").await?);
+        assert_eq!(from.count("cache").await?, 103 * 103);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn semantic_mismatch_rejects_copy_and_leaves_source_intact() -> Result {
+    pair(DbKind::Sqlite, DbKind::Sqlite, async |from, to| {
+        seed(from, true).await?;
+        let source_terms = from.count("search_terms").await?;
+        let table = from.table("search_terms");
+        from.execute(format!(
+            "INSERT INTO {table} (term,entity_type,entity_id,score)
+                              VALUES ('stale-token','page',90,1)"
+        ))
+        .await?;
+        let report = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?).await?;
+        assert_eq!(report["mismatches"], serde_json::json!(["search_terms"]));
+        assert_eq!(report["target_cleaned"], true);
+        assert_eq!(from.count("search_terms").await?, source_terms + 1);
+        assert!(!to.exists("search_terms").await?);
+        assert!(!to.exists("oxshelf_cutover_in_progress_v1").await?);
+
+        from.execute(format!("DELETE FROM {table} WHERE term='stale-token'"))
+            .await?;
+        let report = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?).await?;
+        assert_eq!(report["matched"], true);
+        Ok(())
+    })
+    .await
+}

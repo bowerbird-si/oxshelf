@@ -28,6 +28,15 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         oxshelf::cli::help(io::stdout().lock())?;
         return Ok(());
     }
+    if let [command, rest @ ..] = arguments.as_slice()
+        && command == "migrate-db"
+    {
+        let code = oxshelf::cli::run_migrate_db(rest, &mut io::stdout(), &mut io::stderr()).await?;
+        if code != 0 {
+            std::process::exit(i32::from(code));
+        }
+        return Ok(());
+    }
     let data_dir = std::env::var_os("OXSHELF_DATA_DIR")
         .filter(|value| !value.is_empty())
         .map_or_else(|| PathBuf::from("."), PathBuf::from);

@@ -10,6 +10,7 @@
 //! # }
 //! ```
 
+pub mod cutover;
 mod pool;
 mod portable;
 mod query;

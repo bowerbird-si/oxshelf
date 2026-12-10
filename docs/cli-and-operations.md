@@ -2,7 +2,7 @@
 
 Run all 16 `bookstack:*` commands, upgrade tools, utility endpoints, OpenTelemetry tracing, reverse proxies, systemd services, and containers.
 
-All subcommands read `<OXSHELF_DATA_DIR>/.env` merged with process environment variables (`OXSHELF_DATA_DIR` defaults to `.`). Maintenance commands never implicitly install a database; run `oxshelf migrate` or `oxshelf serve` first on a fresh database.
+Server and conventional maintenance subcommands read `<OXSHELF_DATA_DIR>/.env` merged with process environment variables (`OXSHELF_DATA_DIR` defaults to `.`). Maintenance commands never implicitly install a database; run `oxshelf migrate` or `oxshelf serve` first on a fresh database.
 
 Short flags shared across maintenance commands: `-a` (`--all`), `-f` (`--force`), `-n` (`--no-interaction`), `-s` (`--slug`), `-v` (`--verbose`).
 
@@ -15,6 +15,7 @@ Short flags shared across maintenance commands: `-a` (`--all`), `-f` (`--force`)
 | `--healthcheck` | `oxshelf --healthcheck` | Reads `OXSHELF_LISTEN` and `APP_URL` mount path, normalizes wildcard `0.0.0.0` / `::` to `127.0.0.1` / `[::1]`, rejects non-loopback targets, sends a 3-second loopback `GET <mount>/status` check without following redirects, and exits `0` on HTTP `200` or `1` otherwise. |
 | `serve` | `oxshelf serve` | Default when no subcommand is given. Validates transport policy, initializes logging and optional OpenTelemetry, boots or recognizes the database, logs any startup MFA/SSO warnings, loads services and runtime assets, binds `OXSHELF_LISTEN` (`127.0.0.1:8080` default), and drains cleanly on `SIGINT` or `SIGTERM`. |
 | `migrate` | `oxshelf migrate` | Installs the 41-table BookStack v26.09.3 baseline (or recognizes an existing matching baseline) and applies additive `oxshelf_migrations` (`mcp_*` and one-time `access-mcp` seeding). |
+| `migrate-db` | `oxshelf migrate-db --help` | Copies and verifies an offline database using explicit URLs and prefixes. Does not read the server `.env`. |
 | `reindex-search` | `oxshelf reindex-search` | Ensures migrations are applied and backfills `search_terms` across all entities. |
 | `theme-migrate` | `oxshelf theme-migrate --preflight [path] [--json]` | Read-only static compatibility scanner for a BookStack theme directory (`APP_THEME` when `path` is omitted). Exits `0` when zero blockers are found and `1` otherwise. Does not require a database when `path` is supplied. |
 | `oxshelf:migrate-from-bookstack` | `oxshelf oxshelf:migrate-from-bookstack [--dry-run\|--apply] [--json] [--rebuild-indexes] [--theme-path=<path>]` | Defaults to `--dry-run`. Audits database engine/collation, baseline schema/ledger, `mfa_values`, additive migrations, `local_secure_restricted` storage, and theme preflight. `--apply` runs additive OxShelf migrations; `--rebuild-indexes` requires `--apply` and rebuilds permissions, references, and search. |
@@ -222,3 +223,55 @@ docker run -d --name oxshelf \
 ```
 
 **How it works and pitfalls:** Because the binary embeds all read-only assets, `/data` holds only your `.env`, `storage/`, `public/uploads/`, optional `themes/`, and any CA bundle such as `/data/db-ca.pem`. Do not blindly reuse a host `.env` that sets `DB_HOST=127.0.0.1` or `OXSHELF_LISTEN=127.0.0.1:8080`: inside a bridged container, `127.0.0.1` refers to the container's own loopback interface, so neither a host database nor Docker's `-p 127.0.0.1:8080:8080` port mapping will connect. Keep `/srv/oxshelf-data` and `/srv/oxshelf-data/.env` owned by `65532:65532` (`0600` on `.env`) and avoid symlinks inside `/data` so Unix `O_NOFOLLOW` confinement checks pass. Because `HEALTHCHECK` invokes `/opt/app/oxshelf --healthcheck` (which normalizes `0.0.0.0:8080` to `127.0.0.1:8080` internally), no `curl` or shell is needed in the container image.
+
+## Cut over to another database engine
+
+`oxshelf migrate-db` copies a BookStack v26.09.3 or upgraded OxShelf database to a new
+MySQL, MariaDB, PostgreSQL, or file-backed SQLite namespace. It does not copy files
+or change application configuration. A PostgreSQL target uses the connection's
+current schema. A SQLite target must be on a local filesystem.
+
+1. Drain pending deliveries and let any leased jobs finish. Stop the source web
+   process, workers, scheduler, and every other writer. Keep the target offline
+   too. Take one coordinated backup of the source database, media and attachments,
+   and configuration, including `APP_KEY`.
+2. Provision an empty database or an isolated prefix. Supply the original
+   `APP_URL`, including any subpath, so absolute internal links are recognized.
+   The flag overrides the `APP_URL` process environment variable. Without either,
+   the command recognizes root-relative links only.
+   Use `--from-prefix` and `--to-prefix` if either namespace has a table prefix.
+
+   ```shellscript
+   oxshelf migrate-db --from "$SOURCE_URL" --to "$TARGET_URL" \
+     --from-prefix bs_ --to-prefix wiki_ \
+     --app-url https://wiki.example.test/kb --confirm-offline-source --verify
+   ```
+
+3. Check that the JSON report says `"matched":true`. It includes per-table row
+   counts and SHA-256 digests, plus comparisons of joint view grants, reference
+   edges, and entity search-term coverage. You can repeat verification while both
+   databases are offline with `--verify-only` instead of `--confirm-offline-source
+   --verify`. If derived data differs, investigate the source indexes and app URL
+   rather than cutting over. A verified copy automatically discards a mismatched
+   target.
+4. Restore the copied media and configuration on the target. Point OxShelf at the
+   new database and prefix, then start the target and smoke-test login, permissions,
+   search and attachments before enabling workers. Leave the old database and
+   backup intact. To roll back, stop the target and switch back to the untouched
+   source and matching configuration and media. Writes made on the new database
+   after cutover are not replicated back.
+
+An upgraded source keeps its additive ledger and exact permission grants. A raw
+BookStack source gets the one-time OxShelf additions after the copy. A changed
+source watermark rejects the import. The watermark detects changes observed
+between scans but is not a substitute for stopping writers.
+
+If the command is killed mid-import, use `oxshelf migrate-db --abort-cleanup --to
+"$TARGET_URL" --to-prefix wiki_` before retrying. Cleanup only drops known tables
+in a marked, unfinished namespace and refuses a completed or unmarked database.
+SQLite uses a persistent `.oxshelf-cutover.lock` sidecar next to the target database.
+
+Exit status is 0 for success, 1 for an operational or safety failure, 2 for invalid
+arguments, and 3 for verification mismatches. Output omits database URLs and row
+contents. Protect credentials separately from the command output, since DSNs
+passed as arguments may be visible to local process inspection.

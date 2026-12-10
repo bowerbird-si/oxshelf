@@ -23,12 +23,9 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         )
     })?;
     let ledger = prefix.table("oxshelf_migrations");
-    sqlx::query(AssertSqlSafe(format!(
-        "CREATE TABLE IF NOT EXISTS {ledger} (migration VARCHAR(191) PRIMARY KEY,
-         applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"
-    )))
-    .execute(&mut *db)
-    .await?;
+    sqlx::query(AssertSqlSafe(ledger_ddl(prefix)))
+        .execute(&mut *db)
+        .await?;
     let applied: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT migration FROM {ledger}")))
         .fetch_all(&mut *db)
         .await?;
@@ -68,12 +65,9 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             continue;
         }
         for table in ddl {
-            let sql = table.replace("__P__", prefix.as_str());
-            sqlx::query(AssertSqlSafe(format!(
-                "CREATE TABLE IF NOT EXISTS {sql} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={collation}"
-            )))
-            .execute(&mut *db)
-            .await?;
+            sqlx::query(AssertSqlSafe(table_ddl(prefix, table, collation)))
+                .execute(&mut *db)
+                .await?;
         }
         sqlx::query(AssertSqlSafe(record.as_str()))
             .bind(name)
@@ -102,6 +96,46 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             .await?;
     }
     Ok(())
+}
+
+// Provision the current physical schema without recording batches or granting permissions.
+pub(crate) async fn create_unseeded(db: &mut crate::db::DbConn, prefix: &TablePrefix) -> sqlx::Result<()> {
+    use crate::db::DbKind;
+    let collation = match db.kind() {
+        DbKind::MySql => "utf8mb4_0900_bin",
+        DbKind::MariaDb => "utf8mb4_nopad_bin",
+        _ => return Err(sqlx::Error::Protocol("expected MySQL-family backend".into())),
+    };
+    let timestamp_precision = |ddl: String| {
+        ddl.replace(
+            "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+        )
+    };
+    db.run_ddl(timestamp_precision(ledger_ddl(prefix))).await?;
+    for ddl in [OAUTH_DDL, ATTRIBUTION_DDL, GRANT_IDENTITIES_DDL]
+        .into_iter()
+        .flatten()
+    {
+        db.run_ddl(timestamp_precision(table_ddl(prefix, ddl, collation)))
+            .await?;
+    }
+    let table = prefix.table("mcp_tokens");
+    db.run_ddl(format!("ALTER TABLE {table} ADD COLUMN scopes JSON NULL"))
+        .await
+}
+
+fn ledger_ddl(prefix: &TablePrefix) -> String {
+    let ledger = prefix.table("oxshelf_migrations");
+    format!(
+        "CREATE TABLE IF NOT EXISTS {ledger} (migration VARCHAR(191) PRIMARY KEY,
+         applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"
+    )
+}
+
+fn table_ddl(prefix: &TablePrefix, ddl: &str, collation: &str) -> String {
+    let ddl = ddl.replace("__P__", prefix.as_str());
+    format!("CREATE TABLE IF NOT EXISTS {ddl} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={collation}")
 }
 
 // Explicit defaults prevent older MariaDB's implicit ON UPDATE behavior

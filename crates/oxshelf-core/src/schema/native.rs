@@ -3,12 +3,34 @@ use std::collections::BTreeSet;
 use sqlx::AssertSqlSafe;
 
 use super::{Baseline, LEDGER, MARKER, MigrationError, SEED, TablePrefix};
-use crate::db::{DbKind, DbPool, DbTx, Sql, postgres_lock};
+use crate::db::{DbConn, DbKind, DbPool, DbTx, Sql, postgres_lock};
 
 const POSTGRES_DDL: &str = include_str!("../../migrations/01-schema-postgres.sql");
 const SQLITE_DDL: &str = include_str!("../../migrations/01-schema-sqlite.sql");
 const POSTGRES_ADDITIVE: &str = include_str!("../../migrations/03-oxshelf-postgres.sql");
 const SQLITE_ADDITIVE: &str = include_str!("../../migrations/03-oxshelf-sqlite.sql");
+
+pub(super) fn baseline_ddl(kind: DbKind) -> &'static str {
+    if kind == DbKind::Postgres {
+        POSTGRES_DDL
+    } else {
+        SQLITE_DDL
+    }
+}
+
+pub(super) async fn create_unseeded(db: &mut DbConn, prefix: &TablePrefix) -> sqlx::Result<()> {
+    create_ledger(db, prefix).await?;
+    db.run_ddl(additive_ddl(db.kind()).replace(MARKER, prefix.as_str()))
+        .await
+}
+
+fn additive_ddl(kind: DbKind) -> &'static str {
+    if kind == DbKind::Postgres {
+        POSTGRES_ADDITIVE
+    } else {
+        SQLITE_ADDITIVE
+    }
+}
 
 pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
     let kind = pool.kind();
@@ -33,12 +55,8 @@ pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Basel
     let ledger_name = prefix.quoted_table(kind, "migrations");
     let additive_name = format!("{}oxshelf_migrations", prefix.as_str());
     let result = if existing == 0 && !tables.contains(&additive_name) {
-        let ddl = if kind == DbKind::Postgres {
-            POSTGRES_DDL
-        } else {
-            SQLITE_DDL
-        };
-        tx.run_ddl(ddl.replace(MARKER, prefix.as_str())).await?;
+        tx.run_ddl(baseline_ddl(kind).replace(MARKER, prefix.as_str()))
+            .await?;
         seed(&mut tx, prefix).await?;
         for migration in LEDGER.lines() {
             tx.execute(
@@ -122,18 +140,7 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
         tx.fetch_all(Sql::new(AssertSqlSafe(format!("SELECT migration FROM {ledger}"))))
             .await?
     } else {
-        let timestamp_type = if kind == DbKind::Postgres {
-            "TIMESTAMPTZ"
-        } else {
-            "TEXT"
-        };
-        let collation = kind.exact_collation();
-        let strict = if kind == DbKind::Sqlite { " STRICT" } else { "" };
-        tx.run_ddl(format!(
-            "CREATE TABLE {ledger} (migration TEXT COLLATE {collation} NOT NULL PRIMARY KEY,
-             applied_at {timestamp_type} NOT NULL DEFAULT CURRENT_TIMESTAMP){strict}"
-        ))
-        .await?;
+        create_ledger(tx, prefix).await?;
         Vec::new()
     };
     let applied = applied
@@ -161,12 +168,7 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
         tx.execute(Sql::new(AssertSqlSafe(record.as_str())).bind(permission_batch))
             .await?;
     }
-    let ddl = if kind == DbKind::Postgres {
-        POSTGRES_ADDITIVE
-    } else {
-        SQLITE_ADDITIVE
-    };
-    let ddl: Vec<_> = ddl.split("-- batch").collect();
+    let ddl: Vec<_> = additive_ddl(kind).split("-- batch").collect();
     if ddl.len() != batches.len() - 1 {
         return Err(sqlx::Error::Protocol("invalid additive DDL batch count".into()));
     }
@@ -182,5 +184,23 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
                 .await?;
         }
     }
+    Ok(())
+}
+
+async fn create_ledger(db: &mut DbConn, prefix: &TablePrefix) -> sqlx::Result<()> {
+    let kind = db.kind();
+    let ledger = prefix.quoted_table(kind, "oxshelf_migrations");
+    let timestamp_type = if kind == DbKind::Postgres {
+        "TIMESTAMPTZ"
+    } else {
+        "TEXT"
+    };
+    let collation = kind.exact_collation();
+    let strict = if kind == DbKind::Sqlite { " STRICT" } else { "" };
+    db.run_ddl(format!(
+        "CREATE TABLE {ledger} (migration TEXT COLLATE {collation} NOT NULL PRIMARY KEY,
+             applied_at {timestamp_type} NOT NULL DEFAULT CURRENT_TIMESTAMP){strict}"
+    ))
+    .await?;
     Ok(())
 }

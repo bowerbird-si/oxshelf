@@ -296,6 +296,41 @@ pub async fn migrate_db(pool: &DbPool, prefix: &TablePrefix) -> Result<Baseline,
     }
 }
 
+pub(crate) async fn create_cutover_schema(
+    db: &mut crate::db::DbConn,
+    prefix: &TablePrefix,
+    upgraded: bool,
+) -> sqlx::Result<()> {
+    use crate::db::DbKind;
+    let kind = db.kind();
+    match kind {
+        DbKind::MySql | DbKind::MariaDb => {
+            let engine = if kind == DbKind::MySql {
+                Engine::MySql
+            } else {
+                Engine::MariaDb
+            };
+            // New cutover targets must represent native-engine microseconds.
+            // Keep the normal v1-compatible MySQL install DDL unchanged.
+            let ddl = schema_sql(prefix, engine)
+                .replace(" timestamp ", " timestamp(6) ")
+                .replace("current_timestamp()", "current_timestamp(6)");
+            db.run_ddl(ddl).await?;
+            if upgraded {
+                crate::mcp::schema::create_unseeded(db, prefix).await?;
+            }
+        }
+        DbKind::Postgres | DbKind::Sqlite => {
+            db.run_ddl(native::baseline_ddl(kind).replace(MARKER, prefix.as_str()))
+                .await?;
+            if upgraded {
+                native::create_unseeded(db, prefix).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn migration_lock(
     pool: &MySqlPool,
     prefix: &TablePrefix,
@@ -407,7 +442,7 @@ pub fn additive_migrations() -> (&'static [&'static str], &'static str) {
 /// ```
 /// assert_eq!(oxshelf_core::schema::table_names().count(), 41);
 /// ```
-pub fn table_names() -> impl Iterator<Item = &'static str> {
+pub fn table_names() -> impl DoubleEndedIterator<Item = &'static str> {
     DDL.lines().filter_map(|line| {
         line.strip_prefix("CREATE TABLE IF NOT EXISTS `__PREFIX__")?
             .split_once('`')
