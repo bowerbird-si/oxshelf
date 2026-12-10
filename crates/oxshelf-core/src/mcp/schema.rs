@@ -8,9 +8,18 @@ const TOKEN_SCOPES: &str = "2026_12_08_000004_add_mcp_token_scopes";
 const GRANT_IDENTITIES: &str = "2026_12_08_000004_create_mcp_grant_identities_table";
 const ATTRIBUTION: &str = "2026_12_08_000003_create_mcp_attribution_tables";
 
+pub(crate) const KNOWLEDGE_GRAPH: &str = "2026_12_10_000001_create_knowledge_graph_tables";
+
 pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
     (
-        &[PERMISSION, OAUTH, ATTRIBUTION, GRANT_IDENTITIES, TOKEN_SCOPES],
+        &[
+            PERMISSION,
+            OAUTH,
+            ATTRIBUTION,
+            GRANT_IDENTITIES,
+            TOKEN_SCOPES,
+            KNOWLEDGE_GRAPH,
+        ],
         PERMISSION,
     )
 }
@@ -60,6 +69,7 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         (OAUTH, OAUTH_DDL),
         (ATTRIBUTION, ATTRIBUTION_DDL),
         (GRANT_IDENTITIES, GRANT_IDENTITIES_DDL),
+        (KNOWLEDGE_GRAPH, KNOWLEDGE_GRAPH_DDL),
     ] {
         if applied.iter().any(|applied| applied == name) {
             continue;
@@ -120,10 +130,15 @@ pub(crate) async fn create_unseeded(db: &mut crate::db::DbConn, prefix: &TablePr
 
 pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<Item = String> + '_ {
     std::iter::once(ledger_ddl(prefix)).chain(
-        [OAUTH_DDL, ATTRIBUTION_DDL, GRANT_IDENTITIES_DDL]
-            .into_iter()
-            .flatten()
-            .map(move |table| table_ddl(prefix, table, kind.exact_collation())),
+        [
+            OAUTH_DDL,
+            ATTRIBUTION_DDL,
+            GRANT_IDENTITIES_DDL,
+            KNOWLEDGE_GRAPH_DDL,
+        ]
+        .into_iter()
+        .flatten()
+        .map(move |table| table_ddl(prefix, table, kind.exact_collation())),
     )
 }
 
@@ -229,3 +244,48 @@ const GRANT_IDENTITIES_DDL: &[&str] = &["`__P__mcp_grant_identities` (
     CONSTRAINT `__P__mcp_gid_fk` FOREIGN KEY (grant_id)
         REFERENCES `__P__mcp_grants` (id) ON DELETE CASCADE
 )"];
+
+const KNOWLEDGE_GRAPH_DDL: &[&str] = &[
+    "`__P__oxshelf_page_extensions` (
+        page_id BIGINT UNSIGNED PRIMARY KEY,
+        parent_page_id BIGINT UNSIGNED NULL,
+        workflow_status VARCHAR(24) CHECK (workflow_status IN ('verified','in_review','outdated','draft')),
+        frontmatter JSON NULL,
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        KEY `__P__oxshelf_page_ext_parent_idx` (parent_page_id),
+        KEY `__P__oxshelf_page_ext_status_idx` (workflow_status),
+        CONSTRAINT `__P__oxshelf_page_ext_page_fk` FOREIGN KEY (page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE,
+        CONSTRAINT `__P__oxshelf_page_ext_parent_fk` FOREIGN KEY (parent_page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE SET NULL
+    )",
+    "`__P__oxshelf_page_ancestors` (
+        ancestor_page_id BIGINT UNSIGNED NOT NULL,
+        descendant_page_id BIGINT UNSIGNED NOT NULL,
+        depth SMALLINT NOT NULL CHECK (depth BETWEEN 1 AND 16),
+        PRIMARY KEY (ancestor_page_id, descendant_page_id),
+        KEY `__P__oxshelf_ancestor_depth_idx` (descendant_page_id, depth),
+        CONSTRAINT `__P__oxshelf_ancestor_page_fk` FOREIGN KEY (ancestor_page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE,
+        CONSTRAINT `__P__oxshelf_descendant_page_fk` FOREIGN KEY (descendant_page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
+    )",
+    "`__P__oxshelf_wikilinks` (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        from_page_id BIGINT UNSIGNED NOT NULL,
+        raw_target TEXT NOT NULL,
+        target_book_slug TEXT,
+        target_page_name TEXT NOT NULL,
+        target_heading TEXT,
+        alias TEXT,
+        resolved_entity_id BIGINT UNSIGNED NULL,
+        resolved_entity_type VARCHAR(10),
+        state VARCHAR(24) NOT NULL CHECK (state IN ('resolved','ambiguous','unresolved','deleted')),
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        KEY `__P__oxshelf_wikilink_source_idx` (from_page_id),
+        KEY `__P__oxshelf_wikilink_target_idx` (resolved_entity_id, resolved_entity_type),
+        KEY `__P__oxshelf_wikilink_state_idx` (state),
+        CONSTRAINT `__P__oxshelf_wikilink_source_fk` FOREIGN KEY (from_page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
+    )",
+];

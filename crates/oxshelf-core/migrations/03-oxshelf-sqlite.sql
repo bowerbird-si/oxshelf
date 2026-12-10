@@ -135,3 +135,50 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__mcp_grant_identities" (
 -- batch
 
 ALTER TABLE "__PREFIX__mcp_tokens" ADD COLUMN scopes TEXT CHECK (scopes IS NULL OR json_valid(scopes));
+
+
+-- batch
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_extensions" (
+    page_id INTEGER PRIMARY KEY,
+    parent_page_id INTEGER,
+    workflow_status TEXT COLLATE BINARY CHECK (workflow_status IN ('verified','in_review','outdated','draft')),
+    frontmatter TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "__PREFIX__oxshelf_page_ext_page_fk" FOREIGN KEY (page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE,
+    CONSTRAINT "__PREFIX__oxshelf_page_ext_parent_fk" FOREIGN KEY (parent_page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE SET NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_page_ext_parent_idx" ON "__PREFIX__oxshelf_page_extensions" (parent_page_id);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_page_ext_status_idx" ON "__PREFIX__oxshelf_page_extensions" (workflow_status);
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_ancestors" (
+    ancestor_page_id INTEGER NOT NULL,
+    descendant_page_id INTEGER NOT NULL,
+    depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 16),
+    PRIMARY KEY (ancestor_page_id, descendant_page_id),
+    CONSTRAINT "__PREFIX__oxshelf_ancestor_page_fk" FOREIGN KEY (ancestor_page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE,
+    CONSTRAINT "__PREFIX__oxshelf_descendant_page_fk" FOREIGN KEY (descendant_page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_ancestor_depth_idx" ON "__PREFIX__oxshelf_page_ancestors" (descendant_page_id, depth);
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_wikilinks" (
+    id INTEGER PRIMARY KEY,
+    from_page_id INTEGER NOT NULL,
+    raw_target TEXT COLLATE BINARY NOT NULL,
+    target_book_slug TEXT COLLATE BINARY,
+    target_page_name TEXT COLLATE BINARY NOT NULL,
+    target_heading TEXT COLLATE BINARY,
+    alias TEXT,
+    resolved_entity_id INTEGER,
+    resolved_entity_type TEXT COLLATE BINARY,
+    state TEXT COLLATE BINARY NOT NULL CHECK (state IN ('resolved','ambiguous','unresolved','deleted')),
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "__PREFIX__oxshelf_wikilink_source_fk" FOREIGN KEY (from_page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_source_idx" ON "__PREFIX__oxshelf_wikilinks" (from_page_id);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_target_idx" ON "__PREFIX__oxshelf_wikilinks" (resolved_entity_id, resolved_entity_type);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_state_idx" ON "__PREFIX__oxshelf_wikilinks" (state);

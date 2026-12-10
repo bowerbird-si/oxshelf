@@ -51,7 +51,23 @@ const ADDITIVE: &[&str] = &[
     "mcp_revision_attributions",
     "mcp_activity_attributions",
     "mcp_grant_identities",
+    "oxshelf_page_extensions",
+    "oxshelf_page_ancestors",
+    "oxshelf_wikilinks",
 ];
+const GRAPH_TABLES: &[&str] = &[
+    "oxshelf_page_extensions",
+    "oxshelf_page_ancestors",
+    "oxshelf_wikilinks",
+];
+const GRAPH_BATCH: &str = crate::mcp::schema::KNOWLEDGE_GRAPH;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    BookStack,
+    LegacyOxShelf,
+    OxShelf,
+}
 const SEMANTIC: &[(&str, &[&str])] = &[
     (
         "joint_permissions",
@@ -195,8 +211,8 @@ pub async fn cutover(
     if from.kind().mysql_family() {
         from.execute(Sql::new("SET SESSION time_zone='+00:00'")).await?;
     }
-    let upgraded = classify(&mut from, prefixes.from).await?;
-    let tables = authority(upgraded);
+    let source_version = classify(&mut from, prefixes.from).await?;
+    let tables = authority(source_version);
     if mode == Mode::VerifyOnly {
         let mut to = target.acquire().await?;
         if inventory(&mut to, prefixes.to).await?.contains_key(MARKER) {
@@ -210,7 +226,7 @@ pub async fn cutover(
             &mut to,
             &prefixes,
             &tables,
-            upgraded,
+            source_version,
             Some(&source_semantic),
             "verify-only",
         )
@@ -230,7 +246,16 @@ pub async fn cutover(
         "CREATE TABLE {marker} (cutover_ownership_v1 INTEGER NOT NULL)"
     ))
     .await?;
-    let result = import(&mut from, &target, &mut to, &prefixes, &tables, upgraded, parser).await;
+    let result = import(
+        &mut from,
+        &target,
+        &mut to,
+        &prefixes,
+        &tables,
+        source_version,
+        parser,
+    )
+    .await;
     let result = async {
         result?;
         let report = verify(
@@ -238,14 +263,14 @@ pub async fn cutover(
             &mut to,
             &prefixes,
             &tables,
-            upgraded,
+            source_version,
             verify_copy.then_some(&source_semantic),
             "copy",
         )
         .await?;
         if before != watermark(&mut from, prefixes.from, &tables).await?
             || source_semantic != semantics(&mut from, prefixes.from).await?
-            || upgraded != classify(&mut from, prefixes.from).await?
+            || source_version != classify(&mut from, prefixes.from).await?
         {
             return Err(Error::new(
                 "source-not-quiesced: source data changed during cutover",
@@ -325,15 +350,21 @@ fn owned_tables() -> impl DoubleEndedIterator<Item = &'static str> {
         .chain(["oxshelf_entity_sequence", MARKER])
 }
 
-fn authority(upgraded: bool) -> Vec<&'static str> {
+fn authority(source: Source) -> Vec<&'static str> {
     schema::table_names()
         .filter(|table| !SEMANTIC.iter().any(|(name, _)| name == table))
-        .chain(ADDITIVE.iter().copied().filter(|_| upgraded))
+        .chain(ADDITIVE.iter().copied().filter(|table| {
+            source == Source::OxShelf || (source == Source::LegacyOxShelf && !GRAPH_TABLES.contains(table))
+        }))
         .collect()
 }
 
-fn source_kind(upgraded: bool) -> &'static str {
-    if upgraded { "oxshelf" } else { "bookstack" }
+fn source_kind(source: Source) -> &'static str {
+    if source == Source::BookStack {
+        "bookstack"
+    } else {
+        "oxshelf"
+    }
 }
 
 // Include collisions with views. The only objects this command can drop are
@@ -517,7 +548,7 @@ async fn ledger(db: &mut DbConn, prefix: &TablePrefix, table: &str) -> Result<Ve
         .collect()
 }
 
-async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<bool> {
+async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     let tables = inventory(db, prefix).await?;
     if tables.contains_key(MARKER) || schema::table_names().any(|t| tables.get(t) != Some(&true)) {
         return Err(Error::new(
@@ -528,17 +559,38 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<bool> {
     if !tables.contains_key("oxshelf_migrations") {
         if ADDITIVE.iter().any(|t| tables.contains_key(t)) {
             return Err(Error::new(
-                "source contains MCP tables without an OxShelf migration ledger",
+                "source contains OxShelf tables without an OxShelf migration ledger",
             ));
         }
-        return Ok(false);
-    }
-    if ADDITIVE.iter().any(|t| tables.get(t) != Some(&true)) {
-        return Err(Error::new("source has an incomplete OxShelf additive schema"));
+        return Ok(Source::BookStack);
     }
     let (batches, _) = schema::additive_migrations();
-    check_source_ledger(db, prefix, "oxshelf_migrations", batches.iter().copied()).await?;
-    Ok(true)
+    let applied = ledger(db, prefix, "oxshelf_migrations").await?;
+    let graph = applied.iter().any(|name| name == GRAPH_BATCH);
+    if ADDITIVE.iter().any(|t| {
+        if GRAPH_TABLES.contains(t) && !graph {
+            tables.contains_key(t)
+        } else {
+            tables.get(t) != Some(&true)
+        }
+    }) {
+        return Err(Error::new("source has an incomplete OxShelf additive schema"));
+    }
+    check_source_ledger(
+        db,
+        prefix,
+        "oxshelf_migrations",
+        batches
+            .iter()
+            .copied()
+            .filter(|name| graph || *name != GRAPH_BATCH),
+    )
+    .await?;
+    Ok(if graph {
+        Source::OxShelf
+    } else {
+        Source::LegacyOxShelf
+    })
 }
 
 async fn check_source_ledger(
@@ -607,10 +659,10 @@ async fn import(
     to: &mut DbConn,
     prefixes: &Endpoints<'_>,
     tables: &[&str],
-    upgraded: bool,
+    source: Source,
     parser: &CrossLinkParser,
 ) -> Result<()> {
-    schema::create_cutover_schema(to, prefixes.to, upgraded)
+    schema::create_cutover_schema(to, prefixes.to, source != Source::BookStack)
         .await
         .map_err(|_| {
             Error::new("could not create target schema; check target version, privileges and prefix")
@@ -642,7 +694,7 @@ async fn import(
         return Err(error);
     }
     tx.commit().await?;
-    if !upgraded {
+    if source != Source::OxShelf {
         schema::migrate_db(target, prefixes.to).await.map_err(|_| {
             Error::new("could not apply the OxShelf additive migrations to the imported BookStack database")
         })?;
@@ -721,14 +773,14 @@ async fn verify(
     to: &mut DbConn,
     prefixes: &Endpoints<'_>,
     tables: &[&str],
-    upgraded: bool,
+    source: Source,
     source_semantic: Option<&Semantics>,
     mode: &str,
 ) -> Result<Value> {
     objects::verify_unique_keys(to, prefixes.to).await?;
     let mut authoritative = BTreeMap::new();
     let mut mismatches = Vec::new();
-    let (from_id, to_id) = if upgraded {
+    let (from_id, to_id) = if source != Source::BookStack {
         (None, None)
     } else {
         (
@@ -736,7 +788,11 @@ async fn verify(
             permission_id(to, prefixes.to).await?,
         )
     };
+    let source_version_is_legacy = source == Source::LegacyOxShelf;
     let ignore = |table, id: Option<i64>, source: bool| match (table, id) {
+        ("oxshelf_migrations", _) if source_version_is_legacy && !source => {
+            format!(" WHERE migration <> '{GRAPH_BATCH}'")
+        }
         ("permission_role", Some(id)) => format!(" WHERE permission_id <> {id}"),
         ("role_permissions", Some(id)) if !source && from_id.is_none() => format!(" WHERE id <> {id}"),
         _ => String::new(),
@@ -771,7 +827,24 @@ async fn verify(
             semantic.insert(name, json!({"matched": src == dst, "source": src, "target": dst}));
         }
     }
-    let raw_additions = if upgraded {
+    if source == Source::LegacyOxShelf {
+        let (batches, _) = schema::additive_migrations();
+        let applied = ledger(to, prefixes.to, "oxshelf_migrations").await?;
+        if applied.len() != batches.len() || !batches.iter().all(|b| applied.iter().any(|a| a == b)) {
+            mismatches.push("oxshelf_additive_upgrade");
+        }
+        for &table in GRAPH_TABLES {
+            let quoted = prefixes.to.quoted_table(to.kind(), table);
+            if to
+                .fetch_optional(sql(format!("SELECT 1 FROM {quoted} LIMIT 1")))
+                .await?
+                .is_some()
+            {
+                mismatches.push(table);
+            }
+        }
+    }
+    let raw_additions = if source != Source::BookStack {
         None
     } else {
         let valid = raw_additions_valid(from, to, prefixes).await?;
@@ -781,7 +854,7 @@ async fn verify(
         Some(valid)
     };
     Ok(json!({
-        "mode": mode, "source": source_kind(upgraded), "verified": true,
+        "mode": mode, "source": source_kind(source), "verified": true,
         "semantic_verified": source_semantic.is_some(),
         "matched": mismatches.is_empty(), "mismatch_count": mismatches.len(), "mismatches": mismatches,
         "authoritative": authoritative, "semantic": semantic, "bookstack_additive_seed_matched": raw_additions,

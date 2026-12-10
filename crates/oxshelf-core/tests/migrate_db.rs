@@ -167,7 +167,17 @@ async fn seed(site: &Site, upgraded: bool) -> Result {
     let repo = site.repo();
     let admin = repo.user_context(1).await?;
     JointPermissionBuilder::new(&repo).rebuild_for_all().await?;
-    ReferenceStore::new(&repo).regenerate(&admin, &parser()?).await?;
+    if upgraded {
+        ReferenceStore::new(&repo).regenerate(&admin, &parser()?).await?;
+    } else {
+        // A stock BookStack namespace has no OxShelf graph tables or hooks.
+        site.execute(format!(
+            "INSERT INTO {} (from_id,from_type,to_id,to_type)
+             VALUES (90,'book',90,'page'),(90,'page',90,'book')",
+            t("references")
+        ))
+        .await?;
+    }
     SearchIndex::backfill(&repo).await?;
     assert_eq!(site.count("references").await?, 2);
     assert!(site.count("search_terms").await? > 0);
@@ -214,7 +224,7 @@ async fn rehearse(from: &Site, to: &Site, upgraded: bool) -> Result {
     assert_eq!(report["source"], if upgraded { "oxshelf" } else { "bookstack" });
     assert_eq!(
         report["authoritative"].as_object().map(|m| m.len()),
-        Some(if upgraded { 47 } else { 38 })
+        Some(if upgraded { 50 } else { 38 })
     );
     for name in ["joint_permissions", "references", "search_terms"] {
         assert_eq!(report["semantic"][name]["matched"], true);

@@ -19,7 +19,7 @@ use oxshelf_core::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const EXPECTED_TARGETS: [&str; 11] = [
+const EXPECTED_TARGETS: [&str; 12] = [
     "mfa_legacy_envelope",
     "search_options",
     "page_includes",
@@ -31,6 +31,7 @@ const EXPECTED_TARGETS: [&str; 11] = [
     "group_sync_matching",
     "url_mount_confinement",
     "svg_sanitizer",
+    "wikilinks",
 ];
 
 fn fuzz_root() -> PathBuf {
@@ -221,6 +222,21 @@ fn replay_url_mount_confinement_corpus() -> TestResult {
 fn replay_svg_sanitizer_corpus() -> TestResult {
     for (_name, data) in load_corpus("svg_sanitizer")? {
         fuzzing::svg_sanitizer(&data);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_wikilinks_corpus() -> TestResult {
+    for (_name, data) in load_corpus("wikilinks")? {
+        if let Ok(input) = std::str::from_utf8(&data) {
+            let links = oxshelf_core::knowledge_graph::parse_wikilinks(input);
+            assert!(links.len() <= 256);
+            for link in links {
+                assert!(!link.page_name().is_empty());
+                assert!(link.raw_target().len() <= 512);
+            }
+        }
     }
     Ok(())
 }

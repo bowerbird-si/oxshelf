@@ -1,0 +1,489 @@
+use crate::{
+    DomainResult,
+    auth::UserContext,
+    db::{DbConn, QueryBuilder, query_as},
+    models::{Entity, EntityKey, EntityType, Page},
+    permissions::PermissionApplicator,
+    repository::Repository,
+};
+use sha2::{Digest, Sha256};
+use sqlx::AssertSqlSafe;
+use std::collections::{HashSet, VecDeque};
+use time::OffsetDateTime;
+
+use super::WorkflowStatus;
+
+/// A viewer-filtered neighborhood with directed, deduplicated edges.
+///
+/// ```
+/// # fn example(graph: oxshelf_core::knowledge_graph::KnowledgeGraph) {
+/// let _ = (graph.nodes(), graph.edges());
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct KnowledgeGraph {
+    nodes: Vec<Entity>,
+    edges: Vec<(EntityKey, EntityKey)>,
+}
+
+impl KnowledgeGraph {
+    /// The visible root and its admitted neighbors, in breadth-first order.
+    ///
+    /// ```
+    /// # fn example(graph: oxshelf_core::knowledge_graph::KnowledgeGraph) {
+    /// assert!(graph.nodes().len() <= 64);
+    /// # }
+    /// ```
+    pub fn nodes(&self) -> &[Entity] {
+        &self.nodes
+    }
+
+    /// Directed source and target pairs. All endpoints are included in the nodes.
+    ///
+    /// ```
+    /// # fn example(graph: oxshelf_core::knowledge_graph::KnowledgeGraph) {
+    /// assert!(graph.edges().len() <= 128);
+    /// # }
+    /// ```
+    pub fn edges(&self) -> &[(EntityKey, EntityKey)] {
+        &self.edges
+    }
+}
+
+/// Plain text and visible navigation details suitable for rendering a page preview.
+///
+/// ```
+/// # fn example(preview: oxshelf_core::knowledge_graph::HoverPreview) {
+/// println!("{}", preview.title());
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct HoverPreview {
+    title: String,
+    breadcrumbs: Vec<Entity>,
+    excerpt: String,
+    status: Option<WorkflowStatus>,
+    updated_at: Option<OffsetDateTime>,
+    etag: String,
+}
+
+impl HoverPreview {
+    /// The page title.
+    ///
+    /// ```
+    /// # fn example(preview: &oxshelf_core::knowledge_graph::HoverPreview) {
+    /// let title = preview.title();
+    /// # }
+    /// ```
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The visible book, chapter, and ancestor pages, in navigation order.
+    ///
+    /// ```
+    /// # fn example(preview: &oxshelf_core::knowledge_graph::HoverPreview) {
+    /// let path = preview.breadcrumbs();
+    /// # }
+    /// ```
+    pub fn breadcrumbs(&self) -> &[Entity] {
+        &self.breadcrumbs
+    }
+
+    /// Up to 280 characters of plain text, to be escaped when rendered as HTML.
+    ///
+    /// ```
+    /// # fn example(preview: &oxshelf_core::knowledge_graph::HoverPreview) {
+    /// assert!(preview.excerpt().chars().count() <= 280);
+    /// # }
+    /// ```
+    pub fn excerpt(&self) -> &str {
+        &self.excerpt
+    }
+
+    /// Editorial status, if set.
+    ///
+    /// ```
+    /// # fn example(preview: &oxshelf_core::knowledge_graph::HoverPreview) {
+    /// let status = preview.workflow_status();
+    /// # }
+    /// ```
+    pub fn workflow_status(&self) -> Option<WorkflowStatus> {
+        self.status
+    }
+
+    /// The newest content or metadata change.
+    ///
+    /// ```
+    /// # fn example(preview: &oxshelf_core::knowledge_graph::HoverPreview) {
+    /// let changed = preview.updated_at();
+    /// # }
+    /// ```
+    pub fn updated_at(&self) -> Option<OffsetDateTime> {
+        self.updated_at
+    }
+
+    /// Opaque version token for a previously authorized view.
+    ///
+    /// ```
+    /// # fn example(preview: &oxshelf_core::knowledge_graph::HoverPreview) {
+    /// assert_eq!(preview.etag().len(), 64);
+    /// # }
+    /// ```
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+}
+
+impl Repository {
+    pub(crate) fn graph_visible_from(&self, q: &mut QueryBuilder, viewer: &UserContext) {
+        self.graph_from(q, viewer, false);
+    }
+
+    pub(crate) fn graph_from(&self, q: &mut QueryBuilder, viewer: &UserContext, own_drafts: bool) {
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
+        q.push(format!(
+            " FROM {e} e
+             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+             LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
+             WHERE e.deleted_at IS NULL"
+        ));
+        self.graph_restrict(q, viewer, own_drafts);
+    }
+
+    fn graph_restrict(&self, q: &mut QueryBuilder, viewer: &UserContext, own_drafts: bool) {
+        let access = PermissionApplicator::new(self, viewer);
+        access.restrict_navigation_sql(q);
+        if own_drafts {
+            access.restrict_drafts_sql(q);
+        } else {
+            q.push(" AND (e.type<>'page' OR p.draft=FALSE)");
+        }
+        access.restrict_page_ancestors_sql(q);
+    }
+
+    pub(crate) async fn graph_entity_on(
+        &self,
+        db: &mut DbConn,
+        viewer: &UserContext,
+        key: EntityKey,
+    ) -> sqlx::Result<Option<Entity>> {
+        let mut q = QueryBuilder::new("SELECT e.*");
+        self.graph_visible_from(&mut q, viewer);
+        q.push(" AND e.id=")
+            .push_bind(key.id)
+            .push(" AND e.type=")
+            .push_bind(key.kind.as_str());
+        q.build_query_as().fetch_optional(db).await
+    }
+
+    pub(crate) async fn graph_export_page(
+        &self,
+        viewer: &UserContext,
+        page: u64,
+    ) -> sqlx::Result<Option<Page>> {
+        let mut q = QueryBuilder::new("SELECT e.*,p.*");
+        self.graph_from(&mut q, viewer, true);
+        q.push(" AND e.type='page' AND e.id=").push_bind(page);
+        q.build_query_as().fetch_optional(&self.pool).await
+    }
+
+    /// Returns visible parent pages from outermost to innermost. Returns
+    /// `None` if the page itself or any required ancestor is not visible.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let parents = repo.page_ancestors(viewer, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn page_ancestors(&self, viewer: &UserContext, page: u64) -> DomainResult<Option<Vec<Entity>>> {
+        let mut tx = self.begin_domain().await?;
+        if self
+            .graph_entity_on(&mut tx, viewer, EntityKey::new(page, EntityType::Page))
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let ancestors = self.graph_ancestors_on(&mut tx, viewer, page).await?;
+        tx.commit().await?;
+        Ok(Some(ancestors))
+    }
+
+    async fn graph_ancestors_on(
+        &self,
+        db: &mut DbConn,
+        viewer: &UserContext,
+        page: u64,
+    ) -> sqlx::Result<Vec<Entity>> {
+        let table = self.table("oxshelf_page_ancestors");
+        let mut q = QueryBuilder::new("SELECT e.*");
+        self.graph_visible_from(&mut q, viewer);
+        q.push(format!(
+            " AND e.type='page' AND e.id IN (SELECT ancestor_page_id FROM {table} WHERE descendant_page_id="
+        ))
+        .push_bind(page)
+        .push(format!(
+            ") ORDER BY (SELECT depth FROM {table} WHERE ancestor_page_id=e.id AND descendant_page_id="
+        ))
+        .push_bind(page)
+        .push(") DESC");
+        q.build_query_as().fetch_all(db).await
+    }
+
+    /// Returns visible sub-pages in the existing flat priority order.
+    /// A hidden branch cannot contribute any rows.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let children = repo.sub_pages(viewer, 7, false).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn sub_pages(
+        &self,
+        viewer: &UserContext,
+        parent: u64,
+        recursive: bool,
+    ) -> DomainResult<Option<Vec<Entity>>> {
+        let mut tx = self.begin_domain().await?;
+        if self
+            .graph_entity_on(&mut tx, viewer, EntityKey::new(parent, EntityType::Page))
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let table = self.table("oxshelf_page_ancestors");
+        let mut q = QueryBuilder::new("SELECT e.*");
+        self.graph_visible_from(&mut q, viewer);
+        q.push(format!(
+            " AND e.type='page' AND e.id IN (SELECT descendant_page_id FROM {table} WHERE ancestor_page_id="
+        ))
+        .push_bind(parent);
+        if !recursive {
+            q.push(" AND depth=1");
+        }
+        q.push(") ORDER BY e.priority")
+            .push(self.kind().asc())
+            .push(",e.id");
+        let rows = q.build_query_as().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(rows))
+    }
+
+    /// Returns a preview for a visible, published page, or `None` if its
+    /// identity cannot be disclosed to the viewer.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let preview = repo.hover_preview(viewer, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn hover_preview(&self, viewer: &UserContext, page: u64) -> DomainResult<Option<HoverPreview>> {
+        let mut tx = self.begin_domain().await?;
+        let key = EntityKey::new(page, EntityType::Page);
+        let Some(entity) = self.graph_entity_on(&mut tx, viewer, key).await? else {
+            return Ok(None);
+        };
+        let row = self.page_on(&mut tx, page).await?;
+        let extension = self.page_extension_on(&mut tx, page).await?;
+        let mut breadcrumbs = Vec::new();
+        for (id, kind) in [
+            (entity.book_id, EntityType::Book),
+            (entity.chapter_id, EntityType::Chapter),
+        ] {
+            if let Some(id) = id.filter(|id| *id != 0)
+                && let Some(parent) = self
+                    .graph_entity_on(&mut tx, viewer, EntityKey::new(id, kind))
+                    .await?
+            {
+                breadcrumbs.push(parent);
+            }
+        }
+        breadcrumbs.extend(self.graph_ancestors_on(&mut tx, viewer, page).await?);
+        let mut hash = Sha256::new();
+        hash.update(b"oxshelf-hover-preview-v1\0");
+        hash.update(row.revision_count.to_be_bytes());
+        hash.update(Sha256::digest(row.html.as_bytes()));
+        hash.update(Sha256::digest(row.markdown.as_bytes()));
+        hash.update(format!("{extension:?}").as_bytes());
+        for item in breadcrumbs.iter().chain(std::iter::once(&entity)) {
+            self.preview_entity_version(&mut tx, &mut hash, item).await?;
+        }
+        let text = crate::entities::plain_text(&row.html);
+        let excerpt = text
+            .split_whitespace()
+            .enumerate()
+            .flat_map(|(i, word)| (i > 0).then_some(' ').into_iter().chain(word.chars()))
+            .take(280)
+            .collect();
+        let preview = HoverPreview {
+            title: entity.name,
+            breadcrumbs,
+            excerpt,
+            status: extension.as_ref().and_then(|e| e.workflow_status),
+            updated_at: entity
+                .updated_at
+                .into_iter()
+                .chain(extension.map(|e| e.updated_at))
+                .max(),
+            etag: hex::encode(hash.finalize()),
+        };
+        tx.commit().await?;
+        Ok(Some(preview))
+    }
+
+    async fn preview_entity_version(
+        &self,
+        db: &mut DbConn,
+        hash: &mut Sha256,
+        entity: &Entity,
+    ) -> sqlx::Result<()> {
+        hash.update(format!("{entity:?}\0").as_bytes());
+        let joint = self.table("joint_permissions");
+        let grants: Vec<(u32, u8, Option<u32>)> = query_as(AssertSqlSafe(format!(
+            "SELECT role_id,status,owner_id FROM {joint} WHERE entity_id=? AND entity_type=? ORDER BY role_id"
+        )))
+        .bind(entity.key.id)
+        .bind(entity.key.kind.as_str())
+        .fetch_all(&mut *db)
+        .await?;
+        hash.update(format!("{grants:?}\0").as_bytes());
+        let rules = self.table("entity_permissions");
+        let overrides: Vec<(u32, bool, bool, bool, bool)> = query_as(AssertSqlSafe(format!(
+            "SELECT role_id,\"view\",\"create\",\"update\",\"delete\" FROM {rules}
+             WHERE entity_id=? AND entity_type=? ORDER BY role_id"
+        )))
+        .bind(entity.key.id)
+        .bind(entity.key.kind.as_str())
+        .fetch_all(db)
+        .await?;
+        hash.update(format!("{overrides:?}\0").as_bytes());
+        Ok(())
+    }
+
+    /// Traverses visible incoming and outgoing links one or two steps from a
+    /// visible root. Limits are clamped to 64 nodes and 128 directed edges.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext, root: oxshelf_core::models::EntityKey) -> oxshelf_core::DomainResult<()> {
+    /// let graph = repo.knowledge_graph(viewer, root, 2, 64, 128).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn knowledge_graph(
+        &self,
+        viewer: &UserContext,
+        root: EntityKey,
+        hops: u8,
+        max_nodes: u16,
+        max_edges: u16,
+    ) -> DomainResult<Option<KnowledgeGraph>> {
+        if !(1..=2).contains(&hops) || max_nodes == 0 {
+            return Err(crate::DomainError::Invalid(
+                "graph requires one or two hops and at least one node",
+            ));
+        }
+        let mut tx = self.begin_domain().await?;
+        let Some(root_entity) = self.graph_entity_on(&mut tx, viewer, root).await? else {
+            return Ok(None);
+        };
+        let (max_nodes, max_edges) = (usize::from(max_nodes.min(64)), usize::from(max_edges.min(128)));
+        let mut graph = KnowledgeGraph {
+            nodes: vec![root_entity],
+            edges: Vec::new(),
+        };
+        let mut queue = VecDeque::from([(root, 0)]);
+        let mut known = HashSet::from([root]);
+        let mut edges = HashSet::new();
+        while let Some((key, depth)) = queue.pop_front() {
+            if graph.edges.len() == max_edges {
+                break;
+            }
+            for neighbor in self.graph_neighbors(&mut tx, viewer, key).await? {
+                let other = neighbor.entity.key;
+                if !known.contains(&other) {
+                    if graph.nodes.len() == max_nodes {
+                        continue;
+                    }
+                    known.insert(other);
+                    graph.nodes.push(neighbor.entity);
+                    if depth + 1 < hops {
+                        queue.push_back((other, depth + 1));
+                    }
+                }
+                for edge in [
+                    neighbor.incoming.then_some((other, key)),
+                    neighbor.outgoing.then_some((key, other)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if edges.insert(edge) {
+                        graph.edges.push(edge);
+                    }
+                    if graph.edges.len() == max_edges {
+                        break;
+                    }
+                }
+                if graph.edges.len() == max_edges {
+                    break;
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(Some(graph))
+    }
+
+    async fn graph_neighbors(
+        &self,
+        db: &mut DbConn,
+        viewer: &UserContext,
+        node: EntityKey,
+    ) -> sqlx::Result<Vec<Neighbor>> {
+        let refs = self.table("references");
+        let wiki = self.table("oxshelf_wikilinks");
+        let e = self.table("entities");
+        let p = self.table("entity_page_data");
+        let mut q = QueryBuilder::new(format!(
+            "WITH edges AS (SELECT to_id AS id,to_type AS type,0 AS incoming,1 AS outgoing FROM {refs} WHERE from_id="
+        ));
+        q.push_bind(node.id)
+            .push(" AND from_type=")
+            .push_bind(node.kind.as_str())
+            .push(format!(
+                " UNION ALL SELECT from_id,from_type,1,0 FROM {refs} WHERE to_id="
+            ))
+            .push_bind(node.id)
+            .push(" AND to_type=")
+            .push_bind(node.kind.as_str());
+        q.push(format!(" UNION ALL SELECT from_page_id,'page',1,0 FROM {wiki} WHERE state='resolved' AND resolved_entity_id="))
+            .push_bind(node.id).push(" AND resolved_entity_type=").push_bind(node.kind.as_str());
+        if node.kind == EntityType::Page {
+            q.push(format!(" UNION ALL SELECT resolved_entity_id,'page',0,1 FROM {wiki} WHERE state='resolved' AND resolved_entity_type='page' AND from_page_id="))
+                .push_bind(node.id);
+        }
+        q.push(format!(
+            "), peers AS (SELECT id,type,MAX(incoming) AS incoming,MAX(outgoing) AS outgoing FROM edges GROUP BY id,type)
+             SELECT e.*,peers.incoming<>0 AS incoming,peers.outgoing<>0 AS outgoing FROM peers
+             JOIN {e} e ON e.id=peers.id AND e.type=peers.type
+             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+             LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id WHERE e.deleted_at IS NULL"
+        ));
+        self.graph_restrict(&mut q, viewer, false);
+        q.push(" ORDER BY e.id,e.type LIMIT 128");
+        q.build_query_as().fetch_all(db).await
+    }
+}
+
+struct Neighbor {
+    entity: Entity,
+    incoming: bool,
+    outgoing: bool,
+}
+
+crate::db::row_projection!(Neighbor { entity => (flatten), incoming, outgoing });

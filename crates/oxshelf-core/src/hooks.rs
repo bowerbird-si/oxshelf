@@ -173,7 +173,7 @@ impl DomainTransaction<'_> {
 }
 
 impl Repository {
-    /// Appends a hook. Hooks run in registration order. A repository with no hooks is a no-op.
+    /// Appends a custom hook. Custom hooks run in registration order after built-in maintenance.
     ///
     /// ```
     /// use oxshelf_core::{hooks::DomainHook, repository::Repository};
@@ -212,6 +212,7 @@ impl Repository {
         db: &mut DbConn,
         event: EntityEvent<'_>,
     ) -> DomainResult<()> {
+        crate::knowledge_graph::wikilinks::on_event(db, &self.prefix, event).await?;
         for hook in self.domain_hooks.iter() {
             hook.on_entity_event(db, &self.prefix, event).await?;
         }

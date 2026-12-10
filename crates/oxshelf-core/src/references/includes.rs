@@ -119,12 +119,7 @@ impl<'a> PageIncludeParser<'a> {
                 break;
             }
             for id in needed.into_iter().take(MAX_TARGETS - fetched.len()) {
-                let content = match self
-                    .repo
-                    .resolve_link(self.viewer, id)
-                    .await?
-                    .map(|link| link.page)
-                {
+                let content = match self.repo.graph_export_page(self.viewer, id).await? {
                     Some(target)
                         if !target.draft && target.html.len() <= MAX_INCLUDED_BYTES - cache_bytes =>
                     {

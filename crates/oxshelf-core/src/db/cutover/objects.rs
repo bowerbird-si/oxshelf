@@ -16,6 +16,7 @@ struct Objects {
     names: BTreeSet<String>,
     types: BTreeSet<String>,
     unique: BTreeMap<(String, String), Vec<KeyColumn>>,
+    primary: BTreeSet<(String, String)>,
     foreign_keys: BTreeSet<String>,
 }
 
@@ -115,9 +116,9 @@ impl Objects {
                         } else {
                             vec![key_column(kind, column)]
                         };
-                        objects
-                            .unique
-                            .insert((relation_name(kind, table), key_name(kind, &name)), cols);
+                        let key = (relation_name(kind, table), key_name(kind, &name));
+                        objects.primary.insert(key.clone());
+                        objects.unique.insert(key, cols);
                     } else if let Some(rest) = line.strip_prefix("UNIQUE KEY ") {
                         let (key, columns) = rest
                             .split_once(' ')
@@ -413,7 +414,8 @@ async fn verify_unique_keys_inner(
         DbKind::Postgres => {
             "
             SELECT t.relname::text, i.relname::text, pg_get_indexdef(i.oid,k.ordinal,false),
-                   COALESCE(cn.nspname::text, ''), COALESCE(c.collname::text, '')
+                   COALESCE(cn.nspname::text, ''), COALESCE(c.collname::text, ''),
+                   CASE WHEN x.indisprimary THEN 1 ELSE 0 END
             FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
                 JOIN pg_class t ON t.oid=x.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
                 CROSS JOIN LATERAL generate_series(1,x.indnkeyatts) k(ordinal)
@@ -425,12 +427,12 @@ async fn verify_unique_keys_inner(
         }
         DbKind::Sqlite => {
             "
-            SELECT t.name,CASE WHEN i.origin='pk' THEN 'PRIMARY' ELSE i.name END,c.name,c.coll,c.seqno FROM main.sqlite_schema t
+            SELECT t.name,CASE WHEN i.origin='pk' THEN 'PRIMARY' ELSE i.name END,c.name,c.coll,c.seqno,CASE WHEN i.origin='pk' THEN 1 ELSE 0 END FROM main.sqlite_schema t
                 JOIN pragma_index_list(t.name,'main') i
                 JOIN pragma_index_xinfo(i.name,'main') c
             WHERE t.type='table' AND i.[unique]=1 AND i.partial=0 AND c.[key]=1
             UNION ALL
-            SELECT t.name,'PRIMARY',c.name,'BINARY',c.pk FROM main.sqlite_schema t
+            SELECT t.name,'PRIMARY',c.name,'BINARY',c.pk,1 FROM main.sqlite_schema t
                 JOIN pragma_table_info(t.name,'main') c
             WHERE t.type='table' AND c.pk>0
                 AND NOT EXISTS (SELECT 1 FROM pragma_index_list(t.name,'main') i WHERE i.origin='pk')
@@ -438,7 +440,7 @@ async fn verify_unique_keys_inner(
         }
         DbKind::MySql | DbKind::MariaDb => {
             "
-            SELECT s.TABLE_NAME,s.INDEX_NAME,s.COLUMN_NAME,IF(s.SUB_PART IS NULL,0,1),COALESCE(c.COLLATION_NAME,'')
+            SELECT s.TABLE_NAME,s.INDEX_NAME,s.COLUMN_NAME,IF(s.SUB_PART IS NULL,0,1),COALESCE(c.COLLATION_NAME,''),IF(s.INDEX_NAME='PRIMARY',1,0)
             FROM information_schema.statistics s LEFT JOIN information_schema.columns c
                 ON c.TABLE_SCHEMA=s.TABLE_SCHEMA AND c.TABLE_NAME=s.TABLE_NAME AND c.COLUMN_NAME=s.COLUMN_NAME
             WHERE s.TABLE_SCHEMA=DATABASE() AND s.NON_UNIQUE=0
@@ -446,8 +448,12 @@ async fn verify_unique_keys_inner(
         }
     };
     let mut actual = BTreeMap::<_, Vec<_>>::new();
+    let mut primary = BTreeSet::new();
     for row in db.fetch_all(Sql::new(index_keys)).await? {
         let key = (relation_name(kind, row.text(0)?), key_name(kind, row.text(1)?));
+        if row.integer(5)? != 0 {
+            primary.insert(key.clone());
+        }
         actual.entry(key).or_default().push(KeyColumn {
             name: normalize_key(row.text(2).unwrap_or("")),
             collation: match kind {
@@ -474,8 +480,11 @@ async fn verify_unique_keys_inner(
         None
     };
     let database_collation = database_collation.as_ref().map(|row| row.text(0)).transpose()?;
-    for ((table, key), columns) in Objects::from_schema(kind, prefix, database_collation)?.unique {
-        if actual.get(&(table.clone(), key.clone())) != Some(&columns) {
+    let expected = Objects::from_schema(kind, prefix, database_collation)?;
+    for (name, columns) in expected.unique {
+        if actual.get(&name) != Some(&columns) || expected.primary.contains(&name) != primary.contains(&name)
+        {
+            let (table, key) = name;
             return Err(CheckError::Incompatible(format!(
                 "target is missing required unique key {key} on {table}, or its definition differs"
             )));

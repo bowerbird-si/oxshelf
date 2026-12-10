@@ -94,3 +94,10 @@ path = "fuzz_targets/svg_sanitizer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wikilinks"
+path = "fuzz_targets/wikilinks.rs"
+test = false
+doc = false
+bench = false

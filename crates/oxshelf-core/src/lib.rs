@@ -10,6 +10,7 @@ pub mod api_tokens;
 pub mod config;
 pub mod db;
 pub mod jobs;
+pub mod knowledge_graph;
 pub mod listing;
 pub mod media;
 pub mod models;

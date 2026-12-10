@@ -7,7 +7,7 @@ use crate::{
     entities::ContentOptions,
     hooks::{DomainHook, DomainTransaction, EntityEvent, HookFuture},
     models::{Entity, EntityKey, EntityType},
-    permissions::{Permission, PermissionApplicator},
+    permissions::Permission,
     repository::Repository,
     schema::TablePrefix,
 };
@@ -36,7 +36,8 @@ impl<'a> ReferenceStore<'a> {
         viewer: &UserContext,
         target: EntityKey,
     ) -> DomainResult<Vec<(Entity, Option<String>)>> {
-        self.require_target(viewer, target).await?;
+        let mut tx = self.0.begin_domain().await?;
+        self.require_target(&mut tx, viewer, target).await?;
         let mut q = QueryBuilder::new("SELECT e.*,b.slug AS book_slug");
         self.incoming_query(&mut q, viewer, target);
         q.push(" ORDER BY e.name,e.id,e.type");
@@ -50,7 +51,8 @@ impl<'a> ReferenceStore<'a> {
             entity => (flatten),
             book_slug,
         });
-        let sources: Vec<Source> = q.build_query_as().fetch_all(&self.0.pool).await?;
+        let sources: Vec<Source> = q.build_query_as().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         Ok(sources
             .into_iter()
             .map(|source| (source.entity, source.book_slug))
@@ -66,50 +68,46 @@ impl<'a> ReferenceStore<'a> {
     /// # }
     /// ```
     pub async fn incoming_count(&self, viewer: &UserContext, target: EntityKey) -> DomainResult<i64> {
-        self.require_target(viewer, target).await?;
+        let mut tx = self.0.begin_domain().await?;
+        self.require_target(&mut tx, viewer, target).await?;
         let mut q = QueryBuilder::new("SELECT COUNT(*)");
         self.incoming_query(&mut q, viewer, target);
-        Ok(q.build_query_scalar().fetch_one(&self.0.pool).await?)
+        let count = q.build_query_scalar().fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(count)
     }
 
-    async fn require_target(&self, viewer: &UserContext, target: EntityKey) -> DomainResult<()> {
-        let mut q = QueryBuilder::new("SELECT 1");
-        self.visible_from(&mut q, viewer);
-        q.push(" AND e.id=")
-            .push_bind(target.id)
-            .push(" AND e.type=")
-            .push_bind(target.kind.as_str());
-        q.build_query_scalar::<i32>()
-            .fetch_optional(&self.0.pool)
+    async fn require_target(
+        &self,
+        db: &mut DbConn,
+        viewer: &UserContext,
+        target: EntityKey,
+    ) -> DomainResult<()> {
+        self.0
+            .graph_entity_on(db, viewer, target)
             .await?
             .map(|_| ())
             .ok_or(DomainError::NotFound)
     }
 
-    fn visible_from(&self, q: &mut QueryBuilder, viewer: &UserContext) {
-        let e = self.0.table("entities");
-        let p = self.0.table("entity_page_data");
-        q.push(format!(
-            " FROM {e} e
-             LEFT JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
-             LEFT JOIN {p} p ON e.type='page' AND p.page_id=e.id
-             WHERE e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
-        ));
-        let permissions = PermissionApplicator::new(self.0, viewer);
-        permissions.restrict_navigation_sql(q);
-        permissions.restrict_drafts_sql(q);
-    }
-
     fn incoming_query(&self, q: &mut QueryBuilder, viewer: &UserContext, target: EntityKey) {
-        self.visible_from(q, viewer);
-        let r = self.0.table("references");
+        self.0.graph_visible_from(q, viewer);
+        let refs = self.0.table("references");
+        let wiki = self.0.table("oxshelf_wikilinks");
         q.push(format!(
-            " AND EXISTS (SELECT 1 FROM {r} r WHERE r.from_id=e.id AND r.from_type=e.type AND r.to_id="
+            " AND (EXISTS (SELECT 1 FROM {refs} r WHERE r.from_id=e.id AND r.from_type=e.type AND r.to_id="
         ))
         .push_bind(target.id)
         .push(" AND r.to_type=")
         .push_bind(target.kind.as_str())
-        .push(")");
+        .push(format!(
+            ") OR (e.type='page' AND EXISTS (SELECT 1 FROM {wiki} w WHERE w.from_page_id=e.id
+             AND w.state='resolved' AND w.resolved_entity_id="
+        ))
+        .push_bind(target.id)
+        .push(" AND w.resolved_entity_type=")
+        .push_bind(target.kind.as_str())
+        .push(")))");
     }
 
     /// Rebuilds the reference graph in short transactions. Requires settings management permission.
@@ -118,6 +116,19 @@ impl<'a> ReferenceStore<'a> {
             return Err(DomainError::Forbidden);
         }
         self.rebuild_graph(parser).await?;
+        let mut cursor = None;
+        loop {
+            let mut tx = self.0.begin_domain_transaction().await?;
+            let batch = entity_batch(tx.conn(), &self.0.prefix, cursor, 100).await?;
+            for &key in &batch {
+                crate::knowledge_graph::wikilinks::rebuild_source(tx.conn(), &self.0.prefix, key).await?;
+            }
+            tx.commit().await?;
+            cursor = batch.last().copied();
+            if batch.len() < 100 {
+                break;
+            }
+        }
         let mut tx = self.0.begin_domain_transaction().await?;
         let activity = self
             .0

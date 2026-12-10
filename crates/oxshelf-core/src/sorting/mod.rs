@@ -212,12 +212,21 @@ impl<'a> BookSorter<'a> {
                 };
                 children
             } else {
-                Vec::new()
+                match repo.prepare_page_subtree_move(db, actor, &row, item.book).await {
+                    Ok(children) => children,
+                    Err(crate::DomainError::Forbidden) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            };
+            let destination_chapter = if row.key.kind == EntityType::Chapter {
+                Some(row.key.id)
+            } else {
+                chapter
             };
             repo.move_row(db, actor, &row, item.book, chapter, Some(item.position))
                 .await?;
             for child in children {
-                repo.move_row(db, actor, &child, item.book, Some(row.key.id), child.priority)
+                repo.move_row(db, actor, &child, item.book, destination_chapter, child.priority)
                     .await?;
                 changes.push((child, true));
             }

@@ -113,6 +113,18 @@ impl<'a> TrashCan<'a> {
         access.require(&mut tx, &root, Permission::View).await?;
         access.require(&mut tx, &root, Permission::Delete).await?;
         let tree = self.tree(&mut tx, key).await?;
+        if key.kind == EntityType::Page && tree.len() > 1 {
+            for row in tree
+                .iter()
+                .filter(|row| row.key != key && row.deleted_at.is_none())
+            {
+                access.require(&mut tx, row, Permission::View).await?;
+                access.require(&mut tx, row, Permission::Delete).await?;
+                if repo.graph_entity_on(&mut tx, actor, row.key).await?.is_none() {
+                    return Err(DomainError::Forbidden);
+                }
+            }
+        }
         self.guard_homepage(&mut tx, &tree).await?;
         let entities = repo.table("entities");
         for entity in tree.iter().filter(|row| row.deleted_at.is_none()) {
@@ -309,7 +321,12 @@ impl<'a> TrashCan<'a> {
             .await?
             .ok_or(DomainError::NotFound)?;
         let key = deletion.key();
-        let tree = self.tree(&mut tx, key).await?;
+        let mut tree = self.tree(&mut tx, key).await?;
+        if key.kind == EntityType::Page {
+            repo.require_live_page_parent_on(&mut tx, key.id).await?;
+            self.skip_independent_page_deletions(&mut tx, key, &mut tree)
+                .await?;
+        }
         let root = tree.iter().find(|row| row.key == key);
         let event = if api {
             let detail = Self::deletion_descriptor(&deletion, root);
@@ -381,6 +398,13 @@ impl<'a> TrashCan<'a> {
         JointPermissionBuilder(repo)
             .rebuild(&mut tx, Some(key), None)
             .await?;
+        if key.kind == EntityType::Page {
+            for child in tree.iter().filter(|row| row.key != key) {
+                JointPermissionBuilder(repo)
+                    .rebuild(&mut tx, Some(child.key), None)
+                    .await?;
+            }
+        }
         let event = match event {
             Some(event) => event,
             None => {
@@ -533,8 +557,38 @@ impl<'a> TrashCan<'a> {
                 .push_bind("page")
                 .push(")");
         }
+        if key.kind == EntityType::Page {
+            let closure = self.0.table("oxshelf_page_ancestors");
+            q.push(format!(
+                " OR (type='page' AND id IN (SELECT descendant_page_id FROM {closure} WHERE ancestor_page_id="
+            ))
+            .push_bind(key.id)
+            .push("))");
+        }
         q.push(" ORDER BY id,type FOR UPDATE");
         q.build_query_as().fetch_all(&mut *db).await
+    }
+
+    async fn skip_independent_page_deletions(
+        &self,
+        db: &mut DbConn,
+        root: EntityKey,
+        tree: &mut Vec<Entity>,
+    ) -> sqlx::Result<()> {
+        let table = self.0.table("deletions");
+        let closure = self.0.table("oxshelf_page_ancestors");
+        // An explicitly trashed sub-page and its descendants should not be
+        // restored when a later deletion of its parent is restored.
+        let skip: Vec<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT a.descendant_page_id FROM {closure} a JOIN {table} d
+             ON d.deletable_type='page' AND (d.deletable_id=a.ancestor_page_id OR d.deletable_id=a.descendant_page_id)
+             WHERE d.deletable_id<>? AND a.descendant_page_id IN (
+                 SELECT descendant_page_id FROM {closure} WHERE ancestor_page_id=?
+             )"
+        ))).bind(root.id).bind(root.id).fetch_all(db).await?;
+        let skip: std::collections::HashSet<_> = skip.into_iter().collect();
+        tree.retain(|row| !skip.contains(&row.key.id));
+        Ok(())
     }
 
     async fn destroy(

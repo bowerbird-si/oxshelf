@@ -81,7 +81,8 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
                 "json" | "jsonb" => Type::Json,
                 "text" | "mediumtext" | "longtext" | "varchar" | "character varying" | "char"
                 | "character"
-                    if table.starts_with("mcp_") && matches!(name, "scopes" | "redirect_uris") =>
+                    if (table.starts_with("mcp_") && matches!(name, "scopes" | "redirect_uris"))
+                        || (table == "oxshelf_page_extensions" && name == "frontmatter") =>
                 {
                     Type::Json
                 }

@@ -828,6 +828,26 @@ impl<'a> PermissionApplicator<'a> {
         query.push("))");
     }
 
+    // A closure row is only safe if its ancestor has a live published entity
+    // and both it and its book are navigable to the viewer. Missing
+    // ancestor records also fail the inner existence check.
+    pub(crate) fn restrict_page_ancestors_sql(&self, q: &mut QueryBuilder) {
+        let entities = self.repo.table("entities");
+        let pages = self.repo.table("entity_page_data");
+        let closure = self.repo.table("oxshelf_page_ancestors");
+        q.push(format!(
+            " AND (e.type<>'page' OR NOT EXISTS (SELECT 1 FROM {closure} ac
+             WHERE ac.descendant_page_id=e.id AND NOT EXISTS (
+                 SELECT 1 FROM {entities} a
+                 JOIN {pages} ap ON ap.page_id=a.id AND ap.draft=FALSE
+                 JOIN {entities} ab ON ab.id=a.book_id AND ab.type='book' AND ab.deleted_at IS NULL
+                 WHERE a.id=ac.ancestor_page_id AND a.type='page' AND a.deleted_at IS NULL"
+        ));
+        self.joint_sql(q, "a.id", "a.type");
+        self.joint_sql(q, "ab.id", "ab.type");
+        q.push(")))");
+    }
+
     fn joint_sql(&self, query: &mut QueryBuilder, id: &'static str, kind: &'static str) {
         if self.user.role_ids().is_empty() {
             query.push(" AND FALSE");

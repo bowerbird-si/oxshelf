@@ -1,0 +1,280 @@
+/// A parsed wiki reference, with a byte-bounded target and optional display text.
+///
+/// ```
+/// use oxshelf_core::knowledge_graph::parse_wikilinks;
+/// assert_eq!(parse_wikilinks("[[Guide#Start|Read this]]")[0].page_name(), "Guide");
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WikiLink {
+    pub(super) raw: String,
+    pub(super) book: Option<String>,
+    pub(super) page: String,
+    pub(super) heading: Option<String>,
+    pub(super) alias: Option<String>,
+}
+
+impl WikiLink {
+    /// Target as written, without the alias.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::parse_wikilinks("[[Guide#Start|Read]]")[0].raw_target(), "Guide#Start");
+    /// ```
+    pub fn raw_target(&self) -> &str {
+        &self.raw
+    }
+
+    /// Book slug or name, if qualified.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::parse_wikilinks("[[Handbook/Guide]]")[0].book(), Some("Handbook"));
+    /// ```
+    pub fn book(&self) -> Option<&str> {
+        self.book.as_deref()
+    }
+
+    /// The page name.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::parse_wikilinks("[[Handbook/Guide]]")[0].page_name(), "Guide");
+    /// ```
+    pub fn page_name(&self) -> &str {
+        &self.page
+    }
+
+    /// Optional heading.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::parse_wikilinks("[[Guide#Start]]")[0].heading(), Some("Start"));
+    /// ```
+    pub fn heading(&self) -> Option<&str> {
+        self.heading.as_deref()
+    }
+
+    /// Optional display label.
+    ///
+    /// ```
+    /// assert_eq!(oxshelf_core::knowledge_graph::parse_wikilinks("[[Guide|Read]]")[0].alias(), Some("Read"));
+    /// ```
+    pub fn alias(&self) -> Option<&str> {
+        self.alias.as_deref()
+    }
+}
+
+const MAX_LINKS: usize = 256;
+const MAX_TARGET: usize = 512;
+const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+fn part(s: &str) -> Option<&str> {
+    let s = s.trim();
+    (!s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '[' | ']' | '<' | '>')))
+    .then_some(s)
+}
+
+fn target(s: &str) -> Option<WikiLink> {
+    let (raw, alias) = match s.split_once('|') {
+        Some((raw, alias)) => (part(raw)?, Some(part(alias)?)),
+        None => (part(s)?, None),
+    };
+    let (path, heading) = match raw.split_once('#') {
+        Some((path, heading)) => (path, Some(part(heading)?)),
+        None => (raw, None),
+    };
+    let (book, page) = match path.split_once('/') {
+        Some((book, page)) => (Some(part(book)?), part(page)?),
+        None => (None, part(path)?),
+    };
+    Some(WikiLink {
+        raw: raw.into(),
+        book: book.map(str::to_owned),
+        page: page.into(),
+        heading: heading.map(str::to_owned),
+        alias: alias.map(str::to_owned),
+    })
+}
+
+#[derive(Default)]
+struct HtmlState {
+    tag: bool,
+    quote: Option<u8>,
+    comment: bool,
+    // Code and pre can be nested. Track the outer element without allocating.
+    blocked: Option<&'static str>,
+    depth: usize,
+}
+
+impl HtmlState {
+    fn consume(&mut self, tail: &str) -> Option<usize> {
+        let bytes = tail.as_bytes();
+        let byte = *bytes.first()?;
+        if self.comment {
+            if tail.starts_with("-->") {
+                self.comment = false;
+                return Some(3);
+            }
+            return Some(1);
+        }
+        if self.tag {
+            if let Some(q) = self.quote {
+                if byte == q {
+                    self.quote = None;
+                }
+            } else if matches!(byte, b'\'' | b'"') {
+                self.quote = Some(byte);
+            } else if byte == b'>' {
+                self.tag = false;
+            }
+            return Some(1);
+        }
+        let raw_text = matches!(self.blocked, Some("script" | "style"));
+        if tail.starts_with("<!--") && !raw_text {
+            self.comment = true;
+            return Some(4);
+        }
+        if byte == b'<' {
+            let close = bytes.get(1) == Some(&b'/');
+            let name = &tail[1 + usize::from(close)..];
+            if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+                let code_tag = ["pre", "code", "script", "style"].into_iter().find(|tag| {
+                    name.get(..tag.len()).is_some_and(|s| s.eq_ignore_ascii_case(tag))
+                        && name
+                            .as_bytes()
+                            .get(tag.len())
+                            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+                });
+                if raw_text && !(close && code_tag == self.blocked) {
+                    return Some(1);
+                }
+                if let Some(tag) = code_tag {
+                    if close && self.blocked == Some(tag) {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.blocked = None;
+                        }
+                    } else if !close
+                        && (self.blocked.is_none()
+                            || (self.blocked == Some(tag) && matches!(tag, "code" | "pre")))
+                    {
+                        self.blocked = Some(tag);
+                        self.depth += 1;
+                    }
+                }
+                self.tag = true;
+                return Some(1);
+            }
+        }
+        self.blocked.map(|_| 1)
+    }
+}
+
+/// Parses wiki references outside code, HTML attributes, and escaped openers.
+///
+/// Scans at most 4 MiB and returns at most 256 links. A complete target and alias
+/// must fit within 512 UTF-8 bytes between the brackets.
+///
+/// ```
+/// use oxshelf_core::knowledge_graph::parse_wikilinks;
+/// let links = parse_wikilinks(r"\[[Ignored]] and [[Manual/Guide#Start|Open guide]]");
+/// assert_eq!(links.len(), 1);
+/// assert_eq!(links[0].alias(), Some("Open guide"));
+/// ```
+pub fn parse_wikilinks(input: &str) -> Vec<WikiLink> {
+    parse(input, true)
+}
+
+pub(super) fn parse(input: &str, markdown: bool) -> Vec<WikiLink> {
+    let end = input.floor_char_boundary(input.len().min(MAX_SCAN_BYTES));
+    let mut links = Vec::new();
+    let mut html = HtmlState::default();
+    let mut fence = None;
+    for line in input[..end].split('\n') {
+        let bytes = line.as_bytes();
+        if markdown && !html.tag && !html.comment && html.blocked.is_none() {
+            let spaces = bytes.iter().take_while(|&&b| b == b' ').count();
+            let rest = &bytes[spaces..];
+            let marker = rest.first().copied().unwrap_or_default();
+            if spaces < 4 && matches!(marker, b'`' | b'~') {
+                let run = rest.iter().take_while(|&&b| b == marker).count();
+                if run >= 3 {
+                    match fence {
+                        None if marker != b'`' || !rest[run..].contains(&b'`') => {
+                            fence = Some((marker, run));
+                            continue;
+                        }
+                        Some((f, n))
+                            if f == marker && run >= n && rest[run..].iter().all(u8::is_ascii_whitespace) =>
+                        {
+                            fence = None;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if fence.is_some() || spaces >= 4 || marker == b'\t' {
+                continue;
+            }
+        }
+        let mut code = None;
+        let mut escaped = false;
+        let mut opener = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            // Non-ASCII bytes cannot contain delimiters. Only slice at ASCII boundaries.
+            if !bytes[i].is_ascii() {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            let tail = &line[i..];
+            if code.is_none()
+                && !escaped
+                && let Some(n) = html.consume(tail)
+            {
+                opener = None;
+                i += n;
+                continue;
+            }
+            if markdown && !escaped && bytes[i] == b'`' {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if code == Some(run) {
+                    code = None;
+                } else if code.is_none() {
+                    code = Some(run);
+                }
+                opener = None;
+                i += run;
+                continue;
+            }
+            if code.is_none() && !escaped && tail.starts_with("[[") {
+                opener = Some(i + 2);
+                i += 2;
+                continue;
+            }
+            if code.is_none() && !escaped && tail.starts_with("]]") {
+                if let Some(start) = opener.take()
+                    && i - start <= MAX_TARGET
+                    && let Some(link) = target(&line[start..i])
+                {
+                    links.push(link);
+                    if links.len() == MAX_LINKS {
+                        return links;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if escaped && tail.starts_with("[[") {
+                opener = None;
+                escaped = false;
+                i += 2;
+                continue;
+            }
+            escaped = bytes[i] == b'\\' && !escaped;
+            i += 1;
+        }
+    }
+    links
+}

@@ -18,7 +18,7 @@ use crate::{
     markdown::html_to_markdown,
     media::{ImageService, MediaStorage},
     models::{Book, Entity, EntityKey, EntityType, Page},
-    permissions::{Permission, PermissionApplicator},
+    permissions::Permission,
     references::PageIncludeParser,
     repository::Repository,
 };
@@ -134,7 +134,7 @@ impl<'a> ExportFormatter<'a> {
     }
 
     /// Resolves an export route's canonical slugs, applying View to its target.
-    /// A parent book slug namespaces a page or chapter without requiring View on the book.
+    /// The book and any ancestor pages must also be visible.
     ///
     /// ```no_run
     /// # async fn example(formatter: &oxshelf_core::exports::ExportFormatter<'_>) -> oxshelf_core::DomainResult<()> {
@@ -149,30 +149,28 @@ impl<'a> ExportFormatter<'a> {
         child: Option<(EntityType, &str)>,
     ) -> DomainResult<EntityKey> {
         self.actor.require(Permission::ContentExport)?;
-        let (kind, slug, parent) =
-            if let Some((kind @ (EntityType::Page | EntityType::Chapter), slug)) = child {
-                let entities = self.repo.table("entities");
-                let mut query = QueryBuilder::new(format!(
-                    "SELECT id FROM {entities} WHERE type='book' AND deleted_at IS NULL AND "
-                ));
-                self.repo.kind().slug_matches(&mut query, "slug", book);
-                let book_id = query
-                    .build_query_scalar()
-                    .fetch_optional(&self.repo.pool)
-                    .await?
-                    .ok_or(DomainError::NotFound)?;
-                (kind, slug, Some(book_id))
-            } else if child.is_none() {
-                (EntityType::Book, book, None)
-            } else {
-                return Err(DomainError::NotFound);
-            };
-        Ok(self
-            .repo
-            .visible_by_slug(self.actor, kind, slug, parent)
+        let mut query = QueryBuilder::new("SELECT e.id,e.type");
+        self.repo.graph_from(&mut query, self.actor, true);
+        let (kind, slug) = match child {
+            Some((kind @ (EntityType::Page | EntityType::Chapter), slug)) => {
+                query.push(" AND ");
+                self.repo.kind().slug_matches(&mut query, "b.slug", book);
+                (kind, slug)
+            }
+            None => (EntityType::Book, book),
+            _ => return Err(DomainError::NotFound),
+        };
+        query.push(" AND e.type=").push_bind(kind.as_str()).push(" AND ");
+        self.repo.kind().slug_matches(&mut query, "e.slug", slug);
+        query
+            .push(" ORDER BY e.priority")
+            .push(self.repo.kind().asc())
+            .push(",e.id LIMIT 1");
+        query
+            .build_query_as()
+            .fetch_optional(&self.repo.pool)
             .await?
-            .ok_or(DomainError::NotFound)?
-            .key)
+            .ok_or(DomainError::NotFound)
     }
 
     /// Loads the root and children visible to this actor using the format's draft rules.
@@ -191,14 +189,25 @@ impl<'a> ExportFormatter<'a> {
         let root = match key.kind {
             EntityType::Page => ExportRoot::Page(
                 self.repo
-                    .visible_page(self.actor, key.id)
+                    .graph_export_page(self.actor, key.id)
                     .await?
                     .ok_or(DomainError::NotFound)?,
             ),
             EntityType::Chapter => {
-                let chapter = self
-                    .repo
-                    .visible_chapter(self.actor, key.id)
+                let entities = self.repo.table("entities");
+                let containers = self.repo.table("entity_container_data");
+                let mut query = QueryBuilder::new(format!(
+                    "SELECT e.*,c.* FROM {entities} e
+                     JOIN {containers} c ON c.entity_id=e.id AND c.entity_type='chapter'
+                     JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+                     WHERE e.type='chapter' AND e.deleted_at IS NULL AND e.id="
+                ));
+                query.push_bind(key.id);
+                crate::permissions::PermissionApplicator::new(self.repo, self.actor)
+                    .restrict_navigation_sql(&mut query);
+                let chapter = query
+                    .build_query_as()
+                    .fetch_optional(&self.repo.pool)
                     .await?
                     .ok_or(DomainError::NotFound)?;
                 let pages = self.chapter_pages(key.id, format != ExportFormat::Zip).await?;
@@ -232,19 +241,11 @@ impl<'a> ExportFormatter<'a> {
     }
 
     async fn chapter_pages(&self, chapter: u64, drafts: bool) -> DomainResult<Vec<Page>> {
-        let entities = self.repo.table("entities");
-        let bodies = self.repo.table("entity_page_data");
-        let mut query = QueryBuilder::new(format!(
-            "SELECT e.*,p.* FROM {entities} e JOIN {bodies} p ON p.page_id=e.id WHERE              e.type='page' AND e.deleted_at IS NULL AND e.chapter_id="
-        ));
-        query.push_bind(chapter);
-        let access = PermissionApplicator::new(self.repo, self.actor);
-        access.restrict_entity_sql(&mut query);
-        if drafts {
-            access.restrict_drafts_sql(&mut query);
-        } else {
-            query.push(" AND p.draft=FALSE");
-        }
+        let mut query = QueryBuilder::new("SELECT e.*,p.*");
+        self.repo.graph_from(&mut query, self.actor, drafts);
+        query
+            .push(" AND e.type='page' AND e.chapter_id=")
+            .push_bind(chapter);
         query
             .push(" ORDER BY p.draft DESC,e.priority")
             .push(self.repo.kind().asc())

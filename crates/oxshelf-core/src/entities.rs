@@ -292,7 +292,7 @@ fn wiki_purifier() -> Result<&'static laravel_rust_purifier::Purifier, laravel_r
     }).as_ref().map_err(Clone::clone)
 }
 
-fn plain_text(html: &str) -> String {
+pub(crate) fn plain_text(html: &str) -> String {
     use html5ever::tokenizer::{
         BufferQueue, CharacterTokens, EndTag, StartTag, TagToken, Token, TokenSink, TokenSinkResult,
         Tokenizer, states::RawKind,
@@ -1728,20 +1728,33 @@ impl Repository {
         if (source.book_id, source.chapter_id.filter(|id| *id != 0)) == (Some(book), chapter) {
             return Ok((source, None));
         }
-        let moved_children = if key.kind == EntityType::Chapter && source.book_id != Some(book) {
+        let moved_children = if key.kind == EntityType::Page {
+            self.prepare_page_subtree_move(db, actor, &source, book).await?
+        } else if source.book_id != Some(book) {
             self.authorized_chapter_move_pages(db, actor, key.id, &parent)
                 .await?
                 .ok_or(DomainError::Forbidden)?
         } else {
             Vec::new()
         };
+        let destination_chapter = if key.kind == EntityType::Chapter {
+            Some(key.id)
+        } else {
+            chapter
+        };
         self.move_row(db, actor, &source, book, chapter, source.priority)
             .await?;
         for page in &moved_children {
-            self.move_row(db, actor, page, book, Some(key.id), page.priority)
+            self.move_row(db, actor, page, book, destination_chapter, page.priority)
                 .await?;
         }
-        JointPermissionBuilder(self).rebuild(db, Some(key), None).await?;
+        let builder = JointPermissionBuilder(self);
+        builder.rebuild(db, Some(key), None).await?;
+        if key.kind == EntityType::Page {
+            for page in &moved_children {
+                builder.rebuild(db, Some(page.key), None).await?;
+            }
+        }
         let activity = self
             .record_activity(
                 db,
@@ -1766,6 +1779,33 @@ impl Repository {
             .run_assigned_on(db, Some(book), &moved_keys)
             .await?;
         Ok((self.lock_entity(db, key).await?, Some(activity)))
+    }
+
+    pub(crate) async fn prepare_page_subtree_move(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        source: &Entity,
+        destination_book: u64,
+    ) -> DomainResult<Vec<Entity>> {
+        let pages = self.page_descendants_on(db, source.key.id).await?;
+        let parent = self.page_parent_on(db, source.key.id).await?;
+        if parent.is_some() || !pages.is_empty() {
+            let book = self
+                .lock_entity(db, EntityKey::new(destination_book, EntityType::Book))
+                .await?;
+            PermissionApplicator::new(self, actor)
+                .require(db, &book, Permission::View)
+                .await?;
+            if self.graph_entity_on(db, actor, source.key).await?.is_none()
+                || !self.can_reparent_all(db, actor, &pages).await?
+            {
+                return Err(DomainError::Forbidden);
+            }
+            // Detaching can only reduce the depth of this subtree.
+            self.reparent_page_on(db, source.key.id, None).await?;
+        }
+        Ok(pages)
     }
 
     pub(crate) async fn authorized_chapter_move_pages(
@@ -2449,13 +2489,14 @@ impl Repository {
         let p = self.table("entity_page_data");
         let access = PermissionApplicator::new(self, actor);
         let mut ch = QueryBuilder::new(format!(
-            "SELECT e.*,c.* FROM {e} e JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type WHERE e.type="
+            "SELECT e.*,c.* FROM {e} e JOIN {c} c ON c.entity_id=e.id AND c.entity_type=e.type
+             JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type="
         ));
         ch.push_bind("chapter")
             .push(" AND e.book_id=")
             .push_bind(book)
             .push(" AND e.deleted_at IS NULL");
-        access.restrict_entity_sql(&mut ch);
+        access.restrict_navigation_sql(&mut ch);
         ch.push(" ORDER BY e.priority")
             .push(self.kind().asc())
             .push(",e.id");
@@ -2479,14 +2520,16 @@ impl Repository {
             .collect();
 
         let mut pages = QueryBuilder::new(format!(
-            "SELECT e.*,p.* FROM {e} e JOIN {p} p ON p.page_id=e.id WHERE e.type="
+            "SELECT e.*,p.* FROM {e} e JOIN {p} p ON p.page_id=e.id
+             JOIN {e} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type="
         ));
         pages
             .push_bind("page")
             .push(" AND e.book_id=")
             .push_bind(book)
             .push(" AND e.deleted_at IS NULL");
-        access.restrict_entity_sql(&mut pages);
+        access.restrict_navigation_sql(&mut pages);
+        access.restrict_page_ancestors_sql(&mut pages);
         if show_drafts {
             access.restrict_drafts_sql(&mut pages);
         } else {
