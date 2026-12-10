@@ -15,10 +15,14 @@
 
   let lastPaletteTrigger = null;
   let scrollCleanup = null;
+  let libraryObserver = null;
   let libraryCursorIndex = -1;
   let activeNavigateSeq = 0;
   let pendingNavigate = null;
+  let lastDocumentId = window.history.state?.alpine?.documentId ?? null;
+  let allowRevalidatedPopState = false;
   const inFlightNavFetches = new Map();
+  const supersededRetryKeys = new Map();
 
   const COPY_BOUND = Symbol.for('oxshelf.codeCopy.bound');
   const FOCUS_BOUND = Symbol.for('oxshelf.dialogFocus.bound');
@@ -54,6 +58,26 @@
     return idx === -1 ? href : href.slice(0, idx);
   }
 
+  function markSupersededRetry(key) {
+    if (!key) return;
+    const prev = supersededRetryKeys.get(key);
+    if (prev) clearTimeout(prev);
+    // Livewire's Be[n].whenFailed -> mp() retry runs synchronously in the
+    // rejection microtask; clearing on the next macrotask catches that retry
+    // without blocking any later user navigation to the same URL.
+    const tid = setTimeout(() => supersededRetryKeys.delete(key), 0);
+    supersededRetryKeys.set(key, tid);
+  }
+
+  function clearSupersededRetry(key) {
+    if (!key) return;
+    const prev = supersededRetryKeys.get(key);
+    if (prev) {
+      clearTimeout(prev);
+      supersededRetryKeys.delete(key);
+    }
+  }
+
   function registerInFlight(entry) {
     let bucket = inFlightNavFetches.get(entry.key);
     if (!bucket) {
@@ -71,6 +95,89 @@
       inFlightNavFetches.delete(entry.key);
     }
   }
+
+  function clearRetryForNavTarget(event) {
+    const target = event.target instanceof Element ? event.target : null;
+    const link = target?.closest('a[href][wire\\:navigate]');
+    if (!link) return;
+    const href = resolveHref(link.getAttribute('href'));
+    if (href) {
+      clearSupersededRetry(withoutHash(href));
+    }
+  }
+
+  document.addEventListener('mousedown', clearRetryForNavTarget, true);
+  document.addEventListener('click', clearRetryForNavTarget, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      clearRetryForNavTarget(event);
+    }
+  }, true);
+
+  function safeReplaceLocation(candidate, fallbackHref) {
+    const raw = candidate || fallbackHref || window.location.href;
+    try {
+      const parsed = new URL(raw, window.location.href);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        window.location.replace(parsed.href);
+        return;
+      }
+    } catch (_) {
+      /* Fall through to reload. */
+    }
+    window.location.reload();
+  }
+
+  window.addEventListener('popstate', (event) => {
+    if (allowRevalidatedPopState) {
+      allowRevalidatedPopState = false;
+      return;
+    }
+    const alpine = event.state?.alpine;
+    if (!alpine || !alpine.snapshotIdx) {
+      return;
+    }
+    // Same-document history (hash jumps or #[url(history)] query changes) keeps
+    // Livewire's documentId and never restores a cached HTML document snapshot.
+    if (alpine.documentId != null && lastDocumentId != null && alpine.documentId === lastDocumentId) {
+      activeNavigateSeq += 1;
+      pendingNavigate = null;
+      return;
+    }
+    const targetHref = resolveHref(alpine.url || window.location.href);
+    if (!targetHref) {
+      return;
+    }
+    // Cross-page Livewire history restore: pause before Livewire restores cached
+    // HTML and revalidate the session & CSP fingerprint against the server.
+    event.stopImmediatePropagation();
+    activeNavigateSeq += 1;
+    const mySeq = activeNavigateSeq;
+    const targetSnapshotIdx = alpine.snapshotIdx;
+    pendingNavigate = null;
+    const currentPolicy = shellMeta('ox-shell-policy');
+    origFetch(targetHref, {
+      method: 'HEAD',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+      .then((res) => {
+        if (mySeq !== activeNavigateSeq) return;
+        if (window.history.state?.alpine?.snapshotIdx !== targetSnapshotIdx) return;
+        const destPolicy = res.headers.get('X-OxShelf-Shell-Policy') || '';
+        if (!res.ok || !currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
+          safeReplaceLocation(res.url, targetHref);
+          return;
+        }
+        allowRevalidatedPopState = true;
+        window.dispatchEvent(new PopStateEvent('popstate', { state: event.state }));
+      })
+      .catch(() => {
+        if (mySeq !== activeNavigateSeq) return;
+        if (window.history.state?.alpine?.snapshotIdx !== targetSnapshotIdx) return;
+        safeReplaceLocation(targetHref, window.location.href);
+      });
+  }, true);
 
   window.fetch = async function oxShelfPolicyFetch(input, init) {
     const navFetch = isNavigateFetch(input, init);
@@ -90,45 +197,67 @@
       entry.boundSeq = pendingNavigate.seq;
       entry.requestedHref = pendingNavigate.href;
       pendingNavigate = null;
+      clearSupersededRetry(reqKey);
+    } else if (supersededRetryKeys.has(reqKey)) {
+      // Suppress Livewire's Be[n].whenFailed -> mp() retry for a superseded prefetch.
+      clearSupersededRetry(reqKey);
+      throw new DOMException('Superseded OxShelf navigation retry suppressed.', 'AbortError');
     }
     registerInFlight(entry);
-    let response;
     try {
-      response = await origFetch(input, init);
+      const response = await origFetch(input, init);
+      const isSuperseded = () =>
+        Boolean(signal?.aborted) || (entry.boundSeq !== null && entry.boundSeq !== activeNavigateSeq);
+      if (isSuperseded()) {
+        markSupersededRetry(entry.key);
+        throw new DOMException('Superseded OxShelf navigation ignored.', 'AbortError');
+      }
+      const currentPolicy = shellMeta('ox-shell-policy');
+      const destPolicy = response.headers.get('X-OxShelf-Shell-Policy') || '';
+      if (!currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
+        if (entry.boundSeq !== null) {
+          const candidate = response.url || entry.requestedHref || window.location.href;
+          try {
+            const parsed = new URL(candidate, window.location.href);
+            const requested = new URL(entry.requestedHref || candidate, window.location.href);
+            if (
+              !parsed.hash &&
+              requested.hash &&
+              parsed.pathname === requested.pathname &&
+              parsed.search === requested.search
+            ) {
+              parsed.hash = requested.hash;
+            }
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+              window.location.assign(parsed.href);
+            }
+          } catch (_) {
+            window.location.reload();
+          }
+        }
+        markSupersededRetry(entry.key);
+        throw new DOMException('OxShelf shell policy changed; full document reload required.', 'AbortError');
+      }
+      // Keep the sequence check active throughout body streaming so a slow body
+      // cannot overtake a newer navigation that completed before the body finished.
+      const bodyText = await response.text();
+      if (isSuperseded()) {
+        markSupersededRetry(entry.key);
+        throw new DOMException('Superseded OxShelf navigation body ignored.', 'AbortError');
+      }
+      return {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+        url: response.url,
+        redirected: response.redirected,
+        type: response.type,
+        text: () => Promise.resolve(bodyText),
+      };
     } finally {
       unregisterInFlight(entry);
     }
-    const superseded =
-      Boolean(signal?.aborted) || (entry.boundSeq !== null && entry.boundSeq !== activeNavigateSeq);
-    if (superseded) {
-      throw new DOMException('Superseded OxShelf navigation ignored.', 'AbortError');
-    }
-    const currentPolicy = shellMeta('ox-shell-policy');
-    const destPolicy = response.headers.get('X-OxShelf-Shell-Policy') || '';
-    if (!currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
-      if (entry.boundSeq !== null) {
-        const candidate = response.url || entry.requestedHref || window.location.href;
-        try {
-          const parsed = new URL(candidate, window.location.href);
-          const requested = new URL(entry.requestedHref || candidate, window.location.href);
-          if (
-            !parsed.hash &&
-            requested.hash &&
-            parsed.pathname === requested.pathname &&
-            parsed.search === requested.search
-          ) {
-            parsed.hash = requested.hash;
-          }
-          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-            window.location.assign(parsed.href);
-          }
-        } catch (_) {
-          window.location.reload();
-        }
-      }
-      throw new DOMException('OxShelf shell policy changed; full document reload required.', 'AbortError');
-    }
-    return response;
   };
 
   function readUiPrefs() {
@@ -381,6 +510,75 @@
     active.scrollIntoView({ block: 'nearest', behavior: 'instant' });
   }
 
+  function applyLibraryHeader(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.breadcrumb === 'string' && payload.breadcrumb) {
+      const crumb = document.getElementById('crumb-title');
+      if (crumb) crumb.textContent = payload.breadcrumb;
+    }
+    if (typeof payload.title === 'string' && payload.title) {
+      document.title = payload.title;
+    }
+    const newUrl = typeof payload.new_url === 'string' ? payload.new_url : '';
+    const newLabel = typeof payload.new_label === 'string' ? payload.new_label : '';
+    $$('a[data-ox-new-href]').forEach((link) => {
+      if (!(link instanceof HTMLAnchorElement)) return;
+      if (!newUrl) {
+        const fallbackHref = link.getAttribute('data-ox-fallback-href') || '';
+        const fallbackLabel = link.getAttribute('data-ox-fallback-label') || 'Create';
+        if (fallbackHref) {
+          link.hidden = false;
+          link.setAttribute('href', fallbackHref);
+          if (link.hasAttribute('aria-label')) link.setAttribute('aria-label', fallbackLabel);
+          if (link.hasAttribute('data-tooltip')) link.setAttribute('data-tooltip', fallbackLabel);
+        } else {
+          link.hidden = true;
+        }
+        return;
+      }
+      link.hidden = false;
+      link.setAttribute('href', newUrl);
+      if (newLabel) {
+        if (link.hasAttribute('aria-label')) link.setAttribute('aria-label', newLabel);
+        if (link.hasAttribute('data-tooltip')) link.setAttribute('data-tooltip', newLabel);
+        const labelSpan = link.querySelector('[data-ox-new-label]');
+        if (labelSpan) labelSpan.textContent = newLabel;
+      }
+    });
+  }
+
+  function syncLibraryHeaderFromDom() {
+    const lib = document.querySelector('[data-ox-component="library"]');
+    if (!(lib instanceof HTMLElement)) return;
+    if (!lib.hasAttribute('data-ox-lib-crumb')) return;
+    applyLibraryHeader({
+      breadcrumb: lib.getAttribute('data-ox-lib-crumb') || '',
+      title: lib.getAttribute('data-ox-lib-title') || '',
+      new_url: lib.getAttribute('data-ox-lib-new-url') || '',
+      new_label: lib.getAttribute('data-ox-lib-new-label') || '',
+    });
+  }
+
+  function bindLibraryHeaderSync() {
+    if (libraryObserver) {
+      libraryObserver.disconnect();
+      libraryObserver = null;
+    }
+    const lib = document.querySelector('[data-ox-component="library"]');
+    if (!(lib instanceof HTMLElement)) return;
+    syncLibraryHeaderFromDom();
+    libraryObserver = new MutationObserver(() => syncLibraryHeaderFromDom());
+    libraryObserver.observe(lib, {
+      attributes: true,
+      attributeFilter: [
+        'data-ox-lib-crumb',
+        'data-ox-lib-title',
+        'data-ox-lib-new-url',
+        'data-ox-lib-new-label',
+      ],
+    });
+  }
+
   function bootPage() {
     libraryCursorIndex = -1;
     const prefs = readUiPrefs();
@@ -389,6 +587,7 @@
     bindScrollSpy();
     enhanceCodeBlocks();
     bindDialogFocusRestore();
+    bindLibraryHeaderSync();
     showServerFlash();
   }
 
@@ -433,7 +632,7 @@
       }
     },
     new: () => {
-      const newLink = document.querySelector('a[data-ox-new-href]');
+      const newLink = document.querySelector('a[data-ox-new-href]:not([hidden])');
       if (newLink instanceof HTMLAnchorElement) {
         window.location.assign(newLink.href);
       }
@@ -525,7 +724,7 @@
       actions.edit();
       return;
     }
-    if (key === 'c' && document.querySelector('a[data-ox-new-href]')) {
+    if (key === 'c' && document.querySelector('a[data-ox-new-href]:not([hidden])')) {
       event.preventDefault();
       actions.new();
       return;
@@ -590,12 +789,19 @@
     }
   });
 
+  window.addEventListener('ox-library-tab', (event) => {
+    const raw = event.detail;
+    const payload = Array.isArray(raw) ? raw[0] : raw;
+    applyLibraryHeader(payload);
+  });
+
   document.addEventListener('livewire:navigate', (event) => {
     saveSidebarUi();
     activeNavigateSeq += 1;
     if (!event.detail?.cached && event.detail?.url?.href) {
       const href = event.detail.url.href;
       const key = withoutHash(href);
+      clearSupersededRetry(key);
       const existing = inFlightNavFetches.get(key);
       if (existing && existing.size > 0) {
         existing.forEach((entry) => {
@@ -612,6 +818,7 @@
   });
   document.addEventListener('livewire:navigated', () => {
     pendingNavigate = null;
+    lastDocumentId = window.history.state?.alpine?.documentId ?? null;
     bootPage();
   });
   if (document.readyState === 'loading') {

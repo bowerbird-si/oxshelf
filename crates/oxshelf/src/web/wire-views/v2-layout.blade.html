@@ -39,6 +39,8 @@
                             data-side="bottom"
                             data-align="end"
                             data-ox-new-href="1"
+                            data-ox-fallback-href="{{ quick_create_url }}"
+                            data-ox-fallback-label="{{ if new_label != '' { new_label } else { 'Create' } }}"
                         ><x-lucide-plus /></a>
                     @endif
                 </div>
@@ -234,13 +236,14 @@
                         data-only="desktop"
                         data-ox-edit-href="1"
                     ><x-lucide-pencil />Edit<kbd class="kbd">E</kbd></a>
-                @elseif(new_url != '')
+                @elseif(new_url != '' || has_library_create)
                     <a
                         href="{{ new_url }}"
                         class="btn"
                         data-size="sm"
                         data-ox-new-href="1"
-                    ><x-lucide-plus />{{ new_label }}</a>
+                        @if(new_url == '') hidden @endif
+                    ><x-lucide-plus /><span data-ox-new-label>{{ new_label }}</span></a>
                 @endif
                 @if(is_page)
                     <oxwire:ox-page-menu />

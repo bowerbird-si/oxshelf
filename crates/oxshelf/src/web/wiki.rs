@@ -2423,7 +2423,12 @@ async fn render_v2_library(
     initial_view: &str,
 ) -> Result<Response> {
     let actor = req.actor()?;
-    let is_shelves = initial_tab == "shelves";
+    let active_tab = match req.query.get("tab") {
+        Some("books") => "books",
+        Some("shelves") => "shelves",
+        _ => initial_tab,
+    };
+    let is_shelves = active_tab == "shelves";
     let can_create = if is_shelves {
         actor.has(Permission::BookshelfCreateAll) || actor.has(Permission::BookshelfCreateOwn)
     } else {
@@ -2478,6 +2483,7 @@ async fn render_v2_library(
         screen: super::wire::v2::V2Screen::Library {
             initial_tab: initial_tab.to_owned(),
             initial_view: initial_view.to_owned(),
+            is_home: home,
         },
     };
     super::wire::v2::render_v2(req, path, shell).await

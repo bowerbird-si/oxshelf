@@ -1263,9 +1263,16 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             "Second Select all click on 205-book page must clear all selections"
         );
 
-        // Switching to Books tab from /shelves must encode tab=books so refresh/share restores Books!
+        // Switching to Books tab from /shelves must encode tab=books and sync header/title/create button!
         let (_, shelves_html) = h.get_html("/shelves").await?;
         assert!(shelves_html.contains("id=\"lib-tabs-panel-2\""));
+        assert!(
+            shelves_html.contains("<title>Shelves | OxShelf</title>")
+                && shelves_html.contains("id=\"crumb-title\">Shelves<")
+                && shelves_html.contains("href=\"/wiki/create-shelf\"")
+                && shelves_html.contains("New shelf"),
+            "/shelves must render Shelves title, breadcrumb, and New shelf CTA"
+        );
         let shelves_snap = snapshot_for(&shelves_html, "ox-library")?;
         let (st, to_books_res) = h
             .wire_update(json!([{
@@ -1285,11 +1292,53 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             json!("books"),
             "switching to Books from /shelves must encode tab=books in URL state"
         );
+        let dispatches = to_books_res["components"][0]["effects"]["dispatches"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            dispatches.iter().any(|ev| {
+                ev.get("name").and_then(Value::as_str) == Some("ox-library-tab")
+                    && ev["params"]["breadcrumb"] == json!("Books")
+                    && ev["params"]["title"] == json!("Books | OxShelf")
+                    && ev["params"]["new_url"] == json!("/wiki/create-book")
+                    && ev["params"]["new_label"] == json!("New book")
+            }),
+            "switch_tab('books') must dispatch ox-library-tab with Books header metadata: {dispatches:?}"
+        );
+        let to_books_html = to_books_res["components"][0]["effects"]["html"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            to_books_html.contains("data-ox-lib-crumb=\"Books\"")
+                && to_books_html.contains("data-ox-lib-title=\"Books | OxShelf\"")
+                && to_books_html.contains("data-ox-lib-new-url=\"/wiki/create-book\"")
+                && to_books_html.contains("data-ox-lib-new-label=\"New book\""),
+            "switch_tab('books') render must embed synced Books header metadata"
+        );
         let (_, restored_books_html) = h.get_html("/shelves?tab=books").await?;
         assert!(
             restored_books_html.contains("id=\"lib-tabs-panel-1\"")
                 && restored_books_html.contains("id=\"lib-table\""),
             "reloading /shelves?tab=books must restore Books tab"
+        );
+        assert!(
+            restored_books_html.contains("<title>Books | OxShelf</title>")
+                && restored_books_html.contains("id=\"crumb-title\">Books<")
+                && restored_books_html.contains("href=\"/wiki/create-book\"")
+                && restored_books_html.contains("New book")
+                && !restored_books_html.contains("New shelf"),
+            "reloading /shelves?tab=books must render Books title, breadcrumb, and New book CTA"
+        );
+        let (_, restored_shelves_html) = h.get_html("/books?tab=shelves").await?;
+        assert!(
+            restored_shelves_html.contains("id=\"lib-tabs-panel-2\"")
+                && restored_shelves_html.contains("<title>Shelves | OxShelf</title>")
+                && restored_shelves_html.contains("id=\"crumb-title\">Shelves<")
+                && restored_shelves_html.contains("href=\"/wiki/create-shelf\"")
+                && restored_shelves_html.contains("New shelf")
+                && !restored_shelves_html.contains("New book"),
+            "loading /books?tab=shelves must render Shelves title, breadcrumb, and New shelf CTA"
         );
 
         // Batch APIs must deduplicate repeated input IDs across 500-ID chunk boundaries.
@@ -1547,12 +1596,19 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
         let flip_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delay_recent_mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delay_recent_same_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delay_recent_body = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recent_nav_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let flip_for_routes = flip_policy.clone();
         let flip_for_layer = flip_policy.clone();
         let delay_for_routes = delay_recent_mismatch.clone();
         let delay_for_layer = delay_recent_mismatch.clone();
         let same_delay_for_routes = delay_recent_same_policy.clone();
         let same_delay_for_layer = delay_recent_same_policy.clone();
+        let body_delay_for_routes = delay_recent_body.clone();
+        let body_delay_for_layer = delay_recent_body.clone();
+        let count_for_reset = recent_nav_count.clone();
+        let count_for_get = recent_nav_count.clone();
+        let count_for_layer = recent_nav_count.clone();
         let test_router = h
             .router
             .route(
@@ -1571,10 +1627,14 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     let flag = flip_for_routes;
                     let delay = delay_for_routes.clone();
                     let same_delay = same_delay_for_routes.clone();
+                    let body_delay = body_delay_for_routes.clone();
+                    let count = count_for_reset;
                     move || async move {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
                         delay.store(false, std::sync::atomic::Ordering::SeqCst);
                         same_delay.store(false, std::sync::atomic::Ordering::SeqCst);
+                        body_delay.store(false, std::sync::atomic::Ordering::SeqCst);
+                        count.store(0, std::sync::atomic::Ordering::SeqCst);
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -1599,13 +1659,35 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     }
                 }),
             )
+            .route(
+                "/__test/delay-recent-body",
+                axum::routing::post({
+                    let body_delay = body_delay_for_routes;
+                    move || async move {
+                        body_delay.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/__test/recent-nav-count",
+                axum::routing::get({
+                    let count = count_for_get;
+                    move || async move { count.load(std::sync::atomic::Ordering::SeqCst).to_string() }
+                }),
+            )
             .layer(axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
                 let flag = flip_for_layer.clone();
                 let delay = delay_for_layer.clone();
                 let same_delay = same_delay_for_layer.clone();
+                let body_delay = body_delay_for_layer.clone();
+                let count = count_for_layer.clone();
                 let is_recent_nav = req.uri().path().ends_with("/pages/recently-updated")
                     && req.headers().contains_key("x-livewire-navigate");
                 async move {
+                    if is_recent_nav {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     if is_recent_nav && delay.load(std::sync::atomic::Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         let mut res = next.run(req).await;
@@ -1618,6 +1700,19 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     if is_recent_nav && same_delay.load(std::sync::atomic::Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         return next.run(req).await;
+                    }
+                    if is_recent_nav && body_delay.load(std::sync::atomic::Ordering::SeqCst) {
+                        let res = next.run(req).await;
+                        let (mut parts, body) = res.into_parts();
+                        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                        let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
+                            .await
+                            .unwrap_or_default();
+                        let delayed = futures_util::stream::once(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            Ok::<_, std::io::Error>(bytes)
+                        });
+                        return axum::response::Response::from_parts(parts, Body::from_stream(delayed));
                     }
                     let mut res = next.run(req).await;
                     if flag.load(std::sync::atomic::Ordering::SeqCst)

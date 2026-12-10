@@ -64,6 +64,8 @@ struct Library {
     #[locked]
     default_tab: String,
     #[locked]
+    is_home: bool,
+    #[locked]
     selected_books: Vec<u64>,
     #[locked]
     collapsed_shelves: Vec<u64>,
@@ -154,6 +156,7 @@ impl Library {
             && let V2Screen::Library {
                 initial_tab,
                 initial_view,
+                is_home,
             } = &shell.screen
         {
             self.default_tab = if initial_tab == "shelves" {
@@ -161,6 +164,7 @@ impl Library {
             } else {
                 "books".to_owned()
             };
+            self.is_home = *is_home;
             if !matches!(self.tab.as_str(), "books" | "shelves") || self.tab == self.default_tab {
                 self.tab.clear();
             }
@@ -171,7 +175,9 @@ impl Library {
         Ok(())
     }
 
-    pub fn switch_tab(&mut self, tab: String) {
+    pub async fn switch_tab(&mut self, tab: String, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         let target = if tab == "shelves" { "shelves" } else { "books" };
         let default_tab = if self.default_tab == "shelves" {
             "shelves"
@@ -185,6 +191,16 @@ impl Library {
         }
         self.page.clear();
         self.selected_books.clear();
+
+        let (breadcrumb, title, new_url, new_label) = self.tab_header_meta(&host, actor, target);
+        cx.dispatch("ox-library-tab").with(json!({
+            "tab": target,
+            "breadcrumb": breadcrumb,
+            "title": title,
+            "new_url": new_url,
+            "new_label": new_label,
+        }));
+        Ok(())
     }
 
     pub fn set_query(&mut self, q: String) {
@@ -554,7 +570,10 @@ impl Library {
             .unwrap_or("")
             .to_owned();
 
-        Ok(json!({
+        let (shell_crumb, shell_title, shell_new_url, shell_new_label) =
+            self.tab_header_meta(&host, actor, active_tab);
+
+        let mut view = json!({
             "active_tab": active_tab,
             "q": self.q,
             "active_tag": self.tag,
@@ -594,7 +613,51 @@ impl Library {
             "can_create_shelf": actor.has(Permission::BookshelfCreateAll) || actor.has(Permission::BookshelfCreateOwn),
             "create_book_url": host.app.location("/create-book"),
             "create_shelf_url": host.app.location("/create-shelf"),
-        }))
+        });
+        if let Some(map) = view.as_object_mut() {
+            map.insert("shell_crumb".to_owned(), json!(shell_crumb));
+            map.insert("shell_title".to_owned(), json!(shell_title));
+            map.insert("shell_new_url".to_owned(), json!(shell_new_url));
+            map.insert("shell_new_label".to_owned(), json!(shell_new_label));
+        }
+        Ok(view)
+    }
+
+    fn tab_header_meta(
+        &self,
+        host: &WireHost,
+        actor: &oxshelf_core::auth::UserContext,
+        active_tab: &str,
+    ) -> (&'static str, String, String, &'static str) {
+        let is_shelves = active_tab == "shelves";
+        let can_create = if is_shelves {
+            actor.has(Permission::BookshelfCreateAll) || actor.has(Permission::BookshelfCreateOwn)
+        } else {
+            actor.has(Permission::BookCreateAll) || actor.has(Permission::BookCreateOwn)
+        };
+        let (new_url, new_label) = if can_create {
+            if is_shelves {
+                (host.app.location("/create-shelf"), "New shelf")
+            } else {
+                (host.app.location("/create-book"), "New book")
+            }
+        } else {
+            (String::new(), "")
+        };
+        let app_name = host
+            .view
+            .settings
+            .get("app-name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("OxShelf");
+        let breadcrumb = if is_shelves { "Shelves" } else { "Books" };
+        let title = if self.is_home {
+            app_name.to_owned()
+        } else {
+            format!("{breadcrumb} | {app_name}")
+        };
+        (breadcrumb, title, new_url, new_label)
     }
 
     fn current_page(&self) -> usize {

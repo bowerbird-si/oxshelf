@@ -47,10 +47,12 @@ pub(in crate::web) enum V2Screen {
     Home(Value),
     /// Dense Library screen (`ox-library` for `/books` and `/shelves`).
     Library {
-        /// Initial tab: `"books"` or `"shelves"`.
+        /// Route default tab: `"books"` or `"shelves"`.
         initial_tab: String,
         /// Initial view: `"table"` or `"grid"`.
         initial_view: String,
+        /// Whether this Library mount is serving the site homepage.
+        is_home: bool,
     },
     /// Shelf overview screen (`/shelves/{slug}`).
     Shelf(Value),
@@ -464,11 +466,13 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         V2Screen::Library {
             initial_tab,
             initial_view,
+            is_home,
         } => (
             "library",
             json!({
                 "initial_tab": initial_tab,
                 "initial_view": initial_view,
+                "is_home": is_home,
             }),
         ),
         V2Screen::Shelf(data) => ("shelf", data.clone()),
@@ -537,6 +541,7 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
             "breadcrumbs": shell.breadcrumbs,
             "new_url": shell.new_url.clone().unwrap_or_default(),
             "new_label": shell.new_label,
+            "has_library_create": matches!(shell.screen, V2Screen::Library { .. }) && (can_create_book || can_create_shelf),
             "quick_create_url": quick_create_url.unwrap_or_default(),
             "edit_url": shell.edit_url.clone().unwrap_or_default(),
             "is_page": matches!(shell.screen, V2Screen::Page(_)),

@@ -394,8 +394,10 @@ async function run() {
     'restored Cmd+K dialog focus restoration works after history.back()',
   );
 
-  // 10c. Verify overlapping navigation ignores a superseded late SAME-POLICY response!
+  // 10c. Verify overlapping navigation ignores a superseded late SAME-POLICY response
+  // AND suppresses Livewire's Be[n].whenFailed -> mp() retry past 2 x 250ms!
   const testOrigin = originUrl.origin;
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
   const sameDelayRes = await fetch(`${testOrigin}/__test/delay-recent-same-policy`, { method: 'POST' });
   assert.equal(sameDelayRes.status, 204, 'delay-recent-same-policy endpoint failed');
   await cdp.eval(`(() => {
@@ -410,11 +412,49 @@ async function run() {
     `document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-same-policy-overlap'`,
     'second click landed on Home during same-policy overlap',
   );
-  await new Promise((r) => setTimeout(r, 380));
+  // Wait 700ms (> 2 x 250ms) so both the original prefetch and any unsuppressed retry would have completed.
+  await new Promise((r) => setTimeout(r, 700));
   assert.equal(
     await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-same-policy-overlap'`),
     true,
-    'superseded same-policy navigation A must not replace navigation B',
+    'superseded same-policy navigation A (and any retry) must not replace navigation B',
+  );
+  const samePolicyCount = Number(await (await fetch(`${testOrigin}/__test/recent-nav-count`)).text());
+  assert.equal(
+    samePolicyCount,
+    1,
+    `superseded prefetch must not trigger a fallback retry request (got ${samePolicyCount})`,
+  );
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
+  // 10c-2. Verify a slow streaming response body after fast headers cannot replace a newer navigation!
+  await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'returned to Library for delayed-body overlap test');
+  const bodyDelayRes = await fetch(`${testOrigin}/__test/delay-recent-body`, { method: 'POST' });
+  assert.equal(bodyDelayRes.status, 204, 'delay-recent-body endpoint failed');
+  await cdp.eval(`(() => {
+    window.__oxOverlapMarker = 'kept-on-delayed-body';
+    const recentLink = document.querySelector('#sidebar a[href*="/pages/recently-updated"][wire\\\\:navigate]');
+    const homeLink = document.querySelector('#sidebar a[href$="/wiki/"][wire\\\\:navigate], #sidebar a[href$="/wiki"][wire\\\\:navigate]');
+    if (!recentLink || !homeLink) throw new Error('sidebar nav links not found');
+    recentLink.click();
+    setTimeout(() => homeLink.click(), 30);
+  })()`);
+  await cdp.waitFor(
+    `document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-delayed-body'`,
+    'second click landed on Home while navigation A body was still streaming',
+  );
+  await new Promise((r) => setTimeout(r, 480));
+  assert.equal(
+    await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-delayed-body'`),
+    true,
+    'superseded delayed-body navigation A must not replace navigation B',
+  );
+  const delayedBodyCount = Number(await (await fetch(`${testOrigin}/__test/recent-nav-count`)).text());
+  assert.equal(
+    delayedBodyCount,
+    1,
+    `superseded delayed-body prefetch must not retry (got ${delayedBodyCount})`,
   );
   await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
 
@@ -444,6 +484,73 @@ async function run() {
     'superseded policy-mismatched navigation A must not hijack navigation B',
   );
   await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
+  // 10c-3. Verify cached Back navigation revalidates session/policy and forces a full reload without showing stale HTML!
+  await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'returned to Library before cached-history flip test');
+  await cdp.eval(`(() => {
+    const link = document.querySelector('#lib-rows a[wire\\\\:navigate]');
+    if (!link) throw new Error('library book link not found for cached-history test');
+    link.click();
+  })()`);
+  await cdp.waitFor(`location.pathname.includes('/books/${bookSlug}')`, 'navigated Library -> Book to populate cached history');
+  await cdp.eval(`(() => {
+    window.__oxCachedBackMarker = 'old-account-doc';
+    sessionStorage.removeItem('oxshelf:test:cached-back-swapped');
+    document.addEventListener('livewire:navigating', () => {
+      sessionStorage.setItem('oxshelf:test:cached-back-swapped', '1');
+    }, { once: true });
+  })()`);
+  const flipBackRes = await fetch(`${testOrigin}/__test/flip-policy`, { method: 'POST' });
+  assert.equal(flipBackRes.status, 204, 'flip-policy endpoint failed before cached back test');
+  await cdp.eval(`window.history.back()`);
+  await cdp.waitFor(
+    `location.pathname.endsWith('/books') && window.__oxCachedBackMarker === undefined && window.Livewire && window.__oxShelfShellReady`,
+    'cached history.back() after session/policy change must force full document reload',
+  );
+  assert.equal(
+    await cdp.eval(`sessionStorage.getItem('oxshelf:test:cached-back-swapped')`),
+    null,
+    'cached history.back() must never render stale cached HTML before full reload',
+  );
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
+  // 10c-4. Verify /shelves?tab=books header/title sync on load, live tab switch, and same-document history.back()!
+  await cdp.send('Page.navigate', { url: `${baseUrl}/shelves?tab=books` });
+  await cdp.waitFor(
+    `window.Livewire && window.__oxShelfShellReady && Boolean(document.querySelector('#lib-tabs-panel-1'))`,
+    '/shelves?tab=books loaded in Chromium',
+  );
+  assert.equal(
+    await cdp.eval(`document.querySelector('#crumb-title')?.textContent?.trim()`),
+    'Books',
+    '/shelves?tab=books must display Books in breadcrumb',
+  );
+  assert.equal(
+    await cdp.eval(`document.title.startsWith('Books')`),
+    true,
+    '/shelves?tab=books must display Books in document.title',
+  );
+  await cdp.eval(`document.querySelector('#lib-tabs-tab-2')?.click()`);
+  await cdp.waitFor(
+    `Boolean(document.querySelector('#lib-tabs-panel-2')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Shelves'`,
+    'switching to Shelves tab updated breadcrumb to Shelves',
+  );
+  assert.equal(
+    await cdp.eval(`document.title.startsWith('Shelves')`),
+    true,
+    'switching to Shelves tab updated document.title to Shelves',
+  );
+  await cdp.eval(`window.history.back()`);
+  await cdp.waitFor(
+    `Boolean(document.querySelector('#lib-tabs-panel-1')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Books'`,
+    'same-document history.back() restored Books tab and synced breadcrumb to Books',
+  );
+  assert.equal(
+    await cdp.eval(`document.title.startsWith('Books')`),
+    true,
+    'same-document history.back() synced document.title back to Books',
+  );
 
   // Navigate back to Library for the single-click policy-change full-reload check.
   await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
