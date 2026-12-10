@@ -1,0 +1,568 @@
+import { Editor } from '@tiptap/core';
+import { keymap, EditorView, drawSelection } from '@codemirror/view';
+import { EditorState } from '@codemirror/state';
+import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
+import { markdown } from '@codemirror/lang-markdown';
+import { schemaExtensions, safeUrl, toEditor, toWire } from './editor-schema.js';
+
+function element(tag, props = {}, text) {
+  const node = Object.assign(document.createElement(tag), props);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+const paragraph = { type: 'paragraph' };
+const wrap = (type, child = paragraph, attrs) => ({ type, attrs, content: [child] });
+const titleCase = (s) => s[0].toUpperCase() + s.slice(1);
+const conflicts = new Set(['revision_conflict', 'draft_generation_conflict', 'stale_draft_conflict']);
+const labels = ['bold', 'italic', 'underline', 'strike', 'code'];
+
+function button(text, fn, variant = 'outline') {
+  const node = element('button', { type: 'button', className: 'btn' }, text);
+  node.dataset.variant = variant;
+  node.dataset.size = 'sm';
+  node.addEventListener('click', fn);
+  return node;
+}
+
+export async function mountEditor(options) {
+  const { host, topbar, endpoint, pickers, csrf, nonce, signal, legacyUrl, onFinish, onPublish } = options;
+  async function request(url, method = 'GET', body) {
+    const response = await fetch(url, {
+      method, signal, cache: 'no-store',
+      ...(body && {
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+        body: JSON.stringify(body),
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw Object.assign(new Error(data.error || data.message || 'Editor request failed.'), { data });
+    return data;
+  }
+
+  let state = await request(endpoint);
+  signal.throwIfAborted();
+  const draftUrl = `${endpoint}-draft`;
+  const publishUrl = `${endpoint}-publish`;
+  let mode = state.editor === 'markdown' ? state.draft_mode ?? 'markdown' : 'blocks';
+  let blocks;
+  let source;
+  let timer;
+  let flight;
+  let version = 0;
+  let saved = 0;
+  let busy = false;
+  let failed = false;
+  let conflict;
+  let suggestions;
+  let suggestionTimer;
+  let lastTrigger;
+  let dialog;
+  const region = element('div', { className: 'ox-editor-region' });
+  const title = element('input', { className: 'input ox-edit-title', value: state.name, placeholder: 'Page title' });
+  title.setAttribute('aria-label', 'Page title');
+  const status = element('output', { className: 'ox-edit-status' });
+  status.setAttribute('aria-live', 'polite');
+  const alerts = element('div', { className: 'ox-edit-alerts' });
+  const editing = element('div', { className: 'ox-edit-content' });
+  const editorPane = element('div', { className: 'typeset ox-edit-pane' });
+  const commands = element('div', { className: 'ox-edit-commands', hidden: true });
+  const format = element('div', { className: 'ox-edit-format', hidden: true });
+  const handle = button('⋮⋮', () => showBlockActions());
+  handle.setAttribute('aria-label', 'Block actions');
+  handle.classList.add('ox-edit-handle');
+  const cancel = button('Cancel', () => onFinish());
+  const publish = button('Publish', () => void submit());
+  const toggle = button('', () => void switchMode());
+  const legacy = element('a', { href: legacyUrl, className: 'btn' }, 'Legacy editor');
+  legacy.dataset.size = 'sm';
+  legacy.dataset.variant = 'ghost';
+  editing.append(handle, editorPane, format, commands);
+  region.append(alerts, title, editing);
+  host.replaceChildren(region);
+  topbar.replaceChildren(status, toggle, legacy, cancel, publish);
+
+  function setStatus(text) {
+    status.textContent = text;
+  }
+
+  function banner(text) {
+    const node = element('div', { className: 'alert' });
+    node.setAttribute('role', 'alert');
+    node.append(element('strong', {}, text));
+    alerts.append(node);
+    return node;
+  }
+
+  function warningList(container, warnings) {
+    const list = element('ul');
+    for (const warning of warnings) list.append(element('li', {}, warning));
+    container.append(list);
+  }
+
+  function redrawAlerts() {
+    alerts.replaceChildren();
+    if (conflict) {
+      const node = banner('Conflict: this page or its draft changed while you were editing.');
+      node.append(element('p', {}, conflict));
+      node.append(button('Reload latest published', () => {
+        if (window.confirm('Leave this editor and reload the published page? Your saved draft will stay private.')) {
+          onFinish(true);
+          location.assign(state.page_url);
+        }
+      }));
+      node.append(button('Discard draft', () => void discard()));
+    }
+    if (mode === 'blocks' && !state.lossless) {
+      const node = banner('Some legacy formatting cannot be represented in blocks.');
+      warningList(node, state.conversion_warnings);
+      const old = element('a', { href: legacyUrl }, 'Open the legacy editor');
+      node.append(old);
+    }
+    refreshControls();
+  }
+
+  function refreshControls() {
+    publish.disabled = busy || Boolean(conflict);
+    toggle.disabled = busy || Boolean(conflict);
+    toggle.hidden = state.editor !== 'markdown';
+    toggle.textContent = mode === 'blocks' ? 'Switch to Markdown' : 'Switch to Blocks';
+  }
+
+  function recover(error) {
+    const data = error.data;
+    if (conflicts.has(data?.code)) {
+      conflict = data.error || 'Load the published page or discard the private draft to continue.';
+      setStatus('Conflict');
+      redrawAlerts();
+    } else {
+      failed = true;
+      setStatus('Unsaved');
+      banner(error.message);
+    }
+  }
+
+  function changed() {
+    version++;
+    failed = false;
+    setStatus('Unsaved');
+    if (!conflict) {
+      redrawAlerts();
+      clearTimeout(timer);
+      timer = setTimeout(() => { void save(); }, 2000);
+    }
+  }
+
+  function payload() {
+    return {
+      name: title.value,
+      expected_revision_count: state.revision_count,
+      expected_draft_generation: state.draft_generation,
+      ...(mode === 'blocks' ? { doc: toWire(blocks.getJSON()) } : { markdown: source.state.doc.toString() }),
+    };
+  }
+
+  async function save(force = false) {
+    clearTimeout(timer);
+    if (flight) {
+      await flight;
+      if (failed || conflict || signal.aborted) return;
+      if (!force) return; // the in-flight save schedules any newer buffered change
+    }
+    if (signal.aborted || conflict || version === saved || (busy && !force)) return;
+    const sending = version;
+    const data = payload();
+    setStatus('Saving…');
+    flight = (async () => {
+      try {
+        const result = await request(draftUrl, 'POST', data);
+        signal.throwIfAborted();
+        state.draft_generation = result.draft_generation;
+        state.revision_count = result.revision_count;
+        state.has_private_draft = true;
+        saved = sending;
+        setStatus(saved === version ? 'Draft saved' : 'Unsaved');
+      } catch (error) {
+        if (!signal.aborted) captureConflict(error);
+      }
+    })();
+    await flight;
+    flight = null;
+    if (!signal.aborted && !busy && !conflict && !failed && saved !== version) {
+      clearTimeout(timer);
+      timer = setTimeout(() => { void save(); }, 2000);
+    }
+  }
+
+  async function discard() {
+    if (busy || !window.confirm('Discard your private draft and any unsaved changes?')) return;
+    busy = true;
+    editing.inert = title.inert = true;
+    setStatus('Saving…');
+    try {
+      if (flight) await flight;
+      // Use the generation last observed by the user or server conflict. A
+      // newer draft written after that observation must not be deleted.
+      const expected = discardGeneration ?? state.draft_generation;
+      const result = await request(draftUrl, 'DELETE', { expected_draft_generation: expected });
+      signal.throwIfAborted();
+      clearTimeout(timer);
+      state = result.page;
+      conflict = undefined;
+      discardGeneration = undefined;
+      version = saved = 0;
+      title.value = state.name;
+      mode = state.editor === 'markdown' ? state.draft_mode ?? 'markdown' : 'blocks';
+      renderEditor();
+      setStatus('No private draft');
+    } catch (error) {
+      if (!signal.aborted) captureConflict(error);
+    } finally {
+      editing.inert = title.inert = busy = false;
+      if (!signal.aborted) redrawAlerts();
+    }
+  }
+
+  let discardGeneration;
+  function captureConflict(error) {
+    if (conflicts.has(error.data?.code)) discardGeneration = error.data.draft_generation;
+    recover(error);
+  }
+
+  function modal(titleText, build, returnFocus = document.activeElement) {
+    dialog?.close();
+    const modal = element('dialog', { className: 'dialog ox-edit-dialog' });
+    const layout = element('div');
+    const heading = element('h2', { id: 'ox-editor-dialog-title' }, titleText);
+    modal.setAttribute('aria-labelledby', heading.id);
+    layout.append(heading);
+    modal.append(layout);
+    modal.addEventListener('close', () => {
+      modal.remove();
+      if (dialog === modal) dialog = null;
+      if (returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus();
+    }, { once: true });
+    build(layout, modal);
+    region.append(modal);
+    dialog = modal;
+    modal.showModal();
+  }
+
+  function confirmConversion() {
+    if (dialog?.open) return;
+    modal('Publish with conversion losses?', (layout, modal) => {
+      layout.append(element('p', {}, 'Publishing blocks will replace legacy content. These features may be lost:'));
+      warningList(layout, state.conversion_warnings);
+      const actions = element('div', { className: 'ox-edit-dialog-actions' });
+      actions.append(button('Go back', () => modal.close()), button('Publish anyway', () => {
+        modal.close();
+        void submit(true);
+      }, 'default'));
+      layout.append(actions);
+    });
+  }
+
+  async function submit(confirm = false) {
+    if (busy || conflict || signal.aborted) return;
+    if (mode === 'blocks' && !state.lossless && !confirm) {
+      confirmConversion();
+      return;
+    }
+    busy = true;
+    editing.inert = title.inert = true;
+    redrawAlerts();
+    clearTimeout(timer);
+    try {
+      if (flight) await flight;
+      signal.throwIfAborted();
+      if (conflict) return;
+      setStatus('Publishing…');
+      const result = await request(publishUrl, 'POST', { ...payload(), confirm_conversion_loss: confirm });
+      signal.throwIfAborted();
+      version = saved = 0;
+      onPublish(result);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.data?.code === 'conversion_loss_confirmation_required') {
+        state.lossless = false;
+        state.conversion_warnings = error.data.warnings;
+        setStatus('Confirmation required');
+        confirmConversion();
+      } else {
+        captureConflict(error);
+      }
+    } finally {
+      editing.inert = title.inert = busy = false;
+      if (!signal.aborted) {
+        if (failed) refreshControls();
+        else redrawAlerts();
+      }
+    }
+  }
+
+  async function switchMode() {
+    if (busy || conflict) return;
+    busy = true;
+    editing.inert = title.inert = true;
+    redrawAlerts();
+    try {
+      failed = false;
+      await save(true);
+      if (conflict || failed || signal.aborted) return;
+      state = await request(endpoint);
+      signal.throwIfAborted();
+      mode = mode === 'blocks' ? 'markdown' : 'blocks';
+      title.value = state.name;
+      if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';
+      renderEditor();
+    } catch (error) {
+      if (!signal.aborted) captureConflict(error);
+    } finally {
+      editing.inert = title.inert = busy = false;
+      if (!signal.aborted) {
+        if (failed) refreshControls();
+        else redrawAlerts();
+      }
+    }
+  }
+
+  function dismiss() {
+    lastTrigger = null;
+    clearTimeout(suggestionTimer);
+    suggestions?.abort();
+    commands.hidden = true;
+    commands.replaceChildren();
+  }
+
+  function offer(items) {
+    commands.replaceChildren(...items.map(([name, action]) => {
+      const item = button(name, action, 'ghost');
+      item.addEventListener('mousedown', (event) => event.preventDefault());
+      return item;
+    }));
+    commands.hidden = !items.length;
+  }
+
+  function getTrigger() {
+    const { selection: { empty, $from } } = blocks.state;
+    if (!empty || !$from.parent.isTextblock || $from.parent.type.spec.code) return null;
+    const before = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc');
+    const match = /(?:^|\s)(\/[^\s]{0,40}|\[\[[^\]\n]{0,100}|@[^@\n]{0,60})$/u.exec(before);
+    if (!match) return null;
+    const value = match[1];
+    return { value, from: $from.pos - value.length, to: $from.pos };
+  }
+
+  function menuInsert(content, trigger) {
+    const chain = blocks.chain().focus();
+    if (trigger) chain.deleteRange({ from: trigger.from, to: trigger.to });
+    chain.insertContent(content).run();
+    dismiss();
+  }
+
+  function fieldModal(label, placeholder, action) {
+    dismiss();
+    modal(label, (layout, modal) => {
+      const form = element('form');
+      const field = element('input', { className: 'input', placeholder, required: true });
+      field.setAttribute('aria-label', label);
+      const add = button('Apply', () => {});
+      add.type = 'submit';
+      form.append(field, add);
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (action(field.value.trim()) !== false) modal.close();
+        else {
+          field.setCustomValidity('Enter a valid value.');
+          field.reportValidity();
+        }
+      });
+      field.addEventListener('input', () => field.setCustomValidity(''));
+      layout.append(form);
+    });
+  }
+
+  function slash(trigger) {
+    const query = trigger?.value.slice(1).toLowerCase() || '';
+    const insert = (label, node) => [label, () => menuInsert(node, trigger)];
+    const set = (type, attrs) => {
+      const chain = blocks.chain().focus();
+      if (trigger) chain.deleteRange({ from: trigger.from, to: trigger.to });
+      chain.setNode(type, attrs).run();
+      dismiss();
+    };
+    return [
+      ['Paragraph', () => set('paragraph')],
+      ...Array.from({ length: 6 }, (_, index) => [`Heading ${index + 1}`, () => set('heading', { level: index + 1 })]),
+      insert('Bulleted list', wrap('bulletList', wrap('listItem'))),
+      insert('Numbered list', wrap('orderedList', wrap('listItem'))),
+      insert('Task list', wrap('taskList', wrap('taskItem'))),
+      insert('Quote', wrap('blockquote')),
+      ['Code block', () => set('codeBlock')],
+      insert('Divider', { type: 'horizontalRule' }),
+      insert('Table', { type: 'table', content: ['tableHeader', 'tableCell'].map((cell) => ({
+        type: 'tableRow', content: [wrap(cell), wrap(cell)],
+      })) }),
+      ['Image', () => fieldModal('Image URL', '/uploads/image.png', (input) => {
+        const src = safeUrl(input);
+        if (!src) return false;
+        menuInsert({ type: 'blockImage', attrs: { src } }, trigger);
+        return true;
+      })],
+      ['Include page', () => fieldModal('Include target', 'Page ID or ID#heading', (input) => {
+        if (!/^[1-9]\d*(?:#[\w.-]+)?$/u.test(input)) return false;
+        menuInsert({ type: 'includeTag', attrs: { target: `{{@${input}}}` } }, trigger);
+        return true;
+      })],
+      insert('Callout', wrap('callout')),
+      insert('Details', wrap('details')),
+      insert('Draw.io drawing', { type: 'drawing', attrs: { kind: 'drawio' } }),
+      insert('Excalidraw drawing', { type: 'drawing', attrs: { kind: 'excalidraw' } }),
+      insert('Mermaid diagram', { type: 'mermaid', attrs: { code: 'flowchart LR\n  A[Start] --> B[Finish]' } }),
+    ].filter(([label]) => label.toLowerCase().includes(query));
+  }
+
+  function showBlockActions() {
+    if (!blocks) return;
+    if (!commands.hidden) { dismiss(); return; }
+    const { selection } = blocks.state;
+    const $from = selection.$from;
+    const from = $from.depth ? $from.before(1) : selection.from;
+    const node = blocks.state.doc.nodeAt(from);
+    const remove = node ? [['Delete block', () => {
+      blocks.chain().focus().deleteRange({ from, to: from + node.nodeSize }).run();
+      dismiss();
+    }]] : [];
+    offer([...remove, ...slash()]);
+  }
+
+  function updateMenus() {
+    if (!blocks || dialog?.open) return;
+    const { empty } = blocks.state.selection;
+    format.hidden = empty || !blocks.state.selection.$from.parent.isTextblock;
+    for (const mark of labels) format.querySelector(`[data-mark="${mark}"]`)?.setAttribute('aria-pressed', String(blocks.isActive(mark)));
+    const trigger = getTrigger();
+    if (!trigger) { dismiss(); return; }
+    const signature = JSON.stringify(trigger);
+    if (signature === lastTrigger) return;
+    dismiss();
+    lastTrigger = signature;
+    if (trigger.value.startsWith('/')) {
+      offer(slash(trigger));
+      return;
+    }
+    const wiki = trigger.value.startsWith('[[');
+    const query = trigger.value.slice(wiki ? 2 : 1);
+    suggestionTimer = setTimeout(async () => {
+      const controller = new AbortController();
+      suggestions = controller;
+      try {
+        const result = await fetch(`${pickers}/${wiki ? 'wikilinks' : 'mentions'}?q=${encodeURIComponent(query)}`, {
+          signal: controller.signal, cache: 'no-store',
+        });
+        if (!result.ok) return;
+        const { items } = await result.json();
+        if (controller.signal.aborted || signal.aborted || lastTrigger !== signature) return;
+        offer(items.map((row) => [
+          wiki ? `${row.name} — ${row.book_name}` : row.name,
+          () => menuInsert(wiki ? { type: 'wikilink', attrs: { target: row.target } }
+            : { type: 'mention', attrs: { userId: row.id, label: row.name } }, trigger),
+        ]));
+      } catch {
+        // Suggestions are optional. Never interrupt editing on a failed lookup.
+      }
+    }, 140);
+  }
+
+  for (const mark of labels) {
+    const item = button(titleCase(mark), () => blocks?.chain().focus().toggleMark(mark).run());
+    item.dataset.mark = mark;
+    item.addEventListener('mousedown', (event) => event.preventDefault());
+    format.append(item);
+  }
+  const link = button('Link', () => fieldModal('Link URL', 'https://example.com', (input) => {
+    const href = safeUrl(input, true);
+    if (!href) return false;
+    blocks.chain().focus().setMark('link', { href }).run();
+    return true;
+  }));
+  link.addEventListener('mousedown', (event) => event.preventDefault());
+  format.append(link);
+
+  function renderEditor() {
+    dismiss();
+    format.hidden = true;
+    blocks?.destroy();
+    source?.destroy();
+    blocks = source = null;
+    editorPane.replaceChildren();
+    handle.hidden = mode !== 'blocks';
+    if (mode === 'blocks') {
+      blocks = new Editor({
+        element: editorPane,
+        extensions: schemaExtensions(async (code) => (await options.loadMermaid()).renderMermaid(code)),
+        content: state.doc.content?.length ? toEditor(state.doc) : wrap('doc'),
+        injectCSS: false,
+        editorProps: { attributes: { 'aria-label': 'Page body', spellcheck: 'true' } },
+        onUpdate() { changed(); updateMenus(); },
+        onSelectionUpdate: updateMenus,
+      });
+    } else {
+      // Scope CodeMirror's styles to the editor lifetime. A document-level
+      // style-mod tag would outlive the view and enter Livewire's HTML history.
+      const host = element('div');
+      host.dataset.oxMarkdown = '';
+      editorPane.append(host);
+      const root = host.attachShadow({ mode: 'open' });
+      source = new EditorView({
+        root,
+        parent: root,
+        state: EditorState.create({
+          doc: state.raw_markdown ?? '',
+          extensions: [
+            EditorView.cspNonce.of(nonce),
+            EditorView.theme({ '&': { minHeight: '16rem' }, '.cm-content': { fontFamily: 'var(--font-mono)' } }),
+            EditorView.contentAttributes.of({ 'aria-label': 'Markdown source' }),
+            markdown(), history(), drawSelection(), EditorView.lineWrapping,
+            keymap.of([...defaultKeymap, ...historyKeymap]),
+            EditorView.updateListener.of((update) => { if (update.docChanged) changed(); }),
+          ],
+        }),
+      });
+    }
+  }
+
+  region.addEventListener('keydown', (event) => {
+    if (dialog?.open) return;
+    if (event.key === 'Escape' && !commands.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    } else if (event.key === 'ArrowDown' && !commands.hidden && !commands.contains(event.target)) {
+      event.preventDefault();
+      commands.querySelector('button')?.focus();
+    } else if (event.key === 'Enter' && !commands.hidden && event.target.closest('.tiptap') && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      commands.querySelector('button')?.click();
+    }
+  }, { capture: true });
+  title.addEventListener('input', changed);
+  if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';
+  redrawAlerts();
+  setStatus(conflict ? 'Conflict' : state.has_private_draft ? 'Draft saved' : 'No private draft');
+  renderEditor();
+  if (blocks) blocks.commands.focus();
+  else source.focus();
+
+  function destroy() {
+    clearTimeout(timer);
+    dismiss();
+    dialog?.close();
+    blocks?.destroy();
+    source?.destroy();
+    host.replaceChildren();
+    topbar.replaceChildren();
+  }
+  signal.addEventListener('abort', destroy, { once: true });
+  return { dirty: () => busy || Boolean(flight) || version !== saved, publish: submit };
+}

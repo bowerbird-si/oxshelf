@@ -147,6 +147,31 @@ impl HoverPreview {
 }
 
 impl Repository {
+    /// Finds up to twenty published, hierarchy-visible pages for wikilink completion.
+    /// Each row contains (page ID, page name, page slug, book name, book slug).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let entries = repo.editor_wikilink_candidates(actor, "Guide").await?;
+    /// assert!(entries.len() <= 20);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn editor_wikilink_candidates(
+        &self,
+        actor: &UserContext,
+        search: &str,
+    ) -> DomainResult<Vec<(u64, String, String, String, String)>> {
+        actor.require_editor_grant()?;
+        let mut query = QueryBuilder::new("SELECT e.id,e.name,e.slug,b.name,b.slug");
+        self.graph_visible_from(&mut query, actor);
+        PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
+        query.push(" AND e.type='page' AND ");
+        self.kind().contains_text(&mut query, "e.name", search, true);
+        query.push(" ORDER BY e.name,e.id LIMIT 20");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
     pub(crate) fn graph_visible_from(&self, q: &mut QueryBuilder, viewer: &UserContext) {
         self.graph_from(q, viewer, false);
     }

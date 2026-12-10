@@ -25,3 +25,69 @@
   --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
+
+.ox-editor-topbar { display: flex; align-items: center; gap: .375rem; flex-wrap: wrap; }
+.ox-editor-topbar[hidden], #ox-editor-host[hidden], .ox-article [hidden] { display: none !important; }
+.ox-edit-status { font-size: .75rem; min-width: 5rem; color: var(--muted-foreground); }
+.ox-edit-alerts { display: grid; gap: .75rem; }
+.ox-edit-alerts:empty { display: none; }
+.ox-edit-alerts .alert { display: block; margin-block-end: 1rem; border-inline-start: .25rem solid #d97706; }
+.ox-edit-alerts .alert .btn { margin: .375rem .375rem 0 0; }
+.ox-edit-alerts ul, .ox-edit-dialog ul { list-style: disc; margin: .5rem 1.5rem; }
+.ox-edit-title.input { height: auto; margin-block: 0 1rem; font-size: clamp(1.5rem, 3vw, 2.5rem); font-weight: 650; }
+.ox-edit-content { position: relative; }
+.ox-edit-pane { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); }
+.ox-edit-pane .tiptap { min-height: 16rem; padding: 1rem; outline: none; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ox-edit-pane:focus-within { outline: 2px solid var(--ring); border-radius: var(--radius); }
+.ox-edit-pane .ProseMirror-selectednode { outline: 2px solid var(--ring); }
+.ox-edit-handle { position: absolute; inset-inline-start: -1.75rem; inset-block-start: .5rem; padding-inline: .25rem; }
+.ox-edit-format, .ox-edit-commands {
+  position: absolute; z-index: 5; padding: .375rem; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--popover); color: var(--popover-foreground); box-shadow: 0 6px 18px #0002;
+}
+.ox-edit-format { display: flex; flex-wrap: wrap; gap: .25rem; inset-block-start: -2.25rem; inset-inline-start: .5rem; }
+.ox-edit-format [aria-pressed=true] { background: var(--accent); }
+.ox-edit-commands {
+  display: grid; max-height: 15rem; overflow: auto; inset-block-start: .5rem; inset-inline-start: .5rem;
+  grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); max-width: calc(100% - 1rem); width: max-content;
+}
+.ox-edit-commands button { justify-content: flex-start; }
+.ox-edit-dialog > div { background: var(--background); color: var(--foreground); padding: 1.25rem; }
+.ox-edit-dialog h2 { font-weight: 650; font-size: 1.125rem; margin-block-end: .5rem; }
+.ox-edit-dialog-actions { display: flex; gap: .5rem; margin-block-start: .75rem; }
+.ox-edit-dialog form { display: flex; gap: .5rem; }
+.ox-edit-callout, .ox-edit-details, .ox-edit-drawing, .ox-edit-mermaid {
+  border: 1px solid var(--border); border-radius: var(--radius); padding: .75rem; margin-block: .75rem;
+}
+.ox-edit-callout { border-inline-start: .25rem solid var(--ring); }
+.ox-edit-callout:has(option[value="warning"]:checked) { border-inline-start-color: #d97706; }
+.ox-edit-callout:has(option[value="danger"]:checked) { border-inline-start-color: #dc2626; }
+.ox-edit-callout:has(option[value="success"]:checked) { border-inline-start-color: #16a34a; }
+.ox-edit-task { display: flex; gap: .75rem; align-items: baseline; }
+.ox-edit-token { border-radius: .25rem; padding-inline: .25em; background: var(--accent); }
+.ox-mermaid-measure {
+  position: fixed; inset-inline-start: -200vw; width: min(60rem, 100vw);
+  pointer-events: none; font-family: var(--font-sans); color: var(--foreground);
+}
+.ox-mermaid-font { font-family: var(--font-sans); }
+.ox-mermaid-output { overflow: auto; margin-block: 1rem; }
+.ox-mermaid-output > svg { max-width: 100%; height: auto; }
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg text { fill: currentColor; font-family: var(--font-sans); }
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .node :is(rect, polygon, circle, path),
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.actor, .cluster) > rect {
+  fill: var(--muted); stroke: var(--muted-foreground);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.flowchart-link, .messageLine0, .messageLine1) { fill: none; stroke: currentColor; }
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg marker path { fill: currentColor; }
+@media (max-width: 767px) {
+  .ox-edit-handle { position: static; margin-block-end: .375rem; }
+  .ox-editor-topbar .ox-edit-status { min-width: 0; }
+}
+
+/* Livewire v4.4.11 directive defaults, served externally for v2 CSP history. */
+[wire\:loading][wire\:loading], [wire\:loading\.delay][wire\:loading\.delay], [wire\:loading\.list-item][wire\:loading\.list-item], [wire\:loading\.inline-block][wire\:loading\.inline-block], [wire\:loading\.inline][wire\:loading\.inline], [wire\:loading\.block][wire\:loading\.block], [wire\:loading\.flex][wire\:loading\.flex], [wire\:loading\.table][wire\:loading\.table], [wire\:loading\.grid][wire\:loading\.grid], [wire\:loading\.inline-flex][wire\:loading\.inline-flex] {display: none;}
+[wire\:loading\.delay\.none][wire\:loading\.delay\.none], [wire\:loading\.delay\.shortest][wire\:loading\.delay\.shortest], [wire\:loading\.delay\.shorter][wire\:loading\.delay\.shorter], [wire\:loading\.delay\.short][wire\:loading\.delay\.short], [wire\:loading\.delay\.default][wire\:loading\.delay\.default], [wire\:loading\.delay\.long][wire\:loading\.delay\.long], [wire\:loading\.delay\.longer][wire\:loading\.delay\.longer], [wire\:loading\.delay\.longest][wire\:loading\.delay\.longest] {display: none;}
+[wire\:offline][wire\:offline] {display: none;}
+[wire\:dirty]:not(textarea):not(input):not(select) {display: none;}
+[x-cloak="x-cloak"],[x-cloak=""] {display: none !important;}
+[wire\:cloak="wire:cloak"],[wire\:cloak=""] {display: none !important;}dialog#livewire-error::backdrop {background-color: rgba(0, 0, 0, .6);}

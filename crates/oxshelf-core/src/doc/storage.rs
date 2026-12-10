@@ -271,6 +271,22 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub editor: String,
+    /// Raw Markdown from the same snapshot as the editor state, including active autosaves.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let source: &str = &state.raw_markdown;
+    /// # }
+    /// ```
+    pub raw_markdown: String,
+    /// Whether the active source is a canonical block document.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let blocks: bool = state.block_source;
+    /// # }
+    /// ```
+    pub block_source: bool,
 }
 
 /// Successful private autosave.
@@ -514,7 +530,7 @@ pub(crate) async fn invalidate_page_doc(
 }
 
 impl Repository {
-    async fn block_editor_on(
+    pub(super) async fn block_editor_on(
         &self,
         db: &mut DbConn,
         actor: &UserContext,
@@ -539,6 +555,40 @@ impl Repository {
             .ok_or(DomainError::NotFound)?;
         let page = self.page_on(db, page_id).await?;
         access.require(db, &page.entity, Permission::Update).await?;
+        Ok((actor, page))
+    }
+
+    pub(super) async fn checked_markdown_editor_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        id: u64,
+        revision: Option<u32>,
+        generation: u64,
+    ) -> DomainResult<(UserContext, Page)> {
+        let (actor, page) = self.block_editor_on(db, actor, id).await?;
+        let private = self.private_doc_on(db, &actor, &page).await?;
+        let actor_high_water = self.actor_draft_generation_on(db, id, actor.id()).await?;
+        if let Some(draft) = &private
+            && draft.is_stale(&page, self.latest_version_on(db, id).await?)
+        {
+            return Err(DomainError::StaleDraftConflict {
+                base_revision: draft.base_revision,
+                current_revision: page.revision_count,
+                draft_generation: draft.generation().max(actor_high_water),
+            });
+        }
+        let revision = revision.ok_or(DomainError::Invalid("expected revision count is required"))?;
+        check_revision_count(Some(revision), &page)?;
+        check_generation(
+            generation,
+            effective_generation(&page, private.as_ref(), 0, actor_high_water),
+        )?;
+        if page.draft || page.editor != "markdown" {
+            return Err(DomainError::Invalid(
+                "source mode requires a published Markdown page",
+            ));
+        }
         Ok((actor, page))
     }
 
@@ -907,7 +957,9 @@ impl Repository {
             )
         };
         let generation = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
-        let mut base = read_canonical(canonical, &page).map_or_else(
+        let canonical = read_canonical(canonical, &page);
+        let canonical_blocks = canonical.is_some();
+        let mut base = canonical.map_or_else(
             || legacy_projection(&page.html, &page.markdown),
             lossless_projection,
         );
@@ -931,6 +983,8 @@ impl Repository {
                         draft_generation: generation,
                     }),
                     editor: page.editor,
+                    raw_markdown: page.markdown,
+                    block_source: canonical_blocks,
                 })
             }
             Some(draft) => {
@@ -949,6 +1003,8 @@ impl Repository {
                     has_draft: true,
                     stale_draft: None,
                     editor: page.editor,
+                    raw_markdown: draft.markdown,
+                    block_source: draft.json.is_some(),
                 })
             }
             None => Ok(PageDocEditorState {
@@ -961,8 +1017,27 @@ impl Repository {
                 has_draft: false,
                 stale_draft: None,
                 editor: page.editor,
+                raw_markdown: page.markdown,
+                block_source: canonical_blocks,
             }),
         }
+    }
+
+    /// Checks whether a viewer-visible page's projection comes from canonical blocks.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let is_blocks = repo.has_canonical_page_doc(viewer, 7).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn has_canonical_page_doc(&self, viewer: &UserContext, id: u64) -> DomainResult<bool> {
+        let mut db = self.pool.begin_snapshot().await?;
+        self.require_graph_page_on(&mut db, viewer, id).await?;
+        let page = self.page_on(&mut db, id).await?;
+        let blocks = self.canonical_doc_on(&mut db, &page).await?.is_some();
+        db.commit().await?;
+        Ok(blocks)
     }
 
     /// Saves a private block autosave without rewriting a published page.

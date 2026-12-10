@@ -15,7 +15,7 @@
     @endif
     {!! custom_head_html !!}
 </head>
-<body>
+<body data-no-progress-bar>
     <aside class="sidebar" id="sidebar" data-side="left" aria-hidden="false">
         <nav aria-label="Wiki navigation">
             <header>
@@ -234,9 +234,11 @@
                         class="btn"
                         data-variant="outline"
                         data-size="sm"
-                        data-only="desktop"
                         data-ox-edit-href="1"
                     ><x-lucide-pencil />Edit<kbd class="kbd">E</kbd></a>
+                    @if(screen_kind == 'page')
+                        <div id="ox-editor-topbar" class="ox-editor-topbar" hidden wire:ignore></div>
+                    @endif
                 @elseif(new_url != '' || has_library_create)
                     <a
                         href="{{ new_url }}"
@@ -251,7 +253,7 @@
                 @endif
             </div>
             @if(is_page)
-                <div class="ox-progress" aria-hidden="true"></div>
+                <progress class="ox-progress" aria-hidden="true" max="1" value="0"></progress>
             @endif
         </header>
 
@@ -294,6 +296,9 @@
                     </header>
 
                     <div class="typeset ox-prose" id="prose">{!! page_body_html !!}</div>
+                    @if(edit_url != '')
+                        <div id="ox-editor-host" data-page-id="{{ screen.id }}" hidden wire:ignore></div>
+                    @endif
 
                     @if(screen.sub_pages.len() > 0 || screen.new_sub_page_url != '')
                         <section class="ox-section" aria-label="Sub-pages">
@@ -350,8 +355,7 @@
                 </article>
 
                 <aside class="ox-rail" aria-label="On this page">
-                    @if(screen.headings.len() > 0)
-                        <section>
+                        <section data-ox-editor-rail-toc @if(screen.headings.len() == 0) hidden @endif>
                             <h2>On this page</h2>
                             <ul class="ox-toc">
                                 @foreach(h in screen.headings)
@@ -359,7 +363,6 @@
                                 @endforeach
                             </ul>
                         </section>
-                    @endif
                     <section>
                         <h2>Backlinks<span class="ox-count">{{ screen.backlinks.len() }}</span></h2>
                         @if(screen.backlinks.len() == 0)

@@ -25,7 +25,7 @@ include = [
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "MIT AND Apache-2.0 AND BSD-2-Clause AND ISC AND OFL-1.1"
+license = "MIT AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND OFL-1.1"
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
@@ -34,6 +34,7 @@ authors.workspace = true
 asset-licences = [
     "LICENSES/Apache-2.0.txt",
     "LICENSES/BSD-2-Clause.txt",
+    "LICENSES/BSD-3-Clause.txt",
     "LICENSES/ISC.txt",
     "LICENSES/OFL-1.1.txt",
 ]

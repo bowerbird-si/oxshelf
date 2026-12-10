@@ -1,0 +1,347 @@
+// Mounted Wave 3 editor checks against an isolated live HTTP fixture.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { once } from 'node:events';
+
+const input = [];
+for await (const chunk of process.stdin) input.push(chunk);
+const fixture = JSON.parse(Buffer.concat(input));
+assert.ok(process.env.CHROMIUM);
+const userDataDir = mkdtempSync('/tmp/oxshelf-wave3-cdp-');
+const chrome = spawn(process.env.CHROMIUM, [
+  '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+  '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
+], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+function waitForWsEndpoint(proc) {
+  return new Promise((resolve, reject) => {
+    let stderr = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for Chromium CDP:\n${stderr}`)), 15000);
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    proc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chromium exited early (${code}):\n${stderr}`));
+    });
+  });
+}
+
+class CdpClient {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+    ws.addEventListener('close', () => {
+      for (const request of this.pending.values()) request.reject(new Error('Chromium CDP closed'));
+      this.pending.clear();
+    });
+    ws.addEventListener('message', (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.id) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(`CDP ${entry.method}: ${JSON.stringify(msg.error)}`));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      } else if (msg.method) {
+        const fns = this.listeners.get(msg.method) || [];
+        for (const fn of fns) fn(msg.params);
+      }
+    });
+  }
+
+  on(method, fn) {
+    const list = this.listeners.get(method) || [];
+    list.push(fn);
+    this.listeners.set(method, list);
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { method, resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`Page exception: ${JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result?.value;
+  }
+
+  async waitFor(expression, label, timeoutMs = 10000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const value = await this.eval(expression);
+      if (value) return value;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+}
+
+let gracefulClose = false;
+async function run() {
+  const debuggerUrl = new URL(await waitForWsEndpoint(chrome));
+  const targets = await (await fetch(`http://${debuggerUrl.host}/json/list`)).json();
+  const target = targets.find((item) => item.type === 'page');
+  assert.ok(target?.webSocketDebuggerUrl);
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await once(ws, 'open');
+  const cdp = new CdpClient(ws);
+  const errors = [];
+  const violations = [];
+  const diagnostics = new Set();
+  let phase = 'reading';
+  const failed = [];
+  const requests = [];
+  const responses = [];
+  const intentionalConflict = new Set();
+  await Promise.all(['Page', 'Runtime', 'Network', 'Log'].map((domain) => cdp.send(`${domain}.enable`)));
+  cdp.on('Runtime.consoleAPICalled', ({ type, args }) => {
+    const message = args.map((a) => a.value ?? a.description).join(' ');
+    if (type === 'error') errors.push(message);
+    if (message.startsWith('CSP debug')) diagnostics.add(phase + ': ' + message);
+  });
+  cdp.on('Runtime.exceptionThrown', ({ exceptionDetails }) => {
+    errors.push(exceptionDetails.exception?.description || exceptionDetails.text);
+  });
+  cdp.on('Page.javascriptDialogOpening', ({ type, message }) => {
+    errors.push(`Unexpected browser dialog (${type}): ${message}`);
+    void cdp.send('Page.handleJavaScriptDialog', { accept: false });
+  });
+  cdp.on('Log.entryAdded', ({ entry }) => {
+    if (entry.source === 'security') violations.push(entry.text);
+    if (entry.level === 'error' && !(entry.source === 'network' && intentionalConflict.has(entry.url)
+        && entry.text.includes('409'))) errors.push(entry.text);
+  });
+  cdp.on('Network.loadingFailed', (event) => {
+    if (!event.canceled) failed.push(event.errorText);
+  });
+  cdp.on('Network.requestWillBeSent', ({ request }) => requests.push({ ...request, at: Date.now() }));
+  cdp.on('Network.responseReceived', ({ type, response }) => {
+    if (response.status >= 400 && !(response.status === 409 && intentionalConflict.has(response.url))) {
+      failed.push(`${response.status} ${response.url}`);
+    }
+    responses.push({ type, ...response });
+  });
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `document.addEventListener('securitypolicyviolation', e => {
+      console.error('CSP violation', e.violatedDirective, e.blockedURI);
+      console.info('CSP debug', e.violatedDirective, e.sourceFile, e.lineNumber, e.columnNumber, e.target?.nodeName, e.target?.className, e.target?.getAttribute?.('style'));
+    });`,
+  });
+  await cdp.send('Network.setCookie', {
+    name: fixture.cookie, value: fixture.session, url: fixture.base, path: '/docs',
+  });
+
+  async function navigate(path, expression) {
+    await cdp.send('Page.navigate', { url: fixture.base + path });
+    await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + path)} && document.readyState === 'complete' && (${expression})`, path);
+  }
+
+  const editorAssets = () => requests.filter(({ url }) => /\/dist\/editor[^/]*\.js(?:\?|$)/u.test(url));
+  const status = (text) => `document.querySelector('.ox-edit-status')?.textContent === ${JSON.stringify(text)}`;
+  const visible = (selector) => `document.querySelector(${JSON.stringify(selector)})?.checkVisibility()`;
+  const click = async (selector) => assert.equal(await cdp.eval(`(() => {
+    const node = document.querySelector(${JSON.stringify(selector)});
+    if (!node) return false;
+    node.click();
+    return true;
+  })()`), true, selector);
+  const clickText = async (text) => assert.equal(await cdp.eval(`(() => {
+    const item = [...document.querySelectorAll('button')].find(node => node.textContent === ${JSON.stringify(text)} && node.checkVisibility());
+    if (!item) return false;
+    item.click();
+    return true;
+  })()`), true, text);
+
+  async function keys(key, code, modifiers = 0) {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, modifiers });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, modifiers });
+  }
+
+  async function replaceSelection(selector, text) {
+    assert.ok(await cdp.eval(`(() => {
+      const field = document.querySelector(${JSON.stringify(selector)});
+      if (!field) return false;
+      field.focus();
+      const range = document.createRange();
+      range.selectNodeContents(field);
+      const selection = document.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    })()`));
+    await cdp.send('Input.insertText', { text });
+  }
+
+  async function publishedForReader(path) {
+    const response = await fetch(fixture.base + path, { headers: { cookie: `${fixture.cookie}=${fixture.reader}` } });
+    assert.equal(response.status, 200);
+    return response.text();
+  }
+
+  await navigate(fixture.normal, "document.querySelector('#prose')?.textContent.includes('Reader body')");
+  assert.equal(editorAssets().length, 0);
+  assert.equal(requests.filter(({ url }) => url.includes('/dist/mermaid')).length, 0);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(violations, []);
+  assert.deepEqual(failed, []);
+  const policy = responses.find(({ type }) => type === 'Document')?.headers['content-security-policy'];
+  assert.match(policy, /'strict-dynamic'/u);
+  const style = policy.split(';').find((directive) => directive.trim().startsWith('style-src '));
+  assert.equal(style.includes("'unsafe-inline'"), !fixture.strict);
+  if (fixture.strict) assert.match(style, /style-src 'self' 'nonce-[^']+'/u);
+
+  phase = 'block editor';
+  await keys('e', 'KeyE');
+  await cdp.waitFor(visible('.tiptap'), 'E opens lazy editor');
+  assert.equal(editorAssets().length, 1);
+  assert.ok(editorAssets()[0].url.includes('/docs/dist/editor.js'));
+  await replaceSelection('.tiptap h2', 'Edited heading');
+  await replaceSelection('.tiptap p', 'Draft-only reader body');
+  const typed = Date.now();
+  await cdp.waitFor(status('Draft saved'), 'debounced autosave');
+  const autosave = requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'POST');
+  assert.equal(autosave.length, 1);
+  assert.ok(autosave[0].at - typed >= 1750, 'autosave must be debounced');
+  await clickText('Cancel');
+  await cdp.waitFor(visible('#prose'), 'Cancel restores the reader view');
+  assert.match(await cdp.eval("document.querySelector('#prose').textContent"), /Reader body/u);
+  assert.doesNotMatch(await publishedForReader(fixture.normal), /Draft-only reader body/u);
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelector('.tiptap')?.textContent.includes('Draft-only reader body')", 'private draft resumes');
+  await keys('Enter', 'Enter', 2);
+  await cdp.waitFor(visible('#prose'), 'Ctrl+Enter publishes');
+  assert.match(await cdp.eval("document.querySelector('#prose').textContent"), /Draft-only reader body/u);
+  assert.equal(await cdp.eval("document.querySelector('.ox-toc a')?.textContent"), 'Edited heading');
+  assert.match(await publishedForReader(fixture.normal), /Draft-only reader body/u);
+
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'editor reopens');
+  const rest = await fetch(`${fixture.base}/api/pages/${fixture.id}`, {
+    method: 'PUT',
+    headers: { authorization: fixture.authorization, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ html: '<p>Competing REST publish</p>' }),
+  });
+  assert.equal(rest.status, 200);
+  intentionalConflict.add(`${fixture.base}/ajax/pages/${fixture.id}/doc-draft`);
+  await replaceSelection('.tiptap p', 'Losing change');
+  await cdp.waitFor(status('Conflict'), 'competing REST writer conflict');
+  // The confirmation is expected only for this explicit recovery action.
+  let confirmed = false;
+  const previous = cdp.listeners.get('Page.javascriptDialogOpening');
+  cdp.listeners.set('Page.javascriptDialogOpening', [({ type }) => {
+    confirmed = type === 'confirm';
+    void cdp.send('Page.handleJavaScriptDialog', { accept: confirmed });
+  }]);
+  await clickText('Discard draft');
+  cdp.listeners.set('Page.javascriptDialogOpening', previous);
+  assert.ok(confirmed);
+  await cdp.waitFor("document.querySelector('.tiptap')?.textContent.includes('Competing REST publish')", 'discard refreshes edit state');
+  await clickText('Cancel');
+
+  phase = 'legacy dialogs';
+  for (const [path, name] of [[fixture.tiny, 'TinyMCE'], [fixture.lexical, 'Lexical']]) {
+    await navigate(path, "document.querySelector('#prose') !== null");
+    await click('a[data-ox-edit-href]');
+    await cdp.waitFor("document.querySelector('.ox-edit-alerts')?.textContent.includes('cannot be represented')", `${name} warning`);
+    await clickText('Publish');
+    await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", `${name} confirmation`);
+    await clickText('Go back');
+    await cdp.waitFor("!document.querySelector('.ox-edit-dialog')", `${name} confirmation closed`);
+    await clickText('Cancel');
+  }
+
+  const markdownRoot = "document.querySelector('[data-ox-markdown]')?.shadowRoot";
+  const markdownContent = `${markdownRoot}?.querySelector('.cm-content')`;
+  const markdownVisible = `${markdownContent}?.checkVisibility()`;
+  phase = 'markdown';
+  await navigate(fixture.markdown, "document.querySelector('#prose') !== null");
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'CodeMirror source mode');
+  if (fixture.strict) assert.ok(await cdp.eval(`(() => {
+    const root = ${markdownRoot};
+    const styles = [...root.querySelectorAll('style')];
+    return root.adoptedStyleSheets.length > 0 || (styles.length > 0 && styles.every(style => !!style.nonce));
+  })()`));
+  await clickText('Switch to Blocks');
+  await cdp.waitFor(visible('.tiptap'), 'Markdown block projection');
+  await clickText('Publish');
+  await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", 'Markdown lossy conversion confirmation');
+  await clickText('Go back');
+  await clickText('Switch to Markdown');
+  await cdp.waitFor(markdownVisible, 'CodeMirror source mode restored');
+  await cdp.eval(`${markdownContent}.focus()`);
+  await keys('a', 'KeyA', 2);
+  await cdp.send('Input.insertText', { text: '# Source edit\n\nMarkdown **body**' });
+  await cdp.waitFor(status('Draft saved'), 'Markdown autosave');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'Markdown publish');
+  assert.equal(await cdp.eval("document.querySelector('#prose strong')?.textContent"), 'body');
+
+  phase = 'diagram';
+  await navigate(fixture.diagram, "document.querySelector('#prose .ox-mermaid-output svg') !== null");
+  assert.equal(await cdp.eval(`performance.getEntriesByType('resource').filter(
+    entry => /\\/dist\\/editor[^/]*\\.js(?:\\?|$)/u.test(entry.name)).length`), 0);
+
+  assert.ok(await cdp.eval(`(() => {
+    const output = document.querySelector('#prose .ox-mermaid-output');
+    return output.textContent.includes('Finish')
+      && !output.querySelector('script,style,foreignObject,image,img,a')
+      && ![...output.querySelectorAll('*')].some(node => [...node.attributes].some(
+        attr => attr.name.startsWith('on') || /javascript:|data:/i.test(attr.value)));
+  })()`));
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelector('.ox-edit-mermaid .ox-mermaid-output svg') !== null", 'Mermaid editor preview');
+  await cdp.eval(`window.wave3Navigations = 0;
+    document.addEventListener('livewire:navigated', () => window.wave3Navigations++);`);
+  phase = 'wire navigation';
+  await click('a[wire\\:navigate][href$="/books/editor-manual"]');
+  await cdp.waitFor("window.wave3Navigations === 1 && !document.querySelector('#ox-editor-host') && location.pathname.endsWith('/books/editor-manual')", 'Livewire navigation tears down');
+  await cdp.send('Page.getNavigationHistory').then(({ currentIndex, entries }) =>
+    cdp.send('Page.navigateToHistoryEntry', { entryId: entries[currentIndex - 1].id }));
+  await cdp.waitFor(`window.wave3Navigations === 2 && ${visible('#prose')}`, 'reader view restored after Livewire back');
+  assert.equal(await cdp.eval("document.querySelectorAll('.tiptap, .cm-editor, .ox-edit-dialog').length"), 0);
+  const before = requests.filter(({ url }) => url.endsWith('/doc')).length;
+  await keys('e', 'KeyE');
+  await cdp.waitFor(visible('.tiptap'), 'E works once after returning');
+  assert.equal(requests.filter(({ url }) => url.endsWith('/doc')).length, before + 1);
+  await clickText('Cancel');
+  assert.equal(violations.length, 0, [...diagnostics].join('\n'));
+  assert.deepEqual(errors, [], 'browser console errors');
+  assert.deepEqual(failed, [], 'failed requests (except the expected HTTP 409)');
+  gracefulClose = true;
+  await cdp.send('Browser.close').catch(() => {});
+  ws.close();
+  console.log(`Wave 3 Chromium ${fixture.strict ? 'nonce-only styles' : 'default CSP'}: 7 scenarios passed, 0 CSP/console errors, 0 unexpected failed requests.`);
+}
+
+try {
+  await run();
+} finally {
+  if (!gracefulClose) chrome.kill();
+  if (chrome.exitCode === null && chrome.signalCode === null) await once(chrome, 'exit');
+  await rm(userDataDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+}

@@ -315,7 +315,7 @@ async fn page_view_data(req: &WebRequest<'_>, page: &Page, html: String) -> Resu
     Ok(view)
 }
 
-async fn rendered_page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
+pub(super) async fn rendered_page_data(req: &WebRequest<'_>, page: &Page) -> Result<Value> {
     let mut data = page_data(req, page).await?;
     if page.html.contains("{{@") {
         data["html"] = json!(
@@ -2411,7 +2411,7 @@ async fn v2_book_parent_shelf(req: &WebRequest<'_>, book_id: u64) -> Result<Opti
     }))
 }
 
-fn v2_relative_time(row: &Entity, now: &jiff::ZonedDateTime, locale: &str) -> String {
+pub(super) fn v2_relative_time(row: &Entity, now: &jiff::ZonedDateTime, locale: &str) -> String {
     row.updated_at
         .or(row.created_at)
         .and_then(|time| relative_activity_time(time, now, locale))
@@ -2918,27 +2918,6 @@ async fn render_v2_page(
         "navigable": true,
     }));
 
-    let headings: Vec<Value> = data["page_nav"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|h| {
-                    let link = h.get("link").and_then(Value::as_str)?;
-                    let id = link.strip_prefix('#').unwrap_or(link);
-                    let text = h.get("text").and_then(Value::as_str)?.trim();
-                    if id.is_empty() || text.is_empty() {
-                        return None;
-                    }
-                    Some(json!({
-                        "id": id,
-                        "text": text,
-                        "level": h.get("level").and_then(Value::as_u64).unwrap_or(1),
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut backlinks = Vec::new();
     for (src, book_slug) in ReferenceStore::new(repo).incoming(actor, page.entity.key).await? {
         let bslug = book_slug.unwrap_or_default();
@@ -2988,7 +2967,7 @@ async fn render_v2_page(
                 .location(&format!("{base}/create-page?parent_page={}", page.entity.key.id));
         }
     }
-    let html = graph::page_prose(req, page, data["html"].as_str().unwrap_or_default()).await?;
+    let (html, headings) = v2_prose(req, page, &data).await?;
 
     let attachments: Vec<Value> = AttachmentService::new(repo, &req.app.media_storage)
         .list(actor, page.entity.key.id)
@@ -3140,4 +3119,58 @@ async fn render_v2_recently_updated(
         })),
     };
     super::wire::v2::render_v2(req, "/pages/recently-updated", shell).await
+}
+
+pub(super) async fn v2_prose(
+    req: &WebRequest<'_>,
+    page: &Page,
+    data: &Value,
+) -> Result<(String, Vec<Value>)> {
+    let html = graph::page_prose(req, page, data["html"].as_str().unwrap_or_default()).await?;
+    let doc = dom_query::Document::fragment(html.as_str());
+    let mut ids = doc
+        .select("[id]")
+        .nodes()
+        .iter()
+        .filter_map(|node| node.attr("id").map(|id| id.to_string()))
+        .collect::<std::collections::HashSet<_>>();
+    let mut index = 0;
+    for node in doc.select("h1,h2,h3,h4,h5,h6").nodes() {
+        if node.attr("id").is_some_and(|id| !id.is_empty()) {
+            continue;
+        }
+        let id = loop {
+            index += 1;
+            let id = format!("ox-heading-{index}");
+            if ids.insert(id.clone()) {
+                break id;
+            }
+        };
+        node.set_attr("id", &id);
+    }
+    let html = doc.html_root().inner_html().to_string();
+    let rows = serde_json::to_value(page_headings(&html)).map_err(|_| Failure::Internal)?;
+    Ok((html, v2_headings(&rows)))
+}
+
+fn v2_headings(rows: &Value) -> Vec<Value> {
+    rows.as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|h| {
+                    let link = h.get("link").and_then(Value::as_str)?;
+                    let id = link.strip_prefix('#').unwrap_or(link);
+                    let text = h.get("text").and_then(Value::as_str)?.trim();
+                    if id.is_empty() || text.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "id": id,
+                        "text": text,
+                        "level": h.get("level").and_then(Value::as_u64).unwrap_or(1),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

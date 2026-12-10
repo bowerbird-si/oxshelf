@@ -3,6 +3,7 @@ mod api;
 mod api_docs;
 mod api_tokens_web;
 mod auth;
+mod block_editor;
 mod graph;
 mod input;
 mod ldap;
@@ -608,6 +609,7 @@ struct WebRequest<'a> {
     // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
     wire_body: Option<Bytes>,
+    editor_body: Option<Bytes>,
     files: Vec<UploadedFile>,
     _upload_permit: Option<UploadPermit>,
     headers: &'a HeaderMap,
@@ -1235,6 +1237,9 @@ async fn dynamic(
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     let mut wire_body = None;
+    let mut editor_body = None;
+    let segments: Vec<_> = path.trim_matches('/').split('/').collect();
+    let editor_methods = block_editor::allowed(&segments);
     let parsed = if is_wire && parts.method == Method::POST {
         // Keep the original Livewire envelope so Oxwire can enforce its own
         // decoding limits and snapshot verification after global CSRF.
@@ -1245,6 +1250,26 @@ async fn dynamic(
         .await
         {
             Ok(Ok(bytes)) => wire_body = Some(bytes),
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        }
+        ParsedBody::default()
+    } else if changing && editor_methods.is_some() {
+        if !parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+            })
+        {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+        match tokio::time::timeout(Duration::from_secs(30), axum::body::to_bytes(body, 2_621_440)).await {
+            Ok(Ok(bytes)) => editor_body = Some(bytes),
             Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         }
@@ -1273,8 +1298,9 @@ async fn dynamic(
     }
     let method = parsed.effective_method(parts.method);
     // Match route methods before session and CSRF middleware, including form overrides.
-    let segments: Vec<_> = path.trim_matches('/').split('/').collect();
-    let allow = if matches!(segments.as_slice(), ["oauth", "approve", _])
+    let allow = if let Some(allowed) = editor_methods {
+        (!allowed.split(", ").any(|name| name == method.as_str())).then_some(allowed)
+    } else if matches!(segments.as_slice(), ["oauth", "approve", _])
         && !matches!(method, Method::GET | Method::HEAD | Method::POST)
     {
         Some("GET, HEAD, POST")
@@ -1400,6 +1426,7 @@ async fn dynamic(
         form: parsed.form,
         json_body: parsed.json_body,
         wire_body,
+        editor_body,
         files: parsed.files,
         _upload_permit: parsed.upload_permit,
         headers: &parts.headers,
@@ -1545,6 +1572,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         return m2::dispatch(req, segments)
             .await
             .unwrap_or_else(|| Err(missing()));
+    }
+    if block_editor::allowed(segments).is_some() {
+        return block_editor::dispatch(req, segments).await;
     }
     if req.actor.is_none() {
         if ajax {

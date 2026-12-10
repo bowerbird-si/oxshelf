@@ -247,6 +247,16 @@ impl UserContext {
         self.grants.contains(name)
     }
 
+    pub(crate) fn require_editor_grant(&self) -> DomainResult<()> {
+        if !self.is_guest()
+            && (self.is_admin() || self.has(Permission::PageUpdateAll) || self.has(Permission::PageUpdateOwn))
+        {
+            Ok(())
+        } else {
+            Err(DomainError::Forbidden)
+        }
+    }
+
     pub(crate) fn require(&self, permission: Permission) -> DomainResult<()> {
         if self.has(permission) {
             Ok(())

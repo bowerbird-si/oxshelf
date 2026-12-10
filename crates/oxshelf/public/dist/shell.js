@@ -6,6 +6,8 @@
   if (window.__oxShelfShellReady) return;
   window.__oxShelfShellReady = true;
 
+  const PAGE_NONCE = document.currentScript?.nonce || '';
+  const SHELL_URL = document.currentScript?.src;
   const root = document.documentElement;
   const UI_STORAGE_KEY = 'oxshelf:ui:v1';
   const PHONE_QUERY = '(max-width: 767.98px)';
@@ -419,7 +421,7 @@
       const max = root.scrollHeight - window.innerHeight;
       const progress = $('.ox-progress');
       if (progress) {
-        progress.style.setProperty('--p', max > 0 ? String(Math.min(1, window.scrollY / max)) : '0');
+        progress.value = max > 0 ? Math.min(1, window.scrollY / max) : 0;
       }
       if (!heads.length) return;
       let current = heads[0];
@@ -449,7 +451,7 @@
     const prose = document.getElementById('prose');
     if (!prose) return;
     $$('pre', prose).forEach((pre) => {
-      if (pre.closest('.code-block')) return;
+      if (pre.closest('.code-block, .ox-mermaid')) return;
       const code = pre.querySelector('code');
       if (!code) return;
       let btn = pre.querySelector(':scope > button.ox-code-copy');
@@ -588,13 +590,155 @@
     });
   }
 
+  let inlineEditor;
+  function loadMermaid() {
+    return import(new URL('./mermaid.js', SHELL_URL));
+  }
+
+  function enhanceMermaid() {
+    const diagrams = $$('#prose pre.ox-mermaid:not([data-ox-diagram])');
+    for (const diagram of diagrams) {
+      // Retain the source as a readable fallback.
+      const code = diagram.querySelector('code')?.textContent ?? diagram.textContent;
+      diagram.dataset.oxDiagram = 'pending';
+      loadMermaid().then(({ renderMermaid }) => renderMermaid(code)).then((svg) => {
+        if (!diagram.isConnected) return;
+        const output = document.createElement('div');
+        output.className = 'ox-mermaid-output';
+        output.append(svg);
+        diagram.after(output);
+        diagram.hidden = true;
+        diagram.dataset.oxDiagram = 'rendered';
+      }).catch(() => { diagram.dataset.oxDiagram = 'failed'; });
+    }
+  }
+
+  function stopInlineEditor(force = false) {
+    const active = inlineEditor;
+    if (!active) return true;
+    if (!force && active.editor?.dirty() && !window.confirm('Leave without saving your latest changes?')) return false;
+    inlineEditor = null;
+    active.controller.abort();
+    active.host.hidden = true;
+    active.topbar.hidden = true;
+    active.link.hidden = false;
+    active.link.removeAttribute('aria-busy');
+    active.prose.hidden = false;
+    active.title.hidden = false;
+    document.querySelector('.ox-article')?.removeAttribute('data-ox-editing');
+    if (!force) active.link.focus();
+    return true;
+  }
+
+  function updatePublishedPage(result) {
+    const active = inlineEditor;
+    if (!active) return;
+    // This field is the server-rendered, purified viewer HTML. All other
+    // API fields, including heading text, enter the DOM as plain text.
+    const parsed = new DOMParser().parseFromString(result.html, 'text/html');
+    active.prose.replaceChildren(...parsed.body.childNodes);
+    const previousTitle = active.title.textContent;
+    active.title.textContent = result.name;
+    const updated = $('#meta-edited');
+    if (updated) updated.textContent = `Updated ${result.updated_relative}`;
+    const crumb = $('#crumb-title');
+    if (crumb) crumb.textContent = result.name;
+    for (const container of $$('[data-ox-editor-rail-toc], #toc-tabs-panel-1')) {
+      const list = document.createElement('ul');
+      list.className = 'ox-toc';
+      for (const heading of result.headings) {
+        const item = document.createElement('li');
+        const link = document.createElement('a');
+        link.setAttribute('href', `#${heading.id}`);
+        link.textContent = heading.text;
+        item.append(link);
+        list.append(item);
+      }
+      container.querySelector('.ox-toc, .ox-muted')?.remove();
+      container.append(list);
+      if (container.hasAttribute('data-ox-editor-rail-toc')) container.hidden = !list.children.length;
+    }
+    const canonical = new URL(result.page_url, location.href);
+    if (canonical.origin === location.origin && canonical.pathname !== location.pathname) {
+      history.replaceState(history.state, '', canonical);
+      active.link.href = `${canonical.pathname}/edit`;
+    }
+    document.title = document.title.startsWith(previousTitle)
+      ? result.name + document.title.slice(previousTitle.length) : result.name;
+    stopInlineEditor(true);
+    active.link.focus();
+    bindScrollSpy();
+    enhanceCodeBlocks();
+    enhanceMermaid();
+  }
+
+  async function beginInlineEditor(link) {
+    const host = $('#ox-editor-host');
+    const topbar = $('#ox-editor-topbar');
+    const title = $('#title');
+    const prose = $('#prose');
+    if (!host || !topbar || !SHELL_URL || !title || !prose || !/^\d+$/.test(host.dataset.pageId)) {
+      location.assign(link.href);
+      return;
+    }
+    if (inlineEditor) return;
+    const active = { controller: new AbortController(), link, host, topbar, title, prose };
+    inlineEditor = active;
+    link.setAttribute('aria-busy', 'true');
+    try {
+      const { mountEditor } = await import(new URL('./editor.js', SHELL_URL));
+      if (active.controller.signal.aborted) return;
+      topbar.textContent = 'Loading editor…';
+      host.hidden = topbar.hidden = false;
+      link.hidden = title.hidden = prose.hidden = true;
+      document.querySelector('.ox-article')?.setAttribute('data-ox-editing', '');
+      active.editor = await mountEditor({
+        host, topbar, nonce: PAGE_NONCE, signal: active.controller.signal, legacyUrl: link.href,
+        csrf: $('meta[name="csrf-token"]')?.content ?? '',
+        endpoint: new URL(`../ajax/pages/${host.dataset.pageId}/doc`, SHELL_URL).href,
+        pickers: new URL('../ajax/editor', SHELL_URL).href,
+        loadMermaid, onFinish: stopInlineEditor, onPublish: updatePublishedPage,
+      });
+    } catch (error) {
+      if (active.controller.signal.aborted) return;
+      stopInlineEditor(true);
+      toast('Could not open inline editor', error.message || 'Use Shift-click to open the legacy editor.', 'error');
+      link.focus();
+    }
+  }
+
+  window.addEventListener('beforeunload', (event) => {
+    if (!inlineEditor?.editor?.dirty()) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+  document.addEventListener('livewire:navigate', (event) => {
+    if (inlineEditor?.editor?.dirty() && !window.confirm('Leave without saving your latest changes?')) {
+      event.preventDefault();
+    }
+  });
+  document.addEventListener('livewire:navigating', () => stopInlineEditor(true));
+
+  function removeUnusedNavigationStyle() {
+    // Oxwire eagerly installs NProgress CSS even when disabled by the shell.
+    // Leaving it in the document would put a nonced style in history snapshots.
+    if (!document.body?.hasAttribute('data-no-progress-bar')) return;
+    for (const style of $$('head > style')) {
+      if (style.hasAttribute('data-livewire-style')
+          || (style.textContent.startsWith('/* Make clicks pass-through */')
+            && style.textContent.includes('#nprogress .bar'))) style.remove();
+    }
+  }
+
   function bootPage() {
+    removeUnusedNavigationStyle();
     libraryCursorIndex = -1;
     const prefs = readUiPrefs();
     setWide(Boolean(prefs.wide));
     restoreSidebarUi();
     bindScrollSpy();
     enhanceCodeBlocks();
+    enhanceMermaid();
     bindDialogFocusRestore();
     bindLibraryHeaderSync();
     showServerFlash();
@@ -637,7 +781,7 @@
     edit: () => {
       const editLink = document.querySelector('a[data-ox-edit-href]');
       if (editLink instanceof HTMLAnchorElement) {
-        window.location.assign(editLink.href);
+        void beginInlineEditor(editLink);
       }
     },
     new: () => {
@@ -651,6 +795,13 @@
   document.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+
+    const edit = target.closest('a[data-ox-edit-href]');
+    if (edit && $('#ox-editor-host') && event.button === 0 && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+      event.preventDefault();
+      void beginInlineEditor(edit);
+      return;
+    }
 
     const tocLink = target.closest('#toc-panel .ox-toc a, #toc-panel .ox-backlinks a');
     if (tocLink) {
@@ -696,6 +847,19 @@
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
+    if (inlineEditor && !document.querySelector('.ox-edit-dialog[open]')) {
+      if (key === 'escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        stopInlineEditor();
+        return;
+      }
+      if (mod && key === 'enter' && inlineEditor.editor) {
+        event.preventDefault();
+        void inlineEditor.editor.publish();
+        return;
+      }
+    }
+
     if (mod && key === 'k') {
       event.preventDefault();
       openPalette();
@@ -703,7 +867,8 @@
     }
 
     if (mod || event.altKey) return;
-    const target = event.target instanceof Element ? event.target : null;
+    const origin = event.composedPath()[0];
+    const target = origin instanceof Element ? origin : null;
     if (target && target.closest('input, textarea, select, [contenteditable="true"], dialog[open]')) {
       return;
     }
@@ -805,6 +970,8 @@
   });
 
   document.addEventListener('livewire:navigate', (event) => {
+    if (event.defaultPrevented) return;
+    removeUnusedNavigationStyle();
     saveSidebarUi();
     activeNavigateSeq += 1;
     if (!event.detail?.cached && event.detail?.url?.href) {

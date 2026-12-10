@@ -235,7 +235,12 @@ pub(super) async fn page_prose(
     page: &oxshelf_core::models::Page,
     html: &str,
 ) -> Result<String> {
-    let markdown = !page.markdown.is_empty();
+    let markdown = !page.markdown.is_empty()
+        && !req
+            .app
+            .repo
+            .has_canonical_page_doc(req.actor()?, page.entity.key.id)
+            .await?;
     let source = if markdown { &page.markdown } else { &page.html };
     let spans = wikilink_spans(source, markdown);
     let prefix = format!("oxwikilink{}z", token().to_ascii_lowercase());

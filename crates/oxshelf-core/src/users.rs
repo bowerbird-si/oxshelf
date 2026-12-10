@@ -1271,6 +1271,28 @@ impl Repository {
         {
             return Err(DomainError::Forbidden);
         }
+        self.picker_candidates(search).await
+    }
+
+    /// Lists mention candidates for a member with an editor grant.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let matches = repo.editor_mention_candidates(actor, "Jane").await?;
+    /// assert!(matches.len() <= 20);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn editor_mention_candidates(
+        &self,
+        actor: &UserContext,
+        search: &str,
+    ) -> DomainResult<Vec<User>> {
+        actor.require_editor_grant()?;
+        self.picker_candidates(search).await
+    }
+
+    async fn picker_candidates(&self, search: &str) -> DomainResult<Vec<User>> {
         let users = self.table("users");
         let mut query = QueryBuilder::new(format!("SELECT {USER_COLUMNS} FROM {users} WHERE "));
         self.kind().contains_text(&mut query, "name", search, true);

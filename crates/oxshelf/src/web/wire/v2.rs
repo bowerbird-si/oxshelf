@@ -5,6 +5,7 @@ use crate::web::{
     Body, Failure, HeaderValue, Method, Response, Result, SHELL_POLICY_HEADER, StatusCode, WebApp,
     WebRequest, json,
 };
+use axum::http::header;
 use oxshelf_core::{
     auth::UserContext,
     entities::{EntityMeta, ListingSort},
@@ -335,7 +336,29 @@ pub(in crate::web) async fn render_v2(
             if let Ok(value) = HeaderValue::from_str(&policy) {
                 response.headers_mut().insert(SHELL_POLICY_HEADER, value);
             }
-            Ok(response)
+            if !req.headers.contains_key("x-livewire-navigate") {
+                return Ok(response);
+            }
+            // The v2 stylesheet contains the wire directive defaults. Livewire
+            // serializes the DOM during history navigation, stripping nonce
+            // attributes in the process. Do not feed its parser an inline
+            // copy of the framework's stylesheet.
+            let (mut parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, oxwire::OxwireConfig::default().max_output_bytes)
+                .await
+                .map_err(|_| Failure::Internal)?;
+            let mut html = String::from_utf8(bytes.to_vec()).map_err(|_| Failure::Internal)?;
+            let style = format!(
+                "<!-- Livewire Styles --><style nonce=\"{}\" data-livewire-style>",
+                req.ctx.csp_nonce
+            );
+            if let Some(start) = html.find(&style)
+                && let Some(end) = html[start + style.len()..].find("</style>")
+            {
+                html.replace_range(start..start + style.len() + end + "</style>".len(), "");
+            }
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Ok(Response::from_parts(parts, Body::from(html)))
         }
         status => Err(Failure::Status(status)),
     }

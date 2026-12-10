@@ -1,0 +1,631 @@
+//! Live editor HTTP and Chromium integration coverage, mounted at /docs.
+
+use oxshelf::{Services, WebApp};
+use oxshelf_cache::{FileSessions, SessionStore};
+use oxshelf_core::{
+    api_tokens::ApiTokenRepo,
+    auth::UserContext,
+    config::OxShelfConfig,
+    db::{DbKind, DbPool, Sql},
+    doc::PageDocPublishInput,
+    entities::ContainerInput,
+    models::{Entity, EntityKey, Page},
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
+    references::ReferenceUpdater,
+    repository::Repository,
+    revisions::PageInput,
+    roles::RoleInput,
+    schema::{self, TablePrefix},
+    search::SearchIndex,
+    users::UserInput,
+};
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc, time::Duration};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const CSRF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SESSION: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+struct Wiki {
+    repo: Repository,
+    admin: UserContext,
+    book: Entity,
+    base: String,
+    cookie: String,
+    sessions: FileSessions,
+    client: Client,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    _tmp: tempfile::TempDir,
+}
+
+impl Drop for Wiki {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Wiki {
+    async fn new(strict: bool) -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let pool = DbPool::connect(
+            DbKind::Sqlite,
+            &format!("sqlite://{}/wave3.db?mode=rwc", tmp.path().display()),
+            4,
+        )
+        .await?;
+        let prefix = TablePrefix::new("wave3_")?;
+        schema::migrate_db(&pool, &prefix).await?;
+        let users = prefix.quoted_table(DbKind::Sqlite, "users");
+        pool.acquire()
+            .await?
+            .execute(
+                Sql::new(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {users} SET password=? WHERE id=1"
+                )))
+                .bind(bcrypt::hash("fixture-only password", 4)?.as_str()),
+            )
+            .await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}/docs", listener.local_addr()?);
+        let mut options = vec![
+            ("APP_ENV", "testing"),
+            ("APP_URL", &base),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+            ("BCRYPT_ROUNDS", "4"),
+        ];
+        if strict {
+            options.push(("ALLOWED_STYLE_SOURCES", ""));
+        }
+        let config = OxShelfConfig::from_pairs(options)?;
+        let root = Path::new(ROOT);
+        let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
+        let sessions_path = tmp.path().join("sessions");
+        let sessions = FileSessions::new(&sessions_path, Duration::from_secs(3600));
+        services.sessions = Box::new(FileSessions::new(&sessions_path, Duration::from_secs(3600)));
+        let repo = Repository::new(pool, prefix)
+            .with_auth_options(&config)
+            .with_domain_hook(SearchIndex)
+            .with_domain_hook(ReferenceUpdater::from_config(&config));
+        let admin = repo.user_context(1).await?;
+        let book = repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Editor Manual",
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        let cookie = config.session_cookie_name().to_owned();
+        let app = Arc::new(WebApp::new(config, repo.clone(), services, root)?);
+        let server = tokio::spawn(axum::serve(listener, app.manual_queue_router()).into_future());
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let wiki = Self {
+            repo,
+            admin,
+            book,
+            base,
+            cookie,
+            sessions,
+            client,
+            server,
+            _tmp: tmp,
+        };
+        wiki.sign_in(1, SESSION).await?;
+        Ok(wiki)
+    }
+
+    async fn sign_in(&self, user: u32, session: &str) -> Result {
+        let actor = self
+            .repo
+            .session_user(user)
+            .await?
+            .ok_or("missing fixture user")?;
+        self.sessions.write(
+            session,
+            &serde_json::to_vec(&json!({
+                "csrf": CSRF, "user_id":user, "fingerprint":actor.session_fingerprint(CSRF.as_bytes()),
+                "flash":{}, "old":{}, "errors":{}
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    async fn account(&self, edit: bool) -> Result<(u32, u32)> {
+        let mut permissions = vec![
+            Permission::BookViewAll,
+            Permission::ChapterViewAll,
+            Permission::PageViewAll,
+        ];
+        if edit {
+            permissions.extend([Permission::PageUpdateAll, Permission::AccessApi]);
+        }
+        let label = if edit { "Editor" } else { "Reader" };
+        let role = self
+            .repo
+            .create_role(
+                &self.admin,
+                &RoleInput {
+                    name: label,
+                    permissions: &permissions,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = self
+            .repo
+            .create_user(
+                &self.admin,
+                &UserInput {
+                    name: "Jane Van Placeholder",
+                    email: &format!("{label}@example.test"),
+                    password: Some("fixture-only password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        Ok((user.id, role.id))
+    }
+
+    async fn hide(&self, key: EntityKey, role_id: u32) -> Result {
+        PermissionsUpdater::new(&self.repo)
+            .update_entity_permissions(
+                &self.admin,
+                key,
+                &[EntityPermissionRule {
+                    role_id,
+                    view: false,
+                    create: false,
+                    update: false,
+                    delete: false,
+                }],
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn page(&self, name: &str, editor: &str, html: &str, markdown: Option<&str>) -> Result<Page> {
+        Ok(self
+            .repo
+            .create_page(
+                &self.admin,
+                self.book.key.id,
+                None,
+                &PageInput {
+                    name: Some(name),
+                    editor: Some(editor),
+                    html: Some(html),
+                    markdown,
+                    ..Default::default()
+                },
+            )
+            .await?)
+    }
+
+    fn path(&self, page: &Page) -> String {
+        format!("/books/{}/page/{}", self.book.slug, page.entity.slug)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        session: Option<&str>,
+        csrf: bool,
+    ) -> Result<reqwest::Response> {
+        let mut req = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(session) = session {
+            req = req.header("cookie", format!("{}={session}", self.cookie));
+        }
+        if csrf {
+            req = req.header("x-csrf-token", CSRF);
+        }
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        Ok(req.send().await?)
+    }
+
+    async fn editor(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        status: StatusCode,
+    ) -> Result<Value> {
+        let res = self.request(method, path, body, Some(SESSION), true).await?;
+        assert!(res.headers()["cache-control"].to_str()?.contains("no-store"));
+        let actual = res.status();
+        let body = res.text().await?;
+        assert_eq!(actual, status, "{path}: {body}");
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    async fn token(&self) -> Result<String> {
+        let token = ApiTokenRepo::new(&self.repo)
+            .create(&self.admin, self.admin.id(), "Editor test", None)
+            .await?;
+        Ok(format!("Token {}:{}", token.token.token_id, token.secret))
+    }
+
+    async fn rest_write(&self, id: u64) -> Result {
+        let (writer, _) = self.account(true).await?;
+        let token = ApiTokenRepo::new(&self.repo)
+            .create(&self.admin, writer, "Competing writer", None)
+            .await?;
+        let auth = format!("Token {}:{}", token.token.token_id, token.secret);
+        let response = self
+            .client
+            .put(format!("{}/api/pages/{id}", self.base))
+            .header("authorization", auth)
+            .json(&json!({"html":"<p>Competing REST update</p>"}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{}", response.text().await?);
+        Ok(())
+    }
+}
+
+fn route(page: &Page) -> String {
+    format!("/ajax/pages/{}/doc", page.entity.key.id)
+}
+
+fn document(body: &str) -> Value {
+    json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":body}]}]})
+}
+
+fn edit(state: &Value, content: Value) -> Value {
+    json!({
+        "name": state["name"],
+        "expected_revision_count": state["revision_count"],
+        "expected_draft_generation": state["draft_generation"],
+        "doc": content,
+    })
+}
+
+#[tokio::test]
+async fn block_editor_http_drafts_csrf_validation_and_conflicts() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let page = wiki
+        .page("Normal page", "wysiwyg", "<p>Public version</p>", None)
+        .await?;
+    let doc = route(&page);
+    let draft = format!("{doc}-draft");
+    let publish = format!("{doc}-publish");
+    let opened = wiki.editor(Method::GET, &doc, None, StatusCode::OK).await?;
+    assert_eq!(opened["page_url"], format!("/docs{}", wiki.path(&page)));
+    assert_eq!(opened["edit_url"], format!("/docs{}/edit", wiki.path(&page)));
+    let body = edit(&opened, document("Private version"));
+    for (method, path) in [
+        (Method::POST, &draft),
+        (Method::POST, &publish),
+        (Method::DELETE, &draft),
+    ] {
+        let res = wiki
+            .request(method, path, Some(body.clone()), Some(SESSION), false)
+            .await?;
+        assert_eq!(res.status().as_u16(), 419);
+        assert!(res.headers()["cache-control"].to_str()?.contains("no-store"));
+    }
+    let invalid = wiki
+        .editor(
+            Method::POST,
+            &draft,
+            Some(edit(&opened, json!({"type":"doc","attrs":{"bad":true}}))),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?;
+    assert_eq!(invalid["code"], "validation_error");
+    assert_eq!(invalid["path"], "$");
+    let saved = wiki
+        .editor(Method::POST, &draft, Some(body.clone()), StatusCode::OK)
+        .await?;
+    assert_eq!(saved["revision_count"], opened["revision_count"]);
+    let reloaded = wiki.editor(Method::GET, &doc, None, StatusCode::OK).await?;
+    assert_eq!(reloaded["has_private_draft"], true);
+    assert_eq!(reloaded["doc"], document("Private version"));
+    let html = wiki
+        .request(Method::GET, &wiki.path(&page), None, Some(SESSION), false)
+        .await?
+        .text()
+        .await?;
+    assert!(html.contains("Public version"));
+    assert!(!html.contains("Private version"));
+    let old = wiki
+        .editor(Method::POST, &draft, Some(body), StatusCode::CONFLICT)
+        .await?;
+    assert_eq!(old["code"], "draft_generation_conflict");
+    assert_eq!(old["draft_generation"], saved["draft_generation"]);
+    wiki.rest_write(page.entity.key.id).await?;
+    let stale = wiki
+        .editor(
+            Method::POST,
+            &publish,
+            Some(edit(&reloaded, document("Not published"))),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(stale["code"], "stale_draft_conflict");
+    let stale_state = wiki.editor(Method::GET, &doc, None, StatusCode::OK).await?;
+    assert_eq!(stale_state["private_draft_stale"], true);
+    let bad_discard = wiki
+        .editor(
+            Method::DELETE,
+            &draft,
+            Some(json!({"expected_draft_generation":0})),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(bad_discard["code"], "draft_generation_conflict");
+    let discard = wiki
+        .editor(
+            Method::DELETE,
+            &draft,
+            Some(json!({"expected_draft_generation":stale["draft_generation"]})),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(discard["discarded"], true);
+    assert_eq!(discard["page"]["private_draft_stale"], false);
+    assert_eq!(discard["page"]["doc"], document("Competing REST update"));
+    let revision = wiki
+        .editor(
+            Method::POST,
+            &publish,
+            Some(edit(&reloaded, document("Not published"))),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(revision["code"], "revision_conflict");
+    let fresh = &discard["page"];
+    let related = wiki
+        .page("Related", "wysiwyg", "<p>Included fixture</p>", None)
+        .await?;
+    let projection = json!({"type":"doc","content":[
+        {"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Published"}]},
+        {"type":"paragraph","content":[{"type":"wikilink","attrs":{"target":"Related","label":"See related"}}]},
+        {"type":"paragraph","content":[{"type":"includeTag","attrs":{"target":format!("{{{{@{}}}}}", related.entity.key.id)}}]}
+    ]});
+    let result = wiki
+        .editor(
+            Method::POST,
+            &publish,
+            Some(edit(fresh, projection)),
+            StatusCode::OK,
+        )
+        .await?;
+    let html = result["html"].as_str().unwrap_or_default();
+    assert!(html.contains("Published"));
+    assert!(html.contains("Included fixture"), "{html}");
+    assert!(
+        html.contains("ox-wikilink") && html.contains("See related"),
+        "{html}"
+    );
+    assert_eq!(result["draft"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn editor_permission_and_hierarchy_for_documents_and_pickers() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let page = wiki
+        .page("Visible child", "wysiwyg", "<p>Visible</p>", None)
+        .await?;
+    let parent = wiki
+        .page("Protected ancestor", "wysiwyg", "<p>Private</p>", None)
+        .await?;
+    wiki.repo
+        .set_page_parent(&wiki.admin, page.entity.key.id, Some(parent.entity.key.id))
+        .await?;
+    let doc = route(&page);
+    let (reader, _) = wiki.account(false).await?;
+    let (editor, role) = wiki.account(true).await?;
+    const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(
+        wiki.request(Method::GET, &doc, None, None, false).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    wiki.sign_in(reader, OTHER).await?;
+    for path in [
+        &doc,
+        "/ajax/editor/mentions?q=Jane",
+        "/ajax/editor/wikilinks?q=Visible",
+    ] {
+        assert_eq!(
+            wiki.request(Method::GET, path, None, Some(OTHER), false)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    wiki.sign_in(editor, OTHER).await?;
+    let get = |path| wiki.request(Method::GET, path, None, Some(OTHER), false);
+    assert_eq!(get(&doc).await?.status(), StatusCode::OK);
+    let mention = get("/ajax/editor/mentions?q=Jane").await?;
+    assert!(mention.headers()["cache-control"].to_str()?.contains("no-store"));
+    assert_eq!(
+        mention.json::<Value>().await?["items"][0]["name"],
+        "Jane Van Placeholder"
+    );
+    let picker = "/ajax/editor/wikilinks?q=Visible";
+    let items = get(picker).await?;
+    assert!(items.headers()["cache-control"].to_str()?.contains("no-store"));
+    assert_eq!(items.json::<Value>().await?["items"][0]["name"], "Visible child");
+    wiki.hide(parent.entity.key, role).await?;
+    assert_eq!(get(&doc).await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(picker).await?.json::<Value>().await?["items"], json!([]));
+    wiki.hide(wiki.book.key, role).await?;
+    assert_eq!(get(&route(&parent)).await?.status(), StatusCode::NOT_FOUND);
+    let draft = format!("{doc}-draft");
+    let denied = wiki
+        .request(Method::POST, &draft, Some(json!({})), Some(OTHER), true)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
+    let wiki = Wiki::new(false).await?;
+    for editor in ["wysiwyg", "wysiwyg2024"] {
+        let page = wiki
+            .page(editor, editor, "<p><sub>Legacy</sub></p>", None)
+            .await?;
+        let doc = route(&page);
+        let state = wiki.editor(Method::GET, &doc, None, StatusCode::OK).await?;
+        assert_eq!(state["lossless"], false);
+        let publish = format!("{doc}-publish");
+        let mut body = edit(&state, document("New content"));
+        let rejected = wiki
+            .editor(Method::POST, &publish, Some(body.clone()), StatusCode::CONFLICT)
+            .await?;
+        assert_eq!(rejected["code"], "conversion_loss_confirmation_required");
+        body["confirm_conversion_loss"] = json!(true);
+        wiki.editor(Method::POST, &publish, Some(body), StatusCode::OK)
+            .await?;
+    }
+    let page = wiki
+        .page(
+            "Markdown Notes",
+            "markdown",
+            "",
+            Some("# Source\n\n<sub>Legacy</sub>"),
+        )
+        .await?;
+    let doc = route(&page);
+    let draft = format!("{doc}-draft");
+    let publish = format!("{doc}-publish");
+    let opened = wiki.editor(Method::GET, &doc, None, StatusCode::OK).await?;
+    assert_eq!(opened["editor"], "markdown");
+    assert_eq!(opened["lossless"], false);
+    let mut body = json!({
+        "expected_revision_count":opened["revision_count"], "expected_draft_generation":opened["draft_generation"],
+        "markdown":"## Markdown changed\n\nText **preserved**",
+    });
+    let saved = wiki
+        .editor(Method::POST, &draft, Some(body.clone()), StatusCode::OK)
+        .await?;
+    let resumed = wiki.editor(Method::GET, &doc, None, StatusCode::OK).await?;
+    assert_eq!(resumed["raw_markdown"], body["markdown"]);
+    assert_eq!(resumed["draft_mode"], "markdown");
+    let rejected = wiki
+        .editor(Method::POST, &publish, Some(body.clone()), StatusCode::CONFLICT)
+        .await?;
+    assert_eq!(rejected["code"], "draft_generation_conflict");
+    body["expected_draft_generation"] = saved["draft_generation"].clone();
+    let result = wiki
+        .editor(Method::POST, &publish, Some(body), StatusCode::OK)
+        .await?;
+    assert!(
+        result["html"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<strong>preserved</strong>")
+    );
+    assert_eq!(result["headings"][0]["text"], "Markdown changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn chromium_default_csp() -> Result {
+    chromium(false).await
+}
+
+#[tokio::test]
+async fn chromium_nonce_only_styles() -> Result {
+    chromium(true).await
+}
+
+async fn chromium(strict: bool) -> Result {
+    let Some(browser) = std::env::var_os("CHROMIUM") else {
+        return Ok(());
+    };
+    let wiki = Wiki::new(strict).await?;
+    let normal = wiki
+        .page(
+            "Browser Page",
+            "wysiwyg",
+            "<h2>Original heading</h2><p>Reader body</p>",
+            None,
+        )
+        .await?;
+    let tiny = wiki
+        .page(
+            "TinyMCE Page",
+            "wysiwyg",
+            "<p><sub>Legacy TinyMCE</sub></p>",
+            None,
+        )
+        .await?;
+    let lexical = wiki
+        .page(
+            "Lexical Page",
+            "wysiwyg2024",
+            "<p><sub>Legacy Lexical</sub></p>",
+            None,
+        )
+        .await?;
+    let markdown = wiki
+        .page(
+            "Markdown Page",
+            "markdown",
+            "",
+            Some("# Original Markdown\n\n<sub>Legacy Markdown</sub>"),
+        )
+        .await?;
+    let diagram = wiki
+        .page("Diagram Page", "wysiwyg", "<p>Diagram</p>", None)
+        .await?;
+    let opened = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, diagram.entity.key.id)
+        .await?;
+    wiki.repo.publish_page_doc(&wiki.admin, diagram.entity.key.id, &PageDocPublishInput::new(
+        json!({"type":"doc","content":[{"type":"mermaid","attrs":{
+            "code":"flowchart LR\n A[\"<img src=x onerror=alert(1)>\"] --> B[Finish]\n click A \"javascript:alert(1)\""
+        }}]}), opened.revision_count, opened.draft_generation,
+    )).await?;
+    let (reader, _) = wiki.account(false).await?;
+    const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    wiki.sign_in(reader, READER).await?;
+    let fixtures = json!({
+        "base":wiki.base, "cookie":wiki.cookie, "session":SESSION, "reader":READER,
+        "normal":wiki.path(&normal), "id":normal.entity.key.id,
+        "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
+        "diagram":wiki.path(&diagram), "authorization":wiki.token().await?,
+        "strict":strict,
+    });
+    use tokio::io::AsyncWriteExt as _;
+    let mut child = tokio::process::Command::new("node")
+        .current_dir(ROOT)
+        .env("CHROMIUM", browser)
+        .arg("scripts/test-wave3-editor-browser.mjs")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing browser fixture input")?
+        .write_all(&serde_json::to_vec(&fixtures)?)
+        .await?;
+    let output = child.wait_with_output().await?;
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}

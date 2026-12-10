@@ -1,0 +1,1 @@
+import{da as s}from"./mermaid-chunk-WNS6GMWV.js";import{d as e}from"./mermaid-chunk-3C7XZSQN.js";import{a as n}from"./mermaid-chunk-V2GPDJ7W.js";var a=n(t=>{let{securityLevel:c}=s(),o=e("body");if(c==="sandbox"){let m=e("#i".concat(t)).node()?.contentDocument??document;o=e(m.body)}return o.select("#".concat(t))},"selectSvgElement");export{a};

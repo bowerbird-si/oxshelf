@@ -515,13 +515,63 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<SavedDraft> {
+        self.save_draft_with_generation(actor, page_id, input, None)
+            .await
+            .map(|(saved, _)| saved)
+    }
+
+    /// Saves a Markdown autosave only if both editor preconditions still hold.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::revisions::PageInput;
+    /// let input = PageInput { markdown: Some("# Notes"), expected_revision_count: Some(1), ..Default::default() };
+    /// repo.save_markdown_doc_draft(actor, 7, &input, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn save_markdown_doc_draft(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        generation: u64,
+    ) -> DomainResult<u64> {
+        self.save_draft_with_generation(actor, page_id, input, Some(generation))
+            .await
+            .map(|(_, generation)| generation)
+    }
+
+    async fn save_draft_with_generation(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        generation: Option<u64>,
+    ) -> DomainResult<(SavedDraft, u64)> {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
         let mut tx = self.begin_domain().await?;
-        let mut page = self
-            .editable_page(&mut tx, actor, page_id, Permission::View)
-            .await?;
+        let refreshed;
+        let (actor, mut page) = if let Some(generation) = generation {
+            let (current_actor, page) = self
+                .checked_markdown_editor_on(
+                    &mut tx,
+                    actor,
+                    page_id,
+                    input.expected_revision_count,
+                    generation,
+                )
+                .await?;
+            refreshed = current_actor;
+            (&refreshed, page)
+        } else {
+            let page = self
+                .editable_page(&mut tx, actor, page_id, Permission::View)
+                .await?;
+            (actor, page)
+        };
         let access = PermissionApplicator::new(self, actor);
         if page.draft {
             let parent = self
@@ -671,8 +721,14 @@ impl Repository {
             };
             SavedDraft::Update(self.revision_on(&mut tx, page_id, id, "update_draft").await?)
         };
+        let saved_generation = if generation.is_some() {
+            self.actor_draft_generation_on(&mut tx, page_id, actor.id())
+                .await?
+        } else {
+            0
+        };
         tx.commit().await?;
-        Ok(saved)
+        Ok((saved, saved_generation))
     }
 
     /// Publishes an own draft, writing version one and rebuilding grants in the same transaction.
@@ -791,11 +847,59 @@ impl Repository {
         input: &PageInput<'_>,
         api: Option<(Option<EntityKey>, Option<u32>)>,
     ) -> DomainResult<Page> {
+        self.update_page_checked(actor, page_id, input, api, None).await
+    }
+
+    /// Publishes Markdown source with atomic revision and draft-generation preconditions.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::revisions::PageInput;
+    /// let input = PageInput { markdown: Some("# Notes"), expected_revision_count: Some(1), ..Default::default() };
+    /// repo.publish_markdown_doc(actor, 7, &input, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn publish_markdown_doc(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        generation: u64,
+    ) -> DomainResult<Page> {
+        self.update_page_checked(actor, page_id, input, None, Some(generation))
+            .await
+    }
+
+    async fn update_page_checked(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        api: Option<(Option<EntityKey>, Option<u32>)>,
+        generation: Option<u64>,
+    ) -> DomainResult<Page> {
         let mut movement = None;
         let mut tx = self.begin_domain().await?;
-        let mut page = self
-            .editable_page(&mut tx, actor, page_id, Permission::Update)
-            .await?;
+        let refreshed;
+        let (actor, mut page) = if let Some(generation) = generation {
+            let (current_actor, page) = self
+                .checked_markdown_editor_on(
+                    &mut tx,
+                    actor,
+                    page_id,
+                    input.expected_revision_count,
+                    generation,
+                )
+                .await?;
+            refreshed = current_actor;
+            (&refreshed, page)
+        } else {
+            let page = self
+                .editable_page(&mut tx, actor, page_id, Permission::Update)
+                .await?;
+            (actor, page)
+        };
         let previous = page.entity.clone();
         if page.draft && api.is_none() {
             return Err(DomainError::Invalid("page is not published"));

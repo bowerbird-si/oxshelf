@@ -3,11 +3,23 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:css": "tailwindcss -i src/v2.css -o ../crates/oxshelf/public/dist/v2.css --minify"
+    "build:css": "tailwindcss -i src/v2.css -o ../crates/oxshelf/public/dist/v2.css --minify",
+    "build:editor": "node build-editor.mjs",
+    "build": "npm run build:css && npm run build:editor"
   },
   "devDependencies": {
     "@tailwindcss/cli": "4.3.5",
+    "esbuild": "0.28.2",
     "geist": "1.9.2",
     "tailwindcss": "4.3.5"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.3",
+    "@tiptap/core": "3.35.2",
+    "@tiptap/pm": "3.35.2",
+    "mermaid": "12.4.1"
   }
 }

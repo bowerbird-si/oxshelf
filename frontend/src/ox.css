@@ -187,8 +187,10 @@ body { margin: 0; font-family: var(--font-sans); font-size: 14px; line-height: 1
 .ox-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
 .ox-actions .btn[data-size=sm] { height: 30px; font-size: 13px; }
 .ox-actions .btn .kbd { margin-left: 2px; background: color-mix(in oklab, currentColor 12%, transparent); color: inherit; }
-.ox-progress { position: absolute; left: 0; bottom: -1px; height: 2px; width: calc(var(--p, 0) * 100%);
-  background: var(--brand); display: none; }
+.ox-progress { appearance: none; position: absolute; left: 0; bottom: -1px; height: 2px; width: 100%; border: 0; background: transparent; display: none; }
+.ox-progress::-webkit-progress-bar { background: transparent; }
+.ox-progress::-webkit-progress-value { background: var(--brand); }
+.ox-progress::-moz-progress-bar { background: var(--brand); }
 .ox-save { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted-foreground); margin-right: 6px; white-space: nowrap; }
 .ox-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted-foreground); flex: none; }
 .ox-dot[data-tone=ok] { background: var(--ok); }

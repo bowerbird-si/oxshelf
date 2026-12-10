@@ -1,0 +1,1 @@
+import{d as o}from"./mermaid-chunk-3C7XZSQN.js";import{a as m}from"./mermaid-chunk-V2GPDJ7W.js";var g=m((t,e)=>{let n;return e==="sandbox"&&(n=o("#i"+t)),(e==="sandbox"?o(n.nodes()[0].contentDocument.body):o("body")).select('[id="'.concat(t,'"]'))},"getDiagramElement");export{g as a};
