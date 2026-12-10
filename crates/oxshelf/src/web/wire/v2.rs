@@ -513,6 +513,12 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         }
     });
 
+    let logout_path = match host.app.config.auth_method() {
+        oxshelf_core::config::AuthMethod::Saml2 => "/saml2/logout",
+        oxshelf_core::config::AuthMethod::Oidc => "/oidc/logout",
+        _ => "/logout",
+    };
+
     Ok(oxwire::view(
         "oxshelf-wire::v2-layout",
         json!({
@@ -536,7 +542,7 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
             "recent_url": host.app.location("/pages/recently-updated"),
             "settings_url": host.app.location(settings_dest.unwrap_or("/my-account/profile")),
             "login_url": host.app.location("/login"),
-            "logout_url": host.app.location("/logout"),
+            "logout_url": host.app.location(logout_path),
             "active_nav": shell.active_nav,
             "breadcrumbs": shell.breadcrumbs,
             "new_url": shell.new_url.clone().unwrap_or_default(),

@@ -132,6 +132,7 @@ async function run() {
   const failedRequests = [];
   let expectBrokenStream = false;
   let brokenStreamEvents = 0;
+  const brokenStreamRequestIds = new Set();
 
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
@@ -155,6 +156,15 @@ async function run() {
       consoleErrors.push(text);
     }
   });
+  cdp.on('Network.requestWillBeSent', (params) => {
+    const url = params.request?.url || '';
+    const hasNavHeader =
+      params.request?.headers?.['X-Livewire-Navigate'] === '1' ||
+      params.request?.headers?.['x-livewire-navigate'] === '1';
+    if (expectBrokenStream && hasNavHeader && url.includes('/pages/recently-updated')) {
+      brokenStreamRequestIds.add(params.requestId);
+    }
+  });
   cdp.on('Network.responseReceived', (params) => {
     if (params.response?.status >= 400) {
       failedRequests.push(`HTTP ${params.response.status}: ${params.response.url}`);
@@ -162,7 +172,8 @@ async function run() {
   });
   cdp.on('Network.loadingFailed', (params) => {
     if (!params.canceled) {
-      if (expectBrokenStream) {
+      if (expectBrokenStream && brokenStreamRequestIds.has(params.requestId)) {
+        brokenStreamRequestIds.delete(params.requestId);
         brokenStreamEvents += 1;
       } else {
         failedRequests.push(`${params.type}: ${params.errorText}`);
@@ -475,6 +486,7 @@ async function run() {
   assert.equal(bodyFailRes.status, 204, 'fail-recent-body endpoint failed');
   expectBrokenStream = true;
   brokenStreamEvents = 0;
+  brokenStreamRequestIds.clear();
   await cdp.eval(`(() => {
     window.__oxOverlapMarker = 'kept-on-failed-body';
     const recentLink = document.querySelector('#sidebar a[href*="/pages/recently-updated"][wire\\\\:navigate]');
@@ -629,8 +641,8 @@ async function run() {
   );
   await cdp.eval(`document.querySelector('#lib-tabs-tab-2')?.click()`);
   await cdp.waitFor(
-    `Boolean(document.querySelector('#lib-tabs-panel-2')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Shelves'`,
-    'switching to Shelves tab updated breadcrumb to Shelves',
+    `location.pathname.endsWith('/shelves') && location.search === '' && Boolean(document.querySelector('#lib-tabs-panel-2')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Shelves'`,
+    'switching to Shelves tab updated URL and breadcrumb to Shelves',
   );
   assert.equal(
     await cdp.eval(`document.title.startsWith('Shelves')`),
@@ -650,7 +662,7 @@ async function run() {
   );
   await cdp.eval(`window.history.back()`);
   await cdp.waitFor(
-    `Boolean(document.querySelector('#lib-tabs-panel-1')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Books'`,
+    `location.search === '?tab=books' && Boolean(document.querySelector('#lib-tabs-panel-1')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Books'`,
     'same-document history.back() restored Books tab and synced breadcrumb to Books',
   );
   assert.equal(
