@@ -199,6 +199,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_revision_docs" (
     doc_schema_version INTEGER,
     draft_generation BIGINT NOT NULL DEFAULT 0 CHECK (draft_generation >= 0),
     base_revision_count INTEGER CHECK (base_revision_count IS NULL OR base_revision_count >= 0),
+    known_stale BOOLEAN NOT NULL DEFAULT FALSE,
     conversion_warnings TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,

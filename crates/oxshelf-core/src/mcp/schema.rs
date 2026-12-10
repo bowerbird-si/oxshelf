@@ -371,6 +371,7 @@ const REVISION_DOC_DDL: &[&str] = &["`__P__oxshelf_revision_docs` (
     doc_schema_version INT UNSIGNED NULL,
     draft_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
     base_revision_count INT UNSIGNED NULL,
+    known_stale TINYINT(1) NOT NULL DEFAULT 0,
     conversion_warnings TEXT NULL,
     created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),

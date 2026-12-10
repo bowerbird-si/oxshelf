@@ -577,41 +577,74 @@ impl Repository {
             .bind("update_draft")
             .fetch_optional(&mut *tx)
             .await?;
-            let existing_base = if let Some(id) = id {
-                if let Some(draft) = self.private_doc_by_id_on(&mut tx, id).await? {
-                    let latest = self.latest_version_on(&mut tx, page_id).await?;
-                    if let Some(base) = draft.base_revision() {
-                        Some(base)
-                    } else if draft.is_stale(&page, latest) {
-                        Some(page.revision_count.checked_sub(1).unwrap_or(1))
-                    } else {
-                        Some(page.revision_count)
-                    }
-                } else {
-                    None
-                }
+            let existing = if let Some(id) = id {
+                self.private_doc_by_id_on(&mut tx, id).await?
             } else {
                 None
             };
-            let id = if let Some(id) = id {
+            let (base_revision, known_stale) = match existing.as_ref() {
+                Some(draft) => {
+                    let latest = self.latest_version_on(&mut tx, page_id).await?;
+                    if let Some(base) = draft.base_revision() {
+                        (Some(base), draft.is_known_stale())
+                    } else if draft.is_stale(&page, latest) {
+                        // Pre-Wave-3 sidecarless draft whose base revision is unknown:
+                        // preserve None rather than inventing a base revision while
+                        // keeping known staleness across the delayed save.
+                        (None, true)
+                    } else {
+                        (Some(page.revision_count), false)
+                    }
+                }
+                None => (Some(page.revision_count), false),
+            };
+            let body_supplied = input.html.is_some() || input.markdown.is_some();
+            let id = if let (Some(id), Some(draft)) = (id, existing.as_ref())
+                && !body_supplied
+            {
+                let title = if input.name.is_some() {
+                    page.entity.name.as_str()
+                } else {
+                    draft.title()
+                };
                 crate::db::query(AssertSqlSafe(format!(
-                    "UPDATE {table} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+                    "UPDATE {table} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                 )))
-                .bind(&page.entity.name)
-                .bind(&page.html)
-                .bind(&page.text)
-                .bind(&page.markdown)
+                .bind(title)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+                self.record_draft_metadata_generation(
+                    &mut tx,
+                    page_id,
+                    id,
+                    draft,
+                    base_revision,
+                    known_stale,
+                )
+                .await?;
                 id
             } else {
-                self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
-                    .await?
+                let id = if let Some(id) = id {
+                    crate::db::query(AssertSqlSafe(format!(
+                        "UPDATE {table} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+                    )))
+                    .bind(&page.entity.name)
+                    .bind(&page.html)
+                    .bind(&page.text)
+                    .bind(&page.markdown)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                    id
+                } else {
+                    self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
+                        .await?
+                };
+                self.record_legacy_draft_generation(&mut tx, page_id, id, base_revision, known_stale)
+                    .await?;
+                id
             };
-            let base_revision = existing_base.unwrap_or(page.revision_count);
-            self.record_legacy_draft_generation(&mut tx, page_id, id, base_revision)
-                .await?;
             SavedDraft::Update(self.revision_on(&mut tx, page_id, id, "update_draft").await?)
         };
         tx.commit().await?;

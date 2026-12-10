@@ -353,6 +353,7 @@ pub(super) struct PrivateDoc {
     revision_id: u32,
     title: String,
     base_revision: Option<u32>,
+    known_stale: Option<bool>,
     generation: Option<u64>,
     version: Option<u32>,
     json: Option<String>,
@@ -365,6 +366,7 @@ crate::db::row_projection!(PrivateDoc {
     revision_id,
     title,
     base_revision,
+    known_stale,
     generation,
     version,
     json,
@@ -388,32 +390,43 @@ impl PrivateDoc {
         self.generation.unwrap_or(u64::from(self.revision_id))
     }
 
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
     pub(super) fn base_revision(&self) -> Option<u32> {
         self.base_revision
+    }
+
+    pub(super) fn is_known_stale(&self) -> bool {
+        self.known_stale.unwrap_or(false)
     }
 
     pub(super) fn is_stale(&self, page: &Page, latest_version: LatestVersion) -> bool {
         if page.draft {
             return false;
         }
+        if self.is_known_stale() {
+            return true;
+        }
         if let Some(base) = self.base_revision {
             return base != page.revision_count;
         }
         // Pre-Wave-3 legacy update_draft with no oxshelf_revision_docs row:
-        // prefer explicit timestamps; fall back to revision ID only when
-        // timestamps are equal or absent (e.g., same-second updates).
-        if let (Some(draft_ts), Some(page_ts)) = (self.updated_at, page.entity.updated_at)
-            && draft_ts < page_ts
-        {
-            return true;
-        }
+        // compare against the latest published version snapshot rather than
+        // entities.updated_at (which also changes on ownership or permission
+        // updates without publishing a revision). Fall back to
+        // entities.updated_at only if all version snapshots were cleared.
         match latest_version {
             Some(version) => match (self.updated_at, version.updated_at) {
                 (Some(draft_ts), Some(ver_ts)) if draft_ts > ver_ts => false,
                 (Some(draft_ts), Some(ver_ts)) if draft_ts < ver_ts => true,
                 _ => version.id > self.revision_id,
             },
-            None => false,
+            None => matches!(
+                (self.updated_at, page.entity.updated_at),
+                (Some(draft_ts), Some(page_ts)) if draft_ts < page_ts
+            ),
         }
     }
 
@@ -539,7 +552,8 @@ impl Repository {
         let docs = self.table("oxshelf_revision_docs");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT r.id AS revision_id,r.name AS title,d.base_revision_count AS base_revision,
-                    d.draft_generation AS generation,d.doc_schema_version AS version,d.doc AS json,
+                    d.known_stale AS known_stale,d.draft_generation AS generation,
+                    d.doc_schema_version AS version,d.doc AS json,
                     d.conversion_warnings AS warnings_json,r.html,r.markdown,r.updated_at
              FROM {revs} r LEFT JOIN {docs} d ON d.revision_id=r.id
              WHERE r.page_id=? AND r.created_by=? AND r.type='update_draft'
@@ -561,7 +575,8 @@ impl Repository {
         let docs = self.table("oxshelf_revision_docs");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT r.id AS revision_id,r.name AS title,d.base_revision_count AS base_revision,
-                    d.draft_generation AS generation,d.doc_schema_version AS version,d.doc AS json,
+                    d.known_stale AS known_stale,d.draft_generation AS generation,
+                    d.doc_schema_version AS version,d.doc AS json,
                     d.conversion_warnings AS warnings_json,r.html,r.markdown,r.updated_at
              FROM {revs} r LEFT JOIN {docs} d ON d.revision_id=r.id
              WHERE r.id=?"
@@ -625,7 +640,8 @@ impl Repository {
         db: &mut DbConn,
         page: u64,
         revision: u32,
-        base_revision: u32,
+        base_revision: Option<u32>,
+        known_stale: bool,
     ) -> DomainResult<u64> {
         let docs = self.table("oxshelf_revision_docs");
         let existing: Option<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
@@ -639,8 +655,44 @@ impl Repository {
         let generation = self
             .advance_draft_generation(db, page, high_water, current)
             .await?;
-        self.upsert_revision_doc(db, revision, None, None, generation, Some(base_revision), None)
+        self.upsert_revision_doc(
+            db,
+            revision,
+            None,
+            None,
+            generation,
+            base_revision,
+            known_stale,
+            None,
+        )
+        .await?;
+        Ok(generation)
+    }
+
+    pub(super) async fn record_draft_metadata_generation(
+        &self,
+        db: &mut DbConn,
+        page: u64,
+        revision: u32,
+        draft: &PrivateDoc,
+        base_revision: Option<u32>,
+        known_stale: bool,
+    ) -> DomainResult<u64> {
+        let high_water = self.draft_high_water_on(db, page).await?;
+        let generation = self
+            .advance_draft_generation(db, page, high_water, draft.generation())
             .await?;
+        self.upsert_revision_doc(
+            db,
+            revision,
+            draft.json.as_deref(),
+            draft.version,
+            generation,
+            base_revision,
+            known_stale,
+            draft.warnings_json.as_deref(),
+        )
+        .await?;
         Ok(generation)
     }
 
@@ -710,6 +762,7 @@ impl Repository {
             Some(DOC_SCHEMA_VERSION),
             generation,
             None,
+            false,
             None,
         )
         .await
@@ -724,25 +777,27 @@ impl Repository {
         version: Option<u32>,
         generation: u64,
         base_revision: Option<u32>,
+        known_stale: bool,
         warnings: Option<&str>,
     ) -> DomainResult<()> {
         let table = self.table("oxshelf_revision_docs");
         let conflict = match self.kind() {
             DbKind::MySql | DbKind::MariaDb => {
-                "ON DUPLICATE KEY UPDATE doc=VALUES(doc),doc_schema_version=VALUES(doc_schema_version),draft_generation=VALUES(draft_generation),base_revision_count=VALUES(base_revision_count),conversion_warnings=VALUES(conversion_warnings),updated_at=CURRENT_TIMESTAMP"
+                "ON DUPLICATE KEY UPDATE doc=VALUES(doc),doc_schema_version=VALUES(doc_schema_version),draft_generation=VALUES(draft_generation),base_revision_count=VALUES(base_revision_count),known_stale=VALUES(known_stale),conversion_warnings=VALUES(conversion_warnings),updated_at=CURRENT_TIMESTAMP"
             }
             DbKind::Sqlite | DbKind::Postgres => {
-                "ON CONFLICT (revision_id) DO UPDATE SET doc=excluded.doc,doc_schema_version=excluded.doc_schema_version,draft_generation=excluded.draft_generation,base_revision_count=excluded.base_revision_count,conversion_warnings=excluded.conversion_warnings,updated_at=CURRENT_TIMESTAMP"
+                "ON CONFLICT (revision_id) DO UPDATE SET doc=excluded.doc,doc_schema_version=excluded.doc_schema_version,draft_generation=excluded.draft_generation,base_revision_count=excluded.base_revision_count,known_stale=excluded.known_stale,conversion_warnings=excluded.conversion_warnings,updated_at=CURRENT_TIMESTAMP"
             }
         };
         crate::db::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (revision_id,doc,doc_schema_version,draft_generation,base_revision_count,conversion_warnings) VALUES (?,?,?,?,?,?) {conflict}"
+            "INSERT INTO {table} (revision_id,doc,doc_schema_version,draft_generation,base_revision_count,known_stale,conversion_warnings) VALUES (?,?,?,?,?,?,?) {conflict}"
         )))
         .bind(revision)
         .bind(json)
         .bind(version)
         .bind(generation)
         .bind(base_revision)
+        .bind(known_stale)
         .bind(warnings)
         .execute(db)
         .await?;
@@ -973,6 +1028,7 @@ impl Repository {
             Some(DOC_SCHEMA_VERSION),
             generation,
             Some(page.revision_count),
+            false,
             preserved_warnings.as_deref(),
         )
         .await?;
@@ -1160,6 +1216,7 @@ impl Repository {
                 Some(DOC_SCHEMA_VERSION),
                 0,
                 Some(page.revision_count),
+                false,
                 None,
             )
             .await?;

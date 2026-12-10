@@ -32,7 +32,8 @@ impl Write for Output {
 /// ```
 pub fn render_html(doc: &Doc) -> DomainResult<String> {
     let mut out = Output::default();
-    html(&mut out, &doc.root).map_err(|_| DomainError::Invalid("rendered HTML byte limit exceeded"))?;
+    html(&mut out, &doc.root, false, false)
+        .map_err(|_| DomainError::Invalid("rendered HTML byte limit exceeded"))?;
     let result = crate::entities::purify_wiki(&out.0).map_err(|err| match err {
         DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit) => {
             DomainError::Invalid("wiki purifier resource limit exceeded")
@@ -55,6 +56,25 @@ fn escaped(out: &mut Output, value: &str) -> fmt::Result {
             b'>' => "&gt;",
             b'"' => "&quot;",
             _ => "&#39;",
+        })?;
+        rest = &rest[i + 1..];
+    }
+    out.write_str(rest)
+}
+
+fn escaped_markdown_html(out: &mut Output, value: &str) -> fmt::Result {
+    let mut rest = value;
+    while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\']) {
+        out.write_str(&rest[..i])?;
+        out.write_str(match rest.as_bytes()[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'[' => "&#91;",
+            b'{' => "&#123;",
+            _ => "&#92;",
         })?;
         rest = &rest[i + 1..];
     }
@@ -100,10 +120,10 @@ fn tag(mark: &Mark) -> &'static str {
     }
 }
 
-fn html(out: &mut Output, node: &Node) -> fmt::Result {
+fn html(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> fmt::Result {
     use Kind::*;
     let element = match node.kind {
-        Doc => return children(out, node),
+        Doc => return children(out, node, escape_symbols, in_code),
         Text => {
             for mark in &node.marks {
                 write!(out, "<{}", tag(mark))?;
@@ -117,7 +137,12 @@ fn html(out: &mut Output, node: &Node) -> fmt::Result {
                 }
                 out.write_char('>')?;
             }
-            escaped(out, &node.text)?;
+            let has_code = in_code || node.marks.iter().any(|mark| mark.kind == MarkKind::Code);
+            if escape_symbols && !has_code {
+                escaped_markdown_html(out, &node.text)?;
+            } else {
+                escaped(out, &node.text)?;
+            }
             for mark in node.marks.iter().rev() {
                 write!(out, "</{}>", tag(mark))?;
             }
@@ -132,7 +157,12 @@ fn html(out: &mut Output, node: &Node) -> fmt::Result {
                 "<span class=\"ox-mention ox-user-{}\">",
                 node.attrs.user_id.unwrap_or_default()
             )?;
-            escaped(out, node.attrs.label.as_deref().unwrap_or_default())?;
+            let label = node.attrs.label.as_deref().unwrap_or_default();
+            if escape_symbols {
+                escaped_markdown_html(out, label)?;
+            } else {
+                escaped(out, label)?;
+            }
             return out.write_str("</span>");
         }
         Image => return image(out, node),
@@ -148,7 +178,12 @@ fn html(out: &mut Output, node: &Node) -> fmt::Result {
             if node.attrs.src.as_deref().is_some() {
                 image(out, node)?;
             } else {
-                escaped(out, node.attrs.alt.as_deref().unwrap_or_default())?;
+                let alt = node.attrs.alt.as_deref().unwrap_or_default();
+                if escape_symbols {
+                    escaped_markdown_html(out, alt)?;
+                } else {
+                    escaped(out, alt)?;
+                }
             }
             return out.write_str("</div>");
         }
@@ -215,7 +250,12 @@ fn html(out: &mut Output, node: &Node) -> fmt::Result {
         Table => out.write_str("<tbody>")?,
         Details => {
             out.write_str("<summary>")?;
-            escaped(out, node.attrs.summary.as_deref().unwrap_or_default())?;
+            let summary = node.attrs.summary.as_deref().unwrap_or_default();
+            if escape_symbols {
+                escaped_markdown_html(out, summary)?;
+            } else {
+                escaped(out, summary)?;
+            }
             out.write_str("</summary>")?;
         }
         TaskItem => out.write_str(if node.attrs.checked {
@@ -225,7 +265,7 @@ fn html(out: &mut Output, node: &Node) -> fmt::Result {
         })?,
         _ => {}
     }
-    children(out, node)?;
+    children(out, node, escape_symbols, in_code || node.kind == CodeBlock)?;
     match node.kind {
         CodeBlock => out.write_str("</code>")?,
         Table => out.write_str("</tbody>")?,
@@ -234,9 +274,9 @@ fn html(out: &mut Output, node: &Node) -> fmt::Result {
     write!(out, "</{element}>")
 }
 
-fn children(out: &mut Output, node: &Node) -> fmt::Result {
+fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) -> fmt::Result {
     for child in &node.children {
-        html(out, child)?;
+        html(out, child, escape_symbols, in_code)?;
     }
     Ok(())
 }
@@ -309,13 +349,13 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
                     }
                     IncludeTag | Wikilink => symbol(out, child, false)?,
                     HardBreak => out.write_str("  \n")?,
-                    _ => html(out, child)?,
+                    _ => html(out, child, true, false)?,
                 }
             }
             Ok(())
         }
         HorizontalRule => out.write_str("---"),
-        _ => html(out, node),
+        _ => html(out, node, true, false),
     }
 }
 

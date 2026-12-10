@@ -207,6 +207,63 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         );
     }
     assert_eq!(render_html(&lossy.doc)?, "<p>Safe text</p>");
+
+    // Escaped wikilinks and includes must stay literal text (never active links
+    // or includes) across Markdown conversion, HTML conversion, and derived
+    // Markdown emission—including inside HTML-fallback containers.
+    let escaped_md = concat!(
+        "\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and \\{{@123#section}} and [[Real]] and \\\\[[AfterSlash]]\n\n",
+        "> \\[[Quoted]]\n\n",
+        "- \\[[Listed]]\n\n",
+        "**\\[[Bolded]]**"
+    );
+    let escaped_doc = from_markdown(escaped_md);
+    assert!(escaped_doc.lossless, "{:?}", escaped_doc.warnings);
+    let rendered_md = render_markdown(&escaped_doc.doc);
+    let parsed_targets: Vec<String> = oxshelf_core::knowledge_graph::parse_wikilinks(&rendered_md)
+        .into_iter()
+        .map(|link| link.raw_target().to_owned())
+        .collect();
+    assert_eq!(parsed_targets, vec!["Real", "AfterSlash"], "{rendered_md}");
+    assert!(
+        !escaped_doc.doc.as_json().to_string().contains("\"includeTag\""),
+        "{}",
+        escaped_doc.doc.as_json()
+    );
+    let escaped_html = from_html("<p>\\[[Guide]] and \\[[[Triple]] and [[Closed\\]] and [[Real]]</p>");
+    assert!(escaped_html.lossless, "{:?}", escaped_html.warnings);
+    let html_targets: Vec<String> =
+        oxshelf_core::knowledge_graph::parse_wikilinks(&render_markdown(&escaped_html.doc))
+            .into_iter()
+            .map(|link| link.raw_target().to_owned())
+            .collect();
+    assert_eq!(html_targets, vec!["Real"]);
+
+    // Mixed bullet and task lists must report a conversion warning instead of
+    // silently adding checkboxes to ordinary bullets.
+    let mixed_md = from_markdown("- [x] Done\n- Plain bullet");
+    assert!(!mixed_md.lossless);
+    assert!(
+        mixed_md
+            .warnings
+            .iter()
+            .any(|w| w.message().contains("Mixed bullet and task")),
+        "{:?}",
+        mixed_md.warnings
+    );
+    let mixed_html =
+        from_html("<ul><li><input type=\"checkbox\" checked> Done</li><li>Plain bullet</li></ul>");
+    assert!(!mixed_html.lossless);
+    assert!(
+        mixed_html
+            .warnings
+            .iter()
+            .any(|w| w.message().contains("Mixed bullet and task")),
+        "{:?}",
+        mixed_html.warnings
+    );
+    assert!(from_markdown("- [x] Done\n- [ ] Todo").lossless);
+    assert!(from_markdown("- One\n- Two").lossless);
     Ok(())
 }
 
@@ -1005,6 +1062,16 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
             f.run(format!("DELETE FROM {docs} WHERE revision_id={}", legacy_rev.id))
                 .await?;
         }
+        let _first_intervening = repo
+            .update_page(
+                &coworker,
+                legacy_page,
+                &PageInput {
+                    html: Some("<p>First intervening coworker edit</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
         let published_by_other = repo
             .update_page(
                 &coworker,
@@ -1015,19 +1082,25 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
                 },
             )
             .await?;
-        assert_eq!(published_by_other.revision_count, base_rev + 1);
+        assert_eq!(published_by_other.revision_count, base_rev + 2);
         // A delayed legacy autosave from the stale tab must not stamp the
-        // existing stale draft with N+1 and make it publishable.
-        repo.save_draft(
-            actor,
-            legacy_page,
-            &PageInput {
-                name: Some("Stale Legacy Title"),
-                html: Some("<p>Delayed stale legacy body</p>"),
-                ..Default::default()
-            },
-        )
-        .await?;
+        // existing stale draft with N+2 or invent a base revision when the
+        // original sidecar was absent.
+        for delayed_body in [
+            "<p>Delayed stale legacy body 1</p>",
+            "<p>Delayed stale legacy body</p>",
+        ] {
+            repo.save_draft(
+                actor,
+                legacy_page,
+                &PageInput {
+                    name: Some("Stale Legacy Title"),
+                    html: Some(delayed_body),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
         let state = repo.load_page_doc_for_edit(actor, legacy_page).await?;
         assert_eq!(state.doc.as_json(), &root(vec![p("Intervening coworker edit")]));
         let stale_legacy = state
@@ -1035,7 +1108,8 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
             .as_ref()
             .ok_or("expected stale legacy draft recovery state")?;
         assert_eq!(stale_legacy.title, "Stale Legacy Title");
-        assert_eq!(stale_legacy.base_revision_count, Some(base_rev));
+        let expected_base = (!drop_sidecar).then_some(base_rev);
+        assert_eq!(stale_legacy.base_revision_count, expected_base);
         assert_eq!(
             stale_legacy.doc.as_json(),
             &root(vec![p("Delayed stale legacy body")])
@@ -1052,7 +1126,8 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
                     )
                 )
                 .await,
-                Err(DomainError::StaleDraftConflict { .. })
+                Err(DomainError::StaleDraftConflict { base_revision, .. })
+                    if base_revision == expected_base
             ));
         }
         assert!(
@@ -1064,7 +1139,9 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
     }
 
     // A pre-Wave-3 sidecarless draft row reused *after* a newer published
-    // version (lower revision ID, strictly later timestamp) must stay current.
+    // version (lower revision ID, strictly later timestamp) must stay current—
+    // even if an ownership or metadata change later bumps entities.updated_at
+    // without publishing a revision.
     let reused_page = f.page(other_book_id).await?;
     let SavedDraft::Update(reused_rev) = repo
         .save_draft(
@@ -1095,16 +1172,18 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
     f.run(format!("DELETE FROM {docs} WHERE revision_id={}", reused_rev.id))
         .await?;
     f.run(format!(
-        "UPDATE {entities} SET updated_at='2026-01-01 00:00:00' WHERE id={reused_page} AND type='page'"
-    ))
-    .await?;
-    f.run(format!(
         "UPDATE {revs} SET updated_at='2026-01-01 00:00:00' WHERE page_id={reused_page} AND type='version'"
     ))
     .await?;
     f.run(format!(
         "UPDATE {revs} SET updated_at='2026-01-01 00:05:00' WHERE id={}",
         reused_rev.id
+    ))
+    .await?;
+    // Simulate an ownership update that advances entities.updated_at past the
+    // draft without creating a new published version snapshot.
+    f.run(format!(
+        "UPDATE {entities} SET updated_at='2026-01-01 00:10:00' WHERE id={reused_page} AND type='page'"
     ))
     .await?;
     let reused_state = repo.load_page_doc_for_edit(actor, reused_page).await?;
@@ -1114,6 +1193,18 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
         reused_state.doc.as_json(),
         &root(vec![p("Reused current draft body")])
     );
+    let saved_after_owner_change = repo
+        .save_page_doc_draft(
+            actor,
+            reused_page,
+            &autosave(
+                reused_state.doc.as_json().clone(),
+                reused_state.revision_count,
+                reused_state.draft_generation,
+            )?,
+        )
+        .await?;
+    assert!(saved_after_owner_change.draft_generation > reused_state.draft_generation);
     Ok(())
 }
 
@@ -1242,15 +1333,76 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
             assert_eq!(reopened2.doc.as_json(), &block2);
             assert_eq!(reopened2.title, "Private Legacy Title v2");
             assert!(!reopened2.lossless && !reopened2.conversion_warnings.is_empty());
+            // A title-only legacy save on a published page with an active block
+            // draft must preserve the private block doc and its conversion
+            // warnings while updating the title and advancing the generation.
+            repo.save_draft(
+                actor,
+                id,
+                &PageInput {
+                    name: Some("Private Legacy Title v3"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let reopened3 = repo.load_page_doc_for_edit(actor, id).await?;
+            assert!(reopened3.draft_generation > saved2.draft_generation);
+            assert_eq!(reopened3.title, "Private Legacy Title v3");
+            assert_eq!(reopened3.doc.as_json(), &block2);
+            assert!(!reopened3.lossless && !reopened3.conversion_warnings.is_empty());
             let mut publish_input =
-                PageDocPublishInput::new(block2, saved2.revision_count, saved2.draft_generation);
-            publish_input.name = Some(reopened2.title.clone());
+                PageDocPublishInput::new(block2, reopened3.revision_count, reopened3.draft_generation);
+            publish_input.name = Some(reopened3.title.clone());
             let published = repo.publish_page_doc(actor, id, &publish_input).await?.page;
-            assert_eq!(published.entity.name, "Private Legacy Title v2");
+            assert_eq!(published.entity.name, "Private Legacy Title v3");
             let after_publish = repo.load_page_doc_for_edit(actor, id).await?;
             assert!(after_publish.lossless && after_publish.conversion_warnings.is_empty());
         }
     }
+
+    // Publishing an unrelated edit to a Markdown page with an escaped wikilink
+    // must not turn the escaped text into an active knowledge-graph link.
+    let _guide = repo
+        .create_page(
+            actor,
+            book,
+            None,
+            &PageInput {
+                name: Some("Guide"),
+                markdown: Some("Target page"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let escaped_page = repo
+        .create_page(
+            actor,
+            book,
+            None,
+            &PageInput {
+                name: Some("Escaped Markdown"),
+                markdown: Some("\\[[Guide]]\n\nOriginal paragraph"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let escaped_id = escaped_page.entity.key.id;
+    assert!(repo.visible_wikilinks(actor, escaped_id).await?.is_empty());
+    let loaded_escaped = repo.load_page_doc_for_edit(actor, escaped_id).await?;
+    assert!(loaded_escaped.lossless);
+    let mut edited_doc = loaded_escaped.doc.as_json().clone();
+    edited_doc["content"][1]["content"][0]["text"] = json!("Updated paragraph");
+    repo.publish_page_doc(
+        actor,
+        escaped_id,
+        &PageDocPublishInput::new(
+            edited_doc,
+            loaded_escaped.revision_count,
+            loaded_escaped.draft_generation,
+        ),
+    )
+    .await?;
+    assert!(repo.visible_wikilinks(actor, escaped_id).await?.is_empty());
 
     // Legacy autosave on an unpublished draft page must also advance the shared
     // generation, preserve conversion warnings across block autosaves until

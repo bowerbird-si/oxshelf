@@ -148,6 +148,10 @@ fn rejected(reason: &str) -> ConversionResult {
 /// assert!(result.lossless);
 /// ```
 pub fn from_html(html: &str) -> ConversionResult {
+    from_html_inner(html, None)
+}
+
+fn from_html_inner(html: &str, escape_tag: Option<&str>) -> ConversionResult {
     if html.len() > MAX_BYTES {
         return rejected("HTML input exceeds 2 MiB");
     }
@@ -161,7 +165,10 @@ pub fn from_html(html: &str) -> ConversionResult {
     if !dom_fits(root, 0, &mut budget) {
         return rejected("HTML exceeds conversion node or nesting limits");
     }
-    let mut converter = Converter::default();
+    let mut converter = Converter {
+        escape_tag,
+        ..Converter::default()
+    };
     let output = converter
         .blocks(root.children_it(false))
         .and_then(|children| converter.node("doc", Attrs::new(), children));
@@ -181,6 +188,38 @@ pub fn from_html(html: &str) -> ConversionResult {
     result(doc, converter.warnings)
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn unique_escape_tag(markdown: &str) -> String {
+    let mut tag = String::from("ox-md-esc");
+    let mut suffix = 0u64;
+    while contains_ascii_case_insensitive(markdown, &tag) {
+        suffix += 1;
+        tag = format!("ox-md-esc-{suffix}");
+    }
+    tag
+}
+
+fn escape_inline_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Converts BookStack Markdown, including embedded HTML, tasks and tables.
 ///
 /// ```
@@ -188,7 +227,7 @@ pub fn from_html(html: &str) -> ConversionResult {
 /// assert_eq!(render_plain_text(&from_markdown("## Notes").doc), "Notes");
 /// ```
 pub fn from_markdown(markdown: &str) -> ConversionResult {
-    use pulldown_cmark::{Event, Options, Parser, html};
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
     if markdown.len() > MAX_BYTES {
         return rejected("Markdown input exceeds 2 MiB");
     }
@@ -202,32 +241,85 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
             Ok(())
         }
     }
+    let esc_tag = unique_escape_tag(markdown);
     let mut output = Bounded(String::new());
     let mut depth = 0usize;
+    let mut opaque = 0usize;
     let mut exceeded = false;
+    let mut consume_following_bracket_at: Option<usize> = None;
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_HEADING_ATTRIBUTES;
     let parser = Parser::new_ext(markdown, options)
+        .into_offset_iter()
         .enumerate()
-        .map_while(|(i, event)| {
-            match event {
-                Event::Start(_) => depth += 1,
-                Event::End(_) => depth = depth.saturating_sub(1),
+        .map_while(|(i, (event, range))| {
+            match &event {
+                Event::Start(tag) => {
+                    depth += 1;
+                    if matches!(tag, Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. }) {
+                        opaque += 1;
+                    }
+                }
+                Event::End(tag) => {
+                    depth = depth.saturating_sub(1);
+                    if matches!(tag, TagEnd::CodeBlock | TagEnd::Image | TagEnd::Link) {
+                        opaque = opaque.saturating_sub(1);
+                    }
+                }
                 _ => {}
             }
             if depth > MAX_DEPTH || i >= 2 * MAX_NODES {
                 exceeded = true;
-                None
-            } else {
-                Some(event)
+                return None;
             }
+            if opaque == 0
+                && let Event::Text(ref text) = event
+            {
+                let follow = consume_following_bracket_at.take();
+                let is_second_of_escaped_opener =
+                    follow.is_some_and(|pos| pos == range.start && text.starts_with('['));
+                let first = text.as_bytes().first().copied();
+                let escaped_first = matches!(first, Some(b'[' | b']' | b'{' | b'}' | b'\\'))
+                    && (markdown.as_bytes()[..range.start]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'\\')
+                        .count()
+                        % 2
+                        == 1
+                        || (text.len() == 1
+                            && markdown
+                                .get(range.clone())
+                                .is_some_and(|raw| raw != text.as_ref())));
+                if escaped_first {
+                    let (wrapped, rest) = if first == Some(b'[') && text.starts_with("[[") {
+                        ("[[", &text[2..])
+                    } else {
+                        if text.as_ref() == "[" {
+                            consume_following_bracket_at = Some(range.end);
+                        }
+                        (&text[..1], &text[1..])
+                    };
+                    return Some(Event::InlineHtml(
+                        format!("<{esc_tag}>{wrapped}</{esc_tag}>{}", escape_inline_html(rest)).into(),
+                    ));
+                }
+                if is_second_of_escaped_opener {
+                    return Some(Event::InlineHtml(
+                        format!("<{esc_tag}>[</{esc_tag}>{}", escape_inline_html(&text[1..])).into(),
+                    ));
+                }
+            } else {
+                consume_following_bracket_at = None;
+            }
+            Some(event)
         });
     if html::write_html_fmt(&mut output, parser).is_err() || exceeded {
         return rejected("Markdown exceeds conversion node or nesting limits");
     }
-    from_html(&output.0)
+    from_html_inner(&output.0, Some(&esc_tag))
 }
 
 fn dom_fits(node: NodeRef<'_>, depth: usize, budget: &mut usize) -> bool {
@@ -240,9 +332,11 @@ fn dom_fits(node: NodeRef<'_>, depth: usize, budget: &mut usize) -> bool {
 }
 
 #[derive(Default)]
-struct Converter {
+struct Converter<'a> {
     warnings: BTreeSet<ConversionWarning>,
     budget: Budget,
+    escape_tag: Option<&'a str>,
+    merge_next_text: bool,
 }
 
 fn class(node: NodeRef<'_>, name: &str) -> bool {
@@ -268,7 +362,16 @@ fn checkbox(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
     .then_some(input)
 }
 
-impl Converter {
+impl Converter<'_> {
+    fn is_escape_tag(&self, tag: &str) -> bool {
+        self.escape_tag.is_some_and(|esc| esc == tag)
+    }
+
+    fn is_escape_node(&self, node: NodeRef<'_>) -> bool {
+        self.escape_tag
+            .is_some_and(|esc| node.node_name().is_some_and(|n| n.as_ref() == esc))
+    }
+
     fn warn(&mut self, warning: impl Into<String>) {
         if self.warnings.len() < 128 {
             self.warnings.insert(ConversionWarning(warning.into()));
@@ -355,9 +458,46 @@ impl Converter {
     }
 
     fn text_node(&mut self, text: &str, marks: &[&Mark], out: &mut Vec<Emitted>) -> Bounded<()> {
+        self.text_node_inner(text, marks, out, false)
+    }
+
+    fn text_node_inner(
+        &mut self,
+        text: &str,
+        marks: &[&Mark],
+        out: &mut Vec<Emitted>,
+        from_escape: bool,
+    ) -> Bounded<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let merge = from_escape || self.merge_next_text;
+        self.merge_next_text = from_escape;
         self.budget.text_bytes += text.len();
         if self.budget.text_bytes > MAX_BYTES {
             return Err(Limit);
+        }
+        if merge
+            && let Some(last) = out.last_mut()
+            && last.value.get("type").and_then(Value::as_str) == Some("text")
+            && last
+                .value
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|existing| existing.len() + text.len() <= MAX_TEXT_NODE)
+            && match last.value.get("marks").and_then(Value::as_array) {
+                None => marks.is_empty(),
+                Some(existing) => {
+                    existing.len() == marks.len()
+                        && existing.iter().zip(marks.iter()).all(|(a, b)| a == &b.value)
+                }
+            }
+        {
+            self.budget.bytes(json_string_bytes(text))?;
+            if let Some(existing) = last.value.get("text").and_then(Value::as_str).map(str::to_owned) {
+                last.value["text"] = Value::String(format!("{existing}{text}"));
+            }
+            return Ok(());
         }
         self.budget.node("text", 1)?;
         self.budget
@@ -462,6 +602,12 @@ impl Converter {
             self.warn("Unsupported HTML comment");
         }
         let Some(tag) = n.node_name() else { return Ok(()) };
+        if self.is_escape_tag(tag.as_ref()) {
+            let text = n.text();
+            self.text_node_inner(&text, marks, out, true)?;
+            return Ok(());
+        }
+        self.merge_next_text = false;
         let mut attrs = Attrs::new();
         let before_attrs = self.budget.serialized_bytes;
         let kind = match tag.as_ref() {
@@ -572,29 +718,53 @@ impl Converter {
         // Scan symbolic syntax, without looking up any page or expanding tags.
         // Check no more than 516 bytes per candidate even on malformed input.
         let mut last = 0;
+        let mut skip_until = 0;
         for (start, _) in text.match_indices(['{', '[']) {
-            if start < last {
+            if start < last || start < skip_until {
                 continue;
             }
             let rest = &text[start..];
             let candidate = &rest[..rest.floor_char_boundary(rest.len().min(516))];
+            let escaped_opener = text.as_bytes()[..start]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count()
+                % 2
+                == 1;
+            if escaped_opener && candidate.starts_with("[[") {
+                skip_until = start + 2;
+                continue;
+            }
             let matched = if candidate.starts_with("{{@") {
                 candidate
                     .find("}}")
                     .map(|end| &candidate[..end + 2])
                     .filter(|s| include(s))
                     .map(|s| (s.len(), "includeTag", s, None))
-            } else if let Some(tail) = candidate.strip_prefix("[[") {
-                tail.find("]]").and_then(|end| {
-                    let raw = &tail[..end];
-                    let (target, label) = raw.split_once('|').map_or((raw, None), |(t, l)| (t, Some(l)));
-                    crate::knowledge_graph::valid_doc_wikilink(target, label).then_some((
-                        end + 4,
-                        "wikilink",
-                        target,
-                        label,
-                    ))
-                })
+            } else if !escaped_opener && let Some(tail) = candidate.strip_prefix("[[") {
+                let mut offset = 0;
+                let mut found = None;
+                while let Some(pos) = tail[offset..].find("]]") {
+                    let end = offset + pos;
+                    let escaped_close = tail.as_bytes()[..end]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'\\')
+                        .count()
+                        % 2
+                        == 1;
+                    if !escaped_close {
+                        let raw = &tail[..end];
+                        let (target, label) = raw.split_once('|').map_or((raw, None), |(t, l)| (t, Some(l)));
+                        if crate::knowledge_graph::valid_doc_wikilink(target, label) {
+                            found = Some((end + 4, "wikilink", target, label));
+                        }
+                        break;
+                    }
+                    offset = end + 2;
+                }
+                found
             } else {
                 None
             };
@@ -668,7 +838,9 @@ impl Converter {
                 let summary = n.children_it(false).find(|c| name(*c, "summary"));
                 let text = summary.map_or_else(String::new, |s| {
                     self.attrs(s, &[], |_| false);
-                    if s.children_it(false).any(|c| !c.is_text()) {
+                    if s.children_it(false)
+                        .any(|c| !c.is_text() && !self.is_escape_node(c))
+                    {
                         self.warn("Summary formatting cannot be represented");
                     }
                     self.flattened_attr(s, "summary", 4096)
@@ -708,6 +880,8 @@ impl Converter {
                     if task {
                         if let Some(input) = check {
                             self.attrs(input, &["type", "checked", "disabled"], |_| false);
+                        } else {
+                            self.warn("Mixed bullet and task list items converted to tasks");
                         }
                         self.scalar_attr(
                             &mut flags,
@@ -733,6 +907,7 @@ impl Converter {
                             }
                             content.push(self.node("paragraph", p, inner)?);
                         } else if c.is_element()
+                            && !self.is_escape_node(c)
                             && !matches!(
                                 c.node_name().unwrap_or_default().as_ref(),
                                 "strong"
