@@ -546,19 +546,39 @@ fn safe_native_md_symbol_str(s: &str) -> bool {
         .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '/' | '#' | ','))
 }
 
-fn symbol_needs_html_in_markdown(node: &Node) -> bool {
-    if node.kind != Kind::Wikilink {
+fn safe_native_md_include_target(target: &str) -> bool {
+    let Some(inner) = target.strip_prefix("{{@").and_then(|s| s.strip_suffix("}}")) else {
         return false;
-    }
-    node.attrs
-        .target
-        .as_deref()
-        .is_some_and(|s| !safe_native_md_symbol_str(s))
-        || node
+    };
+    let (digits, section) = match inner.split_once('#') {
+        Some((digits, section)) => (digits, Some(section)),
+        None => (inner, None),
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && section.is_none_or(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+fn symbol_needs_html_in_markdown(node: &Node) -> bool {
+    match node.kind {
+        Kind::Wikilink => {
+            node.attrs
+                .target
+                .as_deref()
+                .is_some_and(|s| !safe_native_md_symbol_str(s))
+                || node
+                    .attrs
+                    .label
+                    .as_deref()
+                    .is_some_and(|s| !safe_native_md_symbol_str(s))
+        }
+        Kind::IncludeTag => node
             .attrs
-            .label
+            .target
             .as_deref()
-            .is_some_and(|s| !safe_native_md_symbol_str(s))
+            .is_none_or(|s| !safe_native_md_include_target(s)),
+        _ => false,
+    }
 }
 
 fn children_have_symbol_boundary(children: &[Node]) -> bool {

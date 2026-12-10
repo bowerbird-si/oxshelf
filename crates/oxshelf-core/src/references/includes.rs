@@ -213,17 +213,8 @@ pub(crate) fn push_active_include_tags(text: &str, found: &mut Vec<String>) {
     if !text.contains("{{@") {
         return;
     }
-    for captures in tag.captures_iter(text) {
-        let Some(m) = captures.get(0) else {
-            continue;
-        };
-        if captures
-            .get(1)
-            .and_then(|g| g.as_str().parse::<u64>().ok())
-            .is_some()
-        {
-            found.push(m.as_str().to_owned());
-        }
+    for m in tag.find_iter(text) {
+        found.push(m.as_str().to_owned());
     }
 }
 
@@ -747,5 +738,14 @@ mod tests {
         let (out, needed) = render_fragment(input, 1, &HashMap::new(), MAX_INCLUDED_BYTES).unwrap();
         assert!(needed.is_empty());
         assert_eq!(out, "start  end {{@junk}}");
+        let conv = crate::doc::from_html(input);
+        assert!(!conv.lossless, "{:?}", conv.warnings);
+        assert!(
+            conv.warnings
+                .iter()
+                .any(|w| w.message().contains("Unsupported include tag")),
+            "{:?}",
+            conv.warnings
+        );
     }
 }

@@ -409,7 +409,7 @@ fn is_legacy_include(s: &str) -> bool {
     };
     let inner = inner.strip_prefix(|c: char| c.is_whitespace()).unwrap_or(inner);
     let digits_len = inner.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 || inner[..digits_len].parse::<u64>().is_err() {
+    if digits_len == 0 {
         return false;
     }
     let rest = &inner[digits_len..];
@@ -1153,27 +1153,12 @@ impl Converter<'_> {
                                     self.inline(child, &mut inner, &[], check)?;
                                 }
                                 content.push(self.node("paragraph", p, inner)?);
-                            } else if self.arena.is_element(c)
+                            } else if let Some(child_tag) = self.arena.node_name(c)
                                 && !self.is_escape_node(c)
-                                && !matches!(
-                                    self.arena.node_name(c).unwrap_or_default(),
-                                    "strong"
-                                        | "b"
-                                        | "em"
-                                        | "i"
-                                        | "u"
-                                        | "s"
-                                        | "del"
-                                        | "code"
-                                        | "a"
-                                        | "img"
-                                        | "br"
-                                        | "span"
-                                        | "input"
-                                )
+                                && is_block_tag(child_tag)
                             {
                                 self.flush_inline_run(&mut inline_run, &mut content)?;
-                                content.extend(self.blocks(&[c])?);
+                                content.extend(self.block(c, child_tag)?);
                             } else if !self.arena.is_ascii_empty(c) || !inline_run.is_empty() {
                                 inline_run.push(c);
                             }
@@ -1486,5 +1471,43 @@ mod tests {
         let quoted_lt = format!("<p><img src=\"/a.png\" alt=\"{}\"></p>", "<b>".repeat(1200));
         let arena = parse_bounded_fragment(&quoted_lt).expect("quoted attribute fits");
         assert!(arena.allocated_nodes() < 16);
+    }
+
+    #[test]
+    fn parser_bounds_pending_table_text_before_flush() {
+        use super::super::dom::parse_bounded_fragment_with_stats;
+
+        let null_split = format!("<table>{}", "a\0".repeat(50_000));
+        assert!(null_split.len() <= MAX_BYTES);
+        let (res, stats) = parse_bounded_fragment_with_stats(&null_split);
+        assert!(res.is_err());
+        assert!(stats.allocated_nodes < 16);
+        assert!(stats.pending_char_tokens <= MAX_NODES + 16);
+        assert!(stats.pending_char_bytes <= MAX_BYTES);
+        assert!(stats.forwarded_text_bytes <= 2 * MAX_BYTES);
+
+        let entity_split = format!("<table>{}", "&#91;".repeat(20_000));
+        assert!(entity_split.len() <= MAX_BYTES);
+        let (res, stats) = parse_bounded_fragment_with_stats(&entity_split);
+        assert!(res.is_err());
+        assert!(stats.allocated_nodes < 16);
+        assert!(stats.pending_char_tokens <= MAX_NODES + 16);
+        assert!(stats.pending_char_bytes <= MAX_BYTES);
+
+        let marker_heavy = format!("<table>{}", "\u{FDD0}".repeat(500_000));
+        assert!(marker_heavy.len() <= MAX_BYTES);
+        let (res, stats) = parse_bounded_fragment_with_stats(&marker_heavy);
+        assert!(res.is_err());
+        assert!(stats.allocated_nodes < 16);
+        assert!(stats.pending_char_bytes <= MAX_BYTES);
+
+        let projected = from_html(&null_split);
+        assert_eq!(projected.doc, Doc::empty());
+        assert!(
+            projected
+                .warnings
+                .iter()
+                .any(|w| w.message().contains("node or nesting limits"))
+        );
     }
 }

@@ -23,6 +23,9 @@ const SENTINEL: NodeId = 1;
 const DUMMY_BASE: NodeId = 1 << 30;
 const MAX_DOM_NODES: usize = MAX_NODES + 16;
 const MAX_ARENA_BYTES: usize = 2 * MAX_BYTES;
+const MAX_PENDING_CHAR_TOKENS: usize = MAX_DOM_NODES;
+const MAX_PENDING_CHAR_BYTES: usize = MAX_BYTES;
+const PENDING_TOKEN_OVERHEAD: usize = std::mem::size_of::<StrTendril>() + 16;
 const CHUNK_BYTES: usize = 4096;
 const ENTITY_MARKER: char = '\u{FDD0}';
 const ESCAPED_ENTITY_MARKER: &str = "\u{FDD0}\u{FDD0}";
@@ -331,6 +334,8 @@ impl DomArena {
 struct BoundedDomSink {
     arena: RefCell<DomArena>,
     exceeded: Rc<Cell<bool>>,
+    pending_char_tokens: Rc<Cell<usize>>,
+    pending_char_bytes: Rc<Cell<usize>>,
 }
 
 impl BoundedDomSink {
@@ -347,6 +352,8 @@ impl BoundedDomSink {
     }
 
     fn append_text(&self, arena: &mut DomArena, parent: NodeId, raw: &str) {
+        self.pending_char_tokens.set(0);
+        self.pending_char_bytes.set(0);
         if self.exceeded.get() || !arena.is_live(parent) {
             return;
         }
@@ -529,6 +536,8 @@ impl TreeSink for BoundedDomSink {
         }
         match new_node {
             NodeOrText::AppendText(raw) => {
+                self.pending_char_tokens.set(0);
+                self.pending_char_bytes.set(0);
                 for_each_marked_segment(&raw, |text, from_entity| {
                     if self.exceeded.get() || !arena.charge_bytes(text.len(), &self.exceeded) {
                         return;
@@ -659,6 +668,9 @@ struct AbortingTokenSink<TB> {
     inner: TB,
     exceeded: Rc<Cell<bool>>,
     pending_entity: Rc<Cell<Option<char>>>,
+    pending_char_tokens: Rc<Cell<usize>>,
+    pending_char_bytes: Rc<Cell<usize>>,
+    forwarded_text_bytes: Cell<usize>,
 }
 
 impl<TB: TokenSink> TokenSink for AbortingTokenSink<TB> {
@@ -678,15 +690,44 @@ impl<TB: TokenSink> TokenSink for AbortingTokenSink<TB> {
                         StrTendril::from(buf)
                     }
                     _ if text.contains(ENTITY_MARKER) => {
+                        if self.pending_char_bytes.get().saturating_add(text.len()) > MAX_PENDING_CHAR_BYTES
+                            || self.forwarded_text_bytes.get().saturating_add(text.len()) > MAX_ARENA_BYTES
+                        {
+                            self.exceeded.set(true);
+                            return TokenSinkResult::Continue;
+                        }
                         StrTendril::from(text.replace(ENTITY_MARKER, ESCAPED_ENTITY_MARKER))
                     }
                     _ => text,
                 };
+                let next_tokens = self.pending_char_tokens.get().saturating_add(1);
+                let next_pending_bytes = self
+                    .pending_char_bytes
+                    .get()
+                    .saturating_add(marked.len())
+                    .saturating_add(PENDING_TOKEN_OVERHEAD);
+                let next_forwarded_bytes = self.forwarded_text_bytes.get().saturating_add(marked.len());
+                if next_tokens > MAX_PENDING_CHAR_TOKENS
+                    || next_pending_bytes > MAX_PENDING_CHAR_BYTES
+                    || next_forwarded_bytes > MAX_ARENA_BYTES
+                {
+                    self.exceeded.set(true);
+                    return TokenSinkResult::Continue;
+                }
+                self.pending_char_tokens.set(next_tokens);
+                self.pending_char_bytes.set(next_pending_bytes);
+                self.forwarded_text_bytes.set(next_forwarded_bytes);
                 Token::CharacterTokens(marked)
+            }
+            Token::NullCharacterToken => {
+                self.pending_entity.set(None);
+                Token::NullCharacterToken
             }
             Token::ParseError(_) => token,
             other => {
                 self.pending_entity.set(None);
+                self.pending_char_tokens.set(0);
+                self.pending_char_bytes.set(0);
                 other
             }
         };
@@ -787,16 +828,37 @@ fn feed_chunk<S: TokenSink>(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct ParseBudgetStats {
+    pub(super) allocated_nodes: usize,
+    pub(super) pending_char_tokens: usize,
+    pub(super) pending_char_bytes: usize,
+    pub(super) forwarded_text_bytes: usize,
+}
+
 /// Parses an HTML fragment with `html5ever`, enforcing `MAX_NODES` and byte
 /// budgets *during* tree construction and preserving exact character-reference
 /// provenance for `[`, `]`, `{`, and `}` through the real HTML5 tokenizer and
 /// tree builder.
 pub(super) fn parse_bounded_fragment(html: &str) -> Result<DomArena, ()> {
+    parse_bounded_fragment_inner(html).0
+}
+
+#[cfg(test)]
+pub(super) fn parse_bounded_fragment_with_stats(html: &str) -> (Result<DomArena, ()>, ParseBudgetStats) {
+    parse_bounded_fragment_inner(html)
+}
+
+fn parse_bounded_fragment_inner(html: &str) -> (Result<DomArena, ()>, ParseBudgetStats) {
     let exceeded = Rc::new(Cell::new(false));
     let pending_entity = Rc::new(Cell::new(None));
+    let pending_char_tokens = Rc::new(Cell::new(0usize));
+    let pending_char_bytes = Rc::new(Cell::new(0usize));
     let sink = BoundedDomSink {
         arena: RefCell::new(DomArena::new()),
         exceeded: Rc::clone(&exceeded),
+        pending_char_tokens: Rc::clone(&pending_char_tokens),
+        pending_char_bytes: Rc::clone(&pending_char_bytes),
     };
     let context_elem = create_element(
         &sink,
@@ -809,6 +871,9 @@ pub(super) fn parse_bounded_fragment(html: &str) -> Result<DomArena, ()> {
         inner: tree_builder,
         exceeded: Rc::clone(&exceeded),
         pending_entity: Rc::clone(&pending_entity),
+        pending_char_tokens: Rc::clone(&pending_char_tokens),
+        pending_char_bytes: Rc::clone(&pending_char_bytes),
+        forwarded_text_bytes: Cell::new(0),
     };
     let tokenizer = Tokenizer::new(
         token_sink,
@@ -819,6 +884,7 @@ pub(super) fn parse_bounded_fragment(html: &str) -> Result<DomArena, ()> {
     );
     let input = BufferQueue::default();
 
+    let mut aborted = false;
     let bytes = html.as_bytes();
     let mut last = 0usize;
     let mut i = 0usize;
@@ -826,30 +892,44 @@ pub(super) fn parse_bounded_fragment(html: &str) -> Result<DomArena, ()> {
         if bytes[i] == b'&'
             && let Some((len, ch)) = decode_symbol_entity(&bytes[i..])
         {
-            if i > last {
-                feed_chunk(&tokenizer, &input, &exceeded, &html[last..i])?;
+            if i > last && feed_chunk(&tokenizer, &input, &exceeded, &html[last..i]).is_err() {
+                aborted = true;
+                break;
             }
             let entity = &html[i..i + len];
             // Feed `&` first so any pending `<` (TagOpen) or preceding character
             // reference flushes under its own state before this reference starts.
-            feed_chunk(&tokenizer, &input, &exceeded, "&")?;
+            if feed_chunk(&tokenizer, &input, &exceeded, "&").is_err() {
+                aborted = true;
+                break;
+            }
             pending_entity.set(Some(ch));
-            feed_chunk(&tokenizer, &input, &exceeded, &entity[1..])?;
+            if feed_chunk(&tokenizer, &input, &exceeded, &entity[1..]).is_err() {
+                aborted = true;
+                break;
+            }
             i += len;
             last = i;
             continue;
         }
         i += 1;
     }
-    if last < html.len() {
-        feed_chunk(&tokenizer, &input, &exceeded, &html[last..])?;
+    if !aborted && last < html.len() && feed_chunk(&tokenizer, &input, &exceeded, &html[last..]).is_err() {
+        aborted = true;
     }
-    if exceeded.get() {
-        return Err(());
+    if !aborted && !exceeded.get() {
+        tokenizer.end();
     }
-    tokenizer.end();
-    if exceeded.get() {
-        return Err(());
-    }
-    tokenizer.sink.inner.sink.finish()
+    let stats = ParseBudgetStats {
+        allocated_nodes: tokenizer.sink.inner.sink.arena.borrow().nodes.len(),
+        pending_char_tokens: pending_char_tokens.get(),
+        pending_char_bytes: pending_char_bytes.get(),
+        forwarded_text_bytes: tokenizer.sink.forwarded_text_bytes.get(),
+    };
+    let result = if aborted || exceeded.get() {
+        Err(())
+    } else {
+        tokenizer.sink.inner.sink.finish()
+    };
+    (result, stats)
 }

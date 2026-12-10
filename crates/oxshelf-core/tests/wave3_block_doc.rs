@@ -679,6 +679,40 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "Open guide"
     );
 
+    // Valid includeTag targets with Markdown-active punctuation (underscores,
+    // colons, dots) must fall back to HTML in Markdown so CommonMark emphasis
+    // never splits or destroys the include on re-import.
+    let md_include_doc = validate(&root(vec![
+        json!({
+            "type": "paragraph",
+            "content": [{"type": "includeTag", "attrs": {"target": "{{@42#a-__part__}}"}}]
+        }),
+        json!({
+            "type": "heading",
+            "attrs": {"level": 2},
+            "content": [{"type": "includeTag", "attrs": {"target": "{{@42#sec_a:1.2}}"}}]
+        }),
+    ]))?;
+    let md_include_rendered = render_markdown(&md_include_doc)?;
+    let md_include_rt = from_markdown(&md_include_rendered);
+    assert!(md_include_rt.lossless, "{:?}", md_include_rt.warnings);
+    assert_eq!(
+        md_include_rt.doc.as_json()["content"][0]["content"][0]["type"],
+        "includeTag"
+    );
+    assert_eq!(
+        md_include_rt.doc.as_json()["content"][0]["content"][0]["attrs"]["target"],
+        "{{@42#a-__part__}}"
+    );
+    assert_eq!(
+        md_include_rt.doc.as_json()["content"][1]["content"][0]["type"],
+        "includeTag"
+    );
+    assert_eq!(
+        md_include_rt.doc.as_json()["content"][1]["content"][0]["attrs"]["target"],
+        "{{@42#sec_a:1.2}}"
+    );
+
     // Entity-bearing wikilinks (`&`) and untrimmed CR/LF/control characters are
     // rejected by doc validation so HTML entity encoding or newlines can never
     // break or diverge between rendered HTML, Markdown, and graph indexing.
@@ -875,6 +909,14 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         ),
         ("<p>{{@ 42}}</p>", "Unsupported include tag"),
         ("<p>{{@42#Section\n}}</p>", "Unsupported include tag"),
+        (
+            "<p>start {{@18446744073709551616#section}} end {{@junk}}</p>",
+            "Unsupported include tag",
+        ),
+        (
+            "<p><strong>{{@18446744073709551616#section}}</strong></p>",
+            "Formatted include tag",
+        ),
         (long_include_html.as_str(), "Unsupported include tag"),
         (long_bold_include_html.as_str(), "Unsupported include tag"),
     ] {
@@ -1073,6 +1115,30 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         literal_marker.doc.as_json()["content"][0]["content"][0]["text"],
         "a\u{FDD0}b"
     );
+
+    // Supported inline formatting such as `<strike>` inside list items and task
+    // items must stay in a single paragraph without splitting the item.
+    for (label, list_html) in [
+        ("bullet", "<ul><li>before <strike>old</strike> after</li></ul>"),
+        (
+            "task",
+            "<ul class=\"task-list\"><li><input type=\"checkbox\" checked> before <strike>old</strike> after</li></ul>",
+        ),
+    ] {
+        let conv = from_html(list_html);
+        assert!(conv.lossless, "{label}: {:?}", conv.warnings);
+        let item_blocks = conv.doc.as_json()["content"][0]["content"][0]["content"]
+            .as_array()
+            .expect("list item blocks");
+        assert_eq!(item_blocks.len(), 1, "{label}: {}", conv.doc.as_json());
+        assert_eq!(item_blocks[0]["type"], "paragraph", "{label}");
+        let runs = item_blocks[0]["content"].as_array().expect("paragraph inline");
+        assert_eq!(runs.len(), 3, "{label}: {runs:?}");
+        assert_eq!(runs[0]["text"].as_str().map(str::trim_start), Some("before "));
+        assert_eq!(runs[1]["text"], "old");
+        assert_eq!(runs[1]["marks"][0]["type"], "strike");
+        assert_eq!(runs[2]["text"], " after");
+    }
 
     // A literal `[` immediately before a Wikilink must preserve the graph
     // reference in BOTH HTML and Markdown projections and roundtrip cleanly.
