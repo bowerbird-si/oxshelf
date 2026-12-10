@@ -503,27 +503,41 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "Open guide"
     );
 
-    // Entity-bearing wikilinks (`&`) are rejected by doc validation so HTML
-    // entity encoding can never diverge between rendered HTML, Markdown, and
-    // raw-byte graph indexing; legacy HTML/Markdown links with `&` or `\`
-    // report conversion loss instead of silently dropping graph links.
+    // Entity-bearing wikilinks (`&`) and untrimmed CR/LF/control characters are
+    // rejected by doc validation so HTML entity encoding or newlines can never
+    // break or diverge between rendered HTML, Markdown, and graph indexing.
     for bad in [
         json!({"type": "wikilink", "attrs": {"target": "R&D"}}),
         json!({"type": "wikilink", "attrs": {"target": "R&amp;D"}}),
         json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "A & B"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide\n"}}),
+        json!({"type": "wikilink", "attrs": {"target": "\nGuide"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide\r"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "Read\n"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "Read\t"}}),
     ] {
         assert!(validate(&root(vec![json!({"type": "paragraph", "content": [bad]})])).is_err());
     }
 
     // Valid wikilinks with Markdown-active characters (math `$x$`, emphasis
-    // `*Read*`, quotes, dashes) must preserve exact target, label, and graph
+    // `*Read*`, quotes, dashes) — including after a blank line (`\n\n`) in the
+    // preceding text node — must preserve exact target, label, and graph
     // extraction in BOTH HTML and Markdown projections.
-    let special_wiki = validate(&root(vec![json!({
-        "type": "paragraph",
-        "content": [
-            {"type": "wikilink", "attrs": {"target": "Cost $x$ -- v1.2", "label": "*Read* \"now\" 'ok'"}}
-        ]
-    })]))?;
+    let special_wiki = validate(&root(vec![
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "wikilink", "attrs": {"target": "Cost $x$ -- v1.2", "label": "*Read* \"now\" 'ok'"}}
+            ]
+        }),
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "Intro\n\n"},
+                {"type": "wikilink", "attrs": {"target": "Cost $x$"}}
+            ]
+        }),
+    ]))?;
     let special_html = render_html(&special_wiki)?;
     let special_md = render_markdown(&special_wiki)?;
     for (format, links) in [
@@ -536,9 +550,10 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             oxshelf_core::knowledge_graph::wikilink_spans(&special_md, true),
         ),
     ] {
-        assert_eq!(links.len(), 1, "{format}: {links:?}");
+        assert_eq!(links.len(), 2, "{format}: {links:?} in {special_md}");
         assert_eq!(links[0].1.raw_target(), "Cost $x$ -- v1.2", "{format}");
         assert_eq!(links[0].1.alias(), Some("*Read* \"now\" 'ok'"), "{format}");
+        assert_eq!(links[1].1.raw_target(), "Cost $x$", "{format}");
     }
     for (format, reimported) in [
         ("html", from_html(&special_html)),
@@ -549,11 +564,16 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert_eq!(link["type"], "wikilink", "{format}: {link}");
         assert_eq!(link["attrs"]["target"], "Cost $x$ -- v1.2", "{format}: {link}");
         assert_eq!(link["attrs"]["label"], "*Read* \"now\" 'ok'", "{format}: {link}");
+        let p2 = &reimported.doc.as_json()["content"][1]["content"];
+        assert_eq!(p2[0]["text"], "Intro\n\n", "{format}: {p2}");
+        assert_eq!(p2[1]["type"], "wikilink", "{format}: {p2}");
+        assert_eq!(p2[1]["attrs"]["target"], "Cost $x$", "{format}: {p2}");
     }
 
-    // Legacy HTML containing an active graph wikilink that doc schema v1
-    // cannot preserve (unformatted OR inside formatting tags like <strong>)
-    // must report conversion loss, while code and anchor exclusions stay clean.
+    // Legacy HTML containing an active graph wikilink or active legacy include
+    // (including spaced `{{@ 42}}` inside formatting or prose) that doc schema
+    // v1 cannot preserve must report conversion loss, while code/anchor
+    // exclusions and entity-encoded brackets stay clean.
     for lossy_link_html in [
         "<p>[[Ops\\Guide]]</p>",
         "<p><strong>[[Ops\\Guide]]</strong></p>",
@@ -570,6 +590,22 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             conv.warnings
         );
     }
+    for (lossy_inc_html, marker) in [
+        ("<p><strong>{{@ 42}}</strong></p>", "Formatted include tag"),
+        (
+            "<p><strong>{{@42#Section One}}</strong></p>",
+            "Formatted include tag",
+        ),
+        ("<p>{{@ 42}}</p>", "Unsupported include tag"),
+    ] {
+        let conv = from_html(lossy_inc_html);
+        assert!(!conv.lossless, "expected loss warning for {lossy_inc_html}");
+        assert!(
+            conv.warnings.iter().any(|w| w.message().contains(marker)),
+            "{lossy_inc_html}: {:?}",
+            conv.warnings
+        );
+    }
     for excluded_html in [
         "<p><code>[[Ops\\Guide]]</code></p>",
         "<p><a href=\"/docs\">[[Ops\\Guide]]</a></p>",
@@ -578,6 +614,50 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         let conv = from_html(excluded_html);
         assert!(conv.lossless, "{excluded_html}: {:?}", conv.warnings);
     }
+
+    // Entity-encoded HTML brackets/braces are not active raw-byte graph links
+    // or includes; conversion must keep them literal without activating links.
+    for encoded_html in [
+        "<p>&#91;&#91;Guide]]</p>",
+        "<p>&lbrack;[Guide]]</p>",
+        "<p>&#x5b;&#x5b;Guide]]</p>",
+        "<p>[[Guide&#93;]</p>",
+        "<p><strong>&#91;&#91;Guide]]</strong></p>",
+    ] {
+        let conv = from_html(encoded_html);
+        assert!(conv.lossless, "{encoded_html}: {:?}", conv.warnings);
+        assert!(
+            !conv.doc.as_json().to_string().contains("\"wikilink\""),
+            "{encoded_html}: {}",
+            conv.doc.as_json()
+        );
+        assert!(oxshelf_core::knowledge_graph::wikilink_spans(&render_html(&conv.doc)?, false).is_empty());
+        assert!(oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&conv.doc)?, true).is_empty());
+    }
+    let encoded_inc = from_html("<p>&#123;&#123;@123}}</p>");
+    assert!(encoded_inc.lossless, "{:?}", encoded_inc.warnings);
+    assert!(!encoded_inc.doc.as_json().to_string().contains("\"includeTag\""));
+    let (_, enc_inc_needed) = oxshelf_core::references::PageIncludeParser::render_fragment(
+        &render_html(&encoded_inc.doc)?,
+        1,
+        &empty_cache,
+        65536,
+    )?;
+    assert!(enc_inc_needed.is_empty());
+    let entity_then_real = from_html("<p>&#91;[[Guide]]</p>");
+    assert!(entity_then_real.lossless, "{:?}", entity_then_real.warnings);
+    assert_eq!(
+        entity_then_real.doc.as_json()["content"][0]["content"][0]["text"],
+        "["
+    );
+    assert_eq!(
+        entity_then_real.doc.as_json()["content"][0]["content"][1]["type"],
+        "wikilink"
+    );
+    assert_eq!(
+        entity_then_real.doc.as_json()["content"][0]["content"][1]["attrs"]["target"],
+        "Guide"
+    );
 
     // A literal `[` immediately before a Wikilink must preserve the graph
     // reference in BOTH HTML and Markdown projections and roundtrip cleanly.

@@ -398,12 +398,14 @@ pub(crate) fn is_graph_wikilink(raw: &str) -> bool {
 }
 
 pub(crate) fn valid_doc_wikilink(raw: &str, label: Option<&str>) -> bool {
-    !raw.contains('|')
+    !raw.chars().any(char::is_control)
+        && !raw.contains('|')
         && !raw.contains('\\')
         && !raw.contains('&')
         && !raw.contains("{{@")
         && label.is_none_or(|s| {
-            !s.contains('|')
+            !s.chars().any(char::is_control)
+                && !s.contains('|')
                 && !s.contains('\\')
                 && !s.contains('&')
                 && !s.contains("{{@")

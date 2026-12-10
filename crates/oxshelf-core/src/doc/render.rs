@@ -71,7 +71,7 @@ fn escaped(out: &mut Output, value: &str) -> fmt::Result {
 
 fn escaped_markdown_plain(out: &mut Output, value: &str) -> fmt::Result {
     let mut rest = value;
-    while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\']) {
+    while let Some(i) = rest.find(['&', '<', '>', '"', '\'', '[', '{', '\\', '\n', '\r']) {
         out.write_str(&rest[..i])?;
         out.write_str(match rest.as_bytes()[i] {
             b'&' => "&amp;",
@@ -81,7 +81,9 @@ fn escaped_markdown_plain(out: &mut Output, value: &str) -> fmt::Result {
             b'\'' => "&#39;",
             b'[' => "&#91;",
             b'{' => "&#123;",
-            _ => "&#92;",
+            b'\\' => "&#92;",
+            b'\n' => "&#10;",
+            _ => "&#13;",
         })?;
         rest = &rest[i + 1..];
     }

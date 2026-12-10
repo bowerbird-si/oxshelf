@@ -151,11 +151,204 @@ pub fn from_html(html: &str) -> ConversionResult {
     from_html_inner(html, None)
 }
 
+fn decode_symbol_entity(bytes: &[u8]) -> Option<(usize, char)> {
+    if bytes.first() != Some(&b'&') {
+        return None;
+    }
+    for &(name, ch) in &[
+        (b"&lsqb;" as &[u8], '['),
+        (b"&lbrack;", '['),
+        (b"&rsqb;", ']'),
+        (b"&rbrack;", ']'),
+        (b"&lcub;", '{'),
+        (b"&lbrace;", '{'),
+        (b"&rcub;", '}'),
+        (b"&rbrace;", '}'),
+    ] {
+        if bytes.starts_with(name) {
+            return Some((name.len(), ch));
+        }
+    }
+    if bytes.get(1) != Some(&b'#') {
+        return None;
+    }
+    let (radix, mut j) = match bytes.get(2) {
+        Some(b'x' | b'X') => (16u32, 3usize),
+        _ => (10u32, 2usize),
+    };
+    let start_digits = j;
+    let mut value: u32 = 0;
+    while j < bytes.len() && j - start_digits < 32 {
+        let d = match bytes[j] {
+            b'0'..=b'9' => u32::from(bytes[j] - b'0'),
+            b'a'..=b'f' if radix == 16 => u32::from(bytes[j] - b'a') + 10,
+            b'A'..=b'F' if radix == 16 => u32::from(bytes[j] - b'A') + 10,
+            _ => break,
+        };
+        value = value.saturating_mul(radix).saturating_add(d);
+        j += 1;
+    }
+    if j == start_digits {
+        return None;
+    }
+    if bytes.get(j) == Some(&b';') {
+        j += 1;
+    }
+    let ch = match value {
+        91 => '[',
+        93 => ']',
+        123 => '{',
+        125 => '}',
+        _ => return None,
+    };
+    Some((j, ch))
+}
+
+fn blocked_html_tag(name: &str) -> Option<&'static str> {
+    ["code", "pre", "script", "style", "textarea", "title", "xmp"]
+        .into_iter()
+        .find(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+/// Wraps HTML character references that decode to `[`, `]`, `{`, or `}` outside
+/// tags, comments, and raw/code elements in the internal unforgeable escape tag
+/// so `from_html` never promotes entity-encoded brackets or braces into active
+/// wikilinks or includes.
+fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Option<std::borrow::Cow<'a, str>> {
+    if !html.contains('&') {
+        return Some(std::borrow::Cow::Borrowed(html));
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut in_comment = false;
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+    let mut blocked: Option<&'static str> = None;
+    let mut blocked_depth = 0usize;
+
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i..].starts_with(b"-->") {
+                in_comment = false;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_tag {
+            if let Some(q) = quote {
+                if bytes[i] == q {
+                    quote = None;
+                }
+            } else if matches!(bytes[i], b'"' | b'\'') {
+                quote = Some(bytes[i]);
+            } else if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!'))
+        {
+            let close = bytes[i + 1] == b'/';
+            let name_start = i + 1 + usize::from(close);
+            let mut name_end = name_start;
+            while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+                name_end += 1;
+            }
+            let tag_name = &html[name_start..name_end];
+            let valid_delim = bytes
+                .get(name_end)
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+            if valid_delim && let Some(matched) = blocked_html_tag(tag_name) {
+                let raw_text = matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp"));
+                if raw_text && !(close && blocked == Some(matched)) {
+                    i += 1;
+                    continue;
+                }
+                if close && blocked == Some(matched) {
+                    blocked_depth -= 1;
+                    if blocked_depth == 0 {
+                        blocked = None;
+                    }
+                } else if !close
+                    && (blocked.is_none() || (blocked == Some(matched) && matches!(matched, "code" | "pre")))
+                {
+                    blocked = Some(matched);
+                    blocked_depth += 1;
+                }
+            } else if matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp")) {
+                i += 1;
+                continue;
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if blocked.is_none()
+            && bytes[i] == b'&'
+            && let Some((len, ch)) = decode_symbol_entity(&bytes[i..])
+        {
+            if out.is_empty() {
+                out.reserve(html.len() + 64);
+            }
+            out.push_str(&html[last..i]);
+            out.push('<');
+            out.push_str(esc_tag);
+            out.push('>');
+            out.push(ch);
+            out.push_str("</");
+            out.push_str(esc_tag);
+            out.push('>');
+            if out.len() > MAX_BYTES {
+                return None;
+            }
+            i += len;
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    if out.is_empty() {
+        Some(std::borrow::Cow::Borrowed(html))
+    } else {
+        out.push_str(&html[last..]);
+        (out.len() <= MAX_BYTES).then_some(std::borrow::Cow::Owned(out))
+    }
+}
+
 fn from_html_inner(html: &str, escape_tag: Option<&str>) -> ConversionResult {
     if html.len() > MAX_BYTES {
         return rejected("HTML input exceeds 2 MiB");
     }
-    let dom = Document::fragment(html);
+    let owned_tag;
+    let effective_tag = if let Some(tag) = escape_tag {
+        Some(tag)
+    } else if html.contains('&') {
+        owned_tag = unique_escape_tag(html);
+        Some(owned_tag.as_str())
+    } else {
+        None
+    };
+    let html = match effective_tag {
+        Some(tag) => match guard_html_entities(html, tag) {
+            Some(guarded) => guarded,
+            None => return rejected("HTML input exceeds 2 MiB"),
+        },
+        None => std::borrow::Cow::Borrowed(html),
+    };
+    let dom = Document::fragment(html.as_ref());
     let Some(root) = dom.root().first_element_child() else {
         return result(Doc::empty(), BTreeSet::new());
     };
@@ -166,7 +359,7 @@ fn from_html_inner(html: &str, escape_tag: Option<&str>) -> ConversionResult {
         return rejected("HTML exceeds conversion node or nesting limits");
     }
     let mut converter = Converter {
-        escape_tag,
+        escape_tag: effective_tag,
         ..Converter::default()
     };
     let output = converter
@@ -368,11 +561,26 @@ fn name(node: NodeRef<'_>, expected: &str) -> bool {
     node.node_name().is_some_and(|n| n.as_ref() == expected)
 }
 
-fn is_include_guard_span(node: NodeRef<'_>) -> bool {
-    name(node, "span")
-        && node.attrs().is_empty()
-        && node.children_it(false).all(|child| child.is_text())
-        && matches!(node.text().as_ref(), "{" | "[")
+/// Matches BookStack's legacy include tag grammar (`references/includes.rs`)
+/// so conversion warns when an active legacy include (such as `{{@ 42}}`)
+/// cannot be preserved as a canonical `includeTag` node.
+fn is_legacy_include(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix("{{@").and_then(|s| s.strip_suffix("}}")) else {
+        return false;
+    };
+    let inner = inner.strip_prefix(|c: char| c.is_whitespace()).unwrap_or(inner);
+    let digits_len = inner.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || inner[..digits_len].parse::<u64>().is_err() {
+        return false;
+    }
+    let rest = &inner[digits_len..];
+    if rest.trim().is_empty() {
+        return true;
+    }
+    let Some(section) = rest.trim_start().strip_prefix('#') else {
+        return false;
+    };
+    !section.contains(['}', '\r', '\n'])
 }
 
 fn checkbox(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
@@ -397,6 +605,15 @@ impl Converter<'_> {
     fn is_escape_node(&self, node: NodeRef<'_>) -> bool {
         self.escape_tag
             .is_some_and(|esc| node.node_name().is_some_and(|n| n.as_ref() == esc))
+    }
+
+    fn is_guard_span(&self, node: NodeRef<'_>) -> bool {
+        name(node, "span")
+            && node.attrs().is_empty()
+            && node
+                .children_it(false)
+                .all(|child| child.is_text() || self.is_escape_node(child))
+            && matches!(node.text().as_ref(), "{" | "[")
     }
 
     fn warn(&mut self, warning: impl Into<String>) {
@@ -655,7 +872,7 @@ impl Converter<'_> {
                     });
                     if !marks.is_empty()
                         || n.children_it(false)
-                            .any(|c| !c.is_text() && !is_include_guard_span(c))
+                            .any(|c| !c.is_text() && !self.is_escape_node(c) && !self.is_guard_span(c))
                     {
                         self.warn("Mention formatting cannot be represented");
                     }
@@ -764,7 +981,7 @@ impl Converter<'_> {
                 if candidate
                     .find("}}")
                     .map(|end| &candidate[..end + 2])
-                    .is_some_and(include)
+                    .is_some_and(is_legacy_include)
                 {
                     self.warn("Formatted include tag cannot be preserved as an include");
                 }
@@ -824,11 +1041,17 @@ impl Converter<'_> {
                 continue;
             }
             let matched = if !escaped_opener && candidate.starts_with("{{@") {
-                candidate
-                    .find("}}")
-                    .map(|end| &candidate[..end + 2])
-                    .filter(|s| include(s))
-                    .map(|s| (s.len(), "includeTag", s, None))
+                candidate.find("}}").and_then(|end| {
+                    let slice = &candidate[..end + 2];
+                    if include(slice) {
+                        Some((slice.len(), "includeTag", slice, None))
+                    } else {
+                        if is_legacy_include(slice) {
+                            self.warn("Unsupported include tag syntax cannot be preserved as an include");
+                        }
+                        None
+                    }
+                })
             } else if !escaped_opener && let Some(tail) = candidate.strip_prefix("[[") {
                 let mut offset = 0;
                 let mut found = None;
@@ -928,7 +1151,7 @@ impl Converter<'_> {
                 let text = summary.map_or_else(String::new, |s| {
                     self.attrs(s, &[], |_| false);
                     if s.children_it(false)
-                        .any(|c| !c.is_text() && !self.is_escape_node(c) && !is_include_guard_span(c))
+                        .any(|c| !c.is_text() && !self.is_escape_node(c) && !self.is_guard_span(c))
                     {
                         self.warn("Summary formatting cannot be represented");
                     }
@@ -1056,7 +1279,7 @@ impl Converter<'_> {
                     self.attrs(code, &["class"], |s| lang(s).is_some());
                     if code
                         .children_it(false)
-                        .any(|c| !c.is_text() && !is_include_guard_span(c))
+                        .any(|c| !c.is_text() && !self.is_guard_span(c))
                     {
                         self.warn("Unsupported code block markup");
                     }
@@ -1158,7 +1381,7 @@ impl Converter<'_> {
                     let alt = self.flattened_attr(n, "alt", 4096);
                     self.string_attr(&mut attrs, "alt", &alt)?;
                     if n.children_it(false)
-                        .any(|c| !c.is_text() && !is_include_guard_span(c))
+                        .any(|c| !c.is_text() && !self.is_escape_node(c) && !self.is_guard_span(c))
                     {
                         self.warn("Unsupported drawing wrapper content");
                     }
