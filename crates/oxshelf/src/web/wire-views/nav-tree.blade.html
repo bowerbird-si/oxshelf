@@ -17,7 +17,7 @@
                                         <ul>
                                             @foreach(item in book.children)
                                                 <li wire:key="node-{{ item.kind }}-{{ item.id }}">
-                                                    <a href="{{ item.url }}" wire:navigate data-kind="{{ item.kind }}">{{ item.name }}</a>
+                                                    <a href="{{ item.url }}" data-kind="{{ item.kind }}">{{ item.name }}</a>
                                                 </li>
                                             @endforeach
                                         </ul>
@@ -37,7 +37,7 @@
                         <ul>
                             @foreach(item in book.children)
                                 <li wire:key="node-{{ item.kind }}-{{ item.id }}">
-                                    <a href="{{ item.url }}" wire:navigate data-kind="{{ item.kind }}">{{ item.name }}</a>
+                                    <a href="{{ item.url }}" data-kind="{{ item.kind }}">{{ item.name }}</a>
                                 </li>
                             @endforeach
                         </ul>

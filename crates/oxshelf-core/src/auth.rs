@@ -20,6 +20,22 @@ use subtle::ConstantTimeEq;
 const DUMMY_HASH_BODY: &str = "N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
 const BCRYPT_COSTS: std::ops::RangeInclusive<u32> = 4..=31;
 
+/// Deterministically derives an Oxwire session-binding secret for an existing
+/// session that predates explicit `_oxwire_bind` pre-seeding, so concurrent
+/// first mounts on the same session agree on one binding value.
+pub fn derive_session_binding(key: &[u8; 32], session_id: &str, csrf: &str) -> String {
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
+        return String::new();
+    };
+    mac.update(b"oxshelf wire session binding\0");
+    mac.update(&(session_id.len() as u64).to_be_bytes());
+    mac.update(session_id.as_bytes());
+    mac.update(b"\0");
+    mac.update(&(csrf.len() as u64).to_be_bytes());
+    mac.update(csrf.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
 #[derive(Clone)]
 pub(crate) struct AuthPolicy {
     method: String,

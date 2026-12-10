@@ -158,8 +158,9 @@ async fn slice_host(
     laravel::view::use_csp_nonce(&host.view.csp_nonce);
     let dark = host
         .view
-        .settings
+        .preferences
         .get("dark-mode-enabled")
+        .or_else(|| host.view.settings.get("dark-mode-enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let lang = if host.view.locale.is_empty() {
@@ -192,12 +193,8 @@ async fn slice_host_b(request: laravel::http::Request) -> oxwire::Result<oxwire:
 async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
     let url = app.config.url(&[])?;
     // Multi-worker deployments must set the same APP_KEY so snapshot HMAC keys
-    // match across workers. The random fallback is for a single worker only.
-    let key = app
-        .config
-        .app_key()
-        .map_or_else(rand::random, |key| *key.as_bytes());
-    let key = format!("base64:{}", STANDARD.encode(key));
+    // match across workers. The random fallback in WebApp::new is for a single worker only.
+    let key = format!("base64:{}", STANDARD.encode(app.wire_key));
     let prefix = app.location(PREFIX);
     let update = app.location(UPDATE);
     let script = app.location(SCRIPT);
@@ -354,6 +351,12 @@ pub(super) async fn forward(
     seed.insert("_token".into(), json!(req.session.csrf));
     if let Some(binding) = req.session.wire.get(BINDING).and_then(Value::as_str) {
         seed.insert(BINDING.into(), json!(binding));
+    } else if is_mount && let Some(session_id) = req.session_id.as_deref() {
+        // Legacy sessions created before `_oxwire_bind` pre-seeding derive one
+        // deterministic binding on mount so concurrent first mounts agree.
+        let derived =
+            oxshelf_core::auth::derive_session_binding(&req.app.wire_key, session_id, &req.session.csrf);
+        seed.insert(BINDING.into(), Value::String(derived));
     }
     request.extensions_mut().insert(SessionSeed(seed));
     if let Some(ip) = req.client_ip {

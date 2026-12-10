@@ -466,6 +466,28 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
             .ok_or("tree html 2")?;
         assert!(tree_html_2.contains("Deployment Guide"));
         assert!(!tree_html_2.contains("Secret Incident Key"));
+        assert!(
+            !tree_html_2.contains("wire:navigate"),
+            "legacy book/chapter/page destinations must use full document loads across layout/CSP boundary"
+        );
+
+        // Locked tree expansion arrays must reject direct property updates.
+        let locked_write = h
+            .wire_post(
+                &h.cookie,
+                CSRF,
+                json!([{
+                    "snapshot": tree_snap_2,
+                    "updates": {"expanded_shelves": [1, 2, 3]},
+                    "calls": [],
+                }]),
+            )
+            .await?;
+        assert!(
+            !locked_write.status().is_success(),
+            "direct property write to locked expanded_shelves must fail, got {}",
+            locked_write.status()
+        );
 
         // Update 3: update sibling ox-cmd-palette independently -> finds Deployment Guide, hides Secret Incident Key.
         let res = h
@@ -484,9 +506,42 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
             .as_str()
             .ok_or("palette html")?;
         assert!(pal_html.contains("Deployment Guide"));
+        assert!(
+            !pal_html.contains("wire:navigate"),
+            "palette legacy destinations must not cross layout/CSP boundary with wire:navigate"
+        );
         let pal_snap_2 = payload["components"][0]["snapshot"]
             .as_str()
             .ok_or("pal snap 2")?
+            .to_owned();
+
+        // Direct oversized query property writes must still enforce the 200-char cap.
+        let huge_query = "a".repeat(320);
+        let clamped_res = h
+            .wire_post(
+                &h.cookie,
+                CSRF,
+                json!([{
+                    "snapshot": pal_snap_2,
+                    "updates": {"query": huge_query},
+                    "calls": [],
+                }]),
+            )
+            .await?;
+        let clamped_payload: Value = serde_json::from_str(&body_text(clamped_res, StatusCode::OK).await?)?;
+        let clamped_snap: Value = serde_json::from_str(
+            clamped_payload["components"][0]["snapshot"]
+                .as_str()
+                .ok_or("clamped snap")?,
+        )?;
+        assert_eq!(
+            clamped_snap["data"]["query"].as_str().map(str::len),
+            Some(200),
+            "direct query update must clamp to 200 chars"
+        );
+        let pal_snap_3 = clamped_payload["components"][0]["snapshot"]
+            .as_str()
+            .ok_or("pal snap 3")?
             .to_owned();
 
         let res = h
@@ -494,7 +549,7 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
                 &h.cookie,
                 CSRF,
                 json!([{
-                    "snapshot": pal_snap_2,
+                    "snapshot": pal_snap_3,
                     "updates": {"query": "Secret"},
                     "calls": [],
                 }]),
@@ -507,7 +562,10 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
         assert!(!pal_html_2.contains("Secret Incident Key"));
         assert!(!pal_html_2.contains("Secret Runbook"));
 
-        // Verify page B produces a distinct per-response CSP nonce and supports wire:navigate header.
+        // Verify user dark-mode preference renders dark class on first paint.
+        oxshelf_core::settings::SettingsRepo::new(&f.repo)
+            .set(&format!("user:{}:dark-mode-enabled", reader.id), &json!(true))
+            .await?;
         let res_b = h
             .send(
                 Method::GET,
@@ -520,6 +578,10 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
         assert_ne!(nonce_a, nonce_b, "each response must mint a fresh CSP nonce");
         let html_b = body_text(res_b, StatusCode::OK).await?;
         assert!(html_b.contains(&format!("nonce=\"{nonce_b}\"")));
+        assert!(
+            html_b.contains("class=\"dark\""),
+            "shell must read user dark-mode preference"
+        );
         assert!(html_b.contains("Secondary Shell"));
         Ok(())
     })
@@ -559,7 +621,8 @@ async fn wave0_cross_component_batch_acl_concurrent_mounts_and_logout_isolation(
             .await?;
         h.sign_in_as(&f, user.id).await?;
 
-        // Concurrent first mounts on the same session must both succeed without clobbering the binding.
+        // Concurrent first mounts on an unseeded legacy v1 session must both
+        // agree on one binding and both snapshots must succeed before revocation.
         let (r1, r2) = tokio::join!(h.get("/_v2/shell"), h.get("/settings/audit"));
         let html_shell = body_text(r1?, StatusCode::OK).await?;
         let html_audit = body_text(r2?, StatusCode::OK).await?;
@@ -573,6 +636,24 @@ async fn wave0_cross_component_batch_acl_concurrent_mounts_and_logout_isolation(
             .find(|(n, _)| n == "audit-log")
             .map(|(_, s)| s)
             .ok_or("missing audit snap")?;
+
+        // Prove BOTH snapshots from the concurrent legacy mounts work.
+        let both_tree = h
+            .wire_post(
+                &h.cookie,
+                CSRF,
+                json!([{"snapshot": tree_snap, "updates": {}, "calls": []}]),
+            )
+            .await?;
+        assert_eq!(both_tree.status(), StatusCode::OK);
+        let both_audit = h
+            .wire_post(
+                &h.cookie,
+                CSRF,
+                json!([{"snapshot": audit_snap, "updates": {}, "calls": [{"method": "apply_filters", "params": []}]}]),
+            )
+            .await?;
+        assert_eq!(both_audit.status(), StatusCode::OK);
 
         // Revoke SettingsManage while keeping BookViewAll.
         role.permissions = &[Permission::BookViewAll, Permission::PageViewAll];

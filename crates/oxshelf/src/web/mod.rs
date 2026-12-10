@@ -83,6 +83,7 @@ pub struct WebApp {
     public: PathBuf,
     theme: m4c_themes::ActiveTheme,
     wire: tokio::sync::OnceCell<Router>,
+    wire_key: [u8; 32],
     root: PathBuf,
     media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
@@ -165,6 +166,7 @@ impl WebApp {
                 .ok()
                 .map(Arc::new),
         };
+        let wire_key = config.app_key().map_or_else(rand::random, |key| *key.as_bytes());
         Ok(Self {
             media_storage,
             ssr_validator: oxshelf_core::ssr::SsrUrlValidator::from_config(&config),
@@ -182,6 +184,7 @@ impl WebApp {
             views,
             theme,
             wire: Default::default(),
+            wire_key,
             public: assets.root().join("public"),
             root: root.to_path_buf(),
             secure,

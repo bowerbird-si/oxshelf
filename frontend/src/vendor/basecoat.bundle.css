@@ -360,7 +360,7 @@
     &:has(> :is(.dropdown-menu, .popover, .select) > [data-popover][aria-hidden='false']) {
       @apply relative z-50;
     }
-    
+
     > .input {
       @apply flex-1;
     }
@@ -384,14 +384,14 @@
       > :is(.dropdown-menu, .popover, .select):not(:last-child) > button {
         @apply rounded-e-none;
       }
-    }  
+    }
     &[data-orientation='vertical'] {
       @apply flex-col;
 
       > hr[role='separator'] {
         @apply w-auto h-px mx-px my-0;
       }
-      
+
       > *:not(:first-child),
       > :is(.dropdown-menu, .popover, .select):not(:first-child) > button {
         @apply rounded-t-none border-t-0;
@@ -1157,7 +1157,7 @@
   .field > input[type='checkbox']:not([role='switch']),
   .input[type='checkbox']:not([role='switch']) {
     @apply relative shrink-0 appearance-none outline-none disabled:cursor-not-allowed disabled:opacity-50;
-    
+
     &:indeterminate::after {
       @apply block h-0.5 w-2.5 bg-current content-[''];
     }

@@ -28,7 +28,9 @@ async fn content_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
 #[oxwire::component(name = "ox-nav-tree", view = "oxshelf-wire::nav-tree", guard = content_guard)]
 #[derive(Default, Deserialize, Serialize)]
 struct NavTree {
+    #[locked]
     expanded_shelves: Vec<u64>,
+    #[locked]
     expanded_books: Vec<u64>,
 }
 

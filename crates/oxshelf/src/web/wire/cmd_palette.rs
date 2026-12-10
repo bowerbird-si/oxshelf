@@ -33,6 +33,15 @@ struct CmdPalette {
     query: String,
 }
 
+impl oxwire::Hooks for CmdPalette {
+    fn updated(&mut self, path: &oxwire::Path<'_>, _: &mut Cx) -> oxwire::Result<()> {
+        if matches!(path.segments(), ["query"]) {
+            self.query = self.query.chars().take(200).collect();
+        }
+        Ok(())
+    }
+}
+
 #[oxwire::actions]
 impl CmdPalette {
     pub fn set_query(&mut self, query: String) {
