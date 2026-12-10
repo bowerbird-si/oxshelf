@@ -2,7 +2,6 @@ mod admin;
 mod api;
 mod api_docs;
 mod api_tokens_web;
-mod audit_wire;
 mod auth;
 mod input;
 mod ldap;
@@ -20,6 +19,7 @@ mod oidc;
 mod saml2;
 mod social;
 mod wiki;
+mod wire;
 
 use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
 use crate::Services;
@@ -82,7 +82,7 @@ pub struct WebApp {
     views: ViewEngine,
     public: PathBuf,
     theme: m4c_themes::ActiveTheme,
-    audit_wire: tokio::sync::OnceCell<Router>,
+    wire: tokio::sync::OnceCell<Router>,
     root: PathBuf,
     media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
@@ -181,7 +181,7 @@ impl WebApp {
             services,
             views,
             theme,
-            audit_wire: Default::default(),
+            wire: Default::default(),
             public: assets.root().join("public"),
             root: root.to_path_buf(),
             secure,
@@ -385,8 +385,8 @@ fn maybe_spawn_cache_gc(app: &Arc<WebApp>) {
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
     csrf: String,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    audit_wire: Map<String, Value>,
+    #[serde(default, alias = "audit_wire", skip_serializing_if = "Map::is_empty")]
+    wire: Map<String, Value>,
     user_id: Option<u32>,
     #[serde(default)]
     security_epoch: u64,
@@ -595,7 +595,7 @@ struct WebRequest<'a> {
     form: Fields,
     // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
-    audit_wire_body: Option<Bytes>,
+    wire_body: Option<Bytes>,
     files: Vec<UploadedFile>,
     _upload_permit: Option<UploadPermit>,
     headers: &'a HeaderMap,
@@ -712,7 +712,7 @@ impl WebRequest<'_> {
     fn sign_in(&mut self, actor: Option<&UserContext>) {
         self.rotate = true;
         self.session.csrf = token();
-        self.session.audit_wire.clear();
+        wire::seed_binding(&mut self.session.wire, token());
         self.session.user_id = actor.map(UserContext::id);
         self.session.security_epoch = actor.map_or(0, UserContext::security_epoch);
         self.session.context_bookshelf_id = None;
@@ -1148,8 +1148,8 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         let mut response = m4c_themes::public_asset(&app.theme, asset_path, &parts.method).await;
         headers(&mut response, &nonce, false, &app.config);
         response
-    } else if path == audit_wire::SCRIPT && (parts.method == Method::GET || head) {
-        let mut response = audit_wire::script(&app, parts.method.clone(), &raw_query_str).await;
+    } else if wire::is_asset_path(&path) && (parts.method == Method::GET || head) {
+        let mut response = wire::asset(&app, parts.method.clone(), &path, &raw_query_str).await;
         headers(&mut response, &nonce, false, &app.config);
         response
     } else if (parts.method == Method::GET || head)
@@ -1207,23 +1207,23 @@ async fn dynamic(
     query: QueryParams,
     raw_query: String,
 ) -> Response {
-    let wire = path.trim_end_matches('/') == audit_wire::UPDATE;
-    let ajax = wire || path.starts_with("/ajax/");
+    let is_wire = path.trim_end_matches('/') == wire::UPDATE;
+    let ajax = is_wire || path.starts_with("/ajax/");
     let changing = matches!(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    let mut audit_wire_body = None;
-    let parsed = if wire && parts.method == Method::POST {
+    let mut wire_body = None;
+    let parsed = if is_wire && parts.method == Method::POST {
         // Keep the original Livewire envelope so Oxwire can enforce its own
         // decoding limits and snapshot verification after global CSRF.
         match tokio::time::timeout(
             Duration::from_secs(30),
-            axum::body::to_bytes(body, audit_wire::MAX_BODY),
+            axum::body::to_bytes(body, wire::MAX_BODY),
         )
         .await
         {
-            Ok(Ok(bytes)) => audit_wire_body = Some(bytes),
+            Ok(Ok(bytes)) => wire_body = Some(bytes),
             Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         }
@@ -1263,6 +1263,7 @@ async fn dynamic(
         api_tokens_web::disallowed_method(route, &method)
     } else {
         m4c_themes::disallowed_method(&segments, &method)
+            .or_else(|| wire::disallowed_method(&segments, &method))
             .or_else(|| m3c::disallowed_method(&segments, &method))
             .or_else(|| mfa::disallowed_method(&segments, &method))
             .or_else(|| oidc::disallowed_method(&segments, &method))
@@ -1292,12 +1293,16 @@ async fn dynamic(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let fresh = existing.is_none();
-    let mut session = existing.unwrap_or_else(|| Session {
-        csrf: token(),
-        ..Default::default()
+    let mut session = existing.unwrap_or_else(|| {
+        let mut session = Session {
+            csrf: token(),
+            ..Default::default()
+        };
+        wire::seed_binding(&mut session.wire, token());
+        session
     });
     if changing {
-        let wire_token = audit_wire_body.as_ref().and_then(audit_wire::token);
+        let wire_token = wire_body.as_ref().and_then(wire::token);
         let from_form = parsed.is_form.then(|| parsed.form.get("_token")).flatten();
         let from_header = parts
             .headers
@@ -1373,7 +1378,7 @@ async fn dynamic(
         ctx,
         form: parsed.form,
         json_body: parsed.json_body,
-        audit_wire_body,
+        wire_body,
         files: parsed.files,
         _upload_permit: parsed.upload_permit,
         headers: &parts.headers,
@@ -1541,6 +1546,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     }
     if let ["layouts", route @ ..] = segments {
         return m4c_themes::layout(req, route).await;
+    }
+    if wire::allowed(segments).is_some() {
+        return wire::dispatch(req, segments).await;
     }
     if m3c::allowed(segments).is_some() {
         return m3c::dispatch(req, segments).await;

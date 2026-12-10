@@ -65,7 +65,6 @@ impl ActivityQueue {
 pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
     match path {
         ["settings", "audit" | "webhooks"] => Some("GET, HEAD"),
-        ["settings", "audit", "update"] => Some("POST"),
         ["settings", "webhooks", "create"] => Some("GET, HEAD, POST"),
         ["settings", "webhooks", id] if id.parse::<u32>().is_ok() => Some("GET, HEAD, PUT, DELETE"),
         ["settings", "webhooks", id, "delete"] if id.parse::<u32>().is_ok() => Some("GET, HEAD"),
@@ -80,8 +79,7 @@ pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'stat
 
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
-        ["settings", "audit"] => super::audit_wire::mount(req).await,
-        ["settings", "audit", "update"] => super::audit_wire::update(req).await,
+        ["settings", "audit"] => super::wire::audit::mount(req).await,
         ["settings", "webhooks", rest @ ..] => webhooks(req, rest).await,
         ["my-account", "notifications"] => account(req).await,
         _ => Err(missing()),

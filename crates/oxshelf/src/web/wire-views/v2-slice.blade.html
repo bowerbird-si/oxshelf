@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}"@if(dark) class="dark"@endif>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ page_title }}</title>
+    <link rel="stylesheet" href="{{ v2_css_url }}" data-navigate-track="reload">
+</head>
+<body>
+    <header class="ox-top">
+        <nav class="breadcrumb" aria-label="Breadcrumb">
+            <ol>
+                <li><a href="{{ alt_url }}" wire:navigate>{{ alt_label }}</a></li>
+                <li><span aria-current="page">{{ page_title }}</span></li>
+            </ol>
+        </nav>
+        <x-basecoat::button variant="outline" size="sm" data-bc-dialog-open="ox-cmdk-dialog">
+            Search <kbd class="kbd">⌘K</kbd>
+        </x-basecoat::button>
+    </header>
+    <div class="ox-shell-grid" data-slice="{{ slice_id }}">
+        <oxwire:ox-nav-tree />
+        <main class="ox-doc">
+            <article class="ox-article">
+                <h1 class="ox-title">{{ page_title }}</h1>
+                <oxwire:ox-cmd-palette />
+            </article>
+        </main>
+    </div>
+    @basecoatScripts
+</body>
+</html>

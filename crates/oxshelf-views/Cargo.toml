@@ -15,7 +15,8 @@ authors.workspace = true
 
 [dependencies]
 oxblade.workspace = true
-oxblade-icons = { version = "0.3", features = ["blade"] }
+oxblade-basecoat.workspace = true
+oxblade-icons = { version = "0.4", features = ["blade"] }
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.1" }
 serde.workspace = true

@@ -666,6 +666,10 @@ impl<'a> PermissionApplicator<'a> {
         self.joint_sql(query, "b.id", "b.type");
     }
 
+    pub(crate) fn restrict_shelf_sql(&self, query: &mut QueryBuilder<MySql>) {
+        self.joint_sql(query, "s.id", "s.type");
+    }
+
     pub(crate) fn restrict_navigation_sql(&self, query: &mut QueryBuilder<MySql>) {
         self.restrict_entity_sql(query);
         query.push(" AND (e.type NOT IN ('chapter','page') OR (b.id IS NOT NULL");

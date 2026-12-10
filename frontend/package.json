@@ -1,0 +1,13 @@
+{
+  "name": "oxshelf-v2-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:css": "tailwindcss -i src/v2.css -o ../crates/oxshelf/public/dist/v2.css --minify"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "geist": "1.9.2",
+    "tailwindcss": "4.3.5"
+  }
+}

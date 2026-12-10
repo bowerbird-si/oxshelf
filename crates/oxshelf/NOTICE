@@ -45,3 +45,10 @@ Additional license texts shipped with the oxshelf crate:
 - Apache-2.0 (Google Material Icons and idb-keyval): LICENSES/Apache-2.0.txt
 - BSD-2-Clause (entities): LICENSES/BSD-2-Clause.txt
 - ISC (markdown-it-task-lists): LICENSES/ISC.txt
+- OFL-1.1 (Geist and Geist Mono fonts, copyright 2023 Vercel): LICENSES/OFL-1.1.txt
+
+OxShelf v2 UI assets
+--------------------
+- Basecoat UI v1.3.0 CSS and controllers (https://github.com/hunvreus/basecoat): MIT License.
+- Tailwind CSS v4 (https://tailwindcss.com): MIT License.
+- Geist and Geist Mono variable fonts (https://vercel.com/font): SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt).

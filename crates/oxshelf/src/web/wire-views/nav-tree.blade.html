@@ -1,0 +1,49 @@
+<aside class="ox-wire-tree" data-ox-component="nav-tree">
+    <nav aria-label="Workspace tree">
+        <ul data-tree>
+            @foreach(shelf in shelves)
+                <li wire:key="shelf-{{ shelf.id }}">
+                    <button type="button" wire:click="toggle_shelf({{ shelf.id }})" data-kind="shelf" aria-expanded="{{ if shelf.expanded { 'true' } else { 'false' } }}">
+                        <span>{{ shelf.name }}</span>
+                    </button>
+                    @if(shelf.expanded)
+                        <ul>
+                            @foreach(book in shelf.books)
+                                <li wire:key="shelf-{{ shelf.id }}-book-{{ book.id }}">
+                                    <button type="button" wire:click="toggle_book({{ book.id }})" data-kind="book" aria-expanded="{{ if book.expanded { 'true' } else { 'false' } }}">
+                                        <span>{{ book.name }}</span>
+                                    </button>
+                                    @if(book.expanded)
+                                        <ul>
+                                            @foreach(item in book.children)
+                                                <li wire:key="node-{{ item.kind }}-{{ item.id }}">
+                                                    <a href="{{ item.url }}" wire:navigate data-kind="{{ item.kind }}">{{ item.name }}</a>
+                                                </li>
+                                            @endforeach
+                                        </ul>
+                                    @endif
+                                </li>
+                            @endforeach
+                        </ul>
+                    @endif
+                </li>
+            @endforeach
+            @foreach(book in loose_books)
+                <li wire:key="book-{{ book.id }}">
+                    <button type="button" wire:click="toggle_book({{ book.id }})" data-kind="book" aria-expanded="{{ if book.expanded { 'true' } else { 'false' } }}">
+                        <span>{{ book.name }}</span>
+                    </button>
+                    @if(book.expanded)
+                        <ul>
+                            @foreach(item in book.children)
+                                <li wire:key="node-{{ item.kind }}-{{ item.id }}">
+                                    <a href="{{ item.url }}" wire:navigate data-kind="{{ item.kind }}">{{ item.name }}</a>
+                                </li>
+                            @endforeach
+                        </ul>
+                    @endif
+                </li>
+            @endforeach
+        </ul>
+    </nav>
+</aside>

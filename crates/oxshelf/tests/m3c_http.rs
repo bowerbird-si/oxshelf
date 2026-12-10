@@ -1026,7 +1026,7 @@ async fn audit_update(
             .to_string();
     h.send(
         Method::POST,
-        "/settings/audit/update",
+        "/wire/update",
         &[
             ("cookie", cookie),
             ("content-type", "application/json"),
@@ -1185,6 +1185,11 @@ async fn audit_wire_requires_an_actor_even_with_valid_csrf() -> Result {
         let h = Harness::new(&f, "").await?;
         let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
         let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
+        let wire_state = store
+            .read(SESSION)?
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|session| session.get("wire").cloned())
+            .unwrap_or_else(|| json!({}));
         store.write(
             SESSION,
             &serde_json::to_vec(&json!({"csrf": CSRF, "flash": {}, "old": {}, "errors": {}}))?,
@@ -1207,6 +1212,21 @@ async fn audit_wire_requires_an_actor_even_with_valid_csrf() -> Result {
         );
 
         SettingsRepo::new(&f.repo).set("app-public", &json!(true)).await?;
+        // Without a matching session binding, the unified endpoint rejects the
+        // replayed snapshot before component dispatch.
+        contents(update().await?, StatusCode::from_u16(419)?).await?;
+        // Even if the session binding is preserved on a guest session, the
+        // component's authorization guard still denies access.
+        store.write(
+            SESSION,
+            &serde_json::to_vec(&json!({
+                "csrf": CSRF,
+                "flash": {},
+                "old": {},
+                "errors": {},
+                "wire": wire_state
+            }))?,
+        )?;
         contents(update().await?, StatusCode::FORBIDDEN).await?;
         contents(
             h.web(Method::GET, "/settings/audit", &[]).await?,
@@ -1396,34 +1416,20 @@ async fn audit_wire_serves_only_the_mounted_csp_client_with_the_response_nonce()
             let (attrs, rest) = tag.split_once('>').ok_or("invalid script tag")?;
             assert!(attrs.contains("src=\"") && attrs.contains(&format!("nonce=\"{nonce}\"")));
             assert!(rest.starts_with("</script>"), "unexpected inline script");
-            if attrs.contains("/wiki/settings/audit/livewire.csp.min.js") {
+            if attrs.contains("/wiki/wire/livewire.csp.min.js") {
                 wire_scripts += 1;
                 assert!(attrs.contains("integrity=\"sha384-"));
-                assert!(
-                    attrs.contains("data-update-uri=\"https://example.test/wiki/settings/audit/update\"")
-                );
-                assert!(
-                    attrs
-                        .contains("data-module-url=\"https://example.test/wiki/settings/audit/wire-assets\"")
-                );
+                assert!(attrs.contains("data-update-uri=\"https://example.test/wiki/wire/update\""));
+                assert!(attrs.contains("data-module-url=\"https://example.test/wiki/wire\""));
             }
         }
         assert_eq!(wire_scripts, 1);
         assert!(!html.contains(" onclick=") && !html.contains(" onchange=") && !html.contains(" onsubmit="));
         let asset = h
-            .send(
-                Method::GET,
-                "/settings/audit/livewire.csp.min.js",
-                &[],
-                String::new(),
-            )
+            .send(Method::GET, "/wire/livewire.csp.min.js", &[], String::new())
             .await?;
         assert!(contents(asset, StatusCode::OK).await?.contains("the CSP build"));
-        for path in [
-            "/settings/audit",
-            "/settings/audit/update",
-            "/settings/audit/livewire.csp.min.js",
-        ] {
+        for path in ["/settings/audit", "/wire/update", "/wire/livewire.csp.min.js"] {
             let response = h
                 .router
                 .clone()

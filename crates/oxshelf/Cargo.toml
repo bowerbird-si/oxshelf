@@ -25,7 +25,7 @@ include = [
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "MIT AND Apache-2.0 AND BSD-2-Clause AND ISC"
+license = "MIT AND Apache-2.0 AND BSD-2-Clause AND ISC AND OFL-1.1"
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
@@ -35,6 +35,7 @@ asset-licences = [
     "LICENSES/Apache-2.0.txt",
     "LICENSES/BSD-2-Clause.txt",
     "LICENSES/ISC.txt",
+    "LICENSES/OFL-1.1.txt",
 ]
 smoke-args = ["--version"]
 
@@ -76,7 +77,8 @@ laravel-rust-oidc-core.workspace = true
 laravel-rust-saml2-core.workspace = true
 laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
-oxblade-laravel = "0.4"
+oxblade-laravel = "0.5.1"
+oxblade-basecoat = { workspace = true, features = ["laravel"] }
 oxwire.workspace = true
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }
 oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.1" }

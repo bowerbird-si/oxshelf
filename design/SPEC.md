@@ -499,6 +499,15 @@ ADR 0011 and threat-model items T32–T35 govern M7.
 - **Built-in OpenTelemetry configuration:** `OtelConfig` validates standard `OTEL_*` variables (`OTEL_EXPORTER_OTLP_*`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER*`, `OTEL_SDK_DISABLED`, `OTEL_TRACES_EXPORTER`), redacts collector headers in `Debug`, stays disabled by default, wires `laravel-rust`'s `opentelemetry` feature (`init_logging()` + `LogGuard` flush on shutdown), and instruments `web_router` HTTP requests with W3C `traceparent`/`tracestate` context while excluding `/status` and omitting query strings, cookies, and authorization headers.
 - **Release channels & docs:** `kit-v0.3.10` `app-port` workflow publishes all 6 workspace crates to crates.io, attested Linux `x86_64` and `aarch64` tarballs, and an attested multi-platform GHCR OCI image, alongside the full `docs/` suite and `docs/home.toml` for `oss.bowerbird.si`.
 
-## Deferred work
+## v2 Architecture (Waves 0–6; ADRs 0013–0015)
 
-PostgreSQL and SQLite backends, Leptos islands + Tiptap (`oxshelf-doc`), hybrid RRF search, OpenAPI 3.1/Scalar, and signed webhooks move to v2 (M9, M10, M12).
+OxShelf v2 keeps the Laravel-for-Rust server monolith and replaces BookStack's legacy v1 UI and MySQL-only storage with:
+
+- **UI stack (ADR 0013):** `oxblade 0.5+` + `oxblade-basecoat 0.2+` (Basecoat v1.3.0 / Tailwind CSS v4 + OxShelf flat high-density theme + self-hosted Geist / Geist Mono fonts) + `oxwire 0.2.1+` (Livewire 4 CSP build under strict `'nonce-...' 'strict-dynamic'` on a unified `/wire/update` host with per-component guards) + small vanilla JS controllers. No Leptos/WASM islands and no built-in "Ask the Wiki" LLM chat (users connect their own AI client over OxShelf's OAuth 2.1 MCP server).
+- **Multi-database storage & cutover (ADR 0014):** PostgreSQL, SQLite (WAL + busy timeout), and MySQL 8.0 / MariaDB 10.6 behind a single dialect-aware database layer preserving exact-byte collations (`utf8mb4_0900_bin` / `utf8mb4_nopad_bin` / `COLLATE "C"` / `BINARY`) plus an offline-guarded, checksum-verified `oxshelf migrate-db` cutover tool.
+- **Knowledge graph & unified document contract (ADR 0015):** Additive v2 tables (`oxshelf_page_extensions`, `oxshelf_page_ancestors`, `oxshelf_revision_docs`, `oxshelf_wikilinks`) preserving BookStack's physical `entities` / `entity_page_data` / `page_revisions` schema; optional nested sub-pages (depth cap 16), `[[wikilinks]]` and permission-checked backlinks, optional workflow status + frontmatter, and an internal `oxshelf_core::doc` ProseMirror JSON validator/renderer paired with a prebuilt MIT Tiptap block editor (`wire:ignore`, draft-isolated autosave, atomic locked publish).
+- **Optional hybrid search & platform (Waves 4–5):** Strictly opt-in hybrid lexical + vector RRF search (`EMBEDDINGS_PROVIDER=none` default, pre-filtered through `PermissionApplicator` before scoring) and near-duplicate reporting; generated OpenAPI 3.1 (`/api/openapi.json`) + self-hosted strict-CSP Scalar (`/api/reference`) alongside preserved BookStack `/api/docs*`; HMAC-signed webhooks with delivery logs; and permission-rechecked watch digests.
+
+## Deferred post-v2 work
+
+Two-Way Git Sync (`GIN-5058`) and 3rd-party wiki importers are deferred post-v2. CRDT multiplayer (`GIN-4916`) is canceled.

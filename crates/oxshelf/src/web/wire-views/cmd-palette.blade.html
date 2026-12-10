@@ -1,0 +1,25 @@
+<div class="ox-wire-palette" data-ox-component="cmd-palette">
+    <x-basecoat::command-dialog
+        id="ox-cmdk-dialog"
+        manual-filter
+        wire:ignore.self
+        placeholder="Search pages, books, shelves..."
+        empty-text="No matching pages, books, or shelves."
+        :input-attrs="{ 'name': 'cmd_query', 'autocomplete': 'off', 'data-ox-cmdk-input': '1' }"
+        :menu-attrs="{ 'data-results-count': results_count }"
+    >
+        @foreach(item in results)
+            <a wire:key="hit-{{ item.kind }}-{{ item.id }}"
+               id="ox-cmdk-hit-{{ item.kind }}-{{ item.id }}"
+               href="{{ item.url }}"
+               wire:navigate
+               role="menuitem"
+               data-kind="{{ item.kind }}">
+                <span>{{ item.name }}</span>
+                @if(item.subtitle != '')
+                    <span class="ox-sub">{{ item.subtitle }}</span>
+                @endif
+            </a>
+        @endforeach
+    </x-basecoat::command-dialog>
+</div>

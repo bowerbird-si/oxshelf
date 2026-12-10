@@ -2210,6 +2210,32 @@ impl Repository {
         Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Returns visible book IDs that belong to at least one visible bookshelf in `shelf_ids`.
+    pub async fn visible_shelved_book_ids(
+        &self,
+        actor: &UserContext,
+        shelf_ids: &[u64],
+    ) -> DomainResult<std::collections::BTreeSet<u64>> {
+        if shelf_ids.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let membership = self.prefix.table("bookshelves_books");
+        let entities = self.prefix.table("entities");
+        let mut query = QueryBuilder::<MySql>::new(format!(
+            "SELECT DISTINCT m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
+        ));
+        let mut sep = query.separated(",");
+        for id in shelf_ids {
+            sep.push_bind(*id);
+        }
+        sep.push_unseparated(")");
+        let perms = PermissionApplicator::new(self, actor);
+        perms.restrict_shelf_sql(&mut query);
+        perms.restrict_entity_sql(&mut query);
+        let ids: Vec<u64> = query.build_query_scalar().fetch_all(&self.pool).await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Lists the visible books in shelf order.
     pub async fn shelf_books(&self, actor: &UserContext, shelf: u64) -> DomainResult<Vec<Book>> {
         let membership = self.prefix.table("bookshelves_books");

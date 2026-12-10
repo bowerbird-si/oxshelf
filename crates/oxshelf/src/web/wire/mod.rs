@@ -1,0 +1,413 @@
+//! Unified multi-component Oxwire host bridge and reactive UI components.
+
+pub(super) mod audit;
+pub(super) mod cmd_palette;
+pub(super) mod nav_tree;
+
+use super::{
+    Body, Bytes, Failure, IntoResponse, Method, Response, Result, StatusCode, WebApp, WebRequest, header,
+    json,
+};
+use axum::extract::{ConnectInfo, FromRequestParts, Request};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use laravel::{
+    Application,
+    config::Env,
+    http::{Middleware, Next},
+};
+use laravel_http::session::SessionSeed;
+use oxblade_basecoat::{BasecoatConfig, BasecoatServiceProvider};
+use oxshelf_core::auth::UserContext;
+use oxshelf_views::RenderRequestContext;
+use oxwire::{BindMode, OxwireConfig, OxwireServiceProvider, RenderRuntime, ReplayExtension};
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::{Arc, atomic::Ordering};
+use tower::ServiceExt as _;
+
+pub(super) const PREFIX: &str = "/wire";
+pub(super) const UPDATE: &str = "/wire/update";
+pub(super) const SCRIPT: &str = "/wire/livewire.csp.min.js";
+pub(super) const BASECOAT_PREFIX: &str = "/vendor/basecoat";
+pub(super) const SLICE_A: &str = "/_v2/shell";
+pub(super) const SLICE_B: &str = "/_v2/shell/other";
+pub(super) const MAX_BODY: usize = 1024 * 1024;
+const BINDING: &str = "_oxwire_bind";
+
+/// Pre-seeds Oxwire's session binding secret when a session is created or
+/// rotated so concurrent first mounts share one stable binding value.
+pub(super) fn seed_binding(wire: &mut serde_json::Map<String, Value>, secret: String) {
+    wire.clear();
+    wire.insert(BINDING.into(), Value::String(secret));
+}
+
+#[derive(Clone)]
+pub(super) struct WireHost {
+    pub(super) app: Arc<WebApp>,
+    pub(super) actor: Option<UserContext>,
+    pub(super) view: RenderRequestContext,
+    pub(super) raw_query: String,
+    pub(super) screen: Option<(String, String)>,
+}
+
+impl ReplayExtension for WireHost {}
+
+impl FromRequestParts<()> for WireHost {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &(),
+    ) -> std::result::Result<Self, StatusCode> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or(StatusCode::FORBIDDEN)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ApplyHostNonce;
+
+impl Middleware for ApplyHostNonce {
+    async fn handle(
+        &self,
+        request: laravel::http::Request,
+        next: Next,
+    ) -> oxwire::Result<laravel::http::Response> {
+        if let Some(host) = request.extension::<WireHost>() {
+            laravel::view::use_csp_nonce(&host.view.csp_nonce);
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+pub(super) fn framework_error(error: Failure) -> laravel::Error {
+    laravel::abort(match error {
+        Failure::Status(status) => status,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    })
+}
+
+pub(super) fn is_asset_path(path: &str) -> bool {
+    if path == SCRIPT {
+        return true;
+    }
+    if let Some(file) = path.strip_prefix("/wire/js/") {
+        return safe_module_name(file, ".js");
+    }
+    if let Some(file) = path.strip_prefix("/wire/css/") {
+        return safe_module_name(file, ".css");
+    }
+    if let Some(file) = path.strip_prefix("/vendor/basecoat/js/") {
+        return safe_module_name(file, ".js");
+    }
+    if let Some(file) = path.strip_prefix("/vendor/basecoat/css/") {
+        return safe_module_name(file, ".css");
+    }
+    false
+}
+
+fn safe_module_name(file: &str, suffix: &str) -> bool {
+    !file.is_empty()
+        && file.len() <= 260
+        && file.ends_with(suffix)
+        && !file.starts_with('.')
+        && !file.contains("..")
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
+    match path {
+        ["wire", "update"] => Some("POST"),
+        ["_v2", "shell"] | ["_v2", "shell", "other"] => Some("GET, HEAD"),
+        _ => None,
+    }
+}
+
+pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'static str> {
+    let allow = allowed(path)?;
+    (!allow.split(", ").any(|candidate| candidate == method.as_str())).then_some(allow)
+}
+
+pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
+    match path {
+        ["wire", "update"] => update(req).await,
+        ["_v2", "shell"] => mount_slice(req, SLICE_A).await,
+        ["_v2", "shell", "other"] => mount_slice(req, SLICE_B).await,
+        _ => Err(super::missing()),
+    }
+}
+
+async fn slice_host(
+    request: laravel::http::Request,
+    slice_id: &'static str,
+    title: &'static str,
+    alt_path: &'static str,
+    alt_label: &'static str,
+) -> oxwire::Result<oxwire::PageView> {
+    let host = request
+        .extension::<WireHost>()
+        .ok_or_else(|| laravel::abort(403))?;
+    if host.actor.is_none() {
+        return Err(laravel::abort(403));
+    }
+    laravel::view::use_csp_nonce(&host.view.csp_nonce);
+    let dark = host
+        .view
+        .settings
+        .get("dark-mode-enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let lang = if host.view.locale.is_empty() {
+        "en".to_owned()
+    } else {
+        host.view.locale.clone()
+    };
+    Ok(oxwire::view(
+        "oxshelf-wire::v2-slice",
+        json!({
+            "lang": lang,
+            "dark": dark,
+            "slice_id": slice_id,
+            "page_title": title,
+            "v2_css_url": host.app.location("/dist/v2.css"),
+            "alt_url": host.app.location(alt_path),
+            "alt_label": alt_label,
+        }),
+    ))
+}
+
+async fn slice_host_a(request: laravel::http::Request) -> oxwire::Result<oxwire::PageView> {
+    slice_host(request, "a", "Workspace Shell", SLICE_B, "Secondary Shell").await
+}
+
+async fn slice_host_b(request: laravel::http::Request) -> oxwire::Result<oxwire::PageView> {
+    slice_host(request, "b", "Secondary Shell", SLICE_A, "Workspace Shell").await
+}
+
+async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
+    let url = app.config.url(&[])?;
+    // Multi-worker deployments must set the same APP_KEY so snapshot HMAC keys
+    // match across workers. The random fallback is for a single worker only.
+    let key = app
+        .config
+        .app_key()
+        .map_or_else(rand::random, |key| *key.as_bytes());
+    let key = format!("base64:{}", STANDARD.encode(key));
+    let prefix = app.location(PREFIX);
+    let update = app.location(UPDATE);
+    let script = app.location(SCRIPT);
+    let basecoat_base = app.location(BASECOAT_PREFIX);
+    let audit_page = app.location(audit::PAGE);
+    let slice_a = app.location(SLICE_A);
+    let slice_b = app.location(SLICE_B);
+    let app = Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "production"),
+            ("SESSION_DRIVER", "cookie"),
+        ]))
+        .with_providers(|providers| {
+            providers.add(oxblade_laravel::BladeServiceProvider::new(|_| {
+                oxblade_laravel::BladeEngine::new()
+            }));
+            providers.add(BasecoatServiceProvider);
+            providers.add(
+                OxwireServiceProvider::default()
+                    .replay_extension::<WireHost>()
+                    .update_middleware(ApplyHostNonce),
+            );
+        })
+        .with_config(move |config, _| {
+            config.app.url = url.to_string();
+            config.app.key = Some(key);
+            config.set(BasecoatConfig::default().asset_base_url(basecoat_base));
+            let wire = config.section_mut::<OxwireConfig>();
+            wire.path = prefix;
+            wire.update_uri = Some(update);
+            wire.script_uri = Some(script);
+            wire.csp = true;
+            wire.inject_morph_markers = true;
+            wire.payload.max_body_bytes = Some(MAX_BODY);
+            wire.bind = BindMode::Session;
+            wire.component_locations.clear();
+            wire.component_namespaces.clear();
+        })
+        .with_views(|views, _| {
+            views.namespace("oxshelf-wire", laravel::embed!("src/web/wire-views"));
+        })
+        .with_errors(|errors, _| {
+            errors.report_all(|error| {
+                if error.status().is_server_error() {
+                    eprintln!("OxShelf wire component: {error}");
+                }
+            });
+        })
+        .with_routing(move |routing, _| {
+            routing.web(move |routes| {
+                routes
+                    .get(&audit_page, audit::host)
+                    .middleware(ApplyHostNonce)
+                    .middleware(oxwire::CaptureGuardContext);
+                routes
+                    .get(&slice_a, slice_host_a)
+                    .middleware(ApplyHostNonce)
+                    .middleware(oxwire::CaptureGuardContext);
+                routes
+                    .get(&slice_b, slice_host_b)
+                    .middleware(ApplyHostNonce)
+                    .middleware(oxwire::CaptureGuardContext);
+            });
+        })
+        .try_create()?;
+    OxwireServiceProvider::router(app).await
+}
+
+async fn serve_on_runtime(app: Arc<WebApp>, request: Request) -> Result<Response> {
+    let router = app.wire.get_or_try_init(|| router(&app)).await.map_err(|error| {
+        eprintln!("OxShelf oxwire router: {error}");
+        Failure::Internal
+    })?;
+    let mut response = match router.clone().oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    // This inner session is a request-local projection. Only OxShelf may issue
+    // browser cookies or persist a session.
+    response.headers_mut().remove(header::SET_COOKIE);
+    Ok(response)
+}
+
+async fn serve(app: Arc<WebApp>, request: Request) -> Result<Response> {
+    if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        return serve_on_runtime(app, request).await;
+    }
+    // Current-thread callers share a runtime so mount and updates can reuse
+    // the same booted router, signing key and render admission pool.
+    static RUNTIME: std::sync::LazyLock<std::io::Result<RenderRuntime>> = std::sync::LazyLock::new(|| {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2).enable_all();
+        oxwire::build_runtime(builder, 512)
+    });
+    let runtime = RUNTIME.as_ref().map_err(|_| Failure::Internal)?;
+    runtime
+        .spawn(serve_on_runtime(app, request))
+        .await
+        .map_err(|_| Failure::Internal)?
+}
+
+fn inner_request(app: &WebApp, method: Method, path: &str, query: &str, body: Body) -> Result<Request> {
+    let origin = app
+        .config
+        .url(&[])
+        .map_err(|_| Failure::Internal)?
+        .origin()
+        .ascii_serialization();
+    // Laravel's vendor asset helper registers `/vendor/{package}/{*path}` at
+    // router root regardless of APP_URL subpath, while Oxwire routes use the
+    // mounted location prefix. External requests are still confined under mount.
+    let target = if path.starts_with(BASECOAT_PREFIX) {
+        path.to_owned()
+    } else {
+        app.location(path)
+    };
+    let mut uri = format!("{origin}{target}");
+    if !query.is_empty() {
+        uri.push('?');
+        uri.push_str(query);
+    }
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(body)
+        .map_err(|_| Failure::Internal)
+}
+
+pub(super) async fn forward(
+    req: &mut WebRequest<'_>,
+    method: Method,
+    path: &str,
+    screen: Option<(String, String)>,
+    body: Body,
+) -> Result<Response> {
+    let is_mount = method == Method::GET;
+    if is_mount {
+        req.rendered.store(true, Ordering::Relaxed);
+    }
+    let query = if is_mount { req.raw_query.as_str() } else { "" };
+    let mut request = inner_request(req.app, method, path, query, body)?;
+    for name in [
+        "accept",
+        "content-type",
+        "x-csrf-token",
+        "x-livewire",
+        "x-livewire-navigate",
+    ] {
+        if let Some(value) = req.headers.get(name) {
+            request.headers_mut().insert(name, value.clone());
+        }
+    }
+    let mut seed = serde_json::Map::new();
+    seed.insert("_token".into(), json!(req.session.csrf));
+    if let Some(binding) = req.session.wire.get(BINDING).and_then(Value::as_str) {
+        seed.insert(BINDING.into(), json!(binding));
+    }
+    request.extensions_mut().insert(SessionSeed(seed));
+    if let Some(ip) = req.client_ip {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::new(ip, 0)));
+    }
+    request.extensions_mut().insert(WireHost {
+        app: req.app.clone(),
+        actor: req.actor.clone(),
+        view: req.ctx.clone(),
+        raw_query: req.raw_query.clone(),
+        screen,
+    });
+
+    let mut response = serve(req.app.clone(), request).await?;
+    if let Some(session) = response.extensions_mut().remove::<laravel::session::Session>() {
+        req.session.wire.clear();
+        if let Some(binding) = session.get::<String>(BINDING) {
+            req.session.wire.insert(BINDING.into(), Value::String(binding));
+        }
+    }
+    Ok(response)
+}
+
+async fn mount_slice(req: &mut WebRequest<'_>, path: &str) -> Result<Response> {
+    let _ = req.actor()?;
+    let response = forward(req, Method::GET, path, None, Body::empty()).await?;
+    match response.status() {
+        StatusCode::OK => Ok(response),
+        status => Err(Failure::Status(status)),
+    }
+}
+
+pub(super) async fn update(req: &mut WebRequest<'_>) -> Result<Response> {
+    let _ = req.actor()?;
+    let body = req.wire_body.take().ok_or(Failure::Internal)?;
+    forward(req, Method::POST, UPDATE, None, Body::from(body)).await
+}
+
+pub(super) async fn asset(app: &Arc<WebApp>, method: Method, path: &str, query: &str) -> Response {
+    match inner_request(app, method, path, query, Body::empty()) {
+        Ok(request) => serve(app.clone(), request)
+            .await
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateToken {
+    _token: Option<String>,
+}
+
+pub(super) fn token(body: &Bytes) -> Option<String> {
+    serde_json::from_slice::<UpdateToken>(body).ok()?._token
+}

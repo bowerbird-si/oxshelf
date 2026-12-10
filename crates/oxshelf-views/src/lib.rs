@@ -496,6 +496,7 @@ impl ViewEngine {
             )
             .work_limit(32 * 1024 * 1024)
             .translator(catalogs);
+        let builder = oxblade_basecoat::register(builder)?;
         Ok(Self {
             environment: helpers::register(builder, icons)?.build(),
             roots,

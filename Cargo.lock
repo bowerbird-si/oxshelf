@@ -3628,16 +3628,16 @@ dependencies = [
 
 [[package]]
 name = "oxblade"
-version = "0.4.3"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faac3322a89579961e181f259fb725a5eb00b9b35f64a4e71313860a78a3e56b"
+checksum = "93dc5ae78eed36e95865ebdc09618543f13ea945e50c8a35e6bc0b74385d5b6b"
 dependencies = [
  "blake3",
  "indexmap",
  "inventory",
  "jiff 1.1.0",
  "laravel-rust-format-core",
- "oxblade-macros 0.4.3",
+ "oxblade-macros 0.5.2",
  "pcre2",
  "regex",
  "serde",
@@ -3646,12 +3646,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxblade-icons"
-version = "0.3.0"
+name = "oxblade-basecoat"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62aafeb3bf9e0ffe599b889ee9d0f70448c4baf021c2df699e985600bf264ba6"
+checksum = "84c84ba9daa811ab520a48e82ed5dacb8b304715b74a9410e8ee6cbe5ab294fd"
 dependencies = [
- "oxblade 0.4.3",
+ "base64 0.22.1",
+ "indexmap",
+ "laravel-rust",
+ "oxblade 0.5.2",
+ "oxblade-laravel 0.5.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
+name = "oxblade-icons"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c7759e8988b5485e1063c5a53bf967ffbbe67654432cccb1b71acf54e26e691"
+dependencies = [
+ "oxblade 0.5.2",
  "serde",
 ]
 
@@ -3674,9 +3691,9 @@ dependencies = [
 
 [[package]]
 name = "oxblade-laravel"
-version = "0.4.3"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3604e3db502c738a047324cb10ac3d8b38a3de9312277d65dff8c87ddb8be134"
+checksum = "4fbb7e0f8842698b9981ad1337573d6df522691fbf9a7eb25c1ae5ac834c7e50"
 dependencies = [
  "axum",
  "blake3",
@@ -3684,7 +3701,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "laravel-vite-rust",
- "oxblade 0.4.3",
+ "oxblade 0.5.2",
  "serde",
  "serde_json",
 ]
@@ -3704,9 +3721,9 @@ dependencies = [
 
 [[package]]
 name = "oxblade-macros"
-version = "0.4.3"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "629628be2323fefc2aefea9a488b70123cc33682eec9c35c640caca5456b66bf"
+checksum = "4e775bf08358609c2de7f97125ad379c200fd2a51a228456345b634e30f73bf6"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3746,7 +3763,8 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
- "oxblade-laravel 0.4.3",
+ "oxblade-basecoat",
+ "oxblade-laravel 0.5.2",
  "oxshelf-cache",
  "oxshelf-core",
  "oxshelf-lang",
@@ -3851,7 +3869,7 @@ dependencies = [
 name = "oxshelf-lang"
 version = "0.1.1"
 dependencies = [
- "oxblade 0.4.3",
+ "oxblade 0.5.2",
  "regex",
  "tempfile",
 ]
@@ -3872,7 +3890,8 @@ dependencies = [
 name = "oxshelf-views"
 version = "0.1.1"
 dependencies = [
- "oxblade 0.4.3",
+ "oxblade 0.5.2",
+ "oxblade-basecoat",
  "oxblade-icons",
  "oxshelf-core",
  "oxshelf-lang",
@@ -3886,9 +3905,9 @@ dependencies = [
 
 [[package]]
 name = "oxwire"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6b8dd2a152c3b38ea8d7617a3916ba51752b19dbb640c77d6d2d8305eb7cfcc"
+checksum = "ccdb6f1fde053f10b146f629a3dadda655dcdc479630b5351eca602007f36be0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3903,8 +3922,8 @@ dependencies = [
  "laravel-rust-http",
  "matchit",
  "mime",
- "oxblade 0.4.3",
- "oxblade-laravel 0.4.3",
+ "oxblade 0.5.2",
+ "oxblade-laravel 0.5.2",
  "oxwire-core",
  "oxwire-macros",
  "percent-encoding",
@@ -3923,9 +3942,9 @@ dependencies = [
 
 [[package]]
 name = "oxwire-core"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "759a7fa05f3d239c19f08d702ce63fae7516d4c37236bf6b45e8a9e99f2fa9f1"
+checksum = "de66b16ecc68406a9f248e97fa071305ef9991bf187ceab02b172df4e94b9216"
 dependencies = [
  "hkdf",
  "hmac",
@@ -3938,9 +3957,9 @@ dependencies = [
 
 [[package]]
 name = "oxwire-macros"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "318e860fef42e661a349c6c7a21db336cc7f689f8413325527bea26d52f66721"
+checksum = "79b30cef1972ecbd04e99f59e63c65bcfb17cac2febc9056c7bc18f19ffab480"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -4787,9 +4806,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -4797,18 +4816,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
