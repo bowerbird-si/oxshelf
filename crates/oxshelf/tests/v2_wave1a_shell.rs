@@ -358,6 +358,56 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             )
             .await?;
 
+        // Seed an extra page inside secret_book with an explicit view grant for reader_role and its own tag + shared tag.
+        // Because secret_book itself is hidden from reader_role, neither tag name/value nor usage count may leak in Cmd+K!
+        let hidden_book_tagged_page = repo
+            .create_page(
+                &admin,
+                secret_book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("Orphan Visible Page"),
+                    html: Some("<p>Tagged inside hidden book</p>"),
+                    tags: Some(vec![
+                        Tag {
+                            name: "secret-tag".into(),
+                            value: "classified".into(),
+                        },
+                        Tag {
+                            name: "database".into(),
+                            value: String::new(),
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Seed a restricted chapter inside the visible handbook, with a visible published page inside it.
+        // Reader may view the page, but the hidden chapter's name and numeric ID must never reach the browser!
+        let hidden_chapter = repo
+            .create_chapter(
+                &admin,
+                handbook.entity.key.id,
+                &ContainerInput {
+                    name: "Hidden Chapter Secret",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page_under_hidden_chapter = repo
+            .create_page(
+                &admin,
+                handbook.entity.key.id,
+                Some(hidden_chapter.entity.key.id),
+                &PageInput {
+                    name: Some("Accessible Under Restricted Chapter"),
+                    html: Some("<p>Accessible page under restricted chapter.</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
         // Rebuild references so both visible and restricted backlinks exist in DB.
         let parser = CrossLinkParser::from_config(&OxShelfConfig::from_pairs([(
             "APP_URL",
@@ -365,8 +415,9 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         )])?);
         ReferenceStore::new(&repo).regenerate(&admin, &parser).await?;
 
-        // Restrict secret_book so reader cannot view it or secret_page.
-        PermissionsUpdater::new(&repo)
+        // Restrict secret_book so reader cannot view it or secret_page, while granting direct view on hidden_book_tagged_page.
+        let perms = PermissionsUpdater::new(&repo);
+        perms
             .update_entity_permissions(
                 &admin,
                 secret_book.entity.key,
@@ -389,11 +440,101 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
                 None,
             )
             .await?;
+        perms
+            .update_entity_permissions(
+                &admin,
+                hidden_book_tagged_page.entity.key,
+                &[
+                    EntityPermissionRule {
+                        role_id: 1,
+                        view: true,
+                        create: true,
+                        update: true,
+                        delete: true,
+                    },
+                    EntityPermissionRule {
+                        role_id: reader_role.id,
+                        view: true,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                    EntityPermissionRule {
+                        role_id: 0,
+                        view: false,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                ],
+                None,
+            )
+            .await?;
+        // Restrict hidden_chapter from reader_role while granting direct view on page_under_hidden_chapter.
+        perms
+            .update_entity_permissions(
+                &admin,
+                hidden_chapter.entity.key,
+                &[
+                    EntityPermissionRule {
+                        role_id: 1,
+                        view: true,
+                        create: true,
+                        update: true,
+                        delete: true,
+                    },
+                    EntityPermissionRule {
+                        role_id: 0,
+                        view: false,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                ],
+                None,
+            )
+            .await?;
+        perms
+            .update_entity_permissions(
+                &admin,
+                page_under_hidden_chapter.entity.key,
+                &[
+                    EntityPermissionRule {
+                        role_id: 1,
+                        view: true,
+                        create: true,
+                        update: true,
+                        delete: true,
+                    },
+                    EntityPermissionRule {
+                        role_id: reader_role.id,
+                        view: true,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                    EntityPermissionRule {
+                        role_id: 0,
+                        view: false,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                ],
+                None,
+            )
+            .await?;
 
         // 1. Switch to reader: verify dark-mode JSON toggle & server-side FOUC-free <html class="dark">.
         h.sign_in_as(&f, reader.id).await?;
         let (resp, books_html) = h.get_html("/books").await?;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-oxshelf-shell-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("v2-strict")
+        );
         let csp = resp
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
@@ -401,12 +542,27 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             .ok_or("missing CSP")?;
         assert!(csp.contains("'strict-dynamic'") && !csp.contains("unsafe-eval"));
         assert!(!books_html.contains("class=\"dark\""));
-        assert!(books_html.contains("/wiki/dist/v2.css"));
+        assert!(books_html.contains("/wiki/dist/v2.css?policy=v2-strict"));
         assert!(books_html.contains("/wiki/dist/shell.js"));
         assert!(!books_html.contains("Ask the Wiki"), "must omit Ask the Wiki");
         assert!(!books_html.contains("Git sync"), "must omit Git sync");
         assert!(books_html.contains("Platform Handbook"));
         assert!(!books_html.contains("Secret Playbook"), "negative ACL on library");
+        // Tag inside hidden book (even on directly-granted page) must NEVER leak into Cmd+K!
+        assert!(
+            !books_html.contains("secret-tag") && !books_html.contains("classified"),
+            "palette tag list leaked tag from page under hidden book"
+        );
+        assert!(
+            books_html.contains("id=\"ox-cmdk-tag-database-\"")
+                && books_html.contains(">1</span>"),
+            "shared tag count must exclude page under hidden book"
+        );
+        assert!(
+            !books_html.contains("id=\"ox-cmdk-tag-database-\"")
+                || !books_html.contains("<span>database</span><span class=\"badge\" data-variant=\"outline\">2</span>"),
+            "shared tag count included hidden-book page"
+        );
 
         // Toggle dark mode via JSON PATCH -> returns {"dark": true} and persists server-side.
         let toggle_resp = h
@@ -441,6 +597,32 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             "restricted backlink leaked into page rail"
         );
         assert!(page_html.contains("wire:navigate"), "v2 links carry wire:navigate under strict CSP");
+        // Reader lacks RevisionViewAll: page menu must hide both Revisions link and revision count!
+        assert!(
+            !page_html.contains("id=\"pm-4\"") && !page_html.contains("/revisions"),
+            "page menu exposed Revisions link/count without RevisionViewAll"
+        );
+
+        // Verify visible page under a hidden chapter never leaks hidden chapter ID in breadcrumbs or ox-nav-tree snapshot!
+        let hidden_ch_page_path = format!(
+            "/books/{}/page/{}",
+            handbook.entity.slug, page_under_hidden_chapter.entity.slug
+        );
+        let (hc_resp, hc_html) = h.get_html(&hidden_ch_page_path).await?;
+        assert_eq!(hc_resp.status(), StatusCode::OK);
+        assert!(!hc_html.contains("Hidden Chapter Secret"));
+        let hc_tree_snap: Value = serde_json::from_str(&snapshot_for(&hc_html, "ox-nav-tree")?)?;
+        assert_eq!(
+            hc_tree_snap["data"]["active_chapter_id"],
+            json!(0),
+            "hidden chapter ID leaked into ox-nav-tree active_chapter_id: {hc_tree_snap}"
+        );
+        let expanded_chapters = hc_tree_snap["data"]["expanded_chapters"]
+            .to_string();
+        assert!(
+            !expanded_chapters.contains(&hidden_chapter.entity.key.id.to_string()),
+            "hidden chapter ID leaked into ox-nav-tree expanded_chapters: {hc_tree_snap}"
+        );
 
         // Verify live Favourite & Watch toggle via ox-page-menu + toast dispatch.
         let menu_snap = snapshot_for(&page_html, "ox-page-menu")?;
@@ -546,6 +728,26 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         assert!(!pal_html_3.contains("Hidden Incident Note"));
         assert!(pal_html_3.contains("data-results-count=\"0\""));
 
+        // Searching for tag belonging only to hidden-book page must return zero tag hits!
+        let pal_snap_4 = pal_res_3["components"][0]["snapshot"]
+            .as_str()
+            .ok_or("missing pal snap 4")?;
+        let (st, pal_res_4) = h
+            .wire_update(json!([{
+                "snapshot": pal_snap_4,
+                "updates": {},
+                "calls": [{"method": "set_query_seq", "params": ["secret-tag", 7]}]
+            }]))
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        let pal_html_4 = pal_res_4["components"][0]["effects"]["html"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !pal_html_4.contains("secret-tag") && !pal_html_4.contains("classified"),
+            "palette query leaked hidden-book tag: {pal_html_4}"
+        );
+
         // 5. Verify ox-library filter, sort, view toggle, Shelves tab, and negative-ACL bulk delete/move!
         let lib_snap = snapshot_for(&books_html, "ox-library")?;
         let (st, lib_res) = h
@@ -584,8 +786,13 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
                 .contains("id=\"lib-grid\"")
         );
 
-        // Switch to admin -> verify bulk_move_to_shelf moves handbook to Operations shelf!
+        // Switch to admin -> verify Revisions IS visible with RevisionViewAll, and bulk_move_to_shelf works!
         h.sign_in_as(&f, 1).await?;
+        let (_, admin_page_html) = h.get_html(&page_path).await?;
+        assert!(
+            admin_page_html.contains("id=\"pm-4\"") && admin_page_html.contains("/revisions"),
+            "admin with RevisionViewAll should see Revisions link in page menu"
+        );
         let (_, admin_books_html) = h.get_html("/books").await?;
         let admin_lib_snap = snapshot_for(&admin_books_html, "ox-library")?;
         let (st, move_res) = h
@@ -618,7 +825,8 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             assert!(!body.contains("Ask the Wiki"), "route {route} leaked Ask the Wiki");
         }
 
-        // 6. Verify ALLOW_CONTENT_SCRIPTS=true disables wire:navigate (forcing full document loads).
+        // 6. Verify ALLOW_CONTENT_SCRIPTS=true disables wire:navigate (forcing full document loads)
+        //    and emits X-OxShelf-Shell-Policy: v2-full + versioned v2.css?policy=v2-full.
         let relaxed = Harness::new_with_extra(
             &f,
             "https://example.test/wiki",
@@ -627,12 +835,239 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         .await?;
         let (rel_resp, relaxed_html) = relaxed.get_html("/books").await?;
         assert_eq!(rel_resp.status(), StatusCode::OK);
+        assert_eq!(
+            rel_resp
+                .headers()
+                .get("x-oxshelf-shell-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("v2-full")
+        );
         assert!(
             !relaxed_html.contains("wire:navigate"),
             "ALLOW_CONTENT_SCRIPTS=true must force full document navigation without wire:navigate"
         );
         assert!(relaxed_html.contains("content=\"v2-full\""));
-        let _ = SettingsRepo::new(&repo);
+        assert!(relaxed_html.contains("/wiki/dist/v2.css?policy=v2-full"));
+
+        // Legacy routes emit X-OxShelf-Shell-Policy: legacy.
+        h.sign_in_as(&f, 1).await?;
+        let (settings_resp, _) = h.get_html("/settings/features").await?;
+        assert_eq!(settings_resp.status(), StatusCode::OK);
+        assert_eq!(
+            settings_resp
+                .headers()
+                .get("x-oxshelf-shell-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("legacy")
+        );
+
+        // 7. Verify Settings shortcut routes UsersManage-only & UserRolesManage-only managers to destinations they can open!
+        let users_mgr_role = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Users Manager Only",
+                    permissions: &[Permission::BookViewAll, Permission::UsersManage],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let users_mgr = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Users Manager",
+                    email: "users-mgr@example.test",
+                    password: Some("password123456"),
+                    role_ids: &[users_mgr_role.id],
+                },
+            )
+            .await?;
+        h.sign_in_as(&f, users_mgr.id).await?;
+        let (_, um_html) = h.get_html("/books").await?;
+        assert!(
+            um_html.contains("href=\"/wiki/settings/users\""),
+            "UsersManage-only manager must link to /wiki/settings/users"
+        );
+        assert!(
+            !um_html.contains("href=\"/wiki/settings\""),
+            "UsersManage-only manager must not link to 403 /wiki/settings"
+        );
+        let (um_dest, _) = h.get_html("/settings/users").await?;
+        assert_eq!(um_dest.status(), StatusCode::OK);
+
+        let roles_mgr_role = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Roles Manager Only",
+                    permissions: &[Permission::BookViewAll, Permission::UserRolesManage],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let roles_mgr = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Roles Manager",
+                    email: "roles-mgr@example.test",
+                    password: Some("password123456"),
+                    role_ids: &[roles_mgr_role.id],
+                },
+            )
+            .await?;
+        h.sign_in_as(&f, roles_mgr.id).await?;
+        let (_, rm_html) = h.get_html("/books").await?;
+        assert!(
+            rm_html.contains("href=\"/wiki/settings/roles\""),
+            "UserRolesManage-only manager must link to /wiki/settings/roles"
+        );
+        assert!(
+            !rm_html.contains("href=\"/wiki/settings\""),
+            "UserRolesManage-only manager must not link to 403 /wiki/settings"
+        );
+        let (rm_dest, _) = h.get_html("/settings/roles").await?;
+        assert_eq!(rm_dest.status(), StatusCode::OK);
+
+        // 8. Verify app-logo scheme validation rejects javascript:/data:// protocol-relative URLs and accepts local & https URLs!
+        h.sign_in_as(&f, 1).await?;
+        let settings = SettingsRepo::new(&repo);
+        settings.set("app-logo", &json!("javascript:alert(1)")).await?;
+        let (_, bad_logo_html) = h.get_html("/books").await?;
+        assert!(!bad_logo_html.contains("javascript:alert(1)"));
+        settings.set("app-logo", &json!("//evil.test/logo.png")).await?;
+        let (_, proto_rel_html) = h.get_html("/books").await?;
+        assert!(!proto_rel_html.contains("evil.test/logo.png"));
+        settings
+            .set("app-logo", &json!("https://cdn.example.test/brand.png"))
+            .await?;
+        let (_, https_logo_html) = h.get_html("/books").await?;
+        assert!(https_logo_html.contains("src=\"https://cdn.example.test/brand.png\""));
+        settings
+            .set("app-logo", &json!("/uploads/images/system/brand.png"))
+            .await?;
+        let (_, local_logo_html) = h.get_html("/books").await?;
+        assert!(local_logo_html.contains("src=\"/wiki/uploads/images/system/brand.png\""));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wave1a_library_full_catalog_and_pagination() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let repo = f.repo.clone();
+
+        // Seed 205 books (exceeding the previous 200-book cutoff), with book #1 given an old updated_at.
+        let oldest = repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Archive Zero Oldest",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let entities_table = f.table("entities");
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {entities_table} SET updated_at='2020-01-01 00:00:00', created_at='2020-01-01 00:00:00' WHERE id=? AND type='book'"
+        )))
+        .bind(oldest.entity.key.id)
+        .execute(&f.pool)
+        .await?;
+
+        for i in 1..=204 {
+            let name = format!("Catalog Book {i:03}");
+            repo.create_book(
+                &admin,
+                &ContainerInput {
+                    name: &name,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+
+        // Full authorized count (205) and pagination (default 50/page -> 5 pages) must both work!
+        let (resp, books_html) = h.get_html("/books").await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            books_html.contains("205 books"),
+            "Library summary must count all 205 authorized books"
+        );
+        assert!(
+            books_html.contains("Page 1 of 5") && books_html.contains("id=\"lib-book-pager\""),
+            "Library must render books pagination controls"
+        );
+
+        // Exact-title filter must find the oldest (205th by updated_at) book!
+        let lib_snap = snapshot_for(&books_html, "ox-library")?;
+        let (st, search_res) = h
+            .wire_update(json!([{
+                "snapshot": lib_snap,
+                "updates": {},
+                "calls": [{"method": "set_query", "params": ["Archive Zero Oldest"]}]
+            }]))
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        let search_html = search_res["components"][0]["effects"]["html"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            search_html.contains("Archive Zero Oldest") && search_html.contains("1 of 205 books"),
+            "Library filter missed book past offset 200: {search_html}"
+        );
+
+        // Paginating to page 5 renders the final 5 books (using name sort default).
+        let (st, page5_res) = h
+            .wire_update(json!([{
+                "snapshot": lib_snap,
+                "updates": {},
+                "calls": [{"method": "go_to_page", "params": [5]}]
+            }]))
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        let page5_html = page5_res["components"][0]["effects"]["html"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            page5_html.contains("Page 5 of 5") && page5_html.contains("Catalog Book 204"),
+            "Library page 5 missing expected books"
+        );
+
+        // Recently Updated pagination: configure page size 2 and create 3 published pages.
+        SettingsRepo::new(&repo)
+            .set("lists-page-count-pages", &json!(2))
+            .await?;
+        for i in 1..=3 {
+            let name = format!("Recent Page {i}");
+            repo.create_page(
+                &admin,
+                oldest.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some(&name),
+                    html: Some("<p>Body</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        let (r1, recent1) = h.get_html("/pages/recently-updated").await?;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert!(
+            recent1.contains("rel=\"next\"") && recent1.contains("page=2"),
+            "Recently Updated page 1 must render Next link"
+        );
+        let (r2, recent2) = h.get_html("/pages/recently-updated?page=2").await?;
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert!(
+            recent2.contains("rel=\"prev\"") && recent2.contains("page=1") && recent2.contains("Page 2"),
+            "Recently Updated page 2 must render Previous link"
+        );
         Ok(())
     })
     .await
@@ -812,8 +1247,48 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
             .await?;
 
         h.sign_in_as(&f, reader.id).await?;
+        let flip_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flip_for_routes = flip_policy.clone();
+        let flip_for_layer = flip_policy.clone();
+        let test_router = h
+            .router
+            .route(
+                "/__test/flip-policy",
+                axum::routing::post({
+                    let flag = flip_for_routes.clone();
+                    move || async move {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/__test/reset-policy",
+                axum::routing::post({
+                    let flag = flip_for_routes;
+                    move || async move {
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+                let flag = flip_for_layer.clone();
+                async move {
+                    let mut res = next.run(req).await;
+                    if flag.load(std::sync::atomic::Ordering::SeqCst)
+                        && res.headers().contains_key("x-oxshelf-shell-policy")
+                    {
+                        res.headers_mut().insert(
+                            "x-oxshelf-shell-policy",
+                            axum::http::HeaderValue::from_static("v2-full"),
+                        );
+                    }
+                    res
+                }
+            }));
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, h.router).await;
+            let _ = axum::serve(listener, test_router).await;
         });
 
         let script = Path::new(ROOT).join("scripts/test-wave1a-browser.mjs");

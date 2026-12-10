@@ -2,14 +2,15 @@
 
 use super::{
     WireHost, framework_error,
-    v2::{V2Screen, hue_class, initials},
+    v2::{V2Screen, all_visible_entities, hue_class, initials, safe_image_url},
 };
 use crate::web::wiki::relative_activity_time;
 use oxshelf_core::{
     collaboration::TagRepo,
     entities::ListingSort,
-    models::{EntityKey, EntityType},
+    models::{Entity, EntityKey, EntityType},
     permissions::{Permission, PermissionApplicator},
+    settings::SettingsRepo,
     trash::TrashCan,
 };
 use oxwire::{Cx, GuardCx};
@@ -19,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MAX_SELECTED: usize = 200;
 const MAX_COLLAPSED: usize = 64;
+const DEFAULT_LIBRARY_PAGE_SIZE: i64 = 50;
 
 async fn content_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
     let has_actor = cx
@@ -57,6 +59,8 @@ struct Library {
     view: String,
     #[url(raw, history, except = "")]
     group: String,
+    #[url(raw, history, except = "")]
+    page: String,
     #[locked]
     selected_books: Vec<u64>,
     #[locked]
@@ -68,22 +72,49 @@ struct Library {
 impl oxwire::Hooks for Library {
     fn updated(&mut self, path: &oxwire::Path<'_>, _: &mut Cx) -> oxwire::Result<()> {
         match path.segments() {
-            ["q"] => self.q = self.q.chars().take(200).collect(),
-            ["tag"] => self.tag = self.tag.chars().take(120).collect(),
-            ["owner"] => self.owner = self.owner.chars().take(24).collect(),
-            ["tab"] if self.tab != "shelves" => self.tab.clear(),
+            ["q"] => {
+                self.q = self.q.chars().take(200).collect();
+                self.page.clear();
+            }
+            ["tag"] => {
+                self.tag = self.tag.chars().take(120).collect();
+                self.page.clear();
+            }
+            ["owner"] => {
+                self.owner = self.owner.chars().take(24).collect();
+                self.page.clear();
+            }
+            ["tab"] => {
+                if self.tab != "shelves" {
+                    self.tab.clear();
+                }
+                self.page.clear();
+            }
             ["view"] if self.view != "grid" => self.view.clear(),
-            ["group"] if self.group != "0" => self.group.clear(),
-            ["sort"]
+            ["group"] => {
+                if self.group != "0" {
+                    self.group.clear();
+                }
+                self.page.clear();
+            }
+            ["sort"] => {
                 if !matches!(
                     self.sort.as_str(),
                     "" | "updated" | "updated_at" | "name" | "pages" | "created" | "created_at"
-                ) =>
-            {
-                self.sort.clear();
+                ) {
+                    self.sort.clear();
+                }
+                self.page.clear();
             }
-            ["order"] if !matches!(self.order.as_str(), "" | "asc" | "desc") => {
-                self.order.clear();
+            ["order"] => {
+                if !matches!(self.order.as_str(), "" | "asc" | "desc") {
+                    self.order.clear();
+                }
+                self.page.clear();
+            }
+            ["page"] => {
+                let parsed = self.page.trim().parse::<usize>().ok().filter(|n| *n > 1);
+                self.page = parsed.map(|n| n.min(1_000_000).to_string()).unwrap_or_default();
             }
             _ => {}
         }
@@ -139,11 +170,13 @@ impl Library {
         } else {
             String::new()
         };
+        self.page.clear();
         self.selected_books.clear();
     }
 
     pub fn set_query(&mut self, q: String) {
         self.q = q.chars().take(200).collect();
+        self.page.clear();
     }
 
     pub fn toggle_tag(&mut self, tag: String) {
@@ -153,6 +186,7 @@ impl Library {
         } else {
             self.tag = clean;
         }
+        self.page.clear();
     }
 
     pub fn toggle_owner(&mut self, owner: String) {
@@ -162,12 +196,14 @@ impl Library {
         } else {
             self.owner = clean;
         }
+        self.page.clear();
     }
 
     pub fn reset_filters(&mut self) {
         self.q.clear();
         self.tag.clear();
         self.owner.clear();
+        self.page.clear();
     }
 
     pub fn sort_by(&mut self, field: String) {
@@ -192,6 +228,7 @@ impl Library {
                 "desc".to_owned()
             };
         }
+        self.page.clear();
     }
 
     pub fn set_view(&mut self, view: String) {
@@ -208,6 +245,15 @@ impl Library {
         } else {
             "0".to_owned()
         };
+        self.page.clear();
+    }
+
+    pub fn go_to_page(&mut self, page: u64) {
+        if page <= 1 {
+            self.page.clear();
+        } else {
+            self.page = page.min(1_000_000).to_string();
+        }
     }
 
     pub fn toggle_shelf_group(&mut self, shelf_id: u64) {
@@ -230,7 +276,11 @@ impl Library {
         let host: WireHost = cx.extract().await?;
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         let snapshot = self.load_snapshot(&host, actor).await?;
-        let visible_ids: Vec<u64> = snapshot.filtered_book_ids();
+        let grouped = self.group != "0";
+        let ordered = snapshot.ordered_filtered_books(grouped);
+        let per_page = library_page_size(&host.app.repo, "lists-page-count-books").await?;
+        let (_, _, page_slice) = paginate_slice(&ordered, self.current_page(), per_page);
+        let visible_ids: Vec<u64> = page_slice.iter().map(|b| b.id).collect();
         let all_selected =
             !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selected_books.contains(id));
         if all_selected {
@@ -345,6 +395,8 @@ impl Library {
     async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
         let host: WireHost = cx.extract().await?;
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        let repo = &host.app.repo;
+        let perm = PermissionApplicator::new(repo, actor);
         let snapshot = self.load_snapshot(&host, actor).await?;
         let can_navigate = self.can_navigate && host.app.uses_v2_shell() && host.app.scripts_filtered();
         let grouped = self.group != "0";
@@ -362,14 +414,74 @@ impl Library {
             .collect();
         let collapsed: BTreeSet<u64> = self.collapsed_shelves.iter().copied().collect();
 
-        let filtered = snapshot.filtered_books();
-        let filtered_count = filtered.len();
-        let all_selected = filtered_count > 0 && filtered.iter().all(|b| selected.contains(&b.id));
+        let ordered = snapshot.ordered_filtered_books(grouped);
+        let filtered_count = ordered.len();
+        let books_per_page = library_page_size(repo, "lists-page-count-books").await?;
+        let (book_page, book_page_count, page_books) =
+            paginate_slice(&ordered, self.current_page(), books_per_page);
+        let all_selected = !page_books.is_empty() && page_books.iter().all(|b| selected.contains(&b.id));
 
-        let groups = build_groups(&snapshot.shelves, &filtered, grouped, &selected, &collapsed);
+        let page_keys: Vec<EntityKey> = page_books.iter().map(|b| b.entity.key).collect();
+        let covers = repo
+            .entity_cover_paths(&page_keys)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let can_export = actor.has(Permission::ContentExport);
+        let mut page_book_meta: HashMap<u64, PageBookMeta> = HashMap::with_capacity(page_books.len());
+        for b in page_books {
+            let can_update = perm
+                .check_ownable_user_access(&b.entity, Permission::BookUpdate)
+                .await
+                .map_err(|err| framework_error(err.into()))?;
+            let can_delete = perm
+                .check_ownable_user_access(&b.entity, Permission::BookDelete)
+                .await
+                .map_err(|err| framework_error(err.into()))?;
+            let can_permissions = perm
+                .check_ownable_user_access(&b.entity, Permission::RestrictionsManage)
+                .await
+                .map_err(|err| framework_error(err.into()))?;
+            let cover_url = covers
+                .get(&b.entity.key)
+                .and_then(|path| safe_image_url(&host.app, path))
+                .unwrap_or_default();
+            page_book_meta.insert(
+                b.id,
+                PageBookMeta {
+                    cover_url,
+                    can_update,
+                    can_delete,
+                    can_permissions,
+                    can_export,
+                },
+            );
+        }
 
-        let shelf_rows: Vec<Value> = snapshot
-            .shelves
+        let mut shelf_filtered_totals: HashMap<u64, (usize, usize)> = HashMap::new();
+        for b in &ordered {
+            shelf_filtered_totals
+                .entry(b.shelf_id)
+                .and_modify(|(bc, pc)| {
+                    *bc += 1;
+                    *pc += b.page_count;
+                })
+                .or_insert((1, b.page_count));
+        }
+
+        let groups = build_groups(
+            &snapshot.shelves,
+            page_books,
+            &shelf_filtered_totals,
+            &page_book_meta,
+            grouped,
+            &selected,
+            &collapsed,
+        );
+
+        let shelves_per_page = library_page_size(repo, "lists-page-count-shelves").await?;
+        let (shelf_page, shelf_page_count, page_shelves) =
+            paginate_slice(&snapshot.shelves, self.current_page(), shelves_per_page);
+        let shelf_rows: Vec<Value> = page_shelves
             .iter()
             .map(|s| {
                 json!({
@@ -420,6 +532,19 @@ impl Library {
             "total_pages": snapshot.total_pages,
             "total_shelves": snapshot.shelves.len(),
             "filtered_count": filtered_count,
+            "showing_books": page_books.len(),
+            "book_page": book_page,
+            "book_page_count": book_page_count,
+            "book_has_prev": book_page > 1,
+            "book_has_next": book_page < book_page_count,
+            "book_prev_page": book_page.saturating_sub(1),
+            "book_next_page": book_page + 1,
+            "shelf_page": shelf_page,
+            "shelf_page_count": shelf_page_count,
+            "shelf_has_prev": shelf_page > 1,
+            "shelf_has_next": shelf_page < shelf_page_count,
+            "shelf_prev_page": shelf_page.saturating_sub(1),
+            "shelf_next_page": shelf_page + 1,
             "selected_count": selected.len(),
             "all_selected": all_selected,
             "groups": groups,
@@ -433,6 +558,16 @@ impl Library {
             "create_book_url": host.app.location("/create-book"),
             "create_shelf_url": host.app.location("/create-shelf"),
         }))
+    }
+
+    fn current_page(&self) -> usize {
+        self.page
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .unwrap_or(1)
+            .min(1_000_000)
     }
 
     fn effective_sort(&self) -> &'static str {
@@ -466,20 +601,10 @@ impl Library {
         };
         let perm = PermissionApplicator::new(repo, actor);
 
-        let shelf_rows = repo
-            .visible_entities_page(actor, EntityType::Shelf, (ListingSort::Name, false), 100, 0)
-            .await
-            .map_err(|err| framework_error(err.into()))?;
-        let book_rows = repo
-            .visible_entities_page(actor, EntityType::Book, (ListingSort::Updated, true), 200, 0)
-            .await
-            .map_err(|err| framework_error(err.into()))?;
-
-        let book_keys: Vec<EntityKey> = book_rows.iter().map(|b| b.entity.key).collect();
-        let covers = repo
-            .entity_cover_paths(&book_keys)
-            .await
-            .map_err(|err| framework_error(err.into()))?;
+        let shelf_rows =
+            all_visible_entities(repo, actor, EntityType::Shelf, (ListingSort::Name, false)).await?;
+        let book_rows =
+            all_visible_entities(repo, actor, EntityType::Book, (ListingSort::Updated, true)).await?;
 
         let mut owner_ids: BTreeSet<u32> = BTreeSet::new();
         for b in &book_rows {
@@ -557,8 +682,8 @@ impl Library {
                     let avatar = info
                         .avatar_path
                         .as_deref()
-                        .filter(|p| !p.is_empty() && *p != "/user_avatar.png")
-                        .map(|p| host.app.location(p))
+                        .filter(|p| p.trim() != "/user_avatar.png")
+                        .and_then(|p| safe_image_url(&host.app, p))
                         .unwrap_or_default();
                     (info.name.clone(), avatar)
                 },
@@ -586,26 +711,11 @@ impl Library {
                 .or(b.entity.created_at)
                 .and_then(|t| relative_activity_time(t, &now, locale))
                 .unwrap_or_else(|| "recently".to_owned());
-            let cover_url = covers
-                .get(&b.entity.key)
-                .map(|path| host.app.location(path))
-                .unwrap_or_default();
-            let can_update = perm
-                .check_ownable_user_access(&b.entity, Permission::BookUpdate)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
-            let can_delete = perm
-                .check_ownable_user_access(&b.entity, Permission::BookDelete)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
-            let can_permissions = perm
-                .check_ownable_user_access(&b.entity, Permission::RestrictionsManage)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
             let base = host.app.location(&format!("/books/{}", b.entity.slug));
 
             books.push(BookRow {
                 id: bid,
+                entity: b.entity.clone(),
                 name: b.entity.name.clone(),
                 monogram: initials(&b.entity.name),
                 description: b.excerpt.clone(),
@@ -614,7 +724,6 @@ impl Library {
                 permissions_url: format!("{base}/permissions"),
                 export_pdf_url: format!("{base}/export/pdf"),
                 delete_url: format!("{base}/delete"),
-                cover_url,
                 shelf_id,
                 shelf_name,
                 hue: hue_class(if shelf_id != 0 { shelf_id } else { bid }),
@@ -628,10 +737,6 @@ impl Library {
                 updated_ts,
                 created_ts,
                 updated_relative,
-                can_update,
-                can_delete,
-                can_permissions,
-                can_export: actor.has(Permission::ContentExport),
             });
         }
 
@@ -650,8 +755,8 @@ impl Library {
                     let avatar = info
                         .avatar_path
                         .as_deref()
-                        .filter(|p| !p.is_empty() && *p != "/user_avatar.png")
-                        .map(|p| host.app.location(p))
+                        .filter(|p| p.trim() != "/user_avatar.png")
+                        .and_then(|p| safe_image_url(&host.app, p))
                         .unwrap_or_default();
                     (info.name.clone(), avatar)
                 },
@@ -722,8 +827,34 @@ impl Library {
     }
 }
 
+async fn library_page_size(repo: &oxshelf_core::repository::Repository, key: &str) -> oxwire::Result<usize> {
+    let count = SettingsRepo::new(repo)
+        .get_integer(key, DEFAULT_LIBRARY_PAGE_SIZE, 1, 1000)
+        .await
+        .map_err(|err| framework_error(err.into()))?;
+    Ok(usize::try_from(count).unwrap_or(DEFAULT_LIBRARY_PAGE_SIZE as usize))
+}
+
+fn paginate_slice<T>(items: &[T], requested_page: usize, per_page: usize) -> (usize, usize, &[T]) {
+    let per_page = per_page.max(1);
+    let page_count = items.len().div_ceil(per_page).max(1);
+    let page = requested_page.clamp(1, page_count);
+    let start = (page - 1).saturating_mul(per_page).min(items.len());
+    let end = start.saturating_add(per_page).min(items.len());
+    (page, page_count, &items[start..end])
+}
+
+struct PageBookMeta {
+    cover_url: String,
+    can_update: bool,
+    can_delete: bool,
+    can_permissions: bool,
+    can_export: bool,
+}
+
 struct BookRow {
     id: u64,
+    entity: Entity,
     name: String,
     monogram: String,
     description: String,
@@ -732,7 +863,6 @@ struct BookRow {
     permissions_url: String,
     export_pdf_url: String,
     delete_url: String,
-    cover_url: String,
     shelf_id: u64,
     shelf_name: String,
     hue: &'static str,
@@ -746,10 +876,6 @@ struct BookRow {
     updated_ts: i64,
     created_ts: i64,
     updated_relative: String,
-    can_update: bool,
-    can_delete: bool,
-    can_permissions: bool,
-    can_export: bool,
 }
 
 struct ShelfRow {
@@ -824,12 +950,34 @@ impl LibrarySnapshot {
         items
     }
 
-    fn filtered_book_ids(&self) -> Vec<u64> {
-        self.filtered_books().into_iter().map(|b| b.id).collect()
+    fn ordered_filtered_books(&self, grouped: bool) -> Vec<&BookRow> {
+        let filtered = self.filtered_books();
+        if !grouped || self.shelves.is_empty() {
+            return filtered;
+        }
+        let mut ordered = Vec::with_capacity(filtered.len());
+        for shelf in &self.shelves {
+            for &b in &filtered {
+                if b.shelf_id == shelf.id {
+                    ordered.push(b);
+                }
+            }
+        }
+        for &b in &filtered {
+            if b.shelf_id == 0 {
+                ordered.push(b);
+            }
+        }
+        ordered
     }
 }
 
-fn book_to_json(book: &BookRow, selected: bool) -> Value {
+fn book_to_json(book: &BookRow, meta: Option<&PageBookMeta>, selected: bool) -> Value {
+    let cover_url = meta.map_or("", |m| m.cover_url.as_str());
+    let can_update = meta.is_some_and(|m| m.can_update);
+    let can_delete = meta.is_some_and(|m| m.can_delete);
+    let can_permissions = meta.is_some_and(|m| m.can_permissions);
+    let can_export = meta.is_some_and(|m| m.can_export);
     json!({
         "id": book.id,
         "name": book.name,
@@ -840,7 +988,7 @@ fn book_to_json(book: &BookRow, selected: bool) -> Value {
         "permissions_url": book.permissions_url,
         "export_pdf_url": book.export_pdf_url,
         "delete_url": book.delete_url,
-        "cover_url": book.cover_url,
+        "cover_url": cover_url,
         "hue": book.hue,
         "tags": book.tags,
         "page_count": book.page_count,
@@ -850,24 +998,26 @@ fn book_to_json(book: &BookRow, selected: bool) -> Value {
         "owner_avatar": book.owner_avatar,
         "updated_relative": book.updated_relative,
         "selected": selected,
-        "can_update": book.can_update,
-        "can_delete": book.can_delete,
-        "can_permissions": book.can_permissions,
-        "can_export": book.can_export,
+        "can_update": can_update,
+        "can_delete": can_delete,
+        "can_permissions": can_permissions,
+        "can_export": can_export,
     })
 }
 
 fn build_groups(
     shelves: &[ShelfRow],
-    filtered: &[&BookRow],
+    page_books: &[&BookRow],
+    shelf_totals: &HashMap<u64, (usize, usize)>,
+    meta: &HashMap<u64, PageBookMeta>,
     grouped: bool,
     selected: &BTreeSet<u64>,
     collapsed: &BTreeSet<u64>,
 ) -> Vec<Value> {
     if !grouped || shelves.is_empty() {
-        let items: Vec<Value> = filtered
+        let items: Vec<Value> = page_books
             .iter()
-            .map(|b| book_to_json(b, selected.contains(&b.id)))
+            .map(|b| book_to_json(b, meta.get(&b.id), selected.contains(&b.id)))
             .collect();
         if items.is_empty() {
             return Vec::new();
@@ -877,7 +1027,7 @@ fn build_groups(
             "shelf_id": 0,
             "shelf_name": "",
             "book_count": items.len(),
-            "page_count": filtered.iter().map(|b| b.page_count).sum::<usize>(),
+            "page_count": page_books.iter().map(|b| b.page_count).sum::<usize>(),
             "closed": false,
             "books": items,
         })];
@@ -885,7 +1035,7 @@ fn build_groups(
 
     let mut groups = Vec::new();
     for shelf in shelves {
-        let items: Vec<&BookRow> = filtered
+        let items: Vec<&BookRow> = page_books
             .iter()
             .copied()
             .filter(|b| b.shelf_id == shelf.id)
@@ -893,36 +1043,42 @@ fn build_groups(
         if items.is_empty() {
             continue;
         }
-        let pages: usize = items.iter().map(|b| b.page_count).sum();
+        let (book_count, pages) = shelf_totals
+            .get(&shelf.id)
+            .copied()
+            .unwrap_or_else(|| (items.len(), items.iter().map(|b| b.page_count).sum()));
         let closed = collapsed.contains(&shelf.id);
         let books_json: Vec<Value> = items
             .iter()
-            .map(|b| book_to_json(b, selected.contains(&b.id)))
+            .map(|b| book_to_json(b, meta.get(&b.id), selected.contains(&b.id)))
             .collect();
         groups.push(json!({
             "has_header": true,
             "shelf_id": shelf.id,
             "shelf_name": shelf.name,
-            "book_count": items.len(),
+            "book_count": book_count,
             "page_count": pages,
             "closed": closed,
             "books": books_json,
         }));
     }
 
-    let unshelved: Vec<&BookRow> = filtered.iter().copied().filter(|b| b.shelf_id == 0).collect();
+    let unshelved: Vec<&BookRow> = page_books.iter().copied().filter(|b| b.shelf_id == 0).collect();
     if !unshelved.is_empty() {
-        let pages: usize = unshelved.iter().map(|b| b.page_count).sum();
+        let (book_count, pages) = shelf_totals
+            .get(&0)
+            .copied()
+            .unwrap_or_else(|| (unshelved.len(), unshelved.iter().map(|b| b.page_count).sum()));
         let closed = collapsed.contains(&0);
         let books_json: Vec<Value> = unshelved
             .iter()
-            .map(|b| book_to_json(b, selected.contains(&b.id)))
+            .map(|b| book_to_json(b, meta.get(&b.id), selected.contains(&b.id)))
             .collect();
         groups.push(json!({
             "has_header": true,
             "shelf_id": 0,
             "shelf_name": "Unshelved",
-            "book_count": unshelved.len(),
+            "book_count": book_count,
             "page_count": pages,
             "closed": closed,
             "books": books_json,

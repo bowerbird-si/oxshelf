@@ -16,6 +16,65 @@
   let lastPaletteTrigger = null;
   let scrollCleanup = null;
   let libraryCursorIndex = -1;
+  let pendingNavigateHref = null;
+
+  const COPY_BOUND = Symbol.for('oxshelf.codeCopy.bound');
+  const FOCUS_BOUND = Symbol.for('oxshelf.dialogFocus.bound');
+  const FLASH_SHOWN = Symbol.for('oxshelf.flash.shown');
+
+  const origFetch = window.fetch.bind(window);
+  function isNavigateFetch(input, init) {
+    const headers = init?.headers ?? (input instanceof Request ? input.headers : null);
+    if (!headers) return false;
+    if (headers instanceof Headers) {
+      return headers.get('X-Livewire-Navigate') === '1';
+    }
+    if (Array.isArray(headers)) {
+      return headers.some(
+        ([k, v]) => typeof k === 'string' && k.toLowerCase() === 'x-livewire-navigate' && String(v) === '1',
+      );
+    }
+    return headers['X-Livewire-Navigate'] === '1' || headers['x-livewire-navigate'] === '1';
+  }
+
+  window.fetch = async function oxShelfPolicyFetch(input, init) {
+    const response = await origFetch(input, init);
+    if (!isNavigateFetch(input, init)) {
+      return response;
+    }
+    const currentPolicy = shellMeta('ox-shell-policy');
+    const destPolicy = response.headers.get('X-OxShelf-Shell-Policy') || '';
+    if (!currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
+      const candidate =
+        response.url ||
+        (typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url) ||
+        pendingNavigateHref ||
+        window.location.href;
+      if (pendingNavigateHref) {
+        const requestedHref = pendingNavigateHref;
+        pendingNavigateHref = null;
+        try {
+          const parsed = new URL(candidate, window.location.href);
+          const requested = new URL(requestedHref, window.location.href);
+          if (
+            !parsed.hash &&
+            requested.hash &&
+            parsed.pathname === requested.pathname &&
+            parsed.search === requested.search
+          ) {
+            parsed.hash = requested.hash;
+          }
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            window.location.assign(parsed.href);
+          }
+        } catch (_) {
+          window.location.reload();
+        }
+      }
+      throw new DOMException('OxShelf shell policy changed; full document reload required.', 'AbortError');
+    }
+    return response;
+  };
 
   function readUiPrefs() {
     try {
@@ -197,17 +256,22 @@
     const prose = document.getElementById('prose');
     if (!prose) return;
     $$('pre', prose).forEach((pre) => {
-      if (pre.dataset.oxCopyReady === '1' || pre.closest('.code-block')) return;
+      if (pre.closest('.code-block')) return;
       const code = pre.querySelector('code');
       if (!code) return;
-      pre.dataset.oxCopyReady = '1';
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn ox-code-copy';
-      btn.dataset.variant = 'outline';
-      btn.dataset.size = 'xs';
-      btn.textContent = 'Copy';
-      btn.setAttribute('aria-label', 'Copy code');
+      let btn = pre.querySelector(':scope > button.ox-code-copy');
+      if (!(btn instanceof HTMLButtonElement)) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn ox-code-copy';
+        btn.dataset.variant = 'outline';
+        btn.dataset.size = 'xs';
+        btn.textContent = 'Copy';
+        btn.setAttribute('aria-label', 'Copy code');
+        pre.appendChild(btn);
+      }
+      if (btn[COPY_BOUND]) return;
+      btn[COPY_BOUND] = true;
       btn.addEventListener('click', async () => {
         try {
           await navigator.clipboard.writeText(code.textContent || '');
@@ -218,14 +282,13 @@
           toast('Copy failed', 'Clipboard access was blocked by the browser.', 'error');
         }
       });
-      pre.appendChild(btn);
     });
   }
 
   function bindDialogFocusRestore() {
     const dialog = document.getElementById('ox-cmdk-dialog');
-    if (!dialog || dialog.dataset.oxFocusBound === '1') return;
-    dialog.dataset.oxFocusBound = '1';
+    if (!dialog || dialog[FOCUS_BOUND]) return;
+    dialog[FOCUS_BOUND] = true;
     dialog.addEventListener('close', () => {
       if (lastPaletteTrigger && lastPaletteTrigger.isConnected) {
         lastPaletteTrigger.focus({ preventScroll: true });
@@ -236,7 +299,8 @@
 
   function showServerFlash() {
     const flash = document.getElementById('ox-flash');
-    if (!flash || flash.dataset.oxShown === '1') return;
+    if (!flash || flash[FLASH_SHOWN] || flash.dataset.oxShown === '1') return;
+    flash[FLASH_SHOWN] = true;
     flash.dataset.oxShown = '1';
     const message = flash.dataset.message || '';
     const category = flash.dataset.category || 'success';
@@ -471,8 +535,18 @@
     }
   });
 
-  document.addEventListener('livewire:navigate', saveSidebarUi);
-  document.addEventListener('livewire:navigated', bootPage);
+  document.addEventListener('livewire:navigate', (event) => {
+    saveSidebarUi();
+    if (!event.detail?.cached && event.detail?.url?.href) {
+      pendingNavigateHref = event.detail.url.href;
+    } else {
+      pendingNavigateHref = null;
+    }
+  });
+  document.addEventListener('livewire:navigated', () => {
+    pendingNavigateHref = null;
+    bootPage();
+  });
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', bootPage);
   } else {

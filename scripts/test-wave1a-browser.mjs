@@ -134,6 +134,7 @@ async function run() {
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
   await cdp.send('Network.enable');
+  await cdp.send('Log.enable');
 
   cdp.on('Runtime.exceptionThrown', (params) => {
     exceptions.push(params.exceptionDetails?.text || JSON.stringify(params));
@@ -141,6 +142,16 @@ async function run() {
   cdp.on('Runtime.consoleAPICalled', (params) => {
     if (params.type === 'error') {
       consoleErrors.push(params.args.map((a) => a.value ?? a.description).join(' '));
+    }
+  });
+  cdp.on('Log.entryAdded', (params) => {
+    if (params.entry?.level === 'error') {
+      consoleErrors.push(params.entry.text || JSON.stringify(params.entry));
+    }
+  });
+  cdp.on('Network.responseReceived', (params) => {
+    if (params.response?.status >= 400) {
+      failedRequests.push(`HTTP ${params.response.status}: ${params.response.url}`);
     }
   });
   cdp.on('Network.loadingFailed', (params) => {
@@ -328,6 +339,88 @@ async function run() {
   // Restore sidebar open
   await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }))`);
   await cdp.waitFor(`document.querySelector('#sidebar')?.getAttribute('aria-hidden') === 'false'`, 'sidebar reopened');
+
+  // 10b. Verify Library input, Library tag facet click, and Cmd+K search + monotonic seq STILL WORK after history.back()!
+  await cdp.eval(`(() => {
+    const input = document.querySelector('#lib-q');
+    input.value = 'NoSuchBook';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector('#lib-count')?.textContent?.includes('0 of 1')`,
+    'restored Library #lib-q input filters live after history.back()',
+  );
+  await cdp.eval(`(() => {
+    const input = document.querySelector('#lib-q');
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector('#lib-count')?.textContent?.includes('1 of 1')`,
+    'restored Library #lib-q cleared back to 1 of 1',
+  );
+  await cdp.eval(`document.querySelector('#f-tag-trigger')?.click()`);
+  await cdp.waitFor(
+    `document.querySelector('#f-tag-popover')?.getAttribute('aria-hidden') === 'false'`,
+    'restored tag dropdown opened after history.back()',
+  );
+  await cdp.eval(`document.querySelector('[data-ox-lib-tag="database"]')?.click()`);
+  await cdp.waitFor(
+    `document.querySelector('#f-tag-trigger')?.hasAttribute('data-active')`,
+    'restored Library tag click toggled facet after history.back()',
+  );
+  await cdp.eval(`document.querySelector('#lib-reset')?.click()`);
+  await cdp.waitFor(
+    `!document.querySelector('#f-tag-trigger')?.hasAttribute('data-active')`,
+    'restored Library reset cleared tag facet',
+  );
+
+  // Open Cmd+K on restored Library page and search -> verifies rebinding AND seq > restored last_seq!
+  await cdp.eval(`document.querySelector('.ox-search').focus()`);
+  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))`);
+  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog')?.open === true`, 'restored Cmd+K opened after history.back()');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('#ox-cmdk-dialog input[data-ox-cmdk-input="1"]');
+    input.value = 'Zero-downtime';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector('#ox-cmdk-dialog [role="menu"]')?.innerText.includes('Zero-downtime migrations')`,
+    'restored Cmd+K search returned live hit after history.back()',
+  );
+  await cdp.eval(`document.querySelector('#ox-cmdk-dialog').close()`);
+  await cdp.waitFor(
+    `document.activeElement?.classList.contains('ox-search')`,
+    'restored Cmd+K dialog focus restoration works after history.back()',
+  );
+
+  // 10c. Verify CSP policy change on server forces a FULL document reload BEFORE swapping DOM!
+  const testOrigin = originUrl.origin;
+  await cdp.eval(`(() => {
+    window.__oxPolicyMarker = 'stale-strict-tab';
+    sessionStorage.removeItem('oxshelf:test:swapped-before-reload');
+    document.addEventListener('livewire:navigating', () => {
+      sessionStorage.setItem('oxshelf:test:swapped-before-reload', '1');
+    }, { once: true });
+  })()`);
+  const flipRes = await fetch(`${testOrigin}/__test/flip-policy`, { method: 'POST' });
+  assert.equal(flipRes.status, 204, 'flip-policy endpoint failed');
+  await cdp.eval(`(() => {
+    const link = document.querySelector('#lib-rows a[wire\\\\:navigate]');
+    if (!link) throw new Error('library book link not found');
+    link.click();
+  })()`);
+  await cdp.waitFor(
+    `location.pathname.includes('/books/${bookSlug}') && window.__oxPolicyMarker === undefined && window.Livewire && window.__oxShelfShellReady`,
+    'policy change forced full document reload instead of SPA swap under stale CSP',
+  );
+  assert.equal(
+    await cdp.eval(`sessionStorage.getItem('oxshelf:test:swapped-before-reload')`),
+    null,
+    'destination DOM must not be swapped before full reload on policy mismatch',
+  );
+  const resetRes = await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+  assert.equal(resetRes.status, 204, 'reset-policy endpoint failed');
 
   // 11. Phone viewport (390x844): verify bottom drawer TOC sheet & mobile sidebar slide-over
   await cdp.send('Emulation.setDeviceMetricsOverride', {

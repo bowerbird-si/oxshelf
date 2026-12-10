@@ -960,6 +960,8 @@ fn redirect(path: &str) -> Response {
     }
 }
 
+const SHELL_POLICY_HEADER: &str = "x-oxshelf-shell-policy";
+
 fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelfConfig) {
     let h = response.headers_mut();
     for (name, value) in [
@@ -976,6 +978,9 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
+        if !h.contains_key(SHELL_POLICY_HEADER) {
+            h.insert(SHELL_POLICY_HEADER, HeaderValue::from_static("legacy"));
+        }
         let (policy, allows_external_frames) = m4c_themes::content_security_policy(config, nonce);
         if allows_external_frames {
             h.remove("x-frame-options");

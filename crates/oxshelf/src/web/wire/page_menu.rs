@@ -140,7 +140,9 @@ impl PageMenu {
             .await
             .map_err(|err| framework_error(err.into()))?;
         let can_export = actor.has(Permission::ContentExport);
+        let can_revisions = actor.has(Permission::RevisionViewAll);
         let can_watch = !actor.is_guest() && actor.has(Permission::ReceiveNotifications);
+        let has_manage_actions = can_revisions || can_copy || can_move || can_permissions;
 
         let is_favourite = if actor.is_guest() {
             false
@@ -167,7 +169,9 @@ impl PageMenu {
             "is_favourite": is_favourite,
             "can_watch": can_watch,
             "is_watching": is_watching,
-            "revision_count": page.revision_count,
+            "can_revisions": can_revisions,
+            "revision_count": if can_revisions { page.revision_count } else { 0 },
+            "has_manage_actions": has_manage_actions,
             "can_edit": can_edit,
             "can_copy": can_copy,
             "can_move": can_move,
@@ -175,7 +179,7 @@ impl PageMenu {
             "can_export": can_export,
             "can_delete": can_delete,
             "edit_url": format!("{base}/edit"),
-            "revisions_url": format!("{base}/revisions"),
+            "revisions_url": if can_revisions { format!("{base}/revisions") } else { String::new() },
             "copy_url": format!("{base}/copy"),
             "move_url": format!("{base}/move"),
             "permissions_url": format!("{base}/permissions"),

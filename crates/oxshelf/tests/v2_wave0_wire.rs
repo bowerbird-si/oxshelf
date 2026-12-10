@@ -371,7 +371,7 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
         assert_eq!(mod_res.headers()["x-content-type-options"], "nosniff");
         let mod_js = body_text(mod_res, StatusCode::OK).await?;
         assert!(mod_js.contains("export function run($wire, $js)"));
-        assert!(mod_js.contains("oxPaletteReady"));
+        assert!(mod_js.contains("oxshelf.palette.bound"));
 
         // Unmounted module and traversal must 404.
         let unmounted = h

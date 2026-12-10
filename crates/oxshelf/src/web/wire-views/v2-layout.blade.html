@@ -5,9 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token }}">
     <meta name="ox-dark-toggle" content="{{ dark_toggle_url }}">
-    <meta name="ox-shell-policy" content="{{ policy_tag }}" data-navigate-track="reload">
+    <meta name="ox-shell-policy" content="{{ policy_tag }}">
     <title>{{ full_title }}</title>
-    <link rel="stylesheet" href="{{ v2_css_url }}" data-navigate-track="reload">
+    <link rel="icon" href="{{ favicon_url }}">
+    <link rel="stylesheet" href="{{ v2_css_url }}?policy={{ policy_tag }}" data-navigate-track="reload">
     @if(has_brand_css)
         <style nonce="{{ csp_nonce }}">{!! brand_css_html !!}</style>
     @endif
@@ -744,6 +745,34 @@
                         </tbody>
                     </table>
                 </div>
+                @if(screen.has_pagination)
+                    <nav class="ox-tablefoot" aria-label="Pagination">
+                        <span>Page {{ screen.page }}</span>
+                        <span class="ox-spacer"></span>
+                        <div class="ox-actions">
+                            @if(screen.prev_url != '')
+                                <a
+                                    href="{{ screen.prev_url }}"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="sm"
+                                    rel="prev"
+                                    @if(can_navigate) wire:navigate @endif
+                                >Previous</a>
+                            @endif
+                            @if(screen.next_url != '')
+                                <a
+                                    href="{{ screen.next_url }}"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="sm"
+                                    rel="next"
+                                    @if(can_navigate) wire:navigate @endif
+                                >Next</a>
+                            @endif
+                        </div>
+                    </nav>
+                @endif
             </div>
         @endif
     </main>

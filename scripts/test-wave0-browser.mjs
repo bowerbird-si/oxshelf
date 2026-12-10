@@ -175,7 +175,7 @@ async function run() {
   // 1. Navigate to /wiki/_v2/shell and verify strict CSP + Livewire boot + styles nonce + module run.
   await cdp.send('Page.navigate', { url: `${baseUrl}/_v2/shell` });
   await cdp.waitFor('document.readyState === "complete" && typeof window.Livewire === "object"', 'Livewire boot');
-  await cdp.waitFor('document.querySelector(\'[data-ox-component="cmd-palette"]\')?.dataset.oxPaletteReady === "1"', 'component JS module execution');
+  await cdp.waitFor('document.querySelector(\'[data-ox-component="cmd-palette"]\')?.[Symbol.for("oxshelf.palette.bound")] === true', 'component JS module execution');
 
   const initialCheck = await cdp.eval(`(() => {
     const style = document.querySelector('style[data-livewire-style]');

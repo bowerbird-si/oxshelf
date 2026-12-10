@@ -745,6 +745,31 @@ impl<'a> PermissionApplicator<'a> {
         self.restrict_relation(query, "r.entity_id", "r.entity_type");
     }
 
+    /// Appends an `AND` predicate for a polymorphic relation projected as `r.entity_id` and `r.entity_type`,
+    /// requiring parent-book visibility for chapters and pages in addition to entity visibility.
+    /// Excludes all drafts and soft-deleted entities.
+    ///
+    /// ```no_run
+    /// # use oxshelf_core::{auth::UserContext, permissions::PermissionApplicator, repository::Repository};
+    /// # fn restrict_tags(repo: &Repository, actor: &UserContext) {
+    /// let mut query = sqlx::QueryBuilder::new("SELECT r.entity_id FROM tags r WHERE TRUE");
+    /// PermissionApplicator::new(repo, actor).restrict_navigable_entity_relation_sql(&mut query);
+    /// # }
+    /// ```
+    pub fn restrict_navigable_entity_relation_sql(&self, query: &mut QueryBuilder<MySql>) {
+        let entities = self.repo.prefix.table("entities");
+        let pages = self.repo.prefix.table("entity_page_data");
+        query.push(format!(
+            " AND EXISTS (SELECT 1 FROM {entities} e \
+             LEFT JOIN {pages} p ON p.page_id=e.id \
+             LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL \
+             WHERE e.id=r.entity_id AND e.type=r.entity_type \
+             AND e.deleted_at IS NULL AND (e.type<>'page' OR p.draft=FALSE)"
+        ));
+        self.restrict_navigation_sql(query);
+        query.push(")");
+    }
+
     /// Appends an `AND` predicate for a page relation projected as `r.page_id`.
     /// Includes only visible pages in visible books, with drafts limited to their creator.
     pub fn restrict_page_relation_sql(&self, query: &mut QueryBuilder<MySql>) {

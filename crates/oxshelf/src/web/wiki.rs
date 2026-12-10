@@ -2077,7 +2077,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         ["pages", "recently-updated"] if get(req) => {
             let (entities, pager) = listed(req, PageKind).await?;
             if req.app.uses_v2_shell() {
-                return render_v2_recently_updated(req, entities).await;
+                return render_v2_recently_updated(req, entities, pager).await;
             }
             req.render(
                 "common.detailed-listing-paginated",
@@ -2278,8 +2278,8 @@ async fn v2_author_info(req: &WebRequest<'_>, row: &Entity) -> Result<(String, S
             let avatar = info
                 .avatar_path
                 .as_deref()
-                .filter(|p| !p.is_empty() && *p != "/user_avatar.png")
-                .map(|p| req.app.location(p))
+                .filter(|p| p.trim() != "/user_avatar.png")
+                .and_then(|p| super::wire::v2::safe_image_url(req.app, p))
                 .unwrap_or_default();
             (info.name, avatar)
         },
@@ -2516,8 +2516,7 @@ async fn render_v2_container(
                             let name = b["name"].as_str().unwrap_or_default();
                             let cover_url = b["cover_url"]
                                 .as_str()
-                                .filter(|p| !p.is_empty())
-                                .map(|p| req.app.location(p))
+                                .and_then(|p| super::wire::v2::safe_image_url(req.app, p))
                                 .unwrap_or_default();
                             let rel = b["updated_at_relative"]
                                 .as_str()
@@ -2775,8 +2774,11 @@ async fn render_v2_page(
         "current": false,
         "navigable": true,
     }));
-    let chapter_id = page.entity.chapter_id.filter(|id| *id != 0);
-    if !data["chapter"].is_null() {
+    let chapter_id = data["chapter"]
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id != 0);
+    if chapter_id.is_some() {
         breadcrumbs.push(json!({
             "label": data["chapter"]["name"].as_str().unwrap_or_default(),
             "url": req.app.location(data["chapter"]["url"].as_str().unwrap_or_default()),
@@ -2913,7 +2915,23 @@ async fn render_v2_page(
     super::wire::v2::render_v2(req, path, shell).await
 }
 
-async fn render_v2_recently_updated(req: &mut WebRequest<'_>, entities: Vec<Value>) -> Result<Response> {
+async fn render_v2_recently_updated(
+    req: &mut WebRequest<'_>,
+    entities: Vec<Value>,
+    pager: Value,
+) -> Result<Response> {
+    let current_page = page_number(req);
+    let prev_url = pager
+        .get("previous")
+        .and_then(Value::as_str)
+        .map(|p| req.app.location(p))
+        .unwrap_or_default();
+    let next_url = pager
+        .get("next")
+        .and_then(Value::as_str)
+        .map(|p| req.app.location(p))
+        .unwrap_or_default();
+    let has_pagination = !prev_url.is_empty() || !next_url.is_empty();
     let pages: Vec<Value> = entities
         .into_iter()
         .map(|item| {
@@ -2950,7 +2968,13 @@ async fn render_v2_recently_updated(req: &mut WebRequest<'_>, entities: Vec<Valu
         export_pdf_url: None,
         page_id: None,
         page_base_path: None,
-        screen: super::wire::v2::V2Screen::RecentlyUpdated(json!({ "pages": pages })),
+        screen: super::wire::v2::V2Screen::RecentlyUpdated(json!({
+            "pages": pages,
+            "page": current_page,
+            "has_pagination": has_pagination,
+            "prev_url": prev_url,
+            "next_url": next_url,
+        })),
     };
     super::wire::v2::render_v2(req, "/pages/recently-updated", shell).await
 }

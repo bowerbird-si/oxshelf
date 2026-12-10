@@ -1,10 +1,19 @@
+const BOUND = Symbol.for('oxshelf.palette.bound');
 const root = $wire.$el;
-if (root && root.dataset.oxPaletteReady !== '1') {
-  root.dataset.oxPaletteReady = '1';
+if (root && !root[BOUND]) {
+  root[BOUND] = true;
   let timer = null;
-  let seq = 0;
+  const readDomSeq = () => {
+    const parsed = Number(root.querySelector('[role="menu"]')?.dataset?.seq || 0);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  };
+  let seq = readDomSeq();
 
   const dispatchQuery = (value) => {
+    const domSeq = readDomSeq();
+    if (domSeq > seq) {
+      seq = domSeq;
+    }
     seq += 1;
     const currentSeq = seq;
     $wire.set_query_seq(value, currentSeq);

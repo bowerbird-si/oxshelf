@@ -404,6 +404,29 @@
 
                 <div class="ox-tablefoot">
                     <span id="lib-count">{{ filtered_count }} of {{ total_books }} {{ if total_books == 1 { 'book' } else { 'books' } }}</span>
+                    @if(book_page_count > 1)
+                        <nav class="ox-actions" id="lib-book-pager" aria-label="Books pagination">
+                            @if(book_has_prev)
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="xs"
+                                    wire:click="go_to_page({{ book_prev_page }})"
+                                >Previous</button>
+                            @endif
+                            <span>Page {{ book_page }} of {{ book_page_count }}</span>
+                            @if(book_has_next)
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="xs"
+                                    wire:click="go_to_page({{ book_next_page }})"
+                                >Next</button>
+                            @endif
+                        </nav>
+                    @endif
                     <span><kbd class="kbd">J</kbd><kbd class="kbd">K</kbd> move</span>
                     <span><kbd class="kbd">X</kbd> select</span>
                     <span><kbd class="kbd">↵</kbd> open</span>
@@ -464,6 +487,32 @@
                         </tbody>
                     </table>
                 </div>
+                @if(shelf_page_count > 1)
+                    <div class="ox-tablefoot">
+                        <span>Page {{ shelf_page }} of {{ shelf_page_count }}</span>
+                        <span class="ox-spacer"></span>
+                        <nav class="ox-actions" id="lib-shelf-pager" aria-label="Shelves pagination">
+                            @if(shelf_has_prev)
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="xs"
+                                    wire:click="go_to_page({{ shelf_prev_page }})"
+                                >Previous</button>
+                            @endif
+                            @if(shelf_has_next)
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    data-variant="outline"
+                                    data-size="xs"
+                                    wire:click="go_to_page({{ shelf_next_page }})"
+                                >Next</button>
+                            @endif
+                        </nav>
+                    </div>
+                @endif
             </div>
         @endif
     </div>

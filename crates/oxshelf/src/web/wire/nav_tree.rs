@@ -92,14 +92,12 @@ impl NavTree {
         let open_books: BTreeSet<u64> = self.expanded_books.iter().copied().collect();
         let open_chapters: BTreeSet<u64> = self.expanded_chapters.iter().copied().collect();
 
-        let visible_shelves = repo
-            .visible_entities_page(actor, EntityType::Shelf, (ListingSort::Name, false), 100, 0)
-            .await
-            .map_err(|err| framework_error(err.into()))?;
-        let visible_books = repo
-            .visible_entities_page(actor, EntityType::Book, (ListingSort::Name, false), 200, 0)
-            .await
-            .map_err(|err| framework_error(err.into()))?;
+        let visible_shelves =
+            super::v2::all_visible_entities(repo, actor, EntityType::Shelf, (ListingSort::Name, false))
+                .await?;
+        let visible_books =
+            super::v2::all_visible_entities(repo, actor, EntityType::Book, (ListingSort::Name, false))
+                .await?;
 
         let shelf_ids: Vec<u64> = visible_shelves.iter().map(|s| s.entity.key.id).collect();
         let mut shelved_book_ids = repo

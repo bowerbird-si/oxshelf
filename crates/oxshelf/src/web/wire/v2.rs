@@ -1,9 +1,44 @@
 //! Shared v2 shell payload, host view rendering, and UI metadata helpers.
 
-use super::{WireHost, forward};
-use crate::web::{Body, Failure, Method, Response, Result, StatusCode, WebRequest, json};
-use oxshelf_core::permissions::Permission;
+use super::{WireHost, forward, framework_error};
+use crate::web::{
+    Body, Failure, HeaderValue, Method, Response, Result, SHELL_POLICY_HEADER, StatusCode, WebApp,
+    WebRequest, json,
+};
+use oxshelf_core::{
+    auth::UserContext,
+    entities::{EntityMeta, ListingSort},
+    models::EntityType,
+    permissions::Permission,
+    repository::Repository,
+};
 use serde_json::Value;
+
+/// Loads all authorized entities of `kind` in deterministic paginated chunks so v2 UI views
+/// never silently truncate catalogs before filtering, sorting, or counting.
+pub(super) async fn all_visible_entities(
+    repo: &Repository,
+    actor: &UserContext,
+    kind: EntityType,
+    sort: (ListingSort, bool),
+) -> oxwire::Result<Vec<EntityMeta>> {
+    const CHUNK: u32 = 1000;
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let batch = repo
+            .visible_entities_page(actor, kind, sort, CHUNK, offset)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let count = batch.len();
+        out.extend(batch);
+        if count < CHUNK as usize {
+            break;
+        }
+        offset = offset.saturating_add(u64::from(CHUNK));
+    }
+    Ok(out)
+}
 
 /// Screen-specific payload rendered inside `oxshelf-wire::v2-layout`.
 #[derive(Clone)]
@@ -87,6 +122,59 @@ pub(in crate::web) fn hue_class(seed: u64) -> &'static str {
         3 => "ox-avatar-hue-3",
         4 => "ox-avatar-hue-4",
         _ => "ox-avatar-hue-5",
+    }
+}
+
+/// Returns the first settings destination the actor is authorized to open.
+pub(super) fn settings_destination(actor: &UserContext) -> Option<&'static str> {
+    if actor.is_guest() {
+        return None;
+    }
+    if actor.has(Permission::SettingsManage) {
+        Some("/settings")
+    } else if actor.has(Permission::UsersManage) {
+        Some("/settings/users")
+    } else if actor.has(Permission::UserRolesManage) {
+        Some("/settings/roles")
+    } else {
+        None
+    }
+}
+
+/// Validates and normalizes a local path or HTTP(S) URL for image `src` attributes.
+/// Rejects unsafe schemes (`javascript:`, `data:`, etc.), protocol-relative URLs (`//`),
+/// backslashes, and control characters, including on imported BookStack settings.
+pub(in crate::web) fn safe_image_url(app: &WebApp, raw: &str) -> Option<String> {
+    safe_web_url(Some(app), raw)
+}
+
+fn safe_link_url(raw: &str) -> Option<String> {
+    safe_web_url(None, raw)
+}
+
+fn safe_web_url(app: Option<&WebApp>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") {
+            return None;
+        }
+        if let Some(app) = app {
+            let mount = app.mount();
+            if !mount.is_empty() && (trimmed == mount || trimmed.starts_with(&format!("{mount}/"))) {
+                return Some(trimmed.to_owned());
+            }
+            return Some(app.location(trimmed));
+        }
+        return Some(trimmed.to_owned());
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(parsed.to_string())
+    } else {
+        None
     }
 }
 
@@ -216,9 +304,19 @@ pub(in crate::web) async fn render_v2(
     shell: V2ShellData,
 ) -> Result<Response> {
     let _ = req.actor()?;
-    let response = forward(req, Method::GET, path, None, Some(shell), Body::empty()).await?;
+    let mut response = forward(req, Method::GET, path, None, Some(shell), Body::empty()).await?;
     match response.status() {
-        StatusCode::OK => Ok(response),
+        StatusCode::OK => {
+            let policy = if req.app.uses_v2_shell() && req.app.scripts_filtered() {
+                "v2-strict"
+            } else {
+                "v2-full"
+            };
+            response
+                .headers_mut()
+                .insert(SHELL_POLICY_HEADER, HeaderValue::from_static(policy));
+            Ok(response)
+        }
         status => Err(Failure::Status(status)),
     }
 }
@@ -269,14 +367,7 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         .settings
         .get("app-logo")
         .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty())
-        .map(|path| {
-            if path.starts_with('/') {
-                host.app.location(path)
-            } else {
-                path.to_owned()
-            }
-        })
+        .and_then(|path| safe_image_url(&host.app, path))
         .unwrap_or_default();
     let custom_head = host.view.theme.get("head").cloned().unwrap_or_default();
     let footer_links: Vec<Value> = host
@@ -289,10 +380,8 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
                 .iter()
                 .filter_map(|item| {
                     let label = item.get("label").and_then(Value::as_str)?.trim();
-                    let url = item.get("url").and_then(Value::as_str)?.trim();
-                    let safe =
-                        url.starts_with("https://") || url.starts_with("http://") || url.starts_with('/');
-                    if label.is_empty() || !safe {
+                    let url = safe_link_url(item.get("url").and_then(Value::as_str)?)?;
+                    if label.is_empty() {
                         return None;
                     }
                     Some(json!({ "label": label, "url": url }))
@@ -320,19 +409,11 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         .as_ref()
         .and_then(|u| u.get("avatar_url"))
         .and_then(Value::as_str)
-        .filter(|path| !path.is_empty() && *path != "/user_avatar.png")
-        .map(|path| {
-            if path.starts_with('/') {
-                host.app.location(path)
-            } else {
-                path.to_owned()
-            }
-        })
+        .filter(|path| path.trim() != "/user_avatar.png")
+        .and_then(|path| safe_image_url(&host.app, path))
         .unwrap_or_default();
-    let can_settings = !is_guest
-        && (actor.has(Permission::SettingsManage)
-            || actor.has(Permission::UsersManage)
-            || actor.has(Permission::UserRolesManage));
+    let settings_dest = settings_destination(actor);
+    let can_settings = settings_dest.is_some();
     let can_create_book = actor.has(Permission::BookCreateAll) || actor.has(Permission::BookCreateOwn);
     let can_create_shelf =
         actor.has(Permission::BookshelfCreateAll) || actor.has(Permission::BookshelfCreateOwn);
@@ -425,12 +506,13 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
             "policy_tag": policy_tag,
             "can_navigate": can_navigate,
             "v2_css_url": host.app.location("/dist/v2.css"),
+            "favicon_url": host.app.location("/favicon.ico"),
             "shell_js_url": host.app.location("/dist/shell.js"),
             "dark_toggle_url": host.app.location("/preferences/toggle-dark-mode"),
             "home_url": host.app.location("/"),
             "library_url": host.app.location("/books"),
             "recent_url": host.app.location("/pages/recently-updated"),
-            "settings_url": host.app.location(if can_settings { "/settings" } else { "/my-account/profile" }),
+            "settings_url": host.app.location(settings_dest.unwrap_or("/my-account/profile")),
             "login_url": host.app.location("/login"),
             "logout_url": host.app.location("/logout"),
             "active_nav": shell.active_nav,
@@ -462,4 +544,32 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         "archived_comments_html",
         laravel::view::Html::raw(archived_comments_html),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_web_url;
+
+    #[test]
+    fn image_and_link_validator_rejects_unsafe_schemes() {
+        assert_eq!(
+            safe_web_url(None, "/uploads/images/system/logo.png").as_deref(),
+            Some("/uploads/images/system/logo.png")
+        );
+        assert_eq!(
+            safe_web_url(None, "https://cdn.example.test/logo.png").as_deref(),
+            Some("https://cdn.example.test/logo.png")
+        );
+        assert_eq!(
+            safe_web_url(None, "http://cdn.example.test/avatar.png").as_deref(),
+            Some("http://cdn.example.test/avatar.png")
+        );
+        assert_eq!(safe_web_url(None, "javascript:alert(1)"), None);
+        assert_eq!(safe_web_url(None, "JAVASCRIPT:alert(1)"), None);
+        assert_eq!(safe_web_url(None, "data:image/svg+xml,<svg/>"), None);
+        assert_eq!(safe_web_url(None, "//evil.test/logo.png"), None);
+        assert_eq!(safe_web_url(None, "/\\evil.test/logo.png"), None);
+        assert_eq!(safe_web_url(None, "relative/logo.png"), None);
+        assert_eq!(safe_web_url(None, "/uploads/bad\n.png"), None);
+    }
 }

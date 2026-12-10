@@ -26,18 +26,22 @@
                     <x-lucide-eye />{{ if is_watching { 'Stop watching' } else { 'Watch for changes' } }}
                 </button>
             @endif
-            <hr role="separator">
-            <a role="menuitem" id="pm-4" href="{{ revisions_url }}">
-                <x-lucide-history />Revisions<span data-shortcut>{{ revision_count }}</span>
-            </a>
-            @if(can_copy)
-                <a role="menuitem" id="pm-5" href="{{ copy_url }}"><x-lucide-copy />Duplicate...</a>
-            @endif
-            @if(can_move)
-                <a role="menuitem" id="pm-6" href="{{ move_url }}"><x-lucide-corner-up-right />Move...</a>
-            @endif
-            @if(can_permissions)
-                <a role="menuitem" id="pm-7" href="{{ permissions_url }}"><x-lucide-shield />Permissions...</a>
+            @if(has_manage_actions)
+                <hr role="separator">
+                @if(can_revisions)
+                    <a role="menuitem" id="pm-4" href="{{ revisions_url }}">
+                        <x-lucide-history />Revisions<span data-shortcut>{{ revision_count }}</span>
+                    </a>
+                @endif
+                @if(can_copy)
+                    <a role="menuitem" id="pm-5" href="{{ copy_url }}"><x-lucide-copy />Duplicate...</a>
+                @endif
+                @if(can_move)
+                    <a role="menuitem" id="pm-6" href="{{ move_url }}"><x-lucide-corner-up-right />Move...</a>
+                @endif
+                @if(can_permissions)
+                    <a role="menuitem" id="pm-7" href="{{ permissions_url }}"><x-lucide-shield />Permissions...</a>
+                @endif
             @endif
             @if(can_export)
                 <hr role="separator">

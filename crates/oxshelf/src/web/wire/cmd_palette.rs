@@ -168,7 +168,7 @@ impl CmdPalette {
             .collect();
 
         let tag_rows = TagRepo::new(repo)
-            .list_with_counts(actor, term, "", true, true, 0)
+            .list_navigable_with_counts(actor, term, "", true, true, 0)
             .await
             .map_err(|err| framework_error(err.into()))?;
         let tags: Vec<Value> = tag_rows
@@ -195,10 +195,7 @@ impl CmdPalette {
             })
             .collect();
 
-        let can_settings = !actor.is_guest()
-            && (actor.has(Permission::SettingsManage)
-                || actor.has(Permission::UsersManage)
-                || actor.has(Permission::UserRolesManage));
+        let settings_dest = super::v2::settings_destination(actor);
         let mut actions = Vec::new();
         if !self.edit_url.is_empty() {
             actions.push(json!({
@@ -276,12 +273,12 @@ impl CmdPalette {
             "kbd": "",
             "navigable": can_navigate,
         }));
-        if can_settings {
+        if let Some(dest) = settings_dest {
             actions.push(json!({
                 "id": "settings",
                 "label": "Open Settings",
                 "keywords": "admin settings preferences",
-                "href": host.app.location("/settings"),
+                "href": host.app.location(dest),
                 "ox": "",
                 "kbd": "",
                 "navigable": false,

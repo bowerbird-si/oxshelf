@@ -1,6 +1,7 @@
+const BOUND = Symbol.for('oxshelf.library.bound');
 const root = $wire.$el;
-if (root && root.dataset.oxLibraryReady !== '1') {
-  root.dataset.oxLibraryReady = '1';
+if (root && !root[BOUND]) {
+  root[BOUND] = true;
   let timer = null;
   root.addEventListener('input', (event) => {
     const target = event.target;

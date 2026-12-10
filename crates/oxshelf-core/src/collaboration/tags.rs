@@ -159,6 +159,45 @@ impl<'a> TagRepo<'a> {
         descending: bool,
         offset: u64,
     ) -> DomainResult<Vec<TagGroupCounts>> {
+        self.list_with_counts_inner(actor, search, name, sort_usages, descending, offset, false)
+            .await
+    }
+
+    /// Lists 50 tag groups across navigable entities (requiring parent-book visibility for
+    /// chapters and pages) with per-entity-type counts plus a lookahead row.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::collaboration::TagRepo;
+    /// let tags = TagRepo::new(repo).list_navigable_with_counts(actor, "", "", true, true, 0).await?;
+    /// # let _ = tags;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_navigable_with_counts(
+        &self,
+        actor: &UserContext,
+        search: &str,
+        name: &str,
+        sort_usages: bool,
+        descending: bool,
+        offset: u64,
+    ) -> DomainResult<Vec<TagGroupCounts>> {
+        self.list_with_counts_inner(actor, search, name, sort_usages, descending, offset, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_with_counts_inner(
+        &self,
+        actor: &UserContext,
+        search: &str,
+        name: &str,
+        sort_usages: bool,
+        descending: bool,
+        offset: u64,
+        require_parent_book: bool,
+    ) -> DomainResult<Vec<TagGroupCounts>> {
         let table = self.0.prefix.table("tags");
         let by_value = !name.is_empty() || !search.is_empty();
         let value = if by_value { "r.value" } else { "NULL" };
@@ -183,7 +222,12 @@ impl<'a> TagRepo<'a> {
                 .push_bind(pattern)
                 .push(" ESCAPE '!')");
         }
-        PermissionApplicator::new(self.0, actor).restrict_entity_relation_sql(&mut q);
+        let perms = PermissionApplicator::new(self.0, actor);
+        if require_parent_book {
+            perms.restrict_navigable_entity_relation_sql(&mut q);
+        } else {
+            perms.restrict_entity_relation_sql(&mut q);
+        }
         q.push(if by_value {
             " GROUP BY r.name,r.value"
         } else {
