@@ -343,6 +343,23 @@ impl DbPool {
         })
     }
 
+    // A coherent editor read without the domain lock or row locks.
+    pub(crate) async fn begin_snapshot(&self) -> sqlx::Result<DbTx> {
+        let session = match &self.0 {
+            DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => Session::MySql(Native::Transaction(
+                Box::pin(pool.begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")).await?,
+            )),
+            DbBackend::Postgres(pool) => Session::Postgres(Native::Transaction(
+                Box::pin(pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).await?,
+            )),
+            DbBackend::Sqlite(pool) => Session::Sqlite(Native::Transaction(Box::pin(pool.begin()).await?)),
+        };
+        Ok(DbTx(DbConn {
+            kind: self.kind(),
+            session,
+        }))
+    }
+
     /// Starts a write transaction. SQLite acquires its writer lock up front.
     ///
     /// ```no_run

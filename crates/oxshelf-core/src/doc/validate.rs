@@ -13,9 +13,9 @@ pub(super) const MAX_DEPTH: usize = 32;
 pub(super) const MAX_TEXT_NODE: usize = 128 * 1024;
 const MAX_TABLE_ROWS: usize = 500;
 const MAX_TABLE_COLS: usize = 64;
-const MAX_CELLS: usize = 5_000;
-const MAX_SCENE: usize = 512 * 1024;
-const MAX_MERMAID: usize = 64 * 1024;
+pub(super) const MAX_CELLS: usize = 5_000;
+pub(super) const MAX_SCENE: usize = 512 * 1024;
+pub(super) const MAX_MERMAID: usize = 64 * 1024;
 
 /// Invalid document structure, value, or resource usage.
 ///
@@ -353,6 +353,14 @@ pub(super) fn safe_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
+pub(super) fn safe_language(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.' | b'#'))
+}
+
 pub(super) fn safe_url(s: &str, link: bool) -> bool {
     if s.is_empty()
         || s.len() > 4096
@@ -414,11 +422,7 @@ fn node_attrs(kind: Kind, attrs: &Map<String, Value>) -> bool {
             ) => string(v, 255).is_some_and(safe_id),
             (OrderedList, "start") => number(v, 1, i32::MAX as u64),
             (TaskItem, "checked") | (Details, "open") => v.is_boolean(),
-            (CodeBlock, "language") => string(v, 64).is_some_and(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.' | b'#'))
-            }),
+            (CodeBlock, "language") => v.as_str().is_some_and(safe_language),
             (TableCell | TableHeader, "colspan" | "rowspan") => number(v, 1, 64),
             (Image | Drawing, "src") => string(v, 4096).is_some_and(|s| safe_url(s, false)),
             (Image | Drawing, "alt") | (Image, "title") | (Details, "summary") | (Mention, "label") => {

@@ -9,7 +9,7 @@ use oxshelf_core::{
     DomainError,
     auth::UserContext,
     db::{
-        DbKind, DbPool, Sql,
+        DbKind, DbPool, PageContent, Sql,
         cutover::{Mode, cutover},
     },
     doc::{
@@ -17,9 +17,12 @@ use oxshelf_core::{
         render_markdown, render_plain_text, source_hash, validate,
     },
     entities::ContainerInput,
+    models::{EntityKey, EntityType},
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
     references::{CrossLinkParser, ReferenceUpdater},
     repository::Repository,
-    revisions::PageInput,
+    revisions::{PageInput, SavedDraft},
+    roles::RoleInput,
     schema::{self, TablePrefix},
     search::SearchIndex,
     trash::TrashCan,
@@ -32,6 +35,14 @@ use std::panic::{AssertUnwindSafe, resume_unwind};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const BATCH: &str = "2026_12_10_000003_add_block_editor_docs";
+
+fn autosave(doc: Value, revision_count: u32, generation: u64) -> Result<PageDocDraftInput> {
+    Ok(PageDocDraftInput::new(
+        doc,
+        i32::try_from(revision_count)?,
+        generation,
+    ))
+}
 
 fn root(nodes: Vec<Value>) -> Value {
     json!({"type":"doc","content":nodes})
@@ -313,7 +324,7 @@ impl Fixture {
     async fn wave2_schema(&self) -> Result {
         self.run(format!("DROP TABLE {}", self.table("oxshelf_revision_docs")))
             .await?;
-        for column in ["doc", "doc_schema_version", "doc_source_hash"] {
+        for column in ["doc", "doc_schema_version", "doc_source_hash", "draft_generation"] {
             self.run(format!(
                 "ALTER TABLE {} DROP COLUMN {column}",
                 self.table("oxshelf_page_extensions")
@@ -357,13 +368,13 @@ async fn workflow(f: &Fixture) -> Result {
     let own = root(vec![p("private notes {{@123#section}}")]);
     let other_doc = root(vec![p("other editor")]);
     let saved = repo
-        .save_page_doc_draft(actor, id, &PageDocDraftInput::new(own.clone(), 0))
+        .save_page_doc_draft(actor, id, &autosave(own.clone(), state.revision_count, 0)?)
         .await?;
     assert_eq!(saved.draft_generation, 1);
     let saved_other = repo
-        .save_page_doc_draft(&other, id, &PageDocDraftInput::new(other_doc.clone(), 0))
+        .save_page_doc_draft(&other, id, &autosave(other_doc.clone(), state.revision_count, 0)?)
         .await?;
-    assert_eq!(saved_other.draft_generation, 1);
+    assert_eq!(saved_other.draft_generation, 2);
     let reader = repo
         .visible_page(&other, id)
         .await?
@@ -386,30 +397,30 @@ async fn workflow(f: &Fixture) -> Result {
         &other_doc
     );
     assert!(matches!(
-        repo.save_page_doc_draft(actor, id, &PageDocDraftInput::new(root(vec![p("late")]), 0))
-            .await,
-        Err(DomainError::RevisionConflict {
+        repo.save_page_doc_draft(
+            actor,
+            id,
+            &autosave(root(vec![p("late")]), state.revision_count, 0)?
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict {
             expected: 0,
-            actual: 1,
-            ..
+            actual: 1
         })
     ));
     assert_eq!(
-        repo.save_page_doc_draft(actor, id, &PageDocDraftInput::new(own.clone(), 1))
+        repo.save_page_doc_draft(actor, id, &autosave(own.clone(), state.revision_count, 1)?)
             .await?
             .draft_generation,
-        2
+        3
     );
-    let mut stale_tab = PageDocPublishInput::new(own.clone(), state.revision_count);
-    stale_tab.expected_draft_generation = Some(1);
-    assert!(matches!(
-        repo.publish_page_doc(actor, id, &stale_tab).await,
-        Err(DomainError::RevisionConflict {
-            expected: 1,
-            actual: 2,
-            ..
-        })
-    ));
+    for generation in [0, 1] {
+        let stale_tab = PageDocPublishInput::new(own.clone(), state.revision_count, generation);
+        assert!(matches!(
+            repo.publish_page_doc(actor, id, &stale_tab).await,
+            Err(DomainError::DraftGenerationConflict { expected, actual: 3 }) if expected == generation
+        ));
+    }
     assert!(repo.discard_page_doc_draft(actor, id).await?);
     assert!(!repo.discard_page_doc_draft(actor, id).await?);
     assert_eq!(
@@ -437,7 +448,7 @@ async fn workflow(f: &Fixture) -> Result {
         .publish_page_doc(
             actor,
             id,
-            &PageDocPublishInput::new(scene(1), before.revision_count),
+            &PageDocPublishInput::new(scene(1), before.revision_count, 0),
         )
         .await?
         .page;
@@ -448,7 +459,7 @@ async fn workflow(f: &Fixture) -> Result {
         .publish_page_doc(
             actor,
             id,
-            &PageDocPublishInput::new(scene(2), published.revision_count),
+            &PageDocPublishInput::new(scene(2), published.revision_count, 0),
         )
         .await?
         .page;
@@ -478,7 +489,7 @@ async fn workflow(f: &Fixture) -> Result {
         repo.publish_page_doc(
             actor,
             id,
-            &PageDocPublishInput::new(scene(3), updated.revision_count)
+            &PageDocPublishInput::new(scene(3), updated.revision_count, 0)
         )
         .await,
         Err(DomainError::RevisionConflict { .. })
@@ -520,12 +531,43 @@ async fn workflow(f: &Fixture) -> Result {
         Err(DomainError::NotFound)
     ));
     let saved = repo
-        .save_page_doc_draft(actor, id, &PageDocDraftInput::new(own.clone(), 0))
+        .save_page_doc_draft(actor, id, &autosave(own.clone(), draft.revision_count, 0)?)
         .await?;
     assert_eq!(saved.draft_generation, 1);
     assert!(repo.visible_page(&other, id).await?.is_none());
-    let mut input = PageDocPublishInput::new(own, saved.revision_count);
-    input.expected_draft_generation = Some(saved.draft_generation);
+    assert!(repo.discard_page_doc_draft(actor, id).await?);
+    let reopened = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(!reopened.has_draft);
+    assert!(reopened.draft_generation > saved.draft_generation);
+    for generation in [0, saved.draft_generation] {
+        assert!(matches!(
+            repo.save_page_doc_draft(
+                actor,
+                id,
+                &autosave(own.clone(), saved.revision_count, generation)?
+            )
+            .await,
+            Err(DomainError::DraftGenerationConflict { .. })
+        ));
+        assert!(matches!(
+            repo.publish_page_doc(
+                actor,
+                id,
+                &PageDocPublishInput::new(own.clone(), saved.revision_count, generation)
+            )
+            .await,
+            Err(DomainError::DraftGenerationConflict { .. })
+        ));
+    }
+    let saved = repo
+        .save_page_doc_draft(
+            actor,
+            id,
+            &autosave(own.clone(), reopened.revision_count, reopened.draft_generation)?,
+        )
+        .await?;
+    assert!(saved.draft_generation > reopened.draft_generation);
+    let input = PageDocPublishInput::new(own, saved.revision_count, saved.draft_generation);
     let page = repo.publish_page_doc(actor, id, &input).await?.page;
     assert!(!page.draft);
     assert_eq!(page.entity.slug, "new-page");
@@ -564,12 +606,13 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
         .await?;
     let id = page.entity.key.id;
     let state = repo.load_page_doc_for_edit(actor, id).await?;
-    assert!(!state.lossless);
+    assert!(!state.lossless && !state.conversion_warnings.is_empty());
+    let warnings = state.conversion_warnings.clone();
     let unchanged = repo
         .publish_page_doc(
             actor,
             id,
-            &PageDocPublishInput::new(state.doc.as_json().clone(), state.revision_count),
+            &PageDocPublishInput::new(state.doc.as_json().clone(), state.revision_count, 0),
         )
         .await?
         .page;
@@ -595,10 +638,9 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
         .as_json()
         .clone();
     let draft = repo
-        .save_page_doc_draft(actor, id, &PageDocDraftInput::new(link.clone(), 0))
+        .save_page_doc_draft(actor, id, &autosave(link.clone(), unchanged.revision_count, 0)?)
         .await?;
-    let mut input = PageDocPublishInput::new(link.clone(), unchanged.revision_count);
-    input.expected_draft_generation = Some(draft.draft_generation);
+    let input = PageDocPublishInput::new(link.clone(), unchanged.revision_count, draft.draft_generation);
     let broken = repo.clone().with_domain_hook(RejectPublish);
     assert!(matches!(
         broken.publish_page_doc(actor, id, &input).await,
@@ -609,8 +651,12 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
         (state.revision_count, state.draft_generation, state.doc.as_json()),
         (unchanged.revision_count, draft.draft_generation, &link)
     );
+    assert!(state.has_draft && !state.lossless);
+    assert_eq!(state.conversion_warnings, warnings);
 
     let published = repo.publish_page_doc(actor, id, &input).await?.page;
+    let state = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(!state.has_draft && state.lossless && state.conversion_warnings.is_empty());
     repo.update_page(
         actor,
         target.entity.key.id,
@@ -637,7 +683,7 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
     repo.publish_page_doc(
         actor,
         id,
-        &PageDocPublishInput::new(root(vec![p("Canonical")]), changed.revision_count),
+        &PageDocPublishInput::new(root(vec![p("Canonical")]), changed.revision_count, 0),
     )
     .await?;
     let table = f.table("entity_page_data");
@@ -648,6 +694,313 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
     assert_eq!(
         repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
         &root(vec![p("Out of band")])
+    );
+    Ok(())
+}
+
+async fn editor_visibility(f: &Fixture) -> Result {
+    let repo = &f.repo;
+    let role = repo
+        .create_role(
+            &f.admin,
+            &RoleInput {
+                name: "Block test editor",
+                permissions: &[
+                    Permission::BookViewAll,
+                    Permission::ChapterViewAll,
+                    Permission::PageViewAll,
+                ],
+                ..Default::default()
+            },
+        )
+        .await?;
+    let editor = repo
+        .create_user(
+            &f.admin,
+            &UserInput {
+                name: "Jane Van Placeholder",
+                email: "block-editor@example.test",
+                password: None,
+                role_ids: &[role.id],
+            },
+        )
+        .await?;
+    let editor = repo.user_context(editor.id).await?;
+    let book = f.book().await?;
+    let chapter = repo
+        .create_chapter(
+            &f.admin,
+            book,
+            &ContainerInput {
+                name: "Chapter",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let permissions = PermissionsUpdater::new(repo);
+    let grant = EntityPermissionRule {
+        role_id: role.id,
+        view: true,
+        update: true,
+        create: false,
+        delete: false,
+    };
+    for container in [EntityKey::new(book, EntityType::Book), chapter.entity.key] {
+        let in_chapter = container.kind == EntityType::Chapter;
+        let page = repo
+            .create_page(
+                &f.admin,
+                book,
+                in_chapter.then_some(container.id),
+                &PageInput {
+                    name: Some("Explicit grant"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let id = page.entity.key.id;
+        permissions
+            .update_entity_permissions(&f.admin, page.entity.key, &[grant], None)
+            .await?;
+        let state = repo.load_page_doc_for_edit(&editor, id).await?;
+        permissions
+            .update_entity_permissions(
+                &f.admin,
+                container,
+                &[EntityPermissionRule { view: false, ..grant }],
+                None,
+            )
+            .await?;
+
+        let doc = root(vec![p("Must not be written")]);
+        assert!(matches!(
+            repo.load_page_doc_for_edit(&editor, id).await,
+            Err(DomainError::NotFound)
+        ));
+        assert!(matches!(
+            repo.save_page_doc_draft(&editor, id, &autosave(doc.clone(), state.revision_count, 0)?)
+                .await,
+            Err(DomainError::NotFound)
+        ));
+        assert!(matches!(
+            repo.publish_page_doc(
+                &editor,
+                id,
+                &PageDocPublishInput::new(doc, state.revision_count, 0)
+            )
+            .await,
+            Err(DomainError::NotFound)
+        ));
+        assert!(matches!(
+            repo.discard_page_doc_draft(&editor, id).await,
+            Err(DomainError::NotFound)
+        ));
+        assert!(!repo.load_page_doc_for_edit(&f.admin, id).await?.has_draft);
+
+        permissions
+            .update_entity_permissions(&f.admin, container, &[grant], None)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
+    let repo = &f.repo;
+    let actor = &f.admin;
+    let id = f.page(f.book().await?).await?;
+    let opened = repo.load_page_doc_for_edit(actor, id).await?;
+    let replacement = root(vec![p("Published elsewhere")]);
+    let page = repo
+        .publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(replacement.clone(), opened.revision_count, 0),
+        )
+        .await?
+        .page;
+    assert_eq!(page.revision_count, opened.revision_count + 1);
+    assert!(matches!(repo.save_page_doc_draft(actor, id,
+        &autosave(root(vec![p("Late first save")]), opened.revision_count, 0)?).await,
+        Err(DomainError::RevisionConflict { expected, actual, .. })
+            if expected == opened.revision_count && actual == page.revision_count));
+    assert!(!repo.load_page_doc_for_edit(actor, id).await?.has_draft);
+
+    let first_doc = root(vec![p("First tab")]);
+    let first = repo
+        .save_page_doc_draft(actor, id, &autosave(first_doc.clone(), page.revision_count, 0)?)
+        .await?;
+    assert_eq!(first.draft_generation, 1);
+    assert!(repo.discard_page_doc_draft(actor, id).await?);
+    let second_doc = root(vec![p("Replacement draft")]);
+    let second = repo
+        .save_page_doc_draft(actor, id, &autosave(second_doc.clone(), page.revision_count, 0)?)
+        .await?;
+    assert_eq!(second.draft_generation, first.draft_generation + 2);
+
+    let delayed_save = repo
+        .save_page_doc_draft(
+            actor,
+            id,
+            &autosave(first_doc.clone(), page.revision_count, first.draft_generation)?,
+        )
+        .await;
+    let delayed_publish = repo
+        .publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(first_doc, page.revision_count, first.draft_generation),
+        )
+        .await;
+    assert!(matches!(
+        delayed_save,
+        Err(DomainError::DraftGenerationConflict {
+            expected: 1,
+            actual: 3
+        })
+    ));
+    assert!(matches!(
+        delayed_publish,
+        Err(DomainError::DraftGenerationConflict {
+            expected: 1,
+            actual: 3
+        })
+    ));
+    assert_eq!(
+        repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+        &second_doc
+    );
+    Ok(())
+}
+
+async fn legacy_draft_upgrade(f: &Fixture) -> Result {
+    let repo = &f.repo;
+    let actor = &f.admin;
+    let book = f.book().await?;
+    for (editor, legacy) in [
+        (
+            "wysiwyg2024",
+            PageInput {
+                html: Some("<p style=\"color:red\">Private legacy</p>"),
+                ..Default::default()
+            },
+        ),
+        (
+            "wysiwyg",
+            PageInput {
+                html: Some("<p>Private legacy</p>"),
+                ..Default::default()
+            },
+        ),
+        (
+            "markdown",
+            PageInput {
+                markdown: Some("Private legacy"),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let id = f.page(book).await?;
+        let opened = repo.load_page_doc_for_edit(actor, id).await?;
+        let SavedDraft::Update(revision) = repo
+            .save_draft(
+                actor,
+                id,
+                &PageInput {
+                    editor: Some(editor),
+                    ..legacy
+                },
+            )
+            .await?
+        else {
+            return Err("expected a legacy update draft".into());
+        };
+
+        let expected = root(vec![p("Private legacy")]);
+        let legacy = repo.load_page_doc_for_edit(actor, id).await?;
+        assert!(legacy.has_draft);
+        assert_eq!(legacy.draft_generation, u64::from(revision.id));
+        assert_eq!(legacy.doc.as_json(), &expected);
+        if editor == "wysiwyg2024" {
+            assert!(!legacy.lossless && !legacy.conversion_warnings.is_empty());
+        }
+
+        let block = root(vec![p("Upgraded private draft")]);
+        let stale = autosave(block.clone(), opened.revision_count, 0)?;
+        assert!(matches!(repo.save_page_doc_draft(actor, id, &stale).await,
+            Err(DomainError::DraftGenerationConflict { expected: 0, actual })
+                if actual == legacy.draft_generation));
+        let stale = PageDocPublishInput::new(block.clone(), opened.revision_count, 0);
+        assert!(matches!(repo.publish_page_doc(actor, id, &stale).await,
+            Err(DomainError::DraftGenerationConflict { expected: 0, actual })
+                if actual == legacy.draft_generation));
+        assert_eq!(
+            repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+            &expected
+        );
+        let saved = repo
+            .save_page_doc_draft(
+                actor,
+                id,
+                &autosave(block.clone(), legacy.revision_count, legacy.draft_generation)?,
+            )
+            .await?;
+        assert_eq!(saved.draft_generation, legacy.draft_generation + 1);
+        assert_eq!(
+            repo.load_page_doc_for_edit(actor, id).await?.doc.as_json(),
+            &block
+        );
+    }
+    Ok(())
+}
+
+async fn admin_invalidation(f: &Fixture) -> Result {
+    let id = f.page(f.book().await?).await?;
+    let opened = f.repo.load_page_doc_for_edit(&f.admin, id).await?;
+    let doc = root(vec![p("Canonical")]);
+    let saved = f
+        .repo
+        .save_page_doc_draft(&f.admin, id, &autosave(doc.clone(), opened.revision_count, 0)?)
+        .await?;
+    let published = f
+        .repo
+        .publish_page_doc(
+            &f.admin,
+            id,
+            &PageDocPublishInput::new(doc, saved.revision_count, saved.draft_generation),
+        )
+        .await?
+        .page;
+    let extensions = f.table("oxshelf_page_extensions");
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {extensions} WHERE page_id={id}
+        AND doc IS NOT NULL AND doc_schema_version IS NOT NULL AND doc_source_hash IS NOT NULL"
+        ))
+        .await?,
+        1
+    );
+    f.pool
+        .update_page_as_admin(
+            &f.prefix,
+            f.admin.id(),
+            i64::try_from(id)?,
+            published.revision_count,
+            &PageContent {
+                html: "<p>Storage slice edit</p>",
+                markdown: "",
+                text: "Storage slice edit",
+            },
+        )
+        .await?;
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {extensions} WHERE page_id={id}
+        AND doc IS NULL AND doc_schema_version IS NULL AND doc_source_hash IS NULL
+        AND draft_generation={}",
+            saved.draft_generation
+        ))
+        .await?,
+        1
     );
     Ok(())
 }
@@ -692,11 +1045,15 @@ async fn transfer(f: &Fixture, source: &Namespace, kind: DbKind, legacy: bool) -
             .publish_page_doc(
                 &f.admin,
                 id,
-                &PageDocPublishInput::new(doc, current.revision_count),
+                &PageDocPublishInput::new(doc, current.revision_count, 0),
             )
             .await?;
         f.repo
-            .save_page_doc_draft(&f.admin, id, &PageDocDraftInput::new(draft.clone(), 0))
+            .save_page_doc_draft(
+                &f.admin,
+                id,
+                &autosave(draft.clone(), current.revision_count + 1, 0)?,
+            )
             .await?;
     }
     let target = Namespace::create(kind).await?;
@@ -725,8 +1082,8 @@ async fn transfer(f: &Fixture, source: &Namespace, kind: DbKind, legacy: bool) -
         );
         assert_eq!(state.draft_generation, if legacy { 0 } else { 1 });
         if legacy {
-            // The verification must inspect columns even though this table is empty.
-            let table = f.prefix.quoted_table(kind, "oxshelf_revision_docs");
+            // Verify that the additive column is required even if there are no docs.
+            let table = f.prefix.quoted_table(kind, "oxshelf_page_extensions");
             pool.acquire()
                 .await?
                 .execute(Sql::new(AssertSqlSafe(format!(
@@ -740,7 +1097,7 @@ async fn transfer(f: &Fixture, source: &Namespace, kind: DbKind, legacy: bool) -
             assert!(
                 error
                     .to_string()
-                    .contains("oxshelf_revision_docs.draft_generation"),
+                    .contains("oxshelf_page_extensions.draft_generation"),
                 "{error}"
             );
         }
@@ -757,6 +1114,10 @@ async fn transfer(f: &Fixture, source: &Namespace, kind: DbKind, legacy: bool) -
 #[derive(Clone, Copy)]
 enum Case {
     Workflow,
+    Visibility,
+    DraftConflicts,
+    LegacyDraft,
+    AdminInvalidation,
     Upgrade,
     Cutover { target: DbKind, legacy: bool },
 }
@@ -768,6 +1129,10 @@ async fn run(kind: DbKind, case: Case) -> Result {
         let fixture = Fixture::new(pool.clone()).await?;
         match case {
             Case::Workflow => workflow(&fixture).await,
+            Case::Visibility => editor_visibility(&fixture).await,
+            Case::DraftConflicts => stale_and_replaced_drafts(&fixture).await,
+            Case::LegacyDraft => legacy_draft_upgrade(&fixture).await,
+            Case::AdminInvalidation => admin_invalidation(&fixture).await,
             Case::Upgrade => install(&fixture).await,
             Case::Cutover { target, legacy } => transfer(&fixture, &source, target, legacy).await,
         }
@@ -789,6 +1154,30 @@ macro_rules! matrix {
             #[tokio::test]
             async fn draft_publish_restore_and_delete() -> Result {
                 run(DbKind::$kind,Case::Workflow).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn full_container_visibility() -> Result {
+                run(DbKind::$kind,Case::Visibility).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn stale_revision_and_replaced_draft_are_conflicts() -> Result {
+                run(DbKind::$kind,Case::DraftConflicts).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn legacy_autosave_is_preserved_and_upgraded() -> Result {
+                run(DbKind::$kind,Case::LegacyDraft).await
+            }
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn admin_storage_write_invalidates_canonical_doc() -> Result {
+                run(DbKind::$kind,Case::AdminInvalidation).await
             }
 
             $(#[$attr])*

@@ -19,11 +19,12 @@ const STATUS_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("status_updated_by", "INT UNSIGNED NULL"),
 ];
 
-fn doc_columns(collation: &str) -> [(&'static str, String); 3] {
+fn doc_columns(collation: &str) -> [(&'static str, String); 4] {
     [
         ("doc", "LONGTEXT NULL".into()),
         ("doc_schema_version", "INT UNSIGNED NULL".into()),
         ("doc_source_hash", format!("VARCHAR(64) COLLATE {collation} NULL")),
+        ("draft_generation", "BIGINT UNSIGNED NOT NULL DEFAULT 0".into()),
     ]
 }
 

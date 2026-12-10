@@ -45,6 +45,19 @@ pub enum DomainError {
         /// The last page update time, read under the same lock.
         updated_at: Option<time::OffsetDateTime>,
     },
+    /// The caller's private autosave changed since it was opened.
+    ///
+    /// ```
+    /// let conflict = oxshelf_core::DomainError::DraftGenerationConflict { expected: 0, actual: 2 };
+    /// assert_eq!(conflict.to_string(), "draft generation conflict: expected 0, found 2");
+    /// ```
+    #[error("draft generation conflict: expected {expected}, found {actual}")]
+    DraftGenerationConflict {
+        /// Generation supplied by the editor.
+        expected: u64,
+        /// Generation of the live draft.
+        actual: u64,
+    },
     /// Rejected or unprocessable HTML.
     #[error("HTML purification failed")]
     Html(#[from] laravel_rust_purifier::PurifierError),

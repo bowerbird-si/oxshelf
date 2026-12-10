@@ -193,6 +193,12 @@ impl DbPool {
             .bind(page_id),
         )
         .await?;
+        crate::revisions::block_doc::invalidate_page_doc(
+            &mut tx,
+            prefix,
+            u64::try_from(page_id).map_err(|_| DomainError::NotFound)?,
+        )
+        .await?;
         tx.execute(Sql::new(AssertSqlSafe(format!(
             "INSERT INTO {revisions} (page_id,name,html,text,markdown,created_by,created_at,updated_at,slug,book_slug,revision_number)
              SELECT e.id,e.name,p.html,p.text,p.markdown,e.updated_by,e.updated_at,e.updated_at,e.slug,COALESCE(b.slug,''),?

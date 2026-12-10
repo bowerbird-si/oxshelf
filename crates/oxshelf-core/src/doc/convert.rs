@@ -5,7 +5,10 @@ use serde_json::{Map, Value, json};
 
 use super::{
     schema::Doc,
-    validate::{MAX_BYTES, MAX_DEPTH, MAX_NODES, MAX_TEXT_NODE, include, safe_id, safe_url, validate},
+    validate::{
+        MAX_BYTES, MAX_CELLS, MAX_DEPTH, MAX_MERMAID, MAX_NODES, MAX_SCENE, MAX_TEXT_NODE, include, safe_id,
+        safe_language, safe_url, validate,
+    },
 };
 
 /// A legacy feature that could not be represented in schema v1.
@@ -60,19 +63,62 @@ pub struct ConversionResult {
 
 type Attrs = Map<String, Value>;
 
-fn node(kind: &str, attrs: Attrs, children: Vec<Value>) -> Value {
-    let mut value = json!({"type":kind});
-    if !attrs.is_empty() {
-        value["attrs"] = Value::Object(attrs);
-    }
-    if !children.is_empty() {
-        value["content"] = Value::Array(children);
-    }
-    value
+#[derive(Debug)]
+struct Limit;
+
+type Bounded<T> = Result<T, Limit>;
+
+struct Emitted {
+    value: Value,
+    depth: usize,
 }
 
-fn paragraph(children: Vec<Value>) -> Value {
-    node("paragraph", Attrs::new(), children)
+struct Mark {
+    kind: &'static str,
+    value: Value,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Budget {
+    nodes: usize,
+    text_bytes: usize,
+    table_cells: usize,
+    serialized_bytes: usize,
+}
+
+impl Budget {
+    fn bytes(&mut self, bytes: usize) -> Bounded<()> {
+        self.serialized_bytes += bytes;
+        if self.serialized_bytes > MAX_BYTES {
+            return Err(Limit);
+        }
+        Ok(())
+    }
+
+    fn node(&mut self, kind: &str, depth: usize) -> Bounded<()> {
+        self.nodes += 1;
+        self.table_cells += usize::from(matches!(kind, "tableCell" | "tableHeader"));
+        if self.nodes > MAX_NODES || self.table_cells > MAX_CELLS || depth > MAX_DEPTH {
+            return Err(Limit);
+        }
+        // Covers the type, field names, delimiters and trailing comma, with
+        // text, attributes and marks accounted for separately.
+        self.bytes(48 + kind.len())
+    }
+}
+
+fn json_string_bytes(value: &str) -> usize {
+    value.len()
+        + 2
+        + value
+            .bytes()
+            .map(|b| match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+                0..=31 => 5,
+                _ => 0,
+            })
+            .sum::<usize>()
 }
 
 fn result(doc: Doc, warnings: BTreeSet<ConversionWarning>) -> ConversionResult {
@@ -112,9 +158,16 @@ pub fn from_html(html: &str) -> ConversionResult {
         return rejected("HTML exceeds conversion node or nesting limits");
     }
     let mut converter = Converter::default();
-    let children = converter.blocks(root.children_it(false));
-    let json = node("doc", Attrs::new(), children);
-    let doc = match validate(&json) {
+    let output = converter
+        .blocks(root.children_it(false))
+        .and_then(|children| converter.node("doc", Attrs::new(), children));
+    let Ok(output) = output else {
+        converter.warnings.insert(ConversionWarning(
+            "Legacy content exceeds the conversion output budget".into(),
+        ));
+        return result(Doc::empty(), converter.warnings);
+    };
+    let doc = match validate(&output.value) {
         Ok(doc) => doc,
         Err(error) => {
             converter.warn(format!("Legacy structure exceeds schema v1: {error}"));
@@ -185,7 +238,7 @@ fn dom_fits(node: NodeRef<'_>, depth: usize, budget: &mut usize) -> bool {
 #[derive(Default)]
 struct Converter {
     warnings: BTreeSet<ConversionWarning>,
-    symbols: usize,
+    budget: Budget,
 }
 
 fn class(node: NodeRef<'_>, name: &str) -> bool {
@@ -195,20 +248,6 @@ fn class(node: NodeRef<'_>, name: &str) -> bool {
 
 fn name(node: NodeRef<'_>, expected: &str) -> bool {
     node.node_name().is_some_and(|n| n.as_ref() == expected)
-}
-
-fn copy_attr(node: NodeRef<'_>, attrs: &mut Attrs, key: &str) {
-    if let Some(value) = node.attr(key) {
-        attrs.insert(key.into(), Value::String(value.to_string()));
-    }
-}
-
-fn text_node(text: &str, marks: &[Value]) -> Value {
-    if marks.is_empty() {
-        json!({"type":"text","text":text})
-    } else {
-        json!({"type":"text","text":text,"marks":marks})
-    }
 }
 
 fn checkbox(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
@@ -232,6 +271,11 @@ impl Converter {
         }
     }
 
+    fn unsupported_element(&mut self, tag: &str) {
+        let tag = &tag[..tag.floor_char_boundary(tag.len().min(80))];
+        self.warn(format!("Unsupported HTML element <{tag}>"));
+    }
+
     fn attrs(&mut self, n: NodeRef<'_>, keys: &[&str], classes: impl Fn(&str) -> bool) {
         for a in n.attrs() {
             if !keys.contains(&a.name.local.as_ref()) || !a.name.ns.is_empty() {
@@ -247,17 +291,97 @@ impl Converter {
         }
     }
 
-    fn id(&mut self, n: NodeRef<'_>, attrs: &mut Attrs) {
+    fn node(&mut self, kind: &str, attrs: Attrs, children: Vec<Emitted>) -> Bounded<Emitted> {
+        let depth = 1 + children.iter().map(|child| child.depth).max().unwrap_or(0);
+        self.budget.node(kind, depth)?;
+        let mut value = json!({"type":kind});
+        if !attrs.is_empty() {
+            value["attrs"] = Value::Object(attrs);
+        }
+        if !children.is_empty() {
+            value["content"] = Value::Array(children.into_iter().map(|child| child.value).collect());
+        }
+        Ok(Emitted { value, depth })
+    }
+
+    fn paragraph(&mut self, children: Vec<Emitted>) -> Bounded<Emitted> {
+        self.node("paragraph", Attrs::new(), children)
+    }
+
+    fn nonempty(&mut self, mut children: Vec<Emitted>) -> Bounded<Vec<Emitted>> {
+        if children.is_empty() {
+            children.push(self.paragraph(vec![])?);
+        }
+        Ok(children)
+    }
+
+    fn string_attr(&mut self, attrs: &mut Attrs, key: &str, value: &str) -> Bounded<()> {
+        self.budget.bytes(key.len() + 4 + json_string_bytes(value))?;
+        attrs.insert(key.into(), Value::String(value.to_owned()));
+        Ok(())
+    }
+
+    fn scalar_attr(&mut self, attrs: &mut Attrs, key: &str, value: Value) -> Bounded<()> {
+        // The only scalars are booleans and integers of at most 10 digits.
+        self.budget.bytes(key.len() + 4 + 10)?;
+        attrs.insert(key.into(), value);
+        Ok(())
+    }
+
+    fn copy_attr(&mut self, node: NodeRef<'_>, attrs: &mut Attrs, key: &str, max: usize) -> Bounded<()> {
+        if let Some(value) = node.attr(key) {
+            if value.len() <= max && !value.contains('\0') {
+                self.string_attr(attrs, key, &value)?;
+            } else {
+                self.warn(format!("Unsupported or oversized HTML attribute {key}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn id(&mut self, n: NodeRef<'_>, attrs: &mut Attrs) -> Bounded<()> {
         if let Some(id) = n.attr("id") {
             if safe_id(&id) {
-                attrs.insert("id".into(), Value::String(id.to_string()));
+                self.string_attr(attrs, "id", &id)?;
             } else {
                 self.warn("Unsupported HTML bookmark ID");
             }
         }
+        Ok(())
     }
 
-    fn blocks<'a>(&mut self, nodes: impl Iterator<Item = NodeRef<'a>>) -> Vec<Value> {
+    fn text_node(&mut self, text: &str, marks: &[&Mark], out: &mut Vec<Emitted>) -> Bounded<()> {
+        self.budget.text_bytes += text.len();
+        if self.budget.text_bytes > MAX_BYTES {
+            return Err(Limit);
+        }
+        self.budget.node("text", 1)?;
+        self.budget
+            .bytes(json_string_bytes(text) + marks.iter().map(|mark| mark.bytes).sum::<usize>())?;
+        // Cloning a link mark can repeat its attributes thousands of times.
+        // Debit their full serialized size before making each copy.
+        let mut value = json!({"type":"text","text":text});
+        if !marks.is_empty() {
+            value["marks"] = Value::Array(marks.iter().map(|m| m.value.clone()).collect());
+        }
+        out.push(Emitted { value, depth: 1 });
+        Ok(())
+    }
+
+    fn flattened_attr(&mut self, n: NodeRef<'_>, key: &str, max: usize) -> String {
+        let mut text = String::new();
+        for child in n.descendants_it().filter(|n| n.is_text()) {
+            let slice = child.text();
+            if text.len() + slice.len() > max || slice.contains('\0') {
+                self.warn(format!("Unsupported or oversized HTML attribute {key}"));
+                return String::new();
+            }
+            text.push_str(&slice);
+        }
+        text
+    }
+
+    fn blocks<'a>(&mut self, nodes: impl Iterator<Item = NodeRef<'a>>) -> Bounded<Vec<Emitted>> {
         let mut blocks = Vec::new();
         let mut inline = Vec::new();
         for n in nodes {
@@ -283,36 +407,36 @@ impl Converter {
                     | "article"
             ) {
                 if !inline.is_empty() {
-                    blocks.push(paragraph(std::mem::take(&mut inline)));
+                    blocks.push(self.paragraph(std::mem::take(&mut inline))?);
                 }
-                blocks.extend(self.block(n, &tag));
+                blocks.extend(self.block(n, &tag)?);
             } else if !n.is_text() || !n.is_ascii_empty() || !inline.is_empty() {
-                self.inline(n, &mut inline, &[], None);
+                self.inline(n, &mut inline, &[], None)?;
             }
         }
         if !inline.is_empty() {
-            blocks.push(paragraph(inline));
+            blocks.push(self.paragraph(inline)?);
         }
-        blocks
+        Ok(blocks)
     }
 
-    fn inline_children(&mut self, n: NodeRef<'_>) -> Vec<Value> {
+    fn inline_children(&mut self, n: NodeRef<'_>) -> Bounded<Vec<Emitted>> {
         let mut out = Vec::new();
         for child in n.children_it(false) {
-            self.inline(child, &mut out, &[], None);
+            self.inline(child, &mut out, &[], None)?;
         }
-        out
+        Ok(out)
     }
 
     fn inline(
         &mut self,
         n: NodeRef<'_>,
-        out: &mut Vec<Value>,
-        marks: &[Value],
+        out: &mut Vec<Emitted>,
+        marks: &[&Mark],
         ignored: Option<NodeRef<'_>>,
-    ) {
+    ) -> Bounded<()> {
         if ignored.is_some_and(|skip| skip.id == n.id) {
-            return;
+            return Ok(());
         }
         if n.is_text() {
             let text = n.text();
@@ -322,33 +446,34 @@ impl Converter {
                 let mut rest = text.as_ref();
                 while !rest.is_empty() {
                     let end = rest.floor_char_boundary(MAX_TEXT_NODE.min(rest.len()));
-                    self.text(&rest[..end], marks, out);
+                    self.text(&rest[..end], marks, out)?;
                     rest = &rest[end..];
                 }
             } else {
-                self.text(&text, marks, out);
+                self.text(&text, marks, out)?;
             }
-            return;
+            return Ok(());
         }
         if n.is_comment() {
             self.warn("Unsupported HTML comment");
         }
-        let Some(tag) = n.node_name() else { return };
+        let Some(tag) = n.node_name() else { return Ok(()) };
         let mut attrs = Attrs::new();
-        let mark = match tag.as_ref() {
+        let before_attrs = self.budget.serialized_bytes;
+        let kind = match tag.as_ref() {
             "br" => {
                 self.attrs(n, &[], |_| false);
-                out.push(json!({"type":"hardBreak"}));
-                return;
+                out.push(self.node("hardBreak", Attrs::new(), vec![])?);
+                return Ok(());
             }
             "img" => {
-                if let Some(image) = self.image(n) {
+                if let Some(image) = self.image(n)? {
                     if !marks.is_empty() {
                         self.warn("Image formatting cannot be represented");
                     }
-                    out.push(node("image", image, vec![]));
+                    out.push(self.node("image", image, vec![])?);
                 }
-                return;
+                return Ok(());
             }
             "span" if class(n, "ox-mention") => {
                 let classes = n.class().unwrap_or_default();
@@ -362,8 +487,11 @@ impl Converter {
                     if !marks.is_empty() || n.children_it(false).any(|c| !c.is_text()) {
                         self.warn("Mention formatting cannot be represented");
                     }
-                    out.push(json!({"type":"mention","attrs":{"userId":id,"label":n.text().to_string()}}));
-                    return;
+                    let label = self.flattened_attr(n, "label", 4096);
+                    self.scalar_attr(&mut attrs, "userId", json!(id))?;
+                    self.string_attr(&mut attrs, "label", &label)?;
+                    out.push(self.node("mention", attrs, vec![])?);
+                    return Ok(());
                 }
                 self.warn("Invalid legacy mention");
                 ""
@@ -376,11 +504,11 @@ impl Converter {
             "a" => {
                 self.attrs(n, &["href", "title", "target", "rel"], |_| false);
                 if n.attr("href").is_some_and(|s| safe_url(&s, true)) {
-                    copy_attr(n, &mut attrs, "href");
-                    copy_attr(n, &mut attrs, "title");
+                    self.copy_attr(n, &mut attrs, "href", 4096)?;
+                    self.copy_attr(n, &mut attrs, "title", 4096)?;
                     if let Some(value) = n.attr("target") {
                         if matches!(value.as_ref(), "_blank" | "_self") {
-                            copy_attr(n, &mut attrs, "target");
+                            self.copy_attr(n, &mut attrs, "target", 6)?;
                         } else {
                             self.warn("Unsupported link target");
                         }
@@ -397,33 +525,45 @@ impl Converter {
             "span" => "",
             "script" | "style" | "iframe" | "embed" | "object" | "form" | "input" | "textarea" | "select"
             | "button" | "template" | "svg" | "math" | "video" | "audio" => {
-                self.warn(format!("Unsupported HTML element <{tag}>"));
-                return;
+                self.unsupported_element(tag.as_ref());
+                return Ok(());
             }
             _ => {
-                self.warn(format!("Unsupported HTML element <{tag}>"));
+                self.unsupported_element(tag.as_ref());
                 ""
             }
         };
         if tag.as_ref() != "a" {
             self.attrs(n, &[], |_| false);
         }
+        let mark;
         let mut marks = marks.to_vec();
-        if !mark.is_empty() && !marks.iter().any(|m| m["type"] == mark) {
-            marks.push(node(mark, attrs, vec![]));
+        if !kind.is_empty() && !marks.iter().any(|m| m.kind == kind) {
+            let overhead = 32 + kind.len();
+            self.budget.bytes(overhead)?;
+            let mut value = json!({"type":kind});
+            if !attrs.is_empty() {
+                value["attrs"] = Value::Object(attrs);
+            }
+            mark = Mark {
+                kind,
+                value,
+                bytes: self.budget.serialized_bytes - before_attrs,
+            };
+            marks.push(&mark);
         }
         for child in n.children_it(false) {
-            self.inline(child, out, &marks, ignored);
+            self.inline(child, out, &marks, ignored)?;
         }
+        Ok(())
     }
 
-    fn text(&mut self, text: &str, marks: &[Value], out: &mut Vec<Value>) {
+    fn text(&mut self, text: &str, marks: &[&Mark], out: &mut Vec<Emitted>) -> Bounded<()> {
         if text.is_empty() {
-            return;
+            return Ok(());
         }
-        if !marks.is_empty() || self.symbols >= MAX_NODES {
-            out.push(text_node(text, marks));
-            return;
+        if !marks.is_empty() {
+            return self.text_node(text, marks, out);
         }
         // Scan symbolic syntax, without looking up any page or expanding tags.
         // Check no more than 516 bytes per candidate even on malformed input.
@@ -439,55 +579,54 @@ impl Converter {
                     .find("}}")
                     .map(|end| &candidate[..end + 2])
                     .filter(|s| include(s))
-                    .map(|s| (s.len(), json!({"type":"includeTag","attrs":{"target":s}})))
+                    .map(|s| (s.len(), "includeTag", s, None))
             } else if let Some(tail) = candidate.strip_prefix("[[") {
                 tail.find("]]").and_then(|end| {
                     let raw = &tail[..end];
                     let (target, label) = raw.split_once('|').map_or((raw, None), |(t, l)| (t, Some(l)));
-                    if !crate::knowledge_graph::valid_doc_wikilink(target, label) {
-                        return None;
-                    }
-                    let mut attrs = json!({"target":target});
-                    if let Some(label) = label {
-                        attrs["label"] = json!(label);
-                    }
-                    Some((end + 4, json!({"type":"wikilink","attrs":attrs})))
+                    crate::knowledge_graph::valid_doc_wikilink(target, label).then_some((
+                        end + 4,
+                        "wikilink",
+                        target,
+                        label,
+                    ))
                 })
             } else {
                 None
             };
-            if let Some((length, value)) = matched {
+            if let Some((length, kind, target, label)) = matched {
                 if start > last {
-                    out.push(text_node(&text[last..start], marks));
+                    self.text_node(&text[last..start], marks, out)?;
                 }
-                out.push(value);
-                self.symbols += 1;
+                let mut attrs = Attrs::new();
+                self.string_attr(&mut attrs, "target", target)?;
+                if let Some(label) = label {
+                    self.string_attr(&mut attrs, "label", label)?;
+                }
+                out.push(self.node(kind, attrs, vec![])?);
                 last = start + length;
-                if self.symbols >= MAX_NODES {
-                    self.warn("Legacy text contains too many symbolic nodes");
-                    break;
-                }
             }
         }
         if last < text.len() {
-            out.push(text_node(&text[last..], marks));
+            self.text_node(&text[last..], marks, out)?;
         }
+        Ok(())
     }
 
-    fn image(&mut self, n: NodeRef<'_>) -> Option<Attrs> {
+    fn image(&mut self, n: NodeRef<'_>) -> Bounded<Option<Attrs>> {
         self.attrs(n, &["src", "alt", "title"], |_| false);
         if !n.attr("src").is_some_and(|src| safe_url(&src, false)) {
             self.warn("Unsafe or unsupported image URL");
-            return None;
+            return Ok(None);
         }
         let mut attrs = Attrs::new();
         for key in ["src", "alt", "title"] {
-            copy_attr(n, &mut attrs, key);
+            self.copy_attr(n, &mut attrs, key, 4096)?;
         }
-        Some(attrs)
+        Ok(Some(attrs))
     }
 
-    fn block(&mut self, n: NodeRef<'_>, tag: &str) -> Vec<Value> {
+    fn block(&mut self, n: NodeRef<'_>, tag: &str) -> Bounded<Vec<Emitted>> {
         let mut attrs = Attrs::new();
         let (kind, children) = match tag {
             "p" | "div" if class(n, "callout") => {
@@ -496,55 +635,54 @@ impl Converter {
                     .find(|c| class(n, c))
                     .unwrap_or("info");
                 self.attrs(n, &["id", "class"], |s| s == "callout" || s == kind);
-                self.id(n, &mut attrs);
-                attrs.insert("kind".into(), json!(kind));
+                self.id(n, &mut attrs)?;
+                self.string_attr(&mut attrs, "kind", kind)?;
                 let children = if tag == "p" {
-                    vec![paragraph(self.inline_children(n))]
+                    {
+                        let children = self.inline_children(n)?;
+                        vec![self.paragraph(children)?]
+                    }
                 } else {
-                    self.blocks(n.children_it(false))
+                    self.blocks(n.children_it(false))?
                 };
-                ("callout", nonempty(children))
+                ("callout", self.nonempty(children)?)
             }
             "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.attrs(n, &["id"], |_| false);
-                self.id(n, &mut attrs);
+                self.id(n, &mut attrs)?;
                 if tag == "p" {
-                    ("paragraph", self.inline_children(n))
+                    ("paragraph", self.inline_children(n)?)
                 } else {
-                    attrs.insert("level".into(), json!(tag.as_bytes()[1] - b'0'));
-                    ("heading", self.inline_children(n))
+                    self.scalar_attr(&mut attrs, "level", json!(tag.as_bytes()[1] - b'0'))?;
+                    ("heading", self.inline_children(n)?)
                 }
             }
             "details" => {
                 self.attrs(n, &["id", "open"], |_| false);
-                self.id(n, &mut attrs);
-                attrs.insert("open".into(), json!(n.has_attr("open")));
-                let summary = n.element_children().into_iter().find(|c| name(*c, "summary"));
+                self.id(n, &mut attrs)?;
+                self.scalar_attr(&mut attrs, "open", json!(n.has_attr("open")))?;
+                let summary = n.children_it(false).find(|c| name(*c, "summary"));
                 let text = summary.map_or_else(String::new, |s| {
                     self.attrs(s, &[], |_| false);
                     if s.children_it(false).any(|c| !c.is_text()) {
                         self.warn("Summary formatting cannot be represented");
                     }
-                    s.text().to_string()
+                    self.flattened_attr(s, "summary", 4096)
                 });
-                attrs.insert("summary".into(), json!(text));
-                (
-                    "details",
-                    nonempty(
-                        self.blocks(
-                            n.children_it(false)
-                                .filter(|c| summary.is_none_or(|s| s.id != c.id)),
-                        ),
-                    ),
-                )
+                self.string_attr(&mut attrs, "summary", &text)?;
+                let children = self.blocks(
+                    n.children_it(false)
+                        .filter(|c| summary.is_none_or(|s| s.id != c.id)),
+                )?;
+                ("details", self.nonempty(children)?)
             }
             "ul" | "ol" => {
                 self.attrs(n, &["id", "start", "class"], |s| {
                     s == "task-list" || s == "contains-task-list"
                 });
-                self.id(n, &mut attrs);
+                self.id(n, &mut attrs)?;
                 if tag == "ol" {
-                    self.integer(n, &mut attrs, "start", i32::MAX as u64);
+                    self.integer(n, &mut attrs, "start", i32::MAX as u64)?;
                 } else if n.has_attr("start") {
                     self.warn("Unsupported start on unordered list");
                 }
@@ -567,10 +705,11 @@ impl Converter {
                         if let Some(input) = check {
                             self.attrs(input, &["type", "checked", "disabled"], |_| false);
                         }
-                        flags.insert(
-                            "checked".into(),
+                        self.scalar_attr(
+                            &mut flags,
+                            "checked",
                             json!(check.is_some_and(|c| c.has_attr("checked"))),
-                        );
+                        )?;
                     }
                     let mut inline = Vec::new();
                     for c in li.children_it(false) {
@@ -583,12 +722,12 @@ impl Converter {
                         {
                             let mut p = Attrs::new();
                             self.attrs(c, &["id"], |_| false);
-                            self.id(c, &mut p);
+                            self.id(c, &mut p)?;
                             let mut inner = Vec::new();
                             for child in c.children_it(false) {
-                                self.inline(child, &mut inner, &[], check);
+                                self.inline(child, &mut inner, &[], check)?;
                             }
-                            content.push(node("paragraph", p, inner));
+                            content.push(self.node("paragraph", p, inner)?);
                         } else if c.is_element()
                             && !matches!(
                                 c.node_name().unwrap_or_default().as_ref(),
@@ -608,21 +747,18 @@ impl Converter {
                             )
                         {
                             if !inline.is_empty() {
-                                content.push(paragraph(std::mem::take(&mut inline)));
+                                content.push(self.paragraph(std::mem::take(&mut inline))?);
                             }
-                            content.extend(self.blocks(std::iter::once(c)));
+                            content.extend(self.blocks(std::iter::once(c))?);
                         } else if !c.is_ascii_empty() || !inline.is_empty() {
-                            self.inline(c, &mut inline, &[], None);
+                            self.inline(c, &mut inline, &[], None)?;
                         }
                     }
                     if !inline.is_empty() {
-                        content.push(paragraph(inline));
+                        content.push(self.paragraph(inline)?);
                     }
-                    items.push(node(
-                        if task { "taskItem" } else { "listItem" },
-                        flags,
-                        nonempty(content),
-                    ));
+                    let content = self.nonempty(content)?;
+                    items.push(self.node(if task { "taskItem" } else { "listItem" }, flags, content)?);
                 }
                 (
                     if task {
@@ -637,8 +773,9 @@ impl Converter {
             }
             "blockquote" => {
                 self.attrs(n, &["id"], |_| false);
-                self.id(n, &mut attrs);
-                ("blockquote", nonempty(self.blocks(n.children_it(false))))
+                self.id(n, &mut attrs)?;
+                let children = self.blocks(n.children_it(false))?;
+                ("blockquote", self.nonempty(children)?)
             }
             "hr" => {
                 self.attrs(n, &[], |_| false);
@@ -658,44 +795,51 @@ impl Converter {
                 {
                     self.warn("Unsupported preformatted block markup");
                 }
-                let text = n.text();
                 if class(n, "ox-mermaid") {
                     if n.has_attr("id") {
                         self.warn("Mermaid bookmark is not supported");
                     }
-                    attrs.insert("code".into(), json!(text.to_string()));
+                    let text = self.flattened_attr(n, "code", MAX_MERMAID);
+                    self.string_attr(&mut attrs, "code", &text)?;
                     ("mermaid", vec![])
                 } else {
-                    self.id(n, &mut attrs);
+                    self.id(n, &mut attrs)?;
                     let classes = code
                         .and_then(|c| c.class())
                         .or_else(|| n.class())
                         .unwrap_or_default();
                     if let Some(lang) = classes.split_ascii_whitespace().find_map(lang) {
-                        attrs.insert("language".into(), json!(lang));
+                        if safe_language(lang) {
+                            self.string_attr(&mut attrs, "language", lang)?;
+                        } else {
+                            self.warn("Unsupported or oversized HTML attribute language");
+                        }
                     }
                     let mut children = Vec::new();
-                    let mut rest = text.as_ref();
-                    while !rest.is_empty() {
-                        let end = rest.floor_char_boundary(rest.len().min(MAX_TEXT_NODE));
-                        children.push(text_node(&rest[..end], &[]));
-                        rest = &rest[end..];
+                    for child in n.descendants_it().filter(|n| n.is_text()) {
+                        let text = child.text();
+                        let mut rest = text.as_ref();
+                        while !rest.is_empty() {
+                            let end = rest.floor_char_boundary(rest.len().min(MAX_TEXT_NODE));
+                            self.text_node(&rest[..end], &[], &mut children)?;
+                            rest = &rest[end..];
+                        }
                     }
                     ("codeBlock", children)
                 }
             }
             "table" => {
                 self.attrs(n, &["id"], |_| false);
-                self.id(n, &mut attrs);
+                self.id(n, &mut attrs)?;
                 let mut rows = Vec::new();
                 for child in n.children_it(false).filter(|c| !c.is_ascii_empty()) {
                     if name(child, "tr") {
-                        rows.push(self.row(child));
+                        rows.push(self.row(child)?);
                     } else if name(child, "tbody") || name(child, "thead") || name(child, "tfoot") {
                         self.attrs(child, &[], |_| false);
                         for row in child.children_it(false).filter(|c| !c.is_ascii_empty()) {
                             if name(row, "tr") {
-                                rows.push(self.row(row));
+                                rows.push(self.row(row)?);
                             } else {
                                 self.warn("Unsupported child in HTML table group");
                             }
@@ -710,18 +854,25 @@ impl Converter {
                 self.attrs(n, &["id", "class", "drawio-diagram"], |s| {
                     matches!(s, "ox-drawing" | "drawio" | "excalidraw")
                 });
-                self.id(n, &mut attrs);
+                self.id(n, &mut attrs)?;
                 let kind = if class(n, "excalidraw") && !n.has_attr("drawio-diagram") {
                     "excalidraw"
                 } else {
                     "drawio"
                 };
-                attrs.insert("kind".into(), json!(kind));
+                self.string_attr(&mut attrs, "kind", kind)?;
                 if let Some(scene) = n.attr("drawio-diagram") {
-                    attrs.insert("scene".into(), json!(scene.to_string()));
+                    if scene.len() <= MAX_SCENE
+                        && json_string_bytes(&scene) <= MAX_SCENE
+                        && !scene.contains('\0')
+                    {
+                        self.string_attr(&mut attrs, "scene", &scene)?;
+                    } else {
+                        self.warn("Unsupported or oversized HTML attribute drawio-diagram");
+                    }
                 }
                 if let Some(img) = n.first_element_child().filter(|i| name(*i, "img")) {
-                    if let Some(mut image) = self.image(img) {
+                    if let Some(mut image) = self.image(img)? {
                         if image.remove("title").is_some() {
                             self.warn("Drawing preview title cannot be represented");
                         }
@@ -733,7 +884,8 @@ impl Converter {
                         self.warn("Unsupported drawing wrapper content");
                     }
                 } else {
-                    attrs.insert("alt".into(), json!(n.text().to_string()));
+                    let alt = self.flattened_attr(n, "alt", 4096);
+                    self.string_attr(&mut attrs, "alt", &alt)?;
                     if n.children_it(false).any(|c| !c.is_text()) {
                         self.warn("Unsupported drawing wrapper content");
                     }
@@ -743,15 +895,15 @@ impl Converter {
             _ => {
                 self.attrs(n, &[], |_| false);
                 if tag != "div" {
-                    self.warn(format!("Unsupported HTML element <{tag}>"));
+                    self.unsupported_element(tag);
                 }
                 return self.blocks(n.children_it(false));
             }
         };
-        vec![node(kind, attrs, children)]
+        Ok(vec![self.node(kind, attrs, children)?])
     }
 
-    fn row(&mut self, row: NodeRef<'_>) -> Value {
+    fn row(&mut self, row: NodeRef<'_>) -> Bounded<Emitted> {
         self.attrs(row, &[], |_| false);
         let mut cells = Vec::new();
         for cell in row.children_it(false).filter(|c| !c.is_ascii_empty()) {
@@ -766,31 +918,28 @@ impl Converter {
             self.attrs(cell, &["colspan", "rowspan"], |_| false);
             let mut attrs = Attrs::new();
             for key in ["colspan", "rowspan"] {
-                self.integer(cell, &mut attrs, key, 64);
+                self.integer(cell, &mut attrs, key, 64)?;
             }
-            cells.push(node(kind, attrs, nonempty(self.blocks(cell.children_it(false)))));
+            let children = self.blocks(cell.children_it(false))?;
+            let children = self.nonempty(children)?;
+            cells.push(self.node(kind, attrs, children)?);
         }
-        node("tableRow", Attrs::new(), cells)
+        self.node("tableRow", Attrs::new(), cells)
     }
 
-    fn integer(&mut self, n: NodeRef<'_>, attrs: &mut Attrs, key: &str, max: u64) {
+    fn integer(&mut self, n: NodeRef<'_>, attrs: &mut Attrs, key: &str, max: u64) -> Bounded<()> {
         if let Some(raw) = n.attr(key) {
-            if let Ok(int) = raw.parse::<u64>()
+            if raw.len() <= 20
+                && let Ok(int) = raw.parse::<u64>()
                 && (1..=max).contains(&int)
             {
-                attrs.insert(key.into(), json!(int));
+                self.scalar_attr(attrs, key, json!(int))?;
             } else {
                 self.warn(format!("Unsupported value for HTML {key}"));
             }
         }
+        Ok(())
     }
-}
-
-fn nonempty(mut children: Vec<Value>) -> Vec<Value> {
-    if children.is_empty() {
-        children.push(paragraph(vec![]));
-    }
-    children
 }
 
 fn lang(class: &str) -> Option<&str> {
@@ -798,4 +947,45 @@ fn lang(class: &str) -> Option<&str> {
         .strip_prefix("language-")
         .or_else(|| class.strip_prefix("lang-"))
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::render_plain_text;
+
+    fn repeated_link_text(title_bytes: usize) -> String {
+        format!(
+            "<p><a href=\"/reference\" title=\"{}\">{}</a></p>",
+            "z".repeat(title_bytes),
+            "<span>x</span>".repeat(3000)
+        )
+    }
+
+    #[test]
+    fn oversized_link_title_is_omitted_before_repeating_the_mark() {
+        let projected = from_html(&repeated_link_text(8192));
+        assert!(
+            projected
+                .warnings
+                .iter()
+                .any(|w| w.message().contains("attribute title"))
+        );
+        assert_eq!(render_plain_text(&projected.doc), "x".repeat(3000));
+        assert!(projected.doc.as_json().to_string().len() < MAX_BYTES / 4);
+    }
+
+    #[test]
+    fn permitted_link_title_cannot_amplify_output_past_byte_budget() {
+        let html = repeated_link_text(4096);
+        for projected in [from_html(&html), from_markdown(&html)] {
+            assert_eq!(projected.doc, Doc::empty());
+            assert!(
+                projected
+                    .warnings
+                    .iter()
+                    .any(|w| w.message().contains("output budget"))
+            );
+        }
+    }
 }

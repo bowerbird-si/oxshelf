@@ -899,7 +899,7 @@ async fn verify(
     if source == Source::Wave2 {
         let table = prefixes.to.quoted_table(to.kind(), "oxshelf_page_extensions");
         if to.fetch_optional(sql(format!(
-            "SELECT 1 FROM {table} WHERE doc IS NOT NULL OR doc_schema_version IS NOT NULL OR doc_source_hash IS NOT NULL LIMIT 1"
+            "SELECT 1 FROM {table} WHERE doc IS NOT NULL OR doc_schema_version IS NOT NULL OR doc_source_hash IS NOT NULL OR draft_generation <> 0 LIMIT 1"
         ))).await?.is_some() {
             mismatches.push("oxshelf_page_extensions");
         }

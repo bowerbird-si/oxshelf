@@ -191,6 +191,7 @@ ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN status_updated_by INT
 ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN doc TEXT;
 ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN doc_schema_version INTEGER;
 ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN doc_source_hash TEXT COLLATE BINARY;
+ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN draft_generation INTEGER NOT NULL DEFAULT 0 CHECK (draft_generation >= 0);
 
 CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_revision_docs" (
     revision_id INTEGER NOT NULL,
