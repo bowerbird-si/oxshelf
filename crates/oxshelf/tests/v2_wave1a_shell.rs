@@ -224,7 +224,9 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
                     name: "Wave1A Reader",
                     permissions: &[
                         Permission::BookshelfViewAll,
+                        Permission::BookshelfCreateAll,
                         Permission::BookViewAll,
+                        Permission::BookCreateAll,
                         Permission::ChapterViewAll,
                         Permission::PageViewAll,
                         Permission::ReceiveNotifications,
@@ -1448,7 +1450,9 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     name: "Browser Reader",
                     permissions: &[
                         Permission::BookshelfViewAll,
+                        Permission::BookshelfCreateAll,
                         Permission::BookViewAll,
+                        Permission::BookCreateAll,
                         Permission::ChapterViewAll,
                         Permission::PageViewAll,
                         Permission::ReceiveNotifications,
@@ -1597,6 +1601,8 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
         let delay_recent_mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delay_recent_same_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delay_recent_body = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_recent_body = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let redirect_books_head = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let recent_nav_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let flip_for_routes = flip_policy.clone();
         let flip_for_layer = flip_policy.clone();
@@ -1606,6 +1612,10 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
         let same_delay_for_layer = delay_recent_same_policy.clone();
         let body_delay_for_routes = delay_recent_body.clone();
         let body_delay_for_layer = delay_recent_body.clone();
+        let body_fail_for_routes = fail_recent_body.clone();
+        let body_fail_for_layer = fail_recent_body.clone();
+        let redirect_books_for_routes = redirect_books_head.clone();
+        let redirect_books_for_layer = redirect_books_head.clone();
         let count_for_reset = recent_nav_count.clone();
         let count_for_get = recent_nav_count.clone();
         let count_for_layer = recent_nav_count.clone();
@@ -1628,12 +1638,16 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     let delay = delay_for_routes.clone();
                     let same_delay = same_delay_for_routes.clone();
                     let body_delay = body_delay_for_routes.clone();
+                    let body_fail = body_fail_for_routes.clone();
+                    let redirect_books = redirect_books_for_routes.clone();
                     let count = count_for_reset;
                     move || async move {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
                         delay.store(false, std::sync::atomic::Ordering::SeqCst);
                         same_delay.store(false, std::sync::atomic::Ordering::SeqCst);
                         body_delay.store(false, std::sync::atomic::Ordering::SeqCst);
+                        body_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+                        redirect_books.store(false, std::sync::atomic::Ordering::SeqCst);
                         count.store(0, std::sync::atomic::Ordering::SeqCst);
                         StatusCode::NO_CONTENT
                     }
@@ -1670,6 +1684,26 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                 }),
             )
             .route(
+                "/__test/fail-recent-body",
+                axum::routing::post({
+                    let body_fail = body_fail_for_routes;
+                    move || async move {
+                        body_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/__test/redirect-books",
+                axum::routing::post({
+                    let redirect_books = redirect_books_for_routes;
+                    move || async move {
+                        redirect_books.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
                 "/__test/recent-nav-count",
                 axum::routing::get({
                     let count = count_for_get;
@@ -1681,10 +1715,18 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                 let delay = delay_for_layer.clone();
                 let same_delay = same_delay_for_layer.clone();
                 let body_delay = body_delay_for_layer.clone();
+                let body_fail = body_fail_for_layer.clone();
+                let redirect_books = redirect_books_for_layer.clone();
                 let count = count_for_layer.clone();
+                let is_books_path = req.uri().path() == "/wiki/books";
                 let is_recent_nav = req.uri().path().ends_with("/pages/recently-updated")
                     && req.headers().contains_key("x-livewire-navigate");
                 async move {
+                    if is_books_path && redirect_books.load(std::sync::atomic::Ordering::SeqCst) {
+                        return axum::response::IntoResponse::into_response(
+                            axum::response::Redirect::to("/wiki/shelves"),
+                        );
+                    }
                     if is_recent_nav {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -1700,6 +1742,19 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     if is_recent_nav && same_delay.load(std::sync::atomic::Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         return next.run(req).await;
+                    }
+                    if is_recent_nav && body_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                        let res = next.run(req).await;
+                        let (mut parts, _body) = res.into_parts();
+                        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                        let broken = futures_util::stream::once(async move {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            Err::<axum::body::Bytes, std::io::Error>(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "simulated broken stream",
+                            ))
+                        });
+                        return axum::response::Response::from_parts(parts, Body::from_stream(broken));
                     }
                     if is_recent_nav && body_delay.load(std::sync::atomic::Ordering::SeqCst) {
                         let res = next.run(req).await;

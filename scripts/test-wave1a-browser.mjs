@@ -130,6 +130,8 @@ async function run() {
   const consoleErrors = [];
   const exceptions = [];
   const failedRequests = [];
+  let expectBrokenStream = false;
+  let brokenStreamEvents = 0;
 
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
@@ -146,7 +148,11 @@ async function run() {
   });
   cdp.on('Log.entryAdded', (params) => {
     if (params.entry?.level === 'error') {
-      consoleErrors.push(params.entry.text || JSON.stringify(params.entry));
+      const text = params.entry.text || JSON.stringify(params.entry);
+      if (expectBrokenStream && text.includes('ERR_INCOMPLETE_CHUNKED_ENCODING')) {
+        return;
+      }
+      consoleErrors.push(text);
     }
   });
   cdp.on('Network.responseReceived', (params) => {
@@ -156,7 +162,11 @@ async function run() {
   });
   cdp.on('Network.loadingFailed', (params) => {
     if (!params.canceled) {
-      failedRequests.push(`${params.type}: ${params.errorText}`);
+      if (expectBrokenStream) {
+        brokenStreamEvents += 1;
+      } else {
+        failedRequests.push(`${params.type}: ${params.errorText}`);
+      }
     }
   });
 
@@ -458,6 +468,42 @@ async function run() {
   );
   await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
 
+  // 10c-2b. Verify a superseded stream that FAILS mid-body also suppresses Livewire's retry!
+  await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'returned to Library for failing-body overlap test');
+  const bodyFailRes = await fetch(`${testOrigin}/__test/fail-recent-body`, { method: 'POST' });
+  assert.equal(bodyFailRes.status, 204, 'fail-recent-body endpoint failed');
+  expectBrokenStream = true;
+  brokenStreamEvents = 0;
+  await cdp.eval(`(() => {
+    window.__oxOverlapMarker = 'kept-on-failed-body';
+    const recentLink = document.querySelector('#sidebar a[href*="/pages/recently-updated"][wire\\\\:navigate]');
+    const homeLink = document.querySelector('#sidebar a[href$="/wiki/"][wire\\\\:navigate], #sidebar a[href$="/wiki"][wire\\\\:navigate]');
+    if (!recentLink || !homeLink) throw new Error('sidebar nav links not found');
+    recentLink.click();
+    setTimeout(() => homeLink.click(), 30);
+  })()`);
+  await cdp.waitFor(
+    `document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-failed-body'`,
+    'second click landed on Home before failing navigation A stream errored',
+  );
+  // Wait past the 250ms failure AND any potential retry round-trip!
+  await new Promise((r) => setTimeout(r, 650));
+  expectBrokenStream = false;
+  assert.ok(brokenStreamEvents >= 1, 'simulated broken stream must actually fail in Chromium');
+  assert.equal(
+    await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-failed-body'`),
+    true,
+    'failed superseded navigation A must not trigger retry that replaces navigation B',
+  );
+  const failedBodyCount = Number(await (await fetch(`${testOrigin}/__test/recent-nav-count`)).text());
+  assert.equal(
+    failedBodyCount,
+    1,
+    `failed superseded prefetch must not trigger a fallback retry request (got ${failedBodyCount})`,
+  );
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
   // Return to Library, then also test overlapping navigation when A has a mismatched policy!
   await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
   await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'returned to Library for mismatched-policy overlap test');
@@ -515,12 +561,51 @@ async function run() {
   );
   await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
 
-  // 10c-4. Verify /shelves?tab=books header/title sync on load, live tab switch, and same-document history.back()!
+  // 10c-3b. Verify cached Back navigation follows a SAME-POLICY canonical redirect instead of restoring obsolete snapshot!
+  await cdp.eval(`(() => {
+    const link = document.querySelector('#lib-rows a[wire\\\\:navigate]');
+    if (!link) throw new Error('library book link not found for redirect-back test');
+    link.click();
+  })()`);
+  await cdp.waitFor(`location.pathname.includes('/books/${bookSlug}')`, 'navigated Library -> Book before same-policy redirect back test');
+  await cdp.eval(`(() => {
+    window.__oxRedirectBackMarker = 'obsolete-slug-doc';
+    sessionStorage.removeItem('oxshelf:test:redirect-back-swapped');
+    document.addEventListener('livewire:navigating', () => {
+      sessionStorage.setItem('oxshelf:test:redirect-back-swapped', '1');
+    }, { once: true });
+  })()`);
+  const redirectBackRes = await fetch(`${testOrigin}/__test/redirect-books`, { method: 'POST' });
+  assert.equal(redirectBackRes.status, 204, 'redirect-books endpoint failed');
+  await cdp.eval(`window.history.back()`);
+  await cdp.waitFor(
+    `location.pathname.endsWith('/shelves') && window.__oxRedirectBackMarker === undefined && window.Livewire && window.__oxShelfShellReady`,
+    'cached history.back() after same-policy canonical redirect must follow redirect via full document navigation',
+  );
+  assert.equal(
+    await cdp.eval(`sessionStorage.getItem('oxshelf:test:redirect-back-swapped')`),
+    null,
+    'cached history.back() must never restore obsolete cached HTML before following canonical redirect',
+  );
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
+  // 10c-4. Verify /shelves?tab=books header/title/CTA sync on load, live tab switch, and same-document history.back()!
   await cdp.send('Page.navigate', { url: `${baseUrl}/shelves?tab=books` });
   await cdp.waitFor(
     `window.Livewire && window.__oxShelfShellReady && Boolean(document.querySelector('#lib-tabs-panel-1'))`,
     '/shelves?tab=books loaded in Chromium',
   );
+  const readPrimaryCta = `(() => {
+    const cta = document.querySelector('.ox-top a[data-ox-new-href]');
+    const quick = document.querySelector('#sidebar a[data-ox-new-href]');
+    return {
+      ctaHidden: Boolean(cta?.hidden),
+      ctaHref: cta?.getAttribute('href') || '',
+      ctaLabel: cta?.querySelector('[data-ox-new-label]')?.textContent?.trim() || '',
+      quickHref: quick?.getAttribute('href') || '',
+      quickLabel: quick?.getAttribute('aria-label') || '',
+    };
+  })()`;
   assert.equal(
     await cdp.eval(`document.querySelector('#crumb-title')?.textContent?.trim()`),
     'Books',
@@ -530,6 +615,17 @@ async function run() {
     await cdp.eval(`document.title.startsWith('Books')`),
     true,
     '/shelves?tab=books must display Books in document.title',
+  );
+  assert.deepEqual(
+    await cdp.eval(readPrimaryCta),
+    {
+      ctaHidden: false,
+      ctaHref: '/wiki/create-book',
+      ctaLabel: 'New book',
+      quickHref: '/wiki/create-book',
+      quickLabel: 'New book',
+    },
+    '/shelves?tab=books must show New book CTA on initial load',
   );
   await cdp.eval(`document.querySelector('#lib-tabs-tab-2')?.click()`);
   await cdp.waitFor(
@@ -541,6 +637,17 @@ async function run() {
     true,
     'switching to Shelves tab updated document.title to Shelves',
   );
+  assert.deepEqual(
+    await cdp.eval(readPrimaryCta),
+    {
+      ctaHidden: false,
+      ctaHref: '/wiki/create-shelf',
+      ctaLabel: 'New shelf',
+      quickHref: '/wiki/create-shelf',
+      quickLabel: 'New shelf',
+    },
+    'switching to Shelves tab must update create CTA to New shelf',
+  );
   await cdp.eval(`window.history.back()`);
   await cdp.waitFor(
     `Boolean(document.querySelector('#lib-tabs-panel-1')) && document.querySelector('#crumb-title')?.textContent?.trim() === 'Books'`,
@@ -550,6 +657,17 @@ async function run() {
     await cdp.eval(`document.title.startsWith('Books')`),
     true,
     'same-document history.back() synced document.title back to Books',
+  );
+  assert.deepEqual(
+    await cdp.eval(readPrimaryCta),
+    {
+      ctaHidden: false,
+      ctaHref: '/wiki/create-book',
+      ctaLabel: 'New book',
+      quickHref: '/wiki/create-book',
+      quickLabel: 'New book',
+    },
+    'same-document history.back() must restore create CTA back to New book',
   );
 
   // Navigate back to Library for the single-click policy-change full-reload check.

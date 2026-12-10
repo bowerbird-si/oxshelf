@@ -165,7 +165,10 @@
         if (mySeq !== activeNavigateSeq) return;
         if (window.history.state?.alpine?.snapshotIdx !== targetSnapshotIdx) return;
         const destPolicy = res.headers.get('X-OxShelf-Shell-Policy') || '';
-        if (!res.ok || !currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
+        const finalHref = resolveHref(res.url || targetHref);
+        const redirected =
+          Boolean(res.redirected) || (Boolean(finalHref) && withoutHash(finalHref) !== withoutHash(targetHref));
+        if (!res.ok || redirected || !currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
           safeReplaceLocation(res.url, targetHref);
           return;
         }
@@ -203,11 +206,11 @@
       clearSupersededRetry(reqKey);
       throw new DOMException('Superseded OxShelf navigation retry suppressed.', 'AbortError');
     }
+    const isSuperseded = () =>
+      Boolean(signal?.aborted) || (entry.boundSeq !== null && entry.boundSeq !== activeNavigateSeq);
     registerInFlight(entry);
     try {
       const response = await origFetch(input, init);
-      const isSuperseded = () =>
-        Boolean(signal?.aborted) || (entry.boundSeq !== null && entry.boundSeq !== activeNavigateSeq);
       if (isSuperseded()) {
         markSupersededRetry(entry.key);
         throw new DOMException('Superseded OxShelf navigation ignored.', 'AbortError');
@@ -255,6 +258,12 @@
         type: response.type,
         text: () => Promise.resolve(bodyText),
       };
+    } catch (err) {
+      if (isSuperseded()) {
+        markSupersededRetry(entry.key);
+        throw new DOMException('Superseded OxShelf navigation failed and ignored.', 'AbortError');
+      }
+      throw err;
     } finally {
       unregisterInFlight(entry);
     }
