@@ -554,6 +554,15 @@ impl<'a> ImageService<'a> {
             .lock_entity(db, EntityKey::new(page, EntityType::Page))
             .await?;
         let target = self.repo.visible_media_page_on(db, actor, page).await?;
+        if let Some(chapter) = target.chapter_id.filter(|id| *id != 0)
+            && !self
+                .repo
+                .graph_entity_on(db, actor, EntityKey::new(chapter, EntityType::Chapter))
+                .await?
+                .is_some_and(|chapter| chapter.book_id == target.book_id)
+        {
+            return Err(DomainError::NotFound);
+        }
         if update {
             PermissionApplicator::new(self.repo, actor)
                 .require(db, &target, Permission::Update)
@@ -699,51 +708,14 @@ impl<'a> ImageService<'a> {
 
     /// Renames an image without changing its storage URL.
     pub async fn rename(&self, actor: &UserContext, id: u32, name: &str) -> DomainResult<ImageRecord> {
-        let _mutation = self.disks.image_mutation.lock().await;
-        let row = self.visible(actor, id).await?;
-        if !self.can_update(actor, &row) {
-            return Err(DomainError::Forbidden);
-        }
         let name = display_name(name, 2)?;
-        let table = self.repo.table("images");
-        crate::db::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
-        )))
-        .bind(name)
-        .bind(actor.id())
-        .bind(id)
-        .execute(&self.repo.pool)
-        .await?;
+        self.update_gallery(actor, id, Some(name), None).await?;
         self.details(actor, id).await
     }
 
     /// Replaces an image without changing its format, and rebuilds the thumbnails.
     pub async fn replace(&self, actor: &UserContext, id: u32, name: &str, data: Vec<u8>) -> DomainResult<()> {
-        let _mutation = self.disks.image_mutation.lock().await;
-        let row = self.visible(actor, id).await?;
-        if !self.can_update(actor, &row) {
-            return Err(DomainError::Forbidden);
-        }
-        let ext = extension(name);
-        if ext != extension(&row.path) {
-            return Err(DomainError::Invalid(
-                "replacement image must use the original extension",
-            ));
-        }
-        if !matches!(self.path_owner(&row.path).await?, PathOwner::Unique(owner) if owner.id == row.id) {
-            return Err(DomainError::NotFound);
-        }
-        let processed = raster::process(data, &ext, self.image_limit(&row.kind)).await?;
-        self.write_image(&row.path, processed).await?;
-        let table = self.repo.table("images");
-        crate::db::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET updated_at=CURRENT_TIMESTAMP,updated_by=? WHERE id=?"
-        )))
-        .bind(actor.id())
-        .bind(id)
-        .execute(&self.repo.pool)
-        .await?;
-        Ok(())
+        self.update_gallery(actor, id, None, Some((name, data))).await
     }
 
     /// Updates a page image's name and optional replacement in one mutation.
@@ -754,13 +726,24 @@ impl<'a> ImageService<'a> {
         name: Option<&str>,
         file: Option<(&str, Vec<u8>)>,
     ) -> DomainResult<ImageRecord> {
+        let name = name.map(|value| display_name(value, 1)).transpose()?;
+        self.update_gallery(actor, id, name, file).await?;
+        self.details(actor, id).await
+    }
+
+    async fn update_gallery(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        name: Option<&str>,
+        file: Option<(&str, Vec<u8>)>,
+    ) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
         let row = self.visible_on(&mut tx, actor, id).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        let name = name.map(|value| display_name(value, 1)).transpose()?;
         let mut backups = Vec::new();
         let result = async {
             if let Some((filename, data)) = file {
@@ -812,7 +795,7 @@ impl<'a> ImageService<'a> {
         {
             log::warn!("Failed to clean up old renditions for image {id}: {error}");
         }
-        self.details(actor, id).await
+        Ok(())
     }
 
     async fn backup(&self, path: &str) -> DomainResult<Option<ImageBackup>> {
@@ -857,15 +840,28 @@ impl<'a> ImageService<'a> {
     /// Rebuilds the canonical thumbnail renditions for an existing image.
     pub async fn rebuild(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
-        let row = self.visible(actor, id).await?;
+        let mut tx = self.repo.begin_domain().await?;
+        let row = self.visible_on(&mut tx, actor, id).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
-        let bytes = self.image_data(&row).await?;
+        if !matches!(self.path_owner_on(&mut tx, &row.path).await?, PathOwner::Unique(owner) if owner.id == id)
+        {
+            return Err(DomainError::NotFound);
+        }
+        let bytes = self.read_image_data(&row).await?;
         let processed =
             raster::process(bytes, &extension(&row.path), self.stored_image_limit(&row.kind)).await?;
-        self.write_variants(&row.path, processed.kind, processed.thumbnail, processed.scaled)
-            .await
+        self.write_variants(
+            &mut tx,
+            &row.path,
+            processed.kind,
+            processed.thumbnail,
+            processed.scaled,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Returns the original PNG bytes for a visible draw.io image.
@@ -1061,12 +1057,6 @@ impl<'a> ImageService<'a> {
         retained
     }
 
-    async fn write_image(&self, path: &str, data: raster::Processed) -> DomainResult<()> {
-        self.put(path, data.kind, data.original).await?;
-        self.write_variants(path, data.kind, data.thumbnail, data.scaled)
-            .await
-    }
-
     async fn put(&self, path: &str, kind: Raster, data: Vec<u8>) -> DomainResult<()> {
         let len = data.len() as u64;
         self.disks
@@ -1076,17 +1066,18 @@ impl<'a> ImageService<'a> {
 
     async fn write_variants(
         &self,
+        db: &mut DbConn,
         path: &str,
         kind: Raster,
         thumbnail: Vec<u8>,
         scaled: Option<Vec<u8>>,
     ) -> DomainResult<()> {
         let thumb = variant(path, VARIANTS[0])?;
-        if matches!(self.path_owner(&thumb).await?, PathOwner::None) {
+        if matches!(self.path_owner_on(&mut *db, &thumb).await?, PathOwner::None) {
             self.put(&thumb, kind, thumbnail).await?;
         }
         let scaled_key = variant(path, VARIANTS[1])?;
-        if matches!(self.path_owner(&scaled_key).await?, PathOwner::None) {
+        if matches!(self.path_owner_on(db, &scaled_key).await?, PathOwner::None) {
             if let Some(scaled) = scaled {
                 self.put(&scaled_key, kind, scaled).await?;
             } else {

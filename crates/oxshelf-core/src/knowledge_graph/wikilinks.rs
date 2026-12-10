@@ -411,6 +411,31 @@ async fn refresh_pending(db: &mut DbConn, prefix: &TablePrefix, scope: PendingSc
 type VisibleResolutions = HashMap<String, VecDeque<(WikiLinkState, Option<crate::models::Entity>)>>;
 
 impl crate::repository::Repository {
+    // A tombstone takes precedence only for viewers allowed to see the
+    // trashed target. Administrators can inspect the whole recycle bin.
+    fn observed_wiki_deletions(&self, q: &mut QueryBuilder, viewer: &crate::auth::UserContext) {
+        use crate::permissions::{Permission, PermissionApplicator};
+        let wiki = self.table("oxshelf_wikilinks");
+        q.push(format!("SELECT w.id FROM {wiki} w"));
+        if !viewer.has(Permission::SettingsManage) {
+            q.push(" WHERE FALSE");
+        } else if viewer.is_admin() {
+            q.push(" WHERE w.state='deleted'");
+        } else {
+            let entities = self.table("entities");
+            let pages = self.table("entity_page_data");
+            q.push(format!(
+                " JOIN {entities} e ON e.id=w.resolved_entity_id AND e.type='page'
+                  JOIN {pages} p ON p.page_id=e.id AND p.draft=FALSE
+                  LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL
+                  WHERE w.state='deleted' AND e.deleted_at IS NOT NULL"
+            ));
+            let access = PermissionApplicator::new(self, viewer);
+            access.restrict_navigation_sql(q);
+            access.restrict_page_chapter_sql(q);
+        }
+    }
+
     // Project the same visible bindings used in prose before counting or
     // limiting graph peers. Limit the index scan to sources or names that
     // could contribute to this particular neighborhood.
@@ -425,7 +450,9 @@ impl crate::repository::Repository {
         let exact = |column| self.kind().exact_text(column);
         q.push("WITH wiki_pages AS (SELECT e.id,e.name,e.book_id,b.slug AS book_slug,b.name AS book_name");
         self.graph_visible_from(q, viewer);
-        q.push(" AND e.type='page'), wiki_candidates AS (");
+        q.push(" AND e.type='page'), wiki_deleted AS (");
+        self.observed_wiki_deletions(q, viewer);
+        q.push("), wiki_candidates AS (");
         q.push(format!(
             "SELECT w.id,w.from_page_id,t.id AS target_id,
                 RANK() OVER (PARTITION BY w.id ORDER BY CASE
@@ -435,7 +462,7 @@ impl crate::repository::Repository {
              LEFT JOIN wiki_pages bound ON bound.id=w.resolved_entity_id AND w.state='resolved'
              JOIN wiki_pages t ON (t.id=bound.id OR (bound.id IS NULL AND {}={}
                AND (w.target_book_slug IS NULL OR {}={} OR {}={})))
-             WHERE w.state<>'deleted' AND (w.resolved_entity_id=",
+             WHERE NOT EXISTS (SELECT 1 FROM wiki_deleted d WHERE d.id=w.id) AND (w.resolved_entity_id=",
             exact("t.name"),
             exact("w.target_page_name"),
             exact("t.book_slug"),
@@ -495,14 +522,16 @@ impl crate::repository::Repository {
             return Ok(HashMap::new());
         };
         let wiki = self.table("oxshelf_wikilinks");
-        type IndexedLink = (String, String, Option<u64>, Option<String>, String);
-        let entries: Vec<IndexedLink> = query_as(AssertSqlSafe(format!(
-            "SELECT raw_target,state,resolved_entity_id,target_book_slug,target_page_name
-             FROM {wiki} WHERE from_page_id=? ORDER BY id"
-        )))
-        .bind(source.key.id)
-        .fetch_all(&mut *db)
-        .await?;
+        type IndexedLink = (String, String, Option<u64>, Option<String>, String, bool);
+        let mut entries = QueryBuilder::new("WITH wiki_deleted AS (");
+        self.observed_wiki_deletions(&mut entries, viewer);
+        entries.push(format!(
+            ") SELECT w.raw_target,w.state,w.resolved_entity_id,w.target_book_slug,w.target_page_name,
+                      d.id IS NOT NULL
+              FROM {wiki} w LEFT JOIN wiki_deleted d ON d.id=w.id WHERE w.from_page_id="
+        ));
+        entries.push_bind(source.key.id).push(" ORDER BY w.id");
+        let entries: Vec<IndexedLink> = entries.build_query_as().fetch_all(&mut *db).await?;
         let mut q = QueryBuilder::new("SELECT e.*");
         self.graph_visible_from(&mut q, viewer);
         q.push(format!(
@@ -518,19 +547,14 @@ impl crate::repository::Repository {
             .collect();
         let mut projected = VisibleResolutions::new();
         let mut candidates: HashMap<_, (WikiLinkState, Option<crate::models::Entity>)> = HashMap::new();
-        for (raw, state, target, qualifier, name) in entries {
+        for (raw, state, target, qualifier, name, observed_deletion) in entries {
             let resolution = if let Some(entity) = target
                 .and_then(|id| visible.get(&id))
                 .filter(|_| state == "resolved")
             {
                 (WikiLinkState::Resolved, Some(entity.clone()))
-            } else if state == "deleted" {
-                let state = if viewer.has(crate::permissions::Permission::SettingsManage) {
-                    WikiLinkState::Deleted
-                } else {
-                    WikiLinkState::Unresolved
-                };
-                (state, None)
+            } else if observed_deletion {
+                (WikiLinkState::Deleted, None)
             } else {
                 // A hidden durable binding cannot override visible name matches.
                 let key = (qualifier, name);

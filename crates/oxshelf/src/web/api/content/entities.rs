@@ -326,6 +326,15 @@ fn compact(entity: &Entity) -> Value {
     json!({"id":entity.key.id,"name":entity.name,"slug":entity.slug})
 }
 
+async fn visible_default(
+    repo: &oxshelf_core::repository::Repository,
+    actor: &oxshelf_core::auth::UserContext,
+    id: Option<u64>,
+) -> oxshelf_core::DomainResult<Option<u64>> {
+    let ids = repo.project_template_ids(actor, id.as_slice()).await?;
+    Ok(id.filter(|id| ids.contains(id)))
+}
+
 async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> ApiResult<Value> {
     let (entity, data) = container(req, key).await?;
     let repo = &req.app.repo;
@@ -340,7 +349,7 @@ async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> Api
     output["description_html"] = json!(ContentOptions::default().prepare(&description)?.1);
     output["tags"] = json!(repo.api_entity_tags(actor, key).await?);
     if key.kind != EntityType::Shelf {
-        output["default_template_id"] = json!(data.default_template_id);
+        output["default_template_id"] = json!(visible_default(repo, actor, data.default_template_id).await?);
     }
     if key.kind == EntityType::Chapter {
         output["priority"] = json!(entity.priority);
@@ -369,15 +378,21 @@ async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> Api
         expand_users(req, &mut output, USERS).await?;
         match key.kind {
             EntityType::Shelf => {
+                let books = repo.shelf_books(actor, key.id).await?;
+                let ids = books
+                    .iter()
+                    .filter_map(|row| row.data.default_template_id)
+                    .collect::<Vec<_>>();
+                let visible = repo.project_template_ids(actor, &ids).await?;
                 output["books"] = json!(
-                    repo.shelf_books(actor, key.id)
-                        .await?
+                    books
                         .iter()
                         .map(|row| {
                             let mut summary = common(&row.entity);
                             summary["description"] = json!(row.data.description);
                             summary["image_id"] = json!(row.data.image_id);
-                            summary["default_template_id"] = json!(row.data.default_template_id);
+                            summary["default_template_id"] =
+                                json!(row.data.default_template_id.filter(|id| visible.contains(id)));
                             summary["sort_rule_id"] = json!(row.data.sort_rule_id);
                             summary
                         })

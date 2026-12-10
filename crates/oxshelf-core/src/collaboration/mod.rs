@@ -81,6 +81,36 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Projects stored container defaults whose published pages are visible.
+    ///
+    /// ```no_run
+    /// # use oxshelf_core::{auth::UserContext, repository::Repository};
+    /// # async fn example(repo: &Repository, actor: &UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let visible = repo.project_template_ids(actor, &[42, 43]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn project_template_ids(
+        &self,
+        actor: &UserContext,
+        ids: &[u64],
+    ) -> DomainResult<std::collections::HashSet<u64>> {
+        let mut visible = std::collections::HashSet::new();
+        for ids in ids.chunks(64) {
+            let mut query = QueryBuilder::new("SELECT e.id");
+            self.graph_visible_from(&mut query, actor);
+            PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
+            query.push(" AND e.type='page' AND e.id IN (");
+            let mut values = query.separated(", ");
+            for id in ids {
+                values.push_bind(*id);
+            }
+            values.push_unseparated(")");
+            visible.extend(query.build_query_scalar::<u64>().fetch_all(&self.pool).await?);
+        }
+        Ok(visible)
+    }
+
     /// Returns only published templates the actor can see, without distinguishing absent and private pages.
     pub async fn visible_template(&self, actor: &UserContext, id: u64) -> DomainResult<Option<Page>> {
         let mut q = self.templates_query(actor, "e.*,p.*");

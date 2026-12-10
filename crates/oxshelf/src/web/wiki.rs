@@ -104,13 +104,23 @@ async fn attach_covers(repo: &Repository, views: &mut [Value], keys: &[EntityKey
     Ok(())
 }
 
-fn container_view(entity: &Entity, book_slug: &str, data: &ContainerData) -> Result<Value> {
+async fn container_view(
+    req: &WebRequest<'_>,
+    entity: &Entity,
+    book_slug: &str,
+    data: &ContainerData,
+) -> Result<Value> {
     let (_, html) = ContentOptions::default().prepare(&data.description_html)?;
     let mut view = entity_view(entity, book_slug, false);
     view["description"] = json!(data.description);
     view["description_html"] = json!(html);
     view["excerpt"] = json!(data.description.chars().take(140).collect::<String>());
-    view["default_template_id"] = json!(data.default_template_id);
+    let templates = req
+        .app
+        .repo
+        .project_template_ids(req.actor()?, data.default_template_id.as_slice())
+        .await?;
+    view["default_template_id"] = json!(data.default_template_id.filter(|id| templates.contains(id)));
     Ok(view)
 }
 
@@ -1126,7 +1136,7 @@ async fn show_container(
                 .collect();
             let book_keys: Vec<EntityKey> = books.iter().map(|b| b.entity.key).collect();
             attach_covers(repo, &mut book_views, &book_keys).await?;
-            let mut view = container_view(row, "", &shelf.data)?;
+            let mut view = container_view(req, row, "", &shelf.data).await?;
             attach_covers(repo, std::slice::from_mut(&mut view), &[row.key]).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             view["visible_books"] = json!(book_views);
@@ -1143,7 +1153,7 @@ async fn show_container(
         }
         Book => {
             let book = repo.visible_book(actor, row.key.id).await?.ok_or_else(missing)?;
-            let mut view = container_view(row, "", &book.data)?;
+            let mut view = container_view(req, row, "", &book.data).await?;
             attach_covers(repo, std::slice::from_mut(&mut view), &[row.key]).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             let children = if action.is_empty() {
@@ -1160,7 +1170,7 @@ async fn show_container(
                 .ok_or_else(missing)?;
             let parent = parent.ok_or_else(missing)?;
             let book = parent_view(req, row).await?;
-            let mut view = container_view(row, slug, &chapter.data)?;
+            let mut view = container_view(req, row, slug, &chapter.data).await?;
             super::m2::collaboration::entity_details(req, row, &mut view, action.is_empty()).await?;
             view["book"] = book.clone();
             let children = if action.is_empty() {
@@ -1490,6 +1500,7 @@ async fn create_page(
             .ok_or(Failure::Invalid(
                 "Parent must be a visible page in the same book and chapter",
             ))?;
+        require(req, &target, Permission::PageUpdate).await?;
         let ancestors = repo
             .page_ancestors(actor, target.key.id)
             .await?
@@ -2972,14 +2983,9 @@ async fn render_v2_page(
             && access(req, &parent, Permission::PageCreate).await?
         {
             let base = url(&parent, &book.slug, false);
-            let create = if actor.is_guest() {
-                "create-guest-page"
-            } else {
-                "create-page"
-            };
             new_sub_page_url = req
                 .app
-                .location(&format!("{base}/{create}?parent_page={}", page.entity.key.id));
+                .location(&format!("{base}/create-page?parent_page={}", page.entity.key.id));
         }
     }
     let html = graph::page_prose(req, page, data["html"].as_str().unwrap_or_default()).await?;

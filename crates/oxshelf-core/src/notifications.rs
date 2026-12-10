@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::db::DbConn;
+use crate::db::{DbConn, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityEvent, ActivityType},
@@ -90,26 +90,23 @@ pub async fn preference(repo: &Repository, id: u32, key: &str) -> sqlx::Result<b
 pub async fn visible_watches(repo: &Repository, actor: &UserContext) -> DomainResult<Vec<(Entity, u8)>> {
     actor.require(Permission::ReceiveNotifications)?;
     let table = repo.table("watches");
-    let rows: Vec<(u64, String, u8)> = crate::db::query_as(AssertSqlSafe(format!(
-        "SELECT watchable_id,watchable_type,level FROM {table} WHERE user_id=? ORDER BY id DESC"
-    )))
-    .bind(actor.id())
-    .fetch_all(&repo.pool)
-    .await?;
-    let access = PermissionApplicator::new(repo, actor);
-    let mut visible = Vec::new();
-    for (id, kind, level) in rows {
-        if let Ok(kind) = EntityType::try_from(kind)
-            && let Some(entity) = repo.entity(EntityKey::new(id, kind)).await?
-            && access
-                .check_ownable_user_access(&entity, Permission::View)
-                .await?
-        {
-            visible.push((entity, level));
-        }
-    }
-    Ok(visible)
+    let mut query = QueryBuilder::new("WITH visible AS (SELECT e.*");
+    repo.graph_from(&mut query, actor, true);
+    PermissionApplicator::new(repo, actor).restrict_page_chapter_sql(&mut query);
+    query.push(format!(
+        ") SELECT e.*,w.level FROM {table} w JOIN visible e
+         ON e.id=w.watchable_id AND e.type=w.watchable_type WHERE w.user_id="
+    ));
+    query.push_bind(actor.id()).push(" ORDER BY w.id DESC");
+    let rows: Vec<VisibleWatch> = query.build_query_as().fetch_all(&repo.pool).await?;
+    Ok(rows.into_iter().map(|row| (row.entity, row.level)).collect())
 }
+
+struct VisibleWatch {
+    entity: Entity,
+    level: u8,
+}
+crate::db::row_projection!(VisibleWatch { entity => (flatten), level });
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -269,8 +266,9 @@ impl<'a> NotificationManager<'a> {
         };
         if actor.is_guest()
             || !actor.has(Permission::ReceiveNotifications)
-            || !PermissionApplicator::new(self.repo, &actor)
-                .check_on(db, page, Permission::View)
+            || !self
+                .repo
+                .published_page_visible_on(db, &actor, page.key.id)
                 .await?
             || (kind == NotificationKind::CommentMention
                 && !SettingsRepo::new(self.repo)
@@ -287,7 +285,7 @@ impl<'a> NotificationManager<'a> {
         job: NotificationJob,
         translate: &(dyn Fn(&str, &str) -> String + Sync),
     ) -> DomainResult<Option<EmailMessage>> {
-        let mut tx = self.repo.pool.begin_write().await?;
+        let mut tx = self.repo.begin_domain().await?;
         let db = &mut *tx;
         let Some(page) = self.published_page_on(db, job.page_id).await? else {
             return Ok(None);

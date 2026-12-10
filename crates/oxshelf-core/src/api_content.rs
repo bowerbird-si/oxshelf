@@ -252,7 +252,10 @@ impl ContentList {
             }
             Self::Entity(EntityType::Chapter) => access.restrict_entity_sql(query),
             Self::Attachment | Self::Image => access.restrict_api_media_page_sql(query),
-            _ => access.restrict_navigation_sql(query),
+            Self::Comment => {
+                access.restrict_navigation_sql(query);
+                access.restrict_page_chapter_sql(query);
+            }
         }
     }
 }

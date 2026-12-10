@@ -218,6 +218,19 @@ impl Repository {
         q.build_query_as().fetch_optional(db).await
     }
 
+    pub(crate) async fn published_page_visible_on(
+        &self,
+        db: &mut DbConn,
+        viewer: &UserContext,
+        id: u64,
+    ) -> sqlx::Result<bool> {
+        let mut q = QueryBuilder::new("SELECT e.id");
+        self.graph_visible_from(&mut q, viewer);
+        PermissionApplicator::new(self, viewer).restrict_page_chapter_sql(&mut q);
+        q.push(" AND e.type='page' AND e.id=").push_bind(id);
+        Ok(q.build_query_scalar::<u64>().fetch_optional(db).await?.is_some())
+    }
+
     /// Finds an entity only if its identity is visible in the knowledge graph.
     ///
     /// ```no_run

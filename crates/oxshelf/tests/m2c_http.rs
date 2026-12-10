@@ -639,7 +639,13 @@ async fn s3_objects_are_signed_and_attachment_ranges_are_forwarded() -> Result {
             assert_eq!(&s3.objects[&image_key][..], png);
             assert_eq!(
                 &s3.operations[first_op..],
-                &[(Method::PUT, image_key.clone(), String::new())]
+                &[
+                    (Method::HEAD, image_key.clone(), String::new()),
+                    (Method::GET, image_key.clone(), "bytes=0-31".into()),
+                    (Method::GET, image_key.clone(), String::new()),
+                    (Method::PUT, image_key.clone(), String::new()),
+                    (Method::PUT, image_key.clone(), String::new()),
+                ]
             );
             s3.fail_put = None;
         }
@@ -846,4 +852,128 @@ async fn drawio_post_uses_the_configured_file_limit_not_the_scalar_limit() -> Re
         app.json(Method::POST, "/attachments/link", json!({"uploaded_to":page,"image": "x".repeat(1024 * 1024 + 1)})).await?.status(StatusCode::PAYLOAD_TOO_LARGE);
         Ok(())
     }).await
+}
+
+#[tokio::test]
+async fn web_image_editor_waits_for_domain_lock_and_rechecks_ancestors() -> Result {
+    use oxshelf_core::{db::DbPool, schema::TablePrefix};
+    use std::time::Duration;
+    live(|f| async move {
+        let child = page(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .page(child)
+            .await?
+            .ok_or("missing child")?
+            .entity
+            .book_id
+            .ok_or("missing book")?;
+        let parent = f
+            .repo
+            .create_page(
+                &admin,
+                book,
+                None,
+                &PageInput {
+                    name: Some("Restricted ancestor"),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        f.repo.set_page_parent(&admin, child, Some(parent.key.id)).await?;
+        let role = f
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Image editor",
+                    permissions: &[
+                        Permission::BookViewAll,
+                        Permission::PageViewAll,
+                        Permission::ImageUpdateAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let user = f
+            .repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Jane Van Placeholder",
+                    email: "image-editor@example.test",
+                    password: Some("fixture-only password"),
+                    role_ids: &[role.id],
+                },
+            )
+            .await?;
+        let mut app = App::new_with_user(&f, &[], Some(user.id)).await?;
+        let png = Image::create(46, 22)?.to_png()?.into_bytes();
+        let image = app
+            .upload(Method::POST, "/images/gallery", child, "Original.png", &png)
+            .await?
+            .json()?;
+        let route = format!("/images/{}", image["id"]);
+        let file = format!("{route}/file");
+        let replacement = Image::create(13, 17)?.to_png()?.into_bytes();
+        PermissionsUpdater::new(&f.repo)
+            .update_entity_permissions(
+                &admin,
+                parent.key,
+                &[EntityPermissionRule {
+                    role_id: role.id,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        app.session = READER_SESSION;
+        let roles = f.table("roles");
+        let prefix = TablePrefix::new(
+            roles
+                .trim_matches('`')
+                .strip_suffix("roles")
+                .ok_or("missing test prefix")?,
+        )?;
+        let pool: DbPool = f.pool.clone().into();
+        let rename = || {
+            app.request(
+                Method::PUT,
+                &route,
+                true,
+                &[("content-type", "application/x-www-form-urlencoded")],
+                Body::from("name=Renamed"),
+            )
+        };
+        let lock = pool.begin_domain(&prefix).await?;
+        let mut request = Box::pin(rename());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut request)
+                .await
+                .is_err()
+        );
+        lock.commit().await?;
+        request.await?.status(StatusCode::NOT_FOUND);
+
+        let lock = pool.begin_domain(&prefix).await?;
+        let mut request = Box::pin(app.upload(Method::PUT, &file, child, "Replacement.png", &replacement));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut request)
+                .await
+                .is_err()
+        );
+        lock.commit().await?;
+        request.await?.status(StatusCode::NOT_FOUND);
+        let table = f.table("images");
+        let name: String = sqlx::query_scalar(AssertSqlSafe(format!("SELECT name FROM {table} WHERE id=?")))
+            .bind(image["id"].as_u64().ok_or("missing image ID")?)
+            .fetch_one(&f.pool)
+            .await?;
+        assert_eq!(name, image["name"].as_str().ok_or("missing image name")?);
+        Ok(())
+    })
+    .await
 }

@@ -1842,7 +1842,7 @@ impl Repository {
         .await?)
     }
 
-    async fn can_reparent_all(
+    pub(crate) async fn can_reparent_all(
         &self,
         db: &mut DbConn,
         actor: &UserContext,

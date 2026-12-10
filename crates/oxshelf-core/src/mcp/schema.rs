@@ -10,6 +10,13 @@ const ATTRIBUTION: &str = "2026_12_08_000003_create_mcp_attribution_tables";
 
 pub(crate) const KNOWLEDGE_GRAPH: &str = "2026_12_10_000001_create_knowledge_graph_tables";
 
+pub(crate) const STATUS_AUDIT: &str = "2026_12_10_000002_add_page_extension_status_audit";
+
+const STATUS_AUDIT_COLUMNS: &[(&str, &str)] = &[
+    ("status_updated_at", "TIMESTAMP(6) NULL"),
+    ("status_updated_by", "INT UNSIGNED NULL"),
+];
+
 pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
     (
         &[
@@ -19,6 +26,7 @@ pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
             GRANT_IDENTITIES,
             TOKEN_SCOPES,
             KNOWLEDGE_GRAPH,
+            STATUS_AUDIT,
         ],
         PERMISSION,
     )
@@ -105,6 +113,30 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             .execute(&mut *db)
             .await?;
     }
+    if !applied.iter().any(|name| name == STATUS_AUDIT) {
+        let table = prefix.table("oxshelf_page_extensions");
+        for &(name, definition) in STATUS_AUDIT_COLUMNS {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                 WHERE table_schema=DATABASE() AND table_name=? AND column_name=?)",
+            )
+            .bind(table.trim_matches('`'))
+            .bind(name)
+            .fetch_one(&mut *db)
+            .await?;
+            if !exists {
+                sqlx::query(AssertSqlSafe(format!(
+                    "ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                )))
+                .execute(&mut *db)
+                .await?;
+            }
+        }
+        sqlx::query(AssertSqlSafe(record.as_str()))
+            .bind(STATUS_AUDIT)
+            .execute(&mut *db)
+            .await?;
+    }
     Ok(())
 }
 
@@ -123,23 +155,30 @@ pub(crate) async fn create_unseeded(db: &mut crate::db::DbConn, prefix: &TablePr
     for ddl in cutover_ddl(prefix, kind) {
         db.run_ddl(timestamp_precision(ddl)).await?;
     }
-    let table = prefix.table("mcp_tokens");
-    db.run_ddl(format!("ALTER TABLE {table} ADD COLUMN scopes JSON NULL"))
-        .await
+    Ok(())
 }
 
 pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(ledger_ddl(prefix)).chain(
-        [
-            OAUTH_DDL,
-            ATTRIBUTION_DDL,
-            GRANT_IDENTITIES_DDL,
-            KNOWLEDGE_GRAPH_DDL,
-        ]
-        .into_iter()
-        .flatten()
-        .map(move |table| table_ddl(prefix, table, kind.exact_collation())),
-    )
+    let tokens = prefix.table("mcp_tokens");
+    let extensions = prefix.table("oxshelf_page_extensions");
+    std::iter::once(ledger_ddl(prefix))
+        .chain(
+            [
+                OAUTH_DDL,
+                ATTRIBUTION_DDL,
+                GRANT_IDENTITIES_DDL,
+                KNOWLEDGE_GRAPH_DDL,
+            ]
+            .into_iter()
+            .flatten()
+            .map(move |table| table_ddl(prefix, table, kind.exact_collation())),
+        )
+        .chain(std::iter::once(format!(
+            "ALTER TABLE {tokens} ADD COLUMN scopes JSON NULL"
+        )))
+        .chain(STATUS_AUDIT_COLUMNS.iter().map(move |(name, definition)| {
+            format!("ALTER TABLE {extensions} ADD COLUMN {name} {definition}")
+        }))
 }
 
 fn ledger_ddl(prefix: &TablePrefix) -> String {
@@ -251,8 +290,6 @@ const KNOWLEDGE_GRAPH_DDL: &[&str] = &[
         parent_page_id BIGINT UNSIGNED NULL,
         workflow_status VARCHAR(24) CHECK (workflow_status IN ('verified','in_review','outdated','draft')),
         frontmatter JSON NULL,
-        status_updated_at TIMESTAMP(6) NULL,
-        status_updated_by INT UNSIGNED NULL,
         updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
         KEY `__P__oxshelf_page_ext_parent_idx` (parent_page_id),
         KEY `__P__oxshelf_page_ext_status_idx` (workflow_status),

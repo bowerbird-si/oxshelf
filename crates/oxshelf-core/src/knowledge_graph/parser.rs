@@ -106,6 +106,10 @@ struct HtmlState {
 }
 
 impl HtmlState {
+    fn active(&self) -> bool {
+        self.tag || self.comment || self.blocked.is_some()
+    }
+
     fn consume(&mut self, tail: &str) -> Option<usize> {
         let bytes = tail.as_bytes();
         let byte = *bytes.first()?;
@@ -208,15 +212,7 @@ pub fn wikilink_spans(input: &str, markdown: bool) -> Vec<(std::ops::Range<usize
     if markdown {
         markdown_spans(input, &mut links);
     } else {
-        let mut offset = 0;
-        let mut html = HtmlState::default();
-        for line in input.split('\n') {
-            scan_prose(input, offset..offset + line.len(), Some(&mut html), &mut links);
-            if links.len() == MAX_LINKS {
-                break;
-            }
-            offset += line.len() + 1;
-        }
+        scan_prose(input, 0..end, Some(&mut HtmlState::default()), &mut links);
     }
     links
 }
@@ -227,12 +223,19 @@ fn markdown_spans(input: &str, links: &mut Spans) {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let mut html = HtmlState::default();
     let mut blocked = 0;
+    let mut html_end = 0;
     let mut prose: Option<std::ops::Range<usize>> = None;
     // Keep wiki syntax as text so OxShelf, not the Markdown parser, owns
     // target grammar, escapes and source byte spans.
     let options = Options::all() - Options::ENABLE_WIKILINKS;
     for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
-        if matches!(event, Event::Text(_)) && blocked == 0 && html.blocked.is_none() {
+        let text_or_html = matches!(event, Event::Text(_) | Event::Html(_) | Event::InlineHtml(_));
+        if text_or_html && blocked == 0 && html.active() && html_end < range.start {
+            // CommonMark can interpret a line of a multiline closing tag as a
+            // block marker. Continue the HTML state through those source bytes.
+            scan_prose(input, html_end..range.start, Some(&mut html), links);
+        }
+        if matches!(event, Event::Text(_)) && blocked == 0 && !html.active() {
             if let Some(previous) = &mut prose
                 && previous.end == range.start
             {
@@ -252,6 +255,11 @@ fn markdown_spans(input: &str, links: &mut Spans) {
                 // Raw HTML blocks can also contain ordinary prose after
                 // a closing tag. Track their HTML context across events.
                 Event::Html(_) | Event::InlineHtml(_) if blocked == 0 => {
+                    html_end = range.end;
+                    scan_prose(input, range, Some(&mut html), links);
+                }
+                Event::Text(_) if blocked == 0 && html.active() => {
+                    html_end = range.end;
                     scan_prose(input, range, Some(&mut html), links);
                 }
                 _ => {}
@@ -292,10 +300,17 @@ fn scan_prose(
             continue;
         }
         let tail = &line[i..];
-        if !escaped && let Some(n) = html.as_deref_mut().and_then(|state| state.consume(tail)) {
+        if let Some(n) = html
+            .as_deref_mut()
+            .and_then(|state| state.consume(&input[offset + i..]))
+        {
             opener = None;
+            escaped = false;
             i += n;
             continue;
+        }
+        if matches!(bytes[i], b'\n' | b'\r') {
+            opener = None;
         }
         if tail.starts_with("[[") {
             opener = (!escaped).then_some(i + 2);
@@ -315,5 +330,40 @@ fn scan_prose(
         }
         escaped = bytes[i] == b'\\' && !escaped;
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_html_does_not_index_blocked_wikilinks() {
+        let input = r#"<code
+  class="x">[[ignored]]</code
+ >
+<pre
+>[[ignored]]</pre>
+<a
+ href="/example">[[ignored]]</a>
+<!--
+ [[ignored]]
+-->
+[[visible]]"#;
+        for markdown in [false, true] {
+            let links = wikilink_spans(input, markdown);
+            assert_eq!(
+                links.iter().map(|(_, link)| link.page_name()).collect::<Vec<_>>(),
+                ["visible"]
+            );
+        }
+        assert!(
+            wikilink_spans(
+                "[[not
+a link]]",
+                false
+            )
+            .is_empty()
+        );
     }
 }

@@ -342,8 +342,12 @@ fn branch_view(
 }
 
 pub(in crate::web) async fn page_comments(req: &mut WebRequest<'_>, page: u64) -> Result<Value> {
-    let Some(rows) = CommentRepo::new(&req.app.repo).list(req.actor()?, page).await? else {
-        return Ok(json!({"enabled":false}));
+    // The page route already authorized the page. A direct share still
+    // need not expose discussions beneath a chapter the reader cannot view.
+    let rows = match CommentRepo::new(&req.app.repo).list(req.actor()?, page).await {
+        Ok(Some(rows)) => rows,
+        Ok(None) | Err(DomainError::NotFound) => return Ok(json!({"enabled":false})),
+        Err(error) => return Err(error.into()),
     };
     project_comment_permissions(req, &rows)?;
     let profiles = comment_profiles(req, &rows).await?;

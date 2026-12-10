@@ -115,10 +115,16 @@ pub(super) async fn for_page(req: &ApiRequest<'_>, page: &Page) -> ApiResult<Box
     let rows = if page.draft {
         Vec::new()
     } else {
-        CommentRepo::new(&req.app.repo)
+        // A direct share can expose the page without exposing its discussion.
+        // Ancestor-hidden pages never pass the enclosing page route's lookup.
+        match CommentRepo::new(&req.app.repo)
             .list(&req.actor, page.entity.key.id)
-            .await?
-            .unwrap_or_default()
+            .await
+        {
+            Ok(rows) => rows.unwrap_or_default(),
+            Err(DomainError::NotFound) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        }
     };
     thread_json(&rows).map_err(|_| ApiError::status(StatusCode::INTERNAL_SERVER_ERROR))
 }

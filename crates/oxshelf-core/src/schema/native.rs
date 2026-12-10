@@ -181,9 +181,41 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
         .zip(ddl)
     {
         if !applied.contains(name) {
-            tx.run_ddl(ddl.replace(MARKER, prefix.as_str())).await?;
+            let ddl = ddl.replace(MARKER, prefix.as_str());
+            if name == crate::mcp::schema::STATUS_AUDIT {
+                add_status_audit(tx, prefix, &ddl).await?;
+            } else {
+                tx.run_ddl(ddl).await?;
+            }
             tx.execute(Sql::new(AssertSqlSafe(record.as_str())).bind(name))
                 .await?;
+        }
+    }
+    Ok(())
+}
+
+// Native DDL is transactional, but the columns may already exist on
+// installations that received them in the original graph batch.
+async fn add_status_audit(tx: &mut DbTx, prefix: &TablePrefix, ddl: &str) -> sqlx::Result<()> {
+    let table = format!("{}oxshelf_page_extensions", prefix.as_str());
+    let catalog = if tx.kind() == DbKind::Postgres {
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_schema=current_schema() AND table_name=?"
+    } else {
+        "SELECT name FROM pragma_table_info(?, 'main')"
+    };
+    let rows = tx.fetch_all(Sql::new(catalog).bind(table.as_str())).await?;
+    let existing = rows
+        .iter()
+        .map(|row| row.text(0))
+        .collect::<sqlx::Result<BTreeSet<_>>>()?;
+    for statement in ddl.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let column = statement
+            .split_once(" ADD COLUMN ")
+            .and_then(|(_, def)| def.split_whitespace().next())
+            .ok_or_else(|| sqlx::Error::Protocol("invalid status audit DDL".into()))?;
+        if !existing.contains(column) {
+            tx.run_ddl(statement.to_owned()).await?;
         }
     }
     Ok(())

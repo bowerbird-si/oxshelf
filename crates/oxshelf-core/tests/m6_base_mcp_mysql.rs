@@ -180,7 +180,7 @@ async fn additive_upgrade_seeds_once_and_leaves_bookstack_ledger_intact() -> Res
         assert!(!roles("access-mcp").fetch_all(&f.pool).await?.contains(&3));
         assert_eq!(migrate(&f.pool, &prefix).await?, Baseline::Existing);
         assert_eq!(count(&f, "migrations").await?, 103);
-        assert_eq!(count(&f, "oxshelf_migrations").await?, 5);
+        assert_eq!(count(&f, "oxshelf_migrations").await?, oxshelf_core::schema::additive_migrations().0.len() as i64);
         Ok(())
     }).await
 }
@@ -739,7 +739,10 @@ async fn repository_boot_installs_and_reopens_a_fresh_namespace() -> Result {
                 .has(oxshelf_core::permissions::Permission::AccessMcp)
         );
         assert_eq!(count(&f, "migrations").await?, 103);
-        assert_eq!(count(&f, "oxshelf_migrations").await?, 5);
+        assert_eq!(
+            count(&f, "oxshelf_migrations").await?,
+            oxshelf_core::schema::additive_migrations().0.len() as i64
+        );
         assert_eq!(Repository::boot(&config).await?.1, Baseline::Existing);
         Ok(())
     }

@@ -37,6 +37,7 @@ use std::panic::{AssertUnwindSafe, resume_unwind};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const GRAPH_BATCH: &str = "2026_12_10_000001_create_knowledge_graph_tables";
+const AUDIT_BATCH: &str = "2026_12_10_000002_add_page_extension_status_audit";
 const GRAPH_TABLES: [&str; 3] = [
     "oxshelf_wikilinks",
     "oxshelf_page_ancestors",
@@ -224,7 +225,7 @@ enum Case {
     Visibility,
     Links,
     Metadata,
-    Cutover,
+    Cutover(DbKind),
     WriteAuthorization,
 }
 
@@ -238,7 +239,7 @@ async fn run(kind: DbKind, case: Case) -> Result {
             Case::Visibility => visibility(&f).await,
             Case::Links => links(&f).await,
             Case::Metadata => metadata(&f).await,
-            Case::Cutover => cutover_graph(&f, &ns).await,
+            Case::Cutover(target) => cutover_graph(&f, &ns, target).await,
             Case::WriteAuthorization => write_authorization(&f).await,
         }
     })
@@ -496,6 +497,26 @@ async fn write_authorization(f: &Fixture) -> Result {
             .await,
         Err(DomainError::NotFound)
     ));
+    let comments = CommentRepo::new(repo);
+    let comment = comments
+        .api_create(&f.admin, child.id, "<p>Example discussion</p>", None, "")
+        .await?;
+    for id in [child.id, 999_999] {
+        assert!(matches!(
+            comments.list(&editor, id).await,
+            Err(DomainError::NotFound)
+        ));
+        assert!(matches!(
+            comments.list_page(&editor, id, 10, 0).await,
+            Err(DomainError::NotFound)
+        ));
+    }
+    for id in [comment.id, 999_999] {
+        assert!(matches!(
+            comments.api_read(&editor, id, true).await,
+            Err(DomainError::NotFound)
+        ));
+    }
     let dir = tempfile::tempdir()?;
     let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
     let storage = MediaStorage::new(&config, dir.path())?;
@@ -512,6 +533,32 @@ async fn write_authorization(f: &Fixture) -> Result {
     ));
     assert_eq!(repo.page(child.id).await?.ok_or("lost child")?.text, "Original");
 
+    f.rule(parent, allow).await?;
+    let other_parent = f.page(&book, None, "Other parent", "").await?.key;
+    f.rule(grandchild, restricted).await?;
+    for target in [Some(other_parent.id), None] {
+        assert!(matches!(
+            repo.set_page_parent(&editor, child.id, target).await,
+            Err(DomainError::Forbidden)
+        ));
+    }
+    f.rule(grandchild, allow).await?;
+    assert_eq!(
+        repo.page_extension(child.id)
+            .await?
+            .ok_or("lost extension")?
+            .parent_page_id,
+        Some(parent.id)
+    );
+    assert_eq!(
+        repo.page_ancestors(&f.admin, grandchild.id)
+            .await?
+            .ok_or("lost ancestors")?
+            .iter()
+            .map(|e| e.key)
+            .collect::<Vec<_>>(),
+        [parent, child]
+    );
     repo.move_page(&f.admin, child.id, book.key.id, None).await?;
     assert_eq!(
         repo.page_extension(child.id)
@@ -559,6 +606,26 @@ async fn write_authorization(f: &Fixture) -> Result {
     let draft = repo
         .create_sub_page(&editor, (book.key.id, None), parent.id, &content, true)
         .await?;
+    repo.set_page_parent(&f.admin, other_parent.id, Some(child.id))
+        .await?;
+    let admin_branch = f.page(&book, None, "Member draft branch", "").await?.key;
+    repo.set_page_parent(&f.admin, admin_branch.id, Some(other_parent.id))
+        .await?;
+    repo.create_sub_page(&f.admin, (book.key.id, None), admin_branch.id, &content, true)
+        .await?;
+    for target in [Some(child.id), None] {
+        assert!(matches!(
+            repo.set_page_parent(&editor, admin_branch.id, target).await,
+            Err(DomainError::NotFound | DomainError::Forbidden)
+        ));
+    }
+    assert_eq!(
+        repo.page_extension(admin_branch.id)
+            .await?
+            .ok_or("lost extension")?
+            .parent_page_id,
+        Some(other_parent.id)
+    );
     // Even an administrator cannot bypass another user's private draft.
     assert!(
         TrashCan::new(repo)
@@ -830,6 +897,31 @@ async fn links(f: &Fixture) -> Result {
         oxshelf_core::knowledge_graph::WikiLinkState::Ambiguous
     );
 
+    f.rule(local, DENY_PUBLIC).await?;
+    let trash = TrashCan::new(repo);
+    let hidden_deletion = trash.soft_destroy_page(&f.admin, local.id).await?;
+    assert_eq!(
+        f.link_state(source.id, "Matching").await?,
+        ("deleted".into(), Some(local.id))
+    );
+    assert_eq!(
+        projection(repo, &f.admin, source).await?.0,
+        oxshelf_core::knowledge_graph::WikiLinkState::Deleted
+    );
+    assert_eq!(
+        projection(repo, &guest, source).await?.1.map(|e| e.key),
+        Some(remote)
+    );
+    assert_eq!(ReferenceStore::new(repo).incoming_count(&guest, remote).await?, 3);
+    assert_eq!(
+        repo.knowledge_graph(&guest, source, 1, 64, 128)
+            .await?
+            .ok_or("source hidden")?
+            .edges(),
+        &[(source, remote)]
+    );
+    trash.restore_from_deletion(&f.admin, hidden_deletion).await?;
+
     let refs = ReferenceStore::new(repo);
     assert_eq!(refs.incoming_count(&f.admin, local).await?, 1);
     repo.update_page(&f.admin, local.id, &input("Renamed page", ""))
@@ -991,7 +1083,7 @@ async fn metadata(f: &Fixture) -> Result {
     Ok(())
 }
 
-async fn cutover_graph(f: &Fixture, ns: &Namespace) -> Result {
+async fn cutover_graph(f: &Fixture, ns: &Namespace, target_kind: DbKind) -> Result {
     let entities = f.table("entities");
     let pages = f.table("entity_page_data");
     let containers = f.table("entity_container_data");
@@ -1042,13 +1134,6 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace) -> Result {
         [parent, EntityKey::new(90, EntityType::Page)]
     );
 
-    // Rotate engines so each physical type is exercised as a source and as a target.
-    let target_kind = match ns.kind {
-        DbKind::Sqlite => DbKind::MySql,
-        DbKind::MySql => DbKind::Postgres,
-        DbKind::Postgres => DbKind::MariaDb,
-        DbKind::MariaDb => DbKind::Sqlite,
-    };
     let target = Namespace::create(target_kind).await?;
     let target_prefix = TablePrefix::new("knowledge_graph_target_123_")?;
     let copied = AssertUnwindSafe(async {
@@ -1128,23 +1213,56 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace) -> Result {
         f.run(format!("DROP TABLE {}", f.table(table))).await?;
     }
     let ledger = f.table("oxshelf_migrations");
-    f.run(format!("DELETE FROM {ledger} WHERE migration='{GRAPH_BATCH}'"))
+    f.run(format!(
+        "DELETE FROM {ledger} WHERE migration IN ('{GRAPH_BATCH}','{AUDIT_BATCH}')"
+    ))
+    .await?;
+    let legacy_target = Namespace::create(target_kind).await?;
+    let legacy_result = AssertUnwindSafe(async {
+        let from = Some((ns.url.as_str(), &f.prefix));
+        let to = (legacy_target.url.as_str(), &f.prefix);
+        let legacy = cutover(
+            from,
+            to,
+            Mode::Copy {
+                confirm_offline_source: true,
+                verify: true,
+            },
+            &parser,
+        )
         .await?;
-    let legacy_target = Namespace::create(DbKind::Sqlite).await?;
-    let legacy_result = cutover(
-        Some((ns.url.as_str(), &f.prefix)),
-        (legacy_target.url.as_str(), &f.prefix),
-        Mode::Copy {
-            confirm_offline_source: true,
-            verify: true,
-        },
-        &parser,
-    )
+        assert_eq!(legacy["matched"], true);
+        assert_eq!(legacy["authoritative"]["oxshelf_migrations"]["matched"], true);
+
+        let pool = DbPool::connect(target_kind, legacy_target.url.as_str(), 2).await?;
+        let extensions = f.prefix.quoted_table(target_kind, "oxshelf_page_extensions");
+        let mut conn = pool.acquire().await?;
+        for column in ["status_updated_at", "status_updated_by"] {
+            conn.execute(Sql::new(AssertSqlSafe(format!(
+                "ALTER TABLE {extensions} DROP COLUMN {column}"
+            ))))
+            .await?;
+        }
+        drop(conn);
+        close(&pool).await;
+
+        let error = cutover(from, to, Mode::VerifyOnly, &parser)
+            .await
+            .err()
+            .ok_or("an empty target must still have the audit columns")?;
+        assert!(
+            error
+                .to_string()
+                .contains("oxshelf_page_extensions.status_updated_at"),
+            "{error}"
+        );
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
     .await;
-    legacy_target.clean().await?;
-    let legacy = legacy_result?;
-    assert_eq!(legacy["matched"], true);
-    assert_eq!(legacy["authoritative"]["oxshelf_migrations"]["matched"], true);
+    let cleaned = legacy_target.clean().await;
+    legacy_result.unwrap_or_else(|panic| resume_unwind(panic))?;
+    cleaned?;
     assert_eq!(
         f.scalar(format!(
             "SELECT COUNT(*) FROM {ledger} WHERE migration='{GRAPH_BATCH}'"
@@ -1167,6 +1285,56 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace) -> Result {
         ))
         .await?,
         1
+    );
+    // A real Round 1 schema has the base graph batch but neither audit column.
+    let extensions = f.table("oxshelf_page_extensions");
+    for column in ["status_updated_at", "status_updated_by"] {
+        f.run(format!("ALTER TABLE {extensions} DROP COLUMN {column}"))
+            .await?;
+    }
+    f.run(format!("DELETE FROM {ledger} WHERE migration='{AUDIT_BATCH}'"))
+        .await?;
+    assert_eq!(
+        schema::migrate_db(&f.pool, &f.prefix).await?,
+        schema::Baseline::Existing
+    );
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {ledger} WHERE migration='{AUDIT_BATCH}'"
+        ))
+        .await?,
+        1
+    );
+    f.repo
+        .set_page_status(&f.admin, 90, Some(WorkflowStatus::Verified))
+        .await?;
+    let status = f
+        .repo
+        .page_extension(90)
+        .await?
+        .ok_or("missing upgraded status")?;
+    assert_eq!(status.workflow_status, Some(WorkflowStatus::Verified));
+    assert!(status.status_updated_at.is_some());
+    assert_eq!(status.status_updated_by, Some(f.admin.id()));
+
+    // Also cover databases that already had both columns in their base batch.
+    f.run(format!("DELETE FROM {ledger} WHERE migration='{AUDIT_BATCH}'"))
+        .await?;
+    schema::migrate_db(&f.pool, &f.prefix).await?;
+    assert_eq!(
+        f.scalar(format!(
+            "SELECT COUNT(*) FROM {ledger} WHERE migration='{AUDIT_BATCH}'"
+        ))
+        .await?,
+        1
+    );
+    assert_eq!(
+        f.repo
+            .page_extension(90)
+            .await?
+            .ok_or("lost upgraded status")?
+            .status_updated_at,
+        status.status_updated_at
     );
     assert_eq!(f.scalar(format!(
         "SELECT COUNT(*) FROM {permission_role} p JOIN {roles} r ON r.id=p.permission_id WHERE r.name='access-mcp'"
@@ -1210,38 +1378,50 @@ fn parser_and_frontmatter_bounds() {
 }
 
 macro_rules! matrix {
-    ($module:ident, $kind:ident) => {
+    ($(#[$attr:meta])* $module:ident, $kind:ident => $target:ident) => {
         mod $module {
             use super::*;
+            $(#[$attr])*
             #[tokio::test]
             async fn hierarchy_and_trash() -> Result {
                 run(DbKind::$kind, Case::Hierarchy).await
             }
+            $(#[$attr])*
             #[tokio::test]
             async fn hierarchy_write_authorization() -> Result {
                 run(DbKind::$kind, Case::WriteAuthorization).await
             }
+            $(#[$attr])*
             #[tokio::test]
             async fn graph_visibility() -> Result {
                 run(DbKind::$kind, Case::Visibility).await
             }
+            $(#[$attr])*
             #[tokio::test]
             async fn wikilink_resolution() -> Result {
                 run(DbKind::$kind, Case::Links).await
             }
+            $(#[$attr])*
             #[tokio::test]
             async fn workflow_metadata() -> Result {
                 run(DbKind::$kind, Case::Metadata).await
             }
+            $(#[$attr])*
             #[tokio::test]
             async fn migration_and_cutover() -> Result {
-                run(DbKind::$kind, Case::Cutover).await
+                run(DbKind::$kind, Case::Cutover(DbKind::$target)).await
             }
         }
     };
 }
 
-matrix!(mysql, MySql);
-matrix!(mariadb, MariaDb);
-matrix!(postgres, Postgres);
-matrix!(sqlite, Sqlite);
+matrix!(#[ignore = "requires TEST_MYSQL_URL"] mysql, MySql => Postgres);
+matrix!(#[ignore = "requires TEST_MARIADB_URL"] mariadb, MariaDb => Sqlite);
+matrix!(#[ignore = "requires TEST_POSTGRES_URL"] postgres, Postgres => MariaDb);
+matrix!(sqlite, Sqlite => Sqlite);
+
+#[tokio::test]
+#[ignore = "requires TEST_MYSQL_URL"]
+async fn sqlite_to_mysql_cutover() -> Result {
+    run(DbKind::Sqlite, Case::Cutover(DbKind::MySql)).await
+}

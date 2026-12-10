@@ -392,6 +392,80 @@ async fn reject_collisions_inner(
     Ok(())
 }
 
+// Compare the target catalog with installation DDL before hashing rows.
+// In particular, raw and pre-graph imports legitimately have no additive rows.
+pub(super) async fn verify_required_columns(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
+    let mut required = BTreeMap::<String, BTreeSet<String>>::new();
+    for ddl in schema::cutover_ddl(db.kind(), prefix) {
+        let mut table = None;
+        for line in ddl.lines().map(str::trim) {
+            if let Some(fields) = create_fields(line, "CREATE TABLE ") {
+                table = Some(identifier(fields[0]));
+            } else if let Some(fields) = create_fields(line, "ALTER TABLE ")
+                && fields.get(1..3) == Some(&["ADD", "COLUMN"])
+            {
+                required
+                    .entry(identifier(fields[0]).to_owned())
+                    .or_default()
+                    .insert(identifier(fields[3]).to_owned());
+            } else if line.starts_with(')') {
+                table = None;
+            } else if let Some(table) = table {
+                // MySQL's additive DDL can declare several columns on one line.
+                for field in line.split(", ") {
+                    let mut tokens = field.split_whitespace();
+                    let (Some(name), Some(ty)) = (tokens.next(), tokens.next()) else {
+                        continue;
+                    };
+                    if matches!(
+                        ty.split(['(', ','])
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "varchar"
+                            | "char"
+                            | "text"
+                            | "mediumtext"
+                            | "longtext"
+                            | "int"
+                            | "integer"
+                            | "bigint"
+                            | "smallint"
+                            | "tinyint"
+                            | "date"
+                            | "timestamp"
+                            | "timestamptz"
+                            | "json"
+                            | "jsonb"
+                            | "boolean"
+                    ) {
+                        required
+                            .entry(table.to_owned())
+                            .or_default()
+                            .insert(identifier(name).to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for (physical, required) in required {
+        let table = physical
+            .strip_prefix(prefix.as_str())
+            .ok_or_else(|| Error::new("invalid table prefix in installation DDL"))?;
+        let columns = super::rows::columns(db, prefix, table).await?;
+        for name in required {
+            if !columns.iter().any(|column| column.name == name) {
+                return Err(Error::table(
+                    "missing verification column",
+                    &format!("{table}.{name}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
     verify_unique_keys_inner(db, prefix).await.map_err(Into::into)
 }

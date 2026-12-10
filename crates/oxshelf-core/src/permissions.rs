@@ -837,6 +837,23 @@ impl<'a> PermissionApplicator<'a> {
         query.push("))");
     }
 
+    // Graph and media reads require the chapter itself to be navigable, even
+    // if a page-specific override would otherwise bypass the chapter's rule.
+    pub(crate) fn restrict_page_chapter_sql(&self, q: &mut QueryBuilder) {
+        self.restrict_chapter(q, "e");
+    }
+
+    fn restrict_chapter(&self, q: &mut QueryBuilder, alias: &'static str) {
+        let entities = self.repo.table("entities");
+        q.push(format!(
+            " AND ({alias}.type<>'page' OR COALESCE({alias}.chapter_id,0)=0 OR EXISTS (
+                SELECT 1 FROM {entities} pc WHERE pc.id={alias}.chapter_id AND pc.type='chapter'
+                AND pc.book_id={alias}.book_id AND pc.deleted_at IS NULL"
+        ));
+        self.joint_sql(q, "pc.id", "pc.type");
+        q.push("))");
+    }
+
     // A closure row is only safe if its ancestor has a live published entity
     // and both it and its book are navigable to the viewer. Missing
     // ancestor records also fail the inner existence check.

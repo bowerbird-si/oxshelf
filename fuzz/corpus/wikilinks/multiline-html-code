@@ -1,0 +1,11 @@
+<code
+  class="x">[[ignored]]</code
+ >
+<pre
+>[[ignored]]</pre>
+<a
+ href="/example">[[ignored]]</a>
+<!--
+ [[ignored]]
+-->
+[[visible]]

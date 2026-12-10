@@ -17,7 +17,7 @@ use oxshelf_core::{
     auth::UserContext,
     config::OxShelfConfig,
     db::{DbKind, DbPool, Sql},
-    entities::ContainerInput,
+    entities::{ContainerInput, FieldUpdate},
     knowledge_graph::{MAX_SUBPAGE_DEPTH, WorkflowStatus},
     models::{Entity, EntityKey},
     permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
@@ -332,6 +332,16 @@ async fn previews(wiki: &Wiki, f: &common::Fixture) -> Result {
         )
         .await?;
     let (reader, role) = wiki.reader().await?;
+    pool.acquire()
+        .await?
+        .execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "UPDATE {} SET updated_at='2001-02-03 04:05:06' WHERE page_id=?",
+                f.table("oxshelf_page_extensions")
+            )))
+            .bind(i64::try_from(page.key.id)?),
+        )
+        .await?;
     wiki.sign_in(reader).await?;
     let url = format!("/ajax/hover-preview/page/{}", page.key.id);
     let response = wiki.get(&url).await?;
@@ -641,12 +651,15 @@ async fn mysql_wikilink_states_do_not_reveal_private_matches_or_trash() -> Resul
         let two = wiki.book("Another private book").await?;
         wiki.page(&one, "Duplicate", "").await?;
         wiki.page(&two, "Duplicate", "").await?;
+        let hidden_match = wiki.page(&source_book, "Shared Word", "").await?;
+        let other_book = wiki.book("Visible alternative").await?;
+        let alternative = wiki.page(&other_book, "Shared Word", "").await?;
         let private = wiki.page(&one, "Private", "").await?;
         let source = wiki
             .page(
                 &source_book,
                 "Link states",
-                "[[Absent|none]] [[Duplicate|duplicates]] [[Private|trashed]]",
+                "[[Absent|none]] [[Duplicate|duplicates]] [[Private|trashed]] [[Shared Word|fallback]]",
             )
             .await?;
         let (reader, role) = wiki.reader().await?;
@@ -654,24 +667,42 @@ async fn mysql_wikilink_states_do_not_reveal_private_matches_or_trash() -> Resul
         wiki.acl(two.key, role, false).await?;
         wiki.sign_in(reader).await?;
         let route = path(&source_book, &source);
+        wiki.acl(hidden_match.key, role, false).await?;
+        let graph_url = format!("/ajax/graph/page/{}", source.key.id);
+        let original_graph = json_body(wiki.get(&graph_url).await?).await?;
+        let mut original_prose = None;
         for deleted in [false, true] {
             if deleted {
-                TrashCan::new(&wiki.repo)
-                    .soft_destroy_page(&wiki.admin, private.key.id)
-                    .await?;
+                for key in [private.key, hidden_match.key] {
+                    TrashCan::new(&wiki.repo)
+                        .soft_destroy_page(&wiki.admin, key.id)
+                        .await?;
+                }
             }
             let html = wiki.html(&route).await?;
-            let doc = Document::from(html);
-            let states = doc.select("#prose span.ox-wikilink-unresolved[data-state=unresolved]");
-            assert_eq!(states.length(), 3);
-            assert_eq!(doc.select("#prose a.ox-wikilink").length(), 0);
+            {
+                let doc = Document::from(html);
+                let states = doc.select("#prose span.ox-wikilink-unresolved[data-state=unresolved]");
+                assert_eq!(states.length(), 3);
+                let fallback = doc.select("#prose a.ox-wikilink");
+                assert_eq!(fallback.length(), 1);
+                assert_eq!(
+                    fallback.attr("data-ox-preview-id").as_deref(),
+                    Some(alternative.key.id.to_string().as_str())
+                );
+                let prose = doc.select("#prose").html().to_string();
+                assert_eq!(original_prose.get_or_insert_with(|| prose.clone()), &prose);
+            }
+            let target = wiki.html(&path(&other_book, &alternative)).await?;
+            assert_eq!(Document::from(target).select(".ox-backlinks a").length(), 2);
+            assert_eq!(json_body(wiki.get(&graph_url).await?).await?, original_graph);
         }
         wiki.sign_in(1).await?;
         let html = wiki.html(&route).await?;
         let doc = Document::from(html);
         assert_eq!(
             doc.select("#prose [data-state=deleted]").text().as_ref(),
-            "trashed"
+            "trashedfallback"
         );
         assert_eq!(
             doc.select("#prose [data-state=ambiguous]").text().as_ref(),
@@ -908,6 +939,204 @@ async fn chromium_strict_csp_knowledge_graph() -> Result {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn subpage_form_requires_update_and_guest_action_opens_post_form() -> Result {
+    live(|f| async move {
+        let wiki = Wiki::mysql(&f, "https://example.test/wiki").await?;
+        let book = wiki.book("Creation Guide").await?;
+        let parent = wiki.page(&book, "Parent Page", "").await?;
+        let (reader, _) = wiki.reader().await?;
+        let form = format!("/books/{}/create-page?parent_page={}", book.slug, parent.key.id);
+        let chapter = wiki
+            .repo
+            .create_chapter(
+                &wiki.admin,
+                book.key.id,
+                &ContainerInput {
+                    name: "A Chapter",
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        let chapter_parent = wiki
+            .repo
+            .create_page(
+                &wiki.admin,
+                book.key.id,
+                Some(chapter.key.id),
+                &PageInput {
+                    name: Some("Chapter Parent"),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        wiki.sign_in(reader).await?;
+        assert!(!wiki.html(&path(&book, &parent)).await?.contains("New sub-page"));
+        assert_eq!(wiki.get(&form).await?.status(), StatusCode::FORBIDDEN);
+
+        let chapter_form = format!(
+            "/books/{}/chapter/{}/create-page?parent_page={}",
+            book.slug, chapter.slug, chapter_parent.key.id
+        );
+        assert!(
+            !wiki
+                .html(&path(&book, &chapter_parent))
+                .await?
+                .contains("New sub-page")
+        );
+        assert_eq!(wiki.get(&chapter_form).await?.status(), StatusCode::FORBIDDEN);
+        SettingsRepo::new(&wiki.repo)
+            .set("app-public", &json!(true))
+            .await?;
+        PermissionsUpdater::new(&wiki.repo)
+            .update_entity_permissions(
+                &wiki.admin,
+                book.key,
+                &[EntityPermissionRule {
+                    role_id: 4,
+                    view: true,
+                    create: true,
+                    update: true,
+                    delete: false,
+                }],
+                None,
+            )
+            .await?;
+        wiki.sessions.write(
+            SESSION,
+            &serde_json::to_vec(&json!({
+                "csrf":CSRF, "flash":{}, "old":{}, "errors":{}
+            }))?,
+        )?;
+        let page_html = wiki.html(&path(&book, &parent)).await?;
+        assert!(page_html.contains("New sub-page") && page_html.contains(&form));
+        let html = wiki.html(&form).await?;
+        let post = format!("/books/{}/create-guest-page", book.slug);
+        assert!(html.contains(&post) && html.contains("name=\"parent_page\""));
+        let response = wiki
+            .post(&post, &format!("parent_page={}&name=Guest+Child", parent.key.id))
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(
+            response.headers()[header::LOCATION]
+                .to_str()?
+                .contains("/page/guest-child/edit")
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rest_projects_only_visible_default_templates_and_comments() -> Result {
+    live(|f| async move {
+        let wiki = Wiki::mysql(&f, "https://example.test/wiki").await?;
+        let templates = wiki.book("Template book").await?;
+        let ancestor = wiki.page(&templates, "Template parent", "").await?;
+        let template = wiki
+            .repo
+            .create_page(
+                &wiki.admin,
+                templates.key.id,
+                None,
+                &PageInput {
+                    name: Some("Example template"),
+                    template: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        wiki.parent(&template, &ancestor).await?;
+        let input = |name| ContainerInput {
+            name,
+            default_template_id: FieldUpdate::Set(Some(template.key.id)),
+            ..Default::default()
+        };
+        let book = wiki
+            .repo
+            .create_book(&wiki.admin, &input("Book with default"))
+            .await?
+            .entity;
+        let chapter = wiki
+            .repo
+            .create_chapter(&wiki.admin, book.key.id, &input("Chapter with default"))
+            .await?
+            .entity;
+        let shelf = wiki
+            .repo
+            .create_shelf_with_books(
+                &wiki.admin,
+                &ContainerInput {
+                    name: "Shelf with default",
+                    ..Default::default()
+                },
+                &[book.key.id],
+            )
+            .await?
+            .entity;
+        let comment = oxshelf_core::collaboration::CommentRepo::new(&wiki.repo)
+            .api_create(&wiki.admin, template.key.id, "<p>Discussion</p>", None, "")
+            .await?;
+        let (reader, role) = wiki.reader().await?;
+        let token = ApiTokenRepo::new(&wiki.repo)
+            .create(&wiki.admin, reader, "Graph access", None)
+            .await?;
+        let auth = format!("Token {}:{}", token.token.token_id, token.secret);
+        let get = |route: String| {
+            let wiki = &wiki;
+            let auth = &auth;
+            async move {
+                wiki.request(Method::GET, &route, &[("authorization", auth)], String::new())
+                    .await
+            }
+        };
+        for visible in [true, false] {
+            if !visible {
+                wiki.acl(ancestor.key, role, false).await?;
+            }
+            let expected = if visible {
+                json!(template.key.id)
+            } else {
+                Value::Null
+            };
+            for (resource, key) in [
+                ("books", book.key),
+                ("chapters", chapter.key),
+                ("shelves", shelf.key),
+            ] {
+                let response = json_body(get(format!("/api/{resource}/{}", key.id)).await?).await?;
+                let summary = if resource == "shelves" {
+                    &response["books"][0]
+                } else {
+                    &response
+                };
+                assert_eq!(summary["default_template_id"], expected, "{resource}: {response}");
+            }
+        }
+        let hidden = get(format!("/api/comments/{}", comment.id)).await?;
+        let absent = get("/api/comments/999999".into()).await?;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hidden.status(), absent.status());
+        assert_eq!(body(hidden).await?, body(absent).await?);
+        wiki.sign_in(reader).await?;
+        assert_eq!(
+            wiki.get(&path(&templates, &template)).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            wiki.get(&format!("/books/{}/page/absent", templates.slug))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
         );
         Ok(())
     })

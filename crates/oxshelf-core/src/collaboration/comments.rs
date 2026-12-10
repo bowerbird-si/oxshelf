@@ -5,7 +5,7 @@ use crate::{
     DomainError, DomainResult,
     auth::UserContext,
     models::{EntityKey, EntityType},
-    permissions::{Permission, PermissionApplicator},
+    permissions::Permission,
     repository::Repository,
     settings::{SettingsRepo, truthy},
 };
@@ -214,6 +214,7 @@ impl<'a> CommentRepo<'a> {
         if repo.page_on(tx.conn(), page).await?.draft {
             return Err(DomainError::Invalid("Cannot add a comment to a draft page"));
         }
+        self.require_published_on(tx.conn(), actor, page).await?;
         if !api {
             self.require_enabled(tx.conn()).await?;
         }
@@ -268,10 +269,7 @@ impl<'a> CommentRepo<'a> {
                 "SELECT commentable_id,local_id,parent_id,created_by FROM {table} WHERE id=? AND commentable_type='page'"
             )))
             .bind(id).fetch_optional(tx.conn()).await?.ok_or(DomainError::NotFound)?;
-        visible_on(repo, tx.conn(), actor, EntityKey::new(page, EntityType::Page)).await?;
-        if repo.page_on(tx.conn(), page).await?.draft {
-            return Err(DomainError::NotFound);
-        }
+        self.require_published_on(tx.conn(), actor, page).await?;
         if !matches!(change, CommentChange::ApiUpdate { .. } | CommentChange::ApiDelete) {
             self.require_enabled(tx.conn()).await?;
         }
@@ -379,15 +377,8 @@ impl<'a> CommentRepo<'a> {
 
     /// Loads the comments for a visible, published page when discussions are enabled.
     pub async fn list(&self, actor: &UserContext, page: u64) -> DomainResult<Option<Vec<Comment>>> {
-        let mut tx = self.0.pool.begin_write().await?;
-        let row = self.0.page_on(&mut tx, page).await?;
-        if row.draft
-            || !PermissionApplicator::new(self.0, actor)
-                .check_on(&mut tx, &row.entity, Permission::View)
-                .await?
-        {
-            return Err(DomainError::NotFound);
-        }
+        let mut tx = self.0.begin_domain().await?;
+        self.require_published_on(&mut tx, actor, page).await?;
         let enabled = self.enabled(&mut tx).await?;
         let comments = if enabled {
             Some(self.list_on(&mut tx, page).await?)
@@ -414,25 +405,10 @@ impl<'a> CommentRepo<'a> {
         limit: u32,
         offset: u64,
     ) -> DomainResult<Vec<Comment>> {
-        let mut tx = self.0.pool.begin_write().await?;
-        let row = self.0.page_on(&mut tx, page).await?;
-        if row.draft
-            || !PermissionApplicator::new(self.0, actor)
-                .check_on(&mut tx, &row.entity, Permission::View)
-                .await?
-        {
-            return Err(DomainError::NotFound);
-        }
-        let entities = self.0.table("entities");
-        let pages = self.0.table("entity_page_data");
-        let joins = format!(
-            "JOIN {entities} e ON e.id=c.commentable_id AND e.type='page' AND e.deleted_at IS NULL
-             JOIN {pages} p ON p.page_id=e.id AND p.draft=FALSE
-             LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL"
-        );
-        let mut query = QueryBuilder::new(self.select_joined(&joins, "TRUE"));
-        query.push(" AND c.commentable_id=").push_bind(page);
-        PermissionApplicator::new(self.0, actor).restrict_navigation_sql(&mut query);
+        let mut tx = self.0.begin_domain().await?;
+        self.require_published_on(&mut tx, actor, page).await?;
+        let mut query = QueryBuilder::new(self.select("c.commentable_id="));
+        query.push_bind(page);
         query
             .push(" ORDER BY c.local_id,c.id LIMIT ")
             .push_bind(limit.min(51))
@@ -453,7 +429,7 @@ impl<'a> CommentRepo<'a> {
         id: u32,
         replies: bool,
     ) -> DomainResult<(Comment, Vec<Comment>)> {
-        let mut tx = self.0.pool.begin_write().await?;
+        let mut tx = self.0.begin_domain().await?;
         let table = self.0.table("comments");
         let page: u64 = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT commentable_id FROM {table} WHERE id=? AND commentable_type='page'"
@@ -462,10 +438,7 @@ impl<'a> CommentRepo<'a> {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(DomainError::NotFound)?;
-        visible_on(self.0, &mut tx, actor, EntityKey::new(page, EntityType::Page)).await?;
-        if self.0.page_on(&mut tx, page).await?.draft {
-            return Err(DomainError::NotFound);
-        }
+        self.require_published_on(&mut tx, actor, page).await?;
         let row = self.read_on(&mut tx, u64::from(id)).await?;
         let mut children = if replies {
             crate::db::query_as::<Comment>(AssertSqlSafe(
@@ -485,6 +458,18 @@ impl<'a> CommentRepo<'a> {
         Ok((row, children))
     }
 
+    async fn require_published_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: u64,
+    ) -> DomainResult<()> {
+        if !self.0.published_page_visible_on(db, actor, page).await? {
+            return Err(DomainError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn enabled(&self, db: &mut DbConn) -> DomainResult<bool> {
         Ok(!truthy(
             &SettingsRepo::new(self.0)
@@ -502,14 +487,10 @@ impl<'a> CommentRepo<'a> {
     }
 
     fn select(&self, filter: &'static str) -> String {
-        self.select_joined("", filter)
-    }
-
-    fn select_joined(&self, joins: &str, filter: &'static str) -> String {
         let comments = self.0.table("comments");
         let users = self.0.table("users");
         format!(
-            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,c.updated_by,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id {joins} WHERE c.commentable_type='page' AND {filter}"
+            "SELECT c.id,c.commentable_id,COALESCE(c.html,'') AS safe_html,c.parent_id,c.local_id,c.content_ref,c.archived,c.created_by AS author_id,c.updated_by,u.name AS author_name,u.slug AS author_slug,c.created_at,c.updated_at FROM {comments} c LEFT JOIN {users} u ON c.created_by=u.id WHERE c.commentable_type='page' AND {filter}"
         )
     }
 

@@ -988,7 +988,13 @@ async fn bearer_checks_live_account_state_and_joint_permissions() -> Result {
         updater.update_entity_permissions(&admin,EntityKey::new(directly_shared,EntityType::Page),
             &[EntityPermissionRule{role_id:role.id,view:true,..Default::default()}],None).await?;
         assert_eq!(s.tool(access,"get_page",json!({"id":directly_shared})).await?["id"],directly_shared);
-        assert_eq!(s.tool(access,"list_comments",json!({"page_id":directly_shared})).await?["items"],json!([]));
+        let absent = s.tool(access,"list_comments",json!({"page_id":u32::MAX})).await?;
+        assert_eq!(absent["error"],"not_found");
+        assert_eq!(s.tool(access,"list_comments",json!({"page_id":directly_shared})).await?,absent);
+        let subpage = repo.create_sub_page(&admin,(public,None),hidden,&input("Private ancestry"),false).await?;
+        oxshelf_core::collaboration::CommentRepo::new(repo)
+            .api_create(&admin,subpage.entity.key.id,"<p>Private discussion</p>",None,"").await?;
+        assert_eq!(s.tool(access,"list_comments",json!({"page_id":subpage.entity.key.id})).await?,absent);
         let rest = b.get(&s.url("/api/comments")).await?;
         assert_eq!(rest.status(),StatusCode::OK);
         let rest: Value = rest.json().await?;

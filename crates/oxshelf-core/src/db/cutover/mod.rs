@@ -61,6 +61,7 @@ const GRAPH_TABLES: &[&str] = &[
     "oxshelf_wikilinks",
 ];
 const GRAPH_BATCH: &str = crate::mcp::schema::KNOWLEDGE_GRAPH;
+const STATUS_AUDIT: &str = crate::mcp::schema::STATUS_AUDIT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -583,7 +584,7 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
         batches
             .iter()
             .copied()
-            .filter(|name| graph || *name != GRAPH_BATCH),
+            .filter(|name| graph || !matches!(*name, GRAPH_BATCH | STATUS_AUDIT)),
     )
     .await?;
     Ok(if graph {
@@ -777,6 +778,7 @@ async fn verify(
     source_semantic: Option<&Semantics>,
     mode: &str,
 ) -> Result<Value> {
+    objects::verify_required_columns(to, prefixes.to).await?;
     objects::verify_unique_keys(to, prefixes.to).await?;
     let mut authoritative = BTreeMap::new();
     let mut mismatches = Vec::new();
@@ -791,7 +793,7 @@ async fn verify(
     let source_version_is_legacy = source == Source::LegacyOxShelf;
     let ignore = |table, id: Option<i64>, source: bool| match (table, id) {
         ("oxshelf_migrations", _) if source_version_is_legacy && !source => {
-            format!(" WHERE migration <> '{GRAPH_BATCH}'")
+            format!(" WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}')")
         }
         ("permission_role", Some(id)) => format!(" WHERE permission_id <> {id}"),
         ("role_permissions", Some(id)) if !source && from_id.is_none() => format!(" WHERE id <> {id}"),

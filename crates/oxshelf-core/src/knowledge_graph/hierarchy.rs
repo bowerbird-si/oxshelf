@@ -52,8 +52,24 @@ impl Repository {
             )
             .await?;
         }
-        self.reparent_page_on(&mut tx, page, parent).await?;
+        if self.page_parent_on(&mut tx, page).await? != parent {
+            self.require_subtree_reparent_on(&mut tx, actor, page).await?;
+            self.reparent_page_on(&mut tx, page, parent).await?;
+        }
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn require_subtree_reparent_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page: u64,
+    ) -> DomainResult<()> {
+        let descendants = self.page_descendants_on(db, page).await?;
+        if !self.can_reparent_all(db, actor, &descendants).await? {
+            return Err(DomainError::Forbidden);
+        }
         Ok(())
     }
 
@@ -127,6 +143,11 @@ impl Repository {
         let (moved, activity) = self
             .move_entity_on(&mut tx, actor, key, book, normalized_chapter(&target))
             .await?;
+        if activity.is_none() {
+            // Moving within the current container can leave the root unchanged.
+            // There is still a subtree authorization check before attaching it.
+            self.require_subtree_reparent_on(&mut tx, actor, page).await?;
+        }
         self.reparent_page_on(&mut tx, page, Some(parent)).await?;
         self.commit_with_activities(tx, activity.iter()).await?;
         Ok(moved)

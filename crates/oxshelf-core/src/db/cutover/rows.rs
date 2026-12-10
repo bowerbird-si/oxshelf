@@ -22,7 +22,7 @@ enum Type {
 
 #[derive(Clone)]
 pub(super) struct Column {
-    name: String,
+    pub(super) name: String,
     ty: Type,
     identity: bool,
 }

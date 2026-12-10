@@ -143,8 +143,6 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_extensions" (
     parent_page_id BIGINT,
     workflow_status VARCHAR(24) COLLATE "C" CHECK (workflow_status IN ('verified','in_review','outdated','draft')),
     frontmatter JSONB,
-    status_updated_at TIMESTAMPTZ,
-    status_updated_by BIGINT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT "__PREFIX__oxshelf_page_ext_page_fk" FOREIGN KEY (page_id)
         REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE,
@@ -184,3 +182,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_wikilinks" (
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_source_idx" ON "__PREFIX__oxshelf_wikilinks" (from_page_id);
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_target_idx" ON "__PREFIX__oxshelf_wikilinks" (resolved_entity_id, resolved_entity_type);
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wikilink_state_idx" ON "__PREFIX__oxshelf_wikilinks" (state);
+
+-- batch
+ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN status_updated_at TIMESTAMPTZ;
+ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN status_updated_by BIGINT;

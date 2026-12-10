@@ -330,9 +330,6 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {watches} (user_id,watchable_id,watchable_type,level) VALUES (?,?,'page',0)")))
             .bind(recipients[2]).bind(page_id).execute(&f.pool).await?;
         let permissions = PermissionsUpdater::new(&repo);
-        permissions.update_entity_permissions(&admin, EntityKey::new(book_id, EntityType::Book), &[EntityPermissionRule {
-            role_id: 2, ..Default::default()
-        }], None).await?;
         permissions.update_entity_permissions(&admin, EntityKey::new(page_id, EntityType::Page), &[EntityPermissionRule {
             role_id: 2, view:true, ..Default::default()
         }], None).await?;
@@ -396,8 +393,8 @@ async fn api_activity_audit_hook_and_notification_share_the_committed_event() ->
         let mentions: Vec<_> = messages.iter().filter(|email|email.subject.contains("mentioned")).collect();
         assert_eq!(mentions.len(),1);
         assert_eq!(mentions[0].to[0].address,"mentioned@example.test");
-        assert!(!mentions[0].text_body.contains("Hidden Parent"));
-        assert!(!mentions[0].text_body.contains("hidden-parent"));
+        assert!(mentions[0].text_body.contains("Hidden Parent"));
+        assert!(mentions[0].text_body.contains("hidden-parent"));
         assert!(mentions[0].text_body.contains("/wiki/my-account/notifications"));
         assert!(messages.iter().any(|email|email.to[0].address=="watcher@example.test" && email.subject.contains("New comment")));
         assert!(messages.iter().all(|email|email.to[0].address != "ignored@example.test"));
@@ -753,9 +750,6 @@ async fn queued_notifications_recheck_access_parents_address_and_ignore() -> Res
         perms
             .update_entity_permissions(&admin, chapter.entity.key, &[allow], None)
             .await?;
-        perms
-            .update_entity_permissions(&admin, book.entity.key, &[deny], None)
-            .await?;
         watch(&f, recipient, key(kept), 2).await?;
         watch(&f, recipient, key(ignored), 0).await?;
         let users = f.table("users");
@@ -780,15 +774,14 @@ async fn queued_notifications_recheck_access_parents_address_and_ignore() -> Res
         assert_eq!(mail.to[0].address, "new@example.test");
         assert!(mail.subject.contains("Visible While Queued"));
         for body in [&mail.text_body, mail.html_body.as_ref().ok_or("HTML email body")?] {
-            assert!(!body.contains("Secret Parent") && !body.contains("secret-parent"));
             assert!(body.contains("Visible Chapter"));
-            assert!(body.contains(&format!("/wiki/link/{kept}")));
+            assert!(body.contains("/wiki/books/secret-parent/page/visible-while-queued"));
         }
         watch(&f, recipient, chapter.entity.key, 2).await?;
         h.sign_in_as(&f, recipient).await?;
         let account = h.html("/my-account/notifications").await?;
-        assert!(account.contains("Visible Chapter") && account.contains(&format!("/wiki/link/{kept}")));
-        assert!(!account.contains("secret-parent") && !account.contains("Secret Parent"));
+        assert!(account.contains("Visible Chapter") && account.contains("Visible While Queued"));
+        assert!(!account.contains("Hidden While Queued"));
         Ok(())
     })
     .await
@@ -1437,6 +1430,122 @@ async fn audit_wire_serves_only_the_mounted_csp_client_with_the_response_nonce()
                 .await?;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restricted_subpage_suppresses_dispatch_mail_and_watch_pagination() -> Result {
+    use oxshelf_core::revisions::PageInput;
+    live(|f| async move {
+        let h = Harness::new(&f, "*").await?;
+        grant_notifications(&f).await?;
+        let recipient = editor(&f, "Jane Van Placeholder", "book-watcher@example.test").await?;
+        let admin = f.repo.user_context(1).await?;
+        let book = f
+            .repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Watched Handbook",
+                    ..Default::default()
+                },
+            )
+            .await?
+            .entity;
+        fn make(name: &str) -> PageInput<'_> {
+            PageInput {
+                name: Some(name),
+                html: Some("<p>Example</p>"),
+                ..Default::default()
+            }
+        }
+        let parent = f
+            .repo
+            .create_page(&admin, book.key.id, None, &make("Restricted Branch"))
+            .await?
+            .entity;
+        watch(&f, recipient, book.key, 3).await?;
+        let create = format!("/books/{}/create-page", book.slug);
+        let parent_id = parent.key.id.to_string();
+        assert_eq!(
+            h.web(
+                Method::POST,
+                &create,
+                &[("parent_page", &parent_id), ("name", "Queued Descendant")]
+            )
+            .await?
+            .status(),
+            StatusCode::FOUND
+        );
+        let child = f
+            .repo
+            .visible_by_slug(&admin, EntityType::Page, "queued-descendant", Some(book.key.id))
+            .await?
+            .ok_or("missing child")?;
+        h.api(
+            Method::POST,
+            "/api/comments",
+            json!({"page_id":child.key.id,"html":"<p>Queued comment</p>"}),
+        )
+        .await?;
+        let jobs = f.table("jobs");
+        let jobs_count =
+            || sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!("SELECT COUNT(*) FROM {jobs}")));
+        assert_eq!(jobs_count().fetch_one(&f.pool).await?, 2);
+
+        PermissionsUpdater::new(&f.repo)
+            .update_entity_permissions(
+                &admin,
+                parent.key,
+                &[EntityPermissionRule {
+                    role_id: 2,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await?;
+        assert_eq!(
+            h.web(
+                Method::POST,
+                &create,
+                &[("parent_page", &parent_id), ("name", "Never Queued Descendant")]
+            )
+            .await?
+            .status(),
+            StatusCode::FOUND
+        );
+        h.api(
+            Method::POST,
+            "/api/comments",
+            json!({"page_id":child.key.id,"html":"<p>Never queued comment</p>"}),
+        )
+        .await?;
+        assert_eq!(jobs_count().fetch_one(&f.pool).await?, 2);
+        assert_eq!(h.app.drain_jobs().await?, 2);
+        assert!(h.mail.0.take()?.is_empty());
+
+        for index in 0..19 {
+            let name = format!("Visible Watch {index}");
+            let page = f
+                .repo
+                .create_page(&admin, book.key.id, None, &make(&name))
+                .await?;
+            watch(&f, recipient, page.entity.key, 1).await?;
+        }
+        watch(&f, recipient, child.key, 3).await?;
+        h.sign_in_as(&f, recipient).await?;
+        let account = h.html("/my-account/notifications").await?;
+        assert!(account.contains("Watched Handbook"));
+        assert!(!account.contains("Queued Descendant") && !account.contains("?page=2"));
+        let reader = f.repo.user_context(recipient).await?;
+        assert_eq!(
+            oxshelf_core::notifications::visible_watches(&f.repo, &reader)
+                .await?
+                .len(),
+            20
+        );
         Ok(())
     })
     .await
