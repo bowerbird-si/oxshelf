@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const MAX_SELECTED: usize = 200;
+const MAX_SELECTED: usize = 1000;
 const MAX_COLLAPSED: usize = 64;
-const DEFAULT_LIBRARY_PAGE_SIZE: i64 = 50;
+const DEFAULT_LIBRARY_PAGE_SIZE: i64 = 18;
 
 async fn content_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
     let has_actor = cx
@@ -283,13 +283,28 @@ impl Library {
         let visible_ids: Vec<u64> = page_slice.iter().map(|b| b.id).collect();
         let all_selected =
             !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selected_books.contains(id));
-        if all_selected {
+        let capped_and_partially_selected = self.selected_books.len() >= MAX_SELECTED
+            && visible_ids.iter().any(|id| self.selected_books.contains(id));
+        if all_selected || capped_and_partially_selected {
             self.selected_books.retain(|id| !visible_ids.contains(id));
         } else {
+            let mut hit_cap = false;
             for id in visible_ids {
-                if !self.selected_books.contains(&id) && self.selected_books.len() < MAX_SELECTED {
-                    self.selected_books.push(id);
+                if self.selected_books.contains(&id) {
+                    continue;
                 }
+                if self.selected_books.len() < MAX_SELECTED {
+                    self.selected_books.push(id);
+                } else {
+                    hit_cap = true;
+                }
+            }
+            if hit_cap {
+                cx.dispatch("toast").with(json!({
+                    "title": format!("Selection limited to {MAX_SELECTED} books"),
+                    "description": "Clear existing selections on other pages to select more.",
+                    "category": "warning",
+                }));
             }
         }
         Ok(())
@@ -623,25 +638,33 @@ impl Library {
             .await
             .map_err(|err| framework_error(err.into()))?;
 
-        let mut shelf_members: HashMap<u64, Vec<u64>> = HashMap::new();
+        let shelf_ids: Vec<u64> = shelf_rows.iter().map(|s| s.entity.key.id).collect();
+        let shelf_members = repo
+            .visible_shelf_book_links(actor, &shelf_ids)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
         let mut book_primary_shelf: HashMap<u64, (u64, String)> = HashMap::new();
         for s in &shelf_rows {
             let sid = s.entity.key.id;
-            let books = repo
-                .shelf_books_meta(actor, sid)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
-            let ids: Vec<u64> = books.iter().map(|b| b.entity.key.id).collect();
-            for &bid in &ids {
-                book_primary_shelf
-                    .entry(bid)
-                    .or_insert_with(|| (sid, s.entity.name.clone()));
+            if let Some(ids) = shelf_members.get(&sid) {
+                for &bid in ids {
+                    book_primary_shelf
+                        .entry(bid)
+                        .or_insert_with(|| (sid, s.entity.name.clone()));
+                }
             }
-            shelf_members.insert(sid, ids);
         }
 
-        let tags_store = TagRepo::new(repo);
-        let mut book_page_counts: HashMap<u64, usize> = HashMap::new();
+        let book_ids: Vec<u64> = book_rows.iter().map(|b| b.entity.key.id).collect();
+        let book_page_counts = repo
+            .visible_book_published_page_counts(actor, &book_ids)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let mut tags_by_book = TagRepo::new(repo)
+            .for_entities(actor, EntityType::Book, &book_ids)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+
         let mut books = Vec::with_capacity(book_rows.len());
         let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut owner_map: BTreeMap<u32, (String, usize)> = BTreeMap::new();
@@ -649,21 +672,10 @@ impl Library {
 
         for b in &book_rows {
             let bid = b.entity.key.id;
-            let tree = repo
-                .visible_book_tree_meta(actor, bid)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
-            let page_count = tree
-                .iter()
-                .filter(|n| n.entity.key.kind == EntityType::Page && !n.draft)
-                .count();
+            let page_count = book_page_counts.get(&bid).copied().unwrap_or(0);
             total_pages += page_count;
-            book_page_counts.insert(bid, page_count);
 
-            let entity_tags = tags_store
-                .for_entity(actor, b.entity.key)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
+            let entity_tags = tags_by_book.remove(&bid).unwrap_or_default();
             let mut tag_labels = Vec::new();
             for t in entity_tags {
                 let label = if t.value.is_empty() {

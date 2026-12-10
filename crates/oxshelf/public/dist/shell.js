@@ -16,7 +16,8 @@
   let lastPaletteTrigger = null;
   let scrollCleanup = null;
   let libraryCursorIndex = -1;
-  let pendingNavigateHref = null;
+  let activeNavigateSeq = 0;
+  let pendingNavigate = null;
 
   const COPY_BOUND = Symbol.for('oxshelf.codeCopy.bound');
   const FOCUS_BOUND = Symbol.for('oxshelf.dialogFocus.bound');
@@ -37,25 +38,51 @@
     return headers['X-Livewire-Navigate'] === '1' || headers['x-livewire-navigate'] === '1';
   }
 
+  function resolveHref(input) {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+    if (!raw) return '';
+    try {
+      return new URL(raw, window.location.href).href;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function withoutHash(href) {
+    const idx = href.indexOf('#');
+    return idx === -1 ? href : href.slice(0, idx);
+  }
+
   window.fetch = async function oxShelfPolicyFetch(input, init) {
+    const navFetch = isNavigateFetch(input, init);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+    let boundNav = null;
+    if (navFetch) {
+      const reqHref = resolveHref(input);
+      if (
+        pendingNavigate &&
+        (!reqHref ||
+          pendingNavigate.href === reqHref ||
+          withoutHash(pendingNavigate.href) === withoutHash(reqHref))
+      ) {
+        boundNav = pendingNavigate;
+        pendingNavigate = null;
+      }
+    }
     const response = await origFetch(input, init);
-    if (!isNavigateFetch(input, init)) {
+    if (!navFetch) {
       return response;
     }
     const currentPolicy = shellMeta('ox-shell-policy');
     const destPolicy = response.headers.get('X-OxShelf-Shell-Policy') || '';
     if (!currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
-      const candidate =
-        response.url ||
-        (typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url) ||
-        pendingNavigateHref ||
-        window.location.href;
-      if (pendingNavigateHref) {
-        const requestedHref = pendingNavigateHref;
-        pendingNavigateHref = null;
+      const superseded =
+        Boolean(signal?.aborted) || !boundNav || boundNav.seq !== activeNavigateSeq;
+      if (!superseded) {
+        const candidate = response.url || boundNav.href || window.location.href;
         try {
           const parsed = new URL(candidate, window.location.href);
-          const requested = new URL(requestedHref, window.location.href);
+          const requested = new URL(boundNav.href, window.location.href);
           if (
             !parsed.hash &&
             requested.hash &&
@@ -537,14 +564,15 @@
 
   document.addEventListener('livewire:navigate', (event) => {
     saveSidebarUi();
+    activeNavigateSeq += 1;
     if (!event.detail?.cached && event.detail?.url?.href) {
-      pendingNavigateHref = event.detail.url.href;
+      pendingNavigate = { seq: activeNavigateSeq, href: event.detail.url.href };
     } else {
-      pendingNavigateHref = null;
+      pendingNavigate = null;
     }
   });
   document.addEventListener('livewire:navigated', () => {
-    pendingNavigateHref = null;
+    pendingNavigate = null;
     bootPage();
   });
   if (document.readyState === 'loading') {

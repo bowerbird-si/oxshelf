@@ -529,11 +529,15 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         h.sign_in_as(&f, reader.id).await?;
         let (resp, books_html) = h.get_html("/books").await?;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get("x-oxshelf-shell-policy")
-                .and_then(|v| v.to_str().ok()),
-            Some("v2-strict")
+        let strict_policy = resp
+            .headers()
+            .get("x-oxshelf-shell-policy")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing x-oxshelf-shell-policy")?
+            .to_owned();
+        assert!(
+            strict_policy.starts_with("v2-strict-"),
+            "unexpected strict policy tag: {strict_policy}"
         );
         let csp = resp
             .headers()
@@ -542,7 +546,7 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             .ok_or("missing CSP")?;
         assert!(csp.contains("'strict-dynamic'") && !csp.contains("unsafe-eval"));
         assert!(!books_html.contains("class=\"dark\""));
-        assert!(books_html.contains("/wiki/dist/v2.css?policy=v2-strict"));
+        assert!(books_html.contains(&format!("/wiki/dist/v2.css?policy={strict_policy}")));
         assert!(books_html.contains("/wiki/dist/shell.js"));
         assert!(!books_html.contains("Ask the Wiki"), "must omit Ask the Wiki");
         assert!(!books_html.contains("Git sync"), "must omit Git sync");
@@ -824,9 +828,31 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             assert!(body.contains("/wiki/dist/v2.css"), "route {route} missing v2.css");
             assert!(!body.contains("Ask the Wiki"), "route {route} leaked Ask the Wiki");
         }
+        Ok(())
+    })
+    .await
+}
 
-        // 6. Verify ALLOW_CONTENT_SCRIPTS=true disables wire:navigate (forcing full document loads)
-        //    and emits X-OxShelf-Shell-Policy: v2-full + versioned v2.css?policy=v2-full.
+#[tokio::test]
+async fn wave1a_policy_permissions_and_url_security() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let admin = f.repo.user_context(1).await?;
+        let repo = f.repo.clone();
+        let perms = PermissionsUpdater::new(&repo);
+
+        let (base_resp, _) = h.get_html("/books").await?;
+        assert_eq!(base_resp.status(), StatusCode::OK);
+        let strict_policy = base_resp
+            .headers()
+            .get("x-oxshelf-shell-policy")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing x-oxshelf-shell-policy")?
+            .to_owned();
+        assert!(strict_policy.starts_with("v2-strict-"));
+
+        // 1. Verify ALLOW_CONTENT_SCRIPTS=true disables wire:navigate (forcing full document loads)
+        //    and emits X-OxShelf-Shell-Policy: v2-full-<hash> + versioned v2.css?policy=...
         let relaxed = Harness::new_with_extra(
             &f,
             "https://example.test/wiki",
@@ -835,19 +861,162 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         .await?;
         let (rel_resp, relaxed_html) = relaxed.get_html("/books").await?;
         assert_eq!(rel_resp.status(), StatusCode::OK);
-        assert_eq!(
-            rel_resp
-                .headers()
-                .get("x-oxshelf-shell-policy")
-                .and_then(|v| v.to_str().ok()),
-            Some("v2-full")
+        let relaxed_policy = rel_resp
+            .headers()
+            .get("x-oxshelf-shell-policy")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing relaxed policy header")?;
+        assert!(
+            relaxed_policy.starts_with("v2-full-"),
+            "unexpected relaxed policy tag: {relaxed_policy}"
         );
         assert!(
             !relaxed_html.contains("wire:navigate"),
             "ALLOW_CONTENT_SCRIPTS=true must force full document navigation without wire:navigate"
         );
-        assert!(relaxed_html.contains("content=\"v2-full\""));
-        assert!(relaxed_html.contains("/wiki/dist/v2.css?policy=v2-full"));
+        assert!(relaxed_html.contains(&format!("content=\"{relaxed_policy}\"")));
+        assert!(relaxed_html.contains(&format!("/wiki/dist/v2.css?policy={relaxed_policy}")));
+
+        // 2. Tightening other CSP directives (e.g. ALLOWED_IMAGE_SOURCES) while keeping strict scripts
+        //    MUST produce a distinct v2-strict policy fingerprint so open tabs reload instead of swapping!
+        let tighter =
+            Harness::new_with_extra(&f, "https://example.test/wiki", &[("ALLOWED_IMAGE_SOURCES", "")])
+                .await?;
+        let (tight_resp, tight_html) = tighter.get_html("/books").await?;
+        assert_eq!(tight_resp.status(), StatusCode::OK);
+        let tight_policy = tight_resp
+            .headers()
+            .get("x-oxshelf-shell-policy")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing tight policy header")?;
+        assert!(tight_policy.starts_with("v2-strict-"));
+        assert_ne!(
+            tight_policy, strict_policy,
+            "tightening ALLOWED_IMAGE_SOURCES must change the v2-strict policy marker"
+        );
+        assert!(tight_html.contains(&format!("/wiki/dist/v2.css?policy={tight_policy}")));
+
+        // 3. Already-open ox-page-menu MUST return 404 after parent-book access is revoked,
+        //    even when the viewer retains a direct page grant and RevisionViewAll!
+        let rev_reader_role = repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "Revision Reader",
+                    permissions: &[
+                        Permission::BookViewAll,
+                        Permission::PageViewAll,
+                        Permission::RevisionViewAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let rev_reader = repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Revision Reader User",
+                    email: "rev-reader@example.test",
+                    password: Some("password123456"),
+                    role_ids: &[rev_reader_role.id],
+                },
+            )
+            .await?;
+        let rev_book = repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "Revocable Book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let rev_page = repo
+            .create_page(
+                &admin,
+                rev_book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("Revocable Page"),
+                    html: Some("<p>Initial content</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        h.sign_in_as(&f, rev_reader.id).await?;
+        let rev_page_path = format!("/books/{}/page/{}", rev_book.entity.slug, rev_page.entity.slug);
+        let (rp_resp, rp_html) = h.get_html(&rev_page_path).await?;
+        assert_eq!(rp_resp.status(), StatusCode::OK);
+        assert!(rp_html.contains("id=\"pm-4\""));
+        let open_menu_snap = snapshot_for(&rp_html, "ox-page-menu")?;
+
+        // Revoke view on rev_book while explicitly granting direct view on rev_page.
+        perms
+            .update_entity_permissions(
+                &admin,
+                rev_book.entity.key,
+                &[
+                    EntityPermissionRule {
+                        role_id: 1,
+                        view: true,
+                        create: true,
+                        update: true,
+                        delete: true,
+                    },
+                    EntityPermissionRule {
+                        role_id: 0,
+                        view: false,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                ],
+                None,
+            )
+            .await?;
+        perms
+            .update_entity_permissions(
+                &admin,
+                rev_page.entity.key,
+                &[
+                    EntityPermissionRule {
+                        role_id: 1,
+                        view: true,
+                        create: true,
+                        update: true,
+                        delete: true,
+                    },
+                    EntityPermissionRule {
+                        role_id: rev_reader_role.id,
+                        view: true,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                    EntityPermissionRule {
+                        role_id: 0,
+                        view: false,
+                        create: false,
+                        update: false,
+                        delete: false,
+                    },
+                ],
+                None,
+            )
+            .await?;
+        let (revoked_st, revoked_body) = h
+            .wire_update(json!([{
+                "snapshot": open_menu_snap,
+                "updates": {},
+                "calls": []
+            }]))
+            .await?;
+        assert_eq!(
+            revoked_st,
+            StatusCode::NOT_FOUND,
+            "open ox-page-menu leaked metadata after parent-book revocation: {revoked_body}"
+        );
 
         // Legacy routes emit X-OxShelf-Shell-Policy: legacy.
         h.sign_in_as(&f, 1).await?;
@@ -991,7 +1160,7 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             .await?;
         }
 
-        // Full authorized count (205) and pagination (default 50/page -> 5 pages) must both work!
+        // Full authorized count (205) and default BookStack page size (18/page -> 12 pages) must work!
         let (resp, books_html) = h.get_html("/books").await?;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
@@ -999,8 +1168,8 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             "Library summary must count all 205 authorized books"
         );
         assert!(
-            books_html.contains("Page 1 of 5") && books_html.contains("id=\"lib-book-pager\""),
-            "Library must render books pagination controls"
+            books_html.contains("Page 1 of 12") && books_html.contains("id=\"lib-book-pager\""),
+            "Library must preserve default 18/page pagination controls"
         );
 
         // Exact-title filter must find the oldest (205th by updated_at) book!
@@ -1021,21 +1190,61 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             "Library filter missed book past offset 200: {search_html}"
         );
 
-        // Paginating to page 5 renders the final 5 books (using name sort default).
-        let (st, page5_res) = h
+        // Paginating to page 12 renders the final books (using name sort default).
+        let (st, page12_res) = h
             .wire_update(json!([{
                 "snapshot": lib_snap,
                 "updates": {},
-                "calls": [{"method": "go_to_page", "params": [5]}]
+                "calls": [{"method": "go_to_page", "params": [12]}]
             }]))
             .await?;
         assert_eq!(st, StatusCode::OK);
-        let page5_html = page5_res["components"][0]["effects"]["html"]
+        let page12_html = page12_res["components"][0]["effects"]["html"]
             .as_str()
             .unwrap_or_default();
         assert!(
-            page5_html.contains("Page 5 of 5") && page5_html.contains("Catalog Book 204"),
-            "Library page 5 missing expected books"
+            page12_html.contains("Page 12 of 12") && page12_html.contains("Catalog Book 204"),
+            "Library page 12 missing expected books"
+        );
+
+        // On a 205-book single page (>200), Select All must select ALL 205 books and toggle back to 0!
+        SettingsRepo::new(&repo)
+            .set("lists-page-count-books", &json!(205))
+            .await?;
+        let (_, big_page_html) = h.get_html("/books").await?;
+        let big_snap = snapshot_for(&big_page_html, "ox-library")?;
+        let (st, sel_all_res) = h
+            .wire_update(json!([{
+                "snapshot": big_snap,
+                "updates": {},
+                "calls": [{"method": "toggle_select_all", "params": []}]
+            }]))
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        let sel_all_html = sel_all_res["components"][0]["effects"]["html"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            sel_all_html.contains("205 selected"),
+            "Select all on 205-book page must select all 205 books, got: {sel_all_html}"
+        );
+        let sel_snap_2 = sel_all_res["components"][0]["snapshot"]
+            .as_str()
+            .ok_or("missing sel_snap_2")?;
+        let (st, clear_all_res) = h
+            .wire_update(json!([{
+                "snapshot": sel_snap_2,
+                "updates": {},
+                "calls": [{"method": "toggle_select_all", "params": []}]
+            }]))
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        let clear_all_html = clear_all_res["components"][0]["effects"]["html"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            clear_all_html.contains("0 selected"),
+            "Second Select all click on 205-book page must clear all selections"
         );
 
         // Recently Updated pagination: configure page size 2 and create 3 published pages.
@@ -1248,8 +1457,11 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
 
         h.sign_in_as(&f, reader.id).await?;
         let flip_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delay_recent_mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flip_for_routes = flip_policy.clone();
         let flip_for_layer = flip_policy.clone();
+        let delay_for_routes = delay_recent_mismatch.clone();
+        let delay_for_layer = delay_recent_mismatch.clone();
         let test_router = h
             .router
             .route(
@@ -1266,22 +1478,46 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                 "/__test/reset-policy",
                 axum::routing::post({
                     let flag = flip_for_routes;
+                    let delay = delay_for_routes.clone();
                     move || async move {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                        delay.store(false, std::sync::atomic::Ordering::SeqCst);
                         StatusCode::NO_CONTENT
                     }
                 }),
             )
-            .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+            .route(
+                "/__test/delay-recent-mismatch",
+                axum::routing::post({
+                    let delay = delay_for_routes;
+                    move || async move {
+                        delay.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
                 let flag = flip_for_layer.clone();
+                let delay = delay_for_layer.clone();
+                let is_recent_nav = req.uri().path().ends_with("/pages/recently-updated")
+                    && req.headers().contains_key("x-livewire-navigate");
                 async move {
+                    if is_recent_nav && delay.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let mut res = next.run(req).await;
+                        res.headers_mut().insert(
+                            "x-oxshelf-shell-policy",
+                            axum::http::HeaderValue::from_static("v2-full-delayed"),
+                        );
+                        return res;
+                    }
                     let mut res = next.run(req).await;
                     if flag.load(std::sync::atomic::Ordering::SeqCst)
                         && res.headers().contains_key("x-oxshelf-shell-policy")
                     {
                         res.headers_mut().insert(
                             "x-oxshelf-shell-policy",
-                            axum::http::HeaderValue::from_static("v2-full"),
+                            axum::http::HeaderValue::from_static("v2-full-flipped"),
                         );
                     }
                     res

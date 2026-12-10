@@ -51,9 +51,10 @@ impl PageMenu {
         }
         let repo = &host.app.repo;
         let page = repo
-            .visible_page(actor, self.page_id)
+            .resolve_link(actor, self.page_id)
             .await
             .map_err(|err| framework_error(err.into()))?
+            .map(|link| link.page)
             .filter(|p| !p.draft)
             .ok_or_else(|| laravel::abort(404))?;
         let favs = Favourites::new(repo);
@@ -80,9 +81,10 @@ impl PageMenu {
         }
         let repo = &host.app.repo;
         let page = repo
-            .visible_page(actor, self.page_id)
+            .resolve_link(actor, self.page_id)
             .await
             .map_err(|err| framework_error(err.into()))?
+            .map(|link| link.page)
             .filter(|p| !p.draft)
             .ok_or_else(|| laravel::abort(404))?;
         let watches = Watches::new(repo);
@@ -119,9 +121,10 @@ impl PageMenu {
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         let repo = &host.app.repo;
         let page = repo
-            .visible_page(actor, self.page_id)
+            .resolve_link(actor, self.page_id)
             .await
             .map_err(|err| framework_error(err.into()))?
+            .map(|link| link.page)
             .filter(|p| !p.draft)
             .ok_or_else(|| laravel::abort(404))?;
         let perm = PermissionApplicator::new(repo, actor);

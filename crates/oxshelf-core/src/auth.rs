@@ -20,6 +20,17 @@ use subtle::ConstantTimeEq;
 const DUMMY_HASH_BODY: &str = "N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
 const BCRYPT_COSTS: std::ops::RangeInclusive<u32> = 4..=31;
 
+/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+///
+/// ```
+/// let digest = oxshelf_core::auth::sha256_hex(b"oxshelf");
+/// assert_eq!(digest.len(), 64);
+/// assert_eq!(digest, oxshelf_core::auth::sha256_hex(b"oxshelf"));
+/// ```
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// Deterministically derives an Oxwire session-binding secret for an existing
 /// session that predates explicit `_oxwire_bind` pre-seeding, so concurrent
 /// first mounts on the same session agree on one binding value.

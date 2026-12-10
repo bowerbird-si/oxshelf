@@ -394,8 +394,36 @@ async function run() {
     'restored Cmd+K dialog focus restoration works after history.back()',
   );
 
-  // 10c. Verify CSP policy change on server forces a FULL document reload BEFORE swapping DOM!
+  // 10c. Verify overlapping navigation ignores a superseded late policy-mismatched response!
   const testOrigin = originUrl.origin;
+  const delayRes = await fetch(`${testOrigin}/__test/delay-recent-mismatch`, { method: 'POST' });
+  assert.equal(delayRes.status, 204, 'delay-recent-mismatch endpoint failed');
+  await cdp.eval(`(() => {
+    window.__oxOverlapMarker = 'kept-on-overlap';
+    const recentLink = document.querySelector('#sidebar a[href*="/pages/recently-updated"][wire\\\\:navigate]');
+    const homeLink = document.querySelector('#sidebar a[href$="/wiki/"][wire\\\\:navigate], #sidebar a[href$="/wiki"][wire\\\\:navigate]');
+    if (!recentLink || !homeLink) throw new Error('sidebar nav links not found');
+    recentLink.click();
+    setTimeout(() => homeLink.click(), 30);
+  })()`);
+  await cdp.waitFor(
+    `document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-overlap'`,
+    'second click landed on Home via SPA navigate',
+  );
+  // Wait past the 250ms delay so the superseded link-A response definitely finishes and must NOT hijack location!
+  await new Promise((r) => setTimeout(r, 380));
+  assert.equal(
+    await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && window.__oxOverlapMarker === 'kept-on-overlap'`),
+    true,
+    'superseded policy-mismatched navigation A must not hijack navigation B',
+  );
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
+  // Navigate back to Library for the single-click policy-change full-reload check.
+  await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'returned to Library for policy flip test');
+
+  // 10d. Verify CSP policy change on server forces a FULL document reload BEFORE swapping DOM!
   await cdp.eval(`(() => {
     window.__oxPolicyMarker = 'stale-strict-tab';
     sessionStorage.removeItem('oxshelf:test:swapped-before-reload');

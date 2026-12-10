@@ -2,12 +2,13 @@ use super::{like, visible_on};
 use crate::{
     DomainError, DomainResult,
     auth::UserContext,
-    models::EntityKey,
+    models::{EntityKey, EntityType},
     permissions::{Permission, PermissionApplicator},
     repository::Repository,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, MySql, QueryBuilder};
+use std::collections::HashMap;
 
 /// A name/value label on a wiki entity.
 ///
@@ -100,6 +101,49 @@ impl<'a> TagRepo<'a> {
         access.restrict_drafts_sql(&mut q);
         q.push(" ORDER BY r.`order`,r.id");
         Ok(q.build_query_as().fetch_all(&self.0.pool).await?)
+    }
+
+    /// Returns ordered labels grouped by entity ID for all supplied navigable entities
+    /// (requiring parent-book visibility for chapters and pages, and excluding drafts).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::{collaboration::TagRepo, models::EntityType};
+    /// let by_book = TagRepo::new(repo).for_entities(actor, EntityType::Book, &[1, 2]).await?;
+    /// # let _ = by_book;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn for_entities(
+        &self,
+        actor: &UserContext,
+        kind: EntityType,
+        entity_ids: &[u64],
+    ) -> DomainResult<HashMap<u64, Vec<Tag>>> {
+        let mut out: HashMap<u64, Vec<Tag>> = HashMap::new();
+        if entity_ids.is_empty() {
+            return Ok(out);
+        }
+        let table = self.0.prefix.table("tags");
+        let perms = PermissionApplicator::new(self.0, actor);
+        for chunk in entity_ids.chunks(500) {
+            let mut q = QueryBuilder::<MySql>::new(format!(
+                "SELECT r.entity_id,r.name,r.value FROM {table} r WHERE r.entity_type="
+            ));
+            q.push_bind(kind.as_str()).push(" AND r.entity_id IN (");
+            let mut sep = q.separated(",");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(")");
+            perms.restrict_navigable_entity_relation_sql(&mut q);
+            q.push(" ORDER BY r.entity_id ASC,r.`order` ASC,r.id ASC");
+            let rows: Vec<(u64, String, String)> = q.build_query_as().fetch_all(&self.0.pool).await?;
+            for (entity_id, name, value) in rows {
+                out.entry(entity_id).or_default().push(Tag { name, value });
+            }
+        }
+        Ok(out)
     }
 
     /// Lists the 50 visible tag groups from the supplied offset, plus a lookahead row.

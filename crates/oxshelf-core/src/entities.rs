@@ -2221,19 +2221,105 @@ impl Repository {
         }
         let membership = self.prefix.table("bookshelves_books");
         let entities = self.prefix.table("entities");
-        let mut query = QueryBuilder::<MySql>::new(format!(
-            "SELECT DISTINCT m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
-        ));
-        let mut sep = query.separated(",");
-        for id in shelf_ids {
-            sep.push_bind(*id);
-        }
-        sep.push_unseparated(")");
         let perms = PermissionApplicator::new(self, actor);
-        perms.restrict_shelf_sql(&mut query);
-        perms.restrict_entity_sql(&mut query);
-        let ids: Vec<u64> = query.build_query_scalar().fetch_all(&self.pool).await?;
-        Ok(ids.into_iter().collect())
+        let mut out = std::collections::BTreeSet::new();
+        for chunk in shelf_ids.chunks(500) {
+            let mut query = QueryBuilder::<MySql>::new(format!(
+                "SELECT DISTINCT m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
+            ));
+            let mut sep = query.separated(",");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(")");
+            perms.restrict_shelf_sql(&mut query);
+            perms.restrict_entity_sql(&mut query);
+            let ids: Vec<u64> = query.build_query_scalar().fetch_all(&self.pool).await?;
+            out.extend(ids);
+        }
+        Ok(out)
+    }
+
+    /// Returns ordered visible book IDs grouped by visible shelf ID for the supplied shelf IDs.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let links = repo.visible_shelf_book_links(actor, &[1, 2]).await?;
+    /// # let _ = links;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_shelf_book_links(
+        &self,
+        actor: &UserContext,
+        shelf_ids: &[u64],
+    ) -> DomainResult<std::collections::HashMap<u64, Vec<u64>>> {
+        let mut out: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        if shelf_ids.is_empty() {
+            return Ok(out);
+        }
+        let membership = self.prefix.table("bookshelves_books");
+        let entities = self.prefix.table("entities");
+        let perms = PermissionApplicator::new(self, actor);
+        for chunk in shelf_ids.chunks(500) {
+            let mut query = QueryBuilder::<MySql>::new(format!(
+                "SELECT m.bookshelf_id, m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
+            ));
+            let mut sep = query.separated(",");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(")");
+            perms.restrict_shelf_sql(&mut query);
+            perms.restrict_entity_sql(&mut query);
+            query.push(" ORDER BY m.bookshelf_id ASC, m.`order` ASC, m.book_id ASC");
+            let rows: Vec<(u64, u64)> = query.build_query_as().fetch_all(&self.pool).await?;
+            for (shelf_id, book_id) in rows {
+                out.entry(shelf_id).or_default().push(book_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Counts visible published pages for each supplied book ID in batched queries, enforcing
+    /// both page and parent-book navigation permissions.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let counts = repo.visible_book_published_page_counts(actor, &[1, 2]).await?;
+    /// # let _ = counts;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_book_published_page_counts(
+        &self,
+        actor: &UserContext,
+        book_ids: &[u64],
+    ) -> DomainResult<std::collections::HashMap<u64, usize>> {
+        let mut out: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        if book_ids.is_empty() {
+            return Ok(out);
+        }
+        let entities = self.prefix.table("entities");
+        let pages = self.prefix.table("entity_page_data");
+        let perms = PermissionApplicator::new(self, actor);
+        for chunk in book_ids.chunks(500) {
+            let mut query = QueryBuilder::<MySql>::new(format!(
+                "SELECT e.book_id, CAST(COUNT(*) AS UNSIGNED) AS cnt FROM {entities} e JOIN {pages} p ON p.page_id=e.id LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND e.book_id IN ("
+            ));
+            let mut sep = query.separated(",");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(")");
+            perms.restrict_navigation_sql(&mut query);
+            query.push(" GROUP BY e.book_id");
+            let rows: Vec<(u64, u64)> = query.build_query_as().fetch_all(&self.pool).await?;
+            for (book_id, count) in rows {
+                out.insert(book_id, usize::try_from(count).unwrap_or(usize::MAX));
+            }
+        }
+        Ok(out)
     }
 
     /// Lists the visible books in shelf order.
