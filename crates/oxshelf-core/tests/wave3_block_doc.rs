@@ -1215,6 +1215,12 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             "table geometry",
             1,
         ),
+        (
+            "single cell colspan above 64",
+            "<p>Keep me</p><table><tr><td colspan=\"65\">A</td></tr></table>",
+            "table geometry",
+            1,
+        ),
     ] {
         let conv = from_html(html);
         assert!(!conv.lossless, "{label}: {:?}", conv.warnings);
@@ -1228,6 +1234,42 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         let blocks = conv.doc.as_json()["content"].as_array().expect("doc content");
         assert_eq!(blocks.len(), expected_blocks, "{label}: {}", conv.doc.as_json());
         assert_eq!(blocks[0]["content"][0]["text"], "Keep me", "{label}");
+    }
+    let empty_row_span = from_html(
+        "<p>Keep me</p><table><tbody><tr><td>A</td><td rowspan=\"2\">B</td></tr><tr></tr><tr><td colspan=\"2\">C</td></tr></tbody></table>",
+    );
+    assert!(!empty_row_span.lossless, "{:?}", empty_row_span.warnings);
+    assert_eq!(
+        empty_row_span.doc.as_json()["content"].as_array().map(Vec::len),
+        Some(2),
+        "{}",
+        empty_row_span.doc.as_json()
+    );
+    let empty_row_plain = render_plain_text(&empty_row_span.doc);
+    for expected in ["Keep me", "A", "B", "C"] {
+        assert!(empty_row_plain.contains(expected), "{empty_row_plain}");
+    }
+    let clamped_65 = from_html(
+        "<p>Keep me</p><table><tr><td rowspan=\"65\">A</td><td>B</td></tr><tr><td>C</td></tr></table>",
+    );
+    assert!(!clamped_65.lossless, "{:?}", clamped_65.warnings);
+    assert!(
+        clamped_65
+            .warnings
+            .iter()
+            .any(|w| w.message().contains("table geometry")),
+        "{:?}",
+        clamped_65.warnings
+    );
+    assert_eq!(
+        clamped_65.doc.as_json()["content"][1]["content"][0]["content"][0]["attrs"]["rowspan"],
+        2,
+        "{}",
+        clamped_65.doc.as_json()
+    );
+    let clamped_65_plain = render_plain_text(&clamped_65.doc);
+    for expected in ["Keep me", "A", "B", "C"] {
+        assert!(clamped_65_plain.contains(expected), "{clamped_65_plain}");
     }
 
     // A literal `[` immediately before a Wikilink must preserve the graph

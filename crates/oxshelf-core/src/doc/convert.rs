@@ -77,6 +77,18 @@ struct Emitted {
     depth: usize,
 }
 
+struct ParsedCell {
+    kind: &'static str,
+    children: Vec<Emitted>,
+    colspan: Option<usize>,
+    rowspan: Option<usize>,
+}
+
+struct ParsedRow {
+    cells: Option<Vec<ParsedCell>>,
+    group_id: usize,
+}
+
 struct Mark {
     kind: &'static str,
     value: Value,
@@ -1250,28 +1262,40 @@ impl Converter<'_> {
                 "table" => {
                     self.attrs(n, &["id"], |_| false);
                     self.id(n, &mut attrs)?;
-                    let mut rows = Vec::new();
+                    let mut raw_rows = Vec::new();
+                    let mut next_group = 0usize;
+                    let mut direct_group: Option<usize> = None;
                     for &child in self.arena.children(n) {
                         if self.arena.is_ascii_empty(child) {
                             continue;
                         }
                         if self.name(child, "tr") {
-                            if let Some(row) = self.row(child)? {
-                                rows.push(row);
-                            }
+                            let group_id = *direct_group.get_or_insert_with(|| {
+                                let id = next_group;
+                                next_group += 1;
+                                id
+                            });
+                            raw_rows.push(ParsedRow {
+                                cells: self.row_cells(child)?,
+                                group_id,
+                            });
                         } else if self.name(child, "tbody")
                             || self.name(child, "thead")
                             || self.name(child, "tfoot")
                         {
+                            direct_group = None;
+                            let group_id = next_group;
+                            next_group += 1;
                             self.attrs(child, &[], |_| false);
                             for &row in self.arena.children(child) {
                                 if self.arena.is_ascii_empty(row) {
                                     continue;
                                 }
                                 if self.name(row, "tr") {
-                                    if let Some(row) = self.row(row)? {
-                                        rows.push(row);
-                                    }
+                                    raw_rows.push(ParsedRow {
+                                        cells: self.row_cells(row)?,
+                                        group_id,
+                                    });
                                 } else {
                                     self.warn("Unsupported child in HTML table group");
                                 }
@@ -1280,13 +1304,9 @@ impl Converter<'_> {
                             self.warn("Unsupported child in HTML table");
                         }
                     }
-                    if rows.is_empty() {
-                        self.warn("Empty HTML table cannot be represented");
+                    let Some(rows) = self.build_table_rows(raw_rows)? else {
                         return Ok(vec![]);
-                    }
-                    if !self.sanitize_table_rows(&mut rows) {
-                        return Ok(vec![]);
-                    }
+                    };
                     ("table", rows)
                 }
                 "div" if self.arena.has_attr(n, "drawio-diagram") || self.class(n, "ox-drawing") => {
@@ -1347,68 +1367,19 @@ impl Converter<'_> {
         Ok(vec![self.node(kind, attrs, children)?])
     }
 
-    fn sanitize_table_rows(&mut self, rows: &mut [Emitted]) -> bool {
-        if rows.len() > MAX_TABLE_ROWS {
-            self.warn("Unsupported HTML table geometry cannot be represented");
-            return false;
-        }
-        let row_count = rows.len();
-        let mut occupied = [0usize; MAX_TABLE_COLS];
-        for (row_idx, row) in rows.iter_mut().enumerate() {
-            let Some(cells) = row.value.get_mut("content").and_then(Value::as_array_mut) else {
-                self.warn("Unsupported HTML table geometry cannot be represented");
-                return false;
-            };
-            let mut col = 0usize;
-            for cell in cells.iter_mut() {
-                while occupied.get(col).is_some_and(|&until| until > row_idx) {
-                    col += 1;
-                }
-                let width = cell
-                    .get("attrs")
-                    .and_then(|a| a.get("colspan"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1) as usize;
-                let raw_height = cell
-                    .get("attrs")
-                    .and_then(|a| a.get("rowspan"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1) as usize;
-                let max_height = row_count - row_idx;
-                let height = if raw_height > max_height {
-                    self.warn("Unsupported HTML table geometry cannot be represented");
-                    if let Some(attrs) = cell.get_mut("attrs").and_then(Value::as_object_mut) {
-                        if max_height <= 1 {
-                            attrs.remove("rowspan");
-                        } else {
-                            attrs.insert("rowspan".into(), json!(max_height));
-                        }
-                        if attrs.is_empty()
-                            && let Some(obj) = cell.as_object_mut()
-                        {
-                            obj.remove("attrs");
-                        }
-                    }
-                    max_height
-                } else {
-                    raw_height
-                };
-                let Some(span) = occupied.get_mut(col..col + width) else {
-                    self.warn("Unsupported HTML table geometry cannot be represented");
-                    return false;
-                };
-                if span.iter().any(|&until| until > row_idx) {
-                    self.warn("Unsupported HTML table geometry cannot be represented");
-                    return false;
-                }
-                span.fill(row_idx + height);
-                col += width;
+    fn table_span(&mut self, n: NodeId, key: &str) -> Option<usize> {
+        let raw = self.arena.attr(n, key)?;
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            let trimmed = raw.trim_start_matches('0');
+            if !trimmed.is_empty() {
+                return Some(trimmed.parse::<usize>().unwrap_or(usize::MAX));
             }
         }
-        true
+        self.warn(format!("Unsupported value for HTML {key}"));
+        None
     }
 
-    fn row(&mut self, row: NodeId) -> Bounded<Option<Emitted>> {
+    fn row_cells(&mut self, row: NodeId) -> Bounded<Option<Vec<ParsedCell>>> {
         self.attrs(row, &[], |_| false);
         let mut cells = Vec::new();
         for &cell in self.arena.children(row) {
@@ -1424,19 +1395,124 @@ impl Converter<'_> {
                 continue;
             };
             self.attrs(cell, &["colspan", "rowspan"], |_| false);
-            let mut attrs = Attrs::new();
-            for key in ["colspan", "rowspan"] {
-                self.integer(cell, &mut attrs, key, 64)?;
-            }
+            let colspan = self.table_span(cell, "colspan");
+            let rowspan = self.table_span(cell, "rowspan");
             let children = self.blocks(self.arena.children(cell))?;
             let children = self.nonempty(children)?;
-            cells.push(self.node(kind, attrs, children)?);
+            cells.push(ParsedCell {
+                kind,
+                children,
+                colspan,
+                rowspan,
+            });
         }
         if cells.is_empty() {
             self.warn("Empty HTML table row cannot be represented");
             return Ok(None);
         }
-        Ok(Some(self.node("tableRow", Attrs::new(), cells)?))
+        Ok(Some(cells))
+    }
+
+    fn build_table_rows(&mut self, raw_rows: Vec<ParsedRow>) -> Bounded<Option<Vec<Emitted>>> {
+        let total_orig = raw_rows.len();
+        let mut prefix_kept = Vec::with_capacity(total_orig + 1);
+        prefix_kept.push(0usize);
+        for row in &raw_rows {
+            let next = prefix_kept.last().copied().unwrap_or(0) + usize::from(row.cells.is_some());
+            prefix_kept.push(next);
+        }
+        let kept_count = prefix_kept[total_orig];
+        if kept_count == 0 {
+            self.warn("Empty HTML table cannot be represented");
+            return Ok(None);
+        }
+        if kept_count > MAX_TABLE_ROWS {
+            self.warn("Unsupported HTML table geometry cannot be represented");
+            return Ok(None);
+        }
+        let mut group_end = vec![total_orig; total_orig];
+        let mut i = 0;
+        while i < total_orig {
+            let group = raw_rows[i].group_id;
+            let mut end = i + 1;
+            while end < total_orig && raw_rows[end].group_id == group {
+                end += 1;
+            }
+            for slot in &mut group_end[i..end] {
+                *slot = end;
+            }
+            i = end;
+        }
+
+        let mut occupied = [0usize; MAX_TABLE_COLS];
+        let mut compacted_rows: Vec<Vec<ParsedCell>> = Vec::with_capacity(kept_count);
+        for (orig_r, row) in raw_rows.into_iter().enumerate() {
+            let Some(cells) = row.cells else {
+                continue;
+            };
+            let kept_r = prefix_kept[orig_r];
+            let mut col = 0usize;
+            let mut row_plan = Vec::with_capacity(cells.len());
+            for mut cell in cells {
+                while occupied.get(col).is_some_and(|&until| until > kept_r) {
+                    col += 1;
+                }
+                let width = cell.colspan.unwrap_or(1);
+                if width > MAX_TABLE_COLS {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    return Ok(None);
+                }
+                let raw_height = cell.rowspan.unwrap_or(1);
+                let g_end = group_end[orig_r];
+                let clamped_orig_end = orig_r.saturating_add(raw_height).min(g_end);
+                if orig_r.saturating_add(raw_height) > g_end {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                }
+                let height = (prefix_kept[clamped_orig_end] - kept_r).max(1);
+                if height > 64 {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    return Ok(None);
+                }
+                let Some(span) = occupied.get_mut(col..col + width) else {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    return Ok(None);
+                };
+                if span.iter().any(|&until| until > kept_r) {
+                    self.warn("Unsupported HTML table geometry cannot be represented");
+                    return Ok(None);
+                }
+                span.fill(kept_r + height);
+                col += width;
+                cell.rowspan = cell.rowspan.and_then(|raw| {
+                    if height > 1 {
+                        Some(height)
+                    } else if raw == 1 {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                });
+                row_plan.push(cell);
+            }
+            compacted_rows.push(row_plan);
+        }
+
+        let mut emitted_rows = Vec::with_capacity(compacted_rows.len());
+        for row_plan in compacted_rows {
+            let mut emitted_cells = Vec::with_capacity(row_plan.len());
+            for cell in row_plan {
+                let mut attrs = Attrs::new();
+                if let Some(c) = cell.colspan {
+                    self.scalar_attr(&mut attrs, "colspan", json!(c))?;
+                }
+                if let Some(r) = cell.rowspan {
+                    self.scalar_attr(&mut attrs, "rowspan", json!(r))?;
+                }
+                emitted_cells.push(self.node(cell.kind, attrs, cell.children)?);
+            }
+            emitted_rows.push(self.node("tableRow", Attrs::new(), emitted_cells)?);
+        }
+        Ok(Some(emitted_rows))
     }
 
     fn integer(&mut self, n: NodeId, attrs: &mut Attrs, key: &str, max: u64) -> Bounded<()> {
