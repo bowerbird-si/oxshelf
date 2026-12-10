@@ -7,8 +7,13 @@
 
 #[path = "permission_scenarios/cases.rs"]
 mod cases;
+#[path = "common/cleanup.rs"]
+mod cleanup;
 #[path = "common/multi_engine.rs"]
 mod multi_engine;
+#[allow(dead_code)]
+#[path = "common/mysql.rs"]
+mod mysql;
 #[path = "permission_scenarios/probe.rs"]
 mod probe;
 
@@ -54,21 +59,49 @@ where
         Err(std::env::VarError::NotPresent) => DbKind::Sqlite,
         Err(error) => return Err(std::io::Error::other(error.to_string()).into()),
     };
+    if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
+        let key = if kind == DbKind::MariaDb {
+            "TEST_MARIADB_URL"
+        } else {
+            "TEST_MYSQL_URL"
+        };
+        let url = std::env::var(key).map_err(|_| std::io::Error::other(format!("{key} is required")))?;
+        let prefix = mysql::unique_prefix()?;
+        let native = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "SET SESSION sql_mode='STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY,NO_ENGINE_SUBSTITUTION'",
+                    )
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        let pool = DbPool::from_mysql(kind, native.clone())?;
+        let result = AssertUnwindSafe(async {
+            migrate_db(&pool, &prefix).await?;
+            test(Fixture {
+                repo: Repository::new(pool.clone(), prefix.clone()),
+                pool: pool.clone(),
+                prefix: prefix.clone(),
+            })
+            .await
+        })
+        .catch_unwind()
+        .await;
+        let cleaned = cleanup::cleanup(&native, &prefix).await;
+        close(&pool).await;
+        let outcome = result.unwrap_or_else(|panic| resume_unwind(panic));
+        cleaned?;
+        return outcome;
+    }
     let namespace = Namespace::create(kind).await?;
     let result = AssertUnwindSafe(async {
-        let pool = if matches!(namespace.kind, DbKind::MySql | DbKind::MariaDb) {
-            let native = sqlx::mysql::MySqlPoolOptions::new()
-                .max_connections(4)
-                .after_connect(|conn, _| Box::pin(async move {
-                    sqlx::query("SET SESSION sql_mode='STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY,NO_ENGINE_SUBSTITUTION'")
-                        .execute(conn).await?;
-                    Ok(())
-                }))
-                .connect(namespace.url.as_str()).await?;
-            DbPool::from_mysql(namespace.kind, native)?
-        } else {
-            DbPool::connect(namespace.kind, namespace.url.as_str(), 4).await?
-        };
+        let pool = DbPool::connect(namespace.kind, namespace.url.as_str(), 4).await?;
         let prefix = TablePrefix::default();
         let result = AssertUnwindSafe(async {
             migrate_db(&pool, &prefix).await?;
@@ -79,10 +112,13 @@ where
             })
             .await
         })
-        .catch_unwind().await;
+        .catch_unwind()
+        .await;
         close(&pool).await;
         result.unwrap_or_else(|panic| resume_unwind(panic))
-    }).catch_unwind().await;
+    })
+    .catch_unwind()
+    .await;
     let cleanup = namespace.clean().await;
     result.unwrap_or_else(|panic| resume_unwind(panic))?;
     cleanup

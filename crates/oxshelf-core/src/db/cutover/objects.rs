@@ -322,10 +322,11 @@ async fn reject_collisions_inner(
     let kind = db.kind();
     let objects = Objects::from_schema(kind, prefix, None)?;
     if kind == DbKind::Postgres {
-        // Triggers are table-local. Standalone types (enums, domains, composite types)
-        // conflict with planned tables, views, and sequences during creation
-        // (PostgreSQL checks pg_type for all three even though sequences skip
-        // creating a row type), not with indexes or primary keys.
+        // Triggers are table-local. Standalone types without a pg_class entry
+        // (typrelid = 0, such as enums and domains) conflict with planned tables,
+        // views, and sequences during creation (PostgreSQL checks pg_type for all
+        // three even though sequences skip creating a row type), not with indexes
+        // or primary keys.
         let mut relations = objects.names;
         let mut types = objects.types;
         if include_cutover_marker {

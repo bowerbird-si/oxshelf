@@ -1377,11 +1377,12 @@ async fn navigable_batches(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
 
     let batch = PermissionApplicator::new(&repo, &reader)
         .check_ownable_user_access_batch(
-            std::slice::from_ref(&visible_book.entity),
+            &[visible_book.entity.clone(), hidden_book.entity.clone()],
             &[Permission::BookView, Permission::BookUpdate],
         )
         .await?;
     assert_eq!(batch.get(&visible_book.entity.key), Some(&vec![true, false]));
+    assert_eq!(batch.get(&hidden_book.entity.key), Some(&vec![false, false]));
     Ok(())
 }
 
