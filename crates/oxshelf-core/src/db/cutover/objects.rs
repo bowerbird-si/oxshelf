@@ -57,6 +57,13 @@ impl Objects {
                             Some(collation),
                         );
                     }
+                    if kind == DbKind::Postgres && column_type.is_some_and(postgres_collatable_type) {
+                        let collation = collation_clause(line).unwrap_or_else(|| "DEFAULT".to_owned());
+                        collations.insert(
+                            (relation_name(kind, table), normalize_key(column)),
+                            Some(format!("PG_CATALOG.{collation}")),
+                        );
+                    }
                     if kind.mysql_family()
                         && let Some(fields) = create_fields(line, "CONSTRAINT ")
                         && fields[1..].starts_with(&["FOREIGN", "KEY"])
@@ -125,6 +132,21 @@ impl Objects {
                             .flatten()
                             .unwrap_or_else(|| "BINARY".to_owned())
                     });
+                } else if kind == DbKind::Postgres {
+                    let expected = collation
+                        .or_else(|| {
+                            column
+                                .name
+                                .strip_prefix("lower")
+                                .and_then(|inner| collations.get(&(table.clone(), inner.to_owned())))
+                        })
+                        .cloned()
+                        .flatten();
+                    if let Some(explicit) = column.collation.take() {
+                        column.collation = Some(format!("PG_CATALOG.{explicit}"));
+                    } else {
+                        column.collation = expected;
+                    }
                 } else if let (Some(database_collation), Some(collation)) = (database_collation, collation) {
                     // The OxShelf migration ledger inherits the database default.
                     column.collation = Some(collation.clone().unwrap_or_else(|| {
@@ -149,6 +171,17 @@ fn mysql_collatable_type(ty: &str) -> bool {
             .to_ascii_uppercase()
             .as_str(),
         "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET"
+    )
+}
+
+fn postgres_collatable_type(ty: &str) -> bool {
+    matches!(
+        ty.split(['(', ','])
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase()
+            .as_str(),
+        "CHAR" | "CHARACTER" | "VARCHAR" | "TEXT"
     )
 }
 
@@ -189,7 +222,7 @@ fn key_columns(list: &str) -> Result<Vec<KeyColumn>> {
 
 fn collation_clause(sql: &str) -> Option<String> {
     let (_, rest) = sql.split_once(" COLLATE ")?;
-    Some(identifier(rest.split_whitespace().next()?).to_ascii_uppercase())
+    Some(identifier(rest.split_whitespace().next()?.trim_end_matches([',', ';'])).to_ascii_uppercase())
 }
 
 fn key_column(key: &str) -> KeyColumn {
@@ -207,6 +240,60 @@ fn normalize_key(key: &str) -> String {
 }
 
 pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
+    reject_collisions_inner(db, prefix, true)
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) async fn reject_schema_collisions(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+) -> std::result::Result<(), schema::MigrationError> {
+    reject_collisions_inner(db, prefix, false)
+        .await
+        .map_err(Into::into)
+}
+
+enum CheckError {
+    Sql(sqlx::Error),
+    Incompatible(String),
+}
+
+impl From<sqlx::Error> for CheckError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Sql(err)
+    }
+}
+
+impl From<Error> for CheckError {
+    fn from(err: Error) -> Self {
+        Self::Incompatible(err.to_string())
+    }
+}
+
+impl From<CheckError> for Error {
+    fn from(err: CheckError) -> Self {
+        match err {
+            CheckError::Sql(sql) => sql.into(),
+            CheckError::Incompatible(message) => Error::new(message),
+        }
+    }
+}
+
+impl From<CheckError> for schema::MigrationError {
+    fn from(err: CheckError) -> Self {
+        match err {
+            CheckError::Sql(sql) => sql.into(),
+            CheckError::Incompatible(_) => Self::Incompatible,
+        }
+    }
+}
+
+async fn reject_collisions_inner(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    include_cutover_marker: bool,
+) -> std::result::Result<(), CheckError> {
     let kind = db.kind();
     let query = match kind {
         DbKind::Postgres => {
@@ -234,10 +321,12 @@ pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> 
         objects.foreign_keys
     } else {
         let mut names = objects.names;
-        names.insert(relation_name(
-            kind,
-            &format!("{}{}", prefix.as_str(), super::MARKER),
-        ));
+        if include_cutover_marker {
+            names.insert(relation_name(
+                kind,
+                &format!("{}{}", prefix.as_str(), super::MARKER),
+            ));
+        }
         names
     };
     for row in db.fetch_all(Sql::new(query)).await? {
@@ -247,7 +336,7 @@ pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> 
             _ => name.to_owned(),
         };
         if required.contains(&name) {
-            return Err(Error::new(format!(
+            return Err(CheckError::Incompatible(format!(
                 "target namespace is not empty; required schema object {name} already exists"
             )));
         }
@@ -256,16 +345,33 @@ pub(super) async fn reject_collisions(db: &mut DbConn, prefix: &TablePrefix) -> 
 }
 
 pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
+    verify_unique_keys_inner(db, prefix).await.map_err(Into::into)
+}
+
+pub(crate) async fn verify_schema_unique_keys(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+) -> std::result::Result<(), schema::MigrationError> {
+    verify_unique_keys_inner(db, prefix).await.map_err(Into::into)
+}
+
+async fn verify_unique_keys_inner(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+) -> std::result::Result<(), CheckError> {
     let kind = db.kind();
     // Return one row per key column in key order. Exclude partial or invalid
     // indexes since they cannot enforce the DDL's full-table uniqueness.
     let index_keys = match kind {
         DbKind::Postgres => {
             "
-            SELECT t.relname::text, i.relname::text, pg_get_indexdef(i.oid,k.ordinal,false)
+            SELECT t.relname::text, i.relname::text, pg_get_indexdef(i.oid,k.ordinal,false),
+                   COALESCE(cn.nspname || '.' || c.collname, '')
             FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
                 JOIN pg_class t ON t.oid=x.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
                 CROSS JOIN LATERAL generate_series(1,x.indnkeyatts) k(ordinal)
+                LEFT JOIN pg_collation c ON c.oid=x.indcollation[k.ordinal - 1]
+                LEFT JOIN pg_namespace cn ON cn.oid=c.collnamespace
             WHERE n.nspname=current_schema() AND x.indisunique AND x.indisvalid
                 AND x.indislive AND x.indisready AND x.indpred IS NULL
             ORDER BY t.relname,i.relname,k.ordinal"
@@ -303,7 +409,10 @@ pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) ->
                     let name = row.text(4)?;
                     (!name.is_empty()).then(|| name.to_ascii_uppercase())
                 }
-                DbKind::Postgres => None,
+                DbKind::Postgres => {
+                    let name = row.text(3)?;
+                    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+                }
             },
             prefixed: kind.mysql_family() && row.integer(3)? != 0,
         });
@@ -319,7 +428,7 @@ pub(super) async fn verify_unique_keys(db: &mut DbConn, prefix: &TablePrefix) ->
     let database_collation = database_collation.as_ref().map(|row| row.text(0)).transpose()?;
     for ((table, key), columns) in Objects::from_schema(kind, prefix, database_collation)?.unique {
         if actual.get(&(table.clone(), key.clone())) != Some(&columns) {
-            return Err(Error::new(format!(
+            return Err(CheckError::Incompatible(format!(
                 "target is missing required unique key {key} on {table}, or its definition differs"
             )));
         }

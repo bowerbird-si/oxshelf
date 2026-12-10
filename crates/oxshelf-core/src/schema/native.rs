@@ -55,6 +55,7 @@ pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Basel
     let ledger_name = prefix.quoted_table(kind, "migrations");
     let additive_name = format!("{}oxshelf_migrations", prefix.as_str());
     let result = if existing == 0 && !tables.contains(&additive_name) {
+        crate::db::cutover::reject_schema_collisions(&mut tx, prefix).await?;
         tx.run_ddl(baseline_ddl(kind).replace(MARKER, prefix.as_str()))
             .await?;
         seed(&mut tx, prefix).await?;
@@ -87,6 +88,7 @@ pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Basel
         Baseline::Existing
     };
     additive(&mut tx, prefix, tables.contains(&additive_name)).await?;
+    crate::db::cutover::verify_schema_unique_keys(&mut tx, prefix).await?;
     tx.commit().await?;
     Ok(result)
 }

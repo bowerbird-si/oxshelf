@@ -757,3 +757,105 @@ async fn verify_only_detects_changed_scores_and_term_multiplicity() -> Result {
     })
     .await
 }
+
+async fn fresh_migrate_rejects_colliding_unique_index(kind: DbKind) -> Result {
+    let site = Site::create(kind, "wiki_").await?;
+    let outcome = AssertUnwindSafe(async {
+        site.execute("CREATE TABLE unrelated (email TEXT NOT NULL)".into())
+            .await?;
+        let colliding_index = site.table("users_email_unique");
+        site.execute(format!(
+            "CREATE UNIQUE INDEX {colliding_index} ON unrelated (email)"
+        ))
+        .await?;
+        let err = schema::migrate_db(&site.pool, &site.prefix)
+            .await
+            .err()
+            .ok_or("fresh migrate accepted colliding unique index")?;
+        assert!(
+            matches!(err, schema::MigrationError::Incompatible),
+            "expected Incompatible, got {err:?}"
+        );
+        assert!(
+            !site.exists("users").await?,
+            "rolled-back fresh migrate must not leave users table behind"
+        );
+        assert!(
+            !site.exists("oxshelf_migrations").await?,
+            "rolled-back fresh migrate must not leave oxshelf_migrations behind"
+        );
+        site.execute("INSERT INTO unrelated (email) VALUES ('keep@example.test')".into())
+            .await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    let clean = site.clean().await;
+    match outcome {
+        Ok(result) => {
+            clean?;
+            result
+        }
+        Err(panic) => {
+            let _ = clean;
+            resume_unwind(panic);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_fresh_migrate_rejects_colliding_unique_index() -> Result {
+    fresh_migrate_rejects_colliding_unique_index(DbKind::Sqlite).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres_fresh_migrate_rejects_colliding_unique_index() -> Result {
+    fresh_migrate_rejects_colliding_unique_index(DbKind::Postgres).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_URL"]
+async fn postgres_verify_only_rejects_changed_client_id_collation() -> Result {
+    pair(DbKind::Sqlite, DbKind::Postgres, async |from, to| {
+        seed(from, true).await?;
+        let parser = parser()?;
+        let verify = async |mode| cutover(Some(from.endpoint()), to.endpoint(), mode, &parser).await;
+        assert_eq!(verify(VERIFIED_COPY).await?["matched"], true);
+        assert_eq!(verify(Mode::VerifyOnly).await?["matched"], true);
+
+        let clients = to.table("mcp_oauth_clients");
+        to.execute(
+            "CREATE COLLATION ci_client (provider = icu, locale = 'und-u-ks-level2', deterministic = false)"
+                .into(),
+        )
+        .await?;
+        to.execute(format!(
+            "ALTER TABLE {clients} ALTER COLUMN client_id TYPE VARCHAR(512) COLLATE ci_client"
+        ))
+        .await?;
+        let error = verify(Mode::VerifyOnly)
+            .await
+            .err()
+            .ok_or("nondeterministic client_id collation accepted")?;
+        assert!(error.to_string().contains("mcp_client_id_unique"), "{error}");
+
+        to.execute(format!(
+            "ALTER TABLE {clients} ALTER COLUMN client_id TYPE VARCHAR(512) COLLATE \"default\""
+        ))
+        .await?;
+        let error = verify(Mode::VerifyOnly)
+            .await
+            .err()
+            .ok_or("default client_id collation accepted")?;
+        assert!(error.to_string().contains("mcp_client_id_unique"), "{error}");
+
+        to.execute(format!(
+            "ALTER TABLE {clients} ALTER COLUMN client_id TYPE VARCHAR(512) COLLATE \"C\""
+        ))
+        .await?;
+        assert_eq!(verify(Mode::VerifyOnly).await?["matched"], true);
+        Ok(())
+    })
+    .await
+}

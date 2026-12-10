@@ -55,16 +55,16 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `DB_CONNECTION` | `mysql` | Accepts `mysql` or `mariadb` (or unset). Any other value returns `ConfigError::DatabaseDriver` (PostgreSQL and SQLite are deferred to v2). |
-| `DB_HOST` | `127.0.0.1` | Hostname, IPv4, IPv6, or BookStack `host:port` / `[::1]:port` syntax. An inline port in `DB_HOST` overrides `DB_PORT`. |
-| `DB_PORT` | `3306` | Positive 16-bit TCP port (`1..=65535`). |
-| `DB_SOCKET` | unset | Optional Unix socket path; takes precedence over TCP `DB_HOST`/`DB_PORT` when non-empty. |
-| `DB_DATABASE` | `bookstack` | Target MySQL 8.0+ or MariaDB 10.6+ database name. |
-| `DB_USERNAME` | `bookstack` | Database account username. |
-| `DB_PASSWORD` | empty | Database account password. |
+| `DB_CONNECTION` | `mysql` | Accepts `mysql`, `mariadb`, `pgsql` / `postgres` / `postgresql`, or `sqlite` (case-insensitive; unset defaults to `mysql`). Any other value returns `ConfigError::DatabaseDriver`. |
+| `DB_HOST` | `127.0.0.1` | Hostname, IPv4, IPv6, or BookStack `host:port` / `[::1]:port` syntax for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. An inline port in `DB_HOST` overrides `DB_PORT`. |
+| `DB_PORT` | `3306` (`5432` for PostgreSQL) | Positive 16-bit TCP port (`1..=65535`). Ignored for `sqlite`. |
+| `DB_SOCKET` | unset | Optional Unix socket path (or socket directory for PostgreSQL); takes precedence over TCP `DB_HOST`/`DB_PORT` when non-empty. Ignored for `sqlite`. |
+| `DB_DATABASE` | `bookstack` (`oxshelf.sqlite` for SQLite) | Target MySQL 8.0+, MariaDB 10.6+, or PostgreSQL 17+ database name, or filesystem path to the SQLite database file (in-memory `:memory:` paths are rejected for server deployments). |
+| `DB_USERNAME` | `bookstack` | Database account username for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. |
+| `DB_PASSWORD` | empty | Database account password for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. |
 | `DB_TABLE_PREFIX` | empty | ASCII letters, digits, and `_` only, sized so the longest prefixed foreign-key identifier (`permission_role_permission_id_foreign`) fits within MySQL's 64-byte identifier limit. Invalid values return `ConfigError::Prefix(InvalidPrefix)`. |
-| `DB_SSL_MODE` | `verify_ca` when `DB_SSL_CA`/`MYSQL_ATTR_SSL_CA` is set, else `preferred` | MySQL/MariaDB transport security mode: `disabled`, `preferred`, `required`, `verify_ca`, or `verify_identity` (case-insensitive, `-` and `_` accepted). Set `verify_identity` (or `verify_ca`) on remote networks; `preferred` permits plaintext fallback. `disabled` cannot be combined with a CA path. Invalid values return `ConfigError::Invalid("DB_SSL_MODE")`. |
-| `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA` | unset | Path to a PEM CA certificate bundle used to verify the MySQL/MariaDB server certificate (`DB_SSL_CA` takes precedence over BookStack's `MYSQL_ATTR_SSL_CA`). Setting a CA path without `DB_SSL_MODE` defaults TLS mode to `verify_ca`. |
+| `DB_SSL_MODE` | `verify_ca` when `DB_SSL_CA`/`MYSQL_ATTR_SSL_CA` is set, else `preferred` | Transport security mode for MySQL, MariaDB, and PostgreSQL: `disabled`, `preferred`, `required`, `verify_ca`, or `verify_identity` (case-insensitive, `-` and `_` accepted). Set `verify_identity` (or `verify_ca`) on remote networks; `preferred` permits plaintext fallback. `disabled` cannot be combined with a CA path. Ignored for `sqlite`. Invalid values return `ConfigError::Invalid("DB_SSL_MODE")`. |
+| `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA` | unset | Path to a PEM CA certificate bundle used to verify the MySQL, MariaDB, or PostgreSQL server certificate (`DB_SSL_CA` takes precedence over BookStack's `MYSQL_ATTR_SSL_CA`). Setting a CA path without `DB_SSL_MODE` defaults TLS mode to `verify_ca`. Ignored for `sqlite`. |
 
 ## Listener, data directory, cache, sessions, and logs
 

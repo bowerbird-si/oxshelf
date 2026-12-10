@@ -14,6 +14,8 @@
 mod objects;
 mod rows;
 
+pub(crate) use objects::{reject_schema_collisions, verify_schema_unique_keys};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},

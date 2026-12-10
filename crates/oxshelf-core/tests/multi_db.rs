@@ -922,14 +922,21 @@ async fn numeric_tags(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
             "Fractional zero with a very large exponent",
             "+.00e+99999999999999999999",
         ),
+        ("Positive underflow with four-digit exponent", "1e-1000"),
+        ("Negative underflow with large exponent", "-2.5e-9999"),
+        ("Fractional underflow with padded exponent", "+.5e-0001000"),
     ] {
         let key = page(&repo, &admin, book, title).await?;
         db.execute(sql(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,{order}) VALUES (?,'page','priority',?,0)"))
             .bind(i64::try_from(key.id)?).bind(value)).await?;
         zeros.push(key.id);
     }
+    let overflow = page(&repo, &admin, book, "Overflow with four-digit exponent").await?;
+    db.execute(sql(format!("INSERT INTO {tags} (entity_id,entity_type,name,value,{order}) VALUES (?,'page','priority','1e+1000',0)"))
+        .bind(i64::try_from(overflow.id)?)).await?;
     for query in [
         "[priority=0]",
+        "[priority=1e-1000]",
         "[priority<0.0015]",
         "[priority>-1] [priority<0.0015]",
     ] {
