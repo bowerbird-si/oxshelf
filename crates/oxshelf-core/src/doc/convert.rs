@@ -1494,6 +1494,14 @@ mod tests {
         assert!(stats.pending_char_tokens <= MAX_NODES + 16);
         assert!(stats.pending_char_bytes <= MAX_BYTES);
 
+        let doctype_split = format!("<table>{}", "a<!doctype html>".repeat(20_000));
+        assert!(doctype_split.len() <= MAX_BYTES);
+        let (res, stats) = parse_bounded_fragment_with_stats(&doctype_split);
+        assert!(res.is_err());
+        assert!(stats.allocated_nodes < 16);
+        assert!(stats.pending_char_tokens <= MAX_NODES + 16);
+        assert!(stats.pending_char_bytes <= MAX_BYTES);
+
         let marker_heavy = format!("<table>{}", "\u{FDD0}".repeat(500_000));
         assert!(marker_heavy.len() <= MAX_BYTES);
         let (res, stats) = parse_bounded_fragment_with_stats(&marker_heavy);

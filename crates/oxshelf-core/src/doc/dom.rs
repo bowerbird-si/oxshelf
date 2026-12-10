@@ -719,16 +719,16 @@ impl<TB: TokenSink> TokenSink for AbortingTokenSink<TB> {
                 self.forwarded_text_bytes.set(next_forwarded_bytes);
                 Token::CharacterTokens(marked)
             }
-            Token::NullCharacterToken => {
+            Token::DoctypeToken(_) | Token::NullCharacterToken => {
                 self.pending_entity.set(None);
-                Token::NullCharacterToken
+                token
             }
             Token::ParseError(_) => token,
-            other => {
+            Token::TagToken(_) | Token::CommentToken(_) | Token::EOFToken => {
                 self.pending_entity.set(None);
                 self.pending_char_tokens.set(0);
                 self.pending_char_bytes.set(0);
-                other
+                token
             }
         };
         self.inner.process_token(token, line_number)

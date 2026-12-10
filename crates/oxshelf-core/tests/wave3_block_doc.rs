@@ -928,6 +928,33 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
             conv.warnings
         );
     }
+    let padded_515 = format!("{{{{@{}42}}}}", "0".repeat(508));
+    assert_eq!(padded_515.len(), 515);
+    let padded_conv = from_html(&format!("<p>Keep me</p><p>{padded_515}</p>"));
+    assert!(!padded_conv.lossless, "{:?}", padded_conv.warnings);
+    assert!(
+        padded_conv
+            .warnings
+            .iter()
+            .any(|w| w.message().contains("Unsupported include tag")),
+        "{:?}",
+        padded_conv.warnings
+    );
+    assert_eq!(
+        padded_conv.doc.as_json()["content"].as_array().map(Vec::len),
+        Some(2),
+        "{}",
+        padded_conv.doc.as_json()
+    );
+    assert_eq!(
+        padded_conv.doc.as_json()["content"][0]["content"][0]["text"],
+        "Keep me"
+    );
+    assert_eq!(
+        padded_conv.doc.as_json()["content"][1]["content"][0]["text"],
+        padded_515
+    );
+    assert!(!padded_conv.doc.as_json().to_string().contains("\"includeTag\""));
     for excluded_html in [
         "<p><code>[[Ops\\Guide]]</code></p>",
         "<p><a href=\"/docs\">[[Ops\\Guide]]</a></p>",

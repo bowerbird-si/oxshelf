@@ -386,6 +386,9 @@ pub(super) fn safe_url(s: &str, link: bool) -> bool {
 }
 
 pub(super) fn include(s: &str) -> bool {
+    if s.len() > 512 {
+        return false;
+    }
     let Some(inner) = s.strip_prefix("{{@").and_then(|s| s.strip_suffix("}}")) else {
         return false;
     };
