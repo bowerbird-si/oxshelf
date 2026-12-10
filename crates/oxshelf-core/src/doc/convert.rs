@@ -204,151 +204,101 @@ fn decode_symbol_entity(bytes: &[u8]) -> Option<(usize, char)> {
     Some((j, ch))
 }
 
-fn blocked_html_tag(name: &str) -> Option<&'static str> {
-    ["code", "pre", "script", "style", "textarea", "title", "xmp"]
-        .into_iter()
-        .find(|tag| name.eq_ignore_ascii_case(tag))
-}
-
 fn raw_text_html_tag(name: &str) -> Option<&'static str> {
     ["script", "style", "textarea", "title", "xmp", "plaintext"]
         .into_iter()
         .find(|tag| name.eq_ignore_ascii_case(tag))
 }
 
-/// Rejects tag-dense or comment-dense HTML before `Document::fragment` builds
-/// an arena that would greatly exceed `MAX_NODES`.
-fn html_tag_budget_fits(html: &str) -> bool {
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    let mut in_comment = false;
-    let mut in_bogus_comment = false;
-    let mut in_tag = false;
-    let mut quote: Option<u8> = None;
-    let mut raw_text: Option<&'static str> = None;
-    let mut open_or_comment = 0usize;
-    let mut close_tags = 0usize;
+fn foreign_breakout_or_integration_tag(name: &str) -> bool {
+    [
+        "b",
+        "big",
+        "blockquote",
+        "body",
+        "br",
+        "center",
+        "code",
+        "dd",
+        "desc",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "foreignobject",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "i",
+        "img",
+        "li",
+        "listing",
+        "menu",
+        "meta",
+        "nobr",
+        "ol",
+        "p",
+        "pre",
+        "ruby",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "strike",
+        "sub",
+        "sup",
+        "table",
+        "title",
+        "tt",
+        "u",
+        "ul",
+        "var",
+        "annotation-xml",
+    ]
+    .into_iter()
+    .any(|tag| name.eq_ignore_ascii_case(tag))
+}
 
-    while i < bytes.len() {
-        if in_comment {
-            if bytes[i..].starts_with(b"-->") {
-                in_comment = false;
-                i += 3;
-            } else if bytes[i..].starts_with(b"--!>") {
-                in_comment = false;
-                i += 4;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_bogus_comment {
-            if bytes[i] == b'>' {
-                in_bogus_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_tag {
-            if let Some(q) = quote {
-                if bytes[i] == q {
-                    quote = None;
-                }
-            } else if matches!(bytes[i], b'"' | b'\'') {
-                quote = Some(bytes[i]);
-            } else if bytes[i] == b'>' {
-                in_tag = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(active_raw) = raw_text {
-            if active_raw != "plaintext" && bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'/') {
-                let name_start = i + 2;
-                let mut name_end = name_start;
-                while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
-                    name_end += 1;
-                }
-                let valid_delim = bytes
-                    .get(name_end)
-                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
-                if valid_delim && html[name_start..name_end].eq_ignore_ascii_case(active_raw) {
-                    close_tags += 1;
-                    if close_tags > MAX_NODES {
-                        return false;
-                    }
-                    raw_text = None;
-                    in_tag = true;
-                    i = name_end;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"<!--") {
-            open_or_comment += 1;
-            if open_or_comment > MAX_NODES {
-                return false;
-            }
-            i += 4;
-            if bytes.get(i) == Some(&b'>') {
-                i += 1;
-            } else if bytes[i..].starts_with(b"->") {
-                i += 2;
-            } else {
-                in_comment = true;
-            }
-            continue;
-        }
-        if bytes[i] == b'<'
-            && let Some(&next) = bytes.get(i + 1)
-        {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlTagState {
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    UnquotedAttrValue,
+    QuotedAttrValue(u8),
+}
+
+/// Conservatively bounds HTML tag, comment, and declaration tokens before
+/// `Document::fragment` allocates an arena. Because this preflight never skips
+/// bytes for quotes, comments, or raw-text modes, tokenizer or namespace quirks
+/// cannot hide tag-dense payloads from the pre-DOM bound.
+fn html_tag_budget_fits(html: &str) -> bool {
+    const MAX_TAG_TOKENS: usize = MAX_NODES + 2048;
+    let bytes = html.as_bytes();
+    let mut open_like = 0usize;
+    let mut close_like = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' {
+            let next = bytes[i + 1];
             if next == b'/' {
-                if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
-                    close_tags += 1;
-                    if close_tags > MAX_NODES {
-                        return false;
-                    }
-                    in_tag = true;
-                } else {
-                    open_or_comment += 1;
-                    if open_or_comment > MAX_NODES {
-                        return false;
-                    }
-                    in_bogus_comment = true;
-                }
-                i += 2;
-                continue;
-            }
-            if next.is_ascii_alphabetic() {
-                open_or_comment += 1;
-                if open_or_comment > MAX_NODES {
+                close_like += 1;
+                if close_like > MAX_TAG_TOKENS {
                     return false;
                 }
-                let name_start = i + 1;
-                let mut name_end = name_start;
-                while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
-                    name_end += 1;
-                }
-                let valid_delim = bytes
-                    .get(name_end)
-                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
-                if valid_delim && let Some(raw) = raw_text_html_tag(&html[name_start..name_end]) {
-                    raw_text = Some(raw);
-                }
-                in_tag = true;
-                i = name_end;
-                continue;
-            }
-            if matches!(next, b'!' | b'?') {
-                open_or_comment += 1;
-                if open_or_comment > MAX_NODES {
+            } else if next.is_ascii_alphabetic() || matches!(next, b'!' | b'?') {
+                open_like += 1;
+                if open_like > MAX_TAG_TOKENS {
                     return false;
                 }
-                in_bogus_comment = true;
-                i += 2;
-                continue;
             }
         }
         i += 1;
@@ -357,7 +307,7 @@ fn html_tag_budget_fits(html: &str) -> bool {
 }
 
 /// Wraps HTML character references that decode to `[`, `]`, `{`, or `}` outside
-/// tags, comments, and raw/code elements in the internal unforgeable escape tag
+/// tags, comments, and raw-text elements in the internal unforgeable escape tag
 /// so `from_html` never promotes entity-encoded brackets or braces into active
 /// wikilinks or includes.
 fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Result<std::borrow::Cow<'a, str>, &'static str> {
@@ -371,10 +321,12 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Result<std::borrow::
     let mut wrapped = 0usize;
     let mut in_comment = false;
     let mut in_bogus_comment = false;
-    let mut in_tag = false;
-    let mut quote: Option<u8> = None;
-    let mut blocked: Option<&'static str> = None;
-    let mut blocked_depth = 0usize;
+    let mut tag_state: Option<HtmlTagState> = None;
+    let mut pending_foreign = false;
+    let mut pending_raw_text: Option<&'static str> = None;
+    let mut last_tag_byte = 0u8;
+    let mut in_foreign = false;
+    let mut raw_text: Option<&'static str> = None;
 
     while i < bytes.len() {
         if in_comment {
@@ -396,21 +348,94 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Result<std::borrow::
             i += 1;
             continue;
         }
-        if in_tag {
-            if let Some(q) = quote {
-                if bytes[i] == q {
-                    quote = None;
+        if let Some(state) = tag_state {
+            let b = bytes[i];
+            let next_state = match state {
+                HtmlTagState::TagName => match b {
+                    b'>' => None,
+                    b'/' => Some(HtmlTagState::BeforeAttrName),
+                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrName),
+                    _ => Some(HtmlTagState::TagName),
+                },
+                HtmlTagState::BeforeAttrName => match b {
+                    b'>' => None,
+                    b'/' => Some(HtmlTagState::BeforeAttrName),
+                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrName),
+                    _ => Some(HtmlTagState::AttrName),
+                },
+                HtmlTagState::AttrName => match b {
+                    b'>' => None,
+                    b'=' => Some(HtmlTagState::BeforeAttrValue),
+                    b'/' => Some(HtmlTagState::BeforeAttrName),
+                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::AfterAttrName),
+                    _ => Some(HtmlTagState::AttrName),
+                },
+                HtmlTagState::AfterAttrName => match b {
+                    b'>' => None,
+                    b'=' => Some(HtmlTagState::BeforeAttrValue),
+                    b'/' => Some(HtmlTagState::BeforeAttrName),
+                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::AfterAttrName),
+                    _ => Some(HtmlTagState::AttrName),
+                },
+                HtmlTagState::BeforeAttrValue => match b {
+                    b'>' => None,
+                    b'"' | b'\'' => Some(HtmlTagState::QuotedAttrValue(b)),
+                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrValue),
+                    _ => Some(HtmlTagState::UnquotedAttrValue),
+                },
+                HtmlTagState::UnquotedAttrValue => match b {
+                    b'>' => None,
+                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrName),
+                    _ => Some(HtmlTagState::UnquotedAttrValue),
+                },
+                HtmlTagState::QuotedAttrValue(q) => {
+                    if b == q {
+                        Some(HtmlTagState::BeforeAttrName)
+                    } else {
+                        Some(HtmlTagState::QuotedAttrValue(q))
+                    }
                 }
-            } else if matches!(bytes[i], b'"' | b'\'') {
-                quote = Some(bytes[i]);
-            } else if bytes[i] == b'>' {
-                in_tag = false;
+            };
+            if next_state.is_none() {
+                if pending_foreign && last_tag_byte != b'/' {
+                    in_foreign = true;
+                }
+                if let Some(raw) = pending_raw_text {
+                    raw_text = Some(raw);
+                }
+                pending_foreign = false;
+                pending_raw_text = None;
+                last_tag_byte = 0;
+            } else if !b.is_ascii_whitespace() {
+                last_tag_byte = b;
+            }
+            tag_state = next_state;
+            i += 1;
+            continue;
+        }
+        if let Some(active_raw) = raw_text {
+            if active_raw != "plaintext" && bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'/') {
+                let name_start = i + 2;
+                let mut name_end = name_start;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+                {
+                    name_end += 1;
+                }
+                let valid_delim = bytes
+                    .get(name_end)
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+                if valid_delim && html[name_start..name_end].eq_ignore_ascii_case(active_raw) {
+                    raw_text = None;
+                    tag_state = Some(HtmlTagState::TagName);
+                    i = name_end;
+                    continue;
+                }
             }
             i += 1;
             continue;
         }
-        let raw_text = matches!(blocked, Some("script" | "style" | "textarea" | "title" | "xmp"));
-        if !raw_text && bytes[i..].starts_with(b"<!--") {
+        if bytes[i..].starts_with(b"<!--") {
             i += 4;
             if bytes.get(i) == Some(&b'>') {
                 i += 1;
@@ -429,49 +454,42 @@ fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Result<std::borrow::
             let bogus = matches!(next, b'!' | b'?')
                 || (close && !bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic));
             if bogus {
-                if raw_text {
-                    i += 1;
-                    continue;
-                }
                 in_bogus_comment = true;
                 i += 2;
                 continue;
             }
             let name_start = i + 1 + usize::from(close);
             let mut name_end = name_start;
-            while name_end < bytes.len() && bytes[name_end].is_ascii_alphanumeric() {
+            while name_end < bytes.len()
+                && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+            {
                 name_end += 1;
             }
             let tag_name = &html[name_start..name_end];
             let valid_delim = bytes
                 .get(name_end)
                 .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
-            if valid_delim && let Some(matched) = blocked_html_tag(tag_name) {
-                if raw_text && !(close && blocked == Some(matched)) {
-                    i += 1;
-                    continue;
-                }
-                if close && blocked == Some(matched) {
-                    blocked_depth -= 1;
-                    if blocked_depth == 0 {
-                        blocked = None;
+            if valid_delim {
+                if close {
+                    if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
+                        in_foreign = false;
                     }
-                } else if !close
-                    && (blocked.is_none() || (blocked == Some(matched) && matches!(matched, "code" | "pre")))
-                {
-                    blocked = Some(matched);
-                    blocked_depth += 1;
+                } else if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
+                    pending_foreign = true;
+                } else if in_foreign {
+                    if foreign_breakout_or_integration_tag(tag_name) {
+                        in_foreign = false;
+                    }
+                } else if let Some(raw) = raw_text_html_tag(tag_name) {
+                    pending_raw_text = Some(raw);
                 }
-            } else if raw_text {
-                i += 1;
-                continue;
             }
-            in_tag = true;
-            i += 1;
+            tag_state = Some(HtmlTagState::TagName);
+            last_tag_byte = 0;
+            i = name_end;
             continue;
         }
-        if blocked.is_none()
-            && bytes[i] == b'&'
+        if bytes[i] == b'&'
             && let Some((len, ch)) = decode_symbol_entity(&bytes[i..])
         {
             wrapped += 1;
@@ -997,8 +1015,8 @@ impl Converter<'_> {
             }
         {
             self.budget.bytes(json_string_bytes(text))?;
-            if let Some(existing) = last.value.get("text").and_then(Value::as_str).map(str::to_owned) {
-                last.value["text"] = Value::String(format!("{existing}{text}"));
+            if let Some(Value::String(existing)) = last.value.get_mut("text") {
+                existing.push_str(text);
             }
             return Ok(());
         }
@@ -1029,12 +1047,9 @@ impl Converter<'_> {
     }
 
     fn blocks<'a>(&mut self, nodes: impl Iterator<Item = NodeRef<'a>>) -> Bounded<Vec<Emitted>> {
-        let mut blocks = Vec::new();
-        let mut inline = Vec::new();
-        for n in nodes {
-            let tag = n.node_name().unwrap_or_default();
-            if matches!(
-                tag.as_ref(),
+        fn is_block_tag(tag: &str) -> bool {
+            matches!(
+                tag,
                 "p" | "h1"
                     | "h2"
                     | "h3"
@@ -1052,11 +1067,31 @@ impl Converter<'_> {
                     | "figure"
                     | "section"
                     | "article"
-            ) {
+            )
+        }
+        let mut blocks = Vec::new();
+        let mut inline = Vec::new();
+        let nodes: Vec<NodeRef<'a>> = nodes.collect();
+        for (idx, &n) in nodes.iter().enumerate() {
+            let tag = n.node_name().unwrap_or_default();
+            if is_block_tag(tag.as_ref()) {
                 if !inline.is_empty() {
                     blocks.push(self.paragraph(std::mem::take(&mut inline))?);
                 }
                 blocks.extend(self.block(n, &tag)?);
+            } else if tag.as_ref() == "img"
+                && inline.is_empty()
+                && nodes[idx + 1..]
+                    .iter()
+                    .find(|next| !next.is_text() || !next.is_ascii_empty())
+                    .is_none_or(|next| {
+                        next.node_name()
+                            .is_some_and(|t| t.as_ref() == "img" || is_block_tag(t.as_ref()))
+                    })
+            {
+                if let Some(attrs) = self.image(n)? {
+                    blocks.push(self.node("image", attrs, vec![])?);
+                }
             } else if !n.is_text() || !n.is_ascii_empty() || !inline.is_empty() {
                 self.inline(n, &mut inline, &[], None)?;
             }
@@ -1538,14 +1573,17 @@ impl Converter<'_> {
                     self.attrs(code, &["class"], |s| lang(s).is_some());
                     if code
                         .children_it(false)
-                        .any(|c| !c.is_text() && !self.is_guard_span(c))
+                        .any(|c| !c.is_text() && !self.is_guard_span(c) && !self.is_escape_node(c))
                     {
                         self.warn("Unsupported code block markup");
                     }
                 }
-                if n.children_it(false)
-                    .any(|c| !c.is_text() && code.is_none_or(|code| c.id != code.id))
-                {
+                if n.children_it(false).any(|c| {
+                    !c.is_text()
+                        && !self.is_guard_span(c)
+                        && !self.is_escape_node(c)
+                        && code.is_none_or(|code| c.id != code.id)
+                }) {
                     self.warn("Unsupported preformatted block markup");
                 }
                 if class(n, "ox-mermaid") {
@@ -1574,10 +1612,11 @@ impl Converter<'_> {
                         let mut rest = text.as_ref();
                         while !rest.is_empty() {
                             let end = rest.floor_char_boundary(rest.len().min(MAX_TEXT_NODE));
-                            self.text_node(&rest[..end], &[], &mut children)?;
+                            self.text_node_inner(&rest[..end], &[], &mut children, true)?;
                             rest = &rest[end..];
                         }
                     }
+                    self.merge_next_text = false;
                     ("codeBlock", children)
                 }
             }
@@ -1746,13 +1785,17 @@ mod tests {
 
     #[test]
     fn preflight_rejects_tag_and_comment_dense_html_before_dom_parse() {
+        let over = MAX_NODES + 2049;
         for payload in [
-            "<b>".repeat(MAX_NODES + 1),
-            "</p>".repeat(MAX_NODES + 1),
-            "<!-->".repeat(MAX_NODES + 1),
-            "<!---x--!>".repeat(MAX_NODES + 1),
-            "</>".repeat(MAX_NODES + 1),
-            format!("<!\">{}", "<b>".repeat(MAX_NODES + 1)),
+            "<b>".repeat(over),
+            "</p>".repeat(over),
+            "<!-->".repeat(over),
+            "<!---x--!>".repeat(over),
+            "</>".repeat(over),
+            format!("<!\">{}", "<b>".repeat(over)),
+            format!("<a x=1\">{}", "<b>".repeat(over)),
+            format!("<svg><title>{}", "<b>".repeat(over)),
+            format!("<math><textarea>{}", "<b>".repeat(over)),
         ] {
             assert!(payload.len() <= MAX_BYTES);
             assert!(!html_tag_budget_fits(&payload));
@@ -1778,7 +1821,5 @@ mod tests {
 
         let quoted_lt = format!("<p><img src=\"/a.png\" alt=\"{}\"></p>", "<b>".repeat(1200));
         assert!(html_tag_budget_fits(&quoted_lt));
-        let raw_textarea = format!("<textarea>{}</textarea><p>ok</p>", "<b>".repeat(MAX_NODES + 50));
-        assert!(html_tag_budget_fits(&raw_textarea));
     }
 }

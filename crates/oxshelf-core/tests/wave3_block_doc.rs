@@ -237,6 +237,47 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         oxshelf_core::knowledge_graph::wikilink_spans(&formatted_md, true).len(),
         1
     );
+
+    // Standalone block-level images directly under `doc` or `blockquote` must
+    // preserve their exact parent across both HTML and Markdown roundtrips,
+    // while inline images inside paragraphs and list items stay inline.
+    let image_placement = validate(&root(vec![
+        json!({"type": "image", "attrs": {"src": "/uploads/a.png", "alt": "Block hero"}}),
+        json!({
+            "type": "paragraph",
+            "content": [{"type": "image", "attrs": {"src": "/uploads/b.png", "alt": "Inline img"}}]
+        }),
+        json!({
+            "type": "blockquote",
+            "content": [
+                {"type": "image", "attrs": {"src": "/uploads/c.png", "alt": "Quoted img"}},
+                {"type": "paragraph", "content": [{"type": "text", "text": "Caption"}]}
+            ]
+        }),
+        json!({
+            "type": "bulletList",
+            "content": [{
+                "type": "listItem",
+                "content": [{
+                    "type": "paragraph",
+                    "content": [
+                        {"type": "text", "text": "See "},
+                        {"type": "image", "attrs": {"src": "/uploads/d.png", "alt": "Badge"}},
+                        {"type": "text", "text": " here"}
+                    ]
+                }]
+            }]
+        }),
+    ]))?;
+    let image_html = render_html(&image_placement)?;
+    let image_md = render_markdown(&image_placement)?;
+    for (format, rt) in [
+        ("html", from_html(&image_html)),
+        ("markdown", from_markdown(&image_md)),
+    ] {
+        assert!(rt.lossless, "{format}: {:?}", rt.warnings);
+        assert_eq!(rt.doc, image_placement, "{format}");
+    }
     let lossy = from_html(
         "<p style=\"color:red\" class=\"custom\" data-foreign=\"1\"><a href=\"javasc&#x72;ipt:x\">Safe text</a></p><iframe></iframe><form></form>",
     );
@@ -827,23 +868,35 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         assert!(oxshelf_core::knowledge_graph::wikilink_spans(&render_html(&conv.doc)?, false).is_empty());
         assert!(oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&conv.doc)?, true).is_empty());
     }
-    let after_textarea_comment = from_html("<textarea><!--</textarea><p>&#91;&#91;Guide]]</p>");
-    assert!(
-        !after_textarea_comment
-            .doc
-            .as_json()
-            .to_string()
-            .contains("\"wikilink\""),
-        "{}",
-        after_textarea_comment.doc.as_json()
-    );
-    assert!(
-        oxshelf_core::knowledge_graph::wikilink_spans(&render_html(&after_textarea_comment.doc)?, false)
-            .is_empty()
-    );
-    assert!(
-        oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&after_textarea_comment.doc)?, true)
-            .is_empty()
+    for tricky_guarded_html in [
+        "<textarea><!--</textarea><p>&#91;&#91;Guide]]</p>",
+        "<p data-x=a\">&#91;&#91;Guide]]</p>",
+        "<p \"foo\">&#91;&#91;Guide]]</p>",
+        "<svg><title>x</svg><p>&#91;&#91;Guide]]</p>",
+        "<svg><title><p>&#91;&#91;Guide]]</p>",
+        "<table><tr><td><code>foo</td><td>&#91;&#91;Guide]]</td></tr></table>",
+        "<!\"><p>&#91;&#91;Guide]]</p>",
+    ] {
+        let conv = from_html(tricky_guarded_html);
+        assert!(
+            !conv.doc.as_json().to_string().contains("\"wikilink\""),
+            "{tricky_guarded_html}: {}",
+            conv.doc.as_json()
+        );
+        assert!(
+            oxshelf_core::knowledge_graph::wikilink_spans(&render_html(&conv.doc)?, false).is_empty(),
+            "{tricky_guarded_html}"
+        );
+        assert!(
+            oxshelf_core::knowledge_graph::wikilink_spans(&render_markdown(&conv.doc)?, true).is_empty(),
+            "{tricky_guarded_html}"
+        );
+    }
+    let guarded_code_block = from_html("<pre><code>&#91;&#91;Guide]]</code></pre>");
+    assert!(guarded_code_block.lossless, "{:?}", guarded_code_block.warnings);
+    assert_eq!(
+        guarded_code_block.doc.as_json()["content"][0]["content"][0]["text"],
+        "[[Guide]]"
     );
     // Entity-decoded includes (`{{@42}&#125;` and `&#123;&#123;@123}}`) are
     // expanded by live PageIncludeParser on the legacy DOM; conversion must
