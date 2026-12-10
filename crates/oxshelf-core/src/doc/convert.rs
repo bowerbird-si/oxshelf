@@ -791,6 +791,8 @@ impl Converter<'_> {
                         let (target, label) = raw.split_once('|').map_or((raw, None), |(t, l)| (t, Some(l)));
                         if crate::knowledge_graph::valid_doc_wikilink(target, label) {
                             found = Some((end + 4, "wikilink", target, label));
+                        } else if crate::knowledge_graph::is_graph_wikilink(raw) {
+                            self.warn("Unsupported wikilink syntax cannot be preserved as a link");
                         }
                         break;
                     }

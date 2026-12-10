@@ -394,15 +394,17 @@ fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) 
                 split.brace = (next_len >= 2 && &next_bytes[..2] == b"{@")
                     || (run_braces >= 2 && next_len >= 1 && next_bytes[0] == b'@');
             }
-            if !in_code && child.text.ends_with('[') && next_len >= 1 && next_bytes[0] == b'[' {
+            let next_node = node.children.get(idx + 1);
+            if !in_code
+                && child.text.ends_with('[')
+                && ((next_len >= 1 && next_bytes[0] == b'[')
+                    || next_node.is_some_and(|next| next.kind == Kind::Wikilink))
+            {
                 split.bracket = true;
             }
             if !in_code
                 && child.text.ends_with('\\')
-                && node
-                    .children
-                    .get(idx + 1)
-                    .is_some_and(|next| matches!(next.kind, Kind::Wikilink | Kind::IncludeTag))
+                && next_node.is_some_and(|next| matches!(next.kind, Kind::Wikilink | Kind::IncludeTag))
             {
                 split.backslash = true;
             }
@@ -470,6 +472,23 @@ fn children_form_include_opener(children: &[Node]) -> bool {
     false
 }
 
+fn symbol_needs_html_in_markdown(node: &Node) -> bool {
+    if node.kind != Kind::Wikilink {
+        return false;
+    }
+    let unsafe_md = |s: &str| s.contains(['&', '*', '_', '`', '~', '<', '>', '"', '\'', '{', '}']);
+    node.attrs.target.as_deref().is_some_and(unsafe_md) || node.attrs.label.as_deref().is_some_and(unsafe_md)
+}
+
+fn children_have_symbol_boundary(children: &[Node]) -> bool {
+    children.windows(2).any(|pair| {
+        pair[0].kind == Kind::Text
+            && pair[0].marks.is_empty()
+            && ((pair[0].text.ends_with('[') && pair[1].kind == Kind::Wikilink)
+                || (pair[0].text.ends_with('{') && pair[1].kind == Kind::IncludeTag))
+    })
+}
+
 fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
     use Kind::*;
     match node.kind {
@@ -477,6 +496,8 @@ fn markdown_block(out: &mut Output, node: &Node) -> fmt::Result {
             if node.attrs.id.as_deref().is_none()
                 && !node.children.is_empty()
                 && !children_form_include_opener(&node.children)
+                && !children_have_symbol_boundary(&node.children)
+                && !node.children.iter().any(symbol_needs_html_in_markdown)
                 && node.children.iter().all(|n| {
                     n.kind != Text
                         || (!n.text.starts_with(char::is_whitespace) && !n.text.contains(['\n', '\r']))

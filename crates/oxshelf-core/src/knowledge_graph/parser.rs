@@ -393,6 +393,10 @@ fn scan_prose(
     }
 }
 
+pub(crate) fn is_graph_wikilink(raw: &str) -> bool {
+    raw.len() <= MAX_TARGET && target(raw).is_some()
+}
+
 pub(crate) fn valid_doc_wikilink(raw: &str, label: Option<&str>) -> bool {
     !raw.contains('|')
         && !raw.contains('\\')

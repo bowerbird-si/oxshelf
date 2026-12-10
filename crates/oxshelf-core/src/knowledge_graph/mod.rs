@@ -25,7 +25,7 @@ pub(crate) mod wikilinks;
 
 pub use hierarchy::MAX_SUBPAGE_DEPTH;
 pub use metadata::{PageExtension, WorkflowStatus, validate_frontmatter};
-pub(crate) use parser::valid_doc_wikilink;
 pub use parser::{WikiLink, parse_wikilinks, wikilink_spans};
+pub(crate) use parser::{is_graph_wikilink, valid_doc_wikilink};
 pub use read::{HoverPreview, KnowledgeGraph};
 pub use wikilinks::WikiLinkState;

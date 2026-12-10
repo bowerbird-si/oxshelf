@@ -476,6 +476,114 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         }
     }
 
+    // Native-Markdown paragraph path (no leading-whitespace text node):
+    // wikilinks with HTML entity spellings or emphasis delimiters must
+    // preserve exact target and label on both HTML and Markdown re-import.
+    let native_slash_wiki = validate(&root(vec![json!({
+        "type": "paragraph",
+        "content": [
+            {"type": "text", "text": "\\"},
+            {"type": "wikilink", "attrs": {"target": "Handbook/Guide#Start", "label": "Open guide"}}
+        ]
+    })]))?;
+    let native_slash_md = render_markdown(&native_slash_wiki)?;
+    assert!(!native_slash_md.starts_with("<p>"), "{native_slash_md}");
+    let native_slash_rt = from_markdown(&native_slash_md);
+    assert!(native_slash_rt.lossless, "{:?}", native_slash_rt.warnings);
+    assert_eq!(
+        native_slash_rt.doc.as_json()["content"][0]["content"][0]["text"],
+        "\\"
+    );
+    assert_eq!(
+        native_slash_rt.doc.as_json()["content"][0]["content"][1]["attrs"]["target"],
+        "Handbook/Guide#Start"
+    );
+    assert_eq!(
+        native_slash_rt.doc.as_json()["content"][0]["content"][1]["attrs"]["label"],
+        "Open guide"
+    );
+
+    let special_wiki = validate(&root(vec![json!({
+        "type": "paragraph",
+        "content": [
+            {"type": "wikilink", "attrs": {"target": "R&amp;D", "label": "*Read*"}}
+        ]
+    })]))?;
+    for (format, reimported) in [
+        ("html", from_html(&render_html(&special_wiki)?)),
+        ("markdown", from_markdown(&render_markdown(&special_wiki)?)),
+    ] {
+        assert!(reimported.lossless, "{format}: {:?}", reimported.warnings);
+        let link = &reimported.doc.as_json()["content"][0]["content"][0];
+        assert_eq!(link["type"], "wikilink", "{format}: {link}");
+        assert_eq!(link["attrs"]["target"], "R&amp;D", "{format}: {link}");
+        assert_eq!(link["attrs"]["label"], "*Read*", "{format}: {link}");
+    }
+
+    // Legacy HTML containing an active graph wikilink with a backslash must
+    // report conversion loss instead of silently dropping the graph reference.
+    let legacy_backslash_wiki = from_html("<p>[[Ops\\Guide]]</p>");
+    assert!(!legacy_backslash_wiki.lossless);
+    assert!(
+        legacy_backslash_wiki
+            .warnings
+            .iter()
+            .any(|w| w.message().contains("Unsupported wikilink syntax")),
+        "{:?}",
+        legacy_backslash_wiki.warnings
+    );
+
+    // A literal `[` immediately before a Wikilink must preserve the graph
+    // reference in BOTH HTML and Markdown projections and roundtrip cleanly.
+    let bracket_before_wiki = validate(&root(vec![
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "["},
+                {"type": "wikilink", "attrs": {"target": "Guide"}}
+            ]
+        }),
+        json!({
+            "type": "blockquote",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "["},
+                    {"type": "wikilink", "attrs": {"target": "Guide"}}
+                ]
+            }]
+        }),
+    ]))?;
+    let bracket_html = render_html(&bracket_before_wiki)?;
+    let bracket_md = render_markdown(&bracket_before_wiki)?;
+    let html_graph_targets: Vec<String> = oxshelf_core::knowledge_graph::wikilink_spans(&bracket_html, false)
+        .into_iter()
+        .map(|(_, link)| link.raw_target().to_owned())
+        .collect();
+    let md_graph_targets: Vec<String> = oxshelf_core::knowledge_graph::wikilink_spans(&bracket_md, true)
+        .into_iter()
+        .map(|(_, link)| link.raw_target().to_owned())
+        .collect();
+    assert_eq!(html_graph_targets, vec!["Guide", "Guide"], "{bracket_html}");
+    assert_eq!(md_graph_targets, vec!["Guide", "Guide"], "{bracket_md}");
+    for (format, reimported) in [
+        ("html", from_html(&bracket_html)),
+        ("markdown", from_markdown(&bracket_md)),
+    ] {
+        assert!(reimported.lossless, "{format}: {:?}", reimported.warnings);
+        for (label, nodes) in [
+            ("paragraph", &reimported.doc.as_json()["content"][0]["content"]),
+            (
+                "blockquote",
+                &reimported.doc.as_json()["content"][1]["content"][0]["content"],
+            ),
+        ] {
+            assert_eq!(nodes[0]["text"], "[", "{format}/{label}: {nodes}");
+            assert_eq!(nodes[1]["type"], "wikilink", "{format}/{label}: {nodes}");
+            assert_eq!(nodes[1]["attrs"]["target"], "Guide", "{format}/{label}: {nodes}");
+        }
+    }
+
     // Derived Markdown and HTML re-import of a paragraph containing BOTH
     // literal `[[Guide]]` and literal `{{@123}}` must never promote either
     // literal sequence into an active wikilink or include.
