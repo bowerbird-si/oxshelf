@@ -117,6 +117,10 @@ impl HtmlState {
         let bytes = gap.as_bytes();
         let mut i = 0;
         while i < bytes.len() && (self.tag || self.comment) {
+            if !bytes[i].is_ascii() {
+                i += 1;
+                continue;
+            }
             if self.tag && starts_blank_line(bytes, i) {
                 self.tag = false;
                 self.quote = None;
@@ -448,6 +452,14 @@ a link]]",
                 "<code>\n<span\n\n[ref]: /url '></code>'\n\n[[Hidden]]</code> [[Visible]]",
                 vec!["Visible"],
             ),
+            (
+                "<code\n  title=\"café\">[[Hidden]]</code\n  café 🎉\n >\n[[Visible]]",
+                vec!["Visible"],
+            ),
+            (
+                "<code>\n<span title=\"café 🎉\"\n\n[ref]: /url 'é></code>'\n\n[[Hidden]]</code> [[Visible]]",
+                vec!["Visible"],
+            ),
             ("<code>`</code>` [[Ignored]]</code>", vec![]),
         ];
         for (input, expected) in cases {
@@ -457,5 +469,27 @@ a link]]",
                 .collect();
             assert_eq!(names, expected, "input: {input:?}");
         }
+
+        let mut tag_state = HtmlState {
+            tag: true,
+            ..Default::default()
+        };
+        tag_state.finish_delimited_gap(" café 🎉 > trailing");
+        assert!(!tag_state.tag);
+
+        let mut blank_state = HtmlState {
+            tag: true,
+            quote: Some(b'"'),
+            ..Default::default()
+        };
+        blank_state.finish_delimited_gap(" café 🎉\n\n> after blank");
+        assert!(!blank_state.tag && blank_state.quote.is_none());
+
+        let mut comment_state = HtmlState {
+            comment: true,
+            ..Default::default()
+        };
+        comment_state.finish_delimited_gap(" café 🎉 --> trailing");
+        assert!(!comment_state.comment);
     }
 }

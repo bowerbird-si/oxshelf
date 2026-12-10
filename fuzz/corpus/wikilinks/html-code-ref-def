@@ -4,8 +4,13 @@
 
 [[Hidden]]</code> [[Visible]]
 <code>
-<span
+<span title="café 🎉"
 
-[ref]: /url '></code>'
+[ref]: /url 'é></code>'
 
 [[HiddenToo]]</code> [[VisibleToo]]
+<code
+  title="café">[[HiddenUnicode]]</code
+  café 🎉
+ >
+[[VisibleUnicode]]
