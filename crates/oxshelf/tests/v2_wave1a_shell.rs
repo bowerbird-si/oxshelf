@@ -896,8 +896,8 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
         );
         assert!(tight_html.contains(&format!("/wiki/dist/v2.css?policy={tight_policy}")));
 
-        // 3. Already-open ox-page-menu MUST return 404 after parent-book access is revoked,
-        //    even when the viewer retains a direct page grant and RevisionViewAll!
+        // 3. Session / account switch under identical CSP MUST change the shell policy marker
+        //    so a stale tab cannot SPA-swap across an authentication boundary!
         let rev_reader_role = repo
             .create_role(
                 &admin,
@@ -923,6 +923,22 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
                 },
             )
             .await?;
+        h.sign_in_as(&f, rev_reader.id).await?;
+        let (reader_books_resp, _) = h.get_html("/books").await?;
+        assert_eq!(reader_books_resp.status(), StatusCode::OK);
+        let reader_policy = reader_books_resp
+            .headers()
+            .get("x-oxshelf-shell-policy")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing reader policy header")?;
+        assert!(reader_policy.starts_with("v2-strict-"));
+        assert_ne!(
+            reader_policy, strict_policy,
+            "account/session switch must change shell policy marker even under identical CSP"
+        );
+
+        // 4. Already-open ox-page-menu MUST return 404 after parent-book access is revoked,
+        //    even when the viewer retains a direct page grant and RevisionViewAll!
         let rev_book = repo
             .create_book(
                 &admin,
@@ -1247,6 +1263,78 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             "Second Select all click on 205-book page must clear all selections"
         );
 
+        // Switching to Books tab from /shelves must encode tab=books so refresh/share restores Books!
+        let (_, shelves_html) = h.get_html("/shelves").await?;
+        assert!(shelves_html.contains("id=\"lib-tabs-panel-2\""));
+        let shelves_snap = snapshot_for(&shelves_html, "ox-library")?;
+        let (st, to_books_res) = h
+            .wire_update(json!([{
+                "snapshot": shelves_snap,
+                "updates": {},
+                "calls": [{"method": "switch_tab", "params": ["books"]}]
+            }]))
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        let to_books_snap: Value = serde_json::from_str(
+            to_books_res["components"][0]["snapshot"]
+                .as_str()
+                .ok_or("missing to_books snapshot")?,
+        )?;
+        assert_eq!(
+            to_books_snap["data"]["tab"],
+            json!("books"),
+            "switching to Books from /shelves must encode tab=books in URL state"
+        );
+        let (_, restored_books_html) = h.get_html("/shelves?tab=books").await?;
+        assert!(
+            restored_books_html.contains("id=\"lib-tabs-panel-1\"")
+                && restored_books_html.contains("id=\"lib-table\""),
+            "reloading /shelves?tab=books must restore Books tab"
+        );
+
+        // Batch APIs must deduplicate repeated input IDs across 500-ID chunk boundaries.
+        let shelf = repo
+            .create_shelf(
+                &admin,
+                &ContainerInput {
+                    name: "Dedup Shelf",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        repo.attach_shelf_book(&admin, shelf.entity.key.id, oldest.entity.key.id)
+            .await?;
+        oxshelf_core::collaboration::TagRepo::new(&repo)
+            .replace(
+                &admin,
+                oldest.entity.key,
+                &[Tag {
+                    name: "dedup".into(),
+                    value: "yes".into(),
+                }],
+            )
+            .await?;
+        let mut dup_shelves = vec![shelf.entity.key.id];
+        dup_shelves.extend(1_000_000u64..1_000_510u64);
+        dup_shelves.push(shelf.entity.key.id);
+        let shelf_links = repo.visible_shelf_book_links(&admin, &dup_shelves).await?;
+        assert_eq!(
+            shelf_links.get(&shelf.entity.key.id).map(Vec::len),
+            Some(1),
+            "duplicate shelf IDs across 500-ID chunks must not duplicate members"
+        );
+        let mut dup_books = vec![oldest.entity.key.id];
+        dup_books.extend(1_000_000u64..1_000_510u64);
+        dup_books.push(oldest.entity.key.id);
+        let book_tags = oxshelf_core::collaboration::TagRepo::new(&repo)
+            .for_entities(&admin, oxshelf_core::models::EntityType::Book, &dup_books)
+            .await?;
+        assert_eq!(
+            book_tags.get(&oldest.entity.key.id).map(Vec::len),
+            Some(1),
+            "duplicate book IDs across 500-ID chunks must not duplicate tags"
+        );
+
         // Recently Updated pagination: configure page size 2 and create 3 published pages.
         SettingsRepo::new(&repo)
             .set("lists-page-count-pages", &json!(2))
@@ -1458,10 +1546,13 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
         h.sign_in_as(&f, reader.id).await?;
         let flip_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delay_recent_mismatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delay_recent_same_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flip_for_routes = flip_policy.clone();
         let flip_for_layer = flip_policy.clone();
         let delay_for_routes = delay_recent_mismatch.clone();
         let delay_for_layer = delay_recent_mismatch.clone();
+        let same_delay_for_routes = delay_recent_same_policy.clone();
+        let same_delay_for_layer = delay_recent_same_policy.clone();
         let test_router = h
             .router
             .route(
@@ -1479,9 +1570,11 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                 axum::routing::post({
                     let flag = flip_for_routes;
                     let delay = delay_for_routes.clone();
+                    let same_delay = same_delay_for_routes.clone();
                     move || async move {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
                         delay.store(false, std::sync::atomic::Ordering::SeqCst);
+                        same_delay.store(false, std::sync::atomic::Ordering::SeqCst);
                         StatusCode::NO_CONTENT
                     }
                 }),
@@ -1496,9 +1589,20 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                     }
                 }),
             )
+            .route(
+                "/__test/delay-recent-same-policy",
+                axum::routing::post({
+                    let same_delay = same_delay_for_routes;
+                    move || async move {
+                        same_delay.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
             .layer(axum::middleware::from_fn(move |req: Request<Body>, next: axum::middleware::Next| {
                 let flag = flip_for_layer.clone();
                 let delay = delay_for_layer.clone();
+                let same_delay = same_delay_for_layer.clone();
                 let is_recent_nav = req.uri().path().ends_with("/pages/recently-updated")
                     && req.headers().contains_key("x-livewire-navigate");
                 async move {
@@ -1510,6 +1614,10 @@ async fn wave1a_browser_shell_end_to_end() -> Result {
                             axum::http::HeaderValue::from_static("v2-full-delayed"),
                         );
                         return res;
+                    }
+                    if is_recent_nav && same_delay.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        return next.run(req).await;
                     }
                     let mut res = next.run(req).await;
                     if flag.load(std::sync::atomic::Ordering::SeqCst)

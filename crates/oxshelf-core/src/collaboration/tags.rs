@@ -121,12 +121,18 @@ impl<'a> TagRepo<'a> {
         entity_ids: &[u64],
     ) -> DomainResult<HashMap<u64, Vec<Tag>>> {
         let mut out: HashMap<u64, Vec<Tag>> = HashMap::new();
-        if entity_ids.is_empty() {
+        let unique_ids: Vec<u64> = entity_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_ids.is_empty() {
             return Ok(out);
         }
         let table = self.0.prefix.table("tags");
         let perms = PermissionApplicator::new(self.0, actor);
-        for chunk in entity_ids.chunks(500) {
+        for chunk in unique_ids.chunks(500) {
             let mut q = QueryBuilder::<MySql>::new(format!(
                 "SELECT r.entity_id,r.name,r.value FROM {table} r WHERE r.entity_type="
             ));

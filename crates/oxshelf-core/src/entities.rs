@@ -2216,14 +2216,20 @@ impl Repository {
         actor: &UserContext,
         shelf_ids: &[u64],
     ) -> DomainResult<std::collections::BTreeSet<u64>> {
-        if shelf_ids.is_empty() {
+        let unique_ids: Vec<u64> = shelf_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_ids.is_empty() {
             return Ok(std::collections::BTreeSet::new());
         }
         let membership = self.prefix.table("bookshelves_books");
         let entities = self.prefix.table("entities");
         let perms = PermissionApplicator::new(self, actor);
         let mut out = std::collections::BTreeSet::new();
-        for chunk in shelf_ids.chunks(500) {
+        for chunk in unique_ids.chunks(500) {
             let mut query = QueryBuilder::<MySql>::new(format!(
                 "SELECT DISTINCT m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
             ));
@@ -2255,13 +2261,19 @@ impl Repository {
         shelf_ids: &[u64],
     ) -> DomainResult<std::collections::HashMap<u64, Vec<u64>>> {
         let mut out: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
-        if shelf_ids.is_empty() {
+        let unique_ids: Vec<u64> = shelf_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_ids.is_empty() {
             return Ok(out);
         }
         let membership = self.prefix.table("bookshelves_books");
         let entities = self.prefix.table("entities");
         let perms = PermissionApplicator::new(self, actor);
-        for chunk in shelf_ids.chunks(500) {
+        for chunk in unique_ids.chunks(500) {
             let mut query = QueryBuilder::<MySql>::new(format!(
                 "SELECT m.bookshelf_id, m.book_id FROM {membership} m JOIN {entities} s ON s.id=m.bookshelf_id AND s.type='bookshelf' AND s.deleted_at IS NULL JOIN {entities} e ON e.id=m.book_id AND e.type='book' AND e.deleted_at IS NULL WHERE m.bookshelf_id IN ("
             ));
@@ -2297,13 +2309,19 @@ impl Repository {
         book_ids: &[u64],
     ) -> DomainResult<std::collections::HashMap<u64, usize>> {
         let mut out: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        if book_ids.is_empty() {
+        let unique_ids: Vec<u64> = book_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_ids.is_empty() {
             return Ok(out);
         }
         let entities = self.prefix.table("entities");
         let pages = self.prefix.table("entity_page_data");
         let perms = PermissionApplicator::new(self, actor);
-        for chunk in book_ids.chunks(500) {
+        for chunk in unique_ids.chunks(500) {
             let mut query = QueryBuilder::<MySql>::new(format!(
                 "SELECT e.book_id, CAST(COUNT(*) AS UNSIGNED) AS cnt FROM {entities} e JOIN {pages} p ON p.page_id=e.id LEFT JOIN {entities} b ON b.id=e.book_id AND b.type='book' AND b.deleted_at IS NULL WHERE e.type='page' AND e.deleted_at IS NULL AND p.draft=0 AND e.book_id IN ("
             ));

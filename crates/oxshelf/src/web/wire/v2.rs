@@ -297,10 +297,11 @@ fn html_lang_for_locale(locale: &str) -> String {
         .map_or_else(|| key.replace('_', "-"), |&(_, mapped)| mapped.replace('_', "-"))
 }
 
-/// Computes a stable policy fingerprint combining the v2 navigation mode and the
-/// normalized effective CSP directives (excluding the per-response nonce) so any
-/// CSP policy change forces a full document reload before swapping the DOM.
-pub(super) fn shell_policy_tag(app: &WebApp) -> String {
+/// Computes a stable policy fingerprint combining the v2 navigation mode, the
+/// normalized effective CSP directives (excluding the per-response nonce), and a
+/// non-secret session-bound HMAC digest so any CSP or authentication/session
+/// change forces a full document reload before swapping the DOM.
+pub(super) fn shell_policy_tag(app: &WebApp, actor: &UserContext, csrf_token: &str) -> String {
     let mode = if app.uses_v2_shell() && app.scripts_filtered() {
         "v2-strict"
     } else {
@@ -308,12 +309,14 @@ pub(super) fn shell_policy_tag(app: &WebApp) -> String {
     };
     let (normalized_csp, allow_ext_frames) =
         crate::web::m4c_themes::content_security_policy(&app.config, "__OXSHELF_NONCE__");
+    let principal = format!("{}:{}:{}", actor.id(), actor.security_epoch(), actor.is_guest());
+    let session_digest = oxshelf_core::auth::derive_session_binding(&app.wire_key, &principal, csrf_token);
     let payload = format!(
-        "{mode}\n{normalized_csp}\n{}",
+        "{mode}\n{normalized_csp}\n{}\n{session_digest}",
         if allow_ext_frames { "1" } else { "0" }
     );
     let digest = oxshelf_core::auth::sha256_hex(payload.as_bytes());
-    format!("{mode}-{}", &digest[..16])
+    format!("{mode}-{}", &digest[..24])
 }
 
 /// Renders a v2 shell screen through the unified Oxwire host.
@@ -322,11 +325,11 @@ pub(in crate::web) async fn render_v2(
     path: &str,
     shell: V2ShellData,
 ) -> Result<Response> {
-    let _ = req.actor()?;
+    let actor = req.actor()?.clone();
+    let policy = shell_policy_tag(req.app, &actor, &req.ctx.csrf_token);
     let mut response = forward(req, Method::GET, path, None, Some(shell), Body::empty()).await?;
     match response.status() {
         StatusCode::OK => {
-            let policy = shell_policy_tag(req.app);
             if let Ok(value) = HeaderValue::from_str(&policy) {
                 response.headers_mut().insert(SHELL_POLICY_HEADER, value);
             }
@@ -433,7 +436,7 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
     let can_create_shelf =
         actor.has(Permission::BookshelfCreateAll) || actor.has(Permission::BookshelfCreateOwn);
     let can_navigate = host.app.uses_v2_shell() && host.app.scripts_filtered();
-    let policy_tag = shell_policy_tag(&host.app);
+    let policy_tag = shell_policy_tag(&host.app, actor, &host.view.csrf_token);
 
     let flash_message = host
         .view

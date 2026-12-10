@@ -62,6 +62,8 @@ struct Library {
     #[url(raw, history, except = "")]
     page: String,
     #[locked]
+    default_tab: String,
+    #[locked]
     selected_books: Vec<u64>,
     #[locked]
     collapsed_shelves: Vec<u64>,
@@ -85,7 +87,7 @@ impl oxwire::Hooks for Library {
                 self.page.clear();
             }
             ["tab"] => {
-                if self.tab != "shelves" {
+                if !matches!(self.tab.as_str(), "books" | "shelves") || self.tab == self.default_tab {
                     self.tab.clear();
                 }
                 self.page.clear();
@@ -154,8 +156,13 @@ impl Library {
                 initial_view,
             } = &shell.screen
         {
-            if self.tab.is_empty() && initial_tab == "shelves" {
-                self.tab = "shelves".to_owned();
+            self.default_tab = if initial_tab == "shelves" {
+                "shelves".to_owned()
+            } else {
+                "books".to_owned()
+            };
+            if !matches!(self.tab.as_str(), "books" | "shelves") || self.tab == self.default_tab {
+                self.tab.clear();
             }
             if self.view.is_empty() && initial_view == "grid" {
                 self.view = "grid".to_owned();
@@ -165,11 +172,17 @@ impl Library {
     }
 
     pub fn switch_tab(&mut self, tab: String) {
-        self.tab = if tab == "shelves" {
-            "shelves".to_owned()
+        let target = if tab == "shelves" { "shelves" } else { "books" };
+        let default_tab = if self.default_tab == "shelves" {
+            "shelves"
         } else {
-            String::new()
+            "books"
         };
+        if target == default_tab {
+            self.tab.clear();
+        } else {
+            self.tab = target.to_owned();
+        }
         self.page.clear();
         self.selected_books.clear();
     }
@@ -416,7 +429,12 @@ impl Library {
         let can_navigate = self.can_navigate && host.app.uses_v2_shell() && host.app.scripts_filtered();
         let grouped = self.group != "0";
         let view_mode = if self.view == "grid" { "grid" } else { "table" };
-        let active_tab = if self.tab == "shelves" { "shelves" } else { "books" };
+        let active_tab = match self.tab.as_str() {
+            "books" => "books",
+            "shelves" => "shelves",
+            _ if self.default_tab == "shelves" => "shelves",
+            _ => "books",
+        };
         let sort_field = self.effective_sort();
         let sort_desc = self.effective_desc();
 
@@ -441,21 +459,25 @@ impl Library {
             .entity_cover_paths(&page_keys)
             .await
             .map_err(|err| framework_error(err.into()))?;
+        let page_entities: Vec<Entity> = page_books.iter().map(|b| b.entity.clone()).collect();
+        let page_perms = perm
+            .check_ownable_user_access_batch(
+                &page_entities,
+                &[
+                    Permission::BookUpdate,
+                    Permission::BookDelete,
+                    Permission::RestrictionsManage,
+                ],
+            )
+            .await
+            .map_err(|err| framework_error(err.into()))?;
         let can_export = actor.has(Permission::ContentExport);
         let mut page_book_meta: HashMap<u64, PageBookMeta> = HashMap::with_capacity(page_books.len());
         for b in page_books {
-            let can_update = perm
-                .check_ownable_user_access(&b.entity, Permission::BookUpdate)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
-            let can_delete = perm
-                .check_ownable_user_access(&b.entity, Permission::BookDelete)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
-            let can_permissions = perm
-                .check_ownable_user_access(&b.entity, Permission::RestrictionsManage)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
+            let flags = page_perms.get(&b.entity.key).map(Vec::as_slice).unwrap_or(&[]);
+            let can_update = flags.first().copied().unwrap_or(false);
+            let can_delete = flags.get(1).copied().unwrap_or(false);
+            let can_permissions = flags.get(2).copied().unwrap_or(false);
             let cover_url = covers
                 .get(&b.entity.key)
                 .and_then(|path| safe_image_url(&host.app, path))
@@ -752,6 +774,11 @@ impl Library {
             });
         }
 
+        let shelf_entities: Vec<Entity> = shelf_rows.iter().map(|s| s.entity.clone()).collect();
+        let shelf_perms = perm
+            .check_ownable_user_access_batch(&shelf_entities, &[Permission::BookshelfUpdate])
+            .await
+            .map_err(|err| framework_error(err.into()))?;
         let mut shelves = Vec::with_capacity(shelf_rows.len());
         for s in &shelf_rows {
             let sid = s.entity.key.id;
@@ -779,10 +806,10 @@ impl Library {
                 .or(s.entity.created_at)
                 .and_then(|t| relative_activity_time(t, &now, locale))
                 .unwrap_or_else(|| "recently".to_owned());
-            let can_update = perm
-                .check_ownable_user_access(&s.entity, Permission::BookshelfUpdate)
-                .await
-                .map_err(|err| framework_error(err.into()))?;
+            let can_update = shelf_perms
+                .get(&s.entity.key)
+                .and_then(|flags| flags.first().copied())
+                .unwrap_or(false);
             shelves.push(ShelfRow {
                 id: sid,
                 name: s.entity.name.clone(),
@@ -967,18 +994,21 @@ impl LibrarySnapshot {
         if !grouped || self.shelves.is_empty() {
             return filtered;
         }
+        let mut by_shelf: HashMap<u64, Vec<&BookRow>> = HashMap::new();
+        for &b in &filtered {
+            by_shelf.entry(b.shelf_id).or_default().push(b);
+        }
         let mut ordered = Vec::with_capacity(filtered.len());
         for shelf in &self.shelves {
-            for &b in &filtered {
-                if b.shelf_id == shelf.id {
-                    ordered.push(b);
-                }
+            if let Some(mut items) = by_shelf.remove(&shelf.id) {
+                ordered.append(&mut items);
             }
         }
-        for &b in &filtered {
-            if b.shelf_id == 0 {
-                ordered.push(b);
-            }
+        if let Some(mut unshelved) = by_shelf.remove(&0) {
+            ordered.append(&mut unshelved);
+        }
+        for (_, mut leftover) in by_shelf {
+            ordered.append(&mut leftover);
         }
         ordered
     }
@@ -1045,13 +1075,16 @@ fn build_groups(
         })];
     }
 
+    let mut by_shelf: HashMap<u64, Vec<&BookRow>> = HashMap::new();
+    for &b in page_books {
+        by_shelf.entry(b.shelf_id).or_default().push(b);
+    }
+
     let mut groups = Vec::new();
     for shelf in shelves {
-        let items: Vec<&BookRow> = page_books
-            .iter()
-            .copied()
-            .filter(|b| b.shelf_id == shelf.id)
-            .collect();
+        let Some(items) = by_shelf.remove(&shelf.id) else {
+            continue;
+        };
         if items.is_empty() {
             continue;
         }
@@ -1075,8 +1108,9 @@ fn build_groups(
         }));
     }
 
-    let unshelved: Vec<&BookRow> = page_books.iter().copied().filter(|b| b.shelf_id == 0).collect();
-    if !unshelved.is_empty() {
+    if let Some(unshelved) = by_shelf.remove(&0)
+        && !unshelved.is_empty()
+    {
         let (book_count, pages) = shelf_totals
             .get(&0)
             .copied()

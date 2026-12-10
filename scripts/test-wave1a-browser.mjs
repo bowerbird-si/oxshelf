@@ -394,8 +394,34 @@ async function run() {
     'restored Cmd+K dialog focus restoration works after history.back()',
   );
 
-  // 10c. Verify overlapping navigation ignores a superseded late policy-mismatched response!
+  // 10c. Verify overlapping navigation ignores a superseded late SAME-POLICY response!
   const testOrigin = originUrl.origin;
+  const sameDelayRes = await fetch(`${testOrigin}/__test/delay-recent-same-policy`, { method: 'POST' });
+  assert.equal(sameDelayRes.status, 204, 'delay-recent-same-policy endpoint failed');
+  await cdp.eval(`(() => {
+    window.__oxOverlapMarker = 'kept-on-same-policy-overlap';
+    const recentLink = document.querySelector('#sidebar a[href*="/pages/recently-updated"][wire\\\\:navigate]');
+    const homeLink = document.querySelector('#sidebar a[href$="/wiki/"][wire\\\\:navigate], #sidebar a[href$="/wiki"][wire\\\\:navigate]');
+    if (!recentLink || !homeLink) throw new Error('sidebar nav links not found');
+    recentLink.click();
+    setTimeout(() => homeLink.click(), 30);
+  })()`);
+  await cdp.waitFor(
+    `document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-same-policy-overlap'`,
+    'second click landed on Home during same-policy overlap',
+  );
+  await new Promise((r) => setTimeout(r, 380));
+  assert.equal(
+    await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-same-policy-overlap'`),
+    true,
+    'superseded same-policy navigation A must not replace navigation B',
+  );
+  await fetch(`${testOrigin}/__test/reset-policy`, { method: 'POST' });
+
+  // Return to Library, then also test overlapping navigation when A has a mismatched policy!
+  await cdp.eval(`document.querySelector('#sidebar a[href*="/books"][wire\\\\:navigate]')?.click()`);
+  await cdp.waitFor(`Boolean(document.querySelector('#lib-rows'))`, 'returned to Library for mismatched-policy overlap test');
+
   const delayRes = await fetch(`${testOrigin}/__test/delay-recent-mismatch`, { method: 'POST' });
   assert.equal(delayRes.status, 204, 'delay-recent-mismatch endpoint failed');
   await cdp.eval(`(() => {
@@ -413,7 +439,7 @@ async function run() {
   // Wait past the 250ms delay so the superseded link-A response definitely finishes and must NOT hijack location!
   await new Promise((r) => setTimeout(r, 380));
   assert.equal(
-    await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && window.__oxOverlapMarker === 'kept-on-overlap'`),
+    await cdp.eval(`!location.pathname.includes('/pages/recently-updated') && document.body.innerText.includes('Workspace overview') && window.__oxOverlapMarker === 'kept-on-overlap'`),
     true,
     'superseded policy-mismatched navigation A must not hijack navigation B',
   );

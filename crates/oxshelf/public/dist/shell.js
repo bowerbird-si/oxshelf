@@ -18,6 +18,7 @@
   let libraryCursorIndex = -1;
   let activeNavigateSeq = 0;
   let pendingNavigate = null;
+  const inFlightNavFetches = new Map();
 
   const COPY_BOUND = Symbol.for('oxshelf.codeCopy.bound');
   const FOCUS_BOUND = Symbol.for('oxshelf.dialogFocus.bound');
@@ -53,36 +54,63 @@
     return idx === -1 ? href : href.slice(0, idx);
   }
 
+  function registerInFlight(entry) {
+    let bucket = inFlightNavFetches.get(entry.key);
+    if (!bucket) {
+      bucket = new Set();
+      inFlightNavFetches.set(entry.key, bucket);
+    }
+    bucket.add(entry);
+  }
+
+  function unregisterInFlight(entry) {
+    const bucket = inFlightNavFetches.get(entry.key);
+    if (!bucket) return;
+    bucket.delete(entry);
+    if (bucket.size === 0) {
+      inFlightNavFetches.delete(entry.key);
+    }
+  }
+
   window.fetch = async function oxShelfPolicyFetch(input, init) {
     const navFetch = isNavigateFetch(input, init);
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
-    let boundNav = null;
-    if (navFetch) {
-      const reqHref = resolveHref(input);
-      if (
-        pendingNavigate &&
-        (!reqHref ||
-          pendingNavigate.href === reqHref ||
-          withoutHash(pendingNavigate.href) === withoutHash(reqHref))
-      ) {
-        boundNav = pendingNavigate;
-        pendingNavigate = null;
-      }
-    }
-    const response = await origFetch(input, init);
     if (!navFetch) {
-      return response;
+      return origFetch(input, init);
+    }
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+    const reqHref = resolveHref(input);
+    const reqKey = withoutHash(reqHref);
+    const entry = {
+      href: reqHref,
+      key: reqKey,
+      boundSeq: null,
+      requestedHref: reqHref,
+    };
+    if (pendingNavigate && (!reqKey || pendingNavigate.key === reqKey)) {
+      entry.boundSeq = pendingNavigate.seq;
+      entry.requestedHref = pendingNavigate.href;
+      pendingNavigate = null;
+    }
+    registerInFlight(entry);
+    let response;
+    try {
+      response = await origFetch(input, init);
+    } finally {
+      unregisterInFlight(entry);
+    }
+    const superseded =
+      Boolean(signal?.aborted) || (entry.boundSeq !== null && entry.boundSeq !== activeNavigateSeq);
+    if (superseded) {
+      throw new DOMException('Superseded OxShelf navigation ignored.', 'AbortError');
     }
     const currentPolicy = shellMeta('ox-shell-policy');
     const destPolicy = response.headers.get('X-OxShelf-Shell-Policy') || '';
     if (!currentPolicy || !destPolicy || destPolicy !== currentPolicy) {
-      const superseded =
-        Boolean(signal?.aborted) || !boundNav || boundNav.seq !== activeNavigateSeq;
-      if (!superseded) {
-        const candidate = response.url || boundNav.href || window.location.href;
+      if (entry.boundSeq !== null) {
+        const candidate = response.url || entry.requestedHref || window.location.href;
         try {
           const parsed = new URL(candidate, window.location.href);
-          const requested = new URL(boundNav.href, window.location.href);
+          const requested = new URL(entry.requestedHref || candidate, window.location.href);
           if (
             !parsed.hash &&
             requested.hash &&
@@ -566,7 +594,18 @@
     saveSidebarUi();
     activeNavigateSeq += 1;
     if (!event.detail?.cached && event.detail?.url?.href) {
-      pendingNavigate = { seq: activeNavigateSeq, href: event.detail.url.href };
+      const href = event.detail.url.href;
+      const key = withoutHash(href);
+      const existing = inFlightNavFetches.get(key);
+      if (existing && existing.size > 0) {
+        existing.forEach((entry) => {
+          entry.boundSeq = activeNavigateSeq;
+          entry.requestedHref = href;
+        });
+        pendingNavigate = null;
+      } else {
+        pendingNavigate = { seq: activeNavigateSeq, href, key };
+      }
     } else {
       pendingNavigate = null;
     }

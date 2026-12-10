@@ -551,6 +551,11 @@ impl<'a> JointPermissionBuilder<'a> {
     }
 }
 
+enum OwnableCheck {
+    Resolved(bool),
+    NeedsRules { action: Permission, fallback: bool },
+}
+
 /// Applies BookStack's direct and query-level visibility rules for a user.
 pub struct PermissionApplicator<'a> {
     repo: &'a Repository,
@@ -588,6 +593,142 @@ impl<'a> PermissionApplicator<'a> {
         {
             return Ok(false);
         }
+        match self.classify_ownable_permission(entity, permission)? {
+            OwnableCheck::Resolved(allowed) => Ok(allowed),
+            OwnableCheck::NeedsRules { action, fallback } => {
+                let rules = JointPermissionBuilder(self.repo)
+                    .load_rules(db, &chain(entity).collect::<Vec<_>>())
+                    .await?;
+                let status =
+                    EntityPermissionEvaluator::evaluate(entity, &rules, self.user.role_ids(), false, action)?;
+                Ok(status.map_or(fallback, PermissionStatus::allows))
+            }
+        }
+    }
+
+    /// Evaluates `permissions` across all supplied `entities` using batched rule reads and the
+    /// same `EntityPermissionEvaluator` as [`Self::check_ownable_user_access`].
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, entities: &[oxshelf_core::models::Entity]) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::permissions::{Permission, PermissionApplicator};
+    /// let results = PermissionApplicator::new(repo, actor)
+    ///     .check_ownable_user_access_batch(entities, &[Permission::BookUpdate, Permission::BookDelete])
+    ///     .await?;
+    /// # let _ = results;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn check_ownable_user_access_batch(
+        &self,
+        entities: &[Entity],
+        permissions: &[Permission],
+    ) -> DomainResult<HashMap<EntityKey, Vec<bool>>> {
+        let mut out: HashMap<EntityKey, Vec<bool>> = HashMap::with_capacity(entities.len());
+        if entities.is_empty() || permissions.is_empty() {
+            for entity in entities {
+                out.insert(entity.key, Vec::new());
+            }
+            return Ok(out);
+        }
+        if self.user.role_ids().is_empty() {
+            for entity in entities {
+                out.insert(entity.key, vec![false; permissions.len()]);
+            }
+            return Ok(out);
+        }
+
+        let mut need_rules = false;
+        let mut need_draft_view = false;
+        for entity in entities {
+            for &permission in permissions {
+                if permission == Permission::View && entity.key.kind == EntityType::Page {
+                    need_draft_view = true;
+                }
+                if matches!(
+                    self.classify_ownable_permission(entity, permission)?,
+                    OwnableCheck::NeedsRules { .. }
+                ) {
+                    need_rules = true;
+                }
+            }
+        }
+
+        let mut rules_by_key: HashMap<EntityKey, Vec<EntityPermission>> = HashMap::new();
+        let mut db = if need_rules || need_draft_view {
+            Some(self.repo.pool.acquire().await?)
+        } else {
+            None
+        };
+        if need_rules {
+            let mut unique_keys: Vec<EntityKey> = Vec::new();
+            let mut seen: HashSet<EntityKey> = HashSet::new();
+            for entity in entities {
+                for key in chain(entity) {
+                    if seen.insert(key) {
+                        unique_keys.push(key);
+                    }
+                }
+            }
+            let conn = db
+                .as_mut()
+                .ok_or(DomainError::Invalid("missing database connection"))?;
+            let builder = JointPermissionBuilder(self.repo);
+            for chunk in unique_keys.chunks(250) {
+                for rule in builder.load_rules(conn, chunk).await? {
+                    rules_by_key
+                        .entry(EntityKey::new(rule.entity_id, rule.entity_type))
+                        .or_default()
+                        .push(rule);
+                }
+            }
+        }
+
+        for entity in entities {
+            let mut entity_rules = Vec::new();
+            if need_rules {
+                for key in chain(entity) {
+                    if let Some(rows) = rules_by_key.get(&key) {
+                        entity_rules.extend(rows.iter().cloned());
+                    }
+                }
+            }
+            let mut flags = Vec::with_capacity(permissions.len());
+            for &permission in permissions {
+                if permission == Permission::View && entity.key.kind == EntityType::Page {
+                    let conn = db
+                        .as_mut()
+                        .ok_or(DomainError::Invalid("missing database connection"))?;
+                    if !self.repo.draft_visible_to(conn, self.user, entity).await? {
+                        flags.push(false);
+                        continue;
+                    }
+                }
+                let allowed = match self.classify_ownable_permission(entity, permission)? {
+                    OwnableCheck::Resolved(allowed) => allowed,
+                    OwnableCheck::NeedsRules { action, fallback } => {
+                        let status = EntityPermissionEvaluator::evaluate(
+                            entity,
+                            &entity_rules,
+                            self.user.role_ids(),
+                            false,
+                            action,
+                        )?;
+                        status.map_or(fallback, PermissionStatus::allows)
+                    }
+                };
+                flags.push(allowed);
+            }
+            out.insert(entity.key, flags);
+        }
+        Ok(out)
+    }
+
+    fn classify_ownable_permission(
+        &self,
+        entity: &Entity,
+        permission: Permission,
+    ) -> DomainResult<OwnableCheck> {
         let name = permission.as_str();
         let (prefix, action) = name.split_once('-').unwrap_or((entity.key.kind.as_str(), name));
         let base = format!("{prefix}-{action}");
@@ -598,21 +739,21 @@ impl<'a> PermissionApplicator<'a> {
             "create" => Permission::Create,
             "update" => Permission::Update,
             "delete" => Permission::Delete,
-            _ if matches!(prefix, "restrictions" | "image" | "attachment" | "comment") => return Ok(allowed),
+            _ if matches!(prefix, "restrictions" | "image" | "attachment" | "comment") => {
+                return Ok(OwnableCheck::Resolved(allowed));
+            }
             _ => return Err(DomainError::Invalid("expected an entity permission alias")),
         };
         if matches!(prefix, "image" | "attachment" | "comment") {
-            return Ok(allowed);
+            return Ok(OwnableCheck::Resolved(allowed));
         }
         if self.user.is_admin() {
-            return Ok(true);
+            return Ok(OwnableCheck::Resolved(true));
         }
-        let rules = JointPermissionBuilder(self.repo)
-            .load_rules(db, &chain(entity).collect::<Vec<_>>())
-            .await?;
-        let status =
-            EntityPermissionEvaluator::evaluate(entity, &rules, self.user.role_ids(), false, action)?;
-        Ok(status.map_or(allowed, PermissionStatus::allows))
+        Ok(OwnableCheck::NeedsRules {
+            action,
+            fallback: allowed,
+        })
     }
 
     pub(crate) async fn require(
