@@ -393,17 +393,12 @@ fn scan_prose(
     }
 }
 
-fn ends_with_odd_backslashes(s: &str) -> bool {
-    s.as_bytes().iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
-}
-
 pub(crate) fn valid_doc_wikilink(raw: &str, label: Option<&str>) -> bool {
     !raw.contains('|')
+        && !raw.contains('\\')
         && !raw.contains("{{@")
-        && !ends_with_odd_backslashes(raw)
-        && label.is_none_or(|s| {
-            !s.contains('|') && !s.contains("{{@") && !ends_with_odd_backslashes(s) && part(s).is_some()
-        })
+        && label
+            .is_none_or(|s| !s.contains('|') && !s.contains('\\') && !s.contains("{{@") && part(s).is_some())
         && raw.len() + label.map_or(0, |s| s.len() + 1) <= MAX_TARGET
         && target(raw).is_some()
 }

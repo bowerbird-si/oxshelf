@@ -386,7 +386,7 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         .flatten()
         .filter_map(|n| n["text"].as_str())
         .collect();
-    assert!(para_text.contains("{{@101}}"), "{para}");
+    assert_eq!(para_text, "{{@101}}  ");
     assert_eq!(code_text, "{{@102}}");
     assert_eq!(mention_label, "{{@103}}");
     assert_eq!(code_block_text, "{{@104}}");
@@ -394,28 +394,87 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     assert_eq!(rt["content"][3]["attrs"]["alt"], "Alt {{@106}}");
     assert_eq!(rt["content"][4]["attrs"]["code"], "flowchart TD\nA[{{@107}}]");
 
-    // Wikilink target and label fields must reject include openers and odd
-    // trailing backslashes so a wikilink cannot trigger PageIncludeParser or
-    // escape its closing `]]` / `|` delimiter on re-import.
+    // Wikilink target and label fields must reject include openers and
+    // backslashes so a wikilink cannot trigger PageIncludeParser or be altered
+    // by Markdown/HTML escape processing on re-import.
     for bad in [
         json!({"type": "wikilink", "attrs": {"target": "Page {{@123}}"}}),
         json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "See {{@123}}"}}),
         json!({"type": "wikilink", "attrs": {"target": "Guide\\"}}),
         json!({"type": "wikilink", "attrs": {"target": "Guide", "label": "Read\\"}}),
         json!({"type": "wikilink", "attrs": {"target": "Guide\\", "label": "Read"}}),
+        json!({"type": "wikilink", "attrs": {"target": "Guide\\\\", "label": "Read\\\\"}}),
     ] {
         assert!(validate(&root(vec![json!({"type": "paragraph", "content": [bad]})])).is_err());
     }
-    let even_slash_wiki = validate(&root(vec![json!({
-        "type": "paragraph",
-        "content": [{"type": "wikilink", "attrs": {"target": "Guide\\\\", "label": "Read\\\\"}}]
-    })]))?;
-    let even_slash_rt = from_html(&render_html(&even_slash_wiki)?);
-    assert!(even_slash_rt.lossless, "{:?}", even_slash_rt.warnings);
-    assert_eq!(
-        even_slash_rt.doc.as_json()["content"][0]["content"][0]["type"],
-        "wikilink"
-    );
+
+    // A literal backslash in an unmarked text node immediately before a
+    // wikilink or includeTag must preserve both the literal backslash and the
+    // following symbolic node across HTML and Markdown roundtrips (including
+    // HTML-fallback containers such as blockquotes).
+    let slash_before_symbols = validate(&root(vec![
+        json!({
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "\\"},
+                {"type": "wikilink", "attrs": {"target": "Handbook/Guide#Start", "label": "Open guide"}},
+                {"type": "text", "text": " \\"},
+                {"type": "includeTag", "attrs": {"target": "{{@123#section}}"}}
+            ]
+        }),
+        json!({
+            "type": "blockquote",
+            "content": [{
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": "\\"},
+                    {"type": "wikilink", "attrs": {"target": "Handbook/Guide#Start", "label": "Open guide"}},
+                    {"type": "text", "text": " \\"},
+                    {"type": "includeTag", "attrs": {"target": "{{@123#section}}"}}
+                ]
+            }]
+        }),
+    ]))?;
+    let slash_html = render_html(&slash_before_symbols)?;
+    let slash_md = render_markdown(&slash_before_symbols)?;
+    for (format, reimported) in [
+        ("html", from_html(&slash_html)),
+        ("markdown", from_markdown(&slash_md)),
+    ] {
+        assert!(reimported.lossless, "{format}: {:?}", reimported.warnings);
+        let doc_json = reimported.doc.as_json();
+        for (label, nodes) in [
+            ("paragraph", &doc_json["content"][0]["content"]),
+            ("blockquote", &doc_json["content"][1]["content"][0]["content"]),
+        ] {
+            let arr = nodes.as_array().ok_or("expected inline array")?;
+            assert_eq!(arr[0]["type"], "text", "{format}/{label}: {nodes}");
+            assert_eq!(arr[0]["text"], "\\", "{format}/{label}: {nodes}");
+            assert_eq!(arr[1]["type"], "wikilink", "{format}/{label}: {nodes}");
+            assert_eq!(
+                arr[1]["attrs"]["target"], "Handbook/Guide#Start",
+                "{format}/{label}: {nodes}"
+            );
+            assert_eq!(
+                arr[1]["attrs"]["label"], "Open guide",
+                "{format}/{label}: {nodes}"
+            );
+            let between: String = arr[2..arr.len() - 1]
+                .iter()
+                .map(|n| {
+                    assert_eq!(n["type"], "text", "{format}/{label}: {nodes}");
+                    n["text"].as_str().unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(between, " \\", "{format}/{label}: {nodes}");
+            let last = arr.last().ok_or("expected trailing includeTag")?;
+            assert_eq!(last["type"], "includeTag", "{format}/{label}: {nodes}");
+            assert_eq!(
+                last["attrs"]["target"], "{{@123#section}}",
+                "{format}/{label}: {nodes}"
+            );
+        }
+    }
 
     // Derived Markdown and HTML re-import of a paragraph containing BOTH
     // literal `[[Guide]]` and literal `{{@123}}` must never promote either

@@ -50,6 +50,7 @@ pub fn render_html(doc: &Doc) -> DomainResult<String> {
 struct SplitTrailing {
     brace: bool,
     bracket: bool,
+    backslash: bool,
 }
 
 fn escaped(out: &mut Output, value: &str) -> fmt::Result {
@@ -112,6 +113,11 @@ fn write_guarded_text(
     } else {
         "<span>[</span>"
     };
+    let backslash_guard = if markdown_html {
+        "<span>&#92;</span>"
+    } else {
+        "<span>\\</span>"
+    };
     let bytes = value.as_bytes();
     let mut last = 0;
     let mut i = 0;
@@ -142,6 +148,12 @@ fn write_guarded_text(
     {
         write_plain(out, prefix)?;
         out.write_str(bracket_guard)
+    } else if split_brackets
+        && split_trailing.backslash
+        && let Some(prefix) = rest.strip_suffix('\\')
+    {
+        write_plain(out, prefix)?;
+        out.write_str(backslash_guard)
     } else {
         write_plain(out, rest)
     }
@@ -384,6 +396,15 @@ fn children(out: &mut Output, node: &Node, escape_symbols: bool, in_code: bool) 
             }
             if !in_code && child.text.ends_with('[') && next_len >= 1 && next_bytes[0] == b'[' {
                 split.bracket = true;
+            }
+            if !in_code
+                && child.text.ends_with('\\')
+                && node
+                    .children
+                    .get(idx + 1)
+                    .is_some_and(|next| matches!(next.kind, Kind::Wikilink | Kind::IncludeTag))
+            {
+                split.backslash = true;
             }
             open_braces = if split.brace { 0 } else { run_braces };
         } else {
