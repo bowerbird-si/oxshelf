@@ -37,6 +37,15 @@ pub struct PageDocDraftInput {
     /// assert_eq!(input.expected_draft_generation, 0);
     /// ```
     pub expected_draft_generation: u64,
+    /// Optional replacement draft title. When omitted, an existing private
+    /// draft's title is preserved.
+    ///
+    /// ```
+    /// let mut input = oxshelf_core::doc::PageDocDraftInput::new(serde_json::json!({"type":"doc"}), 3, 0);
+    /// input.name = Some("Draft title".into());
+    /// assert_eq!(input.name.as_deref(), Some("Draft title"));
+    /// ```
+    pub name: Option<String>,
 }
 
 impl PageDocDraftInput {
@@ -51,6 +60,7 @@ impl PageDocDraftInput {
             doc,
             expected_revision_count,
             expected_draft_generation,
+            name: None,
         }
     }
 }
@@ -119,6 +129,66 @@ impl PageDocPublishInput {
     }
 }
 
+/// A private autosave based on an older published revision, returned so the
+/// author can recover or copy its content before discarding it.
+///
+/// ```
+/// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+/// assert_eq!(stale.doc.as_json()["type"], "doc");
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct StalePageDocDraft {
+    /// Title saved in the stale private draft.
+    ///
+    /// ```
+    /// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+    /// let _ = &stale.title;
+    /// # }
+    /// ```
+    pub title: String,
+    /// Validated editor document recovered from the stale private draft.
+    ///
+    /// ```
+    /// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+    /// assert_eq!(stale.doc.as_json()["type"], "doc");
+    /// # }
+    /// ```
+    pub doc: Doc,
+    /// Warnings from converting a legacy stale private draft.
+    ///
+    /// ```
+    /// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+    /// assert_eq!(stale.lossless, stale.conversion_warnings.is_empty());
+    /// # }
+    /// ```
+    pub conversion_warnings: Vec<ConversionWarning>,
+    /// Whether the stale private draft converted without loss.
+    ///
+    /// ```
+    /// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+    /// let _ = stale.lossless;
+    /// # }
+    /// ```
+    pub lossless: bool,
+    /// Published revision count the stale private draft was based on, if known.
+    ///
+    /// ```
+    /// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+    /// let _ = stale.base_revision_count;
+    /// # }
+    /// ```
+    pub base_revision_count: Option<u32>,
+    /// Generation token required to discard this stale draft.
+    ///
+    /// ```
+    /// # fn example(stale: oxshelf_core::doc::StalePageDocDraft) {
+    /// assert_ne!(stale.draft_generation, 0);
+    /// # }
+    /// ```
+    pub draft_generation: u64,
+}
+
 /// Private editor projection of a page and its concurrency tokens.
 ///
 /// ```
@@ -128,6 +198,14 @@ impl PageDocPublishInput {
 /// ```
 #[derive(Clone, Debug)]
 pub struct PageDocEditorState {
+    /// Page title (from the active private draft if one exists, otherwise the published page).
+    ///
+    /// ```
+    /// # fn example(state: oxshelf_core::doc::PageDocEditorState) {
+    /// let _ = &state.title;
+    /// # }
+    /// ```
+    pub title: String,
     /// Validated editor document.
     ///
     /// ```
@@ -160,7 +238,7 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub revision_count: u32,
-    /// Private generation to use as the next autosave precondition.
+    /// Private generation to use as the next autosave or discard precondition.
     ///
     /// ```
     /// # fn example(state: oxshelf_core::doc::PageDocEditorState) {
@@ -168,7 +246,7 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub draft_generation: u64,
-    /// Whether the caller has a private autosave.
+    /// Whether the caller has a private autosave (active or stale).
     ///
     /// ```
     /// # fn example(state: oxshelf_core::doc::PageDocEditorState) {
@@ -176,6 +254,15 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub has_draft: bool,
+    /// Recoverable private draft based on an older published revision, if another
+    /// publish happened after the draft was saved.
+    ///
+    /// ```
+    /// # fn example(state: oxshelf_core::doc::PageDocEditorState) {
+    /// let needs_resolution = state.stale_draft.is_some();
+    /// # }
+    /// ```
+    pub stale_draft: Option<StalePageDocDraft>,
     /// Existing editor identifier, such as `"wysiwyg2024"`.
     ///
     /// ```
@@ -262,43 +349,99 @@ impl Projection {
     }
 }
 
-struct PrivateDoc {
+pub(super) struct PrivateDoc {
     revision_id: u32,
-    base: u32,
+    title: String,
+    base_revision: Option<u32>,
     generation: Option<u64>,
     version: Option<u32>,
     json: Option<String>,
+    warnings_json: Option<String>,
     html: String,
     markdown: String,
+    updated_at: Option<time::OffsetDateTime>,
 }
 crate::db::row_projection!(PrivateDoc {
     revision_id,
-    base,
+    title,
+    base_revision,
     generation,
     version,
     json,
+    warnings_json,
     html,
-    markdown
+    markdown,
+    updated_at
 });
 
+#[derive(Clone, Copy)]
+struct VersionStamp {
+    id: u32,
+    updated_at: Option<time::OffsetDateTime>,
+}
+crate::db::row_projection!(VersionStamp { id, updated_at });
+
+type LatestVersion = Option<VersionStamp>;
+
 impl PrivateDoc {
-    fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         self.generation.unwrap_or(u64::from(self.revision_id))
     }
 
-    fn convert(&self, page: &Page) -> Option<ConversionResult> {
+    fn is_stale(&self, page: &Page, latest_version: LatestVersion) -> bool {
+        if page.draft {
+            return false;
+        }
+        if let Some(base) = self.base_revision {
+            return base != page.revision_count;
+        }
+        // Pre-Wave-3 legacy update_draft with no oxshelf_revision_docs row:
+        // treat as stale if any published version was written after it.
+        latest_version.is_some_and(|version| {
+            version.id > self.revision_id
+                || matches!((self.updated_at, version.updated_at), (Some(d), Some(v)) if d < v)
+        }) || matches!((self.updated_at, page.entity.updated_at), (Some(d), Some(p)) if d < p)
+    }
+
+    fn project(&self) -> ConversionResult {
         match (self.version, &self.json) {
-            (Some(version), Some(json)) if self.base == page.revision_count => {
-                Some(read_doc(version, json).map_or_else(
-                    || legacy_projection(&self.html, &self.markdown),
-                    lossless_projection,
-                ))
-            }
-            // Do not silently rebase a stale block autosave onto a newer publication.
-            (Some(_), _) => None,
-            _ => Some(legacy_projection(&self.html, &self.markdown)),
+            (Some(version), Some(json)) => read_doc(version, json).map_or_else(
+                || legacy_projection(&self.html, &self.markdown),
+                |doc| {
+                    let warnings = decode_warnings(self.warnings_json.as_deref());
+                    let lossless = warnings.is_empty();
+                    ConversionResult {
+                        doc,
+                        warnings,
+                        lossless,
+                    }
+                },
+            ),
+            _ => legacy_projection(&self.html, &self.markdown),
         }
     }
+}
+
+fn encode_warnings(warnings: &[ConversionWarning]) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let messages: Vec<&str> = warnings.iter().map(ConversionWarning::message).collect();
+    serde_json::to_string(&messages).ok()
+}
+
+fn decode_warnings(raw: Option<&str>) -> Vec<ConversionWarning> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut warnings: Vec<ConversionWarning> = serde_json::from_str::<Vec<String>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(ConversionWarning::from_message)
+        .collect();
+    warnings.sort_unstable();
+    warnings.dedup();
+    warnings
 }
 
 type CanonicalDoc = (String, u32, String);
@@ -372,7 +515,7 @@ impl Repository {
         Ok((actor, page))
     }
 
-    async fn private_doc_on(
+    pub(super) async fn private_doc_on(
         &self,
         db: &mut DbConn,
         actor: &UserContext,
@@ -381,8 +524,9 @@ impl Repository {
         let revs = self.table("page_revisions");
         let docs = self.table("oxshelf_revision_docs");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT r.id AS revision_id,r.revision_number AS base,d.draft_generation AS generation,
-                    d.doc_schema_version AS version,d.doc AS json,r.html,r.markdown
+            "SELECT r.id AS revision_id,r.name AS title,d.base_revision_count AS base_revision,
+                    d.draft_generation AS generation,d.doc_schema_version AS version,d.doc AS json,
+                    d.conversion_warnings AS warnings_json,r.html,r.markdown,r.updated_at
              FROM {revs} r LEFT JOIN {docs} d ON d.revision_id=r.id
              WHERE r.page_id=? AND r.created_by=? AND r.type='update_draft'
              ORDER BY r.updated_at{},r.id DESC LIMIT 1",
@@ -394,7 +538,17 @@ impl Repository {
         .await?)
     }
 
-    async fn draft_high_water_on(&self, db: &mut DbConn, page: u64) -> DomainResult<u64> {
+    async fn latest_version_on(&self, db: &mut DbConn, page_id: u64) -> DomainResult<LatestVersion> {
+        let revs = self.table("page_revisions");
+        Ok(crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT id,updated_at FROM {revs} WHERE page_id=? AND type='version' ORDER BY id DESC LIMIT 1"
+        )))
+        .bind(page_id)
+        .fetch_optional(db)
+        .await?)
+    }
+
+    pub(super) async fn draft_high_water_on(&self, db: &mut DbConn, page: u64) -> DomainResult<u64> {
         let table = self.table("oxshelf_page_extensions");
         Ok(crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT draft_generation FROM {table} WHERE page_id=?"
@@ -405,7 +559,7 @@ impl Repository {
         .unwrap_or(0))
     }
 
-    async fn advance_draft_generation(
+    pub(super) async fn advance_draft_generation(
         &self,
         db: &mut DbConn,
         page: u64,
@@ -427,6 +581,30 @@ impl Repository {
         .execute(db)
         .await?;
         Ok(next)
+    }
+
+    pub(super) async fn record_legacy_draft_generation(
+        &self,
+        db: &mut DbConn,
+        page: u64,
+        revision: u32,
+        base_revision: u32,
+    ) -> DomainResult<u64> {
+        let docs = self.table("oxshelf_revision_docs");
+        let existing: Option<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT draft_generation FROM {docs} WHERE revision_id=?"
+        )))
+        .bind(revision)
+        .fetch_optional(&mut *db)
+        .await?;
+        let high_water = self.draft_high_water_on(db, page).await?;
+        let current = existing.unwrap_or(u64::from(revision));
+        let generation = self
+            .advance_draft_generation(db, page, high_water, current)
+            .await?;
+        self.upsert_revision_doc(db, revision, None, None, generation, Some(base_revision), None)
+            .await?;
+        Ok(generation)
     }
 
     async fn canonical_row_on(&self, db: &mut DbConn, page: u64) -> DomainResult<Option<CanonicalDoc>> {
@@ -487,37 +665,57 @@ impl Repository {
         doc: &Doc,
         generation: u64,
     ) -> DomainResult<()> {
-        self.write_revision_json(db, revision, &doc.as_json().to_string(), generation)
-            .await
+        let json = doc.as_json().to_string();
+        self.upsert_revision_doc(
+            db,
+            revision,
+            Some(&json),
+            Some(DOC_SCHEMA_VERSION),
+            generation,
+            None,
+            None,
+        )
+        .await
     }
 
-    async fn write_revision_json(
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_revision_doc(
         &self,
         db: &mut DbConn,
         revision: u32,
-        json: &str,
+        json: Option<&str>,
+        version: Option<u32>,
         generation: u64,
+        base_revision: Option<u32>,
+        warnings: Option<&str>,
     ) -> DomainResult<()> {
         let table = self.table("oxshelf_revision_docs");
         let conflict = match self.kind() {
             DbKind::MySql | DbKind::MariaDb => {
-                "ON DUPLICATE KEY UPDATE doc=VALUES(doc),doc_schema_version=VALUES(doc_schema_version),draft_generation=VALUES(draft_generation),updated_at=CURRENT_TIMESTAMP"
+                "ON DUPLICATE KEY UPDATE doc=VALUES(doc),doc_schema_version=VALUES(doc_schema_version),draft_generation=VALUES(draft_generation),base_revision_count=VALUES(base_revision_count),conversion_warnings=VALUES(conversion_warnings),updated_at=CURRENT_TIMESTAMP"
             }
             DbKind::Sqlite | DbKind::Postgres => {
-                "ON CONFLICT (revision_id) DO UPDATE SET doc=excluded.doc,doc_schema_version=excluded.doc_schema_version,draft_generation=excluded.draft_generation,updated_at=CURRENT_TIMESTAMP"
+                "ON CONFLICT (revision_id) DO UPDATE SET doc=excluded.doc,doc_schema_version=excluded.doc_schema_version,draft_generation=excluded.draft_generation,base_revision_count=excluded.base_revision_count,conversion_warnings=excluded.conversion_warnings,updated_at=CURRENT_TIMESTAMP"
             }
         };
         crate::db::query(AssertSqlSafe(format!(
-            "INSERT INTO {table} (revision_id,doc,doc_schema_version,draft_generation) VALUES (?,?,?,?) {conflict}"
-        ))).bind(revision).bind(json).bind(DOC_SCHEMA_VERSION).bind(generation)
-            .execute(db).await?;
+            "INSERT INTO {table} (revision_id,doc,doc_schema_version,draft_generation,base_revision_count,conversion_warnings) VALUES (?,?,?,?,?,?) {conflict}"
+        )))
+        .bind(revision)
+        .bind(json)
+        .bind(version)
+        .bind(generation)
+        .bind(base_revision)
+        .bind(warnings)
+        .execute(db)
+        .await?;
         Ok(())
     }
 
     pub(super) async fn restorable_doc(&self, db: &mut DbConn, old: &Revision) -> DomainResult<Option<Doc>> {
         let table = self.table("oxshelf_revision_docs");
         let row: Option<(u32, String)> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT doc_schema_version,doc FROM {table} WHERE revision_id=?"
+            "SELECT doc_schema_version,doc FROM {table} WHERE revision_id=? AND doc IS NOT NULL AND doc_schema_version IS NOT NULL"
         )))
         .bind(old.id)
         .fetch_optional(db)
@@ -544,10 +742,15 @@ impl Repository {
         actor: &UserContext,
         page_id: u64,
     ) -> DomainResult<PageDocEditorState> {
-        let (page, private, high_water, canonical) = {
+        let (page, private, latest_version, high_water, canonical) = {
             let mut db = self.pool.begin_snapshot().await?;
             let (actor, page) = self.block_editor_on(&mut db, actor, page_id).await?;
             let private = self.private_doc_on(&mut db, &actor, &page).await?;
+            let latest_version = if private.is_some() && !page.draft {
+                self.latest_version_on(&mut db, page_id).await?
+            } else {
+                None
+            };
             let high_water = if page.draft {
                 self.draft_high_water_on(&mut db, page_id).await?
             } else {
@@ -555,31 +758,65 @@ impl Repository {
             };
             let canonical = self.canonical_row_on(&mut db, page_id).await?;
             db.commit().await?;
-            (page, private, high_water, canonical)
+            (page, private, latest_version, high_water, canonical)
         };
         let generation = effective_generation(&page, private.as_ref(), high_water);
         let mut base = read_canonical(canonical, &page).map_or_else(
             || legacy_projection(&page.html, &page.markdown),
             lossless_projection,
         );
-        let converted = if let Some(mut private) = private.as_ref().and_then(|draft| draft.convert(&page)) {
-            private.warnings.append(&mut base.warnings);
-            private.warnings.sort_unstable();
-            private.warnings.dedup();
-            private.lossless = private.warnings.is_empty();
-            private
-        } else {
-            base
-        };
-        Ok(PageDocEditorState {
-            doc: converted.doc,
-            conversion_warnings: converted.warnings,
-            lossless: converted.lossless,
-            revision_count: page.revision_count,
-            draft_generation: generation,
-            has_draft: private.is_some(),
-            editor: page.editor,
-        })
+        match private {
+            Some(draft) if draft.is_stale(&page, latest_version) => {
+                let stale = draft.project();
+                Ok(PageDocEditorState {
+                    title: page.entity.name,
+                    doc: base.doc,
+                    conversion_warnings: base.warnings,
+                    lossless: base.lossless,
+                    revision_count: page.revision_count,
+                    draft_generation: generation,
+                    has_draft: true,
+                    stale_draft: Some(StalePageDocDraft {
+                        title: draft.title,
+                        doc: stale.doc,
+                        conversion_warnings: stale.warnings,
+                        lossless: stale.lossless,
+                        base_revision_count: draft.base_revision,
+                        draft_generation: generation,
+                    }),
+                    editor: page.editor,
+                })
+            }
+            Some(draft) => {
+                let mut active = draft.project();
+                active.warnings.append(&mut base.warnings);
+                active.warnings.sort_unstable();
+                active.warnings.dedup();
+                active.lossless = active.warnings.is_empty();
+                Ok(PageDocEditorState {
+                    title: draft.title,
+                    doc: active.doc,
+                    conversion_warnings: active.warnings,
+                    lossless: active.lossless,
+                    revision_count: page.revision_count,
+                    draft_generation: generation,
+                    has_draft: true,
+                    stale_draft: None,
+                    editor: page.editor,
+                })
+            }
+            None => Ok(PageDocEditorState {
+                title: page.entity.name,
+                doc: base.doc,
+                conversion_warnings: base.warnings,
+                lossless: base.lossless,
+                revision_count: page.revision_count,
+                draft_generation: generation,
+                has_draft: false,
+                stale_draft: None,
+                editor: page.editor,
+            }),
+        }
     }
 
     /// Saves a private block autosave without rewriting a published page.
@@ -601,21 +838,73 @@ impl Repository {
     ) -> DomainResult<PageDocDraftSaved> {
         let expected_revision = u32::try_from(input.expected_revision_count)
             .map_err(|_| DomainError::Invalid("revision count must be nonnegative"))?;
+        if let Some(name) = input.name.as_deref() {
+            validate_name(name)?;
+        }
         let doc = doc::validate(&input.doc)?;
         let mut projection = Projection::new(&doc)?;
+
+        // Compute conversion warnings from any legacy private draft outside the domain lock.
+        let preflight_legacy = {
+            let mut db = self.pool.begin_snapshot().await?;
+            let (snap_actor, snap_page) = self.block_editor_on(&mut db, actor, page_id).await?;
+            let private = self.private_doc_on(&mut db, &snap_actor, &snap_page).await?;
+            db.commit().await?;
+            private.filter(|draft| draft.json.is_none()).map(|draft| {
+                let warnings = encode_warnings(&legacy_projection(&draft.html, &draft.markdown).warnings);
+                (draft.revision_id, draft.html, draft.markdown, warnings)
+            })
+        };
+
         let mut tx = self.begin_domain().await?;
         let (actor, mut page) = self.block_editor_on(&mut tx, actor, page_id).await?;
         check_revision_count(Some(expected_revision), &page)?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
+        let latest_version = if private.is_some() && !page.draft {
+            self.latest_version_on(&mut tx, page_id).await?
+        } else {
+            None
+        };
+        if let Some(draft) = private.as_ref().filter(|d| d.is_stale(&page, latest_version)) {
+            return Err(DomainError::StaleDraftConflict {
+                base_revision: draft.base_revision,
+                current_revision: page.revision_count,
+                draft_generation: draft.generation(),
+            });
+        }
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
         let current = effective_generation(&page, private.as_ref(), high_water);
         check_generation(input.expected_draft_generation, current)?;
         let generation = self
             .advance_draft_generation(&mut tx, page_id, high_water, current)
             .await?;
+
+        let draft_title = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .or_else(|| private.as_ref().map(|d| d.title.as_str()))
+            .unwrap_or(&page.entity.name)
+            .to_owned();
+        let preserved_warnings = match private.as_ref() {
+            Some(draft) if draft.json.is_some() => draft.warnings_json.clone(),
+            Some(draft) => match &preflight_legacy {
+                Some((rid, html, md, warnings))
+                    if *rid == draft.revision_id && html == &draft.html && md == &draft.markdown =>
+                {
+                    warnings.clone()
+                }
+                _ => encode_warnings(&legacy_projection(&draft.html, &draft.markdown).warnings),
+            },
+            None => None,
+        };
+
         projection.apply(&mut page);
         // An unpublished page is itself the owner's private draft.
         if page.draft {
+            if input.name.is_some() {
+                page.entity.name = draft_title.clone();
+            }
             self.write_page(&mut tx, &actor, &page).await?;
             self.write_canonical_json(&mut tx, page_id, &projection.json, &projection.hash)
                 .await?;
@@ -630,11 +919,25 @@ impl Repository {
         };
         let table = self.table("page_revisions");
         crate::db::query(AssertSqlSafe(format!(
-            "UPDATE {table} SET name=?,html=?,text=?,markdown=?,revision_number=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
-        ))).bind(&page.entity.name).bind(&page.html).bind(&page.text).bind(&page.markdown)
-            .bind(page.revision_count).bind(id).execute(&mut *tx).await?;
-        self.write_revision_json(&mut tx, id, &projection.json, generation)
-            .await?;
+            "UPDATE {table} SET name=?,html=?,text=?,markdown=?,revision_number=0,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+        )))
+        .bind(&draft_title)
+        .bind(&page.html)
+        .bind(&page.text)
+        .bind(&page.markdown)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        self.upsert_revision_doc(
+            &mut tx,
+            id,
+            Some(&projection.json),
+            Some(DOC_SCHEMA_VERSION),
+            generation,
+            Some(page.revision_count),
+            preserved_warnings.as_deref(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(PageDocDraftSaved {
             draft_generation: generation,
@@ -642,21 +945,33 @@ impl Repository {
         })
     }
 
-    /// Removes only the caller's private autosave revision.
+    /// Removes only the caller's private autosave revision if its generation
+    /// matches `expected_draft_generation`.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
-    /// let discarded = repo.discard_page_doc_draft(actor, 7).await?;
+    /// let state = repo.load_page_doc_for_edit(actor, 7).await?;
+    /// let discarded = repo.discard_page_doc_draft(actor, 7, state.draft_generation).await?;
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn discard_page_doc_draft(&self, actor: &UserContext, page_id: u64) -> DomainResult<bool> {
+    pub async fn discard_page_doc_draft(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        expected_draft_generation: u64,
+    ) -> DomainResult<bool> {
         let mut tx = self.begin_domain().await?;
         let (actor, page) = self.block_editor_on(&mut tx, actor, page_id).await?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
+        let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+        let current = effective_generation(&page, private.as_ref(), high_water);
+        if private.is_none() && expected_draft_generation == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        check_generation(expected_draft_generation, current)?;
         if private.is_some() {
-            let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-            let current = effective_generation(&page, private.as_ref(), high_water);
             self.advance_draft_generation(&mut tx, page_id, high_water, current)
                 .await?;
         }
@@ -702,6 +1017,18 @@ impl Repository {
         let (actor, mut page) = self.block_editor_on(&mut tx, actor, page_id).await?;
         check_revision_count(Some(input.expected_revision_count), &page)?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
+        let latest_version = if private.is_some() && !page.draft {
+            self.latest_version_on(&mut tx, page_id).await?
+        } else {
+            None
+        };
+        if let Some(draft) = private.as_ref().filter(|d| d.is_stale(&page, latest_version)) {
+            return Err(DomainError::StaleDraftConflict {
+                base_revision: draft.base_revision,
+                current_revision: page.revision_count,
+                draft_generation: draft.generation(),
+            });
+        }
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
         let current = effective_generation(&page, private.as_ref(), high_water);
         check_generation(input.expected_draft_generation, current)?;
@@ -720,7 +1047,7 @@ impl Repository {
             .is_none_or(|name| name.trim() == page.entity.name);
         if !page.draft && unchanged_content && title_unchanged && summary.is_none() {
             // No-op edits preserve even legacy markup that conversion cannot represent.
-            if current > high_water {
+            if private.is_some() {
                 self.advance_draft_generation(&mut tx, page_id, high_water, current)
                     .await?;
             }
@@ -762,6 +1089,10 @@ impl Repository {
                 .rebuild(&mut tx, Some(key(page_id)), None)
                 .await?;
         }
+        if private.is_some() {
+            self.advance_draft_generation(&mut tx, page_id, high_water, current)
+                .await?;
+        }
         self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
         let revision = self
             .insert_revision_row(
@@ -775,8 +1106,16 @@ impl Repository {
         if attach {
             self.write_canonical_json(&mut tx, page_id, &projection.json, &projection.hash)
                 .await?;
-            self.write_revision_json(&mut tx, revision, &projection.json, 0)
-                .await?;
+            self.upsert_revision_doc(
+                &mut tx,
+                revision,
+                Some(&projection.json),
+                Some(DOC_SCHEMA_VERSION),
+                0,
+                Some(page.revision_count),
+                None,
+            )
+            .await?;
         }
         self.prune_revisions(&mut tx, page_id).await?;
         let event = if initial {

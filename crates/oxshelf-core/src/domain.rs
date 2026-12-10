@@ -58,6 +58,25 @@ pub enum DomainError {
         /// Generation of the live draft.
         actual: u64,
     },
+    /// A private draft is based on an older published revision and must be resolved first.
+    ///
+    /// ```
+    /// let conflict = oxshelf_core::DomainError::StaleDraftConflict {
+    ///     base_revision: Some(1),
+    ///     current_revision: 2,
+    ///     draft_generation: 5,
+    /// };
+    /// assert_eq!(conflict.to_string(), "stale private draft must be discarded before saving or publishing");
+    /// ```
+    #[error("stale private draft must be discarded before saving or publishing")]
+    StaleDraftConflict {
+        /// Published revision count the stale private draft was based on, if known.
+        base_revision: Option<u32>,
+        /// Current published revision count of the page.
+        current_revision: u32,
+        /// Generation token required to discard the stale private draft.
+        draft_generation: u64,
+    },
     /// Rejected or unprocessable HTML.
     #[error("HTML purification failed")]
     Html(#[from] laravel_rust_purifier::PurifierError),

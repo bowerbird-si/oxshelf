@@ -346,9 +346,23 @@ impl DbPool {
     // A coherent editor read without the domain lock or row locks.
     pub(crate) async fn begin_snapshot(&self) -> sqlx::Result<DbTx> {
         let session = match &self.0 {
-            DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => Session::MySql(Native::Transaction(
-                Box::pin(pool.begin_with("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")).await?,
-            )),
+            DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => {
+                let mut conn = Box::pin(pool.acquire()).await?;
+                // SET TRANSACTION scopes REPEATABLE READ to this single
+                // transaction so WITH CONSISTENT SNAPSHOT remains snapshot-
+                // isolated even when the server default is READ COMMITTED.
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    .execute(&mut *conn)
+                    .await?;
+                let tx = Box::pin(Transaction::begin(
+                    conn,
+                    Some(sqlx::SqlSafeStr::into_sql_str(
+                        "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+                    )),
+                ))
+                .await?;
+                Session::MySql(Native::Transaction(tx))
+            }
             DbBackend::Postgres(pool) => Session::Postgres(Native::Transaction(
                 Box::pin(pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).await?,
             )),
@@ -466,5 +480,105 @@ fn sqlite_write_busy(error: &sqlx::Error) -> bool {
 impl From<MySqlPool> for DbPool {
     fn from(pool: MySqlPool) -> Self {
         Self(DbBackend::MySql(pool))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::AssertSqlSafe;
+
+    async fn verify_read_committed_snapshot(env_key: &str, kind: DbKind) {
+        let url = std::env::var(env_key).expect("database URL required for ignored test");
+        let options = MySqlConnectOptions::from_str(&url).expect("valid MySQL URL");
+        let raw = MySqlPoolOptions::new()
+            .max_connections(4)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options)
+            .await
+            .expect("connect pool");
+        let pool = match kind {
+            DbKind::MariaDb => DbPool(DbBackend::MariaDb(raw.clone())),
+            _ => DbPool(DbBackend::MySql(raw.clone())),
+        };
+        let table = format!("`snap_rc_{}`", ulid::Ulid::new().to_string().to_ascii_lowercase());
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE TABLE {table} (id INT PRIMARY KEY, val INT NOT NULL) ENGINE=InnoDB"
+        )))
+        .execute(&raw)
+        .await
+        .expect("create scratch table");
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (id, val) VALUES (1, 10)"
+        )))
+        .execute(&raw)
+        .await
+        .expect("seed scratch table");
+
+        let mut snap = pool.begin_snapshot().await.expect("begin_snapshot");
+        let first: i64 =
+            crate::db::query_scalar(AssertSqlSafe(format!("SELECT val FROM {table} WHERE id = 1")))
+                .fetch_one(&mut *snap)
+                .await
+                .expect("first snapshot read");
+        assert_eq!(first, 10);
+
+        sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET val = 20 WHERE id = 1")))
+            .execute(&raw)
+            .await
+            .expect("concurrent committed update");
+
+        let second: i64 =
+            crate::db::query_scalar(AssertSqlSafe(format!("SELECT val FROM {table} WHERE id = 1")))
+                .fetch_one(&mut *snap)
+                .await
+                .expect("second snapshot read");
+        assert_eq!(
+            second, 10,
+            "begin_snapshot must hold a repeatable-read snapshot under READ COMMITTED"
+        );
+        snap.commit().await.expect("commit snapshot");
+
+        let after: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT val FROM {table} WHERE id = 1")))
+            .fetch_one(&raw)
+            .await
+            .expect("post-commit read");
+        assert_eq!(after, 20);
+
+        let iso_var = if kind == DbKind::MariaDb {
+            "SELECT @@SESSION.tx_isolation"
+        } else {
+            "SELECT @@SESSION.transaction_isolation"
+        };
+        let session_iso: String = sqlx::query_scalar(iso_var)
+            .fetch_one(&raw)
+            .await
+            .expect("read session isolation");
+        assert_eq!(session_iso, "READ-COMMITTED");
+
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&raw)
+            .await
+            .expect("drop scratch table");
+        raw.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_MYSQL_URL"]
+    async fn mysql_begin_snapshot_holds_repeatable_read_under_read_committed() {
+        verify_read_committed_snapshot("TEST_MYSQL_URL", DbKind::MySql).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_MARIADB_URL"]
+    async fn mariadb_begin_snapshot_holds_repeatable_read_under_read_committed() {
+        verify_read_committed_snapshot("TEST_MARIADB_URL", DbKind::MariaDb).await;
     }
 }

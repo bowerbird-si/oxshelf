@@ -367,9 +367,11 @@ const KNOWLEDGE_GRAPH_DDL: &[&str] = &[
 
 const REVISION_DOC_DDL: &[&str] = &["`__P__oxshelf_revision_docs` (
     revision_id INT UNSIGNED PRIMARY KEY,
-    doc LONGTEXT NOT NULL,
-    doc_schema_version INT UNSIGNED NOT NULL,
+    doc LONGTEXT NULL,
+    doc_schema_version INT UNSIGNED NULL,
     draft_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    base_revision_count INT UNSIGNED NULL,
+    conversion_warnings TEXT NULL,
     created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     CONSTRAINT `__P__oxshelf_revision_doc_fk` FOREIGN KEY (revision_id)

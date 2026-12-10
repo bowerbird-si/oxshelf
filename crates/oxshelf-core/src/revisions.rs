@@ -539,6 +539,9 @@ impl Repository {
         self.apply_page_input(actor, &mut page, input)?;
         let saved = if page.draft {
             self.write_page(&mut tx, actor, &page).await?;
+            let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+            self.advance_draft_generation(&mut tx, page_id, high_water, high_water)
+                .await?;
             if input.html.is_some() || input.markdown.is_some() {
                 block_doc::invalidate_page_doc(&mut tx, &self.prefix, page_id).await?;
                 self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
@@ -580,10 +583,7 @@ impl Repository {
                 self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
                     .await?
             };
-            let docs = self.table("oxshelf_revision_docs");
-            crate::db::query(AssertSqlSafe(format!("DELETE FROM {docs} WHERE revision_id=?")))
-                .bind(id)
-                .execute(&mut *tx)
+            self.record_legacy_draft_generation(&mut tx, page_id, id, page.revision_count)
                 .await?;
             SavedDraft::Update(self.revision_on(&mut tx, page_id, id, "update_draft").await?)
         };
@@ -1301,8 +1301,13 @@ impl Repository {
     /// Removes the actor's autosave for a visible page.
     pub async fn destroy_user_draft(&self, actor: &UserContext, page: u64) -> DomainResult<()> {
         let mut tx = self.begin_domain().await?;
-        self.editable_page(&mut tx, actor, page, Permission::View).await?;
+        let current_page = self.editable_page(&mut tx, actor, page, Permission::View).await?;
         if !actor.is_guest() {
+            if let Some(draft) = self.private_doc_on(&mut tx, actor, &current_page).await? {
+                let high_water = self.draft_high_water_on(&mut tx, page).await?;
+                self.advance_draft_generation(&mut tx, page, high_water, draft.generation())
+                    .await?;
+            }
             self.clear_update_draft(&mut tx, actor.id(), page).await?;
         }
         tx.commit().await?;

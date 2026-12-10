@@ -195,9 +195,11 @@ ALTER TABLE "__PREFIX__oxshelf_page_extensions" ADD COLUMN draft_generation INTE
 
 CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_revision_docs" (
     revision_id INTEGER NOT NULL,
-    doc TEXT NOT NULL,
-    doc_schema_version INTEGER NOT NULL,
+    doc TEXT,
+    doc_schema_version INTEGER,
     draft_generation INTEGER NOT NULL DEFAULT 0 CHECK (draft_generation >= 0),
+    base_revision_count INTEGER CHECK (base_revision_count IS NULL OR base_revision_count >= 0),
+    conversion_warnings TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (revision_id),

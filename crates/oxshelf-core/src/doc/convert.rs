@@ -31,6 +31,10 @@ impl ConversionWarning {
     pub fn message(&self) -> &str {
         &self.0
     }
+
+    pub(crate) fn from_message(message: String) -> Self {
+        Self(message)
+    }
 }
 
 /// Validated projection of legacy content and any losses incurred.

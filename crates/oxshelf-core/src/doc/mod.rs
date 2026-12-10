@@ -17,6 +17,7 @@ pub use render::{render_html, render_markdown, render_plain_text, source_hash};
 pub use schema::Doc;
 pub use storage::{
     PageDocDraftInput, PageDocDraftSaved, PageDocEditorState, PageDocPublishInput, PageDocPublished,
+    StalePageDocDraft,
 };
 pub use validate::{DocValidationError, parse_and_validate, validate};
 
