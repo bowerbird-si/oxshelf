@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
-use dom_query::{Document, NodeRef};
 use serde_json::{Map, Value, json};
 
 use super::{
+    dom::{DomArena, NodeId, parse_bounded_fragment},
     schema::Doc,
     validate::{
         MAX_BYTES, MAX_CELLS, MAX_DEPTH, MAX_MERMAID, MAX_NODES, MAX_SCENE, MAX_TEXT_NODE, include, safe_id,
@@ -148,384 +148,7 @@ fn rejected(reason: &str) -> ConversionResult {
 /// assert!(result.lossless);
 /// ```
 pub fn from_html(html: &str) -> ConversionResult {
-    from_html_inner(html, None, html, false, false)
-}
-
-fn decode_symbol_entity(bytes: &[u8]) -> Option<(usize, char)> {
-    if bytes.first() != Some(&b'&') {
-        return None;
-    }
-    for &(name, ch) in &[
-        (b"&lsqb;" as &[u8], '['),
-        (b"&lbrack;", '['),
-        (b"&rsqb;", ']'),
-        (b"&rbrack;", ']'),
-        (b"&lcub;", '{'),
-        (b"&lbrace;", '{'),
-        (b"&rcub;", '}'),
-        (b"&rbrace;", '}'),
-    ] {
-        if bytes.starts_with(name) {
-            return Some((name.len(), ch));
-        }
-    }
-    if bytes.get(1) != Some(&b'#') {
-        return None;
-    }
-    let (radix, mut j) = match bytes.get(2) {
-        Some(b'x' | b'X') => (16u32, 3usize),
-        _ => (10u32, 2usize),
-    };
-    let start_digits = j;
-    let mut value: u32 = 0;
-    while j < bytes.len() {
-        let d = match bytes[j] {
-            b'0'..=b'9' => u32::from(bytes[j] - b'0'),
-            b'a'..=b'f' if radix == 16 => u32::from(bytes[j] - b'a') + 10,
-            b'A'..=b'F' if radix == 16 => u32::from(bytes[j] - b'A') + 10,
-            _ => break,
-        };
-        value = value.saturating_mul(radix).saturating_add(d);
-        j += 1;
-    }
-    if j == start_digits {
-        return None;
-    }
-    if bytes.get(j) == Some(&b';') {
-        j += 1;
-    }
-    let ch = match value {
-        91 => '[',
-        93 => ']',
-        123 => '{',
-        125 => '}',
-        _ => return None,
-    };
-    Some((j, ch))
-}
-
-fn raw_text_html_tag(name: &str) -> Option<&'static str> {
-    ["script", "style", "textarea", "title", "xmp", "plaintext"]
-        .into_iter()
-        .find(|tag| name.eq_ignore_ascii_case(tag))
-}
-
-fn foreign_breakout_or_integration_tag(name: &str) -> bool {
-    [
-        "b",
-        "big",
-        "blockquote",
-        "body",
-        "br",
-        "center",
-        "code",
-        "dd",
-        "desc",
-        "div",
-        "dl",
-        "dt",
-        "em",
-        "embed",
-        "foreignobject",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "head",
-        "hr",
-        "i",
-        "img",
-        "li",
-        "listing",
-        "menu",
-        "meta",
-        "nobr",
-        "ol",
-        "p",
-        "pre",
-        "ruby",
-        "s",
-        "small",
-        "span",
-        "strong",
-        "strike",
-        "sub",
-        "sup",
-        "table",
-        "title",
-        "tt",
-        "u",
-        "ul",
-        "var",
-        "annotation-xml",
-    ]
-    .into_iter()
-    .any(|tag| name.eq_ignore_ascii_case(tag))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HtmlTagState {
-    TagName,
-    BeforeAttrName,
-    AttrName,
-    AfterAttrName,
-    BeforeAttrValue,
-    UnquotedAttrValue,
-    QuotedAttrValue(u8),
-}
-
-/// Conservatively bounds HTML tag, comment, and declaration tokens before
-/// `Document::fragment` allocates an arena. Because this preflight never skips
-/// bytes for quotes, comments, or raw-text modes, tokenizer or namespace quirks
-/// cannot hide tag-dense payloads from the pre-DOM bound.
-fn html_tag_budget_fits(html: &str) -> bool {
-    const MAX_TAG_TOKENS: usize = MAX_NODES + 2048;
-    let bytes = html.as_bytes();
-    let mut open_like = 0usize;
-    let mut close_like = 0usize;
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'<' {
-            let next = bytes[i + 1];
-            if next == b'/' {
-                close_like += 1;
-                if close_like > MAX_TAG_TOKENS {
-                    return false;
-                }
-            } else if next.is_ascii_alphabetic() || matches!(next, b'!' | b'?') {
-                open_like += 1;
-                if open_like > MAX_TAG_TOKENS {
-                    return false;
-                }
-            }
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Wraps HTML character references that decode to `[`, `]`, `{`, or `}` outside
-/// tags, comments, and raw-text elements in the internal unforgeable escape tag
-/// so `from_html` never promotes entity-encoded brackets or braces into active
-/// wikilinks or includes.
-fn guard_html_entities<'a>(html: &'a str, esc_tag: &str) -> Result<std::borrow::Cow<'a, str>, &'static str> {
-    if !html.contains('&') {
-        return Ok(std::borrow::Cow::Borrowed(html));
-    }
-    let bytes = html.as_bytes();
-    let mut out = String::new();
-    let mut last = 0usize;
-    let mut i = 0usize;
-    let mut wrapped = 0usize;
-    let mut in_comment = false;
-    let mut in_bogus_comment = false;
-    let mut tag_state: Option<HtmlTagState> = None;
-    let mut pending_foreign = false;
-    let mut pending_raw_text: Option<&'static str> = None;
-    let mut last_tag_byte = 0u8;
-    let mut in_foreign = false;
-    let mut raw_text: Option<&'static str> = None;
-
-    while i < bytes.len() {
-        if in_comment {
-            if bytes[i..].starts_with(b"-->") {
-                in_comment = false;
-                i += 3;
-            } else if bytes[i..].starts_with(b"--!>") {
-                in_comment = false;
-                i += 4;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_bogus_comment {
-            if bytes[i] == b'>' {
-                in_bogus_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(state) = tag_state {
-            let b = bytes[i];
-            let next_state = match state {
-                HtmlTagState::TagName => match b {
-                    b'>' => None,
-                    b'/' => Some(HtmlTagState::BeforeAttrName),
-                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrName),
-                    _ => Some(HtmlTagState::TagName),
-                },
-                HtmlTagState::BeforeAttrName => match b {
-                    b'>' => None,
-                    b'/' => Some(HtmlTagState::BeforeAttrName),
-                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrName),
-                    _ => Some(HtmlTagState::AttrName),
-                },
-                HtmlTagState::AttrName => match b {
-                    b'>' => None,
-                    b'=' => Some(HtmlTagState::BeforeAttrValue),
-                    b'/' => Some(HtmlTagState::BeforeAttrName),
-                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::AfterAttrName),
-                    _ => Some(HtmlTagState::AttrName),
-                },
-                HtmlTagState::AfterAttrName => match b {
-                    b'>' => None,
-                    b'=' => Some(HtmlTagState::BeforeAttrValue),
-                    b'/' => Some(HtmlTagState::BeforeAttrName),
-                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::AfterAttrName),
-                    _ => Some(HtmlTagState::AttrName),
-                },
-                HtmlTagState::BeforeAttrValue => match b {
-                    b'>' => None,
-                    b'"' | b'\'' => Some(HtmlTagState::QuotedAttrValue(b)),
-                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrValue),
-                    _ => Some(HtmlTagState::UnquotedAttrValue),
-                },
-                HtmlTagState::UnquotedAttrValue => match b {
-                    b'>' => None,
-                    _ if b.is_ascii_whitespace() => Some(HtmlTagState::BeforeAttrName),
-                    _ => Some(HtmlTagState::UnquotedAttrValue),
-                },
-                HtmlTagState::QuotedAttrValue(q) => {
-                    if b == q {
-                        Some(HtmlTagState::BeforeAttrName)
-                    } else {
-                        Some(HtmlTagState::QuotedAttrValue(q))
-                    }
-                }
-            };
-            if next_state.is_none() {
-                if pending_foreign && last_tag_byte != b'/' {
-                    in_foreign = true;
-                }
-                if let Some(raw) = pending_raw_text {
-                    raw_text = Some(raw);
-                }
-                pending_foreign = false;
-                pending_raw_text = None;
-                last_tag_byte = 0;
-            } else if !b.is_ascii_whitespace() {
-                last_tag_byte = b;
-            }
-            tag_state = next_state;
-            i += 1;
-            continue;
-        }
-        if let Some(active_raw) = raw_text {
-            if active_raw != "plaintext" && bytes[i] == b'<' && bytes.get(i + 1) == Some(&b'/') {
-                let name_start = i + 2;
-                let mut name_end = name_start;
-                while name_end < bytes.len()
-                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
-                {
-                    name_end += 1;
-                }
-                let valid_delim = bytes
-                    .get(name_end)
-                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
-                if valid_delim && html[name_start..name_end].eq_ignore_ascii_case(active_raw) {
-                    raw_text = None;
-                    tag_state = Some(HtmlTagState::TagName);
-                    i = name_end;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"<!--") {
-            i += 4;
-            if bytes.get(i) == Some(&b'>') {
-                i += 1;
-            } else if bytes[i..].starts_with(b"->") {
-                i += 2;
-            } else {
-                in_comment = true;
-            }
-            continue;
-        }
-        if bytes[i] == b'<'
-            && let Some(&next) = bytes.get(i + 1)
-            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
-        {
-            let close = next == b'/';
-            let bogus = matches!(next, b'!' | b'?')
-                || (close && !bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic));
-            if bogus {
-                in_bogus_comment = true;
-                i += 2;
-                continue;
-            }
-            let name_start = i + 1 + usize::from(close);
-            let mut name_end = name_start;
-            while name_end < bytes.len()
-                && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
-            {
-                name_end += 1;
-            }
-            let tag_name = &html[name_start..name_end];
-            let valid_delim = bytes
-                .get(name_end)
-                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
-            if valid_delim {
-                if close {
-                    if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
-                        in_foreign = false;
-                    }
-                } else if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
-                    pending_foreign = true;
-                } else if in_foreign {
-                    if foreign_breakout_or_integration_tag(tag_name) {
-                        in_foreign = false;
-                    }
-                } else if let Some(raw) = raw_text_html_tag(tag_name) {
-                    pending_raw_text = Some(raw);
-                }
-            }
-            tag_state = Some(HtmlTagState::TagName);
-            last_tag_byte = 0;
-            i = name_end;
-            continue;
-        }
-        if bytes[i] == b'&'
-            && let Some((len, ch)) = decode_symbol_entity(&bytes[i..])
-        {
-            wrapped += 1;
-            if wrapped > MAX_NODES {
-                return Err("HTML exceeds conversion node or nesting limits");
-            }
-            if out.is_empty() {
-                out.reserve(html.len() + 64);
-            }
-            out.push_str(&html[last..i]);
-            out.push('<');
-            out.push_str(esc_tag);
-            out.push('>');
-            out.push(ch);
-            out.push_str("</");
-            out.push_str(esc_tag);
-            out.push('>');
-            if out.len() > MAX_BYTES {
-                return Err("HTML input exceeds 2 MiB");
-            }
-            i += len;
-            last = i;
-            continue;
-        }
-        i += 1;
-    }
-    if out.is_empty() {
-        Ok(std::borrow::Cow::Borrowed(html))
-    } else {
-        out.push_str(&html[last..]);
-        if out.len() <= MAX_BYTES {
-            Ok(std::borrow::Cow::Owned(out))
-        } else {
-            Err("HTML input exceeds 2 MiB")
-        }
-    }
+    from_html_inner(html, None, html, false)
 }
 
 fn collect_doc_symbols(
@@ -560,49 +183,28 @@ fn from_html_inner(
     escape_tag: Option<&str>,
     raw_source: &str,
     source_is_markdown: bool,
-    wrapped_markdown_escapes: bool,
 ) -> ConversionResult {
     if raw_html.len() > MAX_BYTES {
         return rejected("HTML input exceeds 2 MiB");
     }
-    if !html_tag_budget_fits(raw_html) {
+    let Ok(arena) = parse_bounded_fragment(raw_html) else {
         return rejected("HTML exceeds conversion node or nesting limits");
-    }
-    let owned_tag;
-    let effective_tag = if let Some(tag) = escape_tag {
-        Some(tag)
-    } else if raw_html.contains('&') {
-        owned_tag = unique_escape_tag(raw_html);
-        Some(owned_tag.as_str())
-    } else {
-        None
     };
-    let html = match effective_tag {
-        Some(tag) => match guard_html_entities(raw_html, tag) {
-            Ok(guarded) => guarded,
-            Err(reason) => return rejected(reason),
-        },
-        None => std::borrow::Cow::Borrowed(raw_html),
-    };
-    if matches!(html, std::borrow::Cow::Owned(_)) && !html_tag_budget_fits(html.as_ref()) {
-        return rejected("HTML exceeds conversion node or nesting limits");
-    }
-    let dom = Document::fragment(html.as_ref());
-    let Some(root) = dom.root().first_element_child() else {
+    let Some(root) = arena.root_element() else {
         return result(Doc::empty(), BTreeSet::new());
     };
-    // Bound DOM depth before recursive processing. HTML parsing uses an arena,
-    // so even very deeply nested input does not recurse during destruction.
-    let mut budget = 0;
-    if !dom_fits(root, 0, &mut budget) {
+    if !arena.fits(root) {
         return rejected("HTML exceeds conversion node or nesting limits");
     }
     let mut converter = Converter {
-        escape_tag: effective_tag,
-        ..Converter::default()
+        arena: &arena,
+        warnings: BTreeSet::new(),
+        budget: Budget::default(),
+        escape_tag,
+        merge_next_text: false,
     };
     let output = converter
-        .blocks(root.children_it(false))
+        .blocks(arena.children(root))
         .and_then(|children| converter.node("doc", Attrs::new(), children));
     let Ok(output) = output else {
         converter.warnings.insert(ConversionWarning(
@@ -618,7 +220,7 @@ fn from_html_inner(
         }
     };
     // Cross-check exact graph wikilinks (across the full document budget) and
-    // PageIncludeParser include tags (against the original unguarded legacy DOM)
+    // PageIncludeParser include tags (against the original unguarded DOM runs)
     // so no symbol can be silently dropped, altered, or newly activated without
     // a conversion warning.
     let mut doc_links = Vec::new();
@@ -632,25 +234,7 @@ fn from_html_inner(
     if doc_links != source_links {
         converter.warn("Unsupported wikilink syntax cannot be preserved as a link");
     }
-    let source_includes = if wrapped_markdown_escapes {
-        let tag = escape_tag.unwrap_or_default();
-        let unguarded = raw_html
-            .replace(&format!("<{tag}>"), "")
-            .replace(&format!("</{tag}>"), "");
-        let orig_dom = Document::fragment(unguarded.as_str());
-        orig_dom
-            .root()
-            .first_element_child()
-            .map_or_else(Vec::new, crate::references::active_include_tags)
-    } else if matches!(html, std::borrow::Cow::Owned(_)) {
-        let orig_dom = Document::fragment(raw_html);
-        orig_dom
-            .root()
-            .first_element_child()
-            .map_or_else(Vec::new, crate::references::active_include_tags)
-    } else {
-        crate::references::active_include_tags(root)
-    };
+    let source_includes = arena.active_include_tags(root, escape_tag);
     if doc_includes != source_includes {
         converter.warn("Unsupported include tag syntax cannot be preserved as an include");
     }
@@ -735,7 +319,6 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
     let mut depth = 0usize;
     let mut opaque = 0usize;
     let mut exceeded = false;
-    let mut wrapped_escapes = false;
     let mut consume_following_bracket_at: Option<usize> = None;
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     let parser = Parser::new_ext(markdown, options)
@@ -781,7 +364,6 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
                                 .get(range.clone())
                                 .is_some_and(|raw| raw != text.as_ref())));
                 if escaped_first {
-                    wrapped_escapes = true;
                     let (wrapped, rest) = if first == Some(b'[') && text.starts_with("[[") {
                         ("[[", &text[2..])
                     } else {
@@ -795,7 +377,6 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
                     ));
                 }
                 if is_second_of_escaped_opener {
-                    wrapped_escapes = true;
                     return Some(Event::InlineHtml(
                         format!("<{esc_tag}>[</{esc_tag}>{}", escape_inline_html(&text[1..])).into(),
                     ));
@@ -808,33 +389,15 @@ pub fn from_markdown(markdown: &str) -> ConversionResult {
     if html::write_html_fmt(&mut output, parser).is_err() || exceeded {
         return rejected("Markdown exceeds conversion node or nesting limits");
     }
-    from_html_inner(&output.0, Some(&esc_tag), markdown, true, wrapped_escapes)
+    from_html_inner(&output.0, Some(&esc_tag), markdown, true)
 }
 
-fn dom_fits(node: NodeRef<'_>, depth: usize, budget: &mut usize) -> bool {
-    *budget += 1;
-    depth <= MAX_DEPTH
-        && *budget <= MAX_NODES
-        && node
-            .children_it(false)
-            .all(|child| dom_fits(child, depth + 1, budget))
-}
-
-#[derive(Default)]
 struct Converter<'a> {
+    arena: &'a DomArena,
     warnings: BTreeSet<ConversionWarning>,
     budget: Budget,
     escape_tag: Option<&'a str>,
     merge_next_text: bool,
-}
-
-fn class(node: NodeRef<'_>, name: &str) -> bool {
-    node.class()
-        .is_some_and(|classes| classes.split_ascii_whitespace().any(|c| c == name))
-}
-
-fn name(node: NodeRef<'_>, expected: &str) -> bool {
-    node.node_name().is_some_and(|n| n.as_ref() == expected)
 }
 
 /// Matches BookStack's legacy include tag grammar (`references/includes.rs`)
@@ -860,37 +423,87 @@ fn is_legacy_include(s: &str) -> bool {
     !section.contains(['}', '\r', '\n'])
 }
 
-fn checkbox(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
-    let first = node.children_it(false).find(|n| !n.is_ascii_empty())?;
-    let input = if name(first, "p") {
-        first.children_it(false).find(|n| !n.is_ascii_empty())?
-    } else {
-        first
-    };
-    (name(input, "input")
-        && input
-            .attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("checkbox")))
-    .then_some(input)
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "table"
+            | "div"
+            | "details"
+            | "figure"
+            | "section"
+            | "article"
+    )
 }
 
 impl Converter<'_> {
+    fn class(&self, node: NodeId, expected: &str) -> bool {
+        self.arena
+            .class(node)
+            .is_some_and(|classes| classes.split_ascii_whitespace().any(|c| c == expected))
+    }
+
+    fn name(&self, node: NodeId, expected: &str) -> bool {
+        self.arena.node_name(node).is_some_and(|n| n == expected)
+    }
+
+    fn checkbox(&self, node: NodeId) -> Option<NodeId> {
+        let first = self
+            .arena
+            .children(node)
+            .iter()
+            .copied()
+            .find(|&n| !self.arena.is_ascii_empty(n))?;
+        let input = if self.name(first, "p") {
+            self.arena
+                .children(first)
+                .iter()
+                .copied()
+                .find(|&n| !self.arena.is_ascii_empty(n))?
+        } else {
+            first
+        };
+        (self.name(input, "input")
+            && self
+                .arena
+                .attr(input, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("checkbox")))
+        .then_some(input)
+    }
+
     fn is_escape_tag(&self, tag: &str) -> bool {
         self.escape_tag.is_some_and(|esc| esc == tag)
     }
 
-    fn is_escape_node(&self, node: NodeRef<'_>) -> bool {
+    fn is_escape_node(&self, node: NodeId) -> bool {
         self.escape_tag
-            .is_some_and(|esc| node.node_name().is_some_and(|n| n.as_ref() == esc))
+            .is_some_and(|esc| self.arena.node_name(node).is_some_and(|n| n == esc))
     }
 
-    fn is_guard_span(&self, node: NodeRef<'_>) -> bool {
-        name(node, "span")
-            && node.attrs().is_empty()
-            && node
-                .children_it(false)
-                .all(|child| child.is_text() || self.is_escape_node(child))
-            && matches!(node.text().as_ref(), "{" | "[")
+    fn is_guard_span(&self, node: NodeId) -> bool {
+        if !self.name(node, "span")
+            || !self.arena.attrs(node).is_empty()
+            || !self
+                .arena
+                .children(node)
+                .iter()
+                .all(|&child| self.arena.is_text(child) || self.is_escape_node(child))
+        {
+            return false;
+        }
+        let mut text = String::new();
+        self.arena.collect_text_into(node, &mut text);
+        matches!(text.as_str(), "{" | "[")
     }
 
     fn warn(&mut self, warning: impl Into<String>) {
@@ -904,14 +517,14 @@ impl Converter<'_> {
         self.warn(format!("Unsupported HTML element <{tag}>"));
     }
 
-    fn attrs(&mut self, n: NodeRef<'_>, keys: &[&str], classes: impl Fn(&str) -> bool) {
-        for a in n.attrs() {
-            if !keys.contains(&a.name.local.as_ref()) || !a.name.ns.is_empty() {
-                let key: String = a.name.local.chars().take(80).collect();
+    fn attrs(&mut self, n: NodeId, keys: &[&str], classes: impl Fn(&str) -> bool) {
+        for (key_name, has_ns, _) in self.arena.attrs(n) {
+            if !keys.contains(&key_name.as_str()) || *has_ns {
+                let key: String = key_name.chars().take(80).collect();
                 self.warn(format!("Unsupported HTML attribute {key}"));
             }
         }
-        if let Some(value) = n.class() {
+        if let Some(value) = self.arena.class(n) {
             for token in value.split_ascii_whitespace().filter(|s| !classes(s)) {
                 let class: String = token.chars().take(80).collect();
                 self.warn(format!("Unsupported HTML class {class}"));
@@ -956,10 +569,10 @@ impl Converter<'_> {
         Ok(())
     }
 
-    fn copy_attr(&mut self, node: NodeRef<'_>, attrs: &mut Attrs, key: &str, max: usize) -> Bounded<()> {
-        if let Some(value) = node.attr(key) {
+    fn copy_attr(&mut self, node: NodeId, attrs: &mut Attrs, key: &str, max: usize) -> Bounded<()> {
+        if let Some(value) = self.arena.attr(node, key) {
             if value.len() <= max && !value.contains('\0') {
-                self.string_attr(attrs, key, &value)?;
+                self.string_attr(attrs, key, value)?;
             } else {
                 self.warn(format!("Unsupported or oversized HTML attribute {key}"));
             }
@@ -967,10 +580,10 @@ impl Converter<'_> {
         Ok(())
     }
 
-    fn id(&mut self, n: NodeRef<'_>, attrs: &mut Attrs) -> Bounded<()> {
-        if let Some(id) = n.attr("id") {
-            if safe_id(&id) {
-                self.string_attr(attrs, "id", &id)?;
+    fn id(&mut self, n: NodeId, attrs: &mut Attrs) -> Bounded<()> {
+        if let Some(id) = self.arena.attr(n, "id") {
+            if safe_id(id) {
+                self.string_attr(attrs, "id", id)?;
             } else {
                 self.warn("Unsupported HTML bookmark ID");
             }
@@ -1033,78 +646,75 @@ impl Converter<'_> {
         Ok(())
     }
 
-    fn flattened_attr(&mut self, n: NodeRef<'_>, key: &str, max: usize) -> String {
+    fn flattened_attr(&mut self, n: NodeId, key: &str, max: usize) -> String {
         let mut text = String::new();
-        for child in n.descendants_it().filter(|n| n.is_text()) {
-            let slice = child.text();
+        for slice in self.arena.descendant_text_slices(n) {
             if text.len() + slice.len() > max || slice.contains('\0') {
                 self.warn(format!("Unsupported or oversized HTML attribute {key}"));
                 return String::new();
             }
-            text.push_str(&slice);
+            text.push_str(slice);
         }
         text
     }
 
-    fn blocks<'a>(&mut self, nodes: impl Iterator<Item = NodeRef<'a>>) -> Bounded<Vec<Emitted>> {
-        fn is_block_tag(tag: &str) -> bool {
-            matches!(
-                tag,
-                "p" | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "ul"
-                    | "ol"
-                    | "blockquote"
-                    | "pre"
-                    | "hr"
-                    | "table"
-                    | "div"
-                    | "details"
-                    | "figure"
-                    | "section"
-                    | "article"
-            )
+    fn flush_inline_run(&mut self, run: &mut Vec<NodeId>, out: &mut Vec<Emitted>) -> Bounded<()> {
+        if run.is_empty() {
+            return Ok(());
         }
-        let mut blocks = Vec::new();
-        let mut inline = Vec::new();
-        let nodes: Vec<NodeRef<'a>> = nodes.collect();
-        for (idx, &n) in nodes.iter().enumerate() {
-            let tag = n.node_name().unwrap_or_default();
-            if is_block_tag(tag.as_ref()) {
-                if !inline.is_empty() {
-                    blocks.push(self.paragraph(std::mem::take(&mut inline))?);
-                }
-                blocks.extend(self.block(n, &tag)?);
-            } else if tag.as_ref() == "img"
-                && inline.is_empty()
-                && nodes[idx + 1..]
-                    .iter()
-                    .find(|next| !next.is_text() || !next.is_ascii_empty())
-                    .is_none_or(|next| {
-                        next.node_name()
-                            .is_some_and(|t| t.as_ref() == "img" || is_block_tag(t.as_ref()))
-                    })
-            {
-                if let Some(attrs) = self.image(n)? {
-                    blocks.push(self.node("image", attrs, vec![])?);
-                }
-            } else if !n.is_text() || !n.is_ascii_empty() || !inline.is_empty() {
-                self.inline(n, &mut inline, &[], None)?;
+        let nodes = std::mem::take(run);
+        let mut saw_img = false;
+        let mut only_images = true;
+        for &n in &nodes {
+            if self.arena.is_ascii_empty(n) {
+                continue;
+            }
+            if self.name(n, "img") {
+                saw_img = true;
+            } else {
+                only_images = false;
+                break;
             }
         }
-        if !inline.is_empty() {
-            blocks.push(self.paragraph(inline)?);
+        if saw_img && only_images {
+            for n in nodes {
+                if self.name(n, "img")
+                    && let Some(attrs) = self.image(n)?
+                {
+                    out.push(self.node("image", attrs, vec![])?);
+                }
+            }
+            return Ok(());
         }
+        let mut inline = Vec::new();
+        for n in nodes {
+            self.inline(n, &mut inline, &[], None)?;
+        }
+        if !inline.is_empty() {
+            out.push(self.paragraph(inline)?);
+        }
+        Ok(())
+    }
+
+    fn blocks(&mut self, nodes: &[NodeId]) -> Bounded<Vec<Emitted>> {
+        let mut blocks = Vec::new();
+        let mut inline_run = Vec::new();
+        for &n in nodes {
+            let tag = self.arena.node_name(n).unwrap_or_default();
+            if is_block_tag(tag) {
+                self.flush_inline_run(&mut inline_run, &mut blocks)?;
+                blocks.extend(self.block(n, tag)?);
+            } else if !self.arena.is_ascii_empty(n) || !inline_run.is_empty() {
+                inline_run.push(n);
+            }
+        }
+        self.flush_inline_run(&mut inline_run, &mut blocks)?;
         Ok(blocks)
     }
 
-    fn inline_children(&mut self, n: NodeRef<'_>) -> Bounded<Vec<Emitted>> {
+    fn inline_children(&mut self, n: NodeId) -> Bounded<Vec<Emitted>> {
         let mut out = Vec::new();
-        for child in n.children_it(false) {
+        for &child in self.arena.children(n) {
             self.inline(child, &mut out, &[], None)?;
         }
         Ok(out)
@@ -1112,35 +722,46 @@ impl Converter<'_> {
 
     fn inline(
         &mut self,
-        n: NodeRef<'_>,
+        n: NodeId,
         out: &mut Vec<Emitted>,
         marks: &[&Mark],
-        ignored: Option<NodeRef<'_>>,
+        ignored: Option<NodeId>,
     ) -> Bounded<()> {
-        if ignored.is_some_and(|skip| skip.id == n.id) {
+        if ignored.is_some_and(|skip| skip == n) {
             return Ok(());
         }
-        if n.is_text() {
-            let text = n.text();
+        if let Some(text) = self.arena.text_slice(n) {
             if text.len() > MAX_TEXT_NODE {
                 self.warn("Legacy text node exceeds 128 KiB");
             }
-            self.text(&text, marks, out)?;
+            if self.arena.is_entity_text(n) {
+                let mut rest = text;
+                while !rest.is_empty() {
+                    let end = rest.floor_char_boundary(MAX_TEXT_NODE.min(rest.len()));
+                    self.text_node_inner(&rest[..end], marks, out, true)?;
+                    rest = &rest[end..];
+                }
+            } else {
+                self.text(text, marks, out)?;
+            }
             return Ok(());
         }
-        if n.is_comment() {
+        if self.arena.is_comment(n) {
             self.warn("Unsupported HTML comment");
         }
-        let Some(tag) = n.node_name() else { return Ok(()) };
-        if self.is_escape_tag(tag.as_ref()) {
-            let text = n.text();
+        let Some(tag) = self.arena.node_name(n) else {
+            return Ok(());
+        };
+        if self.is_escape_tag(tag) {
+            let mut text = String::new();
+            self.arena.collect_text_into(n, &mut text);
             self.text_node_inner(&text, marks, out, true)?;
             return Ok(());
         }
         self.merge_next_text = false;
         let mut attrs = Attrs::new();
         let before_attrs = self.budget.serialized_bytes;
-        let kind = match tag.as_ref() {
+        let kind = match tag {
             "br" => {
                 self.attrs(n, &[], |_| false);
                 out.push(self.node("hardBreak", Attrs::new(), vec![])?);
@@ -1155,8 +776,8 @@ impl Converter<'_> {
                 }
                 return Ok(());
             }
-            "span" if class(n, "ox-mention") => {
-                let classes = n.class().unwrap_or_default();
+            "span" if self.class(n, "ox-mention") => {
+                let classes = self.arena.class(n).unwrap_or_default();
                 if let Some(id) = classes
                     .split_ascii_whitespace()
                     .find_map(|s| s.strip_prefix("ox-user-")?.parse::<u32>().ok())
@@ -1165,8 +786,9 @@ impl Converter<'_> {
                         s == "ox-mention" || s == format!("ox-user-{id}")
                     });
                     if !marks.is_empty()
-                        || n.children_it(false)
-                            .any(|c| !c.is_text() && !self.is_escape_node(c) && !self.is_guard_span(c))
+                        || self.arena.children(n).iter().any(|&c| {
+                            !self.arena.is_text(c) && !self.is_escape_node(c) && !self.is_guard_span(c)
+                        })
                     {
                         self.warn("Mention formatting cannot be represented");
                     }
@@ -1186,17 +808,21 @@ impl Converter<'_> {
             "code" => "code",
             "a" => {
                 self.attrs(n, &["href", "title", "target", "rel"], |_| false);
-                if n.attr("href").is_some_and(|s| safe_url(&s, true)) {
+                if self.arena.attr(n, "href").is_some_and(|s| safe_url(s, true)) {
                     self.copy_attr(n, &mut attrs, "href", 4096)?;
                     self.copy_attr(n, &mut attrs, "title", 4096)?;
-                    if let Some(value) = n.attr("target") {
-                        if matches!(value.as_ref(), "_blank" | "_self") {
+                    if let Some(value) = self.arena.attr(n, "target") {
+                        if matches!(value, "_blank" | "_self") {
                             self.copy_attr(n, &mut attrs, "target", 6)?;
                         } else {
                             self.warn("Unsupported link target");
                         }
                     }
-                    if n.attr("rel").is_some_and(|s| s.as_ref() != "noopener noreferrer") {
+                    if self
+                        .arena
+                        .attr(n, "rel")
+                        .is_some_and(|s| s != "noopener noreferrer")
+                    {
                         self.warn("Unsupported link relation");
                     }
                     "link"
@@ -1208,15 +834,15 @@ impl Converter<'_> {
             "span" => "",
             "script" | "style" | "iframe" | "embed" | "object" | "form" | "input" | "textarea" | "select"
             | "button" | "template" | "svg" | "math" | "video" | "audio" => {
-                self.unsupported_element(tag.as_ref());
+                self.unsupported_element(tag);
                 return Ok(());
             }
             _ => {
-                self.unsupported_element(tag.as_ref());
+                self.unsupported_element(tag);
                 ""
             }
         };
-        if tag.as_ref() != "a" {
+        if tag != "a" {
             self.attrs(n, &[], |_| false);
         }
         let mark;
@@ -1235,7 +861,7 @@ impl Converter<'_> {
             };
             marks.push(&mark);
         }
-        for child in n.children_it(false) {
+        for &child in self.arena.children(n) {
             self.inline(child, out, &marks, ignored)?;
         }
         Ok(())
@@ -1393,9 +1019,9 @@ impl Converter<'_> {
         Ok(())
     }
 
-    fn image(&mut self, n: NodeRef<'_>) -> Bounded<Option<Attrs>> {
+    fn image(&mut self, n: NodeId) -> Bounded<Option<Attrs>> {
         self.attrs(n, &["src", "alt", "title"], |_| false);
-        if !n.attr("src").is_some_and(|src| safe_url(&src, false)) {
+        if !self.arena.attr(n, "src").is_some_and(|src| safe_url(src, false)) {
             self.warn("Unsafe or unsupported image URL");
             return Ok(None);
         }
@@ -1406,304 +1032,331 @@ impl Converter<'_> {
         Ok(Some(attrs))
     }
 
-    fn block(&mut self, n: NodeRef<'_>, tag: &str) -> Bounded<Vec<Emitted>> {
+    fn block(&mut self, n: NodeId, tag: &str) -> Bounded<Vec<Emitted>> {
         let mut attrs = Attrs::new();
-        let (kind, children) = match tag {
-            "p" | "div" if class(n, "callout") => {
-                let kind = ["info", "success", "warning", "danger"]
-                    .into_iter()
-                    .find(|c| class(n, c))
-                    .unwrap_or("info");
-                self.attrs(n, &["id", "class"], |s| s == "callout" || s == kind);
-                self.id(n, &mut attrs)?;
-                self.string_attr(&mut attrs, "kind", kind)?;
-                let children = if tag == "p" {
-                    {
+        let (kind, children) =
+            match tag {
+                "p" | "div" if self.class(n, "callout") => {
+                    let kind = ["info", "success", "warning", "danger"]
+                        .into_iter()
+                        .find(|c| self.class(n, c))
+                        .unwrap_or("info");
+                    self.attrs(n, &["id", "class"], |s| s == "callout" || s == kind);
+                    self.id(n, &mut attrs)?;
+                    self.string_attr(&mut attrs, "kind", kind)?;
+                    let children = if tag == "p" {
                         let children = self.inline_children(n)?;
                         vec![self.paragraph(children)?]
-                    }
-                } else {
-                    self.blocks(n.children_it(false))?
-                };
-                ("callout", self.nonempty(children)?)
-            }
-            "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                self.attrs(n, &["id"], |_| false);
-                self.id(n, &mut attrs)?;
-                if tag == "p" {
-                    ("paragraph", self.inline_children(n)?)
-                } else {
-                    self.scalar_attr(&mut attrs, "level", json!(tag.as_bytes()[1] - b'0'))?;
-                    ("heading", self.inline_children(n)?)
+                    } else {
+                        self.blocks(self.arena.children(n))?
+                    };
+                    ("callout", self.nonempty(children)?)
                 }
-            }
-            "details" => {
-                self.attrs(n, &["id", "open"], |_| false);
-                self.id(n, &mut attrs)?;
-                self.scalar_attr(&mut attrs, "open", json!(n.has_attr("open")))?;
-                let summary = n.children_it(false).find(|c| name(*c, "summary"));
-                let text = summary.map_or_else(String::new, |s| {
-                    self.attrs(s, &[], |_| false);
-                    if s.children_it(false)
-                        .any(|c| !c.is_text() && !self.is_escape_node(c) && !self.is_guard_span(c))
-                    {
-                        self.warn("Summary formatting cannot be represented");
+                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    self.attrs(n, &["id"], |_| false);
+                    self.id(n, &mut attrs)?;
+                    if tag == "p" {
+                        ("paragraph", self.inline_children(n)?)
+                    } else {
+                        self.scalar_attr(&mut attrs, "level", json!(tag.as_bytes()[1] - b'0'))?;
+                        ("heading", self.inline_children(n)?)
                     }
-                    self.flattened_attr(s, "summary", 4096)
-                });
-                self.string_attr(&mut attrs, "summary", &text)?;
-                let children = self.blocks(
-                    n.children_it(false)
-                        .filter(|c| summary.is_none_or(|s| s.id != c.id)),
-                )?;
-                ("details", self.nonempty(children)?)
-            }
-            "ul" | "ol" => {
-                self.attrs(n, &["id", "start", "class"], |s| {
-                    s == "task-list" || s == "contains-task-list"
-                });
-                self.id(n, &mut attrs)?;
-                if tag == "ol" {
-                    self.integer(n, &mut attrs, "start", i32::MAX as u64)?;
-                } else if n.has_attr("start") {
-                    self.warn("Unsupported start on unordered list");
                 }
-                let task = tag == "ul"
-                    && (class(n, "task-list")
-                        || class(n, "contains-task-list")
-                        || n.children_it(false)
-                            .any(|c| name(c, "li") && checkbox(c).is_some()));
-                let mut items = Vec::new();
-                for li in n.children_it(false).filter(|c| !c.is_ascii_empty()) {
-                    if !name(li, "li") {
-                        self.warn("Unsupported child in HTML list");
-                        continue;
-                    }
-                    self.attrs(li, &["class"], |s| s == "task-list-item");
-                    let mut flags = Attrs::new();
-                    let check = checkbox(li);
-                    let mut content = Vec::new();
-                    if task {
-                        if let Some(input) = check {
-                            self.attrs(input, &["type", "checked", "disabled"], |_| false);
-                        } else {
-                            self.warn("Mixed bullet and task list items converted to tasks");
+                "details" => {
+                    self.attrs(n, &["id", "open"], |_| false);
+                    self.id(n, &mut attrs)?;
+                    self.scalar_attr(&mut attrs, "open", json!(self.arena.has_attr(n, "open")))?;
+                    let summary = self
+                        .arena
+                        .children(n)
+                        .iter()
+                        .copied()
+                        .find(|&c| self.name(c, "summary"));
+                    let text = summary.map_or_else(String::new, |s| {
+                        self.attrs(s, &[], |_| false);
+                        if self.arena.children(s).iter().any(|&c| {
+                            !self.arena.is_text(c) && !self.is_escape_node(c) && !self.is_guard_span(c)
+                        }) {
+                            self.warn("Summary formatting cannot be represented");
                         }
-                        self.scalar_attr(
-                            &mut flags,
-                            "checked",
-                            json!(check.is_some_and(|c| c.has_attr("checked"))),
-                        )?;
+                        self.flattened_attr(s, "summary", 4096)
+                    });
+                    self.string_attr(&mut attrs, "summary", &text)?;
+                    let body_nodes: Vec<NodeId> = self
+                        .arena
+                        .children(n)
+                        .iter()
+                        .copied()
+                        .filter(|&c| summary.is_none_or(|s| s != c))
+                        .collect();
+                    let children = self.blocks(&body_nodes)?;
+                    ("details", self.nonempty(children)?)
+                }
+                "ul" | "ol" => {
+                    self.attrs(n, &["id", "start", "class"], |s| {
+                        s == "task-list" || s == "contains-task-list"
+                    });
+                    self.id(n, &mut attrs)?;
+                    if tag == "ol" {
+                        self.integer(n, &mut attrs, "start", i32::MAX as u64)?;
+                    } else if self.arena.has_attr(n, "start") {
+                        self.warn("Unsupported start on unordered list");
                     }
-                    let mut inline = Vec::new();
-                    for c in li.children_it(false) {
-                        if task && check.is_some_and(|input| input.id == c.id) {
+                    let task = tag == "ul"
+                        && (self.class(n, "task-list")
+                            || self.class(n, "contains-task-list")
+                            || self
+                                .arena
+                                .children(n)
+                                .iter()
+                                .any(|&c| self.name(c, "li") && self.checkbox(c).is_some()));
+                    let mut items = Vec::new();
+                    for &li in self.arena.children(n) {
+                        if self.arena.is_ascii_empty(li) {
                             continue;
                         }
-                        if name(c, "p")
-                            && task
-                            && check.is_some_and(|input| input.parent().is_some_and(|p| p.id == c.id))
-                        {
-                            let mut p = Attrs::new();
-                            self.attrs(c, &["id"], |_| false);
-                            self.id(c, &mut p)?;
-                            let mut inner = Vec::new();
-                            for child in c.children_it(false) {
-                                self.inline(child, &mut inner, &[], check)?;
-                            }
-                            content.push(self.node("paragraph", p, inner)?);
-                        } else if c.is_element()
-                            && !self.is_escape_node(c)
-                            && !matches!(
-                                c.node_name().unwrap_or_default().as_ref(),
-                                "strong"
-                                    | "b"
-                                    | "em"
-                                    | "i"
-                                    | "u"
-                                    | "s"
-                                    | "del"
-                                    | "code"
-                                    | "a"
-                                    | "img"
-                                    | "br"
-                                    | "span"
-                                    | "input"
-                            )
-                        {
-                            if !inline.is_empty() {
-                                content.push(self.paragraph(std::mem::take(&mut inline))?);
-                            }
-                            content.extend(self.blocks(std::iter::once(c))?);
-                        } else if !c.is_ascii_empty() || !inline.is_empty() {
-                            self.inline(c, &mut inline, &[], None)?;
+                        if !self.name(li, "li") {
+                            self.warn("Unsupported child in HTML list");
+                            continue;
                         }
-                    }
-                    if !inline.is_empty() {
-                        content.push(self.paragraph(inline)?);
-                    }
-                    let content = self.nonempty(content)?;
-                    items.push(self.node(if task { "taskItem" } else { "listItem" }, flags, content)?);
-                }
-                (
-                    if task {
-                        "taskList"
-                    } else if tag == "ol" {
-                        "orderedList"
-                    } else {
-                        "bulletList"
-                    },
-                    items,
-                )
-            }
-            "blockquote" => {
-                self.attrs(n, &["id"], |_| false);
-                self.id(n, &mut attrs)?;
-                let children = self.blocks(n.children_it(false))?;
-                ("blockquote", self.nonempty(children)?)
-            }
-            "hr" => {
-                self.attrs(n, &[], |_| false);
-                ("horizontalRule", vec![])
-            }
-            "pre" => {
-                self.attrs(n, &["id", "class"], |s| s == "ox-mermaid" || lang(s).is_some());
-                let code = n.first_element_child().filter(|c| name(*c, "code"));
-                if let Some(code) = code {
-                    self.attrs(code, &["class"], |s| lang(s).is_some());
-                    if code
-                        .children_it(false)
-                        .any(|c| !c.is_text() && !self.is_guard_span(c) && !self.is_escape_node(c))
-                    {
-                        self.warn("Unsupported code block markup");
-                    }
-                }
-                if n.children_it(false).any(|c| {
-                    !c.is_text()
-                        && !self.is_guard_span(c)
-                        && !self.is_escape_node(c)
-                        && code.is_none_or(|code| c.id != code.id)
-                }) {
-                    self.warn("Unsupported preformatted block markup");
-                }
-                if class(n, "ox-mermaid") {
-                    if n.has_attr("id") {
-                        self.warn("Mermaid bookmark is not supported");
-                    }
-                    let text = self.flattened_attr(n, "code", MAX_MERMAID);
-                    self.string_attr(&mut attrs, "code", &text)?;
-                    ("mermaid", vec![])
-                } else {
-                    self.id(n, &mut attrs)?;
-                    let classes = code
-                        .and_then(|c| c.class())
-                        .or_else(|| n.class())
-                        .unwrap_or_default();
-                    if let Some(lang) = classes.split_ascii_whitespace().find_map(lang) {
-                        if safe_language(lang) {
-                            self.string_attr(&mut attrs, "language", lang)?;
-                        } else {
-                            self.warn("Unsupported or oversized HTML attribute language");
-                        }
-                    }
-                    let mut children = Vec::new();
-                    for child in n.descendants_it().filter(|n| n.is_text()) {
-                        let text = child.text();
-                        let mut rest = text.as_ref();
-                        while !rest.is_empty() {
-                            let end = rest.floor_char_boundary(rest.len().min(MAX_TEXT_NODE));
-                            self.text_node_inner(&rest[..end], &[], &mut children, true)?;
-                            rest = &rest[end..];
-                        }
-                    }
-                    self.merge_next_text = false;
-                    ("codeBlock", children)
-                }
-            }
-            "table" => {
-                self.attrs(n, &["id"], |_| false);
-                self.id(n, &mut attrs)?;
-                let mut rows = Vec::new();
-                for child in n.children_it(false).filter(|c| !c.is_ascii_empty()) {
-                    if name(child, "tr") {
-                        rows.push(self.row(child)?);
-                    } else if name(child, "tbody") || name(child, "thead") || name(child, "tfoot") {
-                        self.attrs(child, &[], |_| false);
-                        for row in child.children_it(false).filter(|c| !c.is_ascii_empty()) {
-                            if name(row, "tr") {
-                                rows.push(self.row(row)?);
+                        self.attrs(li, &["class"], |s| s == "task-list-item");
+                        let mut flags = Attrs::new();
+                        let check = self.checkbox(li);
+                        let mut content = Vec::new();
+                        if task {
+                            if let Some(input) = check {
+                                self.attrs(input, &["type", "checked", "disabled"], |_| false);
                             } else {
-                                self.warn("Unsupported child in HTML table group");
+                                self.warn("Mixed bullet and task list items converted to tasks");
+                            }
+                            self.scalar_attr(
+                                &mut flags,
+                                "checked",
+                                json!(check.is_some_and(|c| self.arena.has_attr(c, "checked"))),
+                            )?;
+                        }
+                        let mut inline_run = Vec::new();
+                        for &c in self.arena.children(li) {
+                            if task && check.is_some_and(|input| input == c) {
+                                continue;
+                            }
+                            if self.name(c, "p")
+                                && task
+                                && check.is_some_and(|input| self.arena.parent(input) == Some(c))
+                            {
+                                self.flush_inline_run(&mut inline_run, &mut content)?;
+                                let mut p = Attrs::new();
+                                self.attrs(c, &["id"], |_| false);
+                                self.id(c, &mut p)?;
+                                let mut inner = Vec::new();
+                                for &child in self.arena.children(c) {
+                                    self.inline(child, &mut inner, &[], check)?;
+                                }
+                                content.push(self.node("paragraph", p, inner)?);
+                            } else if self.arena.is_element(c)
+                                && !self.is_escape_node(c)
+                                && !matches!(
+                                    self.arena.node_name(c).unwrap_or_default(),
+                                    "strong"
+                                        | "b"
+                                        | "em"
+                                        | "i"
+                                        | "u"
+                                        | "s"
+                                        | "del"
+                                        | "code"
+                                        | "a"
+                                        | "img"
+                                        | "br"
+                                        | "span"
+                                        | "input"
+                                )
+                            {
+                                self.flush_inline_run(&mut inline_run, &mut content)?;
+                                content.extend(self.blocks(&[c])?);
+                            } else if !self.arena.is_ascii_empty(c) || !inline_run.is_empty() {
+                                inline_run.push(c);
                             }
                         }
-                    } else {
-                        self.warn("Unsupported child in HTML table");
+                        self.flush_inline_run(&mut inline_run, &mut content)?;
+                        let content = self.nonempty(content)?;
+                        items.push(self.node(if task { "taskItem" } else { "listItem" }, flags, content)?);
                     }
+                    (
+                        if task {
+                            "taskList"
+                        } else if tag == "ol" {
+                            "orderedList"
+                        } else {
+                            "bulletList"
+                        },
+                        items,
+                    )
                 }
-                ("table", rows)
-            }
-            "div" if n.has_attr("drawio-diagram") || class(n, "ox-drawing") => {
-                self.attrs(n, &["id", "class", "drawio-diagram"], |s| {
-                    matches!(s, "ox-drawing" | "drawio" | "excalidraw")
-                });
-                self.id(n, &mut attrs)?;
-                let kind = if class(n, "excalidraw") && !n.has_attr("drawio-diagram") {
-                    "excalidraw"
-                } else {
-                    "drawio"
-                };
-                self.string_attr(&mut attrs, "kind", kind)?;
-                if let Some(scene) = n.attr("drawio-diagram") {
-                    if scene.len() <= MAX_SCENE
-                        && json_string_bytes(&scene) <= MAX_SCENE
-                        && !scene.contains('\0')
-                    {
-                        self.string_attr(&mut attrs, "scene", &scene)?;
-                    } else {
-                        self.warn("Unsupported or oversized HTML attribute drawio-diagram");
-                    }
+                "blockquote" => {
+                    self.attrs(n, &["id"], |_| false);
+                    self.id(n, &mut attrs)?;
+                    let children = self.blocks(self.arena.children(n))?;
+                    ("blockquote", self.nonempty(children)?)
                 }
-                if let Some(img) = n.first_element_child().filter(|i| name(*i, "img")) {
-                    if let Some(mut image) = self.image(img)? {
-                        if image.remove("title").is_some() {
-                            self.warn("Drawing preview title cannot be represented");
+                "hr" => {
+                    self.attrs(n, &[], |_| false);
+                    ("horizontalRule", vec![])
+                }
+                "pre" => {
+                    self.attrs(n, &["id", "class"], |s| s == "ox-mermaid" || lang(s).is_some());
+                    let code = self
+                        .arena
+                        .first_element_child(n)
+                        .filter(|&c| self.name(c, "code"));
+                    if let Some(code) = code {
+                        self.attrs(code, &["class"], |s| lang(s).is_some());
+                        if self.arena.children(code).iter().any(|&c| {
+                            !self.arena.is_text(c) && !self.is_guard_span(c) && !self.is_escape_node(c)
+                        }) {
+                            self.warn("Unsupported code block markup");
                         }
-                        attrs.extend(image);
                     }
-                    if n.children_it(false)
-                        .any(|c| c.id != img.id && !c.is_ascii_empty())
-                    {
-                        self.warn("Unsupported drawing wrapper content");
+                    if self.arena.children(n).iter().any(|&c| {
+                        !self.arena.is_text(c)
+                            && !self.is_guard_span(c)
+                            && !self.is_escape_node(c)
+                            && code.is_none_or(|code| c != code)
+                    }) {
+                        self.warn("Unsupported preformatted block markup");
                     }
-                } else {
-                    let alt = self.flattened_attr(n, "alt", 4096);
-                    self.string_attr(&mut attrs, "alt", &alt)?;
-                    if n.children_it(false)
-                        .any(|c| !c.is_text() && !self.is_escape_node(c) && !self.is_guard_span(c))
-                    {
-                        self.warn("Unsupported drawing wrapper content");
+                    if self.class(n, "ox-mermaid") {
+                        if self.arena.has_attr(n, "id") {
+                            self.warn("Mermaid bookmark is not supported");
+                        }
+                        let text = self.flattened_attr(n, "code", MAX_MERMAID);
+                        self.string_attr(&mut attrs, "code", &text)?;
+                        ("mermaid", vec![])
+                    } else {
+                        self.id(n, &mut attrs)?;
+                        let classes = code
+                            .and_then(|c| self.arena.class(c))
+                            .or_else(|| self.arena.class(n))
+                            .unwrap_or_default();
+                        if let Some(lang) = classes.split_ascii_whitespace().find_map(lang) {
+                            if safe_language(lang) {
+                                self.string_attr(&mut attrs, "language", lang)?;
+                            } else {
+                                self.warn("Unsupported or oversized HTML attribute language");
+                            }
+                        }
+                        let mut children = Vec::new();
+                        for text in self.arena.descendant_text_slices(n) {
+                            let mut rest = text;
+                            while !rest.is_empty() {
+                                let end = rest.floor_char_boundary(rest.len().min(MAX_TEXT_NODE));
+                                self.text_node_inner(&rest[..end], &[], &mut children, true)?;
+                                rest = &rest[end..];
+                            }
+                        }
+                        self.merge_next_text = false;
+                        ("codeBlock", children)
                     }
                 }
-                ("drawing", vec![])
-            }
-            _ => {
-                self.attrs(n, &[], |_| false);
-                if tag != "div" {
-                    self.unsupported_element(tag);
+                "table" => {
+                    self.attrs(n, &["id"], |_| false);
+                    self.id(n, &mut attrs)?;
+                    let mut rows = Vec::new();
+                    for &child in self.arena.children(n) {
+                        if self.arena.is_ascii_empty(child) {
+                            continue;
+                        }
+                        if self.name(child, "tr") {
+                            rows.push(self.row(child)?);
+                        } else if self.name(child, "tbody")
+                            || self.name(child, "thead")
+                            || self.name(child, "tfoot")
+                        {
+                            self.attrs(child, &[], |_| false);
+                            for &row in self.arena.children(child) {
+                                if self.arena.is_ascii_empty(row) {
+                                    continue;
+                                }
+                                if self.name(row, "tr") {
+                                    rows.push(self.row(row)?);
+                                } else {
+                                    self.warn("Unsupported child in HTML table group");
+                                }
+                            }
+                        } else {
+                            self.warn("Unsupported child in HTML table");
+                        }
+                    }
+                    ("table", rows)
                 }
-                return self.blocks(n.children_it(false));
-            }
-        };
+                "div" if self.arena.has_attr(n, "drawio-diagram") || self.class(n, "ox-drawing") => {
+                    self.attrs(n, &["id", "class", "drawio-diagram"], |s| {
+                        matches!(s, "ox-drawing" | "drawio" | "excalidraw")
+                    });
+                    self.id(n, &mut attrs)?;
+                    let kind = if self.class(n, "excalidraw") && !self.arena.has_attr(n, "drawio-diagram") {
+                        "excalidraw"
+                    } else {
+                        "drawio"
+                    };
+                    self.string_attr(&mut attrs, "kind", kind)?;
+                    if let Some(scene) = self.arena.attr(n, "drawio-diagram") {
+                        if scene.len() <= MAX_SCENE
+                            && json_string_bytes(scene) <= MAX_SCENE
+                            && !scene.contains('\0')
+                        {
+                            self.string_attr(&mut attrs, "scene", scene)?;
+                        } else {
+                            self.warn("Unsupported or oversized HTML attribute drawio-diagram");
+                        }
+                    }
+                    if let Some(img) = self.arena.first_element_child(n).filter(|&i| self.name(i, "img")) {
+                        if let Some(mut image) = self.image(img)? {
+                            if image.remove("title").is_some() {
+                                self.warn("Drawing preview title cannot be represented");
+                            }
+                            attrs.extend(image);
+                        }
+                        if self
+                            .arena
+                            .children(n)
+                            .iter()
+                            .any(|&c| c != img && !self.arena.is_ascii_empty(c))
+                        {
+                            self.warn("Unsupported drawing wrapper content");
+                        }
+                    } else {
+                        let alt = self.flattened_attr(n, "alt", 4096);
+                        self.string_attr(&mut attrs, "alt", &alt)?;
+                        if self.arena.children(n).iter().any(|&c| {
+                            !self.arena.is_text(c) && !self.is_escape_node(c) && !self.is_guard_span(c)
+                        }) {
+                            self.warn("Unsupported drawing wrapper content");
+                        }
+                    }
+                    ("drawing", vec![])
+                }
+                _ => {
+                    self.attrs(n, &[], |_| false);
+                    if tag != "div" {
+                        self.unsupported_element(tag);
+                    }
+                    return self.blocks(self.arena.children(n));
+                }
+            };
         Ok(vec![self.node(kind, attrs, children)?])
     }
 
-    fn row(&mut self, row: NodeRef<'_>) -> Bounded<Emitted> {
+    fn row(&mut self, row: NodeId) -> Bounded<Emitted> {
         self.attrs(row, &[], |_| false);
         let mut cells = Vec::new();
-        for cell in row.children_it(false).filter(|c| !c.is_ascii_empty()) {
-            let kind = if name(cell, "th") {
+        for &cell in self.arena.children(row) {
+            if self.arena.is_ascii_empty(cell) {
+                continue;
+            }
+            let kind = if self.name(cell, "th") {
                 "tableHeader"
-            } else if name(cell, "td") {
+            } else if self.name(cell, "td") {
                 "tableCell"
             } else {
                 self.warn("Unsupported child in HTML table row");
@@ -1714,15 +1367,15 @@ impl Converter<'_> {
             for key in ["colspan", "rowspan"] {
                 self.integer(cell, &mut attrs, key, 64)?;
             }
-            let children = self.blocks(cell.children_it(false))?;
+            let children = self.blocks(self.arena.children(cell))?;
             let children = self.nonempty(children)?;
             cells.push(self.node(kind, attrs, children)?);
         }
         self.node("tableRow", Attrs::new(), cells)
     }
 
-    fn integer(&mut self, n: NodeRef<'_>, attrs: &mut Attrs, key: &str, max: u64) -> Bounded<()> {
-        if let Some(raw) = n.attr(key) {
+    fn integer(&mut self, n: NodeId, attrs: &mut Attrs, key: &str, max: u64) -> Bounded<()> {
+        if let Some(raw) = self.arena.attr(n, key) {
             if raw.len() <= 20
                 && let Ok(int) = raw.parse::<u64>()
                 && (1..=max).contains(&int)
@@ -1784,42 +1437,54 @@ mod tests {
     }
 
     #[test]
-    fn preflight_rejects_tag_and_comment_dense_html_before_dom_parse() {
-        let over = MAX_NODES + 2049;
-        for payload in [
-            "<b>".repeat(over),
-            "</p>".repeat(over),
-            "<!-->".repeat(over),
-            "<!---x--!>".repeat(over),
-            "</>".repeat(over),
-            format!("<!\">{}", "<b>".repeat(over)),
-            format!("<a x=1\">{}", "<b>".repeat(over)),
-            format!("<svg><title>{}", "<b>".repeat(over)),
-            format!("<math><textarea>{}", "<b>".repeat(over)),
+    fn parser_enforces_dom_node_budget_during_tree_construction() {
+        // Active formatting-element reconstruction bomb: a small number of
+        // source tokens (`<p>x`) would cause html5ever to reconstruct 12+
+        // formatting elements per paragraph without a parse-time TreeSink cap.
+        let formatting_bomb = format!(
+            "{}{}",
+            "<p><b><i><u><s><a href='/a'><small><big><tt><font><em><strong><code>",
+            "<p>x".repeat(1200)
+        );
+        assert!(formatting_bomb.len() < 10_000);
+        assert!(parse_bounded_fragment(&formatting_bomb).is_err());
+
+        for (label, payload) in [
+            ("formatting_bomb", formatting_bomb),
+            ("open_b", "<b>".repeat(MAX_NODES + 100)),
+            ("close_p", "</p>".repeat(MAX_NODES + 100)),
+            ("abrupt_comment", "<!-->".repeat(MAX_NODES + 100)),
+            ("bang_comment", "<!---x--!>".repeat(MAX_NODES + 100)),
+            ("bogus_comment", "</1>".repeat(MAX_NODES + 100)),
+            ("bogus_quote", format!("<!\">{}", "<b>".repeat(MAX_NODES + 100))),
+            (
+                "unquoted_attr_quote",
+                format!("<a x=1\">{}", "<b>".repeat(MAX_NODES + 100)),
+            ),
+            (
+                "svg_title",
+                format!("<svg><title>{}", "<b>".repeat(MAX_NODES + 100)),
+            ),
+            (
+                "alternating_entity",
+                format!("<p>{}</p>", "&#91;a".repeat(MAX_NODES)),
+            ),
         ] {
-            assert!(payload.len() <= MAX_BYTES);
-            assert!(!html_tag_budget_fits(&payload));
+            assert!(payload.len() <= MAX_BYTES, "{label}");
             let projected = from_html(&payload);
-            assert_eq!(projected.doc, Doc::empty());
+            assert_eq!(projected.doc, Doc::empty(), "{label}");
             assert!(
                 projected
                     .warnings
                     .iter()
-                    .any(|w| w.message().contains("node or nesting limits"))
+                    .any(|w| w.message().contains("node or nesting limits")),
+                "{label}: {:?}",
+                projected.warnings
             );
         }
-        let entity_flood = format!("<p>{}</p>", "&#91;".repeat(MAX_NODES + 1));
-        assert!(entity_flood.len() <= MAX_BYTES);
-        let projected = from_html(&entity_flood);
-        assert_eq!(projected.doc, Doc::empty());
-        assert!(
-            projected
-                .warnings
-                .iter()
-                .any(|w| w.message().contains("node or nesting limits"))
-        );
 
         let quoted_lt = format!("<p><img src=\"/a.png\" alt=\"{}\"></p>", "<b>".repeat(1200));
-        assert!(html_tag_budget_fits(&quoted_lt));
+        let arena = parse_bounded_fragment(&quoted_lt).expect("quoted attribute fits");
+        assert!(arena.allocated_nodes() < 16);
     }
 }

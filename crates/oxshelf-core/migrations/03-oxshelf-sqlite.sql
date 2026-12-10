@@ -207,3 +207,13 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_revision_docs" (
     CONSTRAINT "__PREFIX__oxshelf_revision_doc_fk" FOREIGN KEY (revision_id)
         REFERENCES "__PREFIX__page_revisions" (id) ON DELETE CASCADE
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_draft_generations" (
+    page_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    draft_generation INTEGER NOT NULL DEFAULT 0 CHECK (draft_generation >= 0),
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (page_id, user_id),
+    CONSTRAINT "__PREFIX__oxshelf_draft_gen_page_fk" FOREIGN KEY (page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
+) STRICT;

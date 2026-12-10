@@ -611,14 +611,34 @@ impl Repository {
         .unwrap_or(0))
     }
 
+    pub(super) async fn actor_draft_generation_on(
+        &self,
+        db: &mut DbConn,
+        page: u64,
+        user_id: u32,
+    ) -> DomainResult<u64> {
+        let table = self.table("oxshelf_draft_generations");
+        Ok(crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT draft_generation FROM {table} WHERE page_id=? AND user_id=?"
+        )))
+        .bind(page)
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(0))
+    }
+
     pub(super) async fn advance_draft_generation(
         &self,
         db: &mut DbConn,
         page: u64,
+        user_id: u32,
         high_water: u64,
+        actor_high_water: u64,
         current: u64,
     ) -> DomainResult<u64> {
         let next = high_water
+            .max(actor_high_water)
             .max(current)
             .checked_add(1)
             .filter(|&value| i64::try_from(value).is_ok())
@@ -630,6 +650,20 @@ impl Repository {
         )))
         .bind(next)
         .bind(page)
+        .execute(&mut *db)
+        .await?;
+        let actors = self.table("oxshelf_draft_generations");
+        let conflict = if self.kind().mysql_family() {
+            "ON DUPLICATE KEY UPDATE draft_generation=VALUES(draft_generation),updated_at=CURRENT_TIMESTAMP"
+        } else {
+            "ON CONFLICT (page_id, user_id) DO UPDATE SET draft_generation=excluded.draft_generation,updated_at=CURRENT_TIMESTAMP"
+        };
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {actors} (page_id,user_id,draft_generation) VALUES (?,?,?) {conflict}"
+        )))
+        .bind(page)
+        .bind(user_id)
+        .bind(next)
         .execute(db)
         .await?;
         Ok(next)
@@ -639,6 +673,7 @@ impl Repository {
         &self,
         db: &mut DbConn,
         page: u64,
+        user_id: u32,
         revision: u32,
         base_revision: Option<u32>,
         known_stale: bool,
@@ -651,9 +686,10 @@ impl Repository {
         .fetch_optional(&mut *db)
         .await?;
         let high_water = self.draft_high_water_on(db, page).await?;
+        let actor_high_water = self.actor_draft_generation_on(db, page, user_id).await?;
         let current = existing.unwrap_or(u64::from(revision));
         let generation = self
-            .advance_draft_generation(db, page, high_water, current)
+            .advance_draft_generation(db, page, user_id, high_water, actor_high_water, current)
             .await?;
         self.upsert_revision_doc(
             db,
@@ -673,18 +709,26 @@ impl Repository {
         &self,
         db: &mut DbConn,
         page: u64,
-        revision: u32,
+        user_id: u32,
         draft: &PrivateDoc,
         base_revision: Option<u32>,
         known_stale: bool,
     ) -> DomainResult<u64> {
         let high_water = self.draft_high_water_on(db, page).await?;
+        let actor_high_water = self.actor_draft_generation_on(db, page, user_id).await?;
         let generation = self
-            .advance_draft_generation(db, page, high_water, draft.generation())
+            .advance_draft_generation(
+                db,
+                page,
+                user_id,
+                high_water,
+                actor_high_water,
+                draft.generation(),
+            )
             .await?;
         self.upsert_revision_doc(
             db,
-            revision,
+            draft.revision_id,
             draft.json.as_deref(),
             draft.version,
             generation,
@@ -834,7 +878,7 @@ impl Repository {
         actor: &UserContext,
         page_id: u64,
     ) -> DomainResult<PageDocEditorState> {
-        let (page, private, latest_version, high_water, canonical) = {
+        let (page, private, latest_version, high_water, actor_high_water, canonical) = {
             let mut db = self.pool.begin_snapshot().await?;
             let (actor, page) = self.block_editor_on(&mut db, actor, page_id).await?;
             let private = self.private_doc_on(&mut db, &actor, &page).await?;
@@ -848,11 +892,21 @@ impl Repository {
             } else {
                 0
             };
+            let actor_high_water = self
+                .actor_draft_generation_on(&mut db, page_id, actor.id())
+                .await?;
             let canonical = self.canonical_row_on(&mut db, page_id).await?;
             db.commit().await?;
-            (page, private, latest_version, high_water, canonical)
+            (
+                page,
+                private,
+                latest_version,
+                high_water,
+                actor_high_water,
+                canonical,
+            )
         };
-        let generation = effective_generation(&page, private.as_ref(), high_water);
+        let generation = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
         let mut base = read_canonical(canonical, &page).map_or_else(
             || legacy_projection(&page.html, &page.markdown),
             lossless_projection,
@@ -966,19 +1020,29 @@ impl Repository {
         } else {
             None
         };
+        let actor_high_water = self
+            .actor_draft_generation_on(&mut tx, page_id, actor.id())
+            .await?;
         if let Some(draft) = private.as_ref().filter(|d| d.is_stale(&page, latest_version)) {
             return Err(DomainError::StaleDraftConflict {
                 base_revision: draft.base_revision,
                 current_revision: page.revision_count,
-                draft_generation: draft.generation(),
+                draft_generation: draft.generation().max(actor_high_water),
             });
         }
         check_revision_count(Some(expected_revision), &page)?;
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-        let current = effective_generation(&page, private.as_ref(), high_water);
+        let current = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
         check_generation(input.expected_draft_generation, current)?;
         let generation = self
-            .advance_draft_generation(&mut tx, page_id, high_water, current)
+            .advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                current,
+            )
             .await?;
 
         let draft_title = input
@@ -1059,16 +1123,24 @@ impl Repository {
         let (actor, page) = self.block_editor_on(&mut tx, actor, page_id).await?;
         let private = self.private_doc_on(&mut tx, &actor, &page).await?;
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-        let current = effective_generation(&page, private.as_ref(), high_water);
-        if private.is_none() && expected_draft_generation == 0 {
+        let actor_high_water = self
+            .actor_draft_generation_on(&mut tx, page_id, actor.id())
+            .await?;
+        let current = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
+        check_generation(expected_draft_generation, current)?;
+        if private.is_none() {
             tx.commit().await?;
             return Ok(false);
         }
-        check_generation(expected_draft_generation, current)?;
-        if private.is_some() {
-            self.advance_draft_generation(&mut tx, page_id, high_water, current)
-                .await?;
-        }
+        self.advance_draft_generation(
+            &mut tx,
+            page_id,
+            actor.id(),
+            high_water,
+            actor_high_water,
+            current,
+        )
+        .await?;
         let removed = self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
         tx.commit().await?;
         Ok(removed)
@@ -1115,16 +1187,19 @@ impl Repository {
         } else {
             None
         };
+        let actor_high_water = self
+            .actor_draft_generation_on(&mut tx, page_id, actor.id())
+            .await?;
         if let Some(draft) = private.as_ref().filter(|d| d.is_stale(&page, latest_version)) {
             return Err(DomainError::StaleDraftConflict {
                 base_revision: draft.base_revision,
                 current_revision: page.revision_count,
-                draft_generation: draft.generation(),
+                draft_generation: draft.generation().max(actor_high_water),
             });
         }
         check_revision_count(Some(input.expected_revision_count), &page)?;
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-        let current = effective_generation(&page, private.as_ref(), high_water);
+        let current = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
         check_generation(input.expected_draft_generation, current)?;
 
         // Legacy no-op detection uses a preflight snapshot to keep conversion
@@ -1142,8 +1217,15 @@ impl Repository {
         if !page.draft && unchanged_content && title_unchanged && summary.is_none() {
             // No-op edits preserve even legacy markup that conversion cannot represent.
             if private.is_some() {
-                self.advance_draft_generation(&mut tx, page_id, high_water, current)
-                    .await?;
+                self.advance_draft_generation(
+                    &mut tx,
+                    page_id,
+                    actor.id(),
+                    high_water,
+                    actor_high_water,
+                    current,
+                )
+                .await?;
             }
             self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
             tx.commit().await?;
@@ -1193,8 +1275,15 @@ impl Repository {
                 .await?;
         }
         if private.is_some() {
-            self.advance_draft_generation(&mut tx, page_id, high_water, current)
-                .await?;
+            self.advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                current,
+            )
+            .await?;
         }
         self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
         let revision = self
@@ -1252,11 +1341,16 @@ fn read_doc(version: u32, json: &str) -> Option<Doc> {
         .flatten()
 }
 
-fn effective_generation(page: &Page, draft: Option<&PrivateDoc>, high_water: u64) -> u64 {
+fn effective_generation(
+    page: &Page,
+    draft: Option<&PrivateDoc>,
+    high_water: u64,
+    actor_high_water: u64,
+) -> u64 {
     if page.draft {
-        high_water
+        high_water.max(actor_high_water)
     } else {
-        draft.map_or(0, PrivateDoc::generation)
+        draft.map_or(actor_high_water, |d| d.generation().max(actor_high_water))
     }
 }
 

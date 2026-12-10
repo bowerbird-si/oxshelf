@@ -139,9 +139,11 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             continue;
         }
         if batch == BLOCK_DOCS {
-            sqlx::query(AssertSqlSafe(table_ddl(prefix, REVISION_DOC_DDL[0], collation)))
-                .execute(&mut *db)
-                .await?;
+            for table in REVISION_DOC_DDL {
+                sqlx::query(AssertSqlSafe(table_ddl(prefix, table, collation)))
+                    .execute(&mut *db)
+                    .await?;
+            }
         }
         let table = prefix.table("oxshelf_page_extensions");
         for (name, definition) in columns {
@@ -365,16 +367,27 @@ const KNOWLEDGE_GRAPH_DDL: &[&str] = &[
     )",
 ];
 
-const REVISION_DOC_DDL: &[&str] = &["`__P__oxshelf_revision_docs` (
-    revision_id INT UNSIGNED PRIMARY KEY,
-    doc LONGTEXT NULL,
-    doc_schema_version INT UNSIGNED NULL,
-    draft_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    base_revision_count INT UNSIGNED NULL,
-    known_stale TINYINT(1) NOT NULL DEFAULT 0,
-    conversion_warnings TEXT NULL,
-    created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    CONSTRAINT `__P__oxshelf_revision_doc_fk` FOREIGN KEY (revision_id)
-        REFERENCES `__P__page_revisions` (id) ON DELETE CASCADE
-)"];
+const REVISION_DOC_DDL: &[&str] = &[
+    "`__P__oxshelf_revision_docs` (
+        revision_id INT UNSIGNED PRIMARY KEY,
+        doc LONGTEXT NULL,
+        doc_schema_version INT UNSIGNED NULL,
+        draft_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        base_revision_count INT UNSIGNED NULL,
+        known_stale TINYINT(1) NOT NULL DEFAULT 0,
+        conversion_warnings TEXT NULL,
+        created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        CONSTRAINT `__P__oxshelf_revision_doc_fk` FOREIGN KEY (revision_id)
+            REFERENCES `__P__page_revisions` (id) ON DELETE CASCADE
+    )",
+    "`__P__oxshelf_draft_generations` (
+        page_id BIGINT UNSIGNED NOT NULL,
+        user_id INT UNSIGNED NOT NULL,
+        draft_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        PRIMARY KEY (page_id, user_id),
+        CONSTRAINT `__P__oxshelf_draft_gen_page_fk` FOREIGN KEY (page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
+    )",
+];

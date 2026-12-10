@@ -238,11 +238,14 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         1
     );
 
-    // Standalone block-level images directly under `doc` or `blockquote` must
-    // preserve their exact parent across both HTML and Markdown roundtrips,
-    // while inline images inside paragraphs and list items stay inline.
+    // Standalone block-level images directly under `doc`, `blockquote`,
+    // `listItem`, or `taskItem` must preserve their exact parent across both
+    // HTML and Markdown roundtrips, while inline images inside paragraphs or
+    // mixed inline runs (including multi-image runs followed by caption text)
+    // stay inline inside a single paragraph.
     let image_placement = validate(&root(vec![
         json!({"type": "image", "attrs": {"src": "/uploads/a.png", "alt": "Block hero"}}),
+        json!({"type": "image", "attrs": {"src": "/uploads/a2.png", "alt": "Second hero"}}),
         json!({
             "type": "paragraph",
             "content": [{"type": "image", "attrs": {"src": "/uploads/b.png", "alt": "Inline img"}}]
@@ -256,16 +259,34 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         }),
         json!({
             "type": "bulletList",
-            "content": [{
-                "type": "listItem",
-                "content": [{
-                    "type": "paragraph",
+            "content": [
+                {
+                    "type": "listItem",
                     "content": [
-                        {"type": "text", "text": "See "},
-                        {"type": "image", "attrs": {"src": "/uploads/d.png", "alt": "Badge"}},
-                        {"type": "text", "text": " here"}
+                        {"type": "image", "attrs": {"src": "/uploads/list-block.png", "alt": "List block img"}}
                     ]
-                }]
+                },
+                {
+                    "type": "listItem",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [
+                            {"type": "text", "text": "See "},
+                            {"type": "image", "attrs": {"src": "/uploads/d.png", "alt": "Badge"}},
+                            {"type": "text", "text": " here"}
+                        ]
+                    }]
+                }
+            ]
+        }),
+        json!({
+            "type": "taskList",
+            "content": [{
+                "type": "taskItem",
+                "attrs": {"checked": true},
+                "content": [
+                    {"type": "image", "attrs": {"src": "/uploads/task-block.png", "alt": "Task block img"}}
+                ]
             }]
         }),
     ]))?;
@@ -277,6 +298,33 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     ] {
         assert!(rt.lossless, "{format}: {:?}", rt.warnings);
         assert_eq!(rt.doc, image_placement, "{format}");
+    }
+    // Two adjacent images followed by caption text must stay in ONE paragraph
+    // rather than splitting the first image out as a block node.
+    for (label, src, expect_path) in [
+        (
+            "top-level multi-img caption",
+            "<img src=\"/uploads/1.png\"><img src=\"/uploads/2.png\"> caption",
+            false,
+        ),
+        (
+            "list-item multi-img caption",
+            "<ul><li><img src=\"/uploads/1.png\"><img src=\"/uploads/2.png\"> caption</li></ul>",
+            true,
+        ),
+    ] {
+        let conv = from_html(src);
+        assert!(conv.lossless, "{label}: {:?}", conv.warnings);
+        let para = if expect_path {
+            &conv.doc.as_json()["content"][0]["content"][0]["content"]
+        } else {
+            &conv.doc.as_json()["content"]
+        };
+        assert_eq!(para.as_array().map(Vec::len), Some(1), "{label}: {para}");
+        assert_eq!(para[0]["type"], "paragraph", "{label}: {para}");
+        assert_eq!(para[0]["content"][0]["type"], "image", "{label}: {para}");
+        assert_eq!(para[0]["content"][1]["type"], "image", "{label}: {para}");
+        assert_eq!(para[0]["content"][2]["text"], " caption", "{label}: {para}");
     }
     let lossy = from_html(
         "<p style=\"color:red\" class=\"custom\" data-foreign=\"1\"><a href=\"javasc&#x72;ipt:x\">Safe text</a></p><iframe></iframe><form></form>",
@@ -854,6 +902,8 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "<p>&#91;&#91;Guide]]</p>",
         "<p>&#000000000000000000000000000000000000000091;&#000000000000000000000000000000000000000091;Guide]]</p>",
         "<p>&lbrack;[Guide]]</p>",
+        "<p>&lbrack;&lbrack;Guide]]</p>",
+        "<p>&lsqb;&lsqb;Guide]]</p>",
         "<p>&#x5b;&#x5b;Guide]]</p>",
         "<p>[[Guide&#93;]</p>",
         "<p><strong>&#91;&#91;Guide]]</strong></p>",
@@ -874,6 +924,17 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
         "<p \"foo\">&#91;&#91;Guide]]</p>",
         "<svg><title>x</svg><p>&#91;&#91;Guide]]</p>",
         "<svg><title><p>&#91;&#91;Guide]]</p>",
+        "<svg><desc>x</desc><title/><p>&#91;&#91;Guide]]</p>",
+        "<svg><desc>x</desc><title/></svg><p>&#91;&#91;Guide]]</p>",
+        "<p>&#91&#91Guide]]</p>",
+        "<p>&#91[Guide]]</p>",
+        "<p><&lbrack;[Guide]]</p>",
+        "<p>&amp;&lbrack;[Guide]]</p>",
+        "<p>&&lbrack;[Guide]]</p>",
+        "<p>&#x&lbrack;[Guide]]</p>",
+        "<p>\u{FDD0}&#91;[Guide]]</p>",
+        "<table>&#91;&#91;Guide]]</table>",
+        "<table> &#91;&#91;Guide]]</table>",
         "<table><tr><td><code>foo</td><td>&#91;&#91;Guide]]</td></tr></table>",
         "<!\"><p>&#91;&#91;Guide]]</p>",
     ] {
@@ -994,6 +1055,23 @@ fn legacy_conversions_keep_symbolic_content_and_report_loss() -> Result {
     assert_eq!(
         entity_then_real.doc.as_json()["content"][0]["content"][1]["attrs"]["target"],
         "Guide"
+    );
+    for attr_entity_html in [
+        "<p title=\"&lbrack;\">[[Guide]]</p>",
+        "<p title=\"&#91\">[[Guide]]</p>",
+        "<p>\u{FDD0}[[Guide]]</p>",
+    ] {
+        let conv = from_html(attr_entity_html);
+        assert!(
+            conv.doc.as_json().to_string().contains("\"wikilink\""),
+            "{attr_entity_html}: {}",
+            conv.doc.as_json()
+        );
+    }
+    let literal_marker = from_html("<p>a\u{FDD0}b</p>");
+    assert_eq!(
+        literal_marker.doc.as_json()["content"][0]["content"][0]["text"],
+        "a\u{FDD0}b"
     );
 
     // A literal `[` immediately before a Wikilink must preserve the graph
@@ -1265,8 +1343,9 @@ impl Fixture {
     }
 
     async fn wave2_schema(&self) -> Result {
-        self.run(format!("DROP TABLE {}", self.table("oxshelf_revision_docs")))
-            .await?;
+        for table in ["oxshelf_revision_docs", "oxshelf_draft_generations"] {
+            self.run(format!("DROP TABLE {}", self.table(table))).await?;
+        }
         for column in ["doc", "doc_schema_version", "doc_source_hash", "draft_generation"] {
             self.run(format!(
                 "ALTER TABLE {} DROP COLUMN {column}",
@@ -1365,14 +1444,16 @@ async fn workflow(f: &Fixture) -> Result {
         ));
     }
     assert!(repo.discard_page_doc_draft(actor, id, 3).await?);
-    assert!(!repo.discard_page_doc_draft(actor, id, 0).await?);
-    assert!(matches!(
-        repo.discard_page_doc_draft(actor, id, 3).await,
-        Err(DomainError::DraftGenerationConflict {
-            expected: 3,
-            actual: 0
-        })
-    ));
+    let after_discard = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(!after_discard.has_draft);
+    assert_eq!(after_discard.draft_generation, 4);
+    assert!(!repo.discard_page_doc_draft(actor, id, 4).await?);
+    for stale_gen in [0, 3] {
+        assert!(matches!(
+            repo.discard_page_doc_draft(actor, id, stale_gen).await,
+            Err(DomainError::DraftGenerationConflict { expected, actual: 4 }) if expected == stale_gen
+        ));
+    }
     assert_eq!(
         repo.visible_page(&other, id)
             .await?
@@ -1398,7 +1479,7 @@ async fn workflow(f: &Fixture) -> Result {
         .publish_page_doc(
             actor,
             id,
-            &PageDocPublishInput::new(scene(1), before.revision_count, 0),
+            &PageDocPublishInput::new(scene(1), before.revision_count, after_discard.draft_generation),
         )
         .await?
         .page;
@@ -1409,7 +1490,7 @@ async fn workflow(f: &Fixture) -> Result {
         .publish_page_doc(
             actor,
             id,
-            &PageDocPublishInput::new(scene(2), published.revision_count, 0),
+            &PageDocPublishInput::new(scene(2), published.revision_count, after_discard.draft_generation),
         )
         .await?
         .page;
@@ -1636,7 +1717,11 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
     repo.publish_page_doc(
         actor,
         id,
-        &PageDocPublishInput::new(root(vec![p("Canonical")]), changed.revision_count, 0),
+        &PageDocPublishInput::new(
+            root(vec![p("Canonical")]),
+            changed.revision_count,
+            state.draft_generation,
+        ),
     )
     .await?;
     let table = f.table("entity_page_data");
@@ -1787,9 +1872,55 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
         repo.discard_page_doc_draft(actor, id, first.draft_generation)
             .await?
     );
+    // A delayed tab that observed no draft (`generation = 0`) must NOT recreate
+    // the discarded draft, publish over it, or silently discard again.
+    assert!(matches!(
+        repo.save_page_doc_draft(actor, id, &autosave(first_doc.clone(), page.revision_count, 0)?)
+            .await,
+        Err(DomainError::DraftGenerationConflict {
+            expected: 0,
+            actual: 2
+        })
+    ));
+    assert!(matches!(
+        repo.publish_page_doc(
+            actor,
+            id,
+            &PageDocPublishInput::new(first_doc.clone(), page.revision_count, 0),
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict {
+            expected: 0,
+            actual: 2
+        })
+    ));
+    assert!(matches!(
+        repo.discard_page_doc_draft(actor, id, 0).await,
+        Err(DomainError::DraftGenerationConflict {
+            expected: 0,
+            actual: 2
+        })
+    ));
+    let after_discard = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(!after_discard.has_draft);
+    assert_eq!(after_discard.draft_generation, 2);
+    assert!(
+        !repo
+            .discard_page_doc_draft(actor, id, after_discard.draft_generation)
+            .await?
+    );
+
     let second_doc = root(vec![p("Replacement draft")]);
     let second = repo
-        .save_page_doc_draft(actor, id, &autosave(second_doc.clone(), page.revision_count, 0)?)
+        .save_page_doc_draft(
+            actor,
+            id,
+            &autosave(
+                second_doc.clone(),
+                page.revision_count,
+                after_discard.draft_generation,
+            )?,
+        )
         .await?;
     assert_eq!(second.draft_generation, first.draft_generation + 2);
 
@@ -1856,6 +1987,11 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
         )
         .await?;
     let coworker = repo.user_context(coworker_user.id).await?;
+    // Another editor's private generation remains isolated at 0 after actor's save/discard cycle.
+    assert_eq!(
+        repo.load_page_doc_for_edit(&coworker, id).await?.draft_generation,
+        0
+    );
     let mut named_draft = autosave(second_doc.clone(), page.revision_count, second.draft_generation)?;
     named_draft.name = Some("Private Block Title".into());
     let third = repo.save_page_doc_draft(actor, id, &named_draft).await?;
@@ -1919,7 +2055,11 @@ async fn stale_and_replaced_drafts(f: &Fixture) -> Result {
             .await?
     );
     let cleared = repo.load_page_doc_for_edit(actor, id).await?;
-    assert!(!cleared.has_draft && cleared.stale_draft.is_none() && cleared.draft_generation == 0);
+    assert!(
+        !cleared.has_draft
+            && cleared.stale_draft.is_none()
+            && cleared.draft_generation == stale_block.draft_generation + 1
+    );
 
     // Stale legacy draft recovery (both OxShelf-tracked and pre-Wave-3 sidecarless).
     for drop_sidecar in [false, true] {

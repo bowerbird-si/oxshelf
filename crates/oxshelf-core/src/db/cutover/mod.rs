@@ -55,6 +55,7 @@ const ADDITIVE: &[&str] = &[
     "oxshelf_page_ancestors",
     "oxshelf_wikilinks",
     "oxshelf_revision_docs",
+    "oxshelf_draft_generations",
 ];
 const GRAPH_TABLES: &[&str] = &[
     "oxshelf_page_extensions",
@@ -62,7 +63,7 @@ const GRAPH_TABLES: &[&str] = &[
     "oxshelf_wikilinks",
 ];
 const GRAPH_BATCH: &str = crate::mcp::schema::KNOWLEDGE_GRAPH;
-const REVISION_DOCS: &str = "oxshelf_revision_docs";
+const DOC_TABLES: &[&str] = &["oxshelf_revision_docs", "oxshelf_draft_generations"];
 const BLOCK_DOCS: &str = crate::mcp::schema::BLOCK_DOCS;
 const WAVE2_EXT_COLUMNS: &[&str] = &[
     "page_id",
@@ -369,8 +370,8 @@ fn authority(source: Source) -> Vec<&'static str> {
         .filter(|table| !SEMANTIC.iter().any(|(name, _)| name == table))
         .chain(ADDITIVE.iter().copied().filter(|table| match source {
             Source::OxShelf => true,
-            Source::Wave2 => *table != REVISION_DOCS,
-            Source::LegacyOxShelf => *table != REVISION_DOCS && !GRAPH_TABLES.contains(table),
+            Source::Wave2 => !DOC_TABLES.contains(table),
+            Source::LegacyOxShelf => !DOC_TABLES.contains(table) && !GRAPH_TABLES.contains(table),
             Source::BookStack => false,
         }))
         .collect()
@@ -595,7 +596,7 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     let docs = applied.iter().any(|name| name == BLOCK_DOCS);
     if (docs && !graph)
         || ADDITIVE.iter().any(|t| {
-            if (GRAPH_TABLES.contains(t) && !graph) || (*t == REVISION_DOCS && !docs) {
+            if (GRAPH_TABLES.contains(t) && !graph) || (DOC_TABLES.contains(t) && !docs) {
                 tables.contains_key(t)
             } else {
                 tables.get(t) != Some(&true)
@@ -879,7 +880,7 @@ async fn verify(
         if applied.len() != batches.len() || !batches.iter().all(|b| applied.iter().any(|a| a == b)) {
             mismatches.push("oxshelf_additive_upgrade");
         }
-        let missing = [REVISION_DOCS].into_iter().chain(
+        let missing = DOC_TABLES.iter().copied().chain(
             GRAPH_TABLES
                 .iter()
                 .copied()

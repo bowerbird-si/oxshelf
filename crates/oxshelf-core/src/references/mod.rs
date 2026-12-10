@@ -13,5 +13,5 @@ pub use includes::PageIncludeParser;
 pub use links::{CrossLinkParser, CrossLinkTarget};
 pub use store::{ReferenceStore, ReferenceUpdater};
 
-pub(crate) use includes::{active_include_tags, blank_include_tags};
+pub(crate) use includes::{blank_include_tags, push_active_include_tags};
 pub(crate) use store::{entity_batch, prune_orphans};

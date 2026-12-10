@@ -204,32 +204,27 @@ pub(crate) fn blank_include_tags(text: &str) -> Cow<'_, str> {
         .map_or(Cow::Borrowed(text), |tag| tag.replace_all(text, ""))
 }
 
-/// Collects all legacy include tags that `PageIncludeParser` would expand in
-/// `root`, using the exact `TAG` grammar without byte-length truncation.
-pub(crate) fn active_include_tags(root: NodeRef<'_>) -> Vec<String> {
+/// Collects all legacy include tags that `PageIncludeParser` would expand in a
+/// single DOM text node, using the exact `TAG` grammar without truncation.
+pub(crate) fn push_active_include_tags(text: &str, found: &mut Vec<String>) {
     let Some(tag) = TAG.as_ref() else {
-        return Vec::new();
+        return;
     };
-    let mut found = Vec::new();
-    for node in root.descendants_it().filter(|n| n.is_text()) {
-        let text = node.text();
-        if !text.contains("{{@") {
+    if !text.contains("{{@") {
+        return;
+    }
+    for captures in tag.captures_iter(text) {
+        let Some(m) = captures.get(0) else {
             continue;
-        }
-        for captures in tag.captures_iter(&text) {
-            let Some(m) = captures.get(0) else {
-                continue;
-            };
-            if captures
-                .get(1)
-                .and_then(|g| g.as_str().parse::<u64>().ok())
-                .is_some()
-            {
-                found.push(m.as_str().to_owned());
-            }
+        };
+        if captures
+            .get(1)
+            .and_then(|g| g.as_str().parse::<u64>().ok())
+            .is_some()
+        {
+            found.push(m.as_str().to_owned());
         }
     }
-    found
 }
 
 fn bounded_fallback(html: &str) -> String {

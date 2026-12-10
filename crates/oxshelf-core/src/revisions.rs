@@ -540,8 +540,18 @@ impl Repository {
         let saved = if page.draft {
             self.write_page(&mut tx, actor, &page).await?;
             let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-            self.advance_draft_generation(&mut tx, page_id, high_water, high_water)
+            let actor_high_water = self
+                .actor_draft_generation_on(&mut tx, page_id, actor.id())
                 .await?;
+            self.advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                high_water,
+            )
+            .await?;
             if input.html.is_some() || input.markdown.is_some() {
                 block_doc::invalidate_page_doc(&mut tx, &self.prefix, page_id).await?;
                 self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
@@ -617,7 +627,7 @@ impl Repository {
                 self.record_draft_metadata_generation(
                     &mut tx,
                     page_id,
-                    id,
+                    actor.id(),
                     draft,
                     base_revision,
                     known_stale,
@@ -648,8 +658,15 @@ impl Repository {
                     self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
                         .await?
                 };
-                self.record_legacy_draft_generation(&mut tx, page_id, id, base_revision, known_stale)
-                    .await?;
+                self.record_legacy_draft_generation(
+                    &mut tx,
+                    page_id,
+                    actor.id(),
+                    id,
+                    base_revision,
+                    known_stale,
+                )
+                .await?;
                 id
             };
             SavedDraft::Update(self.revision_on(&mut tx, page_id, id, "update_draft").await?)
@@ -1372,8 +1389,16 @@ impl Repository {
         if !actor.is_guest() {
             if let Some(draft) = self.private_doc_on(&mut tx, actor, &current_page).await? {
                 let high_water = self.draft_high_water_on(&mut tx, page).await?;
-                self.advance_draft_generation(&mut tx, page, high_water, draft.generation())
-                    .await?;
+                let actor_high_water = self.actor_draft_generation_on(&mut tx, page, actor.id()).await?;
+                self.advance_draft_generation(
+                    &mut tx,
+                    page,
+                    actor.id(),
+                    high_water,
+                    actor_high_water,
+                    draft.generation(),
+                )
+                .await?;
             }
             self.clear_update_draft(&mut tx, actor.id(), page).await?;
         }

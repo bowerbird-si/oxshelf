@@ -7,6 +7,7 @@
 //! ```
 
 mod convert;
+mod dom;
 mod render;
 mod schema;
 mod validate;

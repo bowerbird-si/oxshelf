@@ -224,7 +224,7 @@ async fn rehearse(from: &Site, to: &Site, upgraded: bool) -> Result {
     assert_eq!(report["source"], if upgraded { "oxshelf" } else { "bookstack" });
     assert_eq!(
         report["authoritative"].as_object().map(|m| m.len()),
-        Some(if upgraded { 51 } else { 38 })
+        Some(if upgraded { 52 } else { 38 })
     );
     for name in ["joint_permissions", "references", "search_terms"] {
         assert_eq!(report["semantic"][name]["matched"], true);
