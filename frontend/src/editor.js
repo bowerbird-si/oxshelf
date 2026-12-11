@@ -467,8 +467,8 @@ export async function mountEditor(options) {
     dialog?.close();
     const modal = element('dialog', { className: 'dialog ox-edit-dialog' });
     const layout = element('div');
-    const heading = element('h2', { id: 'ox-editor-dialog-title' }, titleText);
-    modal.setAttribute('aria-labelledby', heading.id);
+    const heading = element('h2', {}, titleText);
+    modal.setAttribute('aria-label', titleText);
     layout.append(heading);
     modal.append(layout);
     modal.addEventListener('close', () => {

@@ -1308,7 +1308,13 @@
   function showPreview(anchor, data) {
     if (!anchor.isConnected) return;
     const card = element('div');
-    card.id = 'ox-hover-preview';
+    let previewId = 'ox-hover-preview';
+    let suffix = 2;
+    while (document.getElementById(previewId)) {
+      previewId = `ox-hover-preview-${suffix}`;
+      suffix += 1;
+    }
+    card.id = previewId;
     card.className = 'ox-hover-preview';
     card.setAttribute('role', 'tooltip');
     const crumbs = data.breadcrumbs.map((crumb) => crumb.label).join(' › ');

@@ -270,6 +270,15 @@ async function run() {
     await cdp.waitFor("document.querySelector('.ox-edit-alerts')?.textContent.includes('cannot be represented')", `${name} warning`);
     await clickText('Publish');
     await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", `${name} confirmation`);
+    assert.ok(
+      await cdp.eval(`(() => {
+        const d = document.querySelector('.ox-edit-dialog[open]');
+        return d?.getAttribute('aria-label') === 'Publish with conversion losses?'
+          && !d.hasAttribute('aria-labelledby')
+          && !d.querySelector('#ox-editor-dialog-title');
+      })()`),
+      `${name} confirmation dialog uses direct aria-label without fixed ID`,
+    );
     await clickText('Go back');
     await cdp.waitFor("!document.querySelector('.ox-edit-dialog')", `${name} confirmation closed`);
     await clickText('Cancel');
