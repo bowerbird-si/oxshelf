@@ -390,6 +390,12 @@ async function run() {
     await cdp.eval("document.querySelector('.ox-meta .ox-who')?.textContent.includes('Jane Van Placeholder')"),
     'Setext page initially credits Jane Van Placeholder in the byline',
   );
+  // Open Local graph before editing so we also verify open graphs refresh on rename.
+  await click('details[data-ox-graph] summary');
+  await cdp.waitFor(
+    "Boolean(document.querySelector('details[data-ox-graph][open] [data-ox-graph-result] a'))",
+    'Local graph opened and loaded before editing',
+  );
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'Setext CodeMirror mode');
   await cdp.eval(`(() => {
@@ -427,13 +433,18 @@ async function run() {
       const cmdEdit = document.querySelector('#ox-cmdk-act-edit')?.getAttribute('href') || '';
       const treeLink = document.querySelector('[data-ox-component="nav-tree"] [data-active-page] a[aria-current="page"]');
       const treeHref = treeLink?.getAttribute('href') || '';
+      const graphLink = [...document.querySelectorAll('details[data-ox-graph][open] [data-ox-graph-result] a')]
+        .find((a) => a.dataset.oxPreviewId === ${JSON.stringify(String(fixture.setext_id))});
+      const graphHref = graphLink?.getAttribute('href') || '';
       return edit.endsWith(location.pathname + '/edit')
         && rev.endsWith(location.pathname + '/revisions')
         && cmdEdit.endsWith(location.pathname + '/edit')
         && treeLink?.textContent.trim() === 'Setext Direct Publish'
-        && treeHref.endsWith(location.pathname);
+        && treeHref.endsWith(location.pathname)
+        && graphLink?.textContent.trim() === 'Setext Direct Publish'
+        && graphHref.endsWith(location.pathname);
     })()`,
-    'overflow menu, palette actions, and sidebar nav tree refreshed to renamed title and slug',
+    'overflow menu, palette actions, sidebar nav tree, and open Local graph refreshed to renamed title and slug',
   );
   assert.equal(
     await cdp.eval("fetch(document.querySelector('#pm-4').href, { redirect: 'manual' }).then(r => r.status)"),
@@ -716,6 +727,12 @@ async function run() {
       '{"draft_generation":999}',
       '{"draft_generation":1e400,"revision_count":-1}',
     ];
+    const validAuthor = {
+      author_name: 'Admin',
+      author_initials: 'A',
+      author_hue: 'ox-avatar-hue-1',
+      author_avatar: '',
+    };
     window.__badPublishBodies = [
       '{}',
       JSON.stringify({
@@ -724,6 +741,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.pathname,
         headings: [null],
+        ...validAuthor,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -731,6 +749,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: 'http://[::1',
         headings: [],
+        ...validAuthor,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -738,6 +757,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: '',
         headings: [],
+        ...validAuthor,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -745,6 +765,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: 'https://evil.example/books/x/page/y',
         headings: [],
+        ...validAuthor,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -752,12 +773,21 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.origin + '//evil.example/books/x/page/y',
         headings: [],
+        ...validAuthor,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
         name: 'Corrupted',
         updated_relative: 'just now',
         page_url: location.protocol + '//user:pass@' + location.host + '/docs/books/x/page/y',
+        headings: [],
+        ...validAuthor,
+      }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: location.pathname,
         headings: [],
       }),
       JSON.stringify({
@@ -821,6 +851,7 @@ async function run() {
     'cross-origin page_url publish',
     'double-slash pathname page_url publish',
     'credential-bearing page_url publish',
+    'missing author fields publish',
     'unsafe author_avatar publish',
   ];
   for (const [index, label] of badPublishLabels.entries()) {
