@@ -1,4 +1,4 @@
-import { Editor } from '@tiptap/core';
+import { Editor, getSchema } from '@tiptap/core';
 import { keymap, EditorView, drawSelection } from '@codemirror/view';
 import { EditorState } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
@@ -59,7 +59,8 @@ function validSameOriginPageUrl(raw) {
     const url = new URL(trimmed, window.location.href);
     return (url.protocol === 'http:' || url.protocol === 'https:')
       && url.origin === window.location.origin
-      && url.pathname.startsWith('/');
+      && url.pathname.startsWith('/')
+      && !url.pathname.startsWith('//');
   } catch {
     return false;
   }
@@ -329,6 +330,9 @@ export async function mountEditor(options) {
         }
         state.draft_generation = result.draft_generation;
         state.revision_count = result.revision_count;
+        if (typeof data.name === 'string') {
+          state.name = data.name;
+        }
         state.has_private_draft = true;
         if (Array.isArray(result.conversion_warnings)) {
           state.conversion_warnings = result.conversion_warnings;
@@ -749,10 +753,15 @@ export async function mountEditor(options) {
     let nextBlocks = null;
     let nextSource = null;
     if (targetMode === 'blocks') {
+      const extensions = schemaExtensions(async (code) => (await options.loadMermaid()).renderMermaid(code));
+      const content = targetState.doc.content?.length ? toEditor(targetState.doc) : wrap('doc');
+      // Validate strictly against the live ProseMirror schema before constructing
+      // Tiptap, which otherwise silently falls back to an empty document.
+      getSchema(extensions).nodeFromJSON(content).check();
       nextBlocks = new Editor({
         element: staged,
-        extensions: schemaExtensions(async (code) => (await options.loadMermaid()).renderMermaid(code)),
-        content: targetState.doc.content?.length ? toEditor(targetState.doc) : wrap('doc'),
+        extensions,
+        content,
         injectCSS: false,
         editorProps: { attributes: { 'aria-label': 'Page body', spellcheck: 'true' } },
         onUpdate() { blockBodyDirty = true; changed(); updateMenus(); },

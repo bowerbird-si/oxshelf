@@ -579,6 +579,13 @@ async function run() {
         page_url: 'https://evil.example/books/x/page/y',
         headings: [],
       }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: location.origin + '//evil.example/books/x/page/y',
+        headings: [],
+      }),
     ];
     window.fetch = (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
@@ -614,12 +621,19 @@ async function run() {
       `${label} rejected cleanly without Draft saved`,
     );
   }
+  const readerSnapshot = await cdp.eval(`({
+    prose: document.querySelector('#prose')?.innerHTML ?? null,
+    title: document.querySelector('#title')?.textContent ?? null,
+    crumb: document.querySelector('#crumb-title')?.textContent ?? null,
+    toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
+  })`);
   for (const label of [
     'empty 200 {} publish',
     'malformed headings publish',
     'unparseable page_url publish',
     'empty page_url publish',
     'cross-origin page_url publish',
+    'double-slash pathname page_url publish',
   ]) {
     await clickText('Publish');
     await cdp.waitFor(
@@ -627,14 +641,19 @@ async function run() {
       `${label} kept editor open with alert`,
     );
     // Assert immediately (before any further edit) that the unsaved-changes guard
-    // stayed active and the reader DOM was not mutated.
+    // stayed active and the reader prose, title, breadcrumb, and TOC are unchanged.
     assert.equal(await cdp.eval(`(() => {
       const ev = new Event('beforeunload', { cancelable: true });
       window.dispatchEvent(ev);
       return ev.defaultPrevented;
     })()`), true, `${label} must keep unsaved-changes beforeunload guard active`);
-    assert.equal(await cdp.eval("document.querySelector('#prose')?.textContent.includes('Corrupted')"), false,
-      `${label} must not mutate reader DOM`);
+    const readerAfter = await cdp.eval(`({
+      prose: document.querySelector('#prose')?.innerHTML ?? null,
+      title: document.querySelector('#title')?.textContent ?? null,
+      crumb: document.querySelector('#crumb-title')?.textContent ?? null,
+      toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
+    })`);
+    assert.deepEqual(readerAfter, readerSnapshot, `${label} must not mutate reader prose, title, breadcrumb, or TOC`);
   }
   await cdp.eval(`(() => {
     window.__restoreFetch();

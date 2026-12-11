@@ -645,7 +645,8 @@
     const canonical = new URL(result.page_url.trim(), location.href);
     if ((canonical.protocol !== 'http:' && canonical.protocol !== 'https:')
       || canonical.origin !== location.origin
-      || !canonical.pathname.startsWith('/')) {
+      || !canonical.pathname.startsWith('/')
+      || canonical.pathname.startsWith('//')) {
       throw new Error('Invalid publish page URL.');
     }
     // This field is the server-rendered, purified viewer HTML. All other
@@ -675,7 +676,11 @@
     }
     if (canonical.origin === location.origin && canonical.pathname !== location.pathname) {
       history.replaceState(history.state, '', canonical);
-      active.link.href = `${canonical.pathname}/edit`;
+      const editUrl = new URL(canonical.href);
+      editUrl.pathname = `${canonical.pathname.replace(/\/+$/u, '')}/edit`;
+      editUrl.search = '';
+      editUrl.hash = '';
+      active.link.href = editUrl.href;
     }
     document.title = document.title.startsWith(previousTitle)
       ? result.name + document.title.slice(previousTitle.length) : result.name;
