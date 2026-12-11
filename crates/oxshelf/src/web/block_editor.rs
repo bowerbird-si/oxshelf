@@ -145,45 +145,45 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
         return Err(Failure::Invalid("Supply at most one of doc or markdown"));
     }
     let published = if edit.doc.is_none() && edit.markdown.is_none() {
+        if let Some(stale) = &current.stale_draft {
+            return conflict(
+                req,
+                id,
+                DomainError::StaleDraftConflict {
+                    base_revision: stale.base_revision_count,
+                    current_revision: current.revision_count,
+                    draft_generation: current.draft_generation,
+                },
+            )
+            .await;
+        }
+        if current.revision_count != revision {
+            return conflict(
+                req,
+                id,
+                DomainError::RevisionConflict {
+                    expected: revision,
+                    actual: current.revision_count,
+                    updated_at: None,
+                },
+            )
+            .await;
+        }
+        if current.draft_generation != generation {
+            return conflict(
+                req,
+                id,
+                DomainError::DraftGenerationConflict {
+                    expected: generation,
+                    actual: current.draft_generation,
+                },
+            )
+            .await;
+        }
         if !current.html_source {
             return Err(Failure::Invalid("Supply exactly one of doc or markdown"));
         }
         if publish {
-            if let Some(stale) = &current.stale_draft {
-                return conflict(
-                    req,
-                    id,
-                    DomainError::StaleDraftConflict {
-                        base_revision: stale.base_revision_count,
-                        current_revision: current.revision_count,
-                        draft_generation: current.draft_generation,
-                    },
-                )
-                .await;
-            }
-            if current.revision_count != revision {
-                return conflict(
-                    req,
-                    id,
-                    DomainError::RevisionConflict {
-                        expected: revision,
-                        actual: current.revision_count,
-                        updated_at: None,
-                    },
-                )
-                .await;
-            }
-            if current.draft_generation != generation {
-                return conflict(
-                    req,
-                    id,
-                    DomainError::DraftGenerationConflict {
-                        expected: generation,
-                        actual: current.draft_generation,
-                    },
-                )
-                .await;
-            }
             if !edit.confirm_conversion_loss && current.markdown_has_scene_loss {
                 let mut list: Vec<String> = warnings(&current).into_iter().map(str::to_owned).collect();
                 let scene_warning = "Publishing Markdown source will discard embedded drawing scene data.";

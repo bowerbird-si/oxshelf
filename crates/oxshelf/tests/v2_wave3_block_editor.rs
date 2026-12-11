@@ -1290,6 +1290,283 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             .is_some_and(|html| html.contains("<sub>Legacy HTML Draft Body</sub>")),
         "title-only publish of HTML-backed draft must preserve raw HTML verbatim"
     );
+
+    // Round 6 regressions:
+    // 1) Unpublished HTML stored directly on a Markdown-configured page (no
+    //    update_draft row) must open as html_draft and survive title-only save/publish.
+    let unpub_html = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpub HTML Page"),
+                editor: Some("markdown"),
+                html: Some("<p><sub>Direct Unpublished HTML</sub></p>"),
+                markdown: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let uh_doc = format!("/ajax/pages/{}/doc", unpub_html.entity.key.id);
+    let uh_draft = format!("/ajax/pages/{}/doc-draft", unpub_html.entity.key.id);
+    let uh_publish = format!("/ajax/pages/{}/doc-publish", unpub_html.entity.key.id);
+    let uh_open = wiki.editor(Method::GET, &uh_doc, None, StatusCode::OK).await?;
+    assert_eq!(uh_open["draft_mode"], "blocks");
+    assert_eq!(uh_open["html_draft"], true);
+    assert!(
+        uh_open["raw_markdown"]
+            .as_str()
+            .is_some_and(|md| md.contains("Direct Unpublished HTML"))
+    );
+    let uh_title_save = wiki
+        .editor(
+            Method::POST,
+            &uh_draft,
+            Some(json!({
+                "expected_revision_count": uh_open["revision_count"],
+                "expected_draft_generation": uh_open["draft_generation"],
+                "name": "Unpub HTML Renamed",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(uh_title_save["html_draft"], true);
+    // 4) Concurrent change on an HTML draft must return 409 conflict (not 400).
+    let stale_title_save = wiki
+        .editor(
+            Method::POST,
+            &uh_draft,
+            Some(json!({
+                "expected_revision_count": uh_open["revision_count"],
+                "expected_draft_generation": uh_open["draft_generation"],
+                "name": "Stale Title",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(stale_title_save["code"], "draft_generation_conflict");
+    let uh_title_pub = wiki
+        .editor(
+            Method::POST,
+            &uh_publish,
+            Some(json!({
+                "expected_revision_count": uh_title_save["revision_count"],
+                "expected_draft_generation": uh_title_save["draft_generation"],
+                "name": "Unpub HTML Published",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert!(
+        uh_title_pub["html"]
+            .as_str()
+            .is_some_and(|html| html.contains("<sub>Direct Unpublished HTML</sub>")),
+        "unpublished page HTML must survive title-only save and publish"
+    );
+    // Replace with canonical blocks so html_source is now false, and verify a
+    // stale title-only request still receives 409 conflict instead of 400.
+    let uh_after_pub = wiki.editor(Method::GET, &uh_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &uh_publish,
+        Some(json!({
+            "expected_revision_count": uh_after_pub["revision_count"],
+            "expected_draft_generation": uh_after_pub["draft_generation"],
+            "doc": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Now canonical"}]}]},
+            "confirm_conversion_loss": true,
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+    let replaced_stale = wiki
+        .editor(
+            Method::POST,
+            &uh_draft,
+            Some(json!({
+                "expected_revision_count": uh_title_save["revision_count"],
+                "expected_draft_generation": uh_title_save["draft_generation"],
+                "name": "Late Title After Canonical Publish",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(replaced_stale["code"], "revision_conflict");
+
+    // 2) Clearing Markdown to "" over a lossy HTML-backed draft must retain
+    //    conversion warnings so publish still requires confirmation.
+    let clear_html = wiki
+        .page("Clear HTML Base", "markdown", "", Some("# Clean"))
+        .await?;
+    let ch_doc = format!("/ajax/pages/{}/doc", clear_html.entity.key.id);
+    let ch_draft = format!("/ajax/pages/{}/doc-draft", clear_html.entity.key.id);
+    let ch_publish = format!("/ajax/pages/{}/doc-publish", clear_html.entity.key.id);
+    wiki.repo
+        .save_draft(
+            &wiki.admin,
+            clear_html.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                html: Some("<p><sub>Lossy Private HTML</sub></p>"),
+                markdown: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ch_open = wiki.editor(Method::GET, &ch_doc, None, StatusCode::OK).await?;
+    let ch_cleared = wiki
+        .editor(
+            Method::POST,
+            &ch_draft,
+            Some(json!({
+                "expected_revision_count": ch_open["revision_count"],
+                "expected_draft_generation": ch_open["draft_generation"],
+                "markdown": "",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ch_cleared["draft_has_conversion_loss"], true);
+    let ch_pub_blocked = wiki
+        .editor(
+            Method::POST,
+            &ch_publish,
+            Some(json!({
+                "expected_revision_count": ch_cleared["revision_count"],
+                "expected_draft_generation": ch_cleared["draft_generation"],
+                "markdown": "",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(ch_pub_blocked["code"], "conversion_loss_confirmation_required");
+
+    // 3) Body-only Markdown autosave on an unpublished page preserves an
+    //    ordinary (non-scene, non-warning) private block draft's title.
+    let unpub_ord = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Original Unpub Title"),
+                editor: Some("markdown"),
+                markdown: Some("# Start"),
+                html: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let uo_doc = format!("/ajax/pages/{}/doc", unpub_ord.entity.key.id);
+    let uo_draft = format!("/ajax/pages/{}/doc-draft", unpub_ord.entity.key.id);
+    let uo_publish = format!("/ajax/pages/{}/doc-publish", unpub_ord.entity.key.id);
+    let uo_open = wiki.editor(Method::GET, &uo_doc, None, StatusCode::OK).await?;
+    let uo_block = wiki
+        .editor(
+            Method::POST,
+            &uo_draft,
+            Some(json!({
+                "name": "Renamed Block Draft",
+                "expected_revision_count": uo_open["revision_count"],
+                "expected_draft_generation": uo_open["draft_generation"],
+                "doc": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Plain"}]}]},
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    let uo_md = wiki
+        .editor(
+            Method::POST,
+            &uo_draft,
+            Some(json!({
+                "expected_revision_count": uo_block["revision_count"],
+                "expected_draft_generation": uo_block["draft_generation"],
+                "markdown": "# Body Only Edit",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    let uo_pub = wiki
+        .editor(
+            Method::POST,
+            &uo_publish,
+            Some(json!({
+                "expected_revision_count": uo_md["revision_count"],
+                "expected_draft_generation": uo_md["draft_generation"],
+                "markdown": "# Body Only Edit",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(uo_pub["name"], "Renamed Block Draft");
+
+    // 5) Pre-fix scene draft with NULL stored warnings over a lossy base still
+    //    returns both inferred base warnings and the scene warning on 409.
+    let legacy_null_warnings = wiki
+        .page(
+            "Null Warnings Scene",
+            "markdown",
+            "",
+            Some("# Base\n\n<sub>Inferred base loss</sub>"),
+        )
+        .await?;
+    let nw_doc = format!("/ajax/pages/{}/doc", legacy_null_warnings.entity.key.id);
+    let nw_draft = format!("/ajax/pages/{}/doc-draft", legacy_null_warnings.entity.key.id);
+    let nw_open = wiki.editor(Method::GET, &nw_doc, None, StatusCode::OK).await?;
+    let nw_saved = wiki
+        .editor(
+            Method::POST,
+            &nw_draft,
+            Some(edit(
+                &nw_open,
+                json!({
+                    "type": "doc",
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Scene"}]},
+                        {"type": "drawing", "attrs": {"kind": "excalidraw", "alt": "S", "scene": {"elements": [{"id": "nw-1"}]}}}
+                    ]
+                }),
+            )),
+            StatusCode::OK,
+        )
+        .await?;
+    // Simulate a pre-fix row with NULL stored conversion_warnings.
+    let rev_docs_table = TablePrefix::new("wave3_")?.quoted_table(DbKind::Sqlite, "oxshelf_revision_docs");
+    wiki.pool
+        .acquire()
+        .await?
+        .execute(Sql::new(sqlx::AssertSqlSafe(format!(
+            "UPDATE {rev_docs_table} SET conversion_warnings=NULL"
+        ))))
+        .await?;
+    let nw_blocked = wiki
+        .editor(
+            Method::POST,
+            &nw_draft,
+            Some(json!({
+                "expected_revision_count": nw_saved["revision_count"],
+                "expected_draft_generation": nw_saved["draft_generation"],
+                "markdown": "# Overwrite null-warning scene",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    let nw_warnings = nw_blocked["warnings"]
+        .as_array()
+        .expect("inferred + scene warnings");
+    assert!(
+        nw_warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("drawing scene"))),
+        "missing scene warning: {nw_warnings:?}"
+    );
+    assert!(
+        nw_warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| !s.contains("drawing scene"))),
+        "missing inferred base loss warning on NULL-warnings draft: {nw_warnings:?}"
+    );
     Ok(())
 }
 

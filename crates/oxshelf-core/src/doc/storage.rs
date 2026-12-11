@@ -421,6 +421,21 @@ impl Projection {
 pub(crate) const SCENE_LOSS_WARNING: &str =
     "Publishing Markdown source will discard embedded drawing scene data.";
 
+pub(crate) fn decode_warning_messages(raw: Option<&str>) -> Vec<String> {
+    decode_warnings(raw)
+        .into_iter()
+        .map(|w| w.message().to_owned())
+        .collect()
+}
+
+pub(crate) fn legacy_warning_messages(html: &str, markdown: &str) -> Vec<String> {
+    legacy_projection(html, markdown)
+        .warnings
+        .into_iter()
+        .map(|w| w.message().to_owned())
+        .collect()
+}
+
 fn preserves_canonical_doc(draft: &PrivateDoc, page: &Page, canonical_blocks: bool) -> bool {
     draft.json.is_none()
         && canonical_blocks
@@ -1144,9 +1159,18 @@ impl Repository {
             || legacy_projection(&page.html, &page.markdown),
             lossless_projection,
         );
+        let html_backed_page = page.editor == "markdown"
+            && !canonical_blocks
+            && page.markdown.is_empty()
+            && !page.html.is_empty();
         match private {
             Some(draft) if draft.is_stale(&page, latest_version) => {
                 let stale = draft.project();
+                let raw_markdown = if html_backed_page {
+                    crate::doc::render_markdown(&base.doc)?
+                } else {
+                    page.markdown
+                };
                 Ok(PageDocEditorState {
                     title: page.entity.name,
                     doc: base.doc,
@@ -1164,18 +1188,19 @@ impl Repository {
                         draft_generation: generation,
                     }),
                     editor: page.editor,
-                    raw_markdown: page.markdown,
-                    block_source: canonical_blocks,
-                    draft_has_conversion_loss: false,
+                    raw_markdown,
+                    block_source: canonical_blocks || html_backed_page,
+                    draft_has_conversion_loss: html_backed_page && !base.lossless,
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene,
                     draft_has_block_only_scene: false,
-                    html_source: false,
+                    html_source: html_backed_page,
                 })
             }
             Some(draft) => {
                 let preserves_canonical = preserves_canonical_doc(&draft, &page, canonical_blocks);
-                let html_backed_draft = !preserves_canonical && draft.is_html_backed();
+                let html_backed_draft =
+                    page.editor == "markdown" && !preserves_canonical && draft.is_html_backed();
                 let mut active = if preserves_canonical {
                     lossless_projection(base.doc)
                 } else {
@@ -1222,24 +1247,31 @@ impl Repository {
                     html_source: html_backed_draft,
                 })
             }
-            None => Ok(PageDocEditorState {
-                title: page.entity.name,
-                doc: base.doc,
-                conversion_warnings: base.warnings,
-                lossless: base.lossless,
-                revision_count: page.revision_count,
-                draft_generation: generation,
-                has_draft: false,
-                stale_draft: None,
-                editor: page.editor,
-                raw_markdown: page.markdown,
-                block_source: canonical_blocks,
-                draft_has_conversion_loss: false,
-                published_markdown,
-                markdown_has_scene_loss: published_has_scene,
-                draft_has_block_only_scene: false,
-                html_source: false,
-            }),
+            None => {
+                let raw_markdown = if html_backed_page {
+                    crate::doc::render_markdown(&base.doc)?
+                } else {
+                    page.markdown
+                };
+                Ok(PageDocEditorState {
+                    title: page.entity.name,
+                    doc: base.doc,
+                    conversion_warnings: base.warnings,
+                    lossless: base.lossless,
+                    revision_count: page.revision_count,
+                    draft_generation: generation,
+                    has_draft: false,
+                    stale_draft: None,
+                    editor: page.editor,
+                    raw_markdown,
+                    block_source: canonical_blocks || html_backed_page,
+                    draft_has_conversion_loss: html_backed_page && !base.lossless,
+                    published_markdown,
+                    markdown_has_scene_loss: published_has_scene,
+                    draft_has_block_only_scene: false,
+                    html_source: html_backed_page,
+                })
+            }
         }
     }
 
