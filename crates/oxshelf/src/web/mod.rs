@@ -4,6 +4,7 @@ mod api_docs;
 mod api_tokens_web;
 mod auth;
 mod block_editor;
+mod duplicates;
 mod graph;
 mod input;
 mod ldap;
@@ -41,7 +42,7 @@ use oxshelf_core::{
     permissions::Permission,
     references::ReferenceUpdater,
     repository::Repository,
-    search::SearchIndex,
+    search::{EmbeddingIndexHook, EmbeddingProvider, HttpEmbeddingProvider, SearchIndex},
     settings::{SettingsRepo, coerce, default_value},
 };
 use oxshelf_lang::LocaleManager;
@@ -107,6 +108,8 @@ pub struct WebApp {
     job_pump: tokio::sync::Mutex<()>,
     activity_queue: m3c::ActivityQueue,
     ssr_validator: oxshelf_core::ssr::SsrUrlValidator,
+    embeddings: Option<Arc<dyn EmbeddingProvider>>,
+    embeddings_enabled: Arc<AtomicBool>,
     oidc_transport: Option<Arc<dyn laravel_rust_oidc_core::HttpTransport>>,
     social_transport: Option<Arc<dyn laravel_rust_socialite_providers_core::HttpTransport>>,
     ldap_transport: Option<Arc<dyn laravel_rust_ldap_core::LdapTransport>>,
@@ -169,9 +172,14 @@ impl WebApp {
                 .map(Arc::new),
         };
         let wire_key = config.app_key().map_or_else(rand::random, |key| *key.as_bytes());
+        let embeddings: Option<Arc<dyn EmbeddingProvider>> =
+            HttpEmbeddingProvider::from_config(config.embeddings()).map(|p| Arc::new(p) as _);
+        let embeddings_enabled = Arc::new(AtomicBool::new(embeddings.is_some()));
         Ok(Self {
             media_storage,
             ssr_validator: oxshelf_core::ssr::SsrUrlValidator::from_config(&config),
+            embeddings,
+            embeddings_enabled: embeddings_enabled.clone(),
             job_pump: Default::default(),
             repo: repo
                 .with_activity_dispatcher(activity_queue.clone())
@@ -179,6 +187,7 @@ impl WebApp {
                 .with_auth_options(&config)
                 .with_content_options(ContentOptions::from_config(&config))
                 .with_domain_hook(SearchIndex)
+                .with_domain_hook(EmbeddingIndexHook::shared(embeddings_enabled))
                 .with_domain_hook(ReferenceUpdater::from_config(&config)),
             config,
             activity_queue,
@@ -212,6 +221,24 @@ impl WebApp {
             oidc_discovery_lock: tokio::sync::Mutex::new(()),
             saml2_metadata_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Replaces the semantic embeddings provider (code-level test or custom provider injection)
+    /// and enables automatic background embedding jobs for page mutations.
+    ///
+    /// ```no_run
+    /// # fn example(app: oxshelf::WebApp, provider: std::sync::Arc<dyn oxshelf_core::search::EmbeddingProvider>) -> oxshelf::WebApp {
+    /// app.with_embedding_provider(provider)
+    /// # }
+    /// ```
+    pub fn with_embedding_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
+        self.embeddings = Some(provider);
+        self.embeddings_enabled.store(true, Ordering::Relaxed);
+        self
+    }
+
+    pub(super) fn embedding_provider(&self) -> Option<&dyn EmbeddingProvider> {
+        self.embeddings.as_deref()
     }
 
     /// Replaces the outbound HTTP transport used for OIDC discovery, JWKS, token, and UserInfo
@@ -286,7 +313,8 @@ impl WebApp {
         let _hold = self.job_pump.lock().await;
         let worker =
             oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref())
-                .with_import_storage(&self.media_storage);
+                .with_import_storage(&self.media_storage)
+                .with_embeddings(self.embedding_provider());
         let translate = |locale: &str, key: &str| self.activity_queue.translate_notification(locale, key);
         let worker = if let Some(mail) = &self.activity_queue.mail {
             worker.with_notifications(
@@ -1634,6 +1662,9 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     }
     if m3c::allowed(segments).is_some() {
         return m3c::dispatch(req, segments).await;
+    }
+    if duplicates::allowed(segments).is_some() {
+        return duplicates::dispatch(req, segments).await;
     }
     if let ["import", route @ ..] = segments {
         return m4b_imports::dispatch(req, route).await;

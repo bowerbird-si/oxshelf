@@ -1,7 +1,7 @@
 @let(type = entity.type)
-<a href="{{ php::echo(entity_url(context('app_url'), entity)) }}"
+<a href="{{ php::echo(entity_url(context('app_url'), entity)) }}@if(isset(entity.matched_anchor))#{{ entity.matched_anchor }}@endif"
    class="{{ type }} {{ if entity.locked ?? false { 'disabled' } else { '' } }} entity-list-item"
-   data-entity-type="{{ type }}" data-entity-id="{{ entity.id }}">
+   data-entity-type="{{ type }}" data-entity-id="{{ entity.id }}"@if(isset(entity.matched_anchor)) data-matched-anchor="{{ entity.matched_anchor }}"@endif>
     <span role="presentation" class="icon text-{{ type }}">@icon(type)</span>
     <div class="content">
         <h4 class="entity-list-item-name break-text">
@@ -22,6 +22,9 @@
                         <span class="text-muted entity-list-item-path-sep">@icon('chevron-right')</span>
                         <span class="text-chapter">{{ limit(entity.chapter.name, 42) }}</span>
                     @endif
+                @endif
+                @if(isset(entity.matched_heading))
+                    <span class="text-muted entity-list-item-path-sep">§ {{ limit(entity.matched_heading, 48) }}</span>
                 @endif
             @endif
             <p class="text-muted break-text">{!! trusted_html(entity.matched_excerpt) !!}</p>

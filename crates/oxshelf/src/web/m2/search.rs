@@ -30,7 +30,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
     }
     let repo = &req.app.repo;
     let actor = req.actor()?;
-    let runner = SearchRunner::new(repo, actor);
+    let runner = SearchRunner::new(repo, actor).with_embeddings(req.app.embedding_provider());
     let signed_in = !actor.is_guest();
     let options = SearchOptions::parse(req.query.text("term"), signed_in);
     match path {
@@ -119,6 +119,12 @@ fn result_view(hit: &oxshelf_core::search::SearchResult, hide_excerpt: bool, hig
     view["book"] = json!(hit.book_name.as_ref().map(|name| json!({"name": name})));
     view["chapter"] = json!(hit.chapter_name.as_ref().map(|name| json!({"name": name})));
     view["matched_excerpt"] = json!(if hide_excerpt { "" } else { &hit.excerpt });
+    if let Some(ref anchor) = hit.matched_anchor {
+        view["matched_anchor"] = json!(anchor);
+    }
+    if let Some(ref heading) = hit.matched_heading {
+        view["matched_heading"] = json!(heading);
+    }
     if highlight {
         view["tags"] = json!(hit.tags);
         view["matched_name"] = json!(hit.preview_name);

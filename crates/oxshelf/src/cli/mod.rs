@@ -15,7 +15,7 @@ use oxshelf_core::{
     references::{CrossLinkParser, ReferenceStore},
     repository::Repository,
     schema,
-    search::SearchIndex,
+    search::{EmbeddingIndex, HttpEmbeddingProvider, SearchIndex},
     sorting::{BookSorter, SortRules},
 };
 use rand::distr::{Alphanumeric, SampleString};
@@ -39,6 +39,12 @@ const COMMANDS: &[(&str, &str, usize, usize)] = &[
         0,
     ),
     ("reindex-search", "", 0, 0),
+    (
+        "search:reindex-embeddings",
+        "[--batch-size=<n>] [-f] [--json]",
+        0,
+        0,
+    ),
     ("theme-migrate", "--preflight [path] [--json]", 0, 1),
     (
         "bookstack:assign-sort-rule",
@@ -624,6 +630,42 @@ async fn run_console(
             } else {
                 SearchIndex::backfill(&ctx.repo).await?;
                 writeln!(console.out, "Search index rebuilt.")?;
+            }
+        }
+        "search:reindex-embeddings" => {
+            let Some(provider) = HttpEmbeddingProvider::from_config(config.embeddings()) else {
+                return Err(invalid(
+                    "embeddings are disabled (set EMBEDDINGS_PROVIDER=openai_compatible or ollama)",
+                ));
+            };
+            let batch_size = match args.value("batch-size") {
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=250).contains(n))
+                    .ok_or_else(|| invalid("--batch-size must be between 1 and 250"))?,
+                None => 50,
+            };
+            let force = args.has("force");
+            let json_out = args.has("json");
+            let summary =
+                EmbeddingIndex::reindex_all(&ctx.repo, &provider, batch_size, force, |_| Ok(())).await?;
+            if json_out {
+                writeln!(
+                    console.out,
+                    "{}",
+                    serde_json::to_string(&summary).map_err(|_| invalid("json encode failed"))?
+                )?;
+            } else {
+                writeln!(
+                    console.out,
+                    "Embeddings reindexed: {} embedded, {} skipped, {} chunks written, {} orphan(s) pruned ({} scanned).",
+                    summary.pages_embedded,
+                    summary.pages_skipped,
+                    summary.chunks_written,
+                    summary.orphans_pruned,
+                    summary.pages_scanned,
+                )?;
             }
         }
         "oxshelf:migrate-from-bookstack" => return upgrade::run(&ctx, &args, &mut console).await,

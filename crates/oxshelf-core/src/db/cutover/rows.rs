@@ -12,6 +12,7 @@ use crate::schema::TablePrefix;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Type {
     Integer,
+    Float,
     Bool,
     Text,
     Bytes,
@@ -72,6 +73,7 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
             let physical = row.text(1)?;
             let ty = match physical {
                 "bigint" | "integer" | "int" | "smallint" | "tinyint" | "mediumint" => Type::Integer,
+                "double" | "double precision" | "real" | "float" => Type::Float,
                 "boolean" => Type::Bool,
                 "blob" | "longblob" | "mediumblob" | "tinyblob" | "bytea" | "binary" | "varbinary" => {
                     Type::Bytes
@@ -112,6 +114,7 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
 enum Cell {
     Null,
     Integer(i128),
+    Float(f64),
     Text(String),
     Bytes(Vec<u8>),
     Timestamp(OffsetDateTime),
@@ -142,6 +145,11 @@ impl Cell {
                 Some(n) => Self::Integer(n.parse().map_err(|_| InvalidCell::Decode)?),
                 None => Self::Null,
             },
+            Type::Float => match nullable!(row, index, f64) {
+                Some(v) if v.is_finite() => Self::Float(v),
+                Some(_) => return Err(InvalidCell::Decode),
+                None => Self::Null,
+            },
             Type::Text => nullable!(row, index, String).map_or(Self::Null, Self::Text),
             Type::Bytes => nullable!(row, index, Vec<u8>).map_or(Self::Null, Self::Bytes),
             Type::Timestamp => nullable!(row, index, OffsetDateTime)
@@ -163,6 +171,10 @@ impl Cell {
         match self {
             Self::Null => frame(hash, 0, &[]),
             Self::Integer(v) => frame(hash, 1, &v.to_be_bytes()),
+            Self::Float(v) => {
+                let bits = if *v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
+                frame(hash, 7, &bits.to_be_bytes());
+            }
             Self::Text(v) => frame(hash, 2, v.as_bytes()),
             Self::Bytes(v) => frame(hash, 3, v),
             Self::Timestamp(v) => frame(hash, 4, &v.unix_timestamp_nanos().to_be_bytes()),
@@ -403,6 +415,14 @@ pub(super) async fn copy(
                     )
                 }
                 Cell::Date(v) => ("?", Some(v.to_string())),
+                Cell::Float(v) => {
+                    let placeholder = match kind {
+                        DbKind::Postgres => "CAST(CAST(? AS TEXT) AS DOUBLE PRECISION)",
+                        DbKind::MySql | DbKind::MariaDb => "CAST(? AS DOUBLE)",
+                        DbKind::Sqlite => "CAST(? AS REAL)",
+                    };
+                    (placeholder, Some(v.to_string()))
+                }
                 Cell::Integer(v) if *v > i128::from(i64::MAX) => {
                     if !kind.mysql_family() {
                         return Err(cell_error(InvalidCell::Range, table, column, ordinal));
@@ -443,7 +463,9 @@ pub(super) async fn copy(
                     Cell::Bytes(v) => DbValue::Bytes(v),
                     Cell::Timestamp(v) => DbValue::Timestamp(*v),
                     Cell::Json(v) => DbValue::Json(v),
-                    Cell::Date(_) => return Err(Error::table("unrepresentable date", table)),
+                    Cell::Date(_) | Cell::Float(_) => {
+                        return Err(Error::table("unrepresentable scalar", table));
+                    }
                 }
             };
             query = query.bind(bind);

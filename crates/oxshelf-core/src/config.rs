@@ -22,6 +22,9 @@ pub use m5::*;
 #[path = "config_otel.rs"]
 mod telemetry;
 pub use telemetry::{OtelConfig, OtelSampler};
+#[path = "config_embeddings.rs"]
+mod embeddings_cfg;
+pub use embeddings_cfg::{EmbeddingsConfig, EmbeddingsProviderKind, MAX_EMBEDDING_DIMENSIONS};
 
 /// TLS transport verification mode for MySQL and MariaDB connections.
 ///
@@ -215,10 +218,11 @@ impl ScrubSecrets {
     }
 
     fn scrub(&mut self) {
-        for key in M5_SECRET_KEYS
-            .into_iter()
-            .chain(["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"])
-        {
+        for key in M5_SECRET_KEYS.into_iter().chain([
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "EMBEDDINGS_API_KEY",
+        ]) {
             if let Some(mut value) = self.0.remove(key) {
                 zeroize::Zeroize::zeroize(&mut value);
             }
@@ -295,6 +299,7 @@ pub struct OxShelfConfig {
     social: SocialConfig,
     mcp: crate::mcp::McpConfig,
     otel: OtelConfig,
+    embeddings: EmbeddingsConfig,
     db_ssl_mode: DbSslMode,
     db_ssl_ca: Option<PathBuf>,
 }
@@ -558,6 +563,7 @@ impl OxShelfConfig {
         let oidc = OidcConfig::parse(get)?;
         let social = SocialConfig::parse(get, &app_url)?;
         let otel = OtelConfig::parse(get)?;
+        let embeddings = EmbeddingsConfig::parse(get)?;
         let iframe_sources = iframe_sources(get("ALLOWED_IFRAME_SOURCES"));
         // The typed, zeroizing wrappers above now own the only copies of these secrets.
         let values = scrubbed.take_without_secrets();
@@ -585,6 +591,7 @@ impl OxShelfConfig {
             social,
             mcp,
             otel,
+            embeddings,
             iframe_sources,
             values,
             app_url,
@@ -689,6 +696,11 @@ impl OxShelfConfig {
     /// Whether operators have explicitly enabled requests to internal hosts.
     pub fn allow_internal_ssr(&self) -> bool {
         self.allow_internal_ssr
+    }
+
+    /// Dedicated opt-in semantic embeddings configuration (disabled by default).
+    pub const fn embeddings(&self) -> &EmbeddingsConfig {
+        &self.embeddings
     }
 
     /// PDF paper size. Only the exact value `letter` switches from A4.

@@ -255,7 +255,7 @@ impl Tool {
     async fn execute(&self, app: &WebApp, actor: &UserContext, args: Args<'_>) -> DomainResult<Value> {
         let repo = &app.repo;
         match self.action {
-            Action::Search => search(repo, actor, args).await,
+            Action::Search => search(app, actor, args).await,
             Action::List(kind) => list(app, actor, kind, args).await,
             Action::Get(kind) => get(repo, actor, EntityKey::new(args.id("id")?, kind)).await,
             Action::Create(Page) => save_page(repo, actor, args, None).await,
@@ -359,13 +359,14 @@ fn page_of<T: Serialize>(mut rows: Vec<T>, args: Args<'_>) -> Value {
     json!({"items":rows, "next_offset":more.then(|| args.offset() + u64::from(args.limit()))})
 }
 
-async fn search(repo: &Repository, actor: &UserContext, args: Args<'_>) -> DomainResult<Value> {
+async fn search(app: &WebApp, actor: &UserContext, args: Args<'_>) -> DomainResult<Value> {
     let query = args.text("query").unwrap_or_default();
     if query.trim().is_empty() {
         return Err(DomainError::Invalid("A search query is required"));
     }
     let opts = SearchOptions::parse(query, true);
-    let result = SearchRunner::for_api(repo, actor)
+    let result = SearchRunner::for_api(&app.repo, actor)
+        .with_embeddings(app.embedding_provider())
         .run_offset(&opts, SearchScope::All, args.offset(), args.limit())
         .await?;
     let items = result
@@ -374,6 +375,15 @@ async fn search(repo: &Repository, actor: &UserContext, args: Args<'_>) -> Domai
         .map(|item| {
             let mut row = entity_json(&item.entity);
             row["excerpt"] = json!(item.excerpt);
+            if let Some(ref anchor) = item.matched_anchor {
+                row["matched_anchor"] = json!(anchor);
+            }
+            if let Some(ref heading) = item.matched_heading {
+                row["matched_heading"] = json!(heading);
+            }
+            if let Some(score) = item.score {
+                row["score"] = json!(score);
+            }
             row
         })
         .collect::<Vec<_>>();

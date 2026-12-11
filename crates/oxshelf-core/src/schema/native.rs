@@ -194,6 +194,9 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
                 .await?;
         }
     }
+    if kind == DbKind::Postgres {
+        let _ = crate::search::ensure_pgvector_table(tx, prefix).await?;
+    }
     Ok(())
 }
 

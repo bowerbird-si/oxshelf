@@ -1,0 +1,98 @@
+@extends('layouts.simple')
+
+@section('body')
+<div class="container small">
+
+    @include('settings.parts.navbar', { selected: 'duplicates' })
+
+    <div class="card content-wrap auto-height pb-xl">
+        <div class="grid half v-center gap-m mb-m">
+            <div>
+                <h1 class="list-heading">Near-duplicate pages</h1>
+                <p class="small text-muted">
+                    Detects visible published pages with closely matching section embeddings. Results are filtered strictly to pages you have permission to view.
+                </p>
+            </div>
+            <div class="text-right">
+                @if(enabled)
+                    <form method="POST" action="{{ php::echo(url(context('app_url'), '/settings/duplicates/reindex')) }}">
+                        {!! csrf_field() !!}
+                        <button type="submit" class="button outline">Queue embeddings reindex</button>
+                    </form>
+                @endif
+            </div>
+        </div>
+
+        @if(!enabled)
+            <div class="callout info" data-embeddings-status="disabled">
+                Semantic embeddings are disabled (<code>EMBEDDINGS_PROVIDER=none</code>). Configure an embeddings provider and run <code>oxshelf search:reindex-embeddings</code> to enable hybrid search and near-duplicate detection.
+            </div>
+        @else
+            <div class="flex-container-row wrap justify-space-between gap-m mb-m" data-embeddings-status="enabled">
+                <p class="small text-muted mb-none">
+                    Provider: <strong>{{ provider_label }}</strong> · Model: <code>{{ model }}</code> · Indexed: <strong>{{ indexed_pages }}</strong> / {{ total_visible_pages }} visible pages (scanned {{ scanned_pages }})
+                </p>
+                <form method="GET" action="{{ php::echo(url(context('app_url'), '/settings/duplicates')) }}" class="flex-container-row gap-s wrap">
+                    <label class="small">
+                        Book
+                        <select name="book">
+                            <option value="">All visible books</option>
+                            @foreach(book in books)
+                                <option value="{{ book.id }}" @if(book.selected) selected @endif>{{ book.name }}</option>
+                            @endforeach
+                        </select>
+                    </label>
+                    <label class="small">
+                        Threshold
+                        <select name="threshold">
+                            @foreach(opt in thresholds)
+                                <option value="{{ opt.value }}" @if(opt.selected) selected @endif>{{ opt.label }}</option>
+                            @endforeach
+                        </select>
+                    </label>
+                    <button type="submit" class="button outline">Filter</button>
+                </form>
+            </div>
+
+            @if(truncated)
+                <p class="small text-muted mb-m">
+                    Showing the top {{ pairs.len() }} of {{ total_pairs }} matching pair(s) within the bounded scan ({{ scanned_pages }} of {{ indexed_pages }} indexed pages). Filter by book to narrow large workspaces.
+                </p>
+            @endif
+
+            @if(pairs.len() == 0)
+                <p class="text-muted">No near-duplicate visible pages found at similarity ≥ {{ threshold }}.</p>
+            @else
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Page A</th>
+                            <th>Page B</th>
+                            <th>Similarity</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach(pair in pairs)
+                            <tr data-duplicate-pair="{{ pair.left_id }}-{{ pair.right_id }}"
+                                data-left-id="{{ pair.left_id }}"
+                                data-right-id="{{ pair.right_id }}"
+                                data-similarity="{{ pair.similarity }}">
+                                <td>
+                                    <a href="{{ php::echo(url(context('app_url'), pair.left_url)) }}">{{ pair.left_name }}</a>
+                                    <div class="small text-muted">{{ pair.left_book }}@if(isset(pair.left_chapter)) / {{ pair.left_chapter }}@endif</div>
+                                </td>
+                                <td>
+                                    <a href="{{ php::echo(url(context('app_url'), pair.right_url)) }}">{{ pair.right_name }}</a>
+                                    <div class="small text-muted">{{ pair.right_book }}@if(isset(pair.right_chapter)) / {{ pair.right_chapter }}@endif</div>
+                                </td>
+                                <td><strong>{{ pair.similarity_pct }}</strong></td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
+            @endif
+        @endif
+    </div>
+
+</div>
+@stop

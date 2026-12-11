@@ -149,11 +149,12 @@ impl CmdPalette {
         if !term.is_empty() {
             let options = SearchOptions::parse(term, !actor.is_guest());
             let page = SearchRunner::new(repo, actor)
+                .with_embeddings(host.app.embedding_provider())
                 .run(&options, SearchScope::All, 1, 10)
                 .await
                 .map_err(|err| framework_error(err.into()))?;
             for item in page.results {
-                let url = match item.entity.key.kind {
+                let mut url = match item.entity.key.kind {
                     EntityType::Shelf => host.app.location(&format!("/shelves/{}", item.entity.slug)),
                     EntityType::Book => host.app.location(&format!("/books/{}", item.entity.slug)),
                     EntityType::Chapter => {
@@ -167,11 +168,24 @@ impl CmdPalette {
                             .location(&format!("/books/{book}/page/{}", item.entity.slug))
                     }
                 };
+                if item.entity.key.kind == EntityType::Page
+                    && let Some(ref anchor) = item.matched_anchor
+                {
+                    url.push('#');
+                    url.push_str(anchor);
+                }
+                let base_sub = item.book_name.or(item.book_slug).unwrap_or_default();
+                let subtitle = match item.matched_heading.as_deref() {
+                    Some(heading) if !base_sub.is_empty() => format!("{base_sub} · § {heading}"),
+                    Some(heading) => format!("§ {heading}"),
+                    None => base_sub,
+                };
                 results.push(json!({
                     "id": item.entity.key.id,
                     "kind": item.entity.key.kind.as_str(),
                     "name": item.entity.name,
-                    "subtitle": item.book_name.or(item.book_slug).unwrap_or_default(),
+                    "subtitle": subtitle,
+                    "matched_anchor": item.matched_anchor,
                     "url": url,
                 }));
             }

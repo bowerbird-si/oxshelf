@@ -56,6 +56,7 @@ const ADDITIVE: &[&str] = &[
     "oxshelf_wikilinks",
     "oxshelf_revision_docs",
     "oxshelf_draft_generations",
+    "oxshelf_page_embeddings",
 ];
 const GRAPH_TABLES: &[&str] = &[
     "oxshelf_page_extensions",
@@ -65,6 +66,8 @@ const GRAPH_TABLES: &[&str] = &[
 const GRAPH_BATCH: &str = crate::mcp::schema::KNOWLEDGE_GRAPH;
 const DOC_TABLES: &[&str] = &["oxshelf_revision_docs", "oxshelf_draft_generations"];
 const BLOCK_DOCS: &str = crate::mcp::schema::BLOCK_DOCS;
+const EMBEDDING_TABLES: &[&str] = &["oxshelf_page_embeddings"];
+const PAGE_EMBEDDINGS: &str = crate::mcp::schema::PAGE_EMBEDDINGS;
 const WAVE2_EXT_COLUMNS: &[&str] = &[
     "page_id",
     "parent_page_id",
@@ -81,6 +84,7 @@ enum Source {
     BookStack,
     LegacyOxShelf,
     Wave2,
+    Wave3,
     OxShelf,
 }
 const SEMANTIC: &[(&str, &[&str])] = &[
@@ -360,9 +364,11 @@ async fn connect(url: &str, read_only: bool, side: &str) -> Result<DbPool> {
 }
 
 fn owned_tables() -> impl DoubleEndedIterator<Item = &'static str> {
-    schema::table_names()
-        .chain(ADDITIVE.iter().copied())
-        .chain(["oxshelf_entity_sequence", MARKER])
+    schema::table_names().chain(ADDITIVE.iter().copied()).chain([
+        "oxshelf_page_embeddings_pgv",
+        "oxshelf_entity_sequence",
+        MARKER,
+    ])
 }
 
 fn authority(source: Source) -> Vec<&'static str> {
@@ -370,8 +376,13 @@ fn authority(source: Source) -> Vec<&'static str> {
         .filter(|table| !SEMANTIC.iter().any(|(name, _)| name == table))
         .chain(ADDITIVE.iter().copied().filter(|table| match source {
             Source::OxShelf => true,
-            Source::Wave2 => !DOC_TABLES.contains(table),
-            Source::LegacyOxShelf => !DOC_TABLES.contains(table) && !GRAPH_TABLES.contains(table),
+            Source::Wave3 => !EMBEDDING_TABLES.contains(table),
+            Source::Wave2 => !EMBEDDING_TABLES.contains(table) && !DOC_TABLES.contains(table),
+            Source::LegacyOxShelf => {
+                !EMBEDDING_TABLES.contains(table)
+                    && !DOC_TABLES.contains(table)
+                    && !GRAPH_TABLES.contains(table)
+            }
             Source::BookStack => false,
         }))
         .collect()
@@ -594,9 +605,14 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     let applied = ledger(db, prefix, "oxshelf_migrations").await?;
     let graph = applied.iter().any(|name| name == GRAPH_BATCH);
     let docs = applied.iter().any(|name| name == BLOCK_DOCS);
+    let embeddings = applied.iter().any(|name| name == PAGE_EMBEDDINGS);
     if (docs && !graph)
+        || (embeddings && !docs)
         || ADDITIVE.iter().any(|t| {
-            if (GRAPH_TABLES.contains(t) && !graph) || (DOC_TABLES.contains(t) && !docs) {
+            if (GRAPH_TABLES.contains(t) && !graph)
+                || (DOC_TABLES.contains(t) && !docs)
+                || (EMBEDDING_TABLES.contains(t) && !embeddings)
+            {
                 tables.contains_key(t)
             } else {
                 tables.get(t) != Some(&true)
@@ -613,14 +629,17 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
             .iter()
             .copied()
             .filter(|name| graph || !matches!(*name, GRAPH_BATCH | STATUS_AUDIT))
-            .filter(|name| docs || *name != BLOCK_DOCS),
+            .filter(|name| docs || *name != BLOCK_DOCS)
+            .filter(|name| embeddings || *name != PAGE_EMBEDDINGS),
     )
     .await?;
     if docs {
         objects::verify_required_columns(db, prefix).await?;
     }
-    Ok(if docs {
+    Ok(if embeddings {
         Source::OxShelf
+    } else if docs {
+        Source::Wave3
     } else if graph {
         Source::Wave2
     } else {
@@ -749,6 +768,9 @@ async fn import(
     SearchIndex::backfill(&repo)
         .await
         .map_err(|_| Error::new("could not rebuild target search index"))?;
+    crate::search::sync_pgvector_from_portable(target, prefixes.to)
+        .await
+        .map_err(|_| Error::new("could not mirror copied embeddings to pgvector"))?;
     Ok(())
 }
 
@@ -826,10 +848,15 @@ async fn verify(
     };
     let ignore = |table, id: Option<i64>, is_source: bool| match (table, id) {
         ("oxshelf_migrations", _) if source == Source::LegacyOxShelf && !is_source => {
-            format!(" WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}','{BLOCK_DOCS}')")
+            format!(
+                " WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}','{BLOCK_DOCS}','{PAGE_EMBEDDINGS}')"
+            )
         }
         ("oxshelf_migrations", _) if source == Source::Wave2 && !is_source => {
-            format!(" WHERE migration <> '{BLOCK_DOCS}'")
+            format!(" WHERE migration NOT IN ('{BLOCK_DOCS}','{PAGE_EMBEDDINGS}')")
+        }
+        ("oxshelf_migrations", _) if source == Source::Wave3 && !is_source => {
+            format!(" WHERE migration <> '{PAGE_EMBEDDINGS}'")
         }
         ("permission_role", Some(id)) => format!(" WHERE permission_id <> {id}"),
         ("role_permissions", Some(id)) if !is_source && from_id.is_none() => format!(" WHERE id <> {id}"),
@@ -874,18 +901,27 @@ async fn verify(
             semantic.insert(name, json!({"matched": src == dst, "source": src, "target": dst}));
         }
     }
-    if matches!(source, Source::LegacyOxShelf | Source::Wave2) {
+    if matches!(source, Source::LegacyOxShelf | Source::Wave2 | Source::Wave3) {
         let (batches, _) = schema::additive_migrations();
         let applied = ledger(to, prefixes.to, "oxshelf_migrations").await?;
         if applied.len() != batches.len() || !batches.iter().all(|b| applied.iter().any(|a| a == b)) {
             mismatches.push("oxshelf_additive_upgrade");
         }
-        let missing = DOC_TABLES.iter().copied().chain(
-            GRAPH_TABLES
-                .iter()
-                .copied()
-                .filter(|_| source == Source::LegacyOxShelf),
-        );
+        let missing = EMBEDDING_TABLES
+            .iter()
+            .copied()
+            .chain(
+                DOC_TABLES
+                    .iter()
+                    .copied()
+                    .filter(|_| matches!(source, Source::LegacyOxShelf | Source::Wave2)),
+            )
+            .chain(
+                GRAPH_TABLES
+                    .iter()
+                    .copied()
+                    .filter(|_| source == Source::LegacyOxShelf),
+            );
         for table in missing {
             let quoted = prefixes.to.quoted_table(to.kind(), table);
             if to

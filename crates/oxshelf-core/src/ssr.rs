@@ -292,6 +292,108 @@ impl SsrUrlValidator {
         .map_err(|_| SsrError::Timeout)?
     }
 
+    /// Posts JSON without proxies or redirects, DNS-pinning the resolved sockets and bounding the
+    /// response body size.
+    ///
+    /// Unlike BookStack's webhook host rules, `allow_private_ips` strictly controls whether
+    /// loopback/private/link-local addresses are accepted even when the endpoint matches a literal
+    /// host rule, and redirects are always refused so credentials never leave the configured origin.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), oxshelf_core::ssr::SsrError> {
+    /// use std::time::Duration;
+    /// use oxshelf_core::ssr::SsrUrlValidator;
+    /// let validator = SsrUrlValidator::new("https://api.example.test/v1/embeddings", false);
+    /// let _bytes = validator.post_json_strict(
+    ///     "https://api.example.test/v1/embeddings",
+    ///     br#"{"model":"demo","input":["hello"]}"#.to_vec(),
+    ///     &[],
+    ///     4 * 1024 * 1024,
+    ///     Duration::from_secs(15),
+    ///     true,
+    ///     false,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_json_strict(
+        &self,
+        endpoint: &str,
+        json: Vec<u8>,
+        headers: &[(&str, &str)],
+        max_response_bytes: u64,
+        timeout: Duration,
+        https_only: bool,
+        allow_private_ips: bool,
+    ) -> Result<Vec<u8>, SsrError> {
+        let connect_timeout = timeout.min(Duration::from_secs(10));
+        tokio::time::timeout(timeout, async {
+            let (url, _) = self.validate_url_pattern(endpoint, https_only)?;
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(SsrError::Url);
+            }
+            let host = url.host().ok_or(SsrError::Url)?;
+            let port = url.port_or_known_default().ok_or(SsrError::Url)?;
+            let sockets: Vec<_> = match host {
+                Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
+                Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
+                Host::Domain(host) => {
+                    tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host, port)))
+                        .await
+                        .map_err(|_| SsrError::Dns)?
+                        .map_err(|_| SsrError::Dns)?
+                        .collect()
+                }
+            };
+            if sockets.is_empty() {
+                return Err(SsrError::Dns);
+            }
+            if !allow_private_ips && sockets.iter().any(|socket| !is_public(socket.ip())) {
+                return Err(SsrError::Address);
+            }
+            let mut builder = Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(connect_timeout);
+            if let Some(Host::Domain(host)) = url.host() {
+                builder = builder.resolve_to_addrs(host, &sockets);
+            }
+            let client = builder.build().map_err(|_| SsrError::Request)?;
+            let mut request = client
+                .post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let mut response = request.send().await.map_err(|_| SsrError::Request)?;
+            let status = response.status();
+            if is_redirect_status(status) {
+                return Err(SsrError::Redirect);
+            }
+            if !status.is_success() {
+                return Err(SsrError::Status(status.as_u16()));
+            }
+            if response
+                .content_length()
+                .is_some_and(|len| len > max_response_bytes)
+            {
+                return Err(SsrError::TooLarge);
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| SsrError::Request)? {
+                if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_response_bytes {
+                    return Err(SsrError::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| SsrError::Timeout)?
+    }
+
     /// Fetches bounded response bytes via GET without proxies, revalidating and DNS-pinning every
     /// redirect hop up to `max_redirects`.
     pub async fn get_bytes(

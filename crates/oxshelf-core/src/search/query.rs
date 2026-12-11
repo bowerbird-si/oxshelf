@@ -1,4 +1,11 @@
-use super::{SearchOptions, options::tag_parts};
+use super::{
+    EmbeddingProvider, SearchOptions,
+    embeddings::{
+        cosine_similarity, decode_f32_le, has_pgvector_table_on, l2_norm, pgvector_literal, pgvector_schema,
+        validate_batch_vectors,
+    },
+    options::tag_parts,
+};
 use crate::db::QueryBuilder;
 use crate::{
     DomainError, DomainResult,
@@ -9,6 +16,7 @@ use crate::{
     repository::Repository,
 };
 use sqlx::AssertSqlSafe;
+use std::collections::HashMap;
 
 /// A fixed, server-selected search constraint.
 ///
@@ -83,6 +91,15 @@ pub struct SearchResult {
     /// Escaped contextual excerpt with matched portions highlighted.
     #[sqlx(skip)]
     pub excerpt: String,
+    /// Validated heading anchor ID (`#bkmrk-...`) from the best-matching semantic chunk, if any.
+    #[sqlx(skip)]
+    pub matched_anchor: Option<String>,
+    /// Heading label for [`Self::matched_anchor`], if any.
+    #[sqlx(skip)]
+    pub matched_heading: Option<String>,
+    /// Reciprocal Rank Fusion score when hybrid semantic ranking ran.
+    #[sqlx(skip)]
+    pub score: Option<f64>,
     #[sqlx(rename = "body")]
     body: String,
 }
@@ -94,8 +111,131 @@ crate::db::row_projection!(SearchResult {
     tags => (skip),
     preview_name => (skip),
     excerpt => (skip),
+    matched_anchor => (skip),
+    matched_heading => (skip),
+    score => (skip),
     body => (rename = "body"),
 });
+
+/// One page-level semantic vector match after collapsing section chunks to the best section.
+///
+/// ```
+/// use oxshelf_core::search::VectorHit;
+/// let hit = VectorHit {
+///     page_id: 7,
+///     chunk_index: 1,
+///     heading_id: "bkmrk-alerts".into(),
+///     heading_text: "Alerts".into(),
+///     chunk_excerpt: "Pager policy".into(),
+///     similarity: 0.91,
+/// };
+/// assert_eq!(hit.page_id, 7);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorHit {
+    /// Matched visible page ID.
+    pub page_id: u64,
+    /// Best-matching chunk index within the page.
+    pub chunk_index: u32,
+    /// Optional validated HTML heading anchor ID.
+    pub heading_id: String,
+    /// Optional plain-text heading label.
+    pub heading_text: String,
+    /// Bounded plain-text excerpt from the matched chunk.
+    pub chunk_excerpt: String,
+    /// Exact cosine similarity (`-1.0..=1.0`).
+    pub similarity: f64,
+}
+
+/// One ranked entity returned by page-level Reciprocal Rank Fusion (`1/(60 + r_lex) + 1/(60 + r_vec)`).
+///
+/// ```
+/// use oxshelf_core::{models::{EntityKey, EntityType}, search::{VectorHit, fuse_rrf}};
+/// let lex = [EntityKey::new(1, EntityType::Page), EntityKey::new(2, EntityType::Page)];
+/// let vec_hits = [VectorHit {
+///     page_id: 2,
+///     chunk_index: 0,
+///     heading_id: "bkmrk-intro".into(),
+///     heading_text: "Intro".into(),
+///     chunk_excerpt: "Overview".into(),
+///     similarity: 0.95,
+/// }];
+/// let fused = fuse_rrf(&lex, &vec_hits);
+/// assert_eq!(fused[0].key, EntityKey::new(2, EntityType::Page));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct FusedHit {
+    /// Matched entity key.
+    pub key: EntityKey,
+    /// 1-based lexical rank when the entity matched lexically.
+    pub lexical_rank: Option<usize>,
+    /// 1-based vector rank when the page matched semantically.
+    pub vector_rank: Option<usize>,
+    /// Best-matching semantic chunk details when the page matched semantically.
+    pub vector: Option<VectorHit>,
+    /// Page-level Reciprocal Rank Fusion score (`k = 60`).
+    pub score: f64,
+}
+
+/// Reciprocal Rank Fusion smoothing constant (`1 / (RRF_K + rank)`).
+pub const RRF_K: f64 = 60.0;
+
+/// Combines ranked lexical entity keys and already-collapsed page-level vector hits via RRF.
+///
+/// Deterministic tie-breaking ensures identical ordering across engines and runs.
+pub fn fuse_rrf(lexical: &[EntityKey], vector: &[VectorHit]) -> Vec<FusedHit> {
+    let mut combined: HashMap<EntityKey, FusedHit> =
+        HashMap::with_capacity(lexical.len().saturating_add(vector.len()));
+    for (idx, &key) in lexical.iter().enumerate() {
+        let rank = idx + 1;
+        combined.entry(key).or_insert_with(|| FusedHit {
+            key,
+            lexical_rank: Some(rank),
+            vector_rank: None,
+            vector: None,
+            score: 1.0 / (RRF_K + rank as f64),
+        });
+    }
+    for (idx, hit) in vector.iter().enumerate() {
+        let rank = idx + 1;
+        let key = EntityKey::new(hit.page_id, EntityType::Page);
+        let contrib = 1.0 / (RRF_K + rank as f64);
+        combined
+            .entry(key)
+            .and_modify(|entry| {
+                if entry.vector_rank.is_none() {
+                    entry.vector_rank = Some(rank);
+                    entry.vector = Some(hit.clone());
+                    entry.score += contrib;
+                }
+            })
+            .or_insert_with(|| FusedHit {
+                key,
+                lexical_rank: None,
+                vector_rank: Some(rank),
+                vector: Some(hit.clone()),
+                score: contrib,
+            });
+    }
+    let mut fused: Vec<FusedHit> = combined.into_values().collect();
+    fused.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| {
+                let b_sim = b.vector.as_ref().map_or(-2.0, |v| v.similarity);
+                let a_sim = a.vector.as_ref().map_or(-2.0, |v| v.similarity);
+                b_sim.total_cmp(&a_sim)
+            })
+            .then_with(|| {
+                a.lexical_rank
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.lexical_rank.unwrap_or(usize::MAX))
+            })
+            .then_with(|| a.key.id.cmp(&b.key.id))
+            .then_with(|| a.key.kind.as_str().cmp(b.key.kind.as_str()))
+    });
+    fused
+}
 
 /// A page of results with a count across all pages.
 ///
@@ -125,6 +265,7 @@ pub struct SearchRunner<'a> {
     repo: &'a Repository,
     viewer: &'a UserContext,
     api_visibility: bool,
+    embeddings: Option<&'a dyn EmbeddingProvider>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +282,7 @@ impl<'a> SearchRunner<'a> {
             repo,
             viewer,
             api_visibility: false,
+            embeddings: None,
         }
     }
 
@@ -160,7 +302,24 @@ impl<'a> SearchRunner<'a> {
             repo,
             viewer,
             api_visibility: true,
+            embeddings: None,
         }
+    }
+
+    /// Attaches an optional semantic embeddings provider to enable page-level RRF hybrid search.
+    ///
+    /// Passing `None` leaves search strictly lexical. When a provider is attached and temporarily
+    /// unavailable at query time, search falls back cleanly to lexical ranking.
+    ///
+    /// ```no_run
+    /// # fn example<'a>(repo: &'a oxshelf_core::repository::Repository, viewer: &'a oxshelf_core::auth::UserContext) {
+    /// use oxshelf_core::search::SearchRunner;
+    /// let _runner = SearchRunner::new(repo, viewer).with_embeddings(None);
+    /// # }
+    /// ```
+    pub fn with_embeddings(mut self, embeddings: Option<&'a dyn EmbeddingProvider>) -> Self {
+        self.embeddings = embeddings;
+        self
     }
 
     /// Fetches a count and a single page of visible matches.
@@ -429,6 +588,21 @@ impl<'a> SearchRunner<'a> {
         let weighted = self.adjustments(&terms).await?;
         let now = time::OffsetDateTime::now_utc();
         let now = time::PrimitiveDateTime::new(now.date(), now.time());
+
+        if let Some(provider) = self.embeddings
+            && !options.terms.is_empty()
+            && !popular
+            && sort_filter(options).is_none()
+            && scope_includes_pages(scope)
+            && options_can_match_pages(options)
+            && let Some(hybrid) = self
+                .try_run_hybrid(
+                    provider, options, scope, &terms, &weighted, pagination, preview, now,
+                )
+                .await?
+        {
+            return Ok(hybrid);
+        }
         let total = if preview != Preview::Metadata {
             let mut count_query = QueryBuilder::new("SELECT COUNT(*)");
             self.query(&mut count_query, options, scope, &terms, popular, now);
@@ -544,7 +718,7 @@ impl<'a> SearchRunner<'a> {
         })
     }
 
-    fn append_visible_from(&self, q: &mut QueryBuilder) {
+    pub(super) fn append_visible_from(&self, q: &mut QueryBuilder) {
         let (e, p, c) = (
             self.repo.table("entities"),
             self.repo.table("entity_page_data"),
@@ -623,6 +797,30 @@ impl<'a> SearchRunner<'a> {
         options: &SearchOptions,
         scope: SearchScope,
         terms: &[String],
+        popular: bool,
+        now: time::PrimitiveDateTime,
+    ) {
+        self.append_eligible_filter(q, options, scope, popular, now);
+        if !terms.is_empty() {
+            let table = self.repo.table("search_terms");
+            q.push(format!(
+                " AND EXISTS (SELECT 1 FROM {table} s WHERE s.entity_id=e.id AND s.entity_type=e.type AND ("
+            ));
+            prefix_conditions(q, terms);
+            q.push("))");
+        }
+    }
+
+    /// Authoritative eligible-entity relation shared by both lexical and semantic vector queries.
+    ///
+    /// Enforces role aggregation, owner exceptions, private-draft isolation, parent-book and
+    /// sub-page ancestor visibility, soft deletion, search scopes, and all BookStack filters
+    /// strictly before any lexical or vector scoring occurs.
+    pub(super) fn append_eligible_filter(
+        &self,
+        q: &mut QueryBuilder,
+        options: &SearchOptions,
+        scope: SearchScope,
         popular: bool,
         now: time::PrimitiveDateTime,
     ) {
@@ -800,13 +998,394 @@ impl<'a> SearchRunner<'a> {
             let comments = self.repo.table("comments");
             q.push(format!(" AND EXISTS (SELECT 1 FROM {comments} cm WHERE cm.commentable_id=e.id AND cm.commentable_type=e.type)"));
         }
-        if !terms.is_empty() {
-            let table = self.repo.table("search_terms");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_run_hybrid(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        options: &SearchOptions,
+        scope: SearchScope,
+        terms: &[String],
+        weighted: &[(String, f64)],
+        pagination: Option<(u64, u32)>,
+        preview: Preview,
+        now: time::PrimitiveDateTime,
+    ) -> DomainResult<Option<SearchPage>> {
+        let query_text = build_semantic_query(options);
+        if query_text.is_empty() {
+            return Ok(None);
+        }
+        let vectors = match provider.embed_batch(&[query_text]).await {
+            Ok(vectors) => vectors,
+            Err(error) => {
+                log::warn!("hybrid search embeddings unavailable; falling back to lexical: {error}");
+                return Ok(None);
+            }
+        };
+        let dims = match validate_batch_vectors(&vectors, 1, provider.configured_dimensions()) {
+            Ok(dims) if dims > 0 => dims,
+            Ok(_) | Err(_) => {
+                log::warn!("hybrid search returned invalid query embedding; falling back to lexical");
+                return Ok(None);
+            }
+        };
+        let query_vec = &vectors[0];
+        let Some(query_norm) = l2_norm(query_vec) else {
+            return Ok(None);
+        };
+
+        let lexical_keys = self
+            .lexical_ranked_keys(options, scope, terms, weighted, now)
+            .await?;
+        let vector_hits = self
+            .vector_ranked_pages(
+                options,
+                scope,
+                now,
+                provider.model(),
+                dims,
+                query_vec,
+                query_norm,
+                provider.min_similarity(),
+            )
+            .await?;
+
+        let fused = fuse_rrf(&lexical_keys, &vector_hits);
+        let total = fused.len() as i64;
+        let slice: &[FusedHit] = match pagination {
+            Some((offset, count)) => {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(fused.len());
+                let take = (count.clamp(1, 1000) as usize).min(fused.len() - start);
+                &fused[start..start + take]
+            }
+            None => &fused[..],
+        };
+        if slice.is_empty() {
+            return Ok(Some(SearchPage {
+                total: if preview == Preview::Metadata { 0 } else { total },
+                results: Vec::new(),
+            }));
+        }
+
+        let hydrated = self.hydrate_results(slice, options, preview).await?;
+
+        Ok(Some(SearchPage {
+            total: if preview == Preview::Metadata {
+                hydrated.len() as i64
+            } else {
+                total
+            },
+            results: hydrated,
+        }))
+    }
+
+    async fn lexical_ranked_keys(
+        &self,
+        options: &SearchOptions,
+        scope: SearchScope,
+        terms: &[String],
+        weighted: &[(String, f64)],
+        now: time::PrimitiveDateTime,
+    ) -> DomainResult<Vec<EntityKey>> {
+        let terms_table = self.repo.table("search_terms");
+        let mut q = QueryBuilder::new("SELECT e.id,e.type");
+        if !weighted.is_empty() {
+            q.push(", (SELECT SUM(s.score * CASE");
+            for (pattern, multiplier) in weighted {
+                q.push(" WHEN s.term LIKE ")
+                    .push_bind(pattern)
+                    .push(" ESCAPE '!' THEN ")
+                    .push_bind(*multiplier);
+            }
             q.push(format!(
-                " AND EXISTS (SELECT 1 FROM {table} s WHERE s.entity_id=e.id AND s.entity_type=e.type AND ("
+                " ELSE 0 END) FROM {terms_table} s WHERE s.entity_id=e.id AND s.entity_type=e.type AND ("
             ));
-            prefix_conditions(q, terms);
-            q.push("))");
+            prefix_conditions(&mut q, terms);
+            q.push(")) AS relevance");
+        }
+        self.query(&mut q, options, scope, terms, false, now);
+        q.push(" ORDER BY ");
+        let kind = self.repo.kind();
+        if !weighted.is_empty() {
+            q.push("relevance").push(kind.desc()).push(",");
+        }
+        q.push("e.updated_at")
+            .push(kind.desc())
+            .push(",e.id ASC,e.type ASC");
+        let rows: Vec<EntityKey> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn vector_ranked_pages(
+        &self,
+        options: &SearchOptions,
+        scope: SearchScope,
+        now: time::PrimitiveDateTime,
+        model: &str,
+        dims: usize,
+        query_vec: &[f32],
+        query_norm: f64,
+        min_similarity: f64,
+    ) -> DomainResult<Vec<VectorHit>> {
+        let embeddings = self.repo.table("oxshelf_page_embeddings");
+        let pgv_schema = if let Some(ext_schema) = pgvector_schema(&self.repo.pool).await? {
+            let mut conn = self.repo.pool.acquire().await?;
+            if has_pgvector_table_on(&mut conn, &self.repo.prefix).await? {
+                Some(ext_schema)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut best_by_page: HashMap<u64, VectorHit> = HashMap::new();
+        if let Some(ext_schema) = pgv_schema
+            && let Some(literal) = pgvector_literal(query_vec)
+        {
+            let pgv = self.repo.table("oxshelf_page_embeddings_pgv");
+            let mut q = QueryBuilder::new(format!(
+                "SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, c.chunk_excerpt, \
+                 (1.0 - (v.embedding OPERATOR({ext_schema}.<=>) CAST("
+            ));
+            q.push_bind(literal.as_str()).push(format!(
+                " AS {ext_schema}.vector))) AS similarity FROM (SELECT e.id AS page_id, p.revision_count"
+            ));
+            self.append_eligible_filter(&mut q, options, scope, false, now);
+            q.push(format!(
+                " AND e.type='page') eligible \
+                 JOIN {embeddings} c ON c.page_id=eligible.page_id \
+                  AND c.content_revision=eligible.revision_count \
+                  AND c.model="
+            ))
+            .push_bind(model)
+            .push(" AND c.dimensions=")
+            .push_bind(dims as u32)
+            .push(format!(
+                " JOIN {pgv} v ON v.page_id=c.page_id AND v.chunk_index=c.chunk_index \
+                  WHERE (1.0 - (v.embedding OPERATOR({ext_schema}.<=>) CAST("
+            ))
+            .push_bind(literal.as_str())
+            .push(format!(" AS {ext_schema}.vector))) >= "))
+            .push_bind(min_similarity)
+            .push(" ORDER BY eligible.page_id ASC, c.chunk_index ASC");
+
+            let rows: Vec<(u64, u32, String, String, String, f64)> =
+                q.build_query_as().fetch_all(&self.repo.pool).await?;
+            for (page_id, chunk_index, heading_id, heading_text, chunk_excerpt, similarity) in rows {
+                if !similarity.is_finite() {
+                    continue;
+                }
+                let similarity = similarity.clamp(-1.0, 1.0);
+                if similarity < min_similarity {
+                    continue;
+                }
+                update_best_chunk(
+                    &mut best_by_page,
+                    VectorHit {
+                        page_id,
+                        chunk_index,
+                        heading_id,
+                        heading_text,
+                        chunk_excerpt,
+                        similarity,
+                    },
+                );
+            }
+        } else {
+            let mut q = QueryBuilder::new(
+                "SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, c.chunk_excerpt, \
+                 c.vector_f32, c.vector_norm FROM (SELECT e.id AS page_id, p.revision_count",
+            );
+            self.append_eligible_filter(&mut q, options, scope, false, now);
+            q.push(format!(
+                " AND e.type='page') eligible \
+                 JOIN {embeddings} c ON c.page_id=eligible.page_id \
+                  AND c.content_revision=eligible.revision_count \
+                  AND c.model="
+            ))
+            .push_bind(model)
+            .push(" AND c.dimensions=")
+            .push_bind(dims as u32)
+            .push(" ORDER BY eligible.page_id ASC, c.chunk_index ASC");
+
+            type PortableChunkRow = (u64, u32, String, String, String, Vec<u8>, f64);
+            let rows: Vec<PortableChunkRow> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+            for (page_id, chunk_index, heading_id, heading_text, chunk_excerpt, raw_vec, vec_norm) in rows {
+                let Some(vec) = decode_f32_le(&raw_vec, dims) else {
+                    continue;
+                };
+                let Some(similarity) = cosine_similarity(query_vec, query_norm, &vec, vec_norm) else {
+                    continue;
+                };
+                if similarity < min_similarity {
+                    continue;
+                }
+                update_best_chunk(
+                    &mut best_by_page,
+                    VectorHit {
+                        page_id,
+                        chunk_index,
+                        heading_id,
+                        heading_text,
+                        chunk_excerpt,
+                        similarity,
+                    },
+                );
+            }
+        }
+
+        let mut ranked: Vec<VectorHit> = best_by_page.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.similarity
+                .total_cmp(&a.similarity)
+                .then_with(|| a.page_id.cmp(&b.page_id))
+                .then_with(|| a.chunk_index.cmp(&b.chunk_index))
+        });
+        Ok(ranked)
+    }
+
+    async fn hydrate_results(
+        &self,
+        slice: &[FusedHit],
+        options: &SearchOptions,
+        preview: Preview,
+    ) -> DomainResult<Vec<SearchResult>> {
+        let chapter = self.repo.table("entities");
+        let access = PermissionApplicator::new(self.repo, self.viewer);
+        let mut q = QueryBuilder::new("SELECT e.*,b.slug AS book_slug,");
+        if self.api_visibility {
+            q.push("CASE WHEN b.id IS NOT NULL");
+            access.restrict_book_sql(&mut q);
+            q.push(" THEN b.name END AS book_name,");
+        } else {
+            q.push("b.name AS book_name,");
+        }
+        q.push(format!(
+            " (SELECT visible_ch.name FROM (SELECT e.id,e.name,e.book_id FROM {chapter} e WHERE e.type='chapter' AND e.deleted_at IS NULL"
+        ));
+        access.restrict_entity_sql(&mut q);
+        q.push(") visible_ch WHERE visible_ch.id=e.chapter_id AND visible_ch.book_id=e.book_id) AS chapter_name,");
+        q.push(match preview {
+            Preview::Context => "COALESCE(p.text,c.description,'') AS body",
+            Preview::Ordinary => "SUBSTRING(COALESCE(p.text,c.description,''),1,101) AS body",
+            Preview::Metadata => "'' AS body",
+        });
+        self.append_visible_from(&mut q);
+        q.push(" AND (e.id,e.type) IN (");
+        let mut values = q.separated(",");
+        for item in slice {
+            values
+                .push("(")
+                .push_bind_unseparated(item.key.id)
+                .push_unseparated(",")
+                .push_bind_unseparated(item.key.kind.as_str())
+                .push_unseparated(")");
+        }
+        q.push(")");
+        let rows: Vec<SearchResult> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+        let mut by_key: HashMap<EntityKey, SearchResult> =
+            rows.into_iter().map(|row| (row.entity.key, row)).collect();
+        let formatter = (preview != Preview::Metadata).then(|| SearchResultsFormatter::new(options));
+        let mut ordered = Vec::with_capacity(slice.len());
+        for hit in slice {
+            if let Some(mut row) = by_key.remove(&hit.key) {
+                row.score = Some(hit.score);
+                if let Some(ref vec_hit) = hit.vector {
+                    if !vec_hit.heading_id.is_empty() {
+                        row.matched_anchor = Some(vec_hit.heading_id.clone());
+                    }
+                    if !vec_hit.heading_text.is_empty() {
+                        row.matched_heading = Some(vec_hit.heading_text.clone());
+                    }
+                }
+                if let Some(ref formatter) = formatter {
+                    if preview == Preview::Context {
+                        row.preview_name = formatter.excerpt(&row.entity.name, usize::MAX);
+                        if hit.lexical_rank.is_none()
+                            && let Some(ref vec_hit) = hit.vector
+                            && !vec_hit.chunk_excerpt.is_empty()
+                        {
+                            row.excerpt = formatter.excerpt(&vec_hit.chunk_excerpt, 260);
+                        } else {
+                            row.excerpt = formatter.excerpt(&blank_include_tags(&row.body), 260);
+                        }
+                    } else if hit.lexical_rank.is_none()
+                        && let Some(ref vec_hit) = hit.vector
+                        && !vec_hit.chunk_excerpt.is_empty()
+                    {
+                        row.excerpt = ordinary_excerpt(&vec_hit.chunk_excerpt);
+                    } else {
+                        row.excerpt = ordinary_excerpt(&row.body);
+                    }
+                }
+                ordered.push(row);
+            }
+        }
+        Ok(ordered)
+    }
+}
+
+fn scope_includes_pages(scope: SearchScope) -> bool {
+    matches!(
+        scope,
+        SearchScope::All
+            | SearchScope::Book(_)
+            | SearchScope::Chapter(_)
+            | SearchScope::Templates
+            | SearchScope::BookSiblings(_)
+            | SearchScope::SiblingType(EntityType::Page)
+    )
+}
+
+fn options_can_match_pages(options: &SearchOptions) -> bool {
+    for filter in &options.filters {
+        if filter.key != "type" {
+            continue;
+        }
+        let kinds: Vec<_> = filter
+            .option
+            .value
+            .split('|')
+            .filter_map(|s| EntityType::try_from(s.to_owned()).ok())
+            .collect();
+        if filter.option.negated {
+            if kinds.contains(&EntityType::Page) {
+                return false;
+            }
+        } else if !kinds.contains(&EntityType::Page) {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_semantic_query(options: &SearchOptions) -> String {
+    let mut parts: Vec<&str> = options.terms.iter().map(String::as_str).collect();
+    for exact in &options.exacts {
+        if !exact.negated && !exact.value.trim().is_empty() {
+            parts.push(exact.value.trim());
+        }
+    }
+    let joined = parts.join(" ");
+    joined.chars().take(1_000).collect()
+}
+
+fn update_best_chunk(best_by_page: &mut HashMap<u64, VectorHit>, candidate: VectorHit) {
+    match best_by_page.entry(candidate.page_id) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(candidate);
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            let current = slot.get();
+            let better = candidate.similarity > current.similarity
+                || (candidate.similarity.to_bits() == current.similarity.to_bits()
+                    && candidate.chunk_index < current.chunk_index);
+            if better {
+                slot.insert(candidate);
+            }
         }
     }
 }

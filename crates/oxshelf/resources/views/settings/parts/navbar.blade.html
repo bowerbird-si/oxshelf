@@ -15,5 +15,6 @@
     @endif
     @if(php::boolval(user_can(context('permissions'), permission('SettingsManage'))))
         <a href="{{ php::echo(url(context('app_url'), '/settings/webhooks')) }}" @if(php::loose_eq(selected, 'webhooks')) class="active" @endif>@icon('webhooks'){{ php::echo(trans('settings.webhooks')) }}</a>
+        <a href="{{ php::echo(url(context('app_url'), '/settings/duplicates')) }}" @if(php::loose_eq(selected, 'duplicates')) class="active" @endif>@icon('search')Duplicates</a>
     @endif
 </nav>

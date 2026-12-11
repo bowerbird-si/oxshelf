@@ -1555,7 +1555,11 @@ impl Fixture {
     }
 
     async fn wave2_schema(&self) -> Result {
-        for table in ["oxshelf_revision_docs", "oxshelf_draft_generations"] {
+        for table in [
+            "oxshelf_revision_docs",
+            "oxshelf_draft_generations",
+            "oxshelf_page_embeddings",
+        ] {
             self.run(format!("DROP TABLE {}", self.table(table))).await?;
         }
         for column in ["doc", "doc_schema_version", "doc_source_hash", "draft_generation"] {
@@ -1566,7 +1570,7 @@ impl Fixture {
             .await?;
         }
         self.run(format!(
-            "DELETE FROM {} WHERE migration='{BATCH}'",
+            "DELETE FROM {} WHERE migration IN ('{BATCH}','2026_12_11_000001_create_page_embeddings_table')",
             self.table("oxshelf_migrations")
         ))
         .await?;

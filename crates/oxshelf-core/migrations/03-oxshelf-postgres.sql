@@ -217,3 +217,23 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_draft_generations" (
     CONSTRAINT "__PREFIX__oxshelf_draft_gen_page_fk" FOREIGN KEY (page_id)
         REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
 );
+
+-- batch
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_embeddings" (
+    page_id BIGINT NOT NULL,
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    content_revision INTEGER NOT NULL CHECK (content_revision >= 0),
+    model VARCHAR(128) COLLATE "C" NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (dimensions > 0),
+    heading_id VARCHAR(191) COLLATE "C" NOT NULL DEFAULT '',
+    heading_text VARCHAR(255) NOT NULL DEFAULT '',
+    chunk_excerpt VARCHAR(400) NOT NULL DEFAULT '',
+    content_hash VARCHAR(64) COLLATE "C" NOT NULL,
+    vector_f32 BYTEA NOT NULL,
+    vector_norm DOUBLE PRECISION NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (page_id, chunk_index),
+    CONSTRAINT "__PREFIX__oxshelf_page_embeddings_page_fk" FOREIGN KEY (page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_page_embeddings_model_idx" ON "__PREFIX__oxshelf_page_embeddings" (model, dimensions, page_id);

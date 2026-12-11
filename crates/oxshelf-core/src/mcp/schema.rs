@@ -14,6 +14,8 @@ pub(crate) const STATUS_AUDIT: &str = "2026_12_10_000002_add_page_extension_stat
 
 pub(crate) const BLOCK_DOCS: &str = "2026_12_10_000003_add_block_editor_docs";
 
+pub(crate) const PAGE_EMBEDDINGS: &str = "2026_12_11_000001_create_page_embeddings_table";
+
 const STATUS_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("status_updated_at", "TIMESTAMP(6) NULL"),
     ("status_updated_by", "INT UNSIGNED NULL"),
@@ -39,6 +41,7 @@ pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
             KNOWLEDGE_GRAPH,
             STATUS_AUDIT,
             BLOCK_DOCS,
+            PAGE_EMBEDDINGS,
         ],
         PERMISSION,
     )
@@ -90,6 +93,7 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         (ATTRIBUTION, ATTRIBUTION_DDL),
         (GRANT_IDENTITIES, GRANT_IDENTITIES_DDL),
         (KNOWLEDGE_GRAPH, KNOWLEDGE_GRAPH_DDL),
+        (PAGE_EMBEDDINGS, PAGE_EMBEDDINGS_DDL),
     ] {
         if applied.iter().any(|applied| applied == name) {
             continue;
@@ -200,6 +204,7 @@ pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<I
                 GRANT_IDENTITIES_DDL,
                 KNOWLEDGE_GRAPH_DDL,
                 REVISION_DOC_DDL,
+                PAGE_EMBEDDINGS_DDL,
             ]
             .into_iter()
             .flatten()
@@ -391,3 +396,22 @@ const REVISION_DOC_DDL: &[&str] = &[
             REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
     )",
 ];
+
+const PAGE_EMBEDDINGS_DDL: &[&str] = &["`__P__oxshelf_page_embeddings` (
+        page_id BIGINT UNSIGNED NOT NULL,
+        chunk_index INT UNSIGNED NOT NULL,
+        content_revision INT UNSIGNED NOT NULL,
+        model VARCHAR(128) NOT NULL,
+        dimensions INT UNSIGNED NOT NULL,
+        heading_id VARCHAR(191) NOT NULL DEFAULT '',
+        heading_text VARCHAR(255) NOT NULL DEFAULT '',
+        chunk_excerpt VARCHAR(400) NOT NULL DEFAULT '',
+        content_hash VARCHAR(64) NOT NULL,
+        vector_f32 MEDIUMBLOB NOT NULL,
+        vector_norm DOUBLE NOT NULL,
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        PRIMARY KEY (page_id, chunk_index),
+        KEY `__P__oxshelf_page_embeddings_model_idx` (model, dimensions, page_id),
+        CONSTRAINT `__P__oxshelf_page_embeddings_page_fk` FOREIGN KEY (page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
+    )"];

@@ -5,6 +5,8 @@ use crate::{
     media::{MediaStorage, storage::Disk},
     notifications::{NotificationJob, NotificationManager},
     repository::Repository,
+    schema::TablePrefix,
+    search::{EmbeddingIndex, EmbeddingProvider},
     ssr::SsrUrlValidator,
 };
 use oxshelf_mail::MailTransport;
@@ -19,9 +21,21 @@ const LEASE_SECONDS: u32 = 1200;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Job {
-    ImportCleanup { path: String },
-    Webhook { id: u32, body: serde_json::Value },
-    Notification { notification: NotificationJob },
+    ImportCleanup {
+        path: String,
+    },
+    Webhook {
+        id: u32,
+        body: serde_json::Value,
+    },
+    Notification {
+        notification: NotificationJob,
+    },
+    EmbedPage {
+        page_id: u64,
+        expected_revision: u32,
+        expected_content_hash: String,
+    },
 }
 
 /// Enqueues OxShelf jobs in the repository's table namespace.
@@ -58,6 +72,32 @@ impl<'a> JobQueue<'a> {
 
     pub(crate) async fn enqueue_import_cleanup_on(&self, db: &mut DbConn, path: String) -> sqlx::Result<u64> {
         self.enqueue_on(db, Job::ImportCleanup { path }).await
+    }
+
+    pub(crate) async fn enqueue_embed_page_on_prefix(
+        db: &mut DbConn,
+        prefix: &TablePrefix,
+        page_id: u64,
+        expected_revision: u32,
+        expected_content_hash: String,
+    ) -> sqlx::Result<u64> {
+        let table = prefix.quoted_table(db.kind(), "jobs");
+        let payload = serde_json::to_string(&Job::EmbedPage {
+            page_id,
+            expected_revision,
+            expected_content_hash,
+        })
+        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        crate::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {table} (queue,payload,attempts,available_at,created_at) VALUES (?,?,0,?,?)"
+        )))
+        .bind(QUEUE)
+        .bind(payload)
+        .bind(now)
+        .bind(now)
+        .insert_id(&mut *db)
+        .await
     }
 
     pub(crate) async fn finish_import_cleanup(&self, id: u64) -> sqlx::Result<()> {
@@ -97,6 +137,7 @@ pub struct JobWorker<'a> {
     mail: &'a dyn MailTransport,
     storage: Option<&'a MediaStorage>,
     notifications: Option<(NotificationManager<'a>, Translate<'a>)>,
+    embeddings: Option<&'a dyn EmbeddingProvider>,
 }
 
 impl<'a> JobWorker<'a> {
@@ -112,7 +153,20 @@ impl<'a> JobWorker<'a> {
             mail,
             storage: None,
             notifications: None,
+            embeddings: None,
         }
+    }
+
+    /// Enables processing of queued page embedding jobs when an embeddings provider is configured.
+    ///
+    /// ```no_run
+    /// # fn example<'a>(worker: oxshelf_core::jobs::JobWorker<'a>, provider: &'a dyn oxshelf_core::search::EmbeddingProvider) -> oxshelf_core::jobs::JobWorker<'a> {
+    /// worker.with_embeddings(Some(provider))
+    /// # }
+    /// ```
+    pub fn with_embeddings(mut self, embeddings: Option<&'a dyn EmbeddingProvider>) -> Self {
+        self.embeddings = embeddings;
+        self
     }
 
     /// Enables removal of committed, no-longer-pending import archives.
@@ -175,6 +229,26 @@ impl<'a> JobWorker<'a> {
                 Ok(Job::Notification { notification }) => {
                     (self.deliver_notification(notification).await, false)
                 }
+                Ok(Job::EmbedPage {
+                    page_id,
+                    expected_revision,
+                    expected_content_hash,
+                }) => (
+                    match self.embeddings {
+                        Some(provider) => EmbeddingIndex::embed_page_if_current(
+                            self.repo,
+                            provider,
+                            page_id,
+                            expected_revision,
+                            &expected_content_hash,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string().chars().take(500).collect()),
+                        None => Ok(()),
+                    },
+                    false,
+                ),
                 Err(_) => (Err("Malformed OxShelf queue payload".into()), true),
             }
         };
