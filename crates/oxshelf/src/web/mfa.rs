@@ -166,14 +166,17 @@ fn check_verification_rate_limit(req: &mut WebRequest<'_>, user_id: u32) -> Resu
 }
 
 fn generate_totp_qr_svg(url: &str) -> Result<String> {
-    let rendered = laravel_rust_qrcode::Generator::new()
-        .format(laravel_rust_qrcode::Format::Svg)
-        .encoding(laravel_rust_qrcode::Encoding::Utf8)
+    let symbol = laravel_rust_qrcode_core::Encoder::new()
+        .encoding(laravel_rust_qrcode_core::Encoding::Utf8)
+        .encode(url)
+        .map_err(|_| Failure::Internal)?;
+    let rendered = laravel_rust_qrcode_core::Renderer::new()
+        .format(laravel_rust_qrcode_core::Format::Svg)
         .size(192)
         .margin(4)
-        .background_color(laravel_rust_qrcode::Color::WHITE)
-        .color(laravel_rust_qrcode::Color::rgb(32, 110, 167))
-        .generate(url)
+        .background_color(laravel_rust_qrcode_core::Color::WHITE)
+        .color(laravel_rust_qrcode_core::Color::rgb(32, 110, 167))
+        .render(&symbol)
         .map_err(|_| Failure::Internal)?;
     rendered.as_svg().map(str::to_owned).ok_or(Failure::Internal)
 }

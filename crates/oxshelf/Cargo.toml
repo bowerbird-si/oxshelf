@@ -70,17 +70,17 @@ unicode-width = "0.2"
 dom_query = { version = "0.30", default-features = false }
 laravel-rust.workspace = true
 laravel-rust-mcp-oauth.workspace = true
-laravel-http = { package = "laravel-rust-http", version = "0.2", default-features = false }
-laravel-rust-format-core = { version = "0.1.7", features = ["carbon-locale-all"] }
-laravel-rust-qrcode = { version = "0.1", default-features = false }
+laravel-http = { package = "laravel-rust-http", version = "0.3", default-features = false }
+laravel-rust-format-core = { version = "0.2", features = ["carbon-locale-all"] }
+laravel-rust-qrcode-core = { version = "0.1", default-features = false }
 laravel-rust-ldap-core.workspace = true
 laravel-rust-oidc-core.workspace = true
 laravel-rust-saml2-core.workspace = true
 laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
-oxblade-laravel = "0.5.1"
+oxblade-laravel = "0.6"
 oxblade-basecoat = { workspace = true, features = ["laravel"] }
-oxblade-icons = { version = "0.4", features = ["laravel"] }
+oxblade-icons = { version = "0.5", features = ["laravel"] }
 oxblade-lucide = "0.1"
 oxwire.workspace = true
 oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }
@@ -106,8 +106,8 @@ rmcp = { version = "3.12", default-features = false, features = ["auth", "client
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 crc32fast = "1"
 hmac = "0.13"
-laravel-rust-google2fa-core = "0.1"
-laravel-rust-image = "0.1"
+laravel-rust-google2fa-core = "0.2"
+laravel-rust-image = "0.3"
 bcrypt = "0.19"
 ring = "0.17"
 

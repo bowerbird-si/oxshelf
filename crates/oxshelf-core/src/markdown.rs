@@ -6,7 +6,7 @@ use std::{
 };
 
 use laravel_rust_html_to_markdown as htm;
-use laravel_rust_markdown as md;
+use laravel_rust_markdown_core as md;
 use serde_json::json;
 
 use crate::{DomainError, DomainResult, entities::ContentOptions};

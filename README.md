@@ -78,7 +78,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `oxshelf` | `laravel-rust` 0.2 | 0.2.0 | 0.2.0 | 1.99 |
+| `oxshelf` | `laravel-rust` 0.3 | 0.3.0 | 0.3.0 | 1.99 |
 | `oxshelf-cache` | none | — | — | 1.99 |
 | `oxshelf-core` | none | — | — | 1.99 |
 | `oxshelf-lang` | none | — | — | 1.99 |

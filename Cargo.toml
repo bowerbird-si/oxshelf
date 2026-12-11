@@ -12,18 +12,18 @@ homepage = "https://oss.bowerbird.si/oxshelf/"
 authors = ["Bowerbird SI"]
 
 [workspace.dependencies]
-laravel-rust-htmldiff = "0.1"
-laravel-rust-mcp-oauth = { version = "0.1", default-features = false, features = ["mysql", "postgres", "sqlite"] }
-laravel-rust-ldap-core = "0.1"
-laravel-rust-oidc-core = "0.1"
-laravel-rust-saml2-core = "0.1"
-laravel-rust-socialite-providers-core = "0.1"
+laravel-rust-htmldiff = "0.2"
+laravel-rust-mcp-oauth = { version = "0.2", default-features = false, features = ["mysql", "postgres", "sqlite"] }
+laravel-rust-ldap-core = "0.2"
+laravel-rust-oidc-core = "0.2"
+laravel-rust-saml2-core = "0.2"
+laravel-rust-socialite-providers-core = "0.2"
 axum = "0.8"
 dotenvy = "0.15"
-laravel-rust = { version = "0.2", default-features = false, features = ["opentelemetry"] }
-oxwire = "0.2.2"
-oxblade = { version = "0.5.1", default-features = false, features = ["check", "derive", "format", "structural"] }
-oxblade-basecoat = { version = "0.2", default-features = false }
+laravel-rust = { version = "0.3", default-features = false, features = ["opentelemetry"] }
+oxwire = "0.3"
+oxblade = { version = "0.6", default-features = false, features = ["check", "derive", "format", "structural"] }
+oxblade-basecoat = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sqlx = { version = "0.9", default-features = false, features = ["mysql", "postgres", "sqlite", "runtime-tokio", "tls-rustls-ring-webpki", "derive", "time", "json", "regexp"] }
