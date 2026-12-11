@@ -1,7 +1,7 @@
 use super::{
     EmbeddingProvider, SearchOptions,
     embeddings::{
-        cosine_similarity, decode_f32_le, has_pgvector_table_on, l2_norm, pgvector_literal, pgvector_schema,
+        cosine_similarity, decode_f32_le, l2_norm, pgvector_literal, pgvector_mirror_ready,
         validate_batch_vectors,
     },
     options::tag_parts,
@@ -1130,16 +1130,7 @@ impl<'a> SearchRunner<'a> {
         min_similarity: f64,
     ) -> DomainResult<Vec<VectorHit>> {
         let embeddings = self.repo.table("oxshelf_page_embeddings");
-        let pgv_schema = if let Some(ext_schema) = pgvector_schema(&self.repo.pool).await? {
-            let mut conn = self.repo.pool.acquire().await?;
-            if has_pgvector_table_on(&mut conn, &self.repo.prefix).await? {
-                Some(ext_schema)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let pgv_schema = pgvector_mirror_ready(&self.repo.pool, &self.repo.prefix).await?;
 
         let mut best_by_page: HashMap<u64, VectorHit> = HashMap::new();
         if let Some(ext_schema) = pgv_schema
@@ -1195,45 +1186,69 @@ impl<'a> SearchRunner<'a> {
                 );
             }
         } else {
-            let mut q = QueryBuilder::new(
-                "SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, c.chunk_excerpt, \
-                 c.vector_f32, c.vector_norm FROM (SELECT e.id AS page_id, p.revision_count",
-            );
-            self.append_eligible_filter(&mut q, options, scope, false, now);
-            q.push(format!(
-                " AND e.type='page') eligible \
-                 JOIN {embeddings} c ON c.page_id=eligible.page_id \
-                  AND c.content_revision=eligible.revision_count \
-                  AND c.model="
-            ))
-            .push_bind(model)
-            .push(" AND c.dimensions=")
-            .push_bind(dims as u32)
-            .push(" ORDER BY eligible.page_id ASC, c.chunk_index ASC");
-
+            const PORTABLE_VECTOR_BATCH: u64 = 512;
             type PortableChunkRow = (u64, u32, String, String, String, Vec<u8>, f64);
-            let rows: Vec<PortableChunkRow> = q.build_query_as().fetch_all(&self.repo.pool).await?;
-            for (page_id, chunk_index, heading_id, heading_text, chunk_excerpt, raw_vec, vec_norm) in rows {
-                let Some(vec) = decode_f32_le(&raw_vec, dims) else {
-                    continue;
-                };
-                let Some(similarity) = cosine_similarity(query_vec, query_norm, &vec, vec_norm) else {
-                    continue;
-                };
-                if similarity < min_similarity {
-                    continue;
-                }
-                update_best_chunk(
-                    &mut best_by_page,
-                    VectorHit {
-                        page_id,
-                        chunk_index,
-                        heading_id,
-                        heading_text,
-                        chunk_excerpt,
-                        similarity,
-                    },
+
+            let mut cursor: Option<(u64, u32)> = None;
+            loop {
+                let mut q = QueryBuilder::new(
+                    "SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, c.chunk_excerpt, \
+                     c.vector_f32, c.vector_norm FROM (SELECT e.id AS page_id, p.revision_count",
                 );
+                self.append_eligible_filter(&mut q, options, scope, false, now);
+                q.push(format!(
+                    " AND e.type='page') eligible \
+                     JOIN {embeddings} c ON c.page_id=eligible.page_id \
+                      AND c.content_revision=eligible.revision_count \
+                      AND c.model="
+                ))
+                .push_bind(model)
+                .push(" AND c.dimensions=")
+                .push_bind(dims as u32);
+                if let Some((after_page, after_chunk)) = cursor {
+                    q.push(" WHERE (eligible.page_id > ")
+                        .push_bind(after_page)
+                        .push(" OR (eligible.page_id = ")
+                        .push_bind(after_page)
+                        .push(" AND c.chunk_index > ")
+                        .push_bind(after_chunk)
+                        .push("))");
+                }
+                q.push(" ORDER BY eligible.page_id ASC, c.chunk_index ASC LIMIT ")
+                    .push_bind(PORTABLE_VECTOR_BATCH);
+
+                let rows: Vec<PortableChunkRow> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+                let batch_len = rows.len() as u64;
+                if batch_len == 0 {
+                    break;
+                }
+                for (page_id, chunk_index, heading_id, heading_text, chunk_excerpt, raw_vec, vec_norm) in rows
+                {
+                    cursor = Some((page_id, chunk_index));
+                    let Some(vec) = decode_f32_le(&raw_vec, dims) else {
+                        continue;
+                    };
+                    let Some(similarity) = cosine_similarity(query_vec, query_norm, &vec, vec_norm) else {
+                        continue;
+                    };
+                    if similarity < min_similarity {
+                        continue;
+                    }
+                    update_best_chunk(
+                        &mut best_by_page,
+                        VectorHit {
+                            page_id,
+                            chunk_index,
+                            heading_id,
+                            heading_text,
+                            chunk_excerpt,
+                            similarity,
+                        },
+                    );
+                }
+                if batch_len < PORTABLE_VECTOR_BATCH {
+                    break;
+                }
             }
         }
 

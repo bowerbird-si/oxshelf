@@ -717,6 +717,28 @@ async fn run_hybrid_and_security_suite(
     assert_eq!(hidden_book_report.total_visible_pages, 0);
     assert!(hidden_book_report.pairs.is_empty());
 
+    // === EMPTY PGVECTOR MIRROR MUST NEVER SILENTLY DROP SEMANTIC RESULTS ===
+    if expect_pgvector {
+        let pgv_table = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings_pgv");
+        oxshelf_core::db::query(AssertSqlSafe(format!("DELETE FROM {pgv_table}")))
+            .execute(pool)
+            .await?;
+        assert_eq!(count_table(pool, prefix, "oxshelf_page_embeddings_pgv").await?, 0);
+        let fallback_pg_p1 = runner.run_offset(&query, SearchScope::All, 0, 3).await?;
+        assert_eq!(
+            snapshot_search(&fallback_pg_p1),
+            base_snap_1,
+            "an empty pgvector mirror must fall back to portable rows instead of dropping hits"
+        );
+        // Re-running migrate_db backfills the mirror atomically!
+        assert_eq!(schema::migrate_db(pool, prefix).await?, Baseline::Existing);
+        let pgv_count = count_table(pool, prefix, "oxshelf_page_embeddings_pgv").await?;
+        let portable_count = count_table(pool, prefix, "oxshelf_page_embeddings").await?;
+        assert!(pgv_count > 0 && pgv_count == portable_count);
+        let restored_pg_p1 = runner.run_offset(&query, SearchScope::All, 0, 3).await?;
+        assert_eq!(snapshot_search(&restored_pg_p1), base_snap_1);
+    }
+
     // === GRACEFUL LEXICAL FALLBACK ON PROVIDER OUTAGE ===
     provider.set_fail(true);
     let fallback = runner.run_offset(&query, SearchScope::All, 0, 10).await?;
@@ -795,6 +817,29 @@ async fn run_hybrid_and_security_suite(
         outcome,
         EmbedPageOutcome::StaleDiscarded,
         "mid-flight stale embedding must be discarded instead of overwriting newer revision"
+    );
+
+    // Restore-race check: trashing, restoring, and re-embedding a page then running an old
+    // job for the pre-restore revision must return StaleDiscarded and preserve live embeddings.
+    let del_id = TrashCan::new(&repo)
+        .soft_destroy(&admin, fresh_page.entity.key)
+        .await?;
+    TrashCan::new(&repo).restore_from_deletion(&admin, del_id).await?;
+    let restored_summary =
+        EmbeddingIndex::reindex_all(&repo, provider.as_ref(), 10, true, |_| Ok(())).await?;
+    assert!(restored_summary.pages_embedded >= 1);
+    let stale_after_restore =
+        EmbeddingIndex::embed_page_if_current(&repo, provider.as_ref(), fresh_id, rev1, &hash1).await?;
+    assert_eq!(stale_after_restore, EmbedPageOutcome::StaleDiscarded);
+    let restored_rows: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {emb_table} WHERE page_id=?"
+    )))
+    .bind(fresh_id)
+    .fetch_one(pool)
+    .await?;
+    assert!(
+        restored_rows > 0,
+        "stale pre-restore job must never prune live restored page embeddings"
     );
 
     // Verify disabling the shared toggle prevents future enqueues.
@@ -1038,6 +1083,47 @@ async fn config_secret_scrubbing_and_strict_egress_boundaries() -> TestResult {
     let raw_req = captured.await?;
     assert!(raw_req.contains("nomic-embed-text"));
 
+    // Query-string endpoint (e.g., Azure OpenAI ?api-version=...) must pass allowlist matching,
+    // deliver the query string to the upstream endpoint, and redact query params in Debug output!
+    let query_secret = "query-secret-777";
+    let (q_port, q_captured) = spawn_mock_http(
+        "200 OK",
+        "",
+        br#"{"data":[{"index":0,"embedding":[1.0,0.0,0.0]}]}"#.to_vec(),
+    )
+    .await?;
+    let query_cfg = OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("EMBEDDINGS_PROVIDER", "openai_compatible"),
+        (
+            "EMBEDDINGS_ENDPOINT",
+            &format!(
+                "http://127.0.0.1:{q_port}/openai/deployments/emb/embeddings?api-version=2024-02-01&api-key={query_secret}"
+            ),
+        ),
+        ("EMBEDDINGS_MODEL", "text-embed-3"),
+        ("EMBEDDINGS_ALLOW_INTERNAL", "true"),
+        ("EMBEDDINGS_ALLOW_INSECURE_HTTP", "true"),
+    ])?;
+    let dbg_str = format!("{:?}", query_cfg.embeddings());
+    assert!(
+        !dbg_str.contains(query_secret),
+        "endpoint query parameters must be redacted in Debug output: {dbg_str}"
+    );
+    assert!(
+        dbg_str.contains("?[REDACTED]"),
+        "expected redacted query marker: {dbg_str}"
+    );
+    let query_provider = HttpEmbeddingProvider::from_config(query_cfg.embeddings())
+        .ok_or("query endpoint provider should build")?;
+    let q_vecs = query_provider.embed_batch(&["hello".into()]).await?;
+    assert_eq!(q_vecs, vec![vec![1.0, 0.0, 0.0]]);
+    let q_raw = q_captured.await?;
+    assert!(
+        q_raw.contains("api-version=2024-02-01"),
+        "query parameters must still be forwarded to the configured endpoint"
+    );
+
     // Redirect rejected and Authorization header NEVER sent to redirect target!
     let sink_listener = TcpListener::bind("127.0.0.1:0").await?;
     let sink_port = sink_listener.local_addr()?.port();
@@ -1197,6 +1283,154 @@ async fn sqlite_to_sqlite_cutover_preserves_embeddings() -> TestResult {
     assert_eq!(hits.results.len(), 1);
     assert_eq!(hits.results[0].matched_anchor.as_deref(), Some("bkmrk-dr"));
     close(&dst_pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave3_source_without_embeddings_table_cuts_over_cleanly_to_wave4() -> TestResult {
+    let src_ns = Namespace::create(DbKind::Sqlite).await?;
+    let dst_ns = Namespace::create(DbKind::Sqlite).await?;
+    let src_pool = DbPool::connect(DbKind::Sqlite, src_ns.url.as_str(), 4).await?;
+    let src_prefix = TablePrefix::new("w3src_")?;
+    let dst_prefix = TablePrefix::new("w4dst_")?;
+    schema::migrate_db(&src_pool, &src_prefix).await?;
+
+    // Emulate a valid Wave 3 source database (has block docs, does NOT yet have Wave 4 embeddings).
+    let emb_table = src_prefix.quoted_table(DbKind::Sqlite, "oxshelf_page_embeddings");
+    let ledger = src_prefix.quoted_table(DbKind::Sqlite, "oxshelf_migrations");
+    oxshelf_core::db::query(AssertSqlSafe(format!("DROP TABLE {emb_table}")))
+        .execute(&src_pool)
+        .await?;
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "DELETE FROM {ledger} WHERE migration='2026_12_11_000001_create_page_embeddings_table'"
+    )))
+    .execute(&src_pool)
+    .await?;
+    close(&src_pool).await;
+
+    let parser = CrossLinkParser::from_config(&OxShelfConfig::from_pairs([(
+        "APP_URL",
+        "https://wiki.example.test",
+    )])?);
+    let report = cutover(
+        Some((src_ns.url.as_str(), &src_prefix)),
+        (dst_ns.url.as_str(), &dst_prefix),
+        Mode::Copy {
+            confirm_offline_source: true,
+            verify: true,
+        },
+        &parser,
+    )
+    .await?;
+    assert_eq!(report["matched"], true, "Wave 3 cutover report: {report}");
+    assert_eq!(report["source"], "oxshelf");
+    let dst_pool = DbPool::connect(DbKind::Sqlite, dst_ns.url.as_str(), 4).await?;
+    assert_eq!(
+        count_table(&dst_pool, &dst_prefix, "oxshelf_page_embeddings").await?,
+        0
+    );
+    close(&dst_pool).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn portable_vector_search_crosses_keyset_batch_boundary() -> TestResult {
+    let ns = Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(DbKind::Sqlite, ns.url.as_str(), 4).await?;
+    let prefix = TablePrefix::new("bat_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+
+    let repo = Repository::new(pool.clone(), prefix.clone()).with_domain_hook(SearchIndex);
+    let admin = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Batch Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let p1 = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &page_input("Page One", "<p>alpha</p>"),
+        )
+        .await?;
+    let p2 = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &page_input("Page Two", "<p>beta</p>"),
+        )
+        .await?;
+
+    // Insert 520 chunks on p1 (crossing the 512-row portable batch limit!) where chunk 519 is the
+    // best match (`#bkmrk-tail`), plus chunk 0 on p2 (exercising `page_id > ?` after `chunk_index > ?`).
+    let emb = prefix.quoted_table(DbKind::Sqlite, "oxshelf_page_embeddings");
+    let weak_bytes: Vec<u8> = [0.0_f32, 1.0, 0.0, 0.0]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let best_p1_bytes: Vec<u8> = [1.0_f32, 0.0, 0.0, 0.0]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let good_p2_bytes: Vec<u8> = [0.8_f32, 0.6, 0.0, 0.0]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let mut tx = pool.begin_write().await?;
+    for chunk_idx in 0_u32..520 {
+        let is_tail = chunk_idx == 519;
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {emb}
+             (page_id, chunk_index, content_revision, model, dimensions, heading_id, heading_text, chunk_excerpt, content_hash, vector_f32, vector_norm, updated_at)
+             VALUES (?, ?, ?, 'test-embed-v1', 4, ?, ?, ?, 'h', ?, 1.0, CURRENT_TIMESTAMP)"
+        )))
+        .bind(p1.entity.key.id)
+        .bind(chunk_idx)
+        .bind(p1.revision_count)
+        .bind(if is_tail { "bkmrk-tail" } else { "bkmrk-early" })
+        .bind(if is_tail { "Tail Match" } else { "Early" })
+        .bind(if is_tail { "tail excerpt" } else { "early excerpt" })
+        .bind(if is_tail { best_p1_bytes.as_slice() } else { weak_bytes.as_slice() })
+        .execute(&mut *tx)
+        .await?;
+    }
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {emb}
+         (page_id, chunk_index, content_revision, model, dimensions, heading_id, heading_text, chunk_excerpt, content_hash, vector_f32, vector_norm, updated_at)
+         VALUES (?, 0, ?, 'test-embed-v1', 4, 'bkmrk-p2', 'Second Page', 'second excerpt', 'h', ?, 1.0, CURRENT_TIMESTAMP)"
+    )))
+    .bind(p2.entity.key.id)
+    .bind(p2.revision_count)
+    .bind(good_p2_bytes.as_slice())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let provider = DeterministicProvider::new();
+    let hits = SearchRunner::new(&repo, &admin)
+        .with_embeddings(Some(&provider))
+        .run_offset(
+            &SearchOptions::parse("quantum_query", true),
+            SearchScope::All,
+            0,
+            10,
+        )
+        .await?;
+    assert_eq!(hits.results.len(), 2);
+    assert_eq!(hits.results[0].entity.key.id, p1.entity.key.id);
+    assert_eq!(hits.results[0].matched_anchor.as_deref(), Some("bkmrk-tail"));
+    assert_eq!(hits.results[0].matched_heading.as_deref(), Some("Tail Match"));
+    assert_eq!(hits.results[1].entity.key.id, p2.entity.key.id);
+    assert_eq!(hits.results[1].matched_anchor.as_deref(), Some("bkmrk-p2"));
+
+    close(&pool).await;
     Ok(())
 }
 

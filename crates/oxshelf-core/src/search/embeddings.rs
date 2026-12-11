@@ -140,8 +140,11 @@ impl HttpEmbeddingProvider {
         if !config.is_enabled() {
             return None;
         }
-        let endpoint = config.endpoint()?.as_str().to_owned();
-        let validator = SsrUrlValidator::new(&endpoint, false);
+        let url = config.endpoint()?;
+        let endpoint = url.as_str().to_owned();
+        let mut pattern_url = url.clone();
+        pattern_url.set_query(None);
+        let validator = SsrUrlValidator::new(pattern_url.as_str(), false);
         Some(Self {
             config: config.clone(),
             endpoint,
@@ -832,45 +835,125 @@ pub(crate) async fn ensure_pgvector_table(
     Ok(Some(ext_schema))
 }
 
-/// Mirrors copied portable embeddings into PostgreSQL's optional `pgvector` table after cutover.
+/// Returns the quoted `pgvector` extension schema ONLY when `oxshelf_page_embeddings_pgv`
+/// exists AND covers every row currently stored in the portable `oxshelf_page_embeddings` table.
+///
+/// If an operator enables `pgvector` on an already-indexed PostgreSQL database without yet
+/// backfilling the mirror, readers transparently stay on the exact portable table instead of
+/// dropping existing semantic results.
+pub(crate) async fn pgvector_mirror_ready(
+    pool: &DbPool,
+    prefix: &TablePrefix,
+) -> sqlx::Result<Option<String>> {
+    let Some(ext_schema) = pgvector_schema(pool).await? else {
+        return Ok(None);
+    };
+    let mut conn = pool.acquire().await?;
+    if !has_pgvector_table_on(&mut conn, prefix).await? {
+        return Ok(None);
+    }
+    let portable = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings");
+    let pgv = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings_pgv");
+    let missing: bool = crate::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS(
+            SELECT 1 FROM {portable} c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM {pgv} v
+                WHERE v.page_id = c.page_id AND v.chunk_index = c.chunk_index
+            )
+        )"
+    )))
+    .fetch_one(&mut conn)
+    .await?;
+    if missing {
+        return Ok(None);
+    }
+    Ok(Some(ext_schema))
+}
+
+/// Ensures the PostgreSQL `pgvector` mirror table exists and mirrors every portable embedding row
+/// inside the caller's existing transaction.
+pub(crate) async fn sync_pgvector_from_portable_on(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+) -> sqlx::Result<Option<(String, usize)>> {
+    if db.kind() != DbKind::Postgres {
+        return Ok(None);
+    }
+    let Some(ext_schema) = ensure_pgvector_table(db, prefix).await? else {
+        return Ok(None);
+    };
+    let portable = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings");
+    let pgv = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings_pgv");
+    crate::db::query(AssertSqlSafe(format!("DELETE FROM {pgv}")))
+        .execute(&mut *db)
+        .await?;
+    let mut synced = 0usize;
+    let mut after_page = 0_u64;
+    let mut after_chunk = 0_u32;
+    let mut has_cursor = false;
+    loop {
+        let rows: Vec<(u64, u32, u32, Vec<u8>)> = if has_cursor {
+            crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT page_id, chunk_index, dimensions, vector_f32 FROM {portable}
+                 WHERE page_id > ? OR (page_id = ? AND chunk_index > ?)
+                 ORDER BY page_id ASC, chunk_index ASC LIMIT 512"
+            )))
+            .bind(after_page)
+            .bind(after_page)
+            .bind(after_chunk)
+            .fetch_all(&mut *db)
+            .await?
+        } else {
+            crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT page_id, chunk_index, dimensions, vector_f32 FROM {portable}
+                 ORDER BY page_id ASC, chunk_index ASC LIMIT 512"
+            )))
+            .fetch_all(&mut *db)
+            .await?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let batch_len = rows.len();
+        for (page_id, chunk_index, dims, bytes) in rows {
+            after_page = page_id;
+            after_chunk = chunk_index;
+            has_cursor = true;
+            let Some(vec) = decode_f32_le(&bytes, dims as usize) else {
+                continue;
+            };
+            let Some(literal) = pgvector_literal(&vec) else {
+                continue;
+            };
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {pgv} (page_id, chunk_index, embedding) VALUES (?, ?, CAST(? AS {ext_schema}.vector))"
+            )))
+            .bind(page_id)
+            .bind(chunk_index)
+            .bind(literal)
+            .execute(&mut *db)
+            .await?;
+            synced += 1;
+        }
+        if batch_len < 512 {
+            break;
+        }
+    }
+    Ok(Some((ext_schema, synced)))
+}
+
+/// Mirrors copied portable embeddings into PostgreSQL's optional `pgvector` table under the
+/// OxShelf domain mutation lock so concurrent indexing writes cannot be lost or mismatched.
 pub(crate) async fn sync_pgvector_from_portable(pool: &DbPool, prefix: &TablePrefix) -> sqlx::Result<usize> {
     if pool.kind() != DbKind::Postgres {
         return Ok(0);
     }
-    let mut conn = pool.acquire().await?;
-    let Some(ext_schema) = ensure_pgvector_table(&mut conn, prefix).await? else {
-        return Ok(0);
+    let mut tx = pool.begin_domain(prefix).await?;
+    let synced = match sync_pgvector_from_portable_on(&mut tx, prefix).await? {
+        Some((_, count)) => count,
+        None => 0,
     };
-    drop(conn);
-    let portable = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings");
-    let pgv = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings_pgv");
-    let rows: Vec<(u64, u32, u32, Vec<u8>)> = crate::db::query_as(AssertSqlSafe(format!(
-        "SELECT page_id, chunk_index, dimensions, vector_f32 FROM {portable} ORDER BY page_id ASC, chunk_index ASC"
-    )))
-    .fetch_all(pool)
-    .await?;
-    let mut tx = pool.begin_write().await?;
-    crate::db::query(AssertSqlSafe(format!("DELETE FROM {pgv}")))
-        .execute(&mut *tx)
-        .await?;
-    let mut synced = 0usize;
-    for (page_id, chunk_index, dims, bytes) in rows {
-        let Some(vec) = decode_f32_le(&bytes, dims as usize) else {
-            continue;
-        };
-        let Some(literal) = pgvector_literal(&vec) else {
-            continue;
-        };
-        crate::db::query(AssertSqlSafe(format!(
-            "INSERT INTO {pgv} (page_id, chunk_index, embedding) VALUES (?, ?, CAST(? AS {ext_schema}.vector))"
-        )))
-        .bind(page_id)
-        .bind(chunk_index)
-        .bind(literal)
-        .execute(&mut *tx)
-        .await?;
-        synced += 1;
-    }
     tx.commit().await?;
     Ok(synced)
 }
@@ -921,7 +1004,13 @@ impl EmbeddingIndex {
         expected_content_hash: &str,
     ) -> Result<EmbedPageOutcome, EmbeddingError> {
         let Some(snapshot) = load_published_page(&repo.pool, &repo.prefix, page_id).await? else {
-            let mut tx = repo.pool.begin_write().await?;
+            let mut tx = repo.begin_domain().await?;
+            if load_published_page_on(&mut tx, &repo.prefix, page_id)
+                .await?
+                .is_some()
+            {
+                return Ok(EmbedPageOutcome::StaleDiscarded);
+            }
             Self::delete_page_on(&mut tx, &repo.prefix, page_id)
                 .await
                 .map_err(domain_to_embedding_err)?;
@@ -955,14 +1044,21 @@ impl EmbeddingIndex {
         let inputs: Vec<String> = chunks.iter().map(|chunk| chunk.text.clone()).collect();
         let vectors = provider.embed_batch(&inputs).await?;
         let dims = validate_batch_vectors(&vectors, chunks.len(), provider.configured_dimensions())?;
+
+        // Serialize final freshness check, pgvector mirror creation/backfill, and row replacement
+        // under the domain lock so concurrent page edits, restores, or mirror rebuilds cannot race.
+        let mut tx = repo.begin_domain().await?;
         let pgv_schema = if repo.kind() == DbKind::Postgres {
-            let mut conn = repo.pool.acquire().await?;
-            ensure_pgvector_table(&mut conn, &repo.prefix).await?
+            if has_pgvector_table_on(&mut tx, &repo.prefix).await? {
+                pgvector_schema_on(&mut tx).await?
+            } else {
+                sync_pgvector_from_portable_on(&mut tx, &repo.prefix)
+                    .await?
+                    .map(|(schema, _)| schema)
+            }
         } else {
             None
         };
-
-        let mut tx = repo.pool.begin_write().await?;
         let Some(current) = load_published_page_on(&mut tx, &repo.prefix, page_id).await? else {
             Self::delete_page_on(&mut tx, &repo.prefix, page_id)
                 .await
@@ -1129,8 +1225,9 @@ impl EmbeddingIndex {
             }
         }
 
-        // Prune rows whose page no longer exists, was trashed, or reverted to draft.
-        let mut tx = repo.pool.begin_write().await?;
+        // Prune rows whose page no longer exists, was trashed, or reverted to draft, and ensure
+        // the optional pgvector mirror is complete under the domain mutation lock.
+        let mut tx = repo.begin_domain().await?;
         let deleted = crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {embeddings} WHERE NOT EXISTS (
                  SELECT 1 FROM {entities} e
@@ -1156,13 +1253,11 @@ impl EmbeddingIndex {
             .await?;
         }
         tx.commit().await?;
-        if repo.kind() == DbKind::Postgres && pgvector_schema(&repo.pool).await?.is_some() {
-            let mut conn = repo.pool.acquire().await?;
-            let had_table = has_pgvector_table_on(&mut conn, &repo.prefix).await?;
-            drop(conn);
-            if !had_table || summary.pages_skipped > 0 {
-                let _ = sync_pgvector_from_portable(&repo.pool, &repo.prefix).await?;
-            }
+        if repo.kind() == DbKind::Postgres
+            && pgvector_schema(&repo.pool).await?.is_some()
+            && pgvector_mirror_ready(&repo.pool, &repo.prefix).await?.is_none()
+        {
+            let _ = sync_pgvector_from_portable(&repo.pool, &repo.prefix).await?;
         }
         Ok(summary)
     }

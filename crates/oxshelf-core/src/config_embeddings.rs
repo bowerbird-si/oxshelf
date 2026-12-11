@@ -84,9 +84,18 @@ pub struct EmbeddingsConfig {
 
 impl fmt::Debug for EmbeddingsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_endpoint = self.endpoint.as_ref().map(|url| {
+            if url.query().is_some() {
+                let mut clean = url.clone();
+                clean.set_query(None);
+                format!("{clean}?[REDACTED]")
+            } else {
+                url.as_str().to_owned()
+            }
+        });
         f.debug_struct("EmbeddingsConfig")
             .field("provider", &self.provider)
-            .field("endpoint", &self.endpoint.as_ref().map(Url::as_str))
+            .field("endpoint", &redacted_endpoint)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("model", &self.model)
             .field("dimensions", &self.dimensions)

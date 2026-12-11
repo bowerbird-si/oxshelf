@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::{
     SearchRunner,
-    embeddings::{decode_f32_le, has_pgvector_table_on, pgvector_schema},
+    embeddings::{decode_f32_le, pgvector_mirror_ready},
 };
 use crate::{
     DomainResult,
@@ -219,16 +219,7 @@ impl<'a> DuplicateDetector<'a> {
             });
         }
 
-        let pgv_schema = if let Some(ext_schema) = pgvector_schema(&self.repo.pool).await? {
-            let mut conn = self.repo.pool.acquire().await?;
-            if has_pgvector_table_on(&mut conn, &self.repo.prefix).await? {
-                Some(ext_schema)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let pgv_schema = pgvector_mirror_ready(&self.repo.pool, &self.repo.prefix).await?;
 
         let mut scored_pairs: Vec<(u64, u64, f64)> = if let Some(ext_schema) = pgv_schema {
             self.score_pairs_pgvector(&eligible_pages, &ext_schema, model, configured_dims, threshold)

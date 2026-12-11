@@ -634,7 +634,8 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     )
     .await?;
     if docs {
-        objects::verify_required_columns(db, prefix).await?;
+        let excluded: &[&str] = if embeddings { &[] } else { EMBEDDING_TABLES };
+        objects::verify_required_columns_excluding(db, prefix, excluded).await?;
     }
     Ok(if embeddings {
         Source::OxShelf

@@ -614,6 +614,18 @@ async fn hybrid_search_surfaces_and_duplicates_enforce_zero_delta_and_cli_reinde
     let base_dup_pairs = extract_pairs(&base_dup_html);
     assert!(!base_dup_pairs.is_empty());
 
+    // Scoped Manager triggering reindex receives a generic flash without disclosing workspace counts.
+    let (status, _) = h.post_form("/kb/settings/duplicates/reindex", &[]).await?;
+    assert_eq!(status, StatusCode::FOUND);
+    let (status, base_reindex_html) = h.get("/kb/settings/duplicates?threshold=0.90").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        base_reindex_html.contains("Queued a background embedding reindex for published pages."),
+        "expected generic reindex confirmation flash"
+    );
+    assert!(!base_reindex_html.contains("published page(s)"));
+    h.app.drain_jobs().await?;
+
     // === INSERT ADVERSARIAL HIDDEN 1.0-SIMILARITY PAGES ===
     let hidden_book = h
         .repo
@@ -740,6 +752,13 @@ async fn hybrid_search_surfaces_and_duplicates_enforce_zero_delta_and_cli_reinde
     assert!(!after_dup_html.contains("Vault Secret Clone"));
     assert!(!after_dup_html.contains("Inline Secret Clone"));
     assert_eq!(extract_pairs(&after_dup_html), base_dup_pairs);
+    let (status, _) = h.post_form("/kb/settings/duplicates/reindex", &[]).await?;
+    assert_eq!(status, StatusCode::FOUND);
+    let (status, after_reindex_html) = h.get("/kb/settings/duplicates?threshold=0.90").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(after_reindex_html.contains("Queued a background embedding reindex for published pages."));
+    assert!(!after_reindex_html.contains("published page(s)"));
+    assert!(!after_reindex_html.contains("Executive Vault"));
     let (status, hidden_book_dup_html) = h
         .get(&format!(
             "/kb/settings/duplicates?book={}",

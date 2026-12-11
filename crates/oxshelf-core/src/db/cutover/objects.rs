@@ -395,6 +395,14 @@ async fn reject_collisions_inner(
 // Compare the target catalog with installation DDL before hashing rows.
 // In particular, raw and pre-graph imports legitimately have no additive rows.
 pub(super) async fn verify_required_columns(db: &mut DbConn, prefix: &TablePrefix) -> Result<()> {
+    verify_required_columns_excluding(db, prefix, &[]).await
+}
+
+pub(super) async fn verify_required_columns_excluding(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    excluded_tables: &[&str],
+) -> Result<()> {
     let mut required = BTreeMap::<String, BTreeSet<String>>::new();
     for ddl in schema::cutover_ddl(db.kind(), prefix) {
         let mut table = None;
@@ -439,6 +447,11 @@ pub(super) async fn verify_required_columns(db: &mut DbConn, prefix: &TablePrefi
                             | "json"
                             | "jsonb"
                             | "boolean"
+                            | "blob"
+                            | "mediumblob"
+                            | "bytea"
+                            | "double"
+                            | "real"
                     ) {
                         required
                             .entry(table.to_owned())
@@ -453,6 +466,9 @@ pub(super) async fn verify_required_columns(db: &mut DbConn, prefix: &TablePrefi
         let table = physical
             .strip_prefix(prefix.as_str())
             .ok_or_else(|| Error::new("invalid table prefix in installation DDL"))?;
+        if excluded_tables.contains(&table) {
+            continue;
+        }
         let columns = super::rows::columns(db, prefix, table).await?;
         for name in required {
             if !columns.iter().any(|column| column.name == name) {

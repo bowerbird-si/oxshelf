@@ -184,11 +184,11 @@ async fn reindex(req: &mut WebRequest<'_>) -> Result<Response> {
         );
         return Ok(req.redirect("/settings/duplicates"));
     }
-    let count = EmbeddingIndex::enqueue_all(&req.app.repo).await?;
+    let _ = EmbeddingIndex::enqueue_all(&req.app.repo).await?;
     req.app.activity_queue.wake.notify_one();
     req.flash(
         "success",
-        &format!("Queued {count} published page(s) for background embedding reindex."),
+        "Queued a background embedding reindex for published pages.",
     );
     Ok(req.redirect("/settings/duplicates"))
 }
