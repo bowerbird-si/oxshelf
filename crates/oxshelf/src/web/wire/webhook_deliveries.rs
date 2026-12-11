@@ -18,12 +18,23 @@ pub(super) fn can_manage(actor: &UserContext) -> bool {
 }
 
 async fn webhook_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
-    let allowed = cx
-        .request()
-        .extension::<WireHost>()
-        .and_then(|host| host.actor.as_ref())
-        .is_some_and(can_manage);
-    if allowed { Ok(()) } else { Err(laravel::abort(403)) }
+    let Some(host) = cx.request().extension::<WireHost>().cloned() else {
+        return Err(laravel::abort(403));
+    };
+    let Some(actor) = host.actor.as_ref().filter(|actor| can_manage(actor)) else {
+        return Err(laravel::abort(403));
+    };
+    let fresh = host
+        .app
+        .repo
+        .user_context(actor.id())
+        .await
+        .map_err(|_| laravel::abort(403))?;
+    if can_manage(&fresh) {
+        Ok(())
+    } else {
+        Err(laravel::abort(403))
+    }
 }
 
 #[oxwire::component(

@@ -280,14 +280,39 @@ impl<'a> JobWorker<'a> {
             _ => MAX_ATTEMPTS,
         };
 
-        let (result, terminal, retry_delay_secs): (Result<(), String>, bool, Option<i64>) = if prior
-            >= max_attempts
-        {
-            (
-                Err("Job reservation expired after the final attempt".into()),
-                true,
-                None,
-            )
+        let (result, terminal, retry_delay_secs, webhook_record): (
+            Result<(), String>,
+            bool,
+            Option<i64>,
+            Option<PendingWebhookRecord>,
+        ) = if prior >= max_attempts {
+            let already_delivered = match &parsed {
+                Ok(Job::Webhook {
+                    id: webhook_id,
+                    delivery_id,
+                    ..
+                }) => {
+                    let resolved_delivery_id = delivery_id
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("job-{id}"));
+                    WebhookRepo::new(self.repo)
+                        .has_succeeded_delivery(*webhook_id, &resolved_delivery_id)
+                        .await
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
+            if already_delivered {
+                (Ok(()), false, None, None)
+            } else {
+                (
+                    Err("Job reservation expired after the final attempt".into()),
+                    true,
+                    None,
+                    None,
+                )
+            }
         } else {
             match parsed {
                 Ok(Job::ImportCleanup { path }) => (
@@ -299,6 +324,7 @@ impl<'a> JobWorker<'a> {
                         None => Err("Import storage is unavailable".into()),
                     },
                     false,
+                    None,
                     None,
                 ),
                 Ok(Job::Webhook {
@@ -323,15 +349,18 @@ impl<'a> JobWorker<'a> {
                     )
                     .await;
                     match outcome {
-                        WebhookRunOutcome::Skipped | WebhookRunOutcome::Succeeded => (Ok(()), false, None),
-                        WebhookRunOutcome::Retryable { error, delay_secs } => {
-                            (Err(error), false, Some(delay_secs))
-                        }
-                        WebhookRunOutcome::Terminal { error } => (Err(error), true, None),
+                        WebhookRunOutcome::Skipped => (Ok(()), false, None, None),
+                        WebhookRunOutcome::Succeeded { record } => (Ok(()), false, None, Some(record)),
+                        WebhookRunOutcome::Retryable {
+                            error,
+                            delay_secs,
+                            record,
+                        } => (Err(error), false, Some(delay_secs), record),
+                        WebhookRunOutcome::Terminal { error, record } => (Err(error), true, None, record),
                     }
                 }
                 Ok(Job::Notification { notification }) => {
-                    (self.deliver_notification(notification).await, false, None)
+                    (self.deliver_notification(notification).await, false, None, None)
                 }
                 Ok(Job::EmbedPage {
                     page_id,
@@ -353,8 +382,9 @@ impl<'a> JobWorker<'a> {
                     },
                     false,
                     None,
+                    None,
                 ),
-                Err(_) => (Err("Malformed OxShelf queue payload".into()), true, None),
+                Err(_) => (Err("Malformed OxShelf queue payload".into()), true, None, None),
             }
         };
 
@@ -367,6 +397,9 @@ impl<'a> JobWorker<'a> {
         .await?;
         if owner != Some(attempts) {
             return Ok(true);
+        }
+        if let Some(record) = webhook_record.as_ref() {
+            record_webhook_result_on(&mut tx, self.repo, record).await?;
         }
         match result {
             Err(_) if !terminal && attempts < max_attempts => {
@@ -429,11 +462,34 @@ impl<'a> JobWorker<'a> {
     }
 }
 
+struct PendingWebhookRecord {
+    webhook_id: u32,
+    delivery_id: String,
+    event: String,
+    attempt: u16,
+    status: &'static str,
+    http_status: Option<u16>,
+    duration_ms: u32,
+    error_summary: String,
+    response_excerpt: Option<String>,
+    next_retry_at: Option<OffsetDateTime>,
+    webhook_error: Option<String>,
+}
+
 enum WebhookRunOutcome {
     Skipped,
-    Succeeded,
-    Retryable { error: String, delay_secs: i64 },
-    Terminal { error: String },
+    Succeeded {
+        record: PendingWebhookRecord,
+    },
+    Retryable {
+        error: String,
+        delay_secs: i64,
+        record: Option<PendingWebhookRecord>,
+    },
+    Terminal {
+        error: String,
+        record: Option<PendingWebhookRecord>,
+    },
 }
 
 struct DispatchWebhookJob {
@@ -458,25 +514,6 @@ impl DispatchWebhookJob {
             delivery_id,
             event,
         } = self;
-        let table = repo.table("webhooks");
-        let row: Option<(String, u32)> = match crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT endpoint,timeout FROM {table} WHERE id=? AND active=TRUE"
-        )))
-        .bind(id)
-        .fetch_optional(&repo.pool)
-        .await
-        {
-            Ok(row) => row,
-            Err(_) => {
-                return WebhookRunOutcome::Retryable {
-                    error: "Webhook delivery bookkeeping failed".to_owned(),
-                    delay_secs: webhook_retry_delay_secs(attempt, None),
-                };
-            }
-        };
-        let Some((endpoint, timeout)) = row else {
-            return WebhookRunOutcome::Skipped;
-        };
         let event_name = event
             .or_else(|| {
                 body.get("event")
@@ -485,40 +522,57 @@ impl DispatchWebhookJob {
             })
             .unwrap_or_default();
         let webhook_repo = WebhookRepo::new(repo);
-        let runtime = match webhook_repo.load_delivery_runtime(id, app_key).await {
-            Ok(runtime) => runtime,
+        match webhook_repo.has_succeeded_delivery(id, &delivery_id).await {
+            Ok(true) => return WebhookRunOutcome::Skipped,
+            Ok(false) => {}
+            Err(_) => {
+                return WebhookRunOutcome::Retryable {
+                    error: "Webhook delivery bookkeeping failed".to_owned(),
+                    delay_secs: webhook_retry_delay_secs(attempt, None),
+                    record: None,
+                };
+            }
+        }
+        let target = match webhook_repo.load_active_delivery_target(id, app_key).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return WebhookRunOutcome::Skipped,
+            Err(crate::DomainError::Database(_)) => {
+                return WebhookRunOutcome::Retryable {
+                    error: "Webhook delivery bookkeeping failed".to_owned(),
+                    delay_secs: webhook_retry_delay_secs(attempt, None),
+                    record: None,
+                };
+            }
             Err(error) => {
                 let summary: String = error.to_string().chars().take(500).collect();
-                let _ = record_webhook_result(
-                    repo,
-                    id,
-                    NewWebhookDelivery {
+                return WebhookRunOutcome::Terminal {
+                    error: summary.clone(),
+                    record: Some(PendingWebhookRecord {
                         webhook_id: id,
-                        delivery_id: &delivery_id,
-                        event: &event_name,
+                        delivery_id,
+                        event: event_name,
                         attempt,
                         status: "failed",
                         http_status: None,
                         duration_ms: 0,
-                        error_summary: &summary,
+                        error_summary: summary.clone(),
                         response_excerpt: None,
                         next_retry_at: None,
-                    },
-                    Some(&summary),
-                )
-                .await;
-                return WebhookRunOutcome::Terminal { error: summary };
+                        webhook_error: Some(summary),
+                    }),
+                };
             }
         };
         let Ok(exact_body) = serde_json::to_vec(&body) else {
             return WebhookRunOutcome::Terminal {
                 error: "Invalid webhook payload".to_owned(),
+                record: None,
             };
         };
-        let signed = !runtime.signing_secrets.is_empty();
+        let signed = !target.signing_secrets.is_empty();
         let signature_header = if signed {
             let now = OffsetDateTime::now_utc().unix_timestamp();
-            let refs: Vec<&str> = runtime
+            let refs: Vec<&str> = target
                 .signing_secrets
                 .iter()
                 .map(|secret| secret.as_str())
@@ -534,121 +588,118 @@ impl DispatchWebhookJob {
 
         let outcome = validator
             .post_json_webhook(
-                &endpoint,
+                &target.endpoint,
                 exact_body,
                 &headers,
-                timeout,
+                target.timeout,
                 !signed,
-                runtime.store_response_excerpt,
+                target.store_response_excerpt,
             )
             .await;
 
         match outcome {
-            Ok(http) => {
-                if record_webhook_result(
-                    repo,
-                    id,
-                    NewWebhookDelivery {
-                        webhook_id: id,
-                        delivery_id: &delivery_id,
-                        event: &event_name,
-                        attempt,
-                        status: "succeeded",
-                        http_status: Some(http.status_code),
-                        duration_ms: http.duration_ms,
-                        error_summary: "",
-                        response_excerpt: http.response_excerpt.as_deref(),
-                        next_retry_at: None,
-                    },
-                    None,
-                )
-                .await
-                .is_err()
-                {
-                    return WebhookRunOutcome::Retryable {
-                        error: "Webhook delivery bookkeeping failed".to_owned(),
-                        delay_secs: webhook_retry_delay_secs(attempt, None),
-                    };
-                }
-                WebhookRunOutcome::Succeeded
-            }
+            Ok(http) => WebhookRunOutcome::Succeeded {
+                record: PendingWebhookRecord {
+                    webhook_id: id,
+                    delivery_id,
+                    event: event_name,
+                    attempt,
+                    status: "succeeded",
+                    http_status: Some(http.status_code),
+                    duration_ms: http.duration_ms,
+                    error_summary: String::new(),
+                    response_excerpt: http.response_excerpt,
+                    next_retry_at: None,
+                    webhook_error: None,
+                },
+            },
             Err(failure) => {
                 let error_summary: String = failure.error.to_string().chars().take(500).collect();
                 let retryable = is_retryable_webhook_error(&failure.error);
-                let effective_max = max_attempts.min(runtime.max_attempts).max(1);
+                let effective_max = max_attempts.min(target.max_attempts).max(1);
                 let will_retry = retryable && attempt < u16::from(effective_max);
                 let delay_secs = webhook_retry_delay_secs(attempt, failure.retry_after_secs);
                 let next_retry_at =
                     will_retry.then(|| OffsetDateTime::now_utc() + TimeDuration::seconds(delay_secs));
                 let status = if will_retry { "retrying" } else { "failed" };
-                let _ = record_webhook_result(
-                    repo,
-                    id,
-                    NewWebhookDelivery {
-                        webhook_id: id,
-                        delivery_id: &delivery_id,
-                        event: &event_name,
-                        attempt,
-                        status,
-                        http_status: failure.status_code,
-                        duration_ms: failure.duration_ms,
-                        error_summary: &error_summary,
-                        response_excerpt: failure.response_excerpt.as_deref(),
-                        next_retry_at,
-                    },
-                    Some(&error_summary),
-                )
-                .await;
+                let record = PendingWebhookRecord {
+                    webhook_id: id,
+                    delivery_id,
+                    event: event_name,
+                    attempt,
+                    status,
+                    http_status: failure.status_code,
+                    duration_ms: failure.duration_ms,
+                    error_summary: error_summary.clone(),
+                    response_excerpt: failure.response_excerpt,
+                    next_retry_at,
+                    webhook_error: Some(error_summary.clone()),
+                };
                 if will_retry {
                     WebhookRunOutcome::Retryable {
                         error: error_summary,
                         delay_secs,
+                        record: Some(record),
                     }
                 } else {
-                    WebhookRunOutcome::Terminal { error: error_summary }
+                    WebhookRunOutcome::Terminal {
+                        error: error_summary,
+                        record: Some(record),
+                    }
                 }
             }
         }
     }
 }
 
-async fn record_webhook_result(
+async fn record_webhook_result_on(
+    tx: &mut crate::db::DbConn,
     repo: &Repository,
-    webhook_id: u32,
-    record: NewWebhookDelivery<'_>,
-    error: Option<&str>,
+    pending: &PendingWebhookRecord,
 ) -> sqlx::Result<()> {
     let table = repo.table("webhooks");
-    let mut tx = repo.pool.begin_write().await?;
     let exists: Option<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
         "SELECT id FROM {table} WHERE id=? FOR UPDATE"
     )))
-    .bind(webhook_id)
+    .bind(pending.webhook_id)
     .fetch_optional(&mut *tx)
     .await?;
     if exists.is_none() {
         return Ok(());
     }
-    if let Some(error) = error {
+    if let Some(error) = pending.webhook_error.as_deref() {
         crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET last_called_at=CURRENT_TIMESTAMP,last_errored_at=CURRENT_TIMESTAMP,last_error=? WHERE id=?"
         )))
         .bind(error)
-        .bind(webhook_id)
+        .bind(pending.webhook_id)
         .execute(&mut *tx)
         .await?;
     } else {
         crate::db::query(AssertSqlSafe(format!(
             "UPDATE {table} SET last_called_at=CURRENT_TIMESTAMP WHERE id=?"
         )))
-        .bind(webhook_id)
+        .bind(pending.webhook_id)
         .execute(&mut *tx)
         .await?;
     }
     WebhookRepo::new(repo)
-        .record_delivery_attempt_on(&mut tx, record)
+        .record_delivery_attempt_on(
+            tx,
+            NewWebhookDelivery {
+                webhook_id: pending.webhook_id,
+                delivery_id: &pending.delivery_id,
+                event: &pending.event,
+                attempt: pending.attempt,
+                status: pending.status,
+                http_status: pending.http_status,
+                duration_ms: pending.duration_ms,
+                error_summary: &pending.error_summary,
+                response_excerpt: pending.response_excerpt.as_deref(),
+                next_retry_at: pending.next_retry_at,
+            },
+        )
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 

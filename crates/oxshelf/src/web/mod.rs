@@ -664,7 +664,6 @@ struct WebRequest<'a> {
     session_id: Option<String>,
     session: Session,
     api_token_secret: Option<Value>,
-    webhook_signing_secret: Option<Value>,
     rotate: bool,
     actor: Option<UserContext>,
     ctx: RenderRequestContext,
@@ -1052,14 +1051,14 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
         if !h.contains_key(SHELL_POLICY_HEADER) {
             h.insert(SHELL_POLICY_HEADER, HeaderValue::from_static("legacy"));
         }
-        let (policy, allows_external_frames) = m4c_themes::content_security_policy(config, nonce);
-        if allows_external_frames {
-            h.remove("x-frame-options");
-        }
-        if !h.contains_key(header::CONTENT_SECURITY_POLICY)
-            && let Ok(value) = HeaderValue::from_str(&policy)
-        {
-            h.insert(header::CONTENT_SECURITY_POLICY, value);
+        if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+            let (policy, allows_external_frames) = m4c_themes::content_security_policy(config, nonce);
+            if allows_external_frames {
+                h.remove("x-frame-options");
+            }
+            if let Ok(value) = HeaderValue::from_str(&policy) {
+                h.insert(header::CONTENT_SECURITY_POLICY, value);
+            }
         }
     }
 }
@@ -1448,19 +1447,12 @@ async fn dynamic(
     } else {
         None
     };
-    let webhook_signing_secret = if method == Method::GET {
-        m3c::pull_webhook_secret(&mut session, path)
-    } else {
-        None
-    };
     let mut flash = if keep_flash {
         session.flash.clone()
     } else {
         std::mem::take(&mut session.flash)
     };
-    flash.retain(|key, _| {
-        !key.starts_with(api_tokens_web::SECRET_PREFIX) && !key.starts_with(m3c::WEBHOOK_SECRET_PREFIX)
-    });
+    flash.retain(|key, _| !key.starts_with(api_tokens_web::SECRET_PREFIX));
     let ctx = RenderRequestContext {
         csp_nonce: nonce,
         csrf_token: session.csrf.clone(),
@@ -1497,7 +1489,6 @@ async fn dynamic(
         session_id: old_id.map(str::to_owned),
         session,
         api_token_secret,
-        webhook_signing_secret,
         rotate: false,
         actor: None,
         ctx,

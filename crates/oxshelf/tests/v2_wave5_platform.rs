@@ -78,7 +78,6 @@ impl AppHarness {
             ("BCRYPT_ROUNDS", "4"),
             ("ALLOWED_SSR_HOSTS", allowed_ssr_hosts),
             ("OXSHELF_ALLOW_INTERNAL_SSR", "true"),
-            ("ALLOWED_STYLE_SOURCES", ""),
         ])?)
     }
 
@@ -100,10 +99,9 @@ impl AppHarness {
             .await?;
 
         let config = Self::make_config(app_url, allowed_ssr_hosts)?;
-        let root = Path::new(ROOT);
-        let sessions = FileSessions::new(tmp.path(), Duration::from_secs(3600));
-        let mut services = Services::load(&config, root).map_err(|e| e.to_string())?;
-        services.sessions = Box::new(FileSessions::new(tmp.path(), Duration::from_secs(3600)));
+        let root = tmp.path();
+        let sessions = FileSessions::new(root.join("storage/framework/sessions"), Duration::from_secs(3600));
+        let services = Services::load(&config, root).map_err(|e| e.to_string())?;
 
         let repo = Repository::new(pool.clone(), prefix.clone())
             .with_auth_options(&config)
@@ -417,6 +415,75 @@ async fn openapi_31_contract_and_legacy_docs_compatibility() -> Result {
     assert!(paths.get("/api/openapi.json").is_some());
     assert!(paths.get("/api/reference").is_some());
 
+    // Blocking #8 regression: dotted/wildcard validation rules must produce nested OpenAPI 3.1
+    // schemas (never literal `"role_permissions.*.view"` top-level keys) and recognize `int`.
+    let perm_schema = spec
+        .pointer("/paths/~1api~1content-permissions~1{contentType}~1{contentId}/put/requestBody/content/application~1json/schema")
+        .ok_or("missing content-permissions PUT schema")?;
+    let perm_props = perm_schema["properties"]
+        .as_object()
+        .ok_or("missing content-permissions properties")?;
+    assert!(
+        !perm_props.keys().any(|key| key.contains('.')),
+        "dotted validation paths must not appear as top-level properties: {perm_schema}"
+    );
+    assert_eq!(perm_props["owner_id"]["type"], "integer");
+    assert_eq!(perm_props["role_permissions"]["type"], "array");
+    assert_eq!(perm_props["role_permissions"]["items"]["type"], "object");
+    assert_eq!(
+        perm_props["role_permissions"]["items"]["properties"]["role_id"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        perm_props["role_permissions"]["items"]["properties"]["view"]["type"],
+        "boolean"
+    );
+    let item_req = perm_props["role_permissions"]["items"]["required"]
+        .as_array()
+        .ok_or("missing role_permissions item required list")?;
+    assert!(item_req.iter().any(|v| v.as_str() == Some("role_id")));
+    assert!(item_req.iter().any(|v| v.as_str() == Some("view")));
+    assert_eq!(
+        perm_props["fallback_permissions"]["type"],
+        json!(["object", "null"])
+    );
+    assert_eq!(
+        perm_props["fallback_permissions"]["properties"]["inheriting"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        spec.pointer("/paths/~1api~1roles/post/requestBody/content/application~1json/schema/properties/permissions/items/type"),
+        Some(&json!("string"))
+    );
+    assert_eq!(
+        spec.pointer("/paths/~1api~1users/post/requestBody/content/application~1json/schema/properties/roles/items/type"),
+        Some(&json!("integer"))
+    );
+
+    // Exercise live PUT /kb/api/content-permissions/book/{id} with the published nested schema.
+    let perm_put_resp = h
+        .request(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/kb/api/content-permissions/book/{}", book.entity.key.id))
+                .header(header::AUTHORIZATION, &token_header)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "owner_id": 1,
+                        "role_permissions": [
+                            {"role_id": 1, "view": true, "create": true, "update": true, "delete": true}
+                        ],
+                        "fallback_permissions": {
+                            "inheriting": true
+                        }
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(perm_put_resp.status(), StatusCode::OK);
+
     // GET /api/openapi.json with signed-in session cookie also works.
     let (cookie_spec_status, cookie_spec_body) = h.get("/kb/api/openapi.json").await?;
     assert_eq!(cookie_spec_status, StatusCode::OK);
@@ -643,7 +710,10 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         )
         .await?;
 
-    // 1. Generate secret via POST /kb/settings/webhooks/{id}/secret -> shown ONCE on GET, gone on reload.
+    // 1. Generate secret via POST /kb/settings/webhooks/{id}/secret ->
+    //    - NEVER written in plaintext to session files or reveal files on disk (Blocking #3);
+    //    - Atomic cross-process one-time reveal: racing two independent WebApp instances sharing
+    //      the same storage root reveals the secret to AT MOST ONE caller (exact count == 1).
     let (gen_status, _) = h
         .post_form(
             &format!("/kb/settings/webhooks/{webhook_id}/secret"),
@@ -652,18 +722,84 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         .await?;
     assert_eq!(gen_status, StatusCode::FOUND);
 
-    let (edit_status, edit_html) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
-    assert_eq!(edit_status, StatusCode::OK);
-    let doc = Document::from(edit_html.as_str());
-    let once_secret = doc
+    // Inspect session files on disk: must NEVER contain plaintext `oxwhsec_`.
+    let session_dir = h._tmp.path().join("storage").join("framework").join("sessions");
+    for entry in std::fs::read_dir(&session_dir)? {
+        let content = std::fs::read_to_string(entry?.path())?;
+        assert!(
+            !content.contains("oxwhsec_"),
+            "session file on disk must never contain plaintext webhook secret"
+        );
+    }
+    // Inspect encrypted reveal directory: file exists and is encrypted (no plaintext `oxwhsec_`).
+    let reveal_dir = h
+        ._tmp
+        .path()
+        .join("storage")
+        .join("framework")
+        .join("webhook-reveals");
+    let mut reveal_files = 0usize;
+    for entry in std::fs::read_dir(&reveal_dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            reveal_files += 1;
+            let content = std::fs::read_to_string(&path)?;
+            assert!(
+                !content.contains("oxwhsec_"),
+                "encrypted webhook reveal record must not contain plaintext secret"
+            );
+        }
+    }
+    assert_eq!(reveal_files, 1, "expected 1 encrypted reveal record on disk");
+
+    // Spin up a second independent WebApp sharing the same root & DB to simulate a second worker
+    // process (distinct in-process session locks), and race two concurrent GET requests!
+    let peer_config = AppHarness::make_config(&h.app_url, &h.allowed_ssr_hosts)?;
+    let peer_services = Services::load(&peer_config, h._tmp.path()).map_err(|e| e.to_string())?;
+    let peer_repo = Repository::new(pool.clone(), _prefix.clone())
+        .with_auth_options(&peer_config)
+        .with_domain_hook(SearchIndex);
+    let peer_app = Arc::new(WebApp::new(peer_config, peer_repo, peer_services, h._tmp.path())?);
+    let peer_router = peer_app.manual_queue_router();
+    let get_uri = format!("/kb/settings/webhooks/{webhook_id}");
+    let cookie_val = format!("{}={SESSION}", h.cookie_name);
+    let req_a = Request::builder()
+        .method(Method::GET)
+        .uri(&get_uri)
+        .header(header::COOKIE, &cookie_val)
+        .body(Body::empty())?;
+    let req_b = Request::builder()
+        .method(Method::GET)
+        .uri(&get_uri)
+        .header(header::COOKIE, &cookie_val)
+        .body(Body::empty())?;
+    let (resp_a, resp_b) = tokio::join!(h.router.clone().oneshot(req_a), peer_router.oneshot(req_b));
+    let resp_a = resp_a?;
+    let resp_b = resp_b?;
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let html_a = String::from_utf8(to_bytes(resp_a.into_body(), 4 * 1024 * 1024).await?.to_vec())?;
+    let html_b = String::from_utf8(to_bytes(resp_b.into_body(), 4 * 1024 * 1024).await?.to_vec())?;
+    let secret_a = Document::from(html_a.as_str())
         .select("[data-webhook-secret-once='true'] code")
         .text()
         .to_string();
-    assert!(
-        once_secret.starts_with("oxwhsec_"),
-        "expected one-time signing secret on first GET, got {once_secret:?}"
+    let secret_b = Document::from(html_b.as_str())
+        .select("[data-webhook-secret-once='true'] code")
+        .text()
+        .to_string();
+    let revealed: Vec<String> = [secret_a, secret_b]
+        .into_iter()
+        .filter(|s| s.starts_with("oxwhsec_"))
+        .collect();
+    assert_eq!(
+        revealed.len(),
+        1,
+        "concurrent cross-process GETs must reveal one-time signing secret to exactly ONE caller"
     );
-    // Second GET must NOT display the secret again!
+    let once_secret = revealed[0].clone();
+
+    // Third GET must NOT display the secret again!
     let (reload_status, reload_html) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
     assert_eq!(reload_status, StatusCode::OK);
     assert!(
@@ -949,6 +1085,18 @@ async fn scalar_reference_strict_csp_subpath_chromium() -> Result {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    assert!(
+        csp.contains("default-src 'none'"),
+        "expected default-src 'none' on /api/reference under default config: {csp}"
+    );
+    assert!(
+        csp.contains("connect-src 'self'"),
+        "expected connect-src 'self' on /api/reference under default config: {csp}"
+    );
+    assert!(
+        csp.contains("style-src 'self' 'nonce-"),
+        "expected nonce-based style-src on /api/reference under default config: {csp}"
+    );
     assert!(
         csp.contains("'strict-dynamic'"),
         "expected strict-dynamic CSP: {csp}"

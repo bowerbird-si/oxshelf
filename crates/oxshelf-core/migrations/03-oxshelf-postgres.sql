@@ -280,6 +280,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_watch_digest_events" (
     comment_id BIGINT,
     cadence VARCHAR(16) COLLATE "C" NOT NULL CHECK (cadence IN ('hourly','daily')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    claimed_at TIMESTAMPTZ,
     sent_at TIMESTAMPTZ,
     CONSTRAINT "__PREFIX__oxshelf_digest_user_fk" FOREIGN KEY (recipient_user_id)
         REFERENCES "__PREFIX__users" (id) ON DELETE CASCADE,

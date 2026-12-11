@@ -590,6 +590,180 @@ async fn run_signed_webhook_suite(pool: DbPool, prefix: TablePrefix) -> TestResu
         "delivery history must prune to newest 100 rows per webhook"
     );
 
+    // 10. Blocking #1 regression: empty non-NULL secret_ciphertext must fail closed (never send unsigned).
+    let before_empty_ct = receiver.requests().len();
+    let empty_ct_hook = webhooks
+        .save(
+            &admin,
+            None,
+            WebhookInput {
+                name: "Empty Ciphertext Hook",
+                endpoint: &receiver.url("/empty-ct"),
+                events: &["page_update"],
+                active: true,
+                timeout: 10,
+            },
+        )
+        .await?;
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {secrets_tbl} (webhook_id,secret_ciphertext,previous_secret_ciphertext,rotation_expires_at,store_response_excerpt,max_attempts,created_at,updated_at) VALUES (?,'',NULL,NULL,FALSE,5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+    )))
+    .bind(empty_ct_hook)
+    .execute(&pool)
+    .await?;
+    queue
+        .enqueue_webhook(empty_ct_hook, json!({"event": "page_update", "case": "empty_ct"}))
+        .await?;
+    assert_eq!(worker.drain(4).await?, 1);
+    assert_eq!(
+        receiver.requests().len(),
+        before_empty_ct,
+        "empty non-NULL secret_ciphertext must fail closed without sending an unsigned HTTP request"
+    );
+    let empty_ct_rows = webhooks.list_deliveries(&admin, empty_ct_hook, None, 5).await?;
+    assert_eq!(empty_ct_rows.len(), 1);
+    assert_eq!(empty_ct_rows[0].status, "failed");
+
+    // 11. Blocking #2 regression: recovered job whose delivery_id already succeeded skips duplicate POST.
+    let before_dedup = receiver.requests().len();
+    let pre_did = "01JPRESUCCEEDEDDELIVERY00001";
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {deliveries_tbl} (webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,created_at) VALUES (?,?,?,1,'succeeded',200,7,'',CURRENT_TIMESTAMP)"
+    )))
+    .bind(webhook_id)
+    .bind(pre_did)
+    .bind("page_update")
+    .execute(&pool)
+    .await?;
+    let payload_json = json!({
+        "kind": "webhook",
+        "id": webhook_id,
+        "body": {"event": "page_update", "dedup": true},
+        "delivery_id": pre_did,
+        "event": "page_update",
+        "max_attempts": 5
+    })
+    .to_string();
+    let now_ts = OffsetDateTime::now_utc().unix_timestamp();
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {jobs_tbl} (queue,payload,attempts,reserved_at,available_at,created_at) VALUES ('oxshelf',?,1,NULL,?,?)"
+    )))
+    .bind(&payload_json)
+    .bind(now_ts - 1)
+    .bind(now_ts - 1)
+    .execute(&pool)
+    .await?;
+    assert_eq!(worker.drain(4).await?, 1);
+    assert_eq!(
+        receiver.requests().len(),
+        before_dedup,
+        "recovered job with already-succeeded delivery_id must skip sending another POST"
+    );
+    let jobs_after_dedup: i64 =
+        oxshelf_core::db::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {jobs_tbl}")))
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        jobs_after_dedup, 0,
+        "skipped duplicate job must be acknowledged/deleted"
+    );
+
+    // 12. Blocking #4 regression: revoking SettingsManage invalidates stale UserContext on list_deliveries and signing_state.
+    let temp_admin_role = repo
+        .create_role(
+            &admin,
+            &RoleInput {
+                name: "Revocable Webhook Manager",
+                description: "Temporarily holds settings-manage",
+                external_auth_id: "",
+                mfa_enforced: false,
+                permissions: &[Permission::SettingsManage],
+            },
+        )
+        .await?;
+    let temp_admin_user = repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name: "Jane Van Placeholder",
+                email: "jane.revoked.wh@example.test",
+                password: Some("fixture-only-pass-12345"),
+                role_ids: &[temp_admin_role.id],
+            },
+        )
+        .await?;
+    let stale_manager = repo.user_context(temp_admin_user.id).await?;
+    assert!(
+        webhooks
+            .list_deliveries(&stale_manager, webhook_id, None, 5)
+            .await
+            .is_ok()
+    );
+    repo.update_role(
+        &admin,
+        temp_admin_role.id,
+        &RoleInput {
+            name: "Revocable Webhook Manager",
+            description: "SettingsManage revoked",
+            external_auth_id: "",
+            mfa_enforced: false,
+            permissions: &[],
+        },
+    )
+    .await?;
+    assert!(matches!(
+        webhooks
+            .list_deliveries(&stale_manager, webhook_id, None, 5)
+            .await,
+        Err(oxshelf_core::DomainError::Forbidden)
+    ));
+    assert!(matches!(
+        webhooks.signing_state(&stale_manager, webhook_id).await,
+        Err(oxshelf_core::DomainError::Forbidden)
+    ));
+
+    // 13. Blocking #6 regression: stalled body after 200 or 400 headers must preserve received HTTP status.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let stall_addr = stall_listener.local_addr()?;
+    let stall_task = tokio::spawn(async move {
+        for status_line in ["200 OK", "400 Bad Request"] {
+            let Ok((mut stream, _)) = stall_listener.accept().await else {
+                break;
+            };
+            let line = status_line.to_owned();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let partial = format!(
+                    "HTTP/1.1 {line}\r\nContent-Length: 4096\r\nContent-Type: text/plain\r\n\r\npartial-excerpt"
+                );
+                let _ = stream.write_all(partial.as_bytes()).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+        }
+    });
+    let stall_url = format!("http://127.0.0.1:{}/stall", stall_addr.port());
+    let ok_stall = validator
+        .post_json_webhook(&stall_url, br#"{"a":1}"#.to_vec(), &[], 1, false, true)
+        .await
+        .map_err(|e| e.error)?;
+    assert_eq!(ok_stall.status_code, 200);
+    assert_eq!(ok_stall.response_excerpt.as_deref(), Some("partial-excerpt"));
+    let Err(err_stall) = validator
+        .post_json_webhook(&stall_url, br#"{"a":2}"#.to_vec(), &[], 1, false, true)
+        .await
+    else {
+        return Err("HTTP 400 with stalled body must stay Status(400), not Ok".into());
+    };
+    assert_eq!(err_stall.status_code, Some(400));
+    assert!(matches!(
+        err_stall.error,
+        oxshelf_core::ssr::SsrError::Status(400)
+    ));
+    assert_eq!(err_stall.response_excerpt.as_deref(), Some("partial-excerpt"));
+    stall_task.abort();
+
     Ok(())
 }
 
@@ -821,12 +995,69 @@ async fn run_watch_digest_suite(pool: DbPool, prefix: TablePrefix) -> TestResult
     assert!(html.contains("Kept Digest Page"));
     assert!(!html.contains("Nested Child Under Revoked Parent"));
     assert!(!html.contains("Revoked Book Confidential Page"));
-    let _ = (kept_page, child_subpage, revoked_book_page);
+    let _ = (child_subpage, revoked_book_page);
 
     // Second flush is a no-op (already marked sent).
     let second = manager.flush_digests(DigestCadence::Hourly, &tr, &mail).await?;
     assert_eq!(second.emails_sent, 0);
     assert_eq!(second.items_sent, 0);
+
+    // Blocking #5 + Non-blocking #2 regression:
+    // (a) Simulate a process crash between claim and SMTP (expired `claimed_at`, `sent_at IS NULL`)
+    //     plus a duplicate row for the same `(kind, page_id)` -> flush recovers both rows,
+    //     sends ONE deduplicated email, and reports `items_sent == 1`.
+    let digest_tbl = prefix.quoted_table(pool.kind(), "oxshelf_watch_digest_events");
+    let expired_claim = OffsetDateTime::now_utc() - time::Duration::seconds(600);
+    for _ in 0..2 {
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {digest_tbl} (recipient_user_id,initiator_user_id,kind,page_id,comment_id,cadence,created_at,claimed_at,sent_at) VALUES (?,1,'page_update',?,NULL,'hourly',CURRENT_TIMESTAMP,?,NULL)"
+        )))
+        .bind(reader_id)
+        .bind(kept_page.entity.key.id)
+        .bind(expired_claim)
+        .execute(&pool)
+        .await?;
+    }
+    let recovered = manager.flush_digests(DigestCadence::Hourly, &tr, &mail).await?;
+    assert_eq!(recovered.emails_sent, 1, "expired claim lease must be recovered");
+    assert_eq!(
+        recovered.items_sent, 1,
+        "items_sent must reflect deduplicated updates shown in the email"
+    );
+    assert_eq!(recovered.delivery_failures, 0);
+    let sent_recovered = mail.take()?;
+    assert_eq!(sent_recovered.len(), 1);
+    assert!(sent_recovered[0].subject.contains("(1 update)"));
+
+    // (b) Message construction failure (malformed recipient address) must count delivery_failures
+    //     and leave kept rows unclaimed/unsent so fixing the address delivers them cleanly.
+    let users_tbl = prefix.quoted_table(pool.kind(), "users");
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {digest_tbl} (recipient_user_id,initiator_user_id,kind,page_id,comment_id,cadence,created_at,claimed_at,sent_at) VALUES (?,1,'page_update',?,NULL,'hourly',CURRENT_TIMESTAMP,NULL,NULL)"
+    )))
+    .bind(reader_id)
+    .bind(kept_page.entity.key.id)
+    .execute(&pool)
+    .await?;
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "UPDATE {users_tbl} SET email='not-a-valid-email' WHERE id=?"
+    )))
+    .bind(reader_id)
+    .execute(&pool)
+    .await?;
+    let broken_summary = manager.flush_digests(DigestCadence::Hourly, &tr, &mail).await?;
+    assert_eq!(broken_summary.emails_sent, 0);
+    assert_eq!(broken_summary.delivery_failures, 1);
+    // Repairing the recipient's email delivers the unstranded row cleanly!
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "UPDATE {users_tbl} SET email='jane.digest@example.test' WHERE id=?"
+    )))
+    .bind(reader_id)
+    .execute(&pool)
+    .await?;
+    let repaired = manager.flush_digests(DigestCadence::Hourly, &tr, &mail).await?;
+    assert_eq!(repaired.emails_sent, 1);
+    assert_eq!(repaired.items_sent, 1);
 
     Ok(())
 }
@@ -921,11 +1152,77 @@ async fn wave4_to_wave5_migrate_db_cutover_upgrades_cleanly() -> TestResult {
 
         let dst_pool = DbPool::connect(DbKind::Sqlite, dst_ns.url.as_str(), 4).await?;
         let dst_secrets = dst_prefix.quoted_table(DbKind::Sqlite, "oxshelf_webhook_secrets");
+        let dst_ledger = dst_prefix.quoted_table(DbKind::Sqlite, "oxshelf_migrations");
         let count: i64 =
             oxshelf_core::db::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {dst_secrets}")))
                 .fetch_one(&dst_pool)
                 .await?;
         assert_eq!(count, 0);
+
+        // Blocking #9 regression: VerifyOnly must match on clean target, fail when the Wave 5
+        // migration ledger entry is removed, and fail when unexpected rows exist in Wave 5 tables.
+        let clean_verify = cutover(
+            Some((src_ns.url.as_str(), &src_prefix)),
+            (dst_ns.url.as_str(), &dst_prefix),
+            Mode::VerifyOnly,
+            &parser,
+        )
+        .await?;
+        assert_eq!(clean_verify["matched"], true, "clean verify: {clean_verify}");
+
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {dst_ledger} WHERE migration='2026_12_11_000002_add_signed_webhooks_and_digests'"
+        )))
+        .execute(&dst_pool)
+        .await?;
+        let missing_ledger = cutover(
+            Some((src_ns.url.as_str(), &src_prefix)),
+            (dst_ns.url.as_str(), &dst_prefix),
+            Mode::VerifyOnly,
+            &parser,
+        )
+        .await?;
+        assert_eq!(
+            missing_ledger["matched"], false,
+            "VerifyOnly must fail when Wave 5 migration ledger entry is missing: {missing_ledger}"
+        );
+
+        // Restore ledger row, then seed an unexpected row in oxshelf_webhook_secrets.
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {dst_ledger} (migration) VALUES ('2026_12_11_000002_add_signed_webhooks_and_digests')"
+        )))
+        .execute(&dst_pool)
+        .await?;
+        let dst_webhooks = dst_prefix.quoted_table(DbKind::Sqlite, "webhooks");
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {dst_webhooks} (id,name,endpoint,active,timeout,last_error,created_at,updated_at) VALUES (99,'Extra','https://example.test',1,5,'',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )))
+        .execute(&dst_pool)
+        .await?;
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "INSERT INTO {dst_secrets} (webhook_id,secret_ciphertext,store_response_excerpt,max_attempts,created_at,updated_at) VALUES (99,NULL,0,5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )))
+        .execute(&dst_pool)
+        .await?;
+        let extra_wave5 = cutover(
+            Some((src_ns.url.as_str(), &src_prefix)),
+            (dst_ns.url.as_str(), &dst_prefix),
+            Mode::VerifyOnly,
+            &parser,
+        )
+        .await?;
+        assert_eq!(
+            extra_wave5["matched"], false,
+            "VerifyOnly must fail when unexpected Wave 5 rows exist: {extra_wave5}"
+        );
+        let mismatches = extra_wave5["mismatches"].as_array().ok_or("mismatches array")?;
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.as_str() == Some("oxshelf_webhook_secrets")),
+            "expected oxshelf_webhook_secrets mismatch: {extra_wave5}"
+        );
+
         close(&dst_pool).await;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })

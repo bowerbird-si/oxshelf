@@ -935,15 +935,24 @@ async fn verify(
             semantic.insert(name, json!({"matched": src == dst, "source": src, "target": dst}));
         }
     }
-    if matches!(source, Source::LegacyOxShelf | Source::Wave2 | Source::Wave3) {
+    if matches!(
+        source,
+        Source::LegacyOxShelf | Source::Wave2 | Source::Wave3 | Source::Wave4
+    ) {
         let (batches, _) = schema::additive_migrations();
         let applied = ledger(to, prefixes.to, "oxshelf_migrations").await?;
         if applied.len() != batches.len() || !batches.iter().all(|b| applied.iter().any(|a| a == b)) {
             mismatches.push("oxshelf_additive_upgrade");
         }
-        let missing = EMBEDDING_TABLES
+        let missing = WAVE5_TABLES
             .iter()
             .copied()
+            .chain(
+                EMBEDDING_TABLES
+                    .iter()
+                    .copied()
+                    .filter(|_| matches!(source, Source::LegacyOxShelf | Source::Wave2 | Source::Wave3)),
+            )
             .chain(
                 DOC_TABLES
                     .iter()

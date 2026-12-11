@@ -290,7 +290,29 @@ crate::db::row_projection!(SecretRow {
     max_attempts,
 });
 
-pub(crate) struct WebhookDeliveryRuntime {
+#[derive(Debug)]
+struct ActiveDeliveryRow {
+    endpoint: String,
+    timeout: u32,
+    secret_ciphertext: Option<String>,
+    previous_secret_ciphertext: Option<String>,
+    rotation_expires_at: Option<OffsetDateTime>,
+    store_response_excerpt: Option<bool>,
+    max_attempts: Option<u8>,
+}
+crate::db::row_projection!(ActiveDeliveryRow {
+    endpoint,
+    timeout,
+    secret_ciphertext,
+    previous_secret_ciphertext,
+    rotation_expires_at,
+    store_response_excerpt,
+    max_attempts,
+});
+
+pub(crate) struct WebhookDeliveryTarget {
+    pub(crate) endpoint: String,
+    pub(crate) timeout: u32,
     pub(crate) signing_secrets: Vec<Zeroizing<String>>,
     pub(crate) store_response_excerpt: bool,
     pub(crate) max_attempts: u8,
@@ -546,9 +568,13 @@ impl<'a> WebhookRepo<'a> {
         webhook_id: u32,
     ) -> DomainResult<WebhookSigningState> {
         actor.require(Permission::SettingsManage)?;
-        let mut db = self.0.pool.acquire().await?;
-        self.get_on(&mut db, webhook_id, false).await?;
-        self.signing_state_on(&mut db, webhook_id).await
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        self.get_on(&mut tx, webhook_id, false).await?;
+        let state = self.signing_state_on(&mut tx, webhook_id).await?;
+        tx.commit().await?;
+        Ok(state)
     }
 
     async fn signing_state_on(&self, db: &mut DbConn, webhook_id: u32) -> DomainResult<WebhookSigningState> {
@@ -556,11 +582,8 @@ impl<'a> WebhookRepo<'a> {
         let now = OffsetDateTime::now_utc();
         Ok(match row {
             Some(row) => {
-                let has_secret = row.secret_ciphertext.as_deref().is_some_and(|ct| !ct.is_empty());
-                let has_previous_secret = row
-                    .previous_secret_ciphertext
-                    .as_deref()
-                    .is_some_and(|ct| !ct.is_empty());
+                let has_secret = row.secret_ciphertext.is_some();
+                let has_previous_secret = row.previous_secret_ciphertext.is_some();
                 let rotation_active =
                     has_previous_secret && row.rotation_expires_at.is_some_and(|expires| expires > now);
                 WebhookSigningState {
@@ -681,7 +704,14 @@ impl<'a> WebhookRepo<'a> {
         let existing = self.secret_row_on(&mut tx, webhook_id).await?;
         match existing {
             Some(row) => {
-                let previous = row.secret_ciphertext.filter(|ct| !ct.is_empty());
+                let previous = match row.secret_ciphertext {
+                    Some(ct) if ct.is_empty() => {
+                        return Err(DomainError::Invalid(
+                            "Existing webhook signing secret is corrupted",
+                        ));
+                    }
+                    other => other,
+                };
                 let rotation_expires = previous.as_ref().map(|_| expires_at);
                 crate::db::query(AssertSqlSafe(format!(
                     "UPDATE {secrets} SET secret_ciphertext=?,previous_secret_ciphertext=?,rotation_expires_at=?,updated_at=CURRENT_TIMESTAMP WHERE webhook_id=?"
@@ -840,32 +870,36 @@ impl<'a> WebhookRepo<'a> {
         limit: u32,
     ) -> DomainResult<Vec<WebhookDelivery>> {
         actor.require(Permission::SettingsManage)?;
-        let mut db = self.0.pool.acquire().await?;
-        self.get_on(&mut db, webhook_id, false).await?;
         let deliveries = self.0.table("oxshelf_webhook_deliveries");
         let capped = limit.clamp(1, MAX_DELIVERIES_PER_WEBHOOK);
         let desc = self.0.kind().desc();
         let filter = status_filter
             .map(str::trim)
             .filter(|status| matches!(*status, "succeeded" | "retrying" | "failed"));
-        if let Some(status) = filter {
-            Ok(crate::db::query_as(AssertSqlSafe(format!(
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        self.get_on(&mut tx, webhook_id, false).await?;
+        let rows = if let Some(status) = filter {
+            crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT id,webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at FROM {deliveries} WHERE webhook_id=? AND status=? ORDER BY created_at{desc},id DESC LIMIT ?"
             )))
             .bind(webhook_id)
             .bind(status)
             .bind(capped)
-            .fetch_all(&mut db)
-            .await?)
+            .fetch_all(&mut *tx)
+            .await?
         } else {
-            Ok(crate::db::query_as(AssertSqlSafe(format!(
+            crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT id,webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at FROM {deliveries} WHERE webhook_id=? ORDER BY created_at{desc},id DESC LIMIT ?"
             )))
             .bind(webhook_id)
             .bind(capped)
-            .fetch_all(&mut db)
-            .await?)
-        }
+            .fetch_all(&mut *tx)
+            .await?
+        };
+        tx.commit().await?;
+        Ok(rows)
     }
 
     /// Deletes all recorded delivery attempts for `webhook_id`.
@@ -904,40 +938,76 @@ impl<'a> WebhookRepo<'a> {
             }))
     }
 
-    pub(crate) async fn load_delivery_runtime(
+    pub(crate) async fn has_succeeded_delivery(
+        &self,
+        webhook_id: u32,
+        delivery_id: &str,
+    ) -> sqlx::Result<bool> {
+        let deliveries = self.0.table("oxshelf_webhook_deliveries");
+        let found: Option<i64> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT 1 FROM {deliveries} WHERE webhook_id=? AND delivery_id=? AND status='succeeded' LIMIT 1"
+        )))
+        .bind(webhook_id)
+        .bind(delivery_id)
+        .fetch_optional(&self.0.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Reads the active webhook endpoint and its signing configuration in a single database query
+    /// snapshot, skipping deleted/inactive hooks and failing closed on any non-NULL malformed or
+    /// empty ciphertext or missing `APP_KEY`.
+    pub(crate) async fn load_active_delivery_target(
         &self,
         webhook_id: u32,
         app_key: Option<&AppKey>,
-    ) -> DomainResult<WebhookDeliveryRuntime> {
-        let mut db = self.0.pool.acquire().await?;
-        let Some(row) = self.secret_row_on(&mut db, webhook_id).await? else {
-            return Ok(WebhookDeliveryRuntime {
-                signing_secrets: Vec::new(),
-                store_response_excerpt: false,
-                max_attempts: DEFAULT_WEBHOOK_MAX_ATTEMPTS,
-            });
+    ) -> DomainResult<Option<WebhookDeliveryTarget>> {
+        let webhooks = self.0.table("webhooks");
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let row: Option<ActiveDeliveryRow> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT w.endpoint,w.timeout,s.secret_ciphertext,s.previous_secret_ciphertext,s.rotation_expires_at,s.store_response_excerpt,s.max_attempts FROM {webhooks} w LEFT JOIN {secrets} s ON s.webhook_id=w.id WHERE w.id=? AND w.active=TRUE"
+        )))
+        .bind(webhook_id)
+        .fetch_optional(&self.0.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
         };
         let mut signing_secrets = Vec::new();
-        if let Some(primary_ct) = row.secret_ciphertext.as_deref().filter(|ct| !ct.is_empty()) {
-            let key = app_key.ok_or(DomainError::Invalid(
-                "APP_KEY is required to sign webhook deliveries",
-            ))?;
-            signing_secrets.push(decrypt_webhook_secret(key, webhook_id, primary_ct)?);
-            let now = OffsetDateTime::now_utc();
-            if let Some(prev_ct) = row
-                .previous_secret_ciphertext
-                .as_deref()
-                .filter(|ct| !ct.is_empty())
-                && row.rotation_expires_at.is_some_and(|expires| expires > now)
-            {
-                signing_secrets.push(decrypt_webhook_secret(key, webhook_id, prev_ct)?);
+        match (
+            row.secret_ciphertext.as_deref(),
+            row.previous_secret_ciphertext.as_deref(),
+        ) {
+            (Some(primary_ct), prev_ct_opt) => {
+                let key = app_key.ok_or(DomainError::Invalid(
+                    "APP_KEY is required to sign webhook deliveries",
+                ))?;
+                signing_secrets.push(decrypt_webhook_secret(key, webhook_id, primary_ct)?);
+                if let Some(prev_ct) = prev_ct_opt {
+                    if prev_ct.is_empty() {
+                        return Err(DomainError::Invalid("Webhook signing secret decryption failed"));
+                    }
+                    let now = OffsetDateTime::now_utc();
+                    if row.rotation_expires_at.is_some_and(|expires| expires > now) {
+                        signing_secrets.push(decrypt_webhook_secret(key, webhook_id, prev_ct)?);
+                    }
+                }
             }
+            (None, Some(_)) => {
+                return Err(DomainError::Invalid("Webhook signing configuration is invalid"));
+            }
+            (None, None) => {}
         }
-        Ok(WebhookDeliveryRuntime {
+        Ok(Some(WebhookDeliveryTarget {
+            endpoint: row.endpoint,
+            timeout: row.timeout,
             signing_secrets,
-            store_response_excerpt: row.store_response_excerpt,
-            max_attempts: row.max_attempts.clamp(1, MAX_WEBHOOK_ATTEMPTS_CAP),
-        })
+            store_response_excerpt: row.store_response_excerpt.unwrap_or(false),
+            max_attempts: row
+                .max_attempts
+                .unwrap_or(DEFAULT_WEBHOOK_MAX_ATTEMPTS)
+                .clamp(1, MAX_WEBHOOK_ATTEMPTS_CAP),
+        }))
     }
 
     /// Inserts a delivery log entry with crash-after-send deduplication on `(webhook_id, delivery_id, attempt)`

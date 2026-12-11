@@ -1,11 +1,12 @@
 use super::{Failure, Result, WebRequest, admin, forbidden, json, method_not_allowed, missing, wiki};
 use axum::{http::Method, response::Response};
 use oxshelf_core::{
+    access::mfa::AppKeyEncrypter,
     activity::{
         ActivityDispatcher, ActivityEvent, ActivityFuture, ActivityListener, ActivityType, AuditFilters,
         DispatchFuture,
     },
-    config::OxShelfConfig,
+    config::{AppKey, OxShelfConfig},
     models::{Entity, EntityKey, EntityType},
     notifications::{self, DigestCadence, NotificationManager},
     permissions::{Permission, PermissionApplicator},
@@ -18,7 +19,17 @@ use oxshelf_core::{
 };
 use oxshelf_lang::{Catalogs, Translator};
 use oxshelf_mail::MailConfig;
+use rand::RngExt as _;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write as _,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+use time::OffsetDateTime;
 
 #[derive(Clone)]
 pub(super) struct ActivityQueue {
@@ -65,16 +76,143 @@ impl ActivityQueue {
     }
 }
 
-pub(super) const WEBHOOK_SECRET_PREFIX: &str = "webhook-signing-secret:";
+const WEBHOOK_REVEAL_HKDF_INFO: &[u8] = b"oxshelf-webhook-reveal-v1";
+const WEBHOOK_REVEAL_TTL_SECS: i64 = 300;
+const WEBHOOK_REVEAL_STALE_SECS: u64 = 600;
 
-// Move the one-time webhook signing secret out of the flash map before rendering any template.
-pub(super) fn pull_webhook_secret(session: &mut super::Session, request_path: &str) -> Option<Value> {
-    let parts: Vec<_> = request_path.trim_matches('/').split('/').collect();
-    let ["settings", "webhooks", id] = parts.as_slice() else {
-        return None;
+#[derive(Serialize, Deserialize)]
+struct WebhookRevealPayload {
+    secret: String,
+    expires_at: i64,
+}
+
+fn webhook_reveal_dir(root: &Path) -> PathBuf {
+    root.join("storage").join("framework").join("webhook-reveals")
+}
+
+fn webhook_reveal_key(session_id: &str, webhook_id: u32) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oxshelf-webhook-reveal-path-v1:");
+    hasher.update(session_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(webhook_id.to_string().as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn webhook_reveal_aad(session_id: &str, user_id: u32, webhook_id: u32) -> String {
+    format!("reveal:{session_id}:{user_id}:{webhook_id}")
+}
+
+fn random_hex_suffix() -> String {
+    let bytes: [u8; 16] = rand::rng().random();
+    hex::encode(bytes)
+}
+
+fn prune_stale_webhook_reveals(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
-    let id: u32 = id.parse().ok()?;
-    session.flash.remove(&format!("{WEBHOOK_SECRET_PREFIX}{id}"))
+    let cutoff = Duration::from_secs(WEBHOOK_REVEAL_STALE_SECS);
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age > cutoff)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn store_webhook_secret_reveal(
+    root: &Path,
+    app_key: &AppKey,
+    session_id: &str,
+    user_id: u32,
+    webhook_id: u32,
+    secret: &str,
+) -> Result<()> {
+    let dir = webhook_reveal_dir(root);
+    fs::create_dir_all(&dir).map_err(|_| Failure::Internal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    prune_stale_webhook_reveals(&dir);
+
+    let payload = WebhookRevealPayload {
+        secret: secret.to_owned(),
+        expires_at: OffsetDateTime::now_utc().unix_timestamp() + WEBHOOK_REVEAL_TTL_SECS,
+    };
+    let plaintext = serde_json::to_vec(&payload).map_err(|_| Failure::Internal)?;
+    let aad = webhook_reveal_aad(session_id, user_id, webhook_id);
+    let ciphertext = AppKeyEncrypter::new(app_key)
+        .encrypt_aead(WEBHOOK_REVEAL_HKDF_INFO, aad.as_bytes(), &plaintext)
+        .map_err(|_| Failure::Internal)?;
+
+    let key = webhook_reveal_key(session_id, webhook_id);
+    let tmp_path = dir.join(format!("{key}.{}.tmp", random_hex_suffix()));
+    let final_path = dir.join(format!("{key}.enc"));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(ciphertext.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Failure::Internal);
+    }
+    Ok(())
+}
+
+fn take_webhook_secret_reveal(
+    root: &Path,
+    app_key: &AppKey,
+    session_id: &str,
+    user_id: u32,
+    webhook_id: u32,
+) -> Option<String> {
+    let dir = webhook_reveal_dir(root);
+    let key = webhook_reveal_key(session_id, webhook_id);
+    let final_path = dir.join(format!("{key}.enc"));
+    let claim_path = dir.join(format!("{key}.{}.claim", random_hex_suffix()));
+    // Atomic rename guarantees cross-process single-winner consumption: concurrent readers
+    // race on the same directory entry and at most one succeeds.
+    fs::rename(&final_path, &claim_path).ok()?;
+    let ciphertext = fs::read_to_string(&claim_path).ok();
+    let _ = fs::remove_file(&claim_path);
+    let ciphertext = ciphertext?;
+    let aad = webhook_reveal_aad(session_id, user_id, webhook_id);
+    let plaintext = AppKeyEncrypter::new(app_key)
+        .decrypt_aead(WEBHOOK_REVEAL_HKDF_INFO, aad.as_bytes(), ciphertext.trim(), 4096)
+        .ok()?;
+    let payload: WebhookRevealPayload = serde_json::from_slice(&plaintext).ok()?;
+    if payload.expires_at < OffsetDateTime::now_utc().unix_timestamp() || payload.secret.is_empty() {
+        return None;
+    }
+    Some(payload.secret)
+}
+
+fn delete_webhook_secret_reveal(root: &Path, session_id: &str, webhook_id: u32) {
+    let path = webhook_reveal_dir(root).join(format!("{}.enc", webhook_reveal_key(session_id, webhook_id)));
+    let _ = fs::remove_file(path);
 }
 
 pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
@@ -338,9 +476,9 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
                 }
                 if req.method == Method::DELETE {
                     repo.delete(actor, id).await?;
-                    req.session
-                        .flash
-                        .remove(&format!("{WEBHOOK_SECRET_PREFIX}{id}"));
+                    if let Some(session_id) = req.session_id.as_deref() {
+                        delete_webhook_secret_reveal(&req.app.root, session_id, id);
+                    }
                     return Ok(req.redirect(path));
                 }
                 return Err(method_not_allowed());
@@ -354,11 +492,18 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
                 );
             }
             let signing = repo.signing_state(actor, id).await?;
-            let app_key_configured = req.app.config.app_key().is_some();
+            let app_key = req.app.config.app_key();
+            let generated_secret = if req.method == Method::GET
+                && let (Some(key), Some(session_id)) = (app_key, req.session_id.as_deref())
+            {
+                take_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id)
+            } else {
+                None
+            };
             let data = json!({
                 "webhook": webhook_json,
-                "signing": signing_view(&signing, app_key_configured),
-                "generated_secret": req.webhook_signing_secret.clone(),
+                "signing": signing_view(&signing, app_key.is_some()),
+                "generated_secret": generated_secret,
                 "activity_types": types,
                 "page_title": "Edit Webhook",
             });
@@ -378,10 +523,9 @@ async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Resp
             let key = req.app.config.app_key().ok_or(Failure::Invalid(
                 "APP_KEY must be configured to enable webhook signing",
             ))?;
+            let session_id = req.session_id.as_deref().ok_or(Failure::Internal)?;
             let secret = repo.generate_secret(&actor, id, key).await?;
-            req.session
-                .flash
-                .insert(format!("{WEBHOOK_SECRET_PREFIX}{id}"), json!(secret.as_str()));
+            store_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id, secret.as_str())?;
             req.flash(
                 "success",
                 "Webhook signing secret generated. Copy it now — it will not be shown again.",
@@ -391,6 +535,7 @@ async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Resp
             let key = req.app.config.app_key().ok_or(Failure::Invalid(
                 "APP_KEY must be configured to rotate webhook signing",
             ))?;
+            let session_id = req.session_id.as_deref().ok_or(Failure::Internal)?;
             let overlap_hours = match req.form.get("overlap_hours").map(str::trim) {
                 Some("") | None => DEFAULT_ROTATION_OVERLAP_HOURS,
                 Some(raw) => raw.parse::<u32>().map_err(|_| {
@@ -398,9 +543,7 @@ async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Resp
                 })?,
             };
             let secret = repo.rotate_secret(&actor, id, key, overlap_hours).await?;
-            req.session
-                .flash
-                .insert(format!("{WEBHOOK_SECRET_PREFIX}{id}"), json!(secret.as_str()));
+            store_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id, secret.as_str())?;
             req.flash(
                 "success",
                 "Webhook signing secret rotated. Both secrets will sign deliveries during the overlap window.",
@@ -415,7 +558,9 @@ async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Resp
         }
         "revoke" => {
             repo.revoke_secret(&actor, id).await?;
-            req.session.flash.remove(&format!("{WEBHOOK_SECRET_PREFIX}{id}"));
+            if let Some(session_id) = req.session_id.as_deref() {
+                delete_webhook_secret_reveal(&req.app.root, session_id, id);
+            }
             req.flash(
                 "success",
                 "Webhook signing secret revoked. Deliveries are now unsigned.",

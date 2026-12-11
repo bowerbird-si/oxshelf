@@ -461,6 +461,7 @@ const WEBHOOK_SIGNING_DIGESTS_DDL: &[&str] = &[
         comment_id INT UNSIGNED NULL,
         cadence VARCHAR(16) NOT NULL CHECK (cadence IN ('hourly','daily')),
         created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        claimed_at TIMESTAMP(6) NULL,
         sent_at TIMESTAMP(6) NULL,
         KEY `__P__oxshelf_digest_pending_idx` (recipient_user_id, cadence, sent_at, id),
         KEY `__P__oxshelf_digest_sent_idx` (sent_at, created_at),

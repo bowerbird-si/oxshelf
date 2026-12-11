@@ -58,14 +58,24 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         .and_then(Value::as_str)
         .unwrap_or("OxShelf");
     if path == ["api", "reference"] {
-        return req.render(
+        let mut response = req.render(
             "api-docs.reference",
             json!({
                 "page_title": "API Reference",
                 "app_name": app_name,
                 "base_url": req.ctx.base_url,
             }),
+        )?;
+        let nonce = &req.ctx.csp_nonce;
+        let policy = format!(
+            "default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'self' 'nonce-{nonce}'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
         );
+        if let Ok(value) = HeaderValue::from_str(&policy) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+        return Ok(response);
     }
     let config = &req.app.config;
     let catalog = docs(config);

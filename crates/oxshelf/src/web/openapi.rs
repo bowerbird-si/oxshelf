@@ -427,19 +427,56 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
     let mut required = Vec::new();
     let mut has_binary = false;
 
-    for (name, raw_rules) in params {
+    // Process top-level fields first so nested wildcard/object rules refine any declared container.
+    let mut entries: Vec<(&String, &Value)> = params.iter().collect();
+    entries.sort_by_key(|(name, _)| (name.matches('.').count(), name.as_str()));
+
+    for (name, raw_rules) in entries {
         let rules: Vec<String> = raw_rules
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect();
-        let (schema, is_required, is_binary) = schema_from_rules(&rules);
-        if is_required {
-            required.push(Value::String(name.clone()));
-        }
+        let (field_schema, is_required, is_binary) = schema_from_rules(&rules);
         has_binary |= is_binary;
-        properties.insert(name.clone(), schema);
+
+        let segments: Vec<&str> = name.split('.').collect();
+        match segments.as_slice() {
+            [field] => {
+                if is_required {
+                    push_unique_required(&mut required, field);
+                }
+                properties.insert((*field).to_owned(), field_schema);
+            }
+            [parent, "*"] => {
+                let container = ensure_array_container(&mut properties, parent);
+                container.insert("items".into(), field_schema);
+            }
+            [parent, "*", child] => {
+                let container = ensure_array_container(&mut properties, parent);
+                let items = ensure_object_subschema(container, "items");
+                insert_object_property(items, child, field_schema, is_required);
+            }
+            [parent, child] => {
+                let container = ensure_object_container(&mut properties, parent);
+                let required_with_parent = rules.iter().any(|rule| {
+                    rule.to_ascii_lowercase() == format!("required_with:{}", parent.to_ascii_lowercase())
+                });
+                insert_object_property(
+                    container,
+                    child,
+                    field_schema,
+                    is_required || required_with_parent,
+                );
+            }
+            _ => {
+                if is_required {
+                    push_unique_required(&mut required, name);
+                }
+                properties.insert(name.clone(), field_schema);
+            }
+        }
     }
 
     let mut schema = json!({
@@ -481,17 +518,123 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
     }))
 }
 
+fn push_unique_required(required: &mut Vec<Value>, field: &str) {
+    if !required.iter().any(|item| item.as_str() == Some(field)) {
+        required.push(Value::String(field.to_owned()));
+    }
+}
+
+fn schema_is_nullable(map: &Map<String, Value>) -> bool {
+    map.get("type")
+        .and_then(Value::as_array)
+        .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("null")))
+}
+
+fn set_schema_type(map: &mut Map<String, Value>, ty: &str, nullable: bool) {
+    if nullable {
+        map.insert("type".into(), json!([ty, "null"]));
+    } else {
+        map.insert("type".into(), json!(ty));
+    }
+}
+
+fn ensure_array_container<'a>(
+    properties: &'a mut Map<String, Value>,
+    parent: &str,
+) -> &'a mut Map<String, Value> {
+    let entry = properties
+        .entry(parent.to_owned())
+        .or_insert_with(|| json!({ "type": "array" }));
+    if !entry.is_object() {
+        *entry = json!({ "type": "array" });
+    }
+    let Value::Object(map) = entry else {
+        unreachable!("object inserted above");
+    };
+    let nullable = schema_is_nullable(map);
+    set_schema_type(map, "array", nullable);
+    map
+}
+
+fn ensure_object_container<'a>(
+    properties: &'a mut Map<String, Value>,
+    parent: &str,
+) -> &'a mut Map<String, Value> {
+    let entry = properties
+        .entry(parent.to_owned())
+        .or_insert_with(|| json!({ "type": "object", "properties": {} }));
+    if !entry.is_object() {
+        *entry = json!({ "type": "object", "properties": {} });
+    }
+    let Value::Object(map) = entry else {
+        unreachable!("object inserted above");
+    };
+    let nullable = schema_is_nullable(map);
+    set_schema_type(map, "object", nullable);
+    map.remove("items");
+    map.entry("properties".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    map
+}
+
+fn ensure_object_subschema<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let entry = parent
+        .entry(key.to_owned())
+        .or_insert_with(|| json!({ "type": "object", "properties": {} }));
+    if !entry.is_object() {
+        *entry = json!({ "type": "object", "properties": {} });
+    }
+    let Value::Object(map) = entry else {
+        unreachable!("object inserted above");
+    };
+    map.insert("type".into(), json!("object"));
+    map.entry("properties".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    map
+}
+
+fn insert_object_property(
+    object_schema: &mut Map<String, Value>,
+    field: &str,
+    field_schema: Value,
+    is_required: bool,
+) {
+    let props = object_schema
+        .entry("properties".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !props.is_object() {
+        *props = Value::Object(Map::new());
+    }
+    if let Value::Object(map) = props {
+        map.insert(field.to_owned(), field_schema);
+    }
+    if is_required {
+        let req = object_schema
+            .entry("required".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !req.is_array() {
+            *req = Value::Array(Vec::new());
+        }
+        if let Value::Array(arr) = req {
+            push_unique_required(arr, field);
+        }
+    }
+}
+
 fn schema_from_rules(rules: &[String]) -> (Value, bool, bool) {
     let mut schema = Map::new();
     let mut is_required = false;
     let mut is_binary = false;
+    let mut is_nullable = false;
     let mut ty = "string";
 
     for rule in rules {
         let lower = rule.to_ascii_lowercase();
         if lower == "required" {
             is_required = true;
-        } else if lower == "integer" {
+        } else if lower == "nullable" {
+            is_nullable = true;
+        } else if lower == "integer" || lower == "int" {
             ty = "integer";
         } else if lower == "boolean" {
             ty = "boolean";
@@ -520,7 +663,7 @@ fn schema_from_rules(rules: &[String]) -> (Value, bool, bool) {
         }
     }
 
-    schema.insert("type".into(), json!(ty));
+    set_schema_type(&mut schema, ty, is_nullable);
     if ty == "array" {
         schema.insert("items".into(), json!({}));
     }

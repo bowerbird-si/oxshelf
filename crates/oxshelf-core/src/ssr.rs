@@ -359,8 +359,9 @@ impl SsrUrlValidator {
             parsed_headers.push((header_name, header_value));
         }
 
-        let exchange =
-            tokio::time::timeout(Duration::from_secs(u64::from(seconds.clamp(1, 600))), async {
+        let total_timeout = Duration::from_secs(u64::from(seconds.clamp(1, 600)));
+        let head_exchange =
+            tokio::time::timeout(total_timeout, async {
                 let mut location = endpoint.to_owned();
                 let mut method = Method::POST;
                 let mut initial_origin = None;
@@ -393,7 +394,7 @@ impl SsrUrlValidator {
                             .header(header::CONTENT_TYPE, "application/json")
                             .body(json.clone());
                     }
-                    let mut response = request
+                    let response = request
                         .send()
                         .await
                         .map_err(|_| WebhookTransportError::from_error(SsrError::Request, started))?;
@@ -403,12 +404,7 @@ impl SsrUrlValidator {
                             if !allow_cross_origin_redirects {
                                 return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
                             }
-                            return Ok(WebhookHttpOutcome {
-                                status_code: status.as_u16(),
-                                retry_after_secs: None,
-                                response_excerpt: None,
-                                duration_ms: elapsed_ms(started),
-                            });
+                            return Ok((status, None, None));
                         };
                         if hop == 5 {
                             return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
@@ -444,49 +440,62 @@ impl SsrUrlValidator {
                         .get(header::RETRY_AFTER)
                         .and_then(|value| value.to_str().ok())
                         .and_then(parse_retry_after);
-                    let response_excerpt = if capture_excerpt {
-                        let mut raw = Vec::new();
-                        while raw.len() < MAX_EXCERPT_RAW_BYTES {
-                            match response.chunk().await {
-                                Ok(Some(chunk)) => {
-                                    let remaining = MAX_EXCERPT_RAW_BYTES - raw.len();
-                                    raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                                }
-                                Ok(None) => break,
-                                Err(_) => break,
-                            }
-                        }
-                        let sanitized = sanitize_response_excerpt(&raw, MAX_EXCERPT_CHARS);
-                        (!sanitized.is_empty()).then_some(sanitized)
-                    } else {
-                        None
-                    };
-                    let duration_ms = elapsed_ms(started);
-                    if status.as_u16() >= 400 {
-                        return Err(WebhookTransportError {
-                            error: SsrError::Status(status.as_u16()),
-                            status_code: Some(status.as_u16()),
-                            retry_after_secs,
-                            response_excerpt,
-                            duration_ms,
-                        });
-                    }
-                    // Dropping the response keeps discard bounded, even for an infinite stream.
-                    return Ok(WebhookHttpOutcome {
-                        status_code: status.as_u16(),
-                        retry_after_secs,
-                        response_excerpt,
-                        duration_ms,
-                    });
+                    return Ok((status, retry_after_secs, Some(response)));
                 }
                 Err(WebhookTransportError::from_error(SsrError::Redirect, started))
             })
             .await;
 
-        match exchange {
-            Ok(result) => result,
-            Err(_) => Err(WebhookTransportError::from_error(SsrError::Timeout, started)),
+        let (status, retry_after_secs, mut response) = match head_exchange {
+            Ok(Ok(received)) => received,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(WebhookTransportError::from_error(SsrError::Timeout, started)),
+        };
+
+        // Once response headers have arrived, preserve the known HTTP status and treat optional
+        // excerpt capture strictly as best effort so a stalled response body cannot turn a `200`
+        // or terminal `4xx` into a retryable timeout.
+        let response_excerpt = if capture_excerpt && let Some(resp) = response.as_mut() {
+            let remaining_budget = total_timeout.saturating_sub(started.elapsed());
+            let excerpt_budget = remaining_budget
+                .min(Duration::from_secs(2))
+                .max(Duration::from_millis(250));
+            let mut raw = Vec::new();
+            let _ = tokio::time::timeout(excerpt_budget, async {
+                while raw.len() < MAX_EXCERPT_RAW_BYTES {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let remaining = MAX_EXCERPT_RAW_BYTES - raw.len();
+                            raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            })
+            .await;
+            let sanitized = sanitize_response_excerpt(&raw, MAX_EXCERPT_CHARS);
+            (!sanitized.is_empty()).then_some(sanitized)
+        } else {
+            None
+        };
+        drop(response);
+
+        let duration_ms = elapsed_ms(started);
+        if status.as_u16() >= 400 {
+            return Err(WebhookTransportError {
+                error: SsrError::Status(status.as_u16()),
+                status_code: Some(status.as_u16()),
+                retry_after_secs,
+                response_excerpt,
+                duration_ms,
+            });
         }
+        Ok(WebhookHttpOutcome {
+            status_code: status.as_u16(),
+            retry_after_secs,
+            response_excerpt,
+            duration_ms,
+        })
     }
 
     /// Posts JSON without proxies or redirects, DNS-pinning the resolved sockets and bounding the
