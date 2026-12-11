@@ -296,6 +296,33 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub draft_has_conversion_loss: bool,
+    /// Published page's Markdown body from the same snapshot, used to distinguish
+    /// unchanged Markdown publishes from source edits that discard canonical data.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let published: &str = &state.published_markdown;
+    /// # }
+    /// ```
+    pub published_markdown: String,
+    /// Whether the canonical block document or active block draft holds drawing
+    /// scene data that Markdown cannot represent.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let has_scene: bool = state.markdown_has_scene_loss;
+    /// # }
+    /// ```
+    pub markdown_has_scene_loss: bool,
+    /// Whether the active private block draft itself holds drawing scene data
+    /// that would be discarded by switching to and publishing Markdown.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let draft_scene: bool = state.draft_has_block_only_scene;
+    /// # }
+    /// ```
+    pub draft_has_block_only_scene: bool,
 }
 
 /// Successful private autosave.
@@ -736,31 +763,59 @@ impl Repository {
         Ok(next)
     }
 
+    pub(super) async fn preflight_base_conversion_warnings(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+    ) -> DomainResult<Option<(String, String, Option<String>)>> {
+        let mut db = self.pool.begin_snapshot().await?;
+        let (_, snap_page) = self.block_editor_on(&mut db, actor, page_id).await?;
+        let canonical = self.canonical_row_on(&mut db, page_id).await?;
+        db.commit().await?;
+        if read_canonical(canonical, &snap_page).is_none() {
+            let warnings = encode_warnings(&legacy_projection(&snap_page.html, &snap_page.markdown).warnings);
+            Ok(Some((snap_page.html, snap_page.markdown, warnings)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) async fn record_legacy_draft_generation(
         &self,
         db: &mut DbConn,
-        page: u64,
+        page: &Page,
         user_id: u32,
         revision: u32,
-        base_revision: Option<u32>,
-        known_stale: bool,
+        base: (Option<u32>, bool),
+        preflight_base: Option<&(String, String, Option<String>)>,
     ) -> DomainResult<u64> {
+        let (base_revision, known_stale) = base;
+        let page_id = page.entity.key.id;
         let docs = self.table("oxshelf_revision_docs");
-        let existing: Option<(u64, Option<String>)> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT draft_generation,conversion_warnings FROM {docs} WHERE revision_id=?"
-        )))
+        let existing: Option<(u64, Option<String>, Option<String>)> = crate::db::query_as(AssertSqlSafe(
+            format!("SELECT draft_generation,doc,conversion_warnings FROM {docs} WHERE revision_id=?"),
+        ))
         .bind(revision)
         .fetch_optional(&mut *db)
         .await?;
-        let (existing_gen, preserved_warnings) = match existing {
-            Some((gen_val, warnings)) => (Some(gen_val), warnings),
-            None => (None, None),
+        let (existing_gen, existing_has_doc, mut preserved_warnings) = match existing {
+            Some((gen_val, doc, warnings)) => (Some(gen_val), doc.is_some(), warnings),
+            None => (None, false, None),
         };
-        let high_water = self.draft_high_water_on(db, page).await?;
-        let actor_high_water = self.actor_draft_generation_on(db, page, user_id).await?;
+        if existing_has_doc
+            && preserved_warnings.is_none()
+            && self.canonical_doc_on(db, page).await?.is_none()
+        {
+            preserved_warnings = match preflight_base {
+                Some((html, md, cached)) if html == &page.html && md == &page.markdown => cached.clone(),
+                _ => encode_warnings(&legacy_projection(&page.html, &page.markdown).warnings),
+            };
+        }
+        let high_water = self.draft_high_water_on(db, page_id).await?;
+        let actor_high_water = self.actor_draft_generation_on(db, page_id, user_id).await?;
         let current = existing_gen.unwrap_or(u64::from(revision));
         let generation = self
-            .advance_draft_generation(db, page, user_id, high_water, actor_high_water, current)
+            .advance_draft_generation(db, page_id, user_id, high_water, actor_high_water, current)
             .await?;
         self.upsert_revision_doc(
             db,
@@ -980,6 +1035,8 @@ impl Repository {
         let generation = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
         let canonical = read_canonical(canonical, &page);
         let canonical_blocks = canonical.is_some();
+        let published_has_scene = canonical.as_ref().is_some_and(Doc::has_block_only_scene);
+        let published_markdown = page.markdown.clone();
         let mut base = canonical.map_or_else(
             || legacy_projection(&page.html, &page.markdown),
             lossless_projection,
@@ -1007,12 +1064,17 @@ impl Repository {
                     raw_markdown: page.markdown,
                     block_source: canonical_blocks,
                     draft_has_conversion_loss: false,
+                    published_markdown,
+                    markdown_has_scene_loss: published_has_scene,
+                    draft_has_block_only_scene: false,
                 })
             }
             Some(draft) => {
                 let mut active = draft.project();
                 let draft_warnings = decode_warnings(draft.warnings_json.as_deref());
-                let draft_has_conversion_loss = !draft_warnings.is_empty();
+                let draft_has_conversion_loss =
+                    !draft_warnings.is_empty() || (draft.json.is_some() && !base.lossless);
+                let draft_has_block_only_scene = draft.json.is_some() && active.doc.has_block_only_scene();
                 active.warnings.extend(draft_warnings);
                 active.warnings.append(&mut base.warnings);
                 active.warnings.sort_unstable();
@@ -1031,6 +1093,9 @@ impl Repository {
                     raw_markdown: draft.markdown,
                     block_source: draft.json.is_some(),
                     draft_has_conversion_loss,
+                    published_markdown,
+                    markdown_has_scene_loss: published_has_scene || draft_has_block_only_scene,
+                    draft_has_block_only_scene,
                 })
             }
             None => Ok(PageDocEditorState {
@@ -1046,6 +1111,9 @@ impl Repository {
                 raw_markdown: page.markdown,
                 block_source: canonical_blocks,
                 draft_has_conversion_loss: false,
+                published_markdown,
+                markdown_has_scene_loss: published_has_scene,
+                draft_has_block_only_scene: false,
             }),
         }
     }

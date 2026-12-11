@@ -29,6 +29,7 @@ const CSRF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SESSION: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 struct Wiki {
+    pool: DbPool,
     repo: Repository,
     admin: UserContext,
     book: Entity,
@@ -86,7 +87,7 @@ impl Wiki {
         let sessions_path = tmp.path().join("sessions");
         let sessions = FileSessions::new(&sessions_path, Duration::from_secs(3600));
         services.sessions = Box::new(FileSessions::new(&sessions_path, Duration::from_secs(3600)));
-        let repo = Repository::new(pool, prefix)
+        let repo = Repository::new(pool.clone(), prefix)
             .with_auth_options(&config)
             .with_domain_hook(SearchIndex)
             .with_domain_hook(ReferenceUpdater::from_config(&config));
@@ -108,6 +109,7 @@ impl Wiki {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let wiki = Self {
+            pool,
             repo,
             admin,
             book,
@@ -663,6 +665,153 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         )
         .await?;
     assert_eq!(noop["revision_count"], rev_before);
+
+    // Pre-existing block drafts that lack stored conversion_warnings over a
+    // lossy Markdown base must still enforce confirmation across reopen and
+    // subsequent Markdown autosaves.
+    let pre_fix = wiki
+        .page(
+            "Pre-fix Lossy Draft",
+            "markdown",
+            "",
+            Some("# Base\n\n<sub>Lossy base</sub>"),
+        )
+        .await?;
+    let pre_doc = route(&pre_fix);
+    let pre_draft = format!("{pre_doc}-draft");
+    let pre_publish = format!("{pre_doc}-publish");
+    let pre_open = wiki.editor(Method::GET, &pre_doc, None, StatusCode::OK).await?;
+    let pre_saved = wiki
+        .editor(
+            Method::POST,
+            &pre_draft,
+            Some(edit(&pre_open, document("Block draft without warnings"))),
+            StatusCode::OK,
+        )
+        .await?;
+    let docs_table = TablePrefix::new("wave3_")?.quoted_table(DbKind::Sqlite, "oxshelf_revision_docs");
+    wiki.pool
+        .acquire()
+        .await?
+        .execute(Sql::new(sqlx::AssertSqlSafe(format!(
+            "UPDATE {docs_table} SET conversion_warnings = NULL"
+        ))))
+        .await?;
+    let pre_reopen = wiki.editor(Method::GET, &pre_doc, None, StatusCode::OK).await?;
+    assert_eq!(pre_reopen["draft_has_conversion_loss"], true);
+    let pre_md_draft = wiki
+        .editor(
+            Method::POST,
+            &pre_draft,
+            Some(json!({
+                "expected_revision_count": pre_reopen["revision_count"],
+                "expected_draft_generation": pre_saved["draft_generation"],
+                "markdown": "Markdown edit over pre-fix block draft",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(pre_md_draft["draft_has_conversion_loss"], true);
+    let pre_reopen2 = wiki.editor(Method::GET, &pre_doc, None, StatusCode::OK).await?;
+    assert_eq!(pre_reopen2["draft_has_conversion_loss"], true);
+    let pre_blocked = wiki
+        .editor(
+            Method::POST,
+            &pre_publish,
+            Some(json!({
+                "expected_revision_count": pre_reopen2["revision_count"],
+                "expected_draft_generation": pre_reopen2["draft_generation"],
+                "markdown": "Markdown edit over pre-fix block draft",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(pre_blocked["code"], "conversion_loss_confirmation_required");
+
+    // Canonical block docs with drawing.scene on Markdown pages must preserve
+    // the scene when unchanged Markdown is published, and require confirmation
+    // when edited Markdown would discard the scene.
+    let scene_page = wiki
+        .page("Scene Markdown Page", "markdown", "", Some("# Initial"))
+        .await?;
+    let scene_doc_route = route(&scene_page);
+    let scene_publish = format!("{scene_doc_route}-publish");
+    let scene_open = wiki
+        .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
+        .await?;
+    let scene_doc = json!({
+        "type": "doc",
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Scene intro"}]},
+            {"type": "drawing", "attrs": {"kind": "excalidraw", "alt": "Architecture", "scene": {"elements": [{"id": "box-1"}]}}}
+        ]
+    });
+    wiki.editor(
+        Method::POST,
+        &scene_publish,
+        Some(edit(&scene_open, scene_doc)),
+        StatusCode::OK,
+    )
+    .await?;
+    let after_scene = wiki
+        .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
+        .await?;
+    assert_eq!(after_scene["markdown_has_scene_loss"], true);
+    let unchanged_md = after_scene["published_markdown"]
+        .as_str()
+        .expect("published_markdown")
+        .to_owned();
+    let kept = wiki
+        .editor(
+            Method::POST,
+            &scene_publish,
+            Some(json!({
+                "expected_revision_count": after_scene["revision_count"],
+                "expected_draft_generation": after_scene["draft_generation"],
+                "name": "Scene Markdown Renamed",
+                "markdown": unchanged_md,
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(kept["name"], "Scene Markdown Renamed");
+    let still_scene = wiki
+        .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
+        .await?;
+    assert_eq!(still_scene["markdown_has_scene_loss"], true);
+    assert_eq!(
+        still_scene["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "box-1"
+    );
+    let scene_blocked = wiki
+        .editor(
+            Method::POST,
+            &scene_publish,
+            Some(json!({
+                "expected_revision_count": still_scene["revision_count"],
+                "expected_draft_generation": still_scene["draft_generation"],
+                "markdown": "Replaced markdown body",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(scene_blocked["code"], "conversion_loss_confirmation_required");
+    wiki.editor(
+        Method::POST,
+        &scene_publish,
+        Some(json!({
+            "expected_revision_count": still_scene["revision_count"],
+            "expected_draft_generation": still_scene["draft_generation"],
+            "markdown": "Replaced markdown body",
+            "confirm_conversion_loss": true,
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+    let after_discard_scene = wiki
+        .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
+        .await?;
+    assert_eq!(after_discard_scene["markdown_has_scene_loss"], false);
     Ok(())
 }
 
@@ -713,6 +862,14 @@ async fn chromium(strict: bool) -> Result {
             Some("# Original Markdown\n\n<sub>Legacy Markdown</sub>"),
         )
         .await?;
+    let setext = wiki
+        .page(
+            "Setext Page",
+            "markdown",
+            "",
+            Some("Setext Heading\n==============\n\nPlain body"),
+        )
+        .await?;
     let diagram = wiki
         .page("Diagram Page", "wysiwyg", "<p>Diagram</p>", None)
         .await?;
@@ -743,6 +900,7 @@ async fn chromium(strict: bool) -> Result {
         "base":wiki.base, "cookie":wiki.cookie, "session":SESSION, "reader":READER,
         "normal":wiki.path(&normal), "id":normal.entity.key.id,
         "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
+        "setext":wiki.path(&setext),
         "diagram":wiki.path(&diagram), "authorization":wiki.token().await?,
         "strict":strict,
     });

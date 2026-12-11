@@ -552,6 +552,11 @@ impl Repository {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
+        let preflight_base = if generation.is_some() {
+            self.preflight_base_conversion_warnings(actor, page_id).await?
+        } else {
+            None
+        };
         let mut tx = self.begin_domain().await?;
         let refreshed;
         let (actor, mut page) = if let Some(generation) = generation {
@@ -586,6 +591,7 @@ impl Repository {
             access.require(&mut tx, &page.entity, Permission::Update).await?;
         }
         let previous = page.entity.clone();
+        let published_snapshot = page.clone();
         self.apply_page_input(actor, &mut page, input)?;
         let saved = if page.draft {
             self.write_page(&mut tx, actor, &page).await?;
@@ -710,11 +716,11 @@ impl Repository {
                 };
                 self.record_legacy_draft_generation(
                     &mut tx,
-                    page_id,
+                    &published_snapshot,
                     actor.id(),
                     id,
-                    base_revision,
-                    known_stale,
+                    (base_revision, known_stale),
+                    preflight_base.as_ref(),
                 )
                 .await?;
                 id
@@ -942,10 +948,20 @@ impl Repository {
                 editor = Some("wysiwyg2024");
             }
         }
-        let input = PageInput {
+        let mut input = PageInput {
             editor,
             ..input.clone()
         };
+        if generation.is_some()
+            && page.editor == "markdown"
+            && input.markdown.is_some_and(|md| md == page.markdown)
+            && self.canonical_doc_on(&mut tx, &page).await?.is_some()
+        {
+            // Publishing unchanged derived Markdown over a canonical block page
+            // must preserve the canonical document (including drawing scenes).
+            input.markdown = None;
+            input.html = None;
+        }
         let (page, activity) = self
             .update_version(&mut tx, actor, page, &input, false, None)
             .await?;

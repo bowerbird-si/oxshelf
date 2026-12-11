@@ -140,12 +140,19 @@ function extractEmbeddedNotices(source) {
     if (!isBang && /@(?:param|returns|see|example)\b/u.test(text)) continue;
     notices.push(text);
   }
-  for (const line of source.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('//')) continue;
-    if (trimmed.includes('\\copyright') || trimmed.includes('\\textcopyright')) continue;
-    if (/(?:copyright\b|\bisc license\b|\bmit license\b|apache 2 license|adapted from )/iu.test(trimmed)) {
-      notices.push(trimmed);
+  const lines = source.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim().startsWith('//')) continue;
+    const block = [];
+    while (i < lines.length && lines[i].trim().startsWith('//')) {
+      block.push(lines[i].trim());
+      i++;
+    }
+    i--;
+    const joined = block.join('\n');
+    if (joined.includes('\\copyright') || joined.includes('\\textcopyright')) continue;
+    if (/(?:copyright\b|\bisc license\b|\bmit license\b|apache 2 license|adapted from )/iu.test(joined)) {
+      notices.push(joined);
     }
   }
   return notices;

@@ -85,8 +85,11 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
         "conversion_warnings": warnings(page),
         "lossless": page.lossless,
         "raw_markdown": (page.editor == "markdown").then_some(&page.raw_markdown),
+        "published_markdown": (page.editor == "markdown").then_some(&page.published_markdown),
         "draft_mode": if page.block_source { "blocks" } else { "markdown" },
         "draft_has_conversion_loss": page.draft_has_conversion_loss,
+        "markdown_has_scene_loss": page.markdown_has_scene_loss,
+        "draft_has_block_only_scene": page.draft_has_block_only_scene,
         "page_url": req.app.location(&path),
         "edit_url": req.app.location(&edit_path),
         "updated_relative": updated(req, &link.page.entity)
@@ -249,11 +252,18 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                 )
                 .await;
             }
-            if !edit.confirm_conversion_loss && current.draft_has_conversion_loss {
+            let submitted_md = edit.markdown.as_deref().unwrap_or_default();
+            let discards_scene = current.markdown_has_scene_loss
+                && (current.draft_has_block_only_scene || submitted_md != current.published_markdown);
+            if !edit.confirm_conversion_loss && (current.draft_has_conversion_loss || discards_scene) {
+                let mut list: Vec<String> = warnings(&current).into_iter().map(str::to_owned).collect();
+                if discards_scene {
+                    list.push("Publishing Markdown source will discard embedded drawing scene data.".into());
+                }
                 return Ok(response(
                     StatusCode::CONFLICT,
                     json!({
-                        "code": "conversion_loss_confirmation_required", "warnings": warnings(&current)
+                        "code": "conversion_loss_confirmation_required", "warnings": list
                     }),
                 ));
             }

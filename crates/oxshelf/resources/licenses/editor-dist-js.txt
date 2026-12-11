@@ -1606,6 +1606,7 @@ THIS SOFTWARE.
 --- embedded source notices ---
 // https://d3js.org/d3-array/ v3.2.5 Copyright 2010-2026 Mike Bostock
 
+// Based on https://github.com/mourner/quickselect
 // ISC license, Copyright 2018 Vladimir Agafonkin.
 
 
@@ -2312,8 +2313,6 @@ SOFTWARE.
 
 --- embedded source notices ---
 // hyphenate and escape adapted from Facebook's React under Apache 2 license
-
-// Copyright (C) and registered (R) symbols. Use raw symbol in MathML.
 
 
 ===== khroma@2.1.0 (MIT) =====

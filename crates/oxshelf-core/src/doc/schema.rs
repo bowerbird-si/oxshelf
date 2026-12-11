@@ -36,6 +36,10 @@ impl Doc {
         node_json_semantically_eq(&self.json, &other.json)
     }
 
+    pub(crate) fn has_block_only_scene(&self) -> bool {
+        node_has_block_only_scene(&self.json)
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             json: serde_json::json!({"type": "doc"}),
@@ -236,6 +240,25 @@ fn attrs_semantically_eq(kind: &str, a: Option<&Value>, b: Option<&Value>) -> bo
         })
     };
     keys_match(a, b) && keys_match(b, a)
+}
+
+fn node_has_block_only_scene(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("drawing")
+        && let Some(attrs) = obj.get("attrs").and_then(Value::as_object)
+        && let Some(scene) = attrs.get("scene").filter(|v| !v.is_null())
+    {
+        let drawio_numeric_id = attrs.get("kind").and_then(Value::as_str) == Some("drawio")
+            && scene.as_str().is_some_and(|s| s.parse::<u64>().is_ok());
+        if !drawio_numeric_id {
+            return true;
+        }
+    }
+    obj.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|children| children.iter().any(node_has_block_only_scene))
 }
 
 fn node_json_semantically_eq(a: &Value, b: &Value) -> bool {

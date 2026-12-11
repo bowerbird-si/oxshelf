@@ -122,6 +122,9 @@ export async function mountEditor(options) {
       const old = element('a', { href: legacyUrl }, 'Open the legacy editor');
       node.append(old);
     }
+    if (mode === 'markdown' && state.markdown_has_scene_loss) {
+      banner('This page contains embedded drawing scene data stored only in blocks. Editing Markdown source will discard scene data on publish.');
+    }
     refreshControls();
   }
 
@@ -157,11 +160,12 @@ export async function mountEditor(options) {
   }
 
   function draftPayload() {
-    // On a lossy Markdown page, a title-only edit in Blocks mode must not
-    // overwrite the private draft's lossless Markdown with derived block output.
+    // On a Markdown-sourced page, a title-only edit in Blocks mode must not
+    // overwrite the private draft's Markdown (including warning-free Setext
+    // headings or lossy HTML) with derived block output.
     const preserveSourceMarkdown = mode === 'blocks'
       && state.editor === 'markdown'
-      && !state.lossless
+      && state.draft_mode === 'markdown'
       && !state.draft_has_conversion_loss
       && !blockBodyDirty
       && state.raw_markdown != null;
@@ -275,11 +279,13 @@ export async function mountEditor(options) {
     modal.showModal();
   }
 
-  function confirmConversion() {
+  function confirmConversion(warnings = state.conversion_warnings) {
     if (dialog?.open) return;
     modal('Publish with conversion losses?', (layout, modal) => {
-      layout.append(element('p', {}, 'Publishing blocks will replace legacy content. These features may be lost:'));
-      warningList(layout, state.conversion_warnings);
+      layout.append(element('p', {}, mode === 'blocks'
+        ? 'Publishing blocks will replace legacy content. These features may be lost:'
+        : 'Publishing this Markdown source may lose features from the page:'));
+      warningList(layout, warnings);
       const actions = element('div', { className: 'ox-edit-dialog-actions' });
       actions.append(button('Go back', () => modal.close()), button('Publish anyway', () => {
         modal.close();
@@ -291,8 +297,15 @@ export async function mountEditor(options) {
 
   async function submit(confirm = false) {
     if (busy || conflict || signal.aborted) return;
-    if (((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss) && !confirm) {
-      confirmConversion();
+    const markdownDiscardsScene = mode === 'markdown'
+      && state.markdown_has_scene_loss
+      && (state.draft_has_block_only_scene || source.state.doc.toString() !== (state.published_markdown ?? ''));
+    if (((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss || markdownDiscardsScene) && !confirm) {
+      const list = [...(state.conversion_warnings ?? [])];
+      if (markdownDiscardsScene && !list.includes('Publishing Markdown source will discard embedded drawing scene data.')) {
+        list.push('Publishing Markdown source will discard embedded drawing scene data.');
+      }
+      confirmConversion(list);
       return;
     }
     busy = true;

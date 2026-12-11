@@ -292,7 +292,7 @@ async function run() {
   await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", 'Markdown lossy conversion confirmation');
   await clickText('Go back');
   // Editing only the title in Blocks on a lossy Markdown page and switching back
-  // must preserve the original lossless Markdown without overwriting the draft.
+  // must preserve the exact original Markdown source without overwriting the draft.
   await cdp.eval(`(() => {
     const input = document.querySelector('.ox-edit-title');
     input.value = 'Markdown Title Only';
@@ -300,16 +300,49 @@ async function run() {
   })()`);
   await clickText('Switch to Markdown');
   await cdp.waitFor(markdownVisible, 'CodeMirror source mode restored');
-  assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('Legacy Markdown')`),
-    'title-only block switch preserved original lossless Markdown');
+  assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('<sub>Legacy Markdown</sub>')`),
+    'title-only block switch preserved exact lossless Markdown including <sub> tags');
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-title')?.value"), 'Markdown Title Only');
+  // Editing the block body on a lossy Markdown page and switching back to
+  // Markdown must keep the warning banner and open confirmation on Publish in Markdown mode.
+  await clickText('Switch to Blocks');
+  await cdp.waitFor(visible('.tiptap'), 're-entered Blocks on lossy Markdown');
+  await replaceSelection('.tiptap p', 'Edited in blocks');
+  await cdp.waitFor(status('Draft saved'), 'lossy block draft saved');
+  await clickText('Switch to Markdown');
+  await cdp.waitFor(markdownVisible, 'switched to Markdown after lossy block edit');
+  assert.ok(await cdp.eval("document.querySelector('.ox-edit-alerts')?.textContent.includes('lossy block conversion')"),
+    'Markdown mode displays conversion-loss warning after block edit');
+  await clickText('Publish');
+  await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", 'Markdown-mode conversion-loss confirmation dialog');
+  await clickText('Go back');
+  await cdp.waitFor("!document.querySelector('.ox-edit-dialog')", 'Markdown-mode confirmation closed');
   await cdp.eval(`${markdownContent}.focus()`);
   await keys('a', 'KeyA', 2);
   await cdp.send('Input.insertText', { text: '# Source edit\n\nMarkdown **body**' });
   await cdp.waitFor(status('Draft saved'), 'Markdown autosave');
   await clickText('Publish');
-  await cdp.waitFor(visible('#prose'), 'Markdown publish');
+  await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", 'confirmation still enforced after editing derived Markdown');
+  await clickText('Publish anyway');
+  await cdp.waitFor(visible('#prose'), 'Markdown publish after confirmation');
   assert.equal(await cdp.eval("document.querySelector('#prose strong')?.textContent"), 'body');
+
+  // Warning-free Setext Markdown must also survive a title-only edit in Blocks.
+  await navigate(fixture.setext, "document.querySelector('#prose') !== null");
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'Setext CodeMirror mode');
+  await clickText('Switch to Blocks');
+  await cdp.waitFor(visible('.tiptap'), 'Setext Blocks mode');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Setext Renamed';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await clickText('Switch to Markdown');
+  await cdp.waitFor(markdownVisible, 'Setext CodeMirror restored');
+  assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('==============')`),
+    'title-only block switch preserved Setext underline heading');
+  await clickText('Cancel');
 
   phase = 'diagram';
   await navigate(fixture.diagram, "document.querySelectorAll('#prose .ox-mermaid-output svg').length >= 2");
