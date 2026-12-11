@@ -17,8 +17,8 @@ authors.workspace = true
 oxblade.workspace = true
 oxblade-basecoat.workspace = true
 oxblade-icons = { version = "0.5", features = ["blade"] }
-oxshelf-core = { path = "../oxshelf-core", version = "0.2.0" }
-oxshelf-lang = { path = "../oxshelf-lang", version = "0.2.0" }
+oxshelf-core = { path = "../oxshelf-core", version = "0.2.1" }
+oxshelf-lang = { path = "../oxshelf-lang", version = "0.2.1" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true

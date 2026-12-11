@@ -11,7 +11,7 @@ Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackA
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.2.0`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.2.1`.
 <!-- /kit:install -->
 
 ## Quick start

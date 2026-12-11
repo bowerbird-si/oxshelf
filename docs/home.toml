@@ -31,10 +31,10 @@ text = "Embeds views, icons, locales, and JS/CSS bundles in one executable, ship
 
 [[example]]
 title = "Boot a local SQLite wiki"
-text = "Build from main for every feature on this branch including hybrid search, Scalar OpenAPI 3.1, signed webhooks, and watch digests (or install the published 0.2 release with cargo install --locked oxshelf@0.2), point DB_CONNECTION at SQLite (or PostgreSQL / MySQL / MariaDB), initialize the schema, create an administrator, and start the HTTP server."
+text = "Install the single binary from crates.io, point DB_CONNECTION at SQLite (or PostgreSQL / MySQL / MariaDB), initialize the schema, create an administrator, and start the HTTP server."
 lang = "sh"
 code = """
-cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf
+cargo install --locked oxshelf@0.2
 oxshelf migrate
 oxshelf bookstack:create-admin
 oxshelf serve

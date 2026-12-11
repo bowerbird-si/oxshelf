@@ -6,6 +6,42 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Added
+
+- **Optional zero-delta RRF hybrid search and near-duplicate detection:** Added opt-in semantic
+  embeddings (`EMBEDDINGS_PROVIDER=ollama|openai_compatible`, disabled by default with zero
+  outbound network traffic), heading-section chunking in `oxshelf_page_embeddings`, automatic
+  PostgreSQL `pgvector` mirroring (`oxshelf_page_embeddings_pgv`) when the `vector` extension is
+  installed, dedicated embeddings egress isolation (`EMBEDDINGS_ALLOW_INTERNAL`,
+  `EMBEDDINGS_ALLOW_INSECURE_HTTP`, no redirects), page-level Reciprocal Rank Fusion across
+  `/search`, `Cmd+K`, and MCP `search_wiki`, the `oxshelf search:reindex-embeddings` CLI command,
+  and the permission-filtered `/settings/duplicates` admin report.
+- **OpenAPI 3.1, strict-CSP Scalar reference, signed webhooks, and watch digests:** Added generated
+  OpenAPI 3.1 (`GET /api/openapi.json`) and a self-hosted strict-CSP Scalar reference at
+  `GET /api/reference` alongside legacy `/api/docs`; HMAC-SHA256 outbound webhook signing
+  (`X-OxShelf-Delivery`, `X-OxShelf-Signature`) with zero-downtime key rotation, AEAD-encrypted
+  one-time secret reveals, cross-origin redirect blocking, retry tuning, bounded delivery logs, and
+  a reactive OxWire delivery inspector; and hourly/daily batched watch digests
+  (`oxshelf notifications:send-digests`) with send-time permission re-verification and crash-safe
+  `claim_ts`-fenced leases.
+- **Complete v2 documentation and end-to-end rehearsals:** Added five new operator and user guides
+  (`docs/editor-and-authoring.md`, `docs/knowledge-graph.md`, `docs/hybrid-search.md`,
+  `docs/webhooks-and-digests.md`, `docs/multi-database.md`), refreshed all existing guides, added
+  PostgreSQL alongside MySQL in CI (`kit.toml`), and added end-to-end BookStack MySQL-to-SQLite and
+  MySQL-to-PostgreSQL cutover, OxShelf v0.1.1-to-v2 `access-mcp` revocation, and permission-filtered
+  BookStack ZIP export rehearsals.
+
+### Fixed
+
+- **Hardening across embeddings, webhooks, digests, and cutover:** Serialized `pgvector` mirror
+  rebuilds under the domain lock, fetched portable embedding scans in consistent per-page snapshots,
+  enforced fail-closed validation on any non-NULL webhook secret ciphertext and atomic delivery
+  bookkeeping, verified one-time webhook reveals against the live primary secret, fenced watch
+  digest completion and lease release on exact microsecond `claim_ts`, and modeled conditional
+  `required_if` OpenAPI 3.1 validation schemas accurately.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

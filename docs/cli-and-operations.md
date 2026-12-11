@@ -178,7 +178,7 @@ sudo -u oxshelf OXSHELF_DATA_DIR=/srv/oxshelf /usr/local/bin/oxshelf --healthche
 
 ### Container deployment with `/data` volume
 
-**Goal:** Run OxShelf in a non-root container using the multi-architecture `ghcr.io/bowerbird-si/oxshelf:0.2.0` image (built from [`Dockerfile`](../Dockerfile)) with all persistent state mounted at `/data`.
+**Goal:** Run OxShelf in a non-root container using the multi-architecture `ghcr.io/bowerbird-si/oxshelf:0.2.1` image (built from [`Dockerfile`](../Dockerfile)) with all persistent state mounted at `/data`.
 
 **Setup:** The published image uses digest-pinned `ubuntu:24.04`, installs `ca-certificates` and `tzdata`, sets `OXSHELF_LISTEN=0.0.0.0:8080`, `OXSHELF_DATA_DIR=/data`, `USER 65532:65532`, `VOLUME ["/data"]`, and `HEALTHCHECK CMD ["/opt/app/oxshelf", "--healthcheck"]`.
 
@@ -213,15 +213,15 @@ EOF
 # 2. Initialize schema and admin account, then start the container
 #    OxShelf automatically reads /data/.env from OXSHELF_DATA_DIR=/data.
 docker run --rm -v /srv/oxshelf-data:/data \
-  ghcr.io/bowerbird-si/oxshelf:0.2.0 migrate
+  ghcr.io/bowerbird-si/oxshelf:0.2.1 migrate
 
 docker run --rm -it -v /srv/oxshelf-data:/data \
-  ghcr.io/bowerbird-si/oxshelf:0.2.0 bookstack:create-admin
+  ghcr.io/bowerbird-si/oxshelf:0.2.1 bookstack:create-admin
 
 docker run -d --name oxshelf \
   -p 127.0.0.1:8080:8080 \
   -v /srv/oxshelf-data:/data \
-  ghcr.io/bowerbird-si/oxshelf:0.2.0
+  ghcr.io/bowerbird-si/oxshelf:0.2.1
 ```
 
 **How it works and pitfalls:** Because the binary embeds all read-only assets, `/data` holds only your `.env`, `storage/`, `public/uploads/`, optional `themes/`, and any CA bundle such as `/data/db-ca.pem`. Do not blindly reuse a host `.env` that sets `DB_HOST=127.0.0.1` or `OXSHELF_LISTEN=127.0.0.1:8080`: inside a bridged container, `127.0.0.1` refers to the container's own loopback interface, so neither a host database nor Docker's `-p 127.0.0.1:8080:8080` port mapping will connect. Keep `/srv/oxshelf-data` and `/srv/oxshelf-data/.env` owned by `65532:65532` (`0600` on `.env`) and avoid symlinks inside `/data` so Unix `O_NOFOLLOW` confinement checks pass. Because `HEALTHCHECK` invokes `/opt/app/oxshelf --healthcheck` (which normalizes `0.0.0.0:8080` to `127.0.0.1:8080` internally), no `curl` or shell is needed in the container image.
