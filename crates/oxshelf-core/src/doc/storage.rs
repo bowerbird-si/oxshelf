@@ -616,6 +616,7 @@ impl PrivateDoc {
                         doc,
                         warnings,
                         lossless,
+                        rejected: false,
                     }
                 },
             ),
@@ -669,6 +670,7 @@ fn lossless_projection(doc: Doc) -> ConversionResult {
         doc,
         warnings: vec![],
         lossless: true,
+        rejected: false,
     }
 }
 
@@ -1411,16 +1413,25 @@ impl Repository {
         }
     }
 
-    /// Reads the public content of a visible, published template without requiring edit permission.
+    /// Loads a visible published template for insertion, with conversion diagnostics.
+    ///
+    /// In Markdown mode, a native Markdown template returns its exact source
+    /// and no projection. Otherwise the result carries a validated projection
+    /// (including an explicit rejection flag if conversion failed).
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
-    /// let content = repo.editor_template_doc(actor, 7).await?;
-    /// assert_eq!(content.as_json()["type"], "doc");
+    /// let (native, blocks) = repo.editor_template_content(actor, 7, false).await?;
+    /// assert!(native.is_none() && blocks.is_some());
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn editor_template_doc(&self, actor: &UserContext, id: u64) -> DomainResult<Doc> {
+    pub async fn editor_template_content(
+        &self,
+        actor: &UserContext,
+        id: u64,
+        markdown_mode: bool,
+    ) -> DomainResult<(Option<String>, Option<ConversionResult>)> {
         let mut db = self.pool.begin_snapshot().await?;
         if !self.published_page_visible_on(&mut db, actor, id).await? {
             return Err(DomainError::NotFound);
@@ -1431,7 +1442,26 @@ impl Repository {
         }
         let canonical = self.canonical_doc_on(&mut db, &page).await?;
         db.commit().await?;
-        Ok(canonical.unwrap_or_else(|| legacy_projection(&page.html, &page.markdown).doc))
+        if markdown_mode
+            && canonical.is_none()
+            && page.editor == "markdown"
+            && (!page.markdown.is_empty() || page.html.is_empty())
+        {
+            return Ok((Some(page.markdown), None));
+        }
+        let projection = canonical
+            .map(|doc| {
+                let mut projection = lossless_projection(doc);
+                if markdown_mode && projection.doc.has_block_only_scene() {
+                    projection.lossless = false;
+                    projection.warnings.push(ConversionWarning::from_message(
+                        "Template drawings contain scene data that Markdown cannot represent.".into(),
+                    ));
+                }
+                projection
+            })
+            .unwrap_or_else(|| legacy_projection(&page.html, &page.markdown));
+        Ok((None, Some(projection)))
     }
 
     /// Checks whether a viewer-visible page's projection comes from canonical blocks.

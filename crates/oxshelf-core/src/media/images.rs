@@ -749,13 +749,13 @@ impl<'a> ImageService<'a> {
     /// Renames an image without changing its storage URL.
     pub async fn rename(&self, actor: &UserContext, id: u32, name: &str) -> DomainResult<ImageRecord> {
         let name = display_name(name, 2)?;
-        let actor = self.update_gallery(actor, id, Some(name), None).await?;
+        let actor = self.update_gallery(actor, id, Some(name), None, None).await?;
         self.details(&actor, id).await
     }
 
     /// Replaces an image without changing its format, and rebuilds the thumbnails.
     pub async fn replace(&self, actor: &UserContext, id: u32, name: &str, data: Vec<u8>) -> DomainResult<()> {
-        self.update_gallery(actor, id, None, Some((name, data)))
+        self.update_gallery(actor, id, None, Some((name, data)), None)
             .await
             .map(|_| ())
     }
@@ -769,8 +769,31 @@ impl<'a> ImageService<'a> {
         file: Option<(&str, Vec<u8>)>,
     ) -> DomainResult<ImageRecord> {
         let name = name.map(|value| display_name(value, 1)).transpose()?;
-        let actor = self.update_gallery(actor, id, name, file).await?;
+        let actor = self.update_gallery(actor, id, name, file, None).await?;
         self.details(&actor, id).await
+    }
+
+    /// Renames a gallery image only while the actor can still edit the manager page.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// service.update_for_page(actor, 7, 42, "Updated image").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_for_page(
+        &self,
+        actor: &UserContext,
+        manager_page_id: u64,
+        id: u32,
+        name: &str,
+    ) -> DomainResult<ImageRecord> {
+        let service = Self::new(self.repo, self.disks).for_page_manager();
+        let name = display_name(name, 2)?;
+        let actor = service
+            .update_gallery(actor, id, Some(name), None, Some(manager_page_id))
+            .await?;
+        service.details(&actor, id).await
     }
 
     async fn update_gallery(
@@ -779,12 +802,16 @@ impl<'a> ImageService<'a> {
         id: u32,
         name: Option<&str>,
         file: Option<(&str, Vec<u8>)>,
+        manager_page_id: Option<u64>,
     ) -> DomainResult<UserContext> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
         let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
+        }
+        if let Some(page_id) = manager_page_id {
+            self.check_page_on(&mut tx, &actor, page_id, true).await?;
         }
         let row = self.visible_on(&mut tx, &actor, id).await?;
         if !self.can_update(&actor, &row) {
@@ -977,11 +1004,43 @@ impl<'a> ImageService<'a> {
 
     /// Removes an image and its generated artifacts.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
+        self.delete_gallery(actor, id, None).await
+    }
+
+    /// Deletes a gallery image only while the actor can still edit the manager page.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::media::ImageService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// service.delete_for_page(actor, 7, 42).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_for_page(
+        &self,
+        actor: &UserContext,
+        manager_page_id: u64,
+        id: u32,
+    ) -> DomainResult<()> {
+        Self::new(self.repo, self.disks)
+            .for_page_manager()
+            .delete_gallery(actor, id, Some(manager_page_id))
+            .await
+    }
+
+    async fn delete_gallery(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        manager_page_id: Option<u64>,
+    ) -> DomainResult<()> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
         let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
+        }
+        if let Some(page_id) = manager_page_id {
+            self.check_page_on(&mut tx, &actor, page_id, true).await?;
         }
         let row = self.visible_on(&mut tx, &actor, id).await?;
         if !self.can_delete(&actor, &row) {
@@ -1770,19 +1829,21 @@ impl ImageService<'_> {
         }
         let _mutation = self.disks.image_mutation.lock().await;
         let images = self.repo.table("images");
-        let encoded_len = prepared.encoded.len() as u64;
-        self.disks
-            .put(
+        let mut stored = false;
+        let mut commit_attempted = false;
+        let persisted: DomainResult<ImageRecord> = async {
+            let mut tx = self.repo.begin_domain().await?;
+            let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+            actor.require(Permission::SettingsManage)?;
+            let encoded_len = prepared.encoded.len() as u64;
+            self.disks.put(
                 Disk::SystemImage,
                 &path,
                 std::io::Cursor::new(prepared.encoded),
                 encoded_len,
                 prepared.mime,
-            )
-            .await?;
-        let mut commit_attempted = false;
-        let persisted: DomainResult<ImageRecord> = async {
-            let mut tx = self.repo.begin_domain().await?;
+            ).await?;
+            stored = true;
             let inserted = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {images} (name,path,url,type,uploaded_to,created_by,updated_by,created_at,updated_at) \
                  VALUES (?,?,?,'system',0,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
@@ -1817,7 +1878,7 @@ impl ImageService<'_> {
                             "Failed to queue uncertain system image {path} for retry cleanup: {queue_err}"
                         );
                     }
-                } else if let Err(del_err) = self.disks.delete(Disk::SystemImage, &path).await {
+                } else if stored && let Err(del_err) = self.disks.delete(Disk::SystemImage, &path).await {
                     log::warn!("Failed to clean up uncommitted system image {path}: {del_err}");
                     if let Err(queue_err) = self.record_pending_system_image_cleanup_locked(&path, true).await
                     {
@@ -1852,8 +1913,13 @@ impl ImageService<'_> {
         value: &str,
     ) -> DomainResult<()> {
         actor.require(Permission::SettingsManage)?;
-        self.record_pending_system_image_cleanup_locked(value, false)
-            .await
+        let mut tx = self.repo.begin_domain().await?;
+        let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        actor.require(Permission::SettingsManage)?;
+        self.enqueue_pending_system_cleanup_on(&mut tx, value, false)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn enqueue_pending_system_cleanup_on(
@@ -2037,12 +2103,14 @@ impl ImageService<'_> {
     /// ```
     pub async fn delete_system_image_by_url(&self, actor: &UserContext, value: &str) -> DomainResult<()> {
         actor.require(Permission::SettingsManage)?;
-        if value.is_empty() || value == "none" {
-            return Ok(());
-        }
         let _mutation = self.disks.image_mutation.lock().await;
         let images = self.repo.table("images");
         let mut tx = self.repo.begin_domain().await?;
+        let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        actor.require(Permission::SettingsManage)?;
+        if value.is_empty() || value == "none" {
+            return Ok(());
+        }
         match self.find_system_image_on(&mut tx, value, true).await? {
             SystemImageLookup::Unique(id, path, url) => {
                 let live_settings = self.non_user_setting_values_on(&mut tx).await?;

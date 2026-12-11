@@ -81,21 +81,57 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
-    /// Lists the first 25 published templates visible through the page's full hierarchy.
+    /// Searches published templates visible through the page's full hierarchy.
+    ///
+    /// The page is one-based, the limit is clamped to 1–25, and the total
+    /// counts only visible templates matching the literal search text.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
-    /// let options = repo.editor_templates(actor).await?;
-    /// assert!(options.len() <= 25);
+    /// let (options, total) = repo.editor_templates(actor, "notes", 1, 25).await?;
+    /// assert!(options.len() <= 25 && options.len() as u64 <= total);
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn editor_templates(&self, actor: &UserContext) -> DomainResult<Vec<Entity>> {
-        let mut query = QueryBuilder::new("SELECT e.*");
-        self.graph_visible_from(&mut query, actor);
-        PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
-        query.push(" AND e.type='page' AND p.template=TRUE ORDER BY e.name,e.id LIMIT 25");
-        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    pub async fn editor_templates(
+        &self,
+        actor: &UserContext,
+        search: &str,
+        page: u32,
+        per_page: u32,
+    ) -> DomainResult<(Vec<Entity>, u64)> {
+        require_member(actor)?;
+        if search.len() > 512 {
+            return Err(DomainError::Invalid("Template search is too long"));
+        }
+        let query = |projection| {
+            let mut query = QueryBuilder::new(projection);
+            self.graph_visible_from(&mut query, actor);
+            PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
+            query.push(" AND e.type='page' AND p.template=TRUE");
+            if !search.is_empty() {
+                query
+                    .push(" AND LOWER(e.name) LIKE LOWER(")
+                    .push_bind(format!("%{}%", like(search)))
+                    .push(") ESCAPE '!'");
+            }
+            query
+        };
+        let limit = per_page.clamp(1, 25);
+        let offset = u64::from(page.saturating_sub(1)) * u64::from(limit);
+        let mut db = self.pool.begin_snapshot().await?;
+        let total: u64 = query("SELECT COUNT(*)")
+            .build_query_scalar()
+            .fetch_one(&mut *db)
+            .await?;
+        let mut rows = query("SELECT e.*");
+        rows.push(" ORDER BY e.name,e.id LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = rows.build_query_as().fetch_all(&mut *db).await?;
+        db.commit().await?;
+        Ok((rows, total))
     }
 
     /// Projects stored container defaults whose published pages are visible.

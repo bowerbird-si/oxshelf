@@ -1,6 +1,6 @@
 import { Editor, getSchema } from '@tiptap/core';
 import { keymap, EditorView, drawSelection } from '@codemirror/view';
-import { EditorState } from '@codemirror/state';
+import { EditorState, Text } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
 import {
@@ -112,7 +112,9 @@ function validPublishResponse(result) {
     || !/^(?:ox-avatar-hue-[0-5])?$/u.test(result.author_hue)
     || !validSafeAvatarUrl(result.author_avatar)) return false;
   return result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string')
-    && result.backlinks.every(validBacklink);
+    && result.backlinks.every(validBacklink)
+    && Array.isArray(result.tags) && result.tags.every((tag) => tag && typeof tag.name === 'string'
+      && typeof tag.value === 'string' && validSameOriginPageUrl(tag.url) && validSameOriginPageUrl(tag.name_url));
 }
 
 function validIncludeTarget(input) {
@@ -186,6 +188,12 @@ export async function mountEditor(options) {
   let busy = false;
   let failed = false;
   let conflict;
+  let tagsDirty = false;
+  let templateDirty = false;
+  let summaryDirty = false;
+  const metadataConflicts = new Set();
+  let templateNotice;
+  let insertingTemplate = false;
   let suggestions;
   let suggestionTimer;
   let lastTrigger;
@@ -216,18 +224,37 @@ export async function mountEditor(options) {
   settings.append(element('summary', {}, 'Page settings'));
   const details = element('div', { className: 'ox-edit-settings-fields' });
   const tagList = element('div', { className: 'ox-edit-tags' });
-  const summary = element('input', { className: 'input', maxLength: 191 });
+  const summary = element('input', { className: 'input' });
   const template = element('input', { type: 'checkbox', className: 'input' });
-  const addTag = button('Add tag', () => appendTag({ name: '', value: '' }).focus(), 'outline');
+  const addTag = button('Add tag', () => {
+    tagsDirty = true;
+    appendTag({ name: '', value: '' }).focus();
+  });
   const templateLabel = element('label', {}, 'Page is a template');
   templateLabel.prepend(template);
   const templatePicker = element('select', { className: 'select' });
   templatePicker.setAttribute('aria-label', 'Page template');
   const insertTemplate = button('Insert template', () => void insertSelectedTemplate(), 'outline');
-  const templateControls = element('div', { className: 'ox-action-row' });
+  const templateControls = element('div', { className: 'ox-edit-template-controls' });
+  const templateSearch = element('input', { type: 'search', className: 'input', placeholder: 'Search templates', maxLength: 128 });
+  templateSearch.setAttribute('aria-label', 'Search templates');
+  const templatePrev = button('Previous templates', () => void loadTemplates(templatePage - 1));
+  const templateNext = button('Next templates', () => void loadTemplates(templatePage + 1));
+  const templateCount = element('output');
+  templateCount.setAttribute('aria-live', 'polite');
+  let templatePage = 1;
+  let templateHasMore = false;
+  let templateSequence = 0;
+  let templatesRequested = false;
+  let templatesLoading = false;
+  let templateTimer;
   const metadataStatus = element('output');
   metadataStatus.setAttribute('aria-live', 'polite');
-  templateControls.append(templatePicker, insertTemplate);
+  const templateActions = element('div', { className: 'ox-action-row' });
+  templateActions.append(templatePicker, insertTemplate);
+  const templatePagination = element('div', { className: 'ox-action-row' });
+  templatePagination.append(templatePrev, templateNext, templateCount);
+  templateControls.append(templateSearch, templateActions, templatePagination);
   const summaryLabel = element('label', {}, 'Revision summary');
   summaryLabel.append(summary);
   details.append(element('strong', {}, 'Tags'), tagList, addTag, summaryLabel, templateLabel, templateControls, metadataStatus);
@@ -241,13 +268,10 @@ export async function mountEditor(options) {
   }
 
   function metadata() {
-    const tags = tagValues();
-    const original = state.tags ?? [];
-    const tagsChanged = JSON.stringify(tags) !== JSON.stringify(original.map(({ name, value }) => ({ name, value })));
     return {
-      ...(tagsChanged && { tags }),
-      ...(state.can_manage_templates && template.checked !== state.template && { template: template.checked }),
-      ...(summary.value.trim() && { summary: summary.value.trim() }),
+      ...(tagsDirty && { tags: tagValues() }),
+      ...(state.can_manage_templates && templateDirty && { template: template.checked }),
+      ...(summaryDirty && summary.value.trim() && { summary: summary.value.trim() }),
     };
   }
 
@@ -262,49 +286,137 @@ export async function mountEditor(options) {
     const value = element('input', { className: 'input', value: tag.value, placeholder: 'Value (optional)', maxLength: 191 });
     name.setAttribute('aria-label', 'Tag name');
     value.setAttribute('aria-label', 'Tag value');
-    row.append(name, value, button('Remove tag', () => { row.remove(); updateMetadataStatus(); }, 'ghost'));
+    row.append(name, value, button('Remove tag', () => { tagsDirty = true; row.remove(); updateMetadataStatus(); }, 'ghost'));
     tagList.append(row);
     updateMetadataStatus();
     return name;
   }
 
-  function resetMetadata() {
-    tagList.replaceChildren();
-    for (const tag of state.tags ?? []) appendTag(tag);
-    summary.value = '';
-    template.checked = Boolean(state.template);
-    templateLabel.hidden = !state.can_manage_templates;
-    templatePicker.replaceChildren(element('option', { value: '' }, 'Choose a template'));
-    for (const item of state.templates ?? []) {
-      templatePicker.append(element('option', { value: String(item.id) }, item.name));
+  function syncMetadata() {
+    if (!tagsDirty) {
+      tagList.replaceChildren();
+      for (const tag of state.tags ?? []) appendTag(tag);
     }
-    templateControls.hidden = templatePicker.options.length < 2;
-    insertTemplate.disabled = !templatePicker.value;
+    if (!templateDirty) template.checked = Boolean(state.template);
+    templateLabel.hidden = !state.can_manage_templates;
     updateMetadataStatus();
+  }
+
+  function resetMetadata() {
+    tagsDirty = templateDirty = summaryDirty = false;
+    metadataConflicts.clear();
+    templateNotice = undefined;
+    summary.value = '';
+    syncMetadata();
+  }
+
+  function adoptState(next) {
+    if (tagsDirty && JSON.stringify(next.tags) !== JSON.stringify(state.tags)) metadataConflicts.add('tags');
+    if (templateDirty && next.template !== state.template) metadataConflicts.add('template status');
+    state = next;
+    syncMetadata();
+  }
+
+  function updateTemplateControls() {
+    templatePrev.disabled = templatesLoading || templatePage <= 1;
+    templateNext.disabled = templatesLoading || !templateHasMore;
+    insertTemplate.disabled = templatesLoading || insertingTemplate || !templatePicker.value;
+  }
+
+  async function loadTemplates(page) {
+    clearTimeout(templateTimer);
+    const sequence = ++templateSequence;
+    const search = templateSearch.value;
+    templatesRequested = templatesLoading = true;
+    templateCount.textContent = 'Loading templates…';
+    updateTemplateControls();
+    try {
+      const result = await request(`${pickers}/templates?${new URLSearchParams({ search, page })}`);
+      if (sequence !== templateSequence || signal.aborted) return;
+      if (result.page !== page || !validCounter(result.total) || typeof result.has_more !== 'boolean'
+        || !Array.isArray(result.templates) || result.templates.length > 25
+        || !result.templates.every((item) => item && (validCounter(item.id) || typeof item.id === 'bigint')
+          && typeof item.name === 'string')) throw new Error('Invalid template list.');
+      templatePage = result.page;
+      templateHasMore = result.has_more;
+      templatePicker.replaceChildren(element('option', { value: '' }, 'Choose a template'));
+      for (const item of result.templates) {
+        templatePicker.append(element('option', { value: String(item.id) }, item.name));
+      }
+      templateCount.textContent = `${result.total} templates · Page ${result.page}`;
+    } catch (error) {
+      if (sequence === templateSequence && !signal.aborted) {
+        templateCount.textContent = error.message;
+        templateHasMore = false;
+        templatePage = 1;
+        templatePicker.replaceChildren(element('option', { value: '' }, 'Choose a template'));
+      }
+    } finally {
+      if (sequence === templateSequence && !signal.aborted) {
+        templatesLoading = false;
+        updateTemplateControls();
+      }
+    }
   }
 
   async function insertSelectedTemplate() {
     const id = templatePicker.value;
-    if (!id || busy || conflict) return;
-    insertTemplate.disabled = true;
+    if (!id || busy || conflict || insertingTemplate) return;
+    const targetMode = mode;
+    const targetEditor = blocks ?? source;
+    insertingTemplate = true;
+    templateNotice = undefined;
+    redrawAlerts();
+    updateTemplateControls();
     try {
-      const result = await request(`${pickers}/templates/${encodeURIComponent(id)}`);
-      if (busy || conflict || signal.aborted) return;
-      if (mode === 'blocks' && result.doc?.content?.length) {
-        blocks.chain().focus().insertContent(toEditor(result.doc).content, { errorOnInvalidContent: true }).run();
-      } else if (mode === 'markdown' && typeof result.markdown === 'string') {
-        source.dispatch(source.state.replaceSelection(result.markdown));
+      const result = await request(`${pickers}/templates/${encodeURIComponent(id)}?mode=${targetMode}`);
+      if (busy || conflict || signal.aborted || targetEditor !== (blocks ?? source)) return;
+      if (typeof result.lossless !== 'boolean' || !Array.isArray(result.conversion_warnings)
+        || !result.conversion_warnings.every((warning) => typeof warning === 'string')) {
+        throw new Error('Invalid template conversion response.');
+      }
+      if (mode === 'blocks') {
+        if (!validDocNode(result.doc) || result.doc.type !== 'doc') throw new Error('Invalid template document.');
+        if (result.doc.content?.length) {
+          blocks.chain().focus().insertContent(toEditor(result.doc).content, { errorOnInvalidContent: true }).run();
+        }
+      } else {
+        if (typeof result.markdown !== 'string') throw new Error('Invalid template Markdown.');
+        source.dispatch(source.state.replaceSelection(Text.of(result.markdown.split('\n'))));
         source.focus();
       }
+      if (!result.lossless) {
+        templateNotice = { text: 'Some template formatting could not be preserved.', warnings: result.conversion_warnings };
+      }
     } catch (error) {
-      if (!signal.aborted) metadataStatus.textContent = error.message;
+      if (!signal.aborted) templateNotice = {
+        text: error.message,
+        warnings: Array.isArray(error.data?.conversion_warnings) ? error.data.conversion_warnings : [],
+      };
     } finally {
-      insertTemplate.disabled = !templatePicker.value;
+      insertingTemplate = false;
+      if (!signal.aborted) {
+        redrawAlerts();
+        updateTemplateControls();
+      }
     }
   }
 
-  details.addEventListener('input', updateMetadataStatus);
-  templatePicker.addEventListener('change', () => { insertTemplate.disabled = !templatePicker.value; });
+  tagList.addEventListener('input', () => { tagsDirty = true; updateMetadataStatus(); });
+  template.addEventListener('input', () => { templateDirty = true; updateMetadataStatus(); });
+  summary.addEventListener('input', () => { summaryDirty = true; updateMetadataStatus(); });
+  settings.addEventListener('toggle', () => {
+    if (settings.open && !templatesRequested) void loadTemplates(1);
+  });
+  templateSearch.addEventListener('input', () => {
+    clearTimeout(templateTimer);
+    templateSequence++;
+    templatesLoading = true;
+    updateTemplateControls();
+    templateTimer = setTimeout(() => { void loadTemplates(1); }, 200);
+  });
+  templatePicker.addEventListener('change', updateTemplateControls);
+  updateTemplateControls();
   resetMetadata();
   editing.append(handle, editorPane, format, commands);
   region.append(alerts, title, settings, editing);
@@ -336,13 +448,15 @@ export async function mountEditor(options) {
     if (conflict) {
       const node = banner('Conflict: this page or its draft changed while you were editing.');
       node.append(element('p', {}, conflict));
-      node.append(button('Reload latest published', () => {
-        if (window.confirm('Leave this editor and reload the published page? Your saved draft will stay private.')) {
-          onFinish(true);
-          location.assign(new URL(state.page_url.trim(), window.location.href).href);
-        }
-      }));
+      node.append(button('Reload latest published', () => void reloadConflict()));
       node.append(button('Discard draft', () => void discard()));
+    }
+    if (metadataConflicts.size) {
+      banner(`Another author changed the page's ${[...metadataConflicts].join(' and ')}. Your local settings were kept and will replace those fields if you publish.`);
+    }
+    if (templateNotice) {
+      const node = banner(templateNotice.text);
+      if (templateNotice.warnings?.length) warningList(node, templateNotice.warnings);
     }
     if ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss || lossySourceSwitch()) {
       const node = banner(mode === 'blocks'
@@ -527,6 +641,35 @@ export async function mountEditor(options) {
     }
   }
 
+  async function reloadConflict() {
+    if (busy || !window.confirm('Reload the latest editor content? Your local page settings will be kept.')) return;
+    busy = true;
+    editing.inert = title.inert = settings.inert = true;
+    try {
+      const next = await request(stateUrl);
+      signal.throwIfAborted();
+      if (!validPageState(next)) throw new Error('Invalid editor page state.');
+      const nextMode = defaultMode(next);
+      renderEditor(next, nextMode);
+      adoptState(next);
+      mode = nextMode;
+      title.value = state.name;
+      conflict = state.private_draft_stale ? 'Discard the stale private draft to continue editing.' : undefined;
+      discardGeneration = state.draft_generation;
+      failed = false;
+      version = saved = 0;
+      setStatus(conflict ? 'Conflict' : state.has_private_draft ? 'Draft saved' : 'No private draft');
+    } catch (error) {
+      if (!signal.aborted) captureConflict(error);
+    } finally {
+      editing.inert = title.inert = settings.inert = busy = false;
+      if (!signal.aborted) {
+        if (failed) refreshControls();
+        else redrawAlerts();
+      }
+    }
+  }
+
   async function discard() {
     if (busy || !window.confirm('Discard your draft and any unsaved changes?')) return;
     busy = true;
@@ -617,7 +760,7 @@ export async function mountEditor(options) {
           signal.throwIfAborted();
           if (!validPageState(next)) throw new Error('Invalid editor page state.');
           renderEditor(next, 'blocks');
-          state = next;
+          adoptState(next);
           mode = 'blocks';
           failed = false;
           if (pendingTitle !== null && pendingTitle !== state.name) {
@@ -700,8 +843,9 @@ export async function mountEditor(options) {
       if (!validPublishResponse(result)) {
         throw new Error('Incomplete publish response.');
       }
-      version = saved = 0;
       onPublish(result);
+      version = saved = 0;
+      resetMetadata();
     } catch (error) {
       if (signal.aborted) return;
       if (error.data?.code === 'conversion_loss_confirmation_required') {
@@ -738,7 +882,7 @@ export async function mountEditor(options) {
       if (!validPageState(next)) throw new Error('Invalid editor page state.');
       const nextMode = sourceEnabled(next) && mode === 'blocks' ? 'markdown' : 'blocks';
       renderEditor(next, nextMode);
-      state = next;
+      adoptState(next);
       mode = nextMode;
       title.value = state.name;
       if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';
@@ -1001,6 +1145,7 @@ export async function mountEditor(options) {
 
   function destroy() {
     clearTimeout(timer);
+    clearTimeout(templateTimer);
     dismiss();
     dialog?.close();
     blocks?.destroy();

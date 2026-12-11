@@ -279,4 +279,6 @@
 .ox-edit-settings-fields input[type=checkbox] { inline-size: 1rem; block-size: 1rem; }
 .ox-edit-tag { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .ox-edit-tag .input { flex: 1 1 8rem; }
+.ox-edit-template-controls { display: grid; gap: 0.5rem; min-inline-size: 0; }
+.ox-edit-template-controls .select { max-inline-size: min(100%, 24rem); }
 .ox-edit-settings-fields output { color: var(--muted-foreground); }

@@ -208,7 +208,7 @@ impl MediaManager {
         let id = self.editing_image.ok_or_else(|| laravel::abort(404))?;
         let row = self.image(&host, id).await?;
         images(&host)
-            .rename(actor(&host)?, row.id, &self.image_name)
+            .update_for_page(actor(&host)?, self.page_id, row.id, &self.image_name)
             .await
             .map_err(domain_error)?;
         self.cancel_image_edit();
@@ -224,7 +224,7 @@ impl MediaManager {
         let host: WireHost = cx.extract().await?;
         let row = self.image(&host, id).await?;
         images(&host)
-            .delete(actor(&host)?, row.id)
+            .delete_for_page(actor(&host)?, self.page_id, row.id)
             .await
             .map_err(domain_error)?;
         self.cancel_image_edit();

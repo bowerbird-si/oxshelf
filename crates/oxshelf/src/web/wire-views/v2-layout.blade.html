@@ -318,15 +318,15 @@
                             <span id="meta-edited">Updated {{ screen.updated_relative }}</span>
                             <oxwire:ox-page-status />
                             @if(screen.tags.len() > 0)
-                                <span class="ox-vr"></span>
+                                <span class="ox-vr" data-ox-reader-tag></span>
                                 @foreach(tag in screen.tags)
                                     @if(tag.value != '')
-                                        <span class="badge" data-variant="secondary">
+                                        <span class="badge" data-variant="secondary" data-ox-reader-tag>
                                             <a href="{{ tag.name_url }}">{{ tag.name }}</a>:
                                             <a href="{{ tag.url }}">{{ tag.value }}</a>
                                         </span>
                                     @else
-                                        <a href="{{ tag.url }}" class="badge" data-variant="secondary">{{ tag.label }}</a>
+                                        <a href="{{ tag.url }}" class="badge" data-variant="secondary" data-ox-reader-tag>{{ tag.name }}</a>
                                     @endif
                                 @endforeach
                             @endif
@@ -360,14 +360,22 @@
                         </section>
                     @endif
 
-                    @if(!screen.can_manage_media && screen.attachments.len() > 0)
-                        <section class="ox-section" aria-label="Attachments">
+                    @if(!screen.can_manage_media && screen.reader_attachments)
+                        <section class="ox-section" id="ox-reader-attachments" aria-label="Attachments"
+                            data-endpoint="{{ screen.attachment_endpoint }}">
                             <div class="ox-section-head"><h2>Attachments</h2></div>
                             <ul class="ox-panel-list">
                                 @foreach(attachment in screen.attachments)
                                     <li><a href="{{ attachment.url }}" rel="noopener"><x-lucide-download /><b>{{ attachment.name }}</b></a></li>
                                 @endforeach
                             </ul>
+                            <nav class="ox-action-row" aria-label="Attachment pages">
+                                <a class="btn" data-size="sm" data-variant="outline" data-attachment-step="-1"
+                                    @if(screen.attachments_prev != '') href="{{ screen.attachments_prev }}" @else hidden @endif>Previous attachments</a>
+                                <a class="btn" data-size="sm" data-variant="outline" data-attachment-step="1"
+                                    @if(screen.attachments_next != '') href="{{ screen.attachments_next }}" @else hidden @endif>Next attachments</a>
+                                <output aria-live="polite"></output>
+                            </nav>
                         </section>
                     @endif
 

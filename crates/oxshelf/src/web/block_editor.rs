@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 pub(super) fn allowed(segments: &[&str]) -> Option<&'static str> {
     match segments {
-        ["ajax", "pages", _, "doc"]
-        | ["ajax", "editor", "wikilinks" | "mentions"]
+        ["ajax", "pages", _, "doc" | "attachments"]
+        | ["ajax", "editor", "wikilinks" | "mentions" | "templates"]
         | ["ajax", "editor", "templates", _] => Some("GET, HEAD"),
         ["ajax", "pages", _, "doc-draft"] => Some("POST, DELETE"),
         ["ajax", "pages", _, "doc-publish"] => Some("POST"),
@@ -111,21 +111,12 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
     let tags = TagRepo::new(&req.app.repo)
         .for_entity(actor, link.page.entity.key)
         .await?;
-    let templates: Vec<_> = req
-        .app
-        .repo
-        .editor_templates(actor)
-        .await?
-        .into_iter()
-        .map(|row| json!({"id": row.key.id, "name": row.name}))
-        .collect();
     Ok(json!({
         "page_id": id,
         "editor_variant": variant,
         "tags": tags,
         "template": link.page.template,
         "can_manage_templates": actor.has(Permission::TemplatesManage),
-        "templates": templates,
         "name": page.title,
         "editor": page.editor,
         "doc": page.doc.as_json(),
@@ -191,6 +182,20 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
     let actor = req.member()?;
     let current = repo.load_page_doc_for_edit(actor, id).await?;
     let edit: Edit = body(req)?;
+    if publish
+        && edit
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.chars().count() > 191)
+    {
+        return Ok(response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "code": "validation_error",
+                "error": "Revision summary must be at most 191 characters",
+            }),
+        ));
+    }
     if !publish && (edit.tags.is_some() || edit.template.is_some() || edit.summary.is_some()) {
         return Err(Failure::Invalid("Page metadata is only saved on publish"));
     }
@@ -475,8 +480,9 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
     let (author_name, author_initials, author_hue, author_avatar) =
         wiki::v2_author_info(req, &page.entity).await?;
     let backlinks = wiki::v2_backlinks(req, page.entity.key).await?;
+    let tags = wiki::v2_tag_badges(req, data.get("tags"));
     Ok(Json(json!({
-        "html": html, "name": page.entity.name, "headings": headings, "backlinks": backlinks,
+        "html": html, "name": page.entity.name, "headings": headings, "backlinks": backlinks, "tags": tags,
         "revision_count": page.revision_count, "draft_generation": draft_generation,
         "updated_relative": updated(req, &page.entity), "page_url": req.app.location(&url), "draft": false,
         "author_name": author_name, "author_initials": author_initials,
@@ -486,6 +492,13 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
 }
 
 pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<Response> {
+    if let ["ajax", "pages", id, "attachments"] = segments {
+        let page = wiki::bounded_list_page(req.query.text("page"));
+        let (attachments, has_more) = wiki::reader_attachments(req, wiki::number(id)?, page).await?;
+        return Ok(
+            Json(json!({"attachments": attachments, "page": page, "has_more": has_more})).into_response(),
+        );
+    }
     let actor = req.member()?;
     let repo = &req.app.repo;
     match segments {
@@ -525,12 +538,56 @@ pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<
                 _ => edit(req, id, *action == "doc-publish").await,
             }
         }
-        ["ajax", "editor", "templates", id] => {
-            let doc = repo.editor_template_doc(actor, wiki::number(id)?).await?;
+        ["ajax", "editor", "templates"] => {
+            let page = wiki::bounded_list_page(req.query.text("page"));
+            let limit = wiki::READER_PAGE_SIZE;
+            let (rows, total) = repo
+                .editor_templates(actor, req.query.text("search").trim(), page, limit)
+                .await?;
+            let templates: Vec<_> = rows
+                .into_iter()
+                .map(|row| json!({"id": row.key.id, "name": row.name}))
+                .collect();
+            let has_more = u64::from(page) * u64::from(limit) < total;
             Ok(
-                Json(json!({"doc": doc.as_json(), "markdown": oxshelf_core::doc::render_markdown(&doc)?}))
+                Json(json!({"templates": templates, "page": page, "has_more": has_more, "total": total}))
                     .into_response(),
             )
+        }
+        ["ajax", "editor", "templates", id] => {
+            let (native, projection) = repo
+                .editor_template_content(actor, wiki::number(id)?, req.query.text("mode") == "markdown")
+                .await?;
+            if let Some(markdown) = native {
+                return Ok(
+                    Json(json!({"markdown": markdown, "conversion_warnings": [], "lossless": true}))
+                        .into_response(),
+                );
+            }
+            let projection = projection.ok_or(Failure::Internal)?;
+            let warnings: Vec<_> = projection
+                .warnings
+                .iter()
+                .map(|warning| warning.message())
+                .collect();
+            if projection.rejected {
+                return Ok(response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "code": "validation_error",
+                        "error": "Template source could not be converted within editor limits",
+                        "conversion_warnings": warnings,
+                        "lossless": false,
+                    }),
+                ));
+            }
+            Ok(Json(json!({
+                "doc": projection.doc.as_json(),
+                "markdown": oxshelf_core::doc::render_markdown(&projection.doc)?,
+                "conversion_warnings": warnings,
+                "lossless": projection.lossless,
+            }))
+            .into_response())
         }
         ["ajax", "editor", kind] => {
             let query = req.query.text("q").trim();

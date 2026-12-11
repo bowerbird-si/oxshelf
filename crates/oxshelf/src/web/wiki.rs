@@ -14,6 +14,40 @@ use oxshelf_core::{
     trash::TrashCan,
 };
 
+pub(super) const READER_PAGE_SIZE: u32 = 25;
+
+pub(super) fn bounded_list_page(value: &str) -> u32 {
+    value.parse::<u32>().unwrap_or(1).clamp(1, u32::MAX - 1)
+}
+
+pub(super) async fn reader_attachments(
+    req: &WebRequest<'_>,
+    id: u64,
+    page: u32,
+) -> Result<(Vec<Value>, bool)> {
+    let service = AttachmentService::new(&req.app.repo, &req.app.media_storage).for_page_manager();
+    let (rows, more) = service
+        .list_page(
+            req.actor()?,
+            id,
+            READER_PAGE_SIZE,
+            u64::from(page - 1) * u64::from(READER_PAGE_SIZE),
+        )
+        .await?;
+    let rows = rows
+        .into_iter()
+        .filter_map(|row| {
+            let url = if row.external {
+                row.external_url()?
+            } else {
+                req.app.location(&format!("/attachments/{}", row.id))
+            };
+            Some(json!({"name":row.name, "url":url}))
+        })
+        .collect();
+    Ok((rows, more))
+}
+
 pub(super) fn number<T: std::str::FromStr>(input: &str) -> Result<T> {
     input.parse().map_err(|_| missing())
 }
@@ -2441,7 +2475,7 @@ async fn selector(req: &WebRequest<'_>) -> Result<Response> {
     req.render("entities.list", json!({"entities":entities}))
 }
 
-fn v2_tag_badges(req: &WebRequest<'_>, raw_tags: Option<&Value>) -> Vec<Value> {
+pub(super) fn v2_tag_badges(req: &WebRequest<'_>, raw_tags: Option<&Value>) -> Vec<Value> {
     let tag_search = |filter: &str| {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("term", filter)
@@ -3085,26 +3119,16 @@ async fn render_v2_page(
             Err(error) => return Err(error.into()),
         }
     };
-    let (attachments, can_read_media) = if can_manage_media {
-        (Vec::new(), true)
+    let attachment_page = bounded_list_page(req.query.text("attachments_page"));
+    let (attachments, attachments_more, can_read_media) = if can_manage_media {
+        (Vec::new(), false, true)
     } else {
-        match attachment_service.list_page(actor, page_id, 25, 0).await {
-            Ok((rows, _)) => (rows, true),
-            Err(oxshelf_core::DomainError::NotFound) => (Vec::new(), false),
-            Err(error) => return Err(error.into()),
+        match reader_attachments(req, page_id, attachment_page).await {
+            Ok((rows, more)) => (rows, more, true),
+            Err(Failure::Status(StatusCode::NOT_FOUND)) => (Vec::new(), false, false),
+            Err(error) => return Err(error),
         }
     };
-    let attachments: Vec<_> = attachments
-        .iter()
-        .filter_map(|row| {
-            let url = if row.external {
-                row.external_url()?
-            } else {
-                req.app.location(&format!("/attachments/{}", row.id))
-            };
-            Some(json!({"name":row.name, "url":url}))
-        })
-        .collect();
     let disabled = SettingsRepo::new(repo).get("app-disable-comments").await?;
     let comments_enabled = can_read_media
         && match disabled {
@@ -3116,6 +3140,11 @@ async fn render_v2_page(
             Value::Null => true,
         };
     let page_base_path = url(&page.entity, &book.slug, false);
+    let attachment_link = |page| {
+        req.app.location(&format!(
+            "{page_base_path}?attachments_page={page}#ox-reader-attachments"
+        ))
+    };
     let reference_count = backlinks.len();
     let references_url = req.app.location(&format!("{page_base_path}/references"));
     let can_edit = access(req, &page.entity, Permission::PageUpdate).await?;
@@ -3157,6 +3186,10 @@ async fn render_v2_page(
             "reference_count": reference_count,
             "references_url": references_url,
             "attachments": attachments,
+            "reader_attachments": can_read_media && (!attachments.is_empty() || attachment_page > 1 || attachments_more),
+            "attachment_endpoint": req.app.location(&format!("/ajax/pages/{page_id}/attachments")),
+            "attachments_prev": if attachment_page > 1 { attachment_link(attachment_page - 1) } else { String::new() },
+            "attachments_next": if attachments_more { attachment_link(attachment_page + 1) } else { String::new() },
             "can_manage_media": can_manage_media,
             "comments_enabled": comments_enabled,
         })),

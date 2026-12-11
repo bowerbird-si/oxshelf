@@ -681,6 +681,41 @@
     return true;
   }
 
+  function publishTagUrl(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) throw new Error('Incomplete publish response.');
+    const url = new URL(raw, location.href);
+    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== location.origin
+      || url.username || url.password || url.pathname.startsWith('//')) {
+      throw new Error('Invalid publish tag URL.');
+    }
+    return raw.trim();
+  }
+
+  function tagLink(text, href) {
+    const link = document.createElement('a');
+    link.textContent = text;
+    link.href = href;
+    return link;
+  }
+
+  function updateReaderTags(meta, tags) {
+    if (!meta) return;
+    $$('[data-ox-reader-tag]', meta).forEach((badge) => badge.remove());
+    if (!tags.length) return;
+    const divider = document.createElement('span');
+    divider.className = 'ox-vr';
+    divider.dataset.oxReaderTag = '';
+    meta.append(divider);
+    for (const tag of tags) {
+      const badge = tag.value ? document.createElement('span') : tagLink(tag.name, tag.url);
+      badge.className = 'badge';
+      badge.dataset.variant = 'secondary';
+      badge.dataset.oxReaderTag = '';
+      if (tag.value) badge.append(tagLink(tag.name, tag.nameUrl), ': ', tagLink(tag.value, tag.url));
+      meta.append(badge);
+    }
+  }
+
   function updatePublishedPage(result) {
     const active = inlineEditor;
     if (!active) return;
@@ -691,9 +726,15 @@
       || !result.page_url.trim()
       || !Array.isArray(result.headings)
       || !result.headings.every((h) => h && typeof h.id === 'string' && typeof h.text === 'string')
-      || !Array.isArray(result.backlinks)) {
+      || !Array.isArray(result.backlinks) || !Array.isArray(result.tags)) {
       throw new Error('Incomplete publish response.');
     }
+    const tags = result.tags.map((tag) => {
+      if (!tag || typeof tag.name !== 'string' || typeof tag.value !== 'string') {
+        throw new Error('Incomplete publish response.');
+      }
+      return { name: tag.name, value: tag.value, url: publishTagUrl(tag.url), nameUrl: publishTagUrl(tag.name_url) };
+    });
     const backlinkKinds = new Set(['page', 'book', 'chapter', 'shelf']);
     const validatedBacklinks = [];
     for (const bl of result.backlinks) {
@@ -779,6 +820,7 @@
       if (updated && updated.parentElement === meta) meta.insertBefore(who, updated);
       else meta.prepend(who);
     }
+    updateReaderTags(meta, tags);
     const crumb = $('header.ox-top #crumb-title');
     if (crumb) crumb.textContent = result.name;
     const rail = $('.ox-doc > aside.ox-rail');
@@ -1030,9 +1072,73 @@
     },
   };
 
+  async function paginateReaderAttachments(link, section) {
+    if (section.getAttribute('aria-busy') === 'true') return;
+    const list = $('.ox-panel-list', section);
+    const status = $('output', section);
+    const target = new URL(link.href);
+    const page = Number(target.searchParams.get('attachments_page'));
+    section.setAttribute('aria-busy', 'true');
+    status.textContent = 'Loading attachments…';
+    try {
+      const endpoint = new URL(section.dataset.endpoint, location.href);
+      endpoint.searchParams.set('page', String(page));
+      const response = await fetch(endpoint, { cache: 'no-store', headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error('Attachment list unavailable.');
+      const result = await response.json();
+      if (!section.isConnected) return;
+      if (result.page !== page || typeof result.has_more !== 'boolean'
+        || !Array.isArray(result.attachments) || result.attachments.length > 25) {
+        throw new Error('Invalid attachment list.');
+      }
+      const rows = result.attachments.map(({ name, url }) => {
+        if (typeof name !== 'string' || typeof url !== 'string') throw new Error('Invalid attachment.');
+        const href = new URL(url, location.href);
+        if (!['http:', 'https:'].includes(href.protocol)) throw new Error('Invalid attachment link.');
+        const item = document.createElement('li');
+        const anchor = tagLink('', url);
+        anchor.rel = 'noopener';
+        const label = document.createElement('b');
+        label.textContent = name;
+        anchor.append(label);
+        item.append(anchor);
+        return item;
+      });
+      list.replaceChildren(...rows);
+      for (const step of $$('[data-attachment-step]', section)) {
+        const previous = step.dataset.attachmentStep === '-1';
+        const show = previous ? page > 1 : result.has_more;
+        step.hidden = !show;
+        if (show) {
+          const href = new URL(target);
+          href.searchParams.set('attachments_page', String(page + (previous ? -1 : 1)));
+          step.href = href.href;
+        } else step.removeAttribute('href');
+      }
+      status.textContent = rows.length ? `Attachment page ${page}` : 'No attachments on this page';
+      if (link.hidden) $('a[data-attachment-step]:not([hidden])', section)?.focus();
+      const current = new URL(location.href);
+      current.searchParams.set('attachments_page', String(page));
+      history.replaceState(history.state, '', current);
+    } catch (error) {
+      status.textContent = 'Could not load attachments. Try again.';
+    } finally {
+      section.removeAttribute('aria-busy');
+    }
+  }
+
   document.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+
+    const attachmentPage = target.closest('a[data-attachment-step][href]');
+    const readerAttachments = $('#ox-reader-attachments[data-endpoint]');
+    if (attachmentPage && readerAttachments?.contains(attachmentPage) && event.button === 0
+      && !event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      void paginateReaderAttachments(attachmentPage, readerAttachments);
+      return;
+    }
 
     const media = target.closest('[data-ox-media-open]');
     const dialog = $('#ox-media-dialog');

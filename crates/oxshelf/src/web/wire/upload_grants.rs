@@ -1,19 +1,22 @@
 //! Page authorization for OxWire's temporary upload protocol. OxWire still
 //! owns the snapshot checksum, signed routes, ticket MAC and session binding.
 
-use super::{Failure, Result, WebRequest};
+use super::{BINDING, Failure, Result, WebRequest};
 use crate::web::{forbidden, input::QueryParams};
 use oxshelf_core::{DomainError, attachments::AttachmentService, permissions::Permission};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path};
+use subtle::ConstantTimeEq;
 
 const MANAGER: &str = "ox-media-manager";
 
 #[derive(Serialize, Deserialize)]
 struct Grant {
     user_id: u32,
+    // Older unbound records must still deserialize for expiry cleanup.
+    session_scope: Option<[u8; 32]>,
     page_id: u64,
     component: String,
     instance: String,
@@ -70,6 +73,21 @@ fn key(ticket: &str) -> String {
     format!("{}.json", hex::encode(Sha256::digest(ticket.as_bytes())))
 }
 
+fn session_scope(req: &WebRequest<'_>) -> Result<[u8; 32]> {
+    let binding = req
+        .session
+        .wire
+        .get(BINDING)
+        .and_then(Value::as_str)
+        .ok_or_else(forbidden)?;
+    let mut hash = Sha256::new();
+    for field in [binding, req.session.csrf.as_str()] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    Ok(hash.finalize().into())
+}
+
 pub(in crate::web) async fn authorize_ingress(req: &WebRequest<'_>) -> Result<()> {
     let actor = req.member()?;
     let component = unique(&req.query, "component")?;
@@ -87,7 +105,11 @@ pub(in crate::web) async fn authorize_ingress(req: &WebRequest<'_>) -> Result<()
         .join(key(ticket));
     let bytes = tokio::fs::read(path).await.map_err(|_| forbidden())?;
     let grant: Grant = serde_json::from_slice(&bytes).map_err(|_| forbidden())?;
-    if grant.expires <= now()
+    let incoming = session_scope(req)?;
+    if !grant
+        .session_scope
+        .is_some_and(|scope| bool::from(scope.ct_eq(&incoming)))
+        || grant.expires <= now()
         || grant.user_id != actor.id()
         || grant.component != component
         || grant.instance != instance
@@ -192,6 +214,7 @@ pub(super) async fn persist(req: &WebRequest<'_>, body: &[u8]) -> Result<()> {
                 key(ticket),
                 Grant {
                     user_id,
+                    session_scope: Some(session_scope(req)?),
                     page_id,
                     component: component.into(),
                     instance: instance.into(),

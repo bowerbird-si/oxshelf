@@ -117,6 +117,7 @@ async function run() {
   const requests = [];
   const responses = [];
   const intentionalConflict = new Set();
+  const rejectedTemplate = `${fixture.base}/ajax/editor/templates/${fixture.rejected_id}?mode=blocks`;
   await Promise.all(['Page', 'Runtime', 'Network', 'Log'].map((domain) => cdp.send(`${domain}.enable`)));
   cdp.on('Runtime.consoleAPICalled', ({ type, args }) => {
     const message = args.map((a) => a.value ?? a.description).join(' ');
@@ -132,15 +133,17 @@ async function run() {
   });
   cdp.on('Log.entryAdded', ({ entry }) => {
     if (entry.source === 'security') violations.push(entry.text);
-    if (entry.level === 'error' && !(entry.source === 'network' && intentionalConflict.has(entry.url)
-        && entry.text.includes('409'))) errors.push(entry.text);
+    if (entry.level === 'error' && !(entry.source === 'network'
+        && ((intentionalConflict.has(entry.url) && entry.text.includes('409'))
+          || (entry.url === rejectedTemplate && entry.text.includes('422'))))) errors.push(entry.text);
   });
   cdp.on('Network.loadingFailed', (event) => {
     if (!event.canceled) failed.push(event.errorText);
   });
   cdp.on('Network.requestWillBeSent', ({ request }) => requests.push({ ...request, at: Date.now() }));
   cdp.on('Network.responseReceived', ({ type, response }) => {
-    if (response.status >= 400 && !(response.status === 409 && intentionalConflict.has(response.url))) {
+    if (response.status >= 400 && !(response.status === 409 && intentionalConflict.has(response.url))
+      && !(response.status === 422 && response.url === rejectedTemplate)) {
       failed.push(`${response.status} ${response.url}`);
     }
     responses.push({ type, ...response });
@@ -1182,13 +1185,11 @@ async function run() {
     const editor = root.editor;
     if (!editor) throw new Error('missing Tiptap editor instance on .tiptap');
     const table = [...root.querySelectorAll('table')].find((el) => el.textContent.includes('FullSpan64'));
-    table.scrollIntoView({ block: 'center' });
-    await new Promise((r) => setTimeout(r, 50));
     const dstCell = [...table.querySelectorAll('td')].find((el) => el.textContent.includes('FullSpan64'));
     const srcA = [...table.querySelectorAll('td')].find((el) => el.textContent.includes('MoveSrcA'));
     const srcB = [...table.querySelectorAll('td')].find((el) => el.textContent.includes('MoveSrcB'));
     const beforeHtml = table.outerHTML;
-    root.focus();
+    root.focus({ preventScroll: true });
     const range = document.createRange();
     range.setStart(srcA.querySelector('p').firstChild, 0);
     range.setEnd(srcB.querySelector('p').firstChild, 4);
@@ -1197,6 +1198,7 @@ async function run() {
     sel.addRange(range);
     document.dispatchEvent(new Event('selectionchange'));
     await new Promise((r) => setTimeout(r, 50));
+    table.scrollIntoView({ block: 'center', behavior: 'instant' });
     const srcRect = srcA.getBoundingClientRect();
     const dstRect = dstCell.getBoundingClientRect();
     const dropEvents = [];
@@ -1359,6 +1361,7 @@ async function run() {
     ];
     const validMeta = {
       backlinks: [],
+      tags: [],
       author_name: 'Admin',
       author_initials: 'A',
       author_hue: 'ox-avatar-hue-1',
@@ -1695,11 +1698,16 @@ async function run() {
   await fill('[aria-label="Tag value"]', 'Docs');
   await fill('.ox-edit-settings label:has(input:not([type=checkbox])) input', 'Documented the browser example');
   await click('.ox-edit-settings input[type=checkbox]');
-  await cdp.eval(`(() => {
-    const picker = document.querySelector('[aria-label="Page template"]');
-    picker.value = ${JSON.stringify(String(fixture.template_id))};
-    picker.dispatchEvent(new Event('change', {bubbles:true}));
-  })()`);
+  const templatePicker = '[aria-label="Page template"]';
+  const templateSearch = '[aria-label="Search templates"]';
+  const selectTemplate = async (id) => {
+    await cdp.waitFor(`Boolean(document.querySelector(${JSON.stringify(templatePicker + ' option[value="' + id + '"]')}))`, `template ${id} available`);
+    await fill(templatePicker, String(id));
+  };
+  await fill(templateSearch, 'Browser template');
+  await cdp.waitFor("document.querySelector('.ox-edit-template-controls output')?.textContent === '27 templates · Page 1'", 'first page of admin templates');
+  await clickText('Next templates');
+  await selectTemplate(fixture.template_id);
   await clickText('Insert template');
   await cdp.waitFor("document.querySelector('.tiptap')?.textContent.includes('Inserted from template')", 'published template inserted');
   await cdp.waitFor(status('Draft saved'), 'body autosaved without losing pending metadata');
@@ -1806,6 +1814,138 @@ async function run() {
   await click('.ox-edit-settings summary');
   assert.equal(await cdp.eval(`document.querySelector('.ox-edit-settings input[type=checkbox]').checkVisibility()`), false);
   assert.equal(await cdp.eval(`document.querySelector('[aria-label="Page template"]').checkVisibility()`), true);
+  await fill(templateSearch, 'Browser template');
+  await cdp.waitFor("document.querySelector('.ox-edit-template-controls output')?.textContent === '26 templates · Page 1'", 'template count excludes hidden book');
+  await clickText('Next templates');
+  await selectTemplate(fixture.template_id);
+  assert.deepEqual(await cdp.eval(`[...document.querySelectorAll(${JSON.stringify(templatePicker + ' option')})].map(node => node.textContent)`),
+    ['Choose a template', 'Browser template 26']);
+
+  phase = 'reader attachment pagination and file access';
+  const useSession = (value) => cdp.send('Network.setCookie', { name: fixture.cookie, value, url: fixture.base, path: '/docs' });
+  await useSession(fixture.reader);
+  await navigate(fixture.reader_page, "document.querySelector('#ox-reader-attachments') && !document.querySelector('[data-ox-media-manager]')");
+  const readerList = "#ox-reader-attachments .ox-panel-list";
+  assert.equal(await cdp.eval(`document.querySelectorAll(${JSON.stringify(readerList + ' li')}).length`), 25);
+  await click('#ox-reader-attachments [data-attachment-step="1"]');
+  await cdp.waitFor(`document.querySelector(${JSON.stringify(readerList)})?.textContent.includes('Reader attachment 26.txt')`, 'read-only attachment second page');
+  const download = await cdp.eval(`document.querySelector(${JSON.stringify(readerList + ' a')})?.getAttribute('href')`);
+  assert.equal(download, `/docs/attachments/${fixture.reader_attachment}`);
+  const downloaded = await fetch(new URL(download, fixture.base), { headers: { cookie: `${fixture.cookie}=${fixture.reader}` } });
+  assert.equal(downloaded.status, 200);
+  assert.equal(await downloaded.text(), 'Reader attachment download');
+  await click('#ox-reader-attachments [data-attachment-step="-1"]');
+  await cdp.waitFor(`document.querySelectorAll(${JSON.stringify(readerList + ' li')}).length === 25`, 'read-only attachment previous page');
+
+  phase = 'template conversion reports warnings and rejects without editing';
+  await useSession(fixture.session);
+  await navigate(fixture.managed, visible('#prose'));
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'template target open');
+  await click('.ox-edit-settings summary');
+  await fill(templateSearch, 'Rejected HTML template');
+  await selectTemplate(fixture.rejected_id);
+  const untouched = await cdp.eval("document.querySelector('.tiptap').innerHTML");
+  await clickText('Insert template');
+  await cdp.waitFor("document.querySelector('.ox-edit-alerts')?.textContent.includes('Template source could not be converted')", 'explicit template conversion rejection');
+  assert.equal(await cdp.eval("document.querySelector('.tiptap').innerHTML"), untouched);
+  await fill(templateSearch, 'Lossy HTML template');
+  await selectTemplate(fixture.lossy_id);
+  await clickText('Insert template');
+  await cdp.waitFor("document.querySelector('.tiptap')?.textContent.includes('Legacy template text') && document.querySelector('.ox-edit-alerts')?.textContent.includes('Some template formatting could not be preserved')", 'lossy blocks inserted with visible warnings');
+  await confirmAction(() => clickText('Cancel'));
+
+  const sharedUrl = `${fixture.base}/ajax/pages/${fixture.shared_id}/doc`;
+  const editorJson = async (url, session, options = {}) => {
+    const response = await fetch(url, { ...options, headers: { cookie: `${fixture.cookie}=${session}`, ...options.headers } });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  phase = 'native template insertion in Markdown';
+  await navigate(fixture.shared_page, visible('#prose'));
+  const csrf = await cdp.eval("document.querySelector('meta[name=csrf-token]').content");
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'native Markdown target open');
+  await click('.ox-edit-settings summary');
+  await fill(templateSearch, 'Native Markdown template');
+  await selectTemplate(fixture.native_id);
+  await cdp.eval(`${markdownContent}.focus()`);
+  await keys('a', 'KeyA', 2);
+  await clickText('Insert template');
+  await cdp.waitFor(`${markdownContent}?.textContent.includes('Template Setext')`, 'native template source inserted');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'native template published');
+  assert.equal((await editorJson(sharedUrl, fixture.session)).raw_markdown, fixture.native_markdown);
+
+  phase = 'coauthor metadata refresh and conflicts across modes';
+  async function publishOtherAuthor(value, template) {
+    const state = await editorJson(sharedUrl, fixture.session);
+    await editorJson(`${sharedUrl}-publish`, fixture.session, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+      body: JSON.stringify({
+        expected_revision_count: state.revision_count,
+        expected_draft_generation: state.draft_generation,
+        markdown: state.raw_markdown,
+        tags: [{ name: 'Team', value }],
+        template,
+      }),
+    });
+  }
+  await useSession(fixture.coauthor);
+  await navigate(fixture.shared_page, visible('#prose'));
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'coauthor editor open');
+  await publishOtherAuthor('Server choice', true);
+  await clickText('Switch to Blocks');
+  await cdp.waitFor(visible('.tiptap'), 'coauthor switches to Blocks');
+  await click('.ox-edit-settings summary');
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Tag value"]').value`), 'Server choice');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-settings input[type=checkbox]').checked"), true);
+  await replaceSelection('.tiptap p', 'Coauthor body edit');
+  await clickText('Publish');
+  await cdp.waitFor("document.querySelector('#prose')?.textContent.includes('Coauthor body edit') && document.querySelector('#prose').checkVisibility()", 'coauthor body published');
+  let committed = await editorJson(sharedUrl, fixture.coauthor);
+  assert.deepEqual(committed.tags, [{ name: 'Team', value: 'Server choice' }]);
+  assert.equal(committed.template, true);
+
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'coauthor reopens blocks');
+  await click('.ox-edit-settings summary');
+  await fill('[aria-label="Tag value"]', 'Local choice');
+  await publishOtherAuthor('Second server choice', false);
+  await clickText('Switch to Markdown');
+  await cdp.waitFor(`${markdownVisible} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Another author changed')`, 'locally dirty tags warn on server metadata change');
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Tag value"]').value`), 'Local choice');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-settings input[type=checkbox]').checked"), false);
+  committed = await editorJson(sharedUrl, fixture.coauthor);
+  assert.deepEqual(committed.tags, [{ name: 'Team', value: 'Second server choice' }]);
+  await confirmAction(() => clickText('Cancel'));
+
+  phase = 'inline publish refreshes tag badges and search links';
+  await useSession(fixture.session);
+  await navigate(fixture.reader_page, visible('#prose'));
+  const tagLinks = () => cdp.eval(`[...document.querySelectorAll('header.ox-head [data-ox-reader-tag] a, header.ox-head a[data-ox-reader-tag]')]
+    .map(a => [a.textContent, a.getAttribute('href')])`);
+  for (const [action, value] of [['add', 'Docs'], ['edit', 'Guides'], ['remove', '']]) {
+    await click('a[data-ox-edit-href]');
+    await cdp.waitFor(visible('.tiptap'), `inline tag ${action} editor open`);
+    await click('.ox-edit-settings summary');
+    if (action === 'add') {
+      await clickText('Add tag');
+      await fill('[aria-label="Tag name"]', 'Topic');
+    }
+    if (action === 'remove') await clickText('Remove tag');
+    else await fill('[aria-label="Tag value"]', value);
+    await clickText('Publish');
+    await cdp.waitFor(visible('#prose'), `inline tag ${action} published`);
+    assert.deepEqual(await tagLinks(), action === 'remove' ? [] : [
+      ['Topic', '/docs/search?term=%5BTopic%5D'],
+      [value, `/docs/search?term=%5BTopic%3D${value}%5D`],
+    ]);
+    if (action === 'remove') assert.equal(await cdp.eval("document.querySelector('header.ox-head [data-ox-reader-tag]')"), null);
+  }
+
   await cdp.send('Network.deleteCookies', { name: fixture.cookie, url: fixture.base, path: '/docs' });
   await navigate('/login', "document.querySelector('link[href*=\"/dist/v2.css\"]') && document.querySelector('input[type=password]')");
   const retired = /\/libs\/tinymce\/|\/dist\/(?:app\.js|styles\.css|wysiwyg\.js|markdown\.js|code\.js|legacy-modes\.js)(?:[?#]|$)/u;

@@ -656,6 +656,7 @@ impl Repository {
             name: input.name.or(Some(source_title.as_str())),
             summary: input.summary,
             template: input.template,
+            tags: input.tags.clone(),
             ..Default::default()
         };
         if page.draft {

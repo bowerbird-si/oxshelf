@@ -63,6 +63,13 @@ pub struct ConversionResult {
     /// assert!(oxshelf_core::doc::from_html("<p>Hello</p>").lossless);
     /// ```
     pub lossless: bool,
+    /// Whether conversion could not produce a valid projection within its limits.
+    ///
+    /// ```
+    /// let result = oxshelf_core::doc::from_html(&"x".repeat(2_097_153));
+    /// assert!(result.rejected);
+    /// ```
+    pub rejected: bool,
 }
 
 type Attrs = Map<String, Value>;
@@ -140,13 +147,17 @@ fn json_string_bytes(value: &str) -> usize {
 fn result(doc: Doc, warnings: BTreeSet<ConversionWarning>) -> ConversionResult {
     ConversionResult {
         doc,
+        rejected: false,
         lossless: warnings.is_empty(),
         warnings: warnings.into_iter().collect(),
     }
 }
 
 fn rejected(reason: &str) -> ConversionResult {
-    result(Doc::empty(), BTreeSet::from([ConversionWarning(reason.into())]))
+    ConversionResult {
+        rejected: true,
+        ..result(Doc::empty(), BTreeSet::from([ConversionWarning(reason.into())]))
+    }
 }
 
 /// Converts legacy Lexical and TinyMCE HTML without executing markup.
@@ -222,13 +233,19 @@ fn from_html_inner(
         converter.warnings.insert(ConversionWarning(
             "Legacy content exceeds the conversion output budget".into(),
         ));
-        return result(Doc::empty(), converter.warnings);
+        return ConversionResult {
+            rejected: true,
+            ..result(Doc::empty(), converter.warnings)
+        };
     };
     let doc = match validate(&output.value) {
         Ok(doc) => doc,
         Err(error) => {
             converter.warn(format!("Legacy structure exceeds schema v1: {error}"));
-            Doc::empty()
+            return ConversionResult {
+                rejected: true,
+                ..result(Doc::empty(), converter.warnings)
+            };
         }
     };
     // Cross-check exact graph wikilinks (across the full document budget) and

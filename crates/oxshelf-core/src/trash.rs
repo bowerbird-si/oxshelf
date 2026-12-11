@@ -413,6 +413,8 @@ impl<'a> TrashCan<'a> {
         actor.require(Permission::SettingsManage)?;
         let repo = self.0;
         let mut tx = repo.begin_domain().await?;
+        let actor = repo.user_context_on(&mut tx, actor.id()).await?;
+        actor.require(Permission::SettingsManage)?;
         let deletion = self
             .deletion_on(&mut tx, id)
             .await?
@@ -543,6 +545,8 @@ impl<'a> TrashCan<'a> {
     pub async fn destroy_from_deletion(&self, actor: &UserContext, id: u32) -> DomainResult<usize> {
         actor.require(Permission::SettingsManage)?;
         let mut tx = self.0.begin_domain().await?;
+        let actor = self.0.user_context_on(&mut tx, actor.id()).await?;
+        actor.require(Permission::SettingsManage)?;
         let deletion = self
             .deletion_on(&mut tx, id)
             .await?
@@ -568,6 +572,8 @@ impl<'a> TrashCan<'a> {
     pub async fn empty_recycle_bin(&self, actor: &UserContext) -> DomainResult<usize> {
         actor.require(Permission::SettingsManage)?;
         let mut tx = self.0.begin_domain().await?;
+        let actor = self.0.user_context_on(&mut tx, actor.id()).await?;
+        actor.require(Permission::SettingsManage)?;
         let table = self.0.table("deletions");
         let deletions: Vec<Deletion> = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} ORDER BY id FOR UPDATE"

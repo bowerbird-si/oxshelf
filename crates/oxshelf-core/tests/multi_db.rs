@@ -744,6 +744,27 @@ async fn substrings(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
 
     let book = book(&repo, &admin).await?;
     let page = page(&repo, &admin, book, "My Page").await?;
+    for name in ["Template 50%_A", "Template 50%_B", "Template 50XX"] {
+        repo.create_page(
+            &admin,
+            book.id,
+            None,
+            &PageInput {
+                name: Some(name),
+                template: Some(true),
+                html: Some("<p>Template</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    let (page_two, total) = repo.editor_templates(&admin, "template 50%_", 2, 1).await?;
+    assert_eq!(total, 2);
+    assert_eq!(
+        page_two.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["Template 50%_B"]
+    );
+
     let config = OxShelfConfig::from_pairs([("APP_ENV", "testing")])?;
     let root = tempfile::tempdir()?;
     let disks = MediaStorage::new(&config, root.path())?;
