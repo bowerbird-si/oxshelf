@@ -387,13 +387,29 @@ async fn verify_v2_target_runtime(pool: DbPool, prefix: TablePrefix, fixture: Ta
         resolved_links, 1,
         "wikilink from subpage to Legacy Rehearsal Page must resolve on {conn}"
     );
-    let parent_page_reply = client
+    // Boot the default v2 shell (no legacy theme override) against the same cut-over DB & session
+    // directory and assert the rendered backlinks panel lists `Wave 6 Cutover Child`.
+    let v2_config = rehearsal_config_for_target(conn, db_database, prefix.as_str(), "")?;
+    let v2_services = Services::load(&v2_config, root.path()).map_err(|e| e.to_string())?;
+    let v2_app = Arc::new(WebApp::new(v2_config, repo.clone(), v2_services, root.path())?);
+    let v2_router = v2_app.manual_queue_router();
+    let mut v2_client = CookieClient::new(&v2_router);
+    v2_client.cookie = client.cookie.clone();
+    let parent_page_reply = v2_client
         .get("/kb/books/legacy-rehearsal-book/page/legacy-rehearsal-page")
         .await?;
     assert_eq!(parent_page_reply.status, StatusCode::OK);
+    let parent_html = parent_page_reply.text()?;
+    let backlinks_start = parent_html
+        .find("data-ox-rail-backlinks")
+        .ok_or("v2 parent page missing data-ox-rail-backlinks section")?;
+    let backlinks_section = parent_html[backlinks_start..]
+        .split("</section>")
+        .next()
+        .ok_or("unterminated data-ox-rail-backlinks section")?;
     assert!(
-        parent_page_reply.text()?.contains("Wave 6 Cutover Child"),
-        "parent page must display backlink/child reference to Wave 6 Cutover Child on {conn}"
+        backlinks_section.contains("ox-backlinks") && backlinks_section.contains("Wave 6 Cutover Child"),
+        "rendered backlinks panel must list Wave 6 Cutover Child on {conn}: {backlinks_section}"
     );
 
     let webhooks = WebhookRepo::new(&repo);

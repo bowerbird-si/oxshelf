@@ -198,15 +198,9 @@ func VerifyOxShelfSignature(header string, rawBody []byte, secret string, tolera
 	if !hasTS || len(signatures) == 0 {
 		return false
 	}
-	now := time.Now().Unix()
-	maxSkew := int64(tolerance / time.Second)
-	var diff uint64
-	if now >= ts {
-		diff = uint64(now) - uint64(ts)
-	} else {
-		diff = uint64(ts) - uint64(now)
-	}
-	if diff > uint64(maxSkew) {
+	now := time.Now()
+	signedAt := time.Unix(ts, 0)
+	if signedAt.Before(now.Add(-tolerance)) || signedAt.After(now.Add(tolerance)) {
 		return false
 	}
 
