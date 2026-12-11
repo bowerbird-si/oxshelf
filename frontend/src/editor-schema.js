@@ -1,15 +1,100 @@
 import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { undo, redo, history } from '@tiptap/pm/history';
-import { DOMSerializer } from '@tiptap/pm/model';
-import { Plugin } from '@tiptap/pm/state';
+import { DOMSerializer, Fragment, Slice } from '@tiptap/pm/model';
+import { Plugin, Selection } from '@tiptap/pm/state';
+import { ReplaceStep } from '@tiptap/pm/transform';
 
 const MAX_TEXT_NODE_BYTES = 128 * 1024;
 const MAX_MERMAID_BYTES = 64 * 1024;
+const MAX_SCENE_BYTES = 512 * 1024;
+const MAX_JSON_DEPTH = 32;
+const MAX_TABLE_ROWS = 500;
+const MAX_TABLE_COLS = 64;
+const MAX_TABLE_CELLS = 5000;
 const utf8Encoder = new TextEncoder();
 const utf8ByteSize = (text) => utf8Encoder.encode(text).length;
+const hasLoneSurrogate = (text) => {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+};
+const sanitizeTextString = (text) => {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text.slice(i, i + 2);
+        i += 1;
+      } else {
+        out += '\ufffd';
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\ufffd';
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+};
 const safeAttrString = (value, limit = 4096) => (
-  typeof value === 'string' && !value.includes('\0') && utf8ByteSize(value) <= limit ? value : null
+  typeof value === 'string'
+  && !value.includes('\0')
+  && !hasLoneSurrogate(value)
+  && utf8ByteSize(value) <= limit
+    ? value
+    : null
 );
+const jsonDepthAndWellFormed = (value, remaining) => {
+  if (remaining <= 0) return false;
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') return !hasLoneSurrogate(value);
+  if (Array.isArray(value)) return value.every((item) => jsonDepthAndWellFormed(item, remaining - 1));
+  if (typeof value === 'object') {
+    for (const [key, entry] of Object.entries(value)) {
+      if (hasLoneSurrogate(key) || !jsonDepthAndWellFormed(entry, remaining - 1)) return false;
+    }
+    return true;
+  }
+  return false;
+};
+function safeDrawingScene(sceneCandidate, rawSceneCandidate) {
+  if (typeof rawSceneCandidate === 'string'
+    && !hasLoneSurrogate(rawSceneCandidate)
+    && utf8ByteSize(rawSceneCandidate) <= MAX_SCENE_BYTES) {
+    try {
+      const checked = JSON.parse(rawSceneCandidate);
+      if (((checked !== null && typeof checked === 'object') || typeof checked === 'string')
+        && jsonDepthAndWellFormed(checked, MAX_JSON_DEPTH)
+        && utf8ByteSize(JSON.stringify(checked)) <= MAX_SCENE_BYTES) {
+        return { scene: checked, rawScene: rawSceneCandidate };
+      }
+    } catch {
+      // Fall through to sceneCandidate validation.
+    }
+  }
+  if (((sceneCandidate !== null && typeof sceneCandidate === 'object') || typeof sceneCandidate === 'string')
+    && jsonDepthAndWellFormed(sceneCandidate, MAX_JSON_DEPTH)) {
+    const serialized = JSON.stringify(sceneCandidate);
+    if (typeof serialized === 'string'
+      && !hasLoneSurrogate(serialized)
+      && utf8ByteSize(serialized) <= MAX_SCENE_BYTES) {
+      return { scene: sceneCandidate, rawScene: null };
+    }
+  }
+  return { scene: null, rawScene: null };
+}
 
 function utf8ByteLength(ch) {
   const cp = ch.codePointAt(0);
@@ -180,7 +265,8 @@ const el = (tag, properties = {}, text) => {
 };
 
 export function safeUrl(value, link = false) {
-  if (typeof value !== 'string' || !value || utf8ByteSize(value) > 4096 || /[\s\\\x00-\x1f\x7f-\x9f]/u.test(value)) {
+  if (typeof value !== 'string' || !value || hasLoneSurrogate(value) || utf8ByteSize(value) > 4096
+    || /[\s\\\x00-\x1f\x7f-\x9f]/u.test(value)) {
     return null;
   }
   if (value.startsWith('/') && !value.startsWith('//')) return value;
@@ -213,7 +299,11 @@ const node = (name, spec, tag, getAttrs = () => ({}), extra = {}) => Node.create
   ...extra,
 });
 const SAFE_ID_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,254}$/u;
+const SAFE_LANGUAGE_RE = /^[A-Za-z0-9_+.#-]{1,64}$/u;
 const safeId = (value) => (typeof value === 'string' && SAFE_ID_RE.test(value) ? value : null);
+const safeLanguage = (value) => (typeof value === 'string' && SAFE_LANGUAGE_RE.test(value) ? value : null);
+const safeStart = (value) => (Number.isInteger(value) && value >= 1 && value <= 2147483647 ? value : 1);
+const safeSpan = (value) => (Number.isInteger(value) && value >= 1 && value <= MAX_TABLE_COLS ? value : 1);
 const getId = (e) => ({ id: safeId(e.getAttribute('id')) });
 const safeIncludeTarget = (value) => {
   if (typeof value !== 'string' || utf8ByteSize(value) > 512) return null;
@@ -224,11 +314,12 @@ const safeIncludeTarget = (value) => {
 };
 const safeWikiPart = (value) => {
   const trimmed = value.trim();
-  return Boolean(trimmed) && !/[\x00-\x1f\x7f-\x9f[\]<>]/u.test(trimmed);
+  return Boolean(trimmed) && !hasLoneSurrogate(trimmed) && !/[\x00-\x1f\x7f-\x9f[\]<>]/u.test(trimmed);
 };
 const safeWikilinkAttrs = (target, label) => {
-  if (typeof target !== 'string') return false;
+  if (typeof target !== 'string' || hasLoneSurrogate(target)) return false;
   const cleanLabel = typeof label === 'string' ? label : null;
+  if (cleanLabel !== null && hasLoneSurrogate(cleanLabel)) return false;
   const bad = (s) => /[\x00-\x1f\x7f-\x9f|\\&]/u.test(s) || s.includes('{{@');
   if (bad(target) || (cleanLabel !== null && (bad(cleanLabel) || !safeWikiPart(cleanLabel)))) return false;
   if (utf8ByteSize(target) + (cleanLabel !== null ? utf8ByteSize(cleanLabel) + 1 : 0) > 512) return false;
@@ -373,6 +464,280 @@ const mark = (name, tag, selector = tag, keys = []) => Mark.create({
     return Object.fromEntries(keys.map((key) => [key, () => this.editor.commands.toggleMark(this.name)]));
   },
 });
+
+function fitsTable(table) {
+  const rowCount = table.childCount;
+  if (rowCount === 0 || rowCount > MAX_TABLE_ROWS) return false;
+  const occupied = new Int32Array(MAX_TABLE_COLS);
+  let cells = 0;
+  for (let r = 0; r < rowCount; r += 1) {
+    const row = table.child(r);
+    if (row.childCount === 0) return false;
+    let col = 0;
+    for (let i = 0; i < row.childCount; i += 1) {
+      cells += 1;
+      if (cells > MAX_TABLE_CELLS) return false;
+      const cell = row.child(i);
+      while (col < MAX_TABLE_COLS && occupied[col] > r) col += 1;
+      const width = cell.attrs.colspan ?? 1;
+      const height = cell.attrs.rowspan ?? 1;
+      if (!Number.isInteger(width) || width < 1 || width > MAX_TABLE_COLS
+        || !Number.isInteger(height) || height < 1 || height > MAX_TABLE_COLS) {
+        return false;
+      }
+      if (col + width > MAX_TABLE_COLS || r + height > rowCount) return false;
+      for (let c = col; c < col + width; c += 1) {
+        if (occupied[c] > r) return false;
+      }
+      occupied.fill(r + height, col, col + width);
+      col += width;
+    }
+  }
+  return true;
+}
+
+function normalizeTable(table) {
+  if (fitsTable(table)) return table;
+  const rowCount = Math.min(table.childCount, MAX_TABLE_ROWS);
+  const occupied = new Int32Array(MAX_TABLE_COLS);
+  const rows = [];
+  let totalCells = 0;
+  let fallback = false;
+  for (let r = 0; r < rowCount; r += 1) {
+    const row = table.child(r);
+    const cells = [];
+    let col = 0;
+    for (let i = 0; i < row.childCount && totalCells < MAX_TABLE_CELLS; i += 1) {
+      while (col < MAX_TABLE_COLS && occupied[col] > r) col += 1;
+      if (col >= MAX_TABLE_COLS) break;
+      let freeCols = 0;
+      while (col + freeCols < MAX_TABLE_COLS && occupied[col + freeCols] <= r) freeCols += 1;
+      const cell = row.child(i);
+      const rawW = safeSpan(cell.attrs.colspan);
+      const rawH = safeSpan(cell.attrs.rowspan);
+      const remainingCells = row.childCount - 1 - i;
+      const roomForRest = Math.max(1, MAX_TABLE_COLS - col - remainingCells);
+      const width = Math.max(1, Math.min(rawW, freeCols, roomForRest, MAX_TABLE_COLS));
+      const height = Math.max(1, Math.min(rawH, rowCount - r, MAX_TABLE_COLS));
+      occupied.fill(r + height, col, col + width);
+      col += width;
+      cells.push(
+        width === cell.attrs.colspan && height === cell.attrs.rowspan
+          ? cell
+          : cell.type.create({ ...cell.attrs, colspan: width, rowspan: height }, cell.content, cell.marks),
+      );
+      totalCells += 1;
+    }
+    if (cells.length === 0) {
+      fallback = true;
+      break;
+    }
+    rows.push(row.copy(Fragment.fromArray(cells)));
+  }
+  if (!fallback && rows.length > 0) {
+    const candidate = table.copy(Fragment.fromArray(rows));
+    if (fitsTable(candidate)) return candidate;
+  }
+  const flatRows = [];
+  let flatCells = 0;
+  for (let r = 0; r < rowCount && flatCells < MAX_TABLE_CELLS; r += 1) {
+    const row = table.child(r);
+    const cells = [];
+    const maxCols = Math.min(row.childCount, MAX_TABLE_COLS, MAX_TABLE_CELLS - flatCells);
+    for (let i = 0; i < maxCols; i += 1) {
+      const cell = row.child(i);
+      cells.push(
+        cell.attrs.colspan === 1 && cell.attrs.rowspan === 1
+          ? cell
+          : cell.type.create({ ...cell.attrs, colspan: 1, rowspan: 1 }, cell.content, cell.marks),
+      );
+      flatCells += 1;
+    }
+    if (cells.length > 0) flatRows.push(row.copy(Fragment.fromArray(cells)));
+  }
+  return table.copy(Fragment.fromArray(flatRows));
+}
+
+function sanitizeMarks(marks) {
+  if (!marks.length) return marks;
+  let changed = false;
+  const seen = new Set();
+  const out = [];
+  for (const m of marks) {
+    if (seen.has(m.type)) {
+      changed = true;
+      continue;
+    }
+    if (m.type.name === 'link') {
+      const href = safeUrl(m.attrs.href, true);
+      if (!href) {
+        changed = true;
+        continue;
+      }
+      const title = safeAttrString(m.attrs.title);
+      const target = ['_blank', '_self'].includes(m.attrs.target) ? m.attrs.target : null;
+      seen.add(m.type);
+      if (href === m.attrs.href && title === m.attrs.title && target === m.attrs.target) {
+        out.push(m);
+      } else {
+        changed = true;
+        out.push(m.type.create({ href, title, target }));
+      }
+    } else {
+      seen.add(m.type);
+      out.push(m);
+    }
+  }
+  return changed ? out : marks;
+}
+
+function sanitizeNodeAttrs(pmNode) {
+  const a = pmNode.attrs ?? {};
+  switch (pmNode.type.name) {
+    case 'paragraph':
+    case 'blockquote':
+    case 'bulletList':
+    case 'taskList':
+    case 'table':
+      return { id: safeId(a.id) };
+    case 'heading':
+      return { id: safeId(a.id), level: Number.isInteger(a.level) && a.level >= 1 && a.level <= 6 ? a.level : 1 };
+    case 'codeBlock':
+      return { id: safeId(a.id), language: safeLanguage(a.language) };
+    case 'orderedList':
+      return { id: safeId(a.id), start: safeStart(a.start) };
+    case 'taskItem':
+      return { checked: Boolean(a.checked) };
+    case 'tableHeader':
+    case 'tableCell':
+      return { colspan: safeSpan(a.colspan), rowspan: safeSpan(a.rowspan) };
+    case 'callout':
+      return { id: safeId(a.id), kind: ['info', 'success', 'warning', 'danger'].includes(a.kind) ? a.kind : 'info' };
+    case 'details':
+      return { id: safeId(a.id), summary: safeAttrString(a.summary) ?? '', open: Boolean(a.open) };
+    case 'image':
+    case 'blockImage': {
+      const src = safeUrl(a.src);
+      return src ? { src, alt: safeAttrString(a.alt), title: safeAttrString(a.title) } : null;
+    }
+    case 'includeTag': {
+      const target = safeIncludeTarget(a.target);
+      return target ? { target } : null;
+    }
+    case 'wikilink':
+      return safeWikilinkAttrs(a.target, a.label) || null;
+    case 'mention': {
+      const label = safeAttrString(a.label);
+      return Number.isInteger(a.userId) && a.userId >= 0 && a.userId <= 0xffffffff && label !== null
+        ? { userId: a.userId, label }
+        : null;
+    }
+    case 'drawing': {
+      const { scene, rawScene } = safeDrawingScene(a.scene, a.rawScene);
+      return {
+        id: safeId(a.id),
+        kind: a.kind === 'drawio' ? 'drawio' : 'excalidraw',
+        src: safeUrl(a.src),
+        alt: safeAttrString(a.alt),
+        scene,
+        rawScene,
+      };
+    }
+    case 'mermaid':
+      return { code: safeAttrString(a.code, MAX_MERMAID_BYTES) ?? '' };
+    default:
+      return a;
+  }
+}
+
+function attrsEqual(left, right) {
+  const keys = Object.keys(right);
+  if (Object.keys(left).length !== keys.length) return false;
+  for (const key of keys) {
+    if (left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+function sanitizePastedNode(pmNode, parentName) {
+  if (pmNode.isText) {
+    const cleanText = sanitizeTextString(pmNode.text);
+    if (!cleanText) return null;
+    const cleanMarks = parentName === 'codeBlock' ? [] : sanitizeMarks(pmNode.marks);
+    if (cleanText === pmNode.text && cleanMarks === pmNode.marks) return pmNode;
+    return pmNode.type.schema.text(cleanText, cleanMarks);
+  }
+  const nextAttrs = sanitizeNodeAttrs(pmNode);
+  if (!nextAttrs) return null;
+  const cleanMarks = pmNode.isInline && parentName !== 'codeBlock'
+    ? sanitizeMarks(pmNode.marks)
+    : (pmNode.marks.length ? [] : pmNode.marks);
+  const nextContent = pmNode.isLeaf ? pmNode.content : sanitizePastedFragment(pmNode.content, pmNode.type.name);
+  let rebuilt = pmNode;
+  if (!attrsEqual(pmNode.attrs, nextAttrs) || nextContent !== pmNode.content || cleanMarks !== pmNode.marks) {
+    if (pmNode.isLeaf || pmNode.type.validContent(nextContent)) {
+      rebuilt = pmNode.type.create(nextAttrs, nextContent, cleanMarks);
+    } else {
+      rebuilt = pmNode.type.createAndFill(nextAttrs, null, cleanMarks);
+      if (!rebuilt) return null;
+    }
+  }
+  if (rebuilt.type.name === 'table') {
+    rebuilt = normalizeTable(rebuilt);
+  }
+  return rebuilt;
+}
+
+function sanitizePastedFragment(fragment, parentName) {
+  let changed = false;
+  const children = [];
+  for (let i = 0; i < fragment.childCount; i += 1) {
+    const child = fragment.child(i);
+    const nextChild = sanitizePastedNode(child, parentName);
+    if (nextChild !== child) changed = true;
+    if (nextChild) children.push(nextChild);
+  }
+  return changed ? Fragment.fromArray(children) : fragment;
+}
+
+function maxOpenDepth(fragment, side) {
+  let depth = 0;
+  let cur = fragment;
+  while (cur && cur.childCount > 0) {
+    const edge = side < 0 ? cur.firstChild : cur.lastChild;
+    if (!edge || edge.isLeaf) break;
+    depth += 1;
+    cur = edge.content;
+  }
+  return depth;
+}
+
+function rebuildFragment(fragment, parentOffset, clearPositions, badTables) {
+  let changed = false;
+  const children = [];
+  let offset = parentOffset;
+  for (let i = 0; i < fragment.childCount; i += 1) {
+    const child = fragment.child(i);
+    const pos = offset;
+    offset += child.nodeSize;
+    let nextChild = child;
+    if (child.childCount > 0) {
+      const nextContent = rebuildFragment(child.content, pos + 1, clearPositions, badTables);
+      if (nextContent !== child.content) {
+        nextChild = child.copy(nextContent);
+      }
+    }
+    if (badTables?.has(pos)) {
+      nextChild = normalizeTable(nextChild);
+    }
+    if (clearPositions.has(pos)) {
+      nextChild = nextChild.type.create({ ...nextChild.attrs, id: null }, nextChild.content, nextChild.marks);
+    }
+    if (nextChild !== child) changed = true;
+    children.push(nextChild);
+  }
+  return changed ? Fragment.fromArray(children) : fragment;
+}
 
 export function schemaExtensions(renderMermaid) {
   return [
@@ -530,21 +895,7 @@ export function schemaExtensions(renderMermaid) {
         getAttrs: (e) => {
           const p = parseJsonAttr(e, 'data-ox-drawing');
           if (!p) return false;
-          let scene = (p.scene !== null && typeof p.scene === 'object') || typeof p.scene === 'string'
-            ? p.scene
-            : null;
-          let rawScene = null;
-          if (typeof p.rawScene === 'string') {
-            try {
-              const checked = JSON.parse(p.rawScene);
-              if ((checked !== null && typeof checked === 'object') || typeof checked === 'string') {
-                scene = checked;
-                rawScene = p.rawScene;
-              }
-            } catch {
-              rawScene = null;
-            }
-          }
+          const { scene, rawScene } = safeDrawingScene(p.scene, p.rawScene);
           return {
             id: safeId(typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id')),
             kind: p.kind === 'drawio' ? 'drawio' : 'excalidraw',
@@ -653,53 +1004,82 @@ export function schemaExtensions(renderMermaid) {
         return [
           history(),
           new Plugin({
-            props: { clipboardSerializer },
+            props: {
+              clipboardSerializer,
+              transformPasted(slice) {
+                const nextContent = sanitizePastedFragment(slice.content, null);
+                const openStart = Math.min(slice.openStart, maxOpenDepth(nextContent, -1));
+                const openEnd = Math.min(slice.openEnd, maxOpenDepth(nextContent, 1));
+                return new Slice(nextContent, openStart, openEnd);
+              },
+            },
             appendTransaction(transactions, oldState, newState) {
               if (!transactions.some((tr) => tr.docChanged)) return null;
               const firstById = new Map();
               let duplicates = null;
+              let badTables = null;
               newState.doc.descendants((child, pos) => {
+                if (child.type.name === 'table' && !fitsTable(child)) {
+                  if (!badTables) badTables = new Set();
+                  badTables.add(pos);
+                }
                 const nodeId = child.attrs?.id;
                 if (typeof nodeId !== 'string' || !nodeId) return;
                 const first = firstById.get(nodeId);
                 if (first === undefined) {
-                  firstById.set(nodeId, { pos, node: child });
+                  firstById.set(nodeId, { pos, type: child.type });
                 } else {
                   if (!duplicates) duplicates = new Map();
-                  let list = duplicates.get(nodeId);
-                  if (!list) {
-                    list = [first];
-                    duplicates.set(nodeId, list);
+                  let entries = duplicates.get(nodeId);
+                  if (!entries) {
+                    entries = new Map([[first.pos, first.type]]);
+                    duplicates.set(nodeId, entries);
                   }
-                  list.push({ pos, node: child });
+                  entries.set(pos, child.type);
                 }
               });
-              if (!duplicates) return null;
-              const survivingPosById = new Map();
-              oldState.doc.descendants((oldNode, oldPos) => {
-                const oldId = oldNode.attrs?.id;
-                if (typeof oldId !== 'string' || !oldId || survivingPosById.has(oldId)) return;
-                const entries = duplicates.get(oldId);
-                if (!entries) return;
-                let mappedPos = oldPos;
-                for (const tr of transactions) {
-                  const res = tr.mapping.mapResult(mappedPos, 1);
-                  if (res.deleted) return;
-                  mappedPos = res.pos;
-                }
-                const match = entries.find((entry) => entry.pos === mappedPos && entry.node.type === oldNode.type);
-                if (match) survivingPosById.set(oldId, mappedPos);
-              });
-              const nextTr = newState.tr;
-              for (const [nodeId, entries] of duplicates) {
-                const keepPos = survivingPosById.get(nodeId) ?? entries[0].pos;
-                for (const { pos, node: child } of entries) {
-                  if (pos !== keepPos) {
-                    nextTr.setNodeMarkup(pos, undefined, { ...child.attrs, id: null });
+              if (!duplicates && !badTables) return null;
+              const clearPositions = new Set();
+              if (duplicates) {
+                const survivingPosById = new Map();
+                oldState.doc.descendants((oldNode, oldPos) => {
+                  const oldId = oldNode.attrs?.id;
+                  if (typeof oldId !== 'string' || !oldId || survivingPosById.has(oldId)) return;
+                  const entries = duplicates.get(oldId);
+                  if (!entries) return;
+                  let mappedPos = oldPos;
+                  for (const tr of transactions) {
+                    const res = tr.mapping.mapResult(mappedPos, 1);
+                    if (res.deleted) return;
+                    mappedPos = res.pos;
+                  }
+                  if (entries.get(mappedPos) === oldNode.type) {
+                    survivingPosById.set(oldId, mappedPos);
+                  }
+                });
+                for (const [nodeId, entries] of duplicates) {
+                  const keepPos = survivingPosById.get(nodeId) ?? entries.keys().next().value;
+                  for (const pos of entries.keys()) {
+                    if (pos !== keepPos) clearPositions.add(pos);
                   }
                 }
               }
-              return nextTr.steps.length ? nextTr : null;
+              const nextContent = rebuildFragment(newState.doc.content, 0, clearPositions, badTables);
+              if (nextContent === newState.doc.content) return null;
+              const nextTr = newState.tr.step(
+                new ReplaceStep(0, newState.doc.content.size, new Slice(nextContent, 0, 0)),
+              );
+              if (nextContent.size === newState.doc.content.size) {
+                try {
+                  nextTr.setSelection(Selection.fromJSON(nextTr.doc, newState.selection.toJSON()));
+                } catch {
+                  // Fall back to the mapped selection if verbatim restoration fails.
+                }
+              } else {
+                const clamped = Math.min(newState.selection.from, nextTr.doc.content.size);
+                nextTr.setSelection(Selection.near(nextTr.doc.resolve(clamped)));
+              }
+              return nextTr;
             },
           }),
         ];

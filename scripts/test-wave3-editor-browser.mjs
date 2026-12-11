@@ -964,28 +964,56 @@ async function run() {
   await new Promise((resolve) => setTimeout(resolve, 50));
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
-    const dt = new DataTransfer();
-    dt.setData('text/html', '<h2 id="dox-diagram-1">Pasted Copy Above</h2><h2 id="2026-results">Numeric ID Heading</h2>');
-    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    const pasteHtml = (html) => {
+      const dt = new DataTransfer();
+      dt.setData('text/html', html);
+      root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    };
+    const big = 'x'.repeat(530000);
+    let deep = 1;
+    for (let i = 0; i < 35; i += 1) deep = [deep];
+    const oversizedAttr = JSON.stringify({ kind: 'excalidraw', src: '/docs/logo.png', alt: 'Oversized Scene', scene: big, rawScene: JSON.stringify(big) });
+    const deepAttr = JSON.stringify({ kind: 'excalidraw', src: '/docs/logo.png', alt: 'Deep Scene', scene: deep });
+    const esc = (s) => s.replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    pasteHtml(
+      '<h2 id="dox-diagram-1">Pasted Copy Above</h2>'
+      + '<h2 id="2026-results">Numeric ID Heading</h2>'
+      + '<table><tbody><tr><td rowspan="3">SpanA</td><td colspan="64">WideB</td><td>TailC</td></tr><tr><td>Row2D</td></tr></tbody></table>'
+      + '<div data-ox-drawing=\\'' + esc(oversizedAttr) + '\\'>Oversized</div>'
+      + '<div data-ox-drawing=\\'' + esc(deepAttr) + '\\'>Deep</div>'
+      + '<p>Before <span data-ox-mention=\\'{&quot;userId&quot;:1,&quot;label&quot;:&quot;bad\\\\ud800label&quot;}\\'>@bad</span> After</p>',
+    );
+    pasteHtml(
+      '<li data-pm-slice="1 1 [&quot;orderedList&quot;,{&quot;id&quot;:&quot;2026-slice-bad&quot;,&quot;start&quot;:-5}]"><p>Slice Item</p></li><li><p>Slice Item 2</p></li>',
+    );
   })()`);
   await cdp.waitFor(
-    "document.querySelectorAll('.tiptap h2').length === 9",
-    'pasting anchored heading and invalid-ID heading above original inserted two new h2s',
+    "document.querySelectorAll('.tiptap h2').length === 9 && document.querySelector('.tiptap')?.textContent.includes('Slice Item')",
+    'pasting anchored heading, invalid-ID heading, invalid table spans, bad scenes, lone-surrogate mention, and data-pm-slice list succeeded',
   );
-  await cdp.waitFor(status('Draft saved'), 'pasted heading with invalid HTML id 2026-results autosaved cleanly');
+  await cdp.waitFor(status('Draft saved'), 'sanitized complex paste autosaved cleanly');
   await clickText('Publish');
-  await cdp.waitFor(visible('#prose'), 'Diagram page published after pasting headings above original');
+  await cdp.waitFor(visible('#prose'), 'Diagram page published after complex sanitized paste');
   const pastedAbove = await cdp.eval(`(() => {
     const headings = [...document.querySelectorAll('#prose h2')];
     const copy = headings.find((el) => el.textContent.trim().includes('Pasted Copy Above'));
     const numeric = headings.find((el) => el.textContent.trim().includes('Numeric ID Heading'));
     const orig = headings.find((el) => el.textContent.trim() === 'Mermaid');
+    const ol = [...document.querySelectorAll('#prose ol')].find((el) => el.textContent.includes('Slice Item'));
+    const table = [...document.querySelectorAll('#prose table')].find((el) => el.textContent.includes('SpanA'));
     return {
       copyIndex: headings.indexOf(copy),
       origIndex: headings.indexOf(orig),
       copyId: copy?.id ?? null,
       origId: orig?.id ?? null,
       numericId: numeric?.id ?? null,
+      olFound: Boolean(ol),
+      olId: ol?.id ?? null,
+      olStart: ol?.getAttribute('start') ?? null,
+      tableText: table?.textContent ?? '',
+      spanARowspan: table?.querySelector('td')?.getAttribute('rowspan') ?? null,
+      wideBColspan: table?.querySelectorAll('td')[1]?.getAttribute('colspan') ?? null,
+      proseText: document.querySelector('#prose')?.textContent ?? '',
     };
   })()`);
   assert.ok(pastedAbove.copyIndex >= 0 && pastedAbove.copyIndex < pastedAbove.origIndex,
@@ -996,9 +1024,30 @@ async function run() {
     `pasted copy above must receive a fresh distinct ID: ${JSON.stringify(pastedAbove)}`);
   assert.ok(pastedAbove.numericId && pastedAbove.numericId !== '2026-results' && /^[A-Za-z]/.test(pastedAbove.numericId),
     `pasted invalid ID 2026-results must be discarded and replaced by a valid heading ID: ${JSON.stringify(pastedAbove)}`);
+  assert.ok(pastedAbove.olFound,
+    `data-pm-slice orderedList must be inserted into prose: ${JSON.stringify(pastedAbove)}`);
+  assert.ok(!pastedAbove.olId || pastedAbove.olId !== '2026-slice-bad',
+    `data-pm-slice orderedList invalid id must be stripped: ${JSON.stringify(pastedAbove)}`);
+  assert.ok(!pastedAbove.olStart || Number(pastedAbove.olStart) >= 1,
+    `data-pm-slice orderedList negative start must be reset: ${JSON.stringify(pastedAbove)}`);
+  for (const cell of ['SpanA', 'WideB', 'TailC', 'Row2D']) {
+    assert.ok(pastedAbove.tableText.includes(cell), `normalized table must keep cell ${cell}: ${pastedAbove.tableText}`);
+  }
+  assert.equal(pastedAbove.spanARowspan, '2', `rowspan="3" on 2-row table must clamp to 2: ${JSON.stringify(pastedAbove)}`);
+  assert.equal(pastedAbove.wideBColspan, '62', `colspan="64" before TailC must shrink to fit: ${JSON.stringify(pastedAbove)}`);
+  assert.ok(pastedAbove.proseText.includes('Before') && pastedAbove.proseText.includes('After'),
+    `paragraph around rejected lone-surrogate mention must survive: ${pastedAbove.proseText}`);
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
   assert.ok(publishedText.includes('9007199254740993'),
     `publish must preserve 9007199254740993 losslessly, got: ${publishedText}`);
+  const publishedDocAfterPaste = JSON.parse(publishedText);
+  const sanitizedDrawings = publishedDocAfterPaste.doc.content.filter((node) => node.type === 'drawing');
+  const oversizedNode = sanitizedDrawings.find((node) => node.attrs?.alt === 'Oversized Scene');
+  const deepNode = sanitizedDrawings.find((node) => node.attrs?.alt === 'Deep Scene');
+  assert.ok(oversizedNode && oversizedNode.attrs.scene === undefined,
+    `oversized pasted scene (>512 KiB) must be stripped: ${JSON.stringify(oversizedNode)}`);
+  assert.ok(deepNode && deepNode.attrs.scene === undefined,
+    `over-deep pasted scene (>32 nesting) must be stripped: ${JSON.stringify(deepNode)}`);
   await click('a[data-ox-edit-href]');
   await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen published Diagram page');
   const pastedDrawings = pastedDoc.doc.content.filter((node) => node.type === 'drawing');
