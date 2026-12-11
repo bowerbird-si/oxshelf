@@ -2847,6 +2847,22 @@ async fn chromium(strict: bool) -> Result {
             ),
         )
         .await?;
+    let empty_page = wiki.page("Empty Block Page", "wysiwyg", "", None).await?;
+    let empty_open = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, empty_page.entity.key.id)
+        .await?;
+    wiki.repo
+        .publish_page_doc(
+            &wiki.admin,
+            empty_page.entity.key.id,
+            &PageDocPublishInput::new(
+                json!({"type": "doc"}),
+                empty_open.revision_count,
+                empty_open.draft_generation,
+            ),
+        )
+        .await?;
     let tinymce_live = wiki
         .page("TinyMCE Scene Live", "wysiwyg", "<p>Init</p>", None)
         .await?;
@@ -2882,6 +2898,7 @@ async fn chromium(strict: bool) -> Result {
         "setext":wiki.path(&setext), "setext_id":setext.entity.key.id,
         "diagram":wiki.path(&diagram), "diagram_id":diagram.entity.key.id,
         "long_page":wiki.path(&long_page), "long_page_id":long_page.entity.key.id, "long_page_bytes":expected_long_len,
+        "empty_page":wiki.path(&empty_page), "empty_page_id":empty_page.entity.key.id,
         "tinymce_live_edit":format!("{}/edit", wiki.path(&tinymce_live)),
         "tinymce_live_id":tinymce_live.entity.key.id,
         "authorization":wiki.token().await?,

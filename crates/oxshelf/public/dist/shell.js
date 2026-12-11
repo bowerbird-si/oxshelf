@@ -633,6 +633,15 @@
   function updatePublishedPage(result) {
     const active = inlineEditor;
     if (!active) return;
+    // Validate and parse before mutating the reader DOM so a malformed
+    // acknowledgement can never leave a half-updated page.
+    if (!result || typeof result.html !== 'string' || typeof result.name !== 'string'
+      || typeof result.updated_relative !== 'string' || typeof result.page_url !== 'string'
+      || !Array.isArray(result.headings)
+      || !result.headings.every((h) => h && typeof h.id === 'string' && typeof h.text === 'string')) {
+      throw new Error('Incomplete publish response.');
+    }
+    const canonical = new URL(result.page_url, location.href);
     // This field is the server-rendered, purified viewer HTML. All other
     // API fields, including heading text, enter the DOM as plain text.
     const parsed = new DOMParser().parseFromString(result.html, 'text/html');
@@ -658,7 +667,6 @@
       container.append(list);
       if (container.hasAttribute('data-ox-editor-rail-toc')) container.hidden = !list.children.length;
     }
-    const canonical = new URL(result.page_url, location.href);
     if (canonical.origin === location.origin && canonical.pathname !== location.pathname) {
       history.replaceState(history.state, '', canonical);
       active.link.href = `${canonical.pathname}/edit`;

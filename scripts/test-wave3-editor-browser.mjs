@@ -549,7 +549,16 @@ async function run() {
       '{"draft_generation":999}',
       '{"draft_generation":1e400,"revision_count":-1}',
     ];
-    window.__badPublishOnce = true;
+    window.__badPublishBodies = [
+      '{}',
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: 'http://[::1',
+        headings: [null],
+      }),
+    ];
     window.fetch = (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
       if (url.endsWith('/doc-draft') && args[1]?.method === 'POST' && window.__badDraftBodies.length) {
@@ -559,9 +568,9 @@ async function run() {
           headers: { 'Content-Type': 'application/json' },
         }));
       }
-      if (url.endsWith('/doc-publish') && args[1]?.method === 'POST' && window.__badPublishOnce) {
-        window.__badPublishOnce = false;
-        return Promise.resolve(new Response('{}', {
+      if (url.endsWith('/doc-publish') && args[1]?.method === 'POST' && window.__badPublishBodies.length) {
+        const body = window.__badPublishBodies.shift();
+        return Promise.resolve(new Response(body, {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         }));
@@ -584,23 +593,46 @@ async function run() {
       `${label} rejected cleanly without Draft saved`,
     );
   }
-  await clickText('Publish');
-  await cdp.waitFor(
-    "document.querySelector('.ox-edit-alerts')?.textContent.includes('Incomplete publish response') && Boolean(document.querySelector('.tiptap'))",
-    'incomplete 200 {} publish kept editor open with alert',
-  );
-  // Confirm dirty state is still set after incomplete publish (beforeunload would guard).
+  for (const label of ['empty 200 {} publish', 'malformed headings/page_url publish']) {
+    await clickText('Publish');
+    await cdp.waitFor(
+      "document.querySelector('.ox-edit-alerts')?.textContent.includes('Incomplete publish response') && Boolean(document.querySelector('.tiptap'))",
+      `${label} kept editor open with alert`,
+    );
+    // Assert immediately (before any further edit) that the unsaved-changes guard
+    // stayed active and the reader DOM was not mutated.
+    assert.equal(await cdp.eval(`(() => {
+      const ev = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    })()`), true, `${label} must keep unsaved-changes beforeunload guard active`);
+    assert.equal(await cdp.eval("document.querySelector('#prose')?.textContent.includes('Corrupted')"), false,
+      `${label} must not mutate reader DOM`);
+  }
   await cdp.eval(`(() => {
     window.__restoreFetch();
     delete window.__restoreFetch;
     delete window.__badDraftBodies;
-    delete window.__badPublishOnce;
+    delete window.__badPublishBodies;
     const input = document.querySelector('.ox-edit-title');
     input.value = 'Diagram Page Retry Ack';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   await cdp.waitFor(status('Draft saved'), 'subsequent autosave succeeded with intact concurrency tokens');
   await clickText('Cancel');
+
+  // Round 18 P3: publishing an untouched empty block document must stay a no-op
+  // and not increment revision_count.
+  phase = 'empty block document no-op publish';
+  await navigate(fixture.empty_page, visible('#prose'));
+  const emptyBefore = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.empty_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'empty page editor mounted');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'empty page published');
+  const emptyAfter = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.empty_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  assert.equal(emptyAfter.revision_count, emptyBefore.revision_count,
+    'publishing an untouched empty block document must not increment revision_count');
 
   // Round 16 & 17 Findings: a >128 KiB marked paragraph with a 4-byte scalar
   // straddling byte 131,072 must (1) publish as a no-op without bumping

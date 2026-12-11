@@ -30,20 +30,32 @@ function button(text, fn, variant = 'outline') {
 const validCounter = (value) => Number.isSafeInteger(value) && value >= 0;
 
 function validPageState(page) {
-  return Boolean(page && typeof page === 'object'
-    && typeof page.name === 'string'
-    && page.doc && typeof page.doc === 'object'
-    && validCounter(page.revision_count)
-    && validCounter(page.draft_generation));
+  if (!page || typeof page !== 'object' || Array.isArray(page)) return false;
+  if (typeof page.name !== 'string' || typeof page.editor !== 'string') return false;
+  if (!validCounter(page.revision_count) || !validCounter(page.draft_generation)) return false;
+  if (!page.doc || typeof page.doc !== 'object' || Array.isArray(page.doc) || page.doc.type !== 'doc') return false;
+  if (page.doc.content !== undefined && !Array.isArray(page.doc.content)) return false;
+  if (page.editor === 'markdown' && typeof page.raw_markdown !== 'string') return false;
+  if (page.draft_mode !== undefined && page.draft_mode !== 'blocks' && page.draft_mode !== 'markdown') return false;
+  return true;
 }
 
 function validPublishResponse(result) {
-  return Boolean(result && typeof result === 'object'
-    && typeof result.html === 'string'
-    && typeof result.name === 'string'
-    && typeof result.updated_relative === 'string'
-    && typeof result.page_url === 'string'
-    && Array.isArray(result.headings));
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  if (typeof result.html !== 'string'
+    || typeof result.name !== 'string'
+    || typeof result.updated_relative !== 'string'
+    || typeof result.page_url !== 'string'
+    || !Array.isArray(result.headings)) return false;
+  if (!result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string')) {
+    return false;
+  }
+  try {
+    const url = new URL(result.page_url, window.location.href);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function validIncludeTarget(input) {
@@ -239,6 +251,17 @@ export async function mountEditor(options) {
       && state.raw_markdown != null;
   }
 
+  function currentBlockDoc() {
+    // Empty schema-v1 documents have no children, while Tiptap mounts a
+    // placeholder paragraph so the user can focus and type. Preserve the
+    // childless document until the body is actually edited so untouched
+    // publishes stay no-ops.
+    if (!blockBodyDirty && (!state.doc.content || state.doc.content.length === 0)) {
+      return { type: 'doc' };
+    }
+    return toWire(blocks.getJSON());
+  }
+
   function draftPayload() {
     return {
       name: title.value,
@@ -249,7 +272,7 @@ export async function mountEditor(options) {
         : preserveSourceMarkdown()
           ? { markdown: state.raw_markdown }
           : mode === 'blocks'
-            ? { doc: toWire(blocks.getJSON()) }
+            ? { doc: currentBlockDoc() }
             : { markdown: currentMarkdown() }),
     };
   }
@@ -264,7 +287,7 @@ export async function mountEditor(options) {
         : preserveSourceMarkdown() && state.lossless
           ? { markdown: state.raw_markdown }
           : mode === 'blocks'
-            ? { doc: toWire(blocks.getJSON()) }
+            ? { doc: currentBlockDoc() }
             : { markdown: currentMarkdown() }),
     };
   }
@@ -394,7 +417,11 @@ export async function mountEditor(options) {
       warningList(layout, warnings);
       const actions = element('div', { className: 'ox-edit-dialog-actions' });
       actions.append(button('Keep drawing', async () => {
+        if (busy) return;
         modal.close();
+        busy = true;
+        editing.inert = title.inert = true;
+        redrawAlerts();
         try {
           const next = await request(endpoint);
           signal.throwIfAborted();
@@ -406,9 +433,14 @@ export async function mountEditor(options) {
           title.value = state.name;
           renderEditor();
           setStatus(state.has_private_draft ? 'Draft saved' : 'No private draft');
-          redrawAlerts();
         } catch (error) {
           if (!signal.aborted) captureConflict(error);
+        } finally {
+          editing.inert = title.inert = busy = false;
+          if (!signal.aborted) {
+            if (failed) refreshControls();
+            else redrawAlerts();
+          }
         }
       }), button('Discard scene & save Markdown', () => {
         modal.close();
@@ -470,8 +502,8 @@ export async function mountEditor(options) {
       if (!validPublishResponse(result)) {
         throw new Error('Incomplete publish response.');
       }
-      version = saved = 0;
       onPublish(result);
+      version = saved = 0;
     } catch (error) {
       if (signal.aborted) return;
       if (error.data?.code === 'conversion_loss_confirmation_required') {
