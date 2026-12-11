@@ -29,15 +29,40 @@ function button(text, fn, variant = 'outline') {
 
 const validCounter = (value) => Number.isSafeInteger(value) && value >= 0;
 
+function validDocNode(node, depth = 0) {
+  if (depth > 34 || !node || typeof node !== 'object' || Array.isArray(node)) return false;
+  if (typeof node.type !== 'string' || !node.type) return false;
+  if (node.attrs !== undefined && (!node.attrs || typeof node.attrs !== 'object' || Array.isArray(node.attrs))) return false;
+  if (node.text !== undefined && typeof node.text !== 'string') return false;
+  if (node.marks !== undefined && (!Array.isArray(node.marks)
+    || !node.marks.every((m) => m && typeof m === 'object' && !Array.isArray(m) && typeof m.type === 'string'))) return false;
+  if (node.content !== undefined && (!Array.isArray(node.content)
+    || !node.content.every((child) => validDocNode(child, depth + 1)))) return false;
+  return true;
+}
+
 function validPageState(page) {
   if (!page || typeof page !== 'object' || Array.isArray(page)) return false;
   if (typeof page.name !== 'string' || typeof page.editor !== 'string') return false;
   if (!validCounter(page.revision_count) || !validCounter(page.draft_generation)) return false;
-  if (!page.doc || typeof page.doc !== 'object' || Array.isArray(page.doc) || page.doc.type !== 'doc') return false;
-  if (page.doc.content !== undefined && !Array.isArray(page.doc.content)) return false;
+  if (!validDocNode(page.doc) || page.doc.type !== 'doc') return false;
   if (page.editor === 'markdown' && typeof page.raw_markdown !== 'string') return false;
   if (page.draft_mode !== undefined && page.draft_mode !== 'blocks' && page.draft_mode !== 'markdown') return false;
   return true;
+}
+
+function validSameOriginPageUrl(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed, window.location.href);
+    return (url.protocol === 'http:' || url.protocol === 'https:')
+      && url.origin === window.location.origin
+      && url.pathname.startsWith('/');
+  } catch {
+    return false;
+  }
 }
 
 function validPublishResponse(result) {
@@ -45,17 +70,9 @@ function validPublishResponse(result) {
   if (typeof result.html !== 'string'
     || typeof result.name !== 'string'
     || typeof result.updated_relative !== 'string'
-    || typeof result.page_url !== 'string'
+    || !validSameOriginPageUrl(result.page_url)
     || !Array.isArray(result.headings)) return false;
-  if (!result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string')) {
-    return false;
-  }
-  try {
-    const url = new URL(result.page_url, window.location.href);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string');
 }
 
 function validIncludeTarget(input) {
@@ -368,14 +385,15 @@ export async function mountEditor(options) {
       if (!validPageState(result.page)) {
         throw new Error('Incomplete discard response.');
       }
+      const nextMode = result.page.editor === 'markdown' ? result.page.draft_mode ?? 'markdown' : 'blocks';
+      renderEditor(result.page, nextMode);
       clearTimeout(timer);
       state = result.page;
+      mode = nextMode;
       conflict = undefined;
       discardGeneration = undefined;
       version = saved = 0;
       title.value = state.name;
-      mode = state.editor === 'markdown' ? state.draft_mode ?? 'markdown' : 'blocks';
-      renderEditor();
       setStatus('No private draft');
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
@@ -418,6 +436,7 @@ export async function mountEditor(options) {
       const actions = element('div', { className: 'ox-edit-dialog-actions' });
       actions.append(button('Keep drawing', async () => {
         if (busy) return;
+        const pendingTitle = title.value !== state.name ? title.value : null;
         modal.close();
         busy = true;
         editing.inert = title.inert = true;
@@ -426,13 +445,21 @@ export async function mountEditor(options) {
           const next = await request(endpoint);
           signal.throwIfAborted();
           if (!validPageState(next)) throw new Error('Invalid editor page state.');
+          renderEditor(next, 'blocks');
           state = next;
-          failed = false;
-          version = saved = 0;
           mode = 'blocks';
-          title.value = state.name;
-          renderEditor();
-          setStatus(state.has_private_draft ? 'Draft saved' : 'No private draft');
+          failed = false;
+          if (pendingTitle !== null && pendingTitle !== state.name) {
+            title.value = pendingTitle;
+            version += 1;
+            setStatus('Unsaved');
+            clearTimeout(timer);
+            timer = setTimeout(() => { void save(); }, 2000);
+          } else {
+            title.value = state.name;
+            version = saved = 0;
+            setStatus(state.has_private_draft ? 'Draft saved' : 'No private draft');
+          }
         } catch (error) {
           if (!signal.aborted) captureConflict(error);
         } finally {
@@ -535,11 +562,12 @@ export async function mountEditor(options) {
       const next = await request(endpoint);
       signal.throwIfAborted();
       if (!validPageState(next)) throw new Error('Invalid editor page state.');
+      const nextMode = mode === 'blocks' ? 'markdown' : 'blocks';
+      renderEditor(next, nextMode);
       state = next;
-      mode = mode === 'blocks' ? 'markdown' : 'blocks';
+      mode = nextMode;
       title.value = state.name;
       if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';
-      renderEditor();
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
     } finally {
@@ -714,21 +742,17 @@ export async function mountEditor(options) {
   link.addEventListener('mousedown', (event) => event.preventDefault());
   format.append(link);
 
-  function renderEditor() {
-    dismiss();
-    blockBodyDirty = false;
-    markdownBodyDirty = false;
-    format.hidden = true;
-    blocks?.destroy();
-    source?.destroy();
-    blocks = source = null;
-    editorPane.replaceChildren();
-    handle.hidden = mode !== 'blocks';
-    if (mode === 'blocks') {
-      blocks = new Editor({
-        element: editorPane,
+  function renderEditor(targetState = state, targetMode = mode) {
+    // Stage the replacement editor view before tearing down the live view so a
+    // malformed document can never destroy the active editor or lose dirty work.
+    const staged = element('div');
+    let nextBlocks = null;
+    let nextSource = null;
+    if (targetMode === 'blocks') {
+      nextBlocks = new Editor({
+        element: staged,
         extensions: schemaExtensions(async (code) => (await options.loadMermaid()).renderMermaid(code)),
-        content: state.doc.content?.length ? toEditor(state.doc) : wrap('doc'),
+        content: targetState.doc.content?.length ? toEditor(targetState.doc) : wrap('doc'),
         injectCSS: false,
         editorProps: { attributes: { 'aria-label': 'Page body', spellcheck: 'true' } },
         onUpdate() { blockBodyDirty = true; changed(); updateMenus(); },
@@ -739,13 +763,12 @@ export async function mountEditor(options) {
       // style-mod tag would outlive the view and enter Livewire's HTML history.
       const host = element('div');
       host.dataset.oxMarkdown = '';
-      editorPane.append(host);
       const root = host.attachShadow({ mode: 'open' });
-      source = new EditorView({
+      nextSource = new EditorView({
         root,
         parent: root,
         state: EditorState.create({
-          doc: state.raw_markdown ?? '',
+          doc: targetState.raw_markdown ?? '',
           extensions: [
             EditorView.cspNonce.of(nonce),
             EditorView.theme({ '&': { minHeight: '16rem' }, '.cm-content': { fontFamily: 'var(--font-mono)' } }),
@@ -761,7 +784,18 @@ export async function mountEditor(options) {
           ],
         }),
       });
+      staged.append(host);
     }
+    dismiss();
+    blockBodyDirty = false;
+    markdownBodyDirty = false;
+    format.hidden = true;
+    blocks?.destroy();
+    source?.destroy();
+    blocks = nextBlocks;
+    source = nextSource;
+    editorPane.replaceChildren(...staged.childNodes);
+    handle.hidden = targetMode !== 'blocks';
   }
 
   region.addEventListener('keydown', (event) => {

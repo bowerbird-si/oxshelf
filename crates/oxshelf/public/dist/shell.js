@@ -637,11 +637,17 @@
     // acknowledgement can never leave a half-updated page.
     if (!result || typeof result.html !== 'string' || typeof result.name !== 'string'
       || typeof result.updated_relative !== 'string' || typeof result.page_url !== 'string'
+      || !result.page_url.trim()
       || !Array.isArray(result.headings)
       || !result.headings.every((h) => h && typeof h.id === 'string' && typeof h.text === 'string')) {
       throw new Error('Incomplete publish response.');
     }
-    const canonical = new URL(result.page_url, location.href);
+    const canonical = new URL(result.page_url.trim(), location.href);
+    if ((canonical.protocol !== 'http:' && canonical.protocol !== 'https:')
+      || canonical.origin !== location.origin
+      || !canonical.pathname.startsWith('/')) {
+      throw new Error('Invalid publish page URL.');
+    }
     // This field is the server-rendered, purified viewer HTML. All other
     // API fields, including heading text, enter the DOM as plain text.
     const parsed = new DOMParser().parseFromString(result.html, 'text/html');

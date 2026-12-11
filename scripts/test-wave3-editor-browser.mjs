@@ -555,8 +555,29 @@ async function run() {
         html: '<p>Corrupted</p>',
         name: 'Corrupted',
         updated_relative: 'just now',
-        page_url: 'http://[::1',
+        page_url: location.pathname,
         headings: [null],
+      }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: 'http://[::1',
+        headings: [],
+      }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: '',
+        headings: [],
+      }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: 'https://evil.example/books/x/page/y',
+        headings: [],
       }),
     ];
     window.fetch = (...args) => {
@@ -593,7 +614,13 @@ async function run() {
       `${label} rejected cleanly without Draft saved`,
     );
   }
-  for (const label of ['empty 200 {} publish', 'malformed headings/page_url publish']) {
+  for (const label of [
+    'empty 200 {} publish',
+    'malformed headings publish',
+    'unparseable page_url publish',
+    'empty page_url publish',
+    'cross-origin page_url publish',
+  ]) {
     await clickText('Publish');
     await cdp.waitFor(
       "document.querySelector('.ox-edit-alerts')?.textContent.includes('Incomplete publish response') && Boolean(document.querySelector('.tiptap'))",
