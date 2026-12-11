@@ -1063,8 +1063,26 @@ async function run() {
     `duplicate-key lone-surrogate rawScene must be stripped: ${JSON.stringify(dupKeyNode)}`);
   await click('a[data-ox-edit-href]');
   await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen published Diagram page');
-  // Round 37 P2: pasting two individually valid tables that together exceed
-  // the 5,000-cell document budget must stay within budget and autosave cleanly.
+  // Round 39: verify guard-bomb rejection with ample room, code-bracket exemption,
+  // non-vacuous incoming table survival, and untouched original table structure.
+  const beforeBigPaste = await cdp.eval(`(() => {
+    const snap = (marker) => {
+      const table = [...document.querySelectorAll('.tiptap table')].find((el) => el.textContent.includes(marker));
+      if (!table) return null;
+      return [...table.querySelectorAll('tr')].map((tr) => [...tr.children].map((cell) => ({
+        text: cell.textContent.trim(),
+        colspan: cell.getAttribute('colspan') || '1',
+        rowspan: cell.getAttribute('rowspan') || '1',
+      })));
+    };
+    return {
+      cells: document.querySelectorAll('.tiptap td, .tiptap th').length,
+      spanA: snap('SpanA'),
+      span63: snap('Span63'),
+    };
+  })()`);
+  assert.ok(beforeBigPaste.spanA && beforeBigPaste.span63,
+    `original tables must exist before budget pastes: ${JSON.stringify(beforeBigPaste)}`);
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
     const above = root.querySelector(':scope > p');
@@ -1080,6 +1098,34 @@ async function run() {
   await new Promise((resolve) => setTimeout(resolve, 50));
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
+    const pasteHtml = (html) => {
+      const dt = new DataTransfer();
+      dt.setData('text/html', html);
+      root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    };
+    // With ample room in the document, a 4,100-{{@ cell must be rejected by guard
+    // counting while a normal control cell and a 3,000-[ code block both survive.
+    pasteHtml('<table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table>');
+    pasteHtml('<table><tbody><tr><td>GuardControlCell</td></tr></tbody></table>');
+    pasteHtml('<pre><code>' + '['.repeat(3000) + '</code></pre>');
+  })()`);
+  await cdp.waitFor(
+    "document.querySelector('.tiptap')?.textContent.includes('GuardControlCell')",
+    'control cell and 3,000-bracket code block pasted while ample capacity remained',
+  );
+  const afterGuardCheck = await cdp.eval(`(() => {
+    const text = document.querySelector('.tiptap')?.textContent ?? '';
+    return {
+      hasControl: text.includes('GuardControlCell'),
+      hasCodeBrackets: text.includes('['.repeat(3000)),
+      hasGuardBomb: text.includes('{{@'.repeat(1000)),
+    };
+  })()`);
+  assert.equal(afterGuardCheck.hasControl, true, `control cell must survive with ample room: ${JSON.stringify(afterGuardCheck)}`);
+  assert.equal(afterGuardCheck.hasCodeBrackets, true, `3,000-[ code block must survive without false bracket guard charges: ${JSON.stringify(afterGuardCheck)}`);
+  assert.equal(afterGuardCheck.hasGuardBomb, false, `4,100-{{@ guard-heavy cell must be rejected even with ample room: ${JSON.stringify(afterGuardCheck)}`);
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
     const row = '<tr>' + '<td>c</td>'.repeat(50) + '</tr>';
     const bigTable = '<table><tbody>' + row.repeat(52) + '</tbody></table>';
     for (let n = 0; n < 2; n += 1) {
@@ -1087,26 +1133,30 @@ async function run() {
       dt.setData('text/html', bigTable);
       root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
     }
-    const guardBomb = '<table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table>';
-    const dtGuard = new DataTransfer();
-    dtGuard.setData('text/html', guardBomb);
-    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtGuard, bubbles: true, cancelable: true }));
   })()`);
-  await cdp.waitFor(status('Draft saved'), 'two 2,600-cell tables and 4,100-guard table capped to doc budget and autosaved cleanly', 20000);
+  await cdp.waitFor(status('Draft saved'), 'two 2,600-cell tables capped to doc budget and autosaved cleanly', 20000);
   const afterBigPaste = await cdp.eval(`(() => {
-    const text = document.querySelector('.tiptap')?.textContent ?? '';
+    const snap = (marker) => {
+      const table = [...document.querySelectorAll('.tiptap table')].find((el) => el.textContent.includes(marker));
+      if (!table) return null;
+      return [...table.querySelectorAll('tr')].map((tr) => [...tr.children].map((cell) => ({
+        text: cell.textContent.trim(),
+        colspan: cell.getAttribute('colspan') || '1',
+        rowspan: cell.getAttribute('rowspan') || '1',
+      })));
+    };
     return {
       cells: document.querySelectorAll('.tiptap td, .tiptap th').length,
-      hasExistingTables: ['SpanA', 'WideB', 'TailC', 'Row2D', 'Span63', 'RowTwoA', 'RowTwoB'].every((s) => text.includes(s)),
-      hasGuardBomb: text.includes('{{@'.repeat(1000)),
+      spanA: snap('SpanA'),
+      span63: snap('Span63'),
     };
   })()`);
-  assert.ok(afterBigPaste.cells > 0 && afterBigPaste.cells <= 5000,
-    `document-wide table cell budget must cap total cells to <= 5000, got ${JSON.stringify(afterBigPaste)}`);
-  assert.ok(afterBigPaste.hasExistingTables,
-    `pasting large tables above existing tables must not truncate existing tables: ${JSON.stringify(afterBigPaste)}`);
-  assert.equal(afterBigPaste.hasGuardBomb, false,
-    `table cell with 4,100 {{@ guard sequences must be rejected before autosave: ${JSON.stringify(afterBigPaste)}`);
+  assert.ok(afterBigPaste.cells > beforeBigPaste.cells + 500 && afterBigPaste.cells <= 5000,
+    `incoming pasted cells must survive within document budget (before=${beforeBigPaste.cells}, after=${afterBigPaste.cells})`);
+  assert.deepEqual(afterBigPaste.spanA, beforeBigPaste.spanA,
+    'original SpanA table structure must be identical after large pastes above it');
+  assert.deepEqual(afterBigPaste.span63, beforeBigPaste.span63,
+    'original Span63 table structure must be identical after large pastes above it');
   await clickText('Cancel');
   await cdp.waitFor(visible('#prose'), 'closed editor after oversized multi-table autosave');
   const clearedDraft = await cdp.eval(`(async () => {

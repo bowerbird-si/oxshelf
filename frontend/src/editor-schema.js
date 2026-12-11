@@ -1,8 +1,8 @@
 import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { undo, redo, history } from '@tiptap/pm/history';
 import { DOMSerializer, Fragment, Slice } from '@tiptap/pm/model';
-import { Plugin } from '@tiptap/pm/state';
-import { ReplaceStep, StepMap } from '@tiptap/pm/transform';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { ReplaceStep, StepMap, dropPoint } from '@tiptap/pm/transform';
 
 const MAX_TEXT_NODE_BYTES = 128 * 1024;
 const MAX_MERMAID_BYTES = 64 * 1024;
@@ -568,26 +568,29 @@ const mark = (name, tag, selector = tag, keys = []) => Mark.create({
   },
 });
 
-function textGuardCount(text) {
+function textGuardCount(text, splitBrackets = true, checkTrailing = false) {
   if (!text) return 0;
   let guards = 0;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text.charCodeAt(i);
     if (ch === 123 && text.charCodeAt(i + 1) === 123 && text.charCodeAt(i + 2) === 64) {
       guards += 1;
-    } else if (ch === 91 && text.charCodeAt(i + 1) === 91) {
+    } else if (splitBrackets && ch === 91 && text.charCodeAt(i + 1) === 91) {
       guards += 1;
     }
   }
-  const last = text.charCodeAt(text.length - 1);
-  if (last === 123 || last === 91 || last === 92) guards += 1;
+  if (checkTrailing) {
+    const last = text.charCodeAt(text.length - 1);
+    if (last === 123 || (splitBrackets && (last === 91 || last === 92))) guards += 1;
+  }
   return guards;
 }
 
-function renderedCost(pmNode) {
+function renderedCost(pmNode, inCode = false) {
   switch (pmNode.type.name) {
     case 'text': {
-      const guards = textGuardCount(pmNode.text);
+      const hasCode = inCode || pmNode.marks.some((m) => m.type.name === 'code');
+      const guards = textGuardCount(pmNode.text, !hasCode, true);
       return {
         nodes: 1 + pmNode.marks.length + guards * 3,
         tags: 2 * pmNode.marks.length + guards * 2,
@@ -598,17 +601,27 @@ function renderedCost(pmNode) {
     case 'image':
       return { nodes: 1, tags: 1 };
     case 'blockImage':
-    case 'drawing':
       return { nodes: 2, tags: 3 };
+    case 'drawing': {
+      if (pmNode.attrs?.src) return { nodes: 2, tags: 3 };
+      const guards = textGuardCount(pmNode.attrs?.alt ?? '', true, false);
+      return { nodes: 2 + guards * 3, tags: 2 + guards * 2 };
+    }
+    case 'mention': {
+      const guards = textGuardCount(pmNode.attrs?.label ?? '', true, false);
+      return { nodes: 2 + guards * 3, tags: 2 + guards * 2 };
+    }
     case 'taskItem':
     case 'codeBlock':
       return { nodes: 2, tags: 4 };
     case 'details': {
-      const guards = textGuardCount(pmNode.attrs?.summary ?? '');
+      const guards = textGuardCount(pmNode.attrs?.summary ?? '', true, false);
       return { nodes: 3 + guards * 3, tags: 4 + guards * 2 };
     }
-    case 'mermaid':
-      return { nodes: 3, tags: 4 };
+    case 'mermaid': {
+      const guards = textGuardCount(pmNode.attrs?.code ?? '', false, false);
+      return { nodes: 3 + guards * 3, tags: 4 + guards * 2 };
+    }
     case 'table':
       return { nodes: 2, tags: 4 };
     default:
@@ -616,14 +629,15 @@ function renderedCost(pmNode) {
   }
 }
 
-function countNonTableCost(pmNode, isRoot = false) {
+function countNonTableCost(pmNode, inCode = false, isRoot = false) {
   if (pmNode.type.name === 'table') return { nodes: 0, tags: 0 };
-  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode);
+  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode, inCode);
   if (pmNode.childCount === 0) return self;
+  const childInCode = inCode || pmNode.type.name === 'codeBlock';
   let innerNodes = 0;
   let innerTags = 0;
   for (let i = 0; i < pmNode.childCount; i += 1) {
-    const child = countNonTableCost(pmNode.child(i), false);
+    const child = countNonTableCost(pmNode.child(i), childInCode, false);
     innerNodes += child.nodes;
     innerTags += child.tags;
   }
@@ -639,13 +653,13 @@ function isTableStructureName(name) {
   return name === 'table' || name === 'tableRow' || name === 'tableCell' || name === 'tableHeader';
 }
 
-function countNonTableSliceCost(fragment) {
+function countNonTableSliceCost(fragment, inCode = false) {
   let nodes = 0;
   let tags = 0;
   for (let i = 0; i < fragment.childCount; i += 1) {
     const child = fragment.child(i);
     if (isTableStructureName(child.type.name)) continue;
-    const cost = countNonTableCost(child, false);
+    const cost = countNonTableCost(child, inCode, false);
     nodes += cost.nodes;
     tags += cost.tags;
   }
@@ -662,28 +676,79 @@ function fragmentHasTableContent(fragment) {
   return false;
 }
 
-function survivingNodeCost(pmNode, pos, selFrom, selTo, isRoot = false) {
-  if (!isRoot && selFrom < selTo && pos >= selFrom && pos + pmNode.nodeSize <= selTo) {
-    return { cells: 0, nodes: 0, tags: 0 };
-  }
-  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode);
+function docBudgetCost(pmNode, inCode = false, isRoot = true) {
+  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode, inCode);
   const selfCells = pmNode.type.name === 'tableCell' || pmNode.type.name === 'tableHeader' ? 1 : 0;
   if (pmNode.childCount === 0) {
     return { cells: selfCells, nodes: self.nodes, tags: self.tags };
   }
+  const childInCode = inCode || pmNode.type.name === 'codeBlock';
+  let cells = selfCells;
+  let nodes = self.nodes;
+  let tags = self.tags;
+  for (let i = 0; i < pmNode.childCount; i += 1) {
+    const child = docBudgetCost(pmNode.child(i), childInCode, false);
+    cells += child.cells;
+    nodes += child.nodes;
+    tags += child.tags;
+  }
+  return { cells, nodes, tags };
+}
+
+function fragmentBudgetCost(fragment, inCode = false) {
+  let cells = 0;
+  let nodes = 0;
+  let tags = 0;
+  for (let i = 0; i < fragment.childCount; i += 1) {
+    const child = docBudgetCost(fragment.child(i), inCode, false);
+    cells += child.cells;
+    nodes += child.nodes;
+    tags += child.tags;
+  }
+  return { cells, nodes, tags };
+}
+
+function survivingNodeCost(pmNode, pos, selFrom, selTo, inCode = false, isRoot = false) {
+  if (!isRoot && selFrom < selTo && pos >= selFrom && pos + pmNode.nodeSize <= selTo) {
+    return { cells: 0, nodes: 0, tags: 0 };
+  }
+  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode, inCode);
+  const selfCells = pmNode.type.name === 'tableCell' || pmNode.type.name === 'tableHeader' ? 1 : 0;
+  if (pmNode.childCount === 0) {
+    return { cells: selfCells, nodes: self.nodes, tags: self.tags };
+  }
+  const childInCode = inCode || pmNode.type.name === 'codeBlock';
   let cells = selfCells;
   let nodes = self.nodes;
   let tags = self.tags;
   let offset = isRoot ? 0 : pos + 1;
   for (let i = 0; i < pmNode.childCount; i += 1) {
     const child = pmNode.child(i);
-    const childCost = survivingNodeCost(child, offset, selFrom, selTo, false);
+    const childCost = survivingNodeCost(child, offset, selFrom, selTo, childInCode, false);
     cells += childCost.cells;
     nodes += childCost.nodes;
     tags += childCost.tags;
     offset += child.nodeSize;
   }
   return { cells, nodes, tags };
+}
+
+function coalesceRanges(ranges) {
+  if (ranges.length <= 3) return ranges;
+  const out = [ranges[0], ranges[1], ranges[2]];
+  for (let i = 3; i < ranges.length; i += 3) {
+    const start = ranges[i];
+    const oldSize = ranges[i + 1];
+    const newSize = ranges[i + 2];
+    const lastIdx = out.length - 3;
+    if (out[lastIdx] + out[lastIdx + 1] === start) {
+      out[lastIdx + 1] += oldSize;
+      out[lastIdx + 2] += newSize;
+    } else {
+      out.push(start, oldSize, newSize);
+    }
+  }
+  return out;
 }
 
 function tableOwnStats(table) {
@@ -1322,6 +1387,35 @@ function sanitizePastedFragment(fragment, parentName, budget) {
   return changed ? Fragment.fromArray(children) : fragment;
 }
 
+function budgetSlice(slice, doc, selFrom, selTo, reserveMargin = true) {
+  if (slice.size === 0) return slice;
+  const surviving = survivingNodeCost(doc, 0, selFrom, selTo, false, true);
+  const nonTable = countNonTableSliceCost(slice.content);
+  const hasTable = fragmentHasTableContent(slice.content);
+  const nodeMargin = hasTable && reserveMargin ? 4 : 0;
+  const tagMargin = hasTable && reserveMargin ? 8 : 0;
+  if (surviving.nodes + nonTable.nodes + nodeMargin > MAX_DOC_NODES
+    || surviving.tags + nonTable.tags + tagMargin > MAX_HTML_TAGS) {
+    return Slice.empty;
+  }
+  if (!hasTable) return slice;
+  const totalSlice = fragmentBudgetCost(slice.content);
+  if (surviving.cells + totalSlice.cells <= MAX_TABLE_CELLS
+    && surviving.nodes + totalSlice.nodes + nodeMargin <= MAX_DOC_NODES
+    && surviving.tags + totalSlice.tags + tagMargin <= MAX_HTML_TAGS) {
+    return slice;
+  }
+  const nextContent = sanitizePastedFragment(slice.content, null, {
+    remainingCells: Math.max(0, MAX_TABLE_CELLS - surviving.cells),
+    remainingNodes: Math.max(0, MAX_DOC_NODES - surviving.nodes - nonTable.nodes - nodeMargin),
+    remainingTags: Math.max(0, MAX_HTML_TAGS - surviving.tags - nonTable.tags - tagMargin),
+  });
+  if (nextContent === slice.content) return slice;
+  const openStart = Math.min(slice.openStart, maxOpenDepth(nextContent, -1));
+  const openEnd = Math.min(slice.openEnd, maxOpenDepth(nextContent, 1));
+  return new Slice(nextContent, openStart, openEnd);
+}
+
 function maxOpenDepth(fragment, side) {
   let depth = 0;
   let cur = fragment;
@@ -1699,49 +1793,81 @@ export function schemaExtensions(renderMermaid) {
           },
           DOMSerializer.marksFromSchema(schema),
         );
+        const cleanupKey = new PluginKey('oxCleanup');
+        let inDrop = false;
         return [
           history(),
           new Plugin({
+            key: cleanupKey,
             props: {
               clipboardSerializer,
-              transformPasted(slice, view) {
-                const nonTable = countNonTableSliceCost(slice.content);
-                const hasTable = fragmentHasTableContent(slice.content);
-                const surviving = hasTable && view
-                  ? survivingNodeCost(view.state.doc, 0, view.state.selection.from, view.state.selection.to, true)
-                  : { cells: 0, nodes: 1, tags: 0 };
-                // Leave a small margin for block splitting at the paste boundary so
-                // untouched existing tables never exceed document budgets after insertion.
-                const nodeMargin = hasTable ? 16 : 0;
-                const tagMargin = hasTable ? 32 : 0;
-                const nextContent = sanitizePastedFragment(slice.content, null, {
-                  remainingCells: Math.max(0, MAX_TABLE_CELLS - surviving.cells),
-                  remainingNodes: Math.max(0, MAX_DOC_NODES - surviving.nodes - nonTable.nodes - nodeMargin),
-                  remainingTags: Math.max(0, MAX_HTML_TAGS - surviving.tags - nonTable.tags - tagMargin),
-                });
-                const openStart = Math.min(slice.openStart, maxOpenDepth(nextContent, -1));
-                const openEnd = Math.min(slice.openEnd, maxOpenDepth(nextContent, 1));
-                return new Slice(nextContent, openStart, openEnd);
+              handleDOMEvents: {
+                drop() {
+                  inDrop = true;
+                  queueMicrotask(() => { inDrop = false; });
+                  return false;
+                },
+                paste() {
+                  inDrop = false;
+                  return false;
+                },
               },
+              transformPasted(slice, view) {
+                const sanitizedContent = sanitizePastedFragment(slice.content, null, {
+                  remainingCells: MAX_TABLE_CELLS,
+                  remainingNodes: Infinity,
+                  remainingTags: Infinity,
+                });
+                const openStart = Math.min(slice.openStart, maxOpenDepth(sanitizedContent, -1));
+                const openEnd = Math.min(slice.openEnd, maxOpenDepth(sanitizedContent, 1));
+                const sanitized = new Slice(sanitizedContent, openStart, openEnd);
+                if (inDrop || !view) return sanitized;
+                return budgetSlice(sanitized, view.state.doc, view.state.selection.from, view.state.selection.to);
+              },
+              handleDrop(view, event, slice, moved) {
+                inDrop = false;
+                if (!slice || slice.size === 0) return false;
+                const selFrom = moved ? view.state.selection.from : 0;
+                const selTo = moved ? view.state.selection.to : 0;
+                const budgeted = budgetSlice(slice, view.state.doc, selFrom, selTo, !moved);
+                if (budgeted === slice) return false;
+                event.preventDefault();
+                if (budgeted.size === 0) return true;
+                const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+                if (!coords) return true;
+                const insertPos = dropPoint(view.state.doc, coords.pos, budgeted) ?? coords.pos;
+                const tr = view.state.tr;
+                if (moved) tr.deleteSelection();
+                const pos = tr.mapping.map(insertPos);
+                if (budgeted.openStart === 0 && budgeted.openEnd === 0 && budgeted.content.childCount === 1) {
+                  tr.replaceRangeWith(pos, pos, budgeted.content.firstChild);
+                } else {
+                  tr.replaceRange(pos, pos, budgeted);
+                }
+                view.focus();
+                view.dispatch(tr.setMeta('uiEvent', 'drop'));
+                return true;
+              },
+            },
+            filterTransaction(tr, state) {
+              if (!tr.docChanged || tr.getMeta(cleanupKey)) return true;
+              const after = docBudgetCost(tr.doc);
+              if (after.cells <= MAX_TABLE_CELLS && after.nodes <= MAX_DOC_NODES && after.tags <= MAX_HTML_TAGS) {
+                return true;
+              }
+              const before = docBudgetCost(state.doc);
+              return (after.cells <= MAX_TABLE_CELLS || after.cells <= before.cells)
+                && (after.nodes <= MAX_DOC_NODES || after.nodes <= before.nodes)
+                && (after.tags <= MAX_HTML_TAGS || after.tags <= before.tags);
             },
             appendTransaction(transactions, oldState, newState) {
               if (!transactions.some((tr) => tr.docChanged)) return null;
               const firstById = new Map();
               let duplicates = null;
               let hasBadTable = false;
-              let hasTable = false;
-              let totalCells = 0;
-              let totalNodes = 1;
-              let totalTags = 0;
               newState.doc.descendants((child, pos) => {
-                const cost = renderedCost(child);
-                totalNodes += cost.nodes;
-                totalTags += cost.tags;
-                if (child.type.name === 'tableCell' || child.type.name === 'tableHeader') {
-                  totalCells += 1;
-                } else if (child.type.name === 'table') {
-                  hasTable = true;
-                  if (!fitsTable(child)) hasBadTable = true;
+                if (child.type.name === 'table' && !fitsTable(child)) {
+                  hasBadTable = true;
                 }
                 const nodeId = child.attrs?.id;
                 if (typeof nodeId !== 'string' || !nodeId) return;
@@ -1758,9 +1884,7 @@ export function schemaExtensions(renderMermaid) {
                   entries.set(pos, child.type);
                 }
               });
-              const overBudget = totalCells > MAX_TABLE_CELLS
-                || (hasTable && (totalNodes > MAX_DOC_NODES || totalTags > MAX_HTML_TAGS));
-              if (!duplicates && !hasBadTable && !overBudget) {
+              if (!duplicates && !hasBadTable) {
                 return null;
               }
               const clearPositions = new Set();
@@ -1780,15 +1904,14 @@ export function schemaExtensions(renderMermaid) {
                 }
               }
               const ranges = [];
-              const nonTable = countNonTableCost(newState.doc, true);
               const nextContent = rebuildFragment(
                 newState.doc.content,
                 0,
                 clearPositions,
                 {
-                  remainingCells: MAX_TABLE_CELLS,
-                  remainingNodes: Math.max(0, MAX_DOC_NODES - nonTable.nodes),
-                  remainingTags: Math.max(0, MAX_HTML_TAGS - nonTable.tags),
+                  remainingCells: Infinity,
+                  remainingNodes: Infinity,
+                  remainingTags: Infinity,
                 },
                 ranges,
                 newState.schema,
@@ -1798,7 +1921,9 @@ export function schemaExtensions(renderMermaid) {
               const nextTr = newState.tr.step(
                 new ReplaceStep(0, newState.doc.content.size, new Slice(nextContent, 0, 0)),
               );
-              const selMap = ranges.length ? new StepMap(ranges) : StepMap.empty;
+              nextTr.setMeta(cleanupKey, true);
+              const coalesced = coalesceRanges(ranges);
+              const selMap = coalesced.length ? new StepMap(coalesced) : StepMap.empty;
               nextTr.setSelection(newState.selection.map(nextTr.doc, selMap));
               return nextTr;
             },
