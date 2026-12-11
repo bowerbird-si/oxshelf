@@ -1087,11 +1087,26 @@ async function run() {
       dt.setData('text/html', bigTable);
       root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
     }
+    const guardBomb = '<table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table>';
+    const dtGuard = new DataTransfer();
+    dtGuard.setData('text/html', guardBomb);
+    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtGuard, bubbles: true, cancelable: true }));
   })()`);
-  await cdp.waitFor(status('Draft saved'), 'two 2,600-cell tables capped to doc budget and autosaved cleanly', 20000);
-  const cappedCellCount = await cdp.eval(`document.querySelectorAll('.tiptap td, .tiptap th').length`);
-  assert.ok(cappedCellCount > 0 && cappedCellCount <= 5000,
-    `document-wide table cell budget must cap total cells to <= 5000, got ${cappedCellCount}`);
+  await cdp.waitFor(status('Draft saved'), 'two 2,600-cell tables and 4,100-guard table capped to doc budget and autosaved cleanly', 20000);
+  const afterBigPaste = await cdp.eval(`(() => {
+    const text = document.querySelector('.tiptap')?.textContent ?? '';
+    return {
+      cells: document.querySelectorAll('.tiptap td, .tiptap th').length,
+      hasExistingTables: ['SpanA', 'WideB', 'TailC', 'Row2D', 'Span63', 'RowTwoA', 'RowTwoB'].every((s) => text.includes(s)),
+      hasGuardBomb: text.includes('{{@'.repeat(1000)),
+    };
+  })()`);
+  assert.ok(afterBigPaste.cells > 0 && afterBigPaste.cells <= 5000,
+    `document-wide table cell budget must cap total cells to <= 5000, got ${JSON.stringify(afterBigPaste)}`);
+  assert.ok(afterBigPaste.hasExistingTables,
+    `pasting large tables above existing tables must not truncate existing tables: ${JSON.stringify(afterBigPaste)}`);
+  assert.equal(afterBigPaste.hasGuardBomb, false,
+    `table cell with 4,100 {{@ guard sequences must be rejected before autosave: ${JSON.stringify(afterBigPaste)}`);
   await clickText('Cancel');
   await cdp.waitFor(visible('#prose'), 'closed editor after oversized multi-table autosave');
   const clearedDraft = await cdp.eval(`(async () => {

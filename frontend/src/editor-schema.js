@@ -1,7 +1,7 @@
 import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { undo, redo, history } from '@tiptap/pm/history';
 import { DOMSerializer, Fragment, Slice } from '@tiptap/pm/model';
-import { NodeSelection, Plugin, Selection, TextSelection } from '@tiptap/pm/state';
+import { Plugin } from '@tiptap/pm/state';
 import { ReplaceStep, StepMap } from '@tiptap/pm/transform';
 
 const MAX_TEXT_NODE_BYTES = 128 * 1024;
@@ -568,10 +568,31 @@ const mark = (name, tag, selector = tag, keys = []) => Mark.create({
   },
 });
 
+function textGuardCount(text) {
+  if (!text) return 0;
+  let guards = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 123 && text.charCodeAt(i + 1) === 123 && text.charCodeAt(i + 2) === 64) {
+      guards += 1;
+    } else if (ch === 91 && text.charCodeAt(i + 1) === 91) {
+      guards += 1;
+    }
+  }
+  const last = text.charCodeAt(text.length - 1);
+  if (last === 123 || last === 91 || last === 92) guards += 1;
+  return guards;
+}
+
 function renderedCost(pmNode) {
   switch (pmNode.type.name) {
-    case 'text':
-      return { nodes: 1 + pmNode.marks.length, tags: 2 * pmNode.marks.length };
+    case 'text': {
+      const guards = textGuardCount(pmNode.text);
+      return {
+        nodes: 1 + pmNode.marks.length + guards * 3,
+        tags: 2 * pmNode.marks.length + guards * 2,
+      };
+    }
     case 'hardBreak':
     case 'horizontalRule':
     case 'image':
@@ -582,7 +603,10 @@ function renderedCost(pmNode) {
     case 'taskItem':
     case 'codeBlock':
       return { nodes: 2, tags: 4 };
-    case 'details':
+    case 'details': {
+      const guards = textGuardCount(pmNode.attrs?.summary ?? '');
+      return { nodes: 3 + guards * 3, tags: 4 + guards * 2 };
+    }
     case 'mermaid':
       return { nodes: 3, tags: 4 };
     case 'table':
@@ -611,15 +635,55 @@ function countNonTableCost(pmNode, isRoot = false) {
   return { nodes: self.nodes + innerNodes, tags: self.tags + innerTags };
 }
 
-function countNonTableCostInFragment(fragment) {
+function isTableStructureName(name) {
+  return name === 'table' || name === 'tableRow' || name === 'tableCell' || name === 'tableHeader';
+}
+
+function countNonTableSliceCost(fragment) {
   let nodes = 0;
   let tags = 0;
   for (let i = 0; i < fragment.childCount; i += 1) {
-    const child = countNonTableCost(fragment.child(i), false);
-    nodes += child.nodes;
-    tags += child.tags;
+    const child = fragment.child(i);
+    if (isTableStructureName(child.type.name)) continue;
+    const cost = countNonTableCost(child, false);
+    nodes += cost.nodes;
+    tags += cost.tags;
   }
   return { nodes, tags };
+}
+
+function fragmentHasTableContent(fragment) {
+  for (let i = 0; i < fragment.childCount; i += 1) {
+    const child = fragment.child(i);
+    if (isTableStructureName(child.type.name) || (child.childCount > 0 && fragmentHasTableContent(child.content))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function survivingNodeCost(pmNode, pos, selFrom, selTo, isRoot = false) {
+  if (!isRoot && selFrom < selTo && pos >= selFrom && pos + pmNode.nodeSize <= selTo) {
+    return { cells: 0, nodes: 0, tags: 0 };
+  }
+  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode);
+  const selfCells = pmNode.type.name === 'tableCell' || pmNode.type.name === 'tableHeader' ? 1 : 0;
+  if (pmNode.childCount === 0) {
+    return { cells: selfCells, nodes: self.nodes, tags: self.tags };
+  }
+  let cells = selfCells;
+  let nodes = self.nodes;
+  let tags = self.tags;
+  let offset = isRoot ? 0 : pos + 1;
+  for (let i = 0; i < pmNode.childCount; i += 1) {
+    const child = pmNode.child(i);
+    const childCost = survivingNodeCost(child, offset, selFrom, selTo, false);
+    cells += childCost.cells;
+    nodes += childCost.nodes;
+    tags += childCost.tags;
+    offset += child.nodeSize;
+  }
+  return { cells, nodes, tags };
 }
 
 function tableOwnStats(table) {
@@ -893,6 +957,44 @@ const avlBuild = (items, lo, hi) => {
     right: avlBuild(items, mid + 1, hi),
   });
 };
+const avlMinPos = (n) => {
+  let cur = n;
+  while (cur) {
+    avlPush(cur);
+    if (!cur.left) return cur.pos;
+    cur = cur.left;
+  }
+  return Infinity;
+};
+const avlMaxPos = (n) => {
+  let cur = n;
+  while (cur) {
+    avlPush(cur);
+    if (!cur.right) return cur.pos;
+    cur = cur.right;
+  }
+  return -Infinity;
+};
+const avlUnion = (a, b) => {
+  if (!a) return b;
+  if (!b) return a;
+  avlPush(a);
+  const { left, right } = a;
+  a.left = null;
+  a.right = null;
+  const [lt, ge] = avlSplit(b, a.pos);
+  return avlJoin(avlUnion(left, lt), a, avlUnion(right, ge));
+};
+const avlMergeSubtree = (root, sub) => {
+  if (!sub) return root;
+  if (!root) return sub;
+  const subMin = avlMinPos(sub);
+  const [lt, ge] = avlSplit(root, subMin);
+  if (!ge || avlMaxPos(sub) < avlMinPos(ge)) {
+    return avlJoin2(avlJoin2(lt, sub), ge);
+  }
+  return avlJoin2(lt, avlUnion(sub, ge));
+};
 const avlVisit = (n, fn) => {
   if (!n) return;
   avlPush(n);
@@ -904,49 +1006,91 @@ const avlVisit = (n, fn) => {
 function mapSurvivingCandidates(candidates, transactions, duplicates) {
   const survivingPosById = new Map();
   if (!candidates.length) return survivingPosById;
-  const hasMirrors = transactions.some((tr) => tr.mapping.mirror?.length);
-  if (hasMirrors) {
-    for (const item of candidates) {
-      if (survivingPosById.has(item.id)) continue;
-      let mappedPos = item.pos;
-      let deleted = false;
-      for (const tr of transactions) {
-        const res = tr.mapping.mapResult(mappedPos, 1);
-        if (res.deleted) {
-          deleted = true;
-          break;
-        }
-        mappedPos = res.pos;
-      }
-      if (!deleted && duplicates.get(item.id)?.get(mappedPos) === item.type) {
-        survivingPosById.set(item.id, mappedPos);
-      }
-    }
-    return survivingPosById;
-  }
   let root = avlBuild(candidates, 0, candidates.length);
   for (const tr of transactions) {
-    if (!root) break;
-    const { maps, from, to } = tr.mapping;
-    for (let i = from; i < to && root; i += 1) {
-      maps[i].forEach((oldStart, oldEnd, newStart, newEnd) => {
-        if (!root) return;
-        const oldSize = oldEnd - oldStart;
-        const newSize = newEnd - newStart;
-        const delta = newSize - oldSize;
-        if (oldSize === 0) {
-          if (newSize === 0) return;
-          const [lt, ge] = avlSplit(root, newStart);
-          avlApply(ge, newSize);
-          root = avlJoin2(lt, ge);
-        } else {
-          const [lt, rest] = avlSplit(root, newStart);
-          const [, ge] = avlSplit(rest, newStart + oldSize);
-          avlApply(ge, delta);
-          root = avlJoin2(lt, ge);
-        }
-      });
+    const { maps, from, to, mirror } = tr.mapping;
+    const mirrorMap = mirror?.length ? new Map() : null;
+    if (mirrorMap) {
+      for (let m = 0; m < mirror.length; m += 2) {
+        mirrorMap.set(mirror[m], mirror[m + 1]);
+        mirrorMap.set(mirror[m + 1], mirror[m]);
+      }
     }
+    const pendingAfter = mirrorMap ? new Map() : null;
+    const corrStartsCache = mirrorMap ? new Map() : null;
+    const getCorrStarts = (corr) => {
+      let starts = corrStartsCache.get(corr);
+      if (!starts) {
+        starts = [];
+        maps[corr].forEach((_os, _oe, newStart) => { starts.push(newStart); });
+        corrStartsCache.set(corr, starts);
+      }
+      return starts;
+    };
+    for (let i = from; i < to; i += 1) {
+      if (root) {
+        const corr = mirrorMap?.get(i);
+        const canRecover = corr !== undefined && corr > i && corr < to;
+        let remaining = root;
+        let done = null;
+        let diff = 0;
+        let rangeIdx = 0;
+        maps[i].forEach((oldStart, oldEnd, newStart, newEnd) => {
+          const curIdx = rangeIdx;
+          rangeIdx += 1;
+          const oldSize = oldEnd - oldStart;
+          const newSize = newEnd - newStart;
+          if (remaining) {
+            const [before, atOrAfter] = avlSplit(remaining, oldStart);
+            if (before) {
+              avlApply(before, diff);
+              done = avlJoin2(done, before);
+            }
+            const [matched, after] = avlSplit(atOrAfter, oldEnd + 1);
+            if (matched) {
+              if (oldSize === 0) {
+                avlApply(matched, newEnd - oldEnd);
+                done = avlJoin2(done, matched);
+              } else {
+                const [deletedPart, atEnd] = avlSplit(matched, oldEnd);
+                if (deletedPart && canRecover) {
+                  const base = getCorrStarts(corr)[curIdx];
+                  if (base !== undefined) {
+                    avlApply(deletedPart, base - oldStart);
+                    let list = pendingAfter.get(corr);
+                    if (!list) {
+                      list = [];
+                      pendingAfter.set(corr, list);
+                    }
+                    list.push(deletedPart);
+                  }
+                }
+                if (atEnd) {
+                  avlApply(atEnd, newEnd - oldEnd);
+                  done = avlJoin2(done, atEnd);
+                }
+              }
+            }
+            remaining = after;
+          }
+          diff += newSize - oldSize;
+        });
+        if (remaining) {
+          avlApply(remaining, diff);
+          done = avlJoin2(done, remaining);
+        }
+        root = done;
+      }
+      const recovered = pendingAfter?.get(i);
+      if (recovered) {
+        pendingAfter.delete(i);
+        for (const sub of recovered) {
+          root = avlMergeSubtree(root, sub);
+        }
+      }
+      if (!root && (!pendingAfter || pendingAfter.size === 0)) break;
+    }
+    if (!root) break;
   }
   avlVisit(root, (item) => {
     if (!survivingPosById.has(item.id) && duplicates.get(item.id)?.get(item.pos) === item.type) {
@@ -1119,6 +1263,42 @@ function sanitizePastedNode(pmNode, parentName, budget) {
     : (pmNode.marks.length ? [] : pmNode.marks);
   if (pmNode.type.name === 'table') {
     return sanitizePastedTable(pmNode, nextAttrs, cleanMarks, budget);
+  }
+  if (pmNode.type.name === 'tableRow') {
+    const maxCols = Math.min(pmNode.childCount, MAX_TABLE_COLS);
+    const cells = [];
+    let rowNodes = 1;
+    let rowTags = 2;
+    for (let i = 0; i < maxCols && budget.remainingCells > 0; i += 1) {
+      const cell = pmNode.child(i);
+      const cost = countNonTableCost(cell, false);
+      const needNodes = (cells.length === 0 ? rowNodes : 0) + cost.nodes;
+      const needTags = (cells.length === 0 ? rowTags : 0) + cost.tags;
+      if (needNodes > budget.remainingNodes || needTags > budget.remainingTags) break;
+      budget.remainingCells -= 1;
+      budget.remainingNodes -= needNodes;
+      budget.remainingTags -= needTags;
+      const cellAttrs = sanitizeNodeAttrs(cell);
+      const cellContent = sanitizePastedFragment(cell.content, cell.type.name, budget);
+      const cellMarks = cell.marks.length ? [] : cell.marks;
+      if (cellContent !== cell.content || !attrsEqual(cell.attrs, cellAttrs) || cellMarks !== cell.marks) {
+        cells.push(cell.type.validContent(cellContent)
+          ? cell.type.create(cellAttrs, cellContent, cellMarks)
+          : cell.type.createAndFill(cellAttrs, null, cellMarks));
+      } else {
+        cells.push(cell);
+      }
+    }
+    return cells.length ? pmNode.copy(Fragment.fromArray(cells)) : null;
+  }
+  if (pmNode.type.name === 'tableCell' || pmNode.type.name === 'tableHeader') {
+    const cost = countNonTableCost(pmNode, false);
+    if (budget.remainingCells < 1 || budget.remainingNodes < cost.nodes || budget.remainingTags < cost.tags) {
+      return null;
+    }
+    budget.remainingCells -= 1;
+    budget.remainingNodes -= cost.nodes;
+    budget.remainingTags -= cost.tags;
   }
   const nextContent = pmNode.isLeaf ? pmNode.content : sanitizePastedFragment(pmNode.content, pmNode.type.name, budget);
   if (!attrsEqual(pmNode.attrs, nextAttrs) || nextContent !== pmNode.content || cleanMarks !== pmNode.marks) {
@@ -1524,12 +1704,20 @@ export function schemaExtensions(renderMermaid) {
           new Plugin({
             props: {
               clipboardSerializer,
-              transformPasted(slice) {
-                const nonTable = countNonTableCostInFragment(slice.content);
+              transformPasted(slice, view) {
+                const nonTable = countNonTableSliceCost(slice.content);
+                const hasTable = fragmentHasTableContent(slice.content);
+                const surviving = hasTable && view
+                  ? survivingNodeCost(view.state.doc, 0, view.state.selection.from, view.state.selection.to, true)
+                  : { cells: 0, nodes: 1, tags: 0 };
+                // Leave a small margin for block splitting at the paste boundary so
+                // untouched existing tables never exceed document budgets after insertion.
+                const nodeMargin = hasTable ? 16 : 0;
+                const tagMargin = hasTable ? 32 : 0;
                 const nextContent = sanitizePastedFragment(slice.content, null, {
-                  remainingCells: MAX_TABLE_CELLS,
-                  remainingNodes: Math.max(0, MAX_DOC_NODES - 1 - nonTable.nodes),
-                  remainingTags: Math.max(0, MAX_HTML_TAGS - nonTable.tags),
+                  remainingCells: Math.max(0, MAX_TABLE_CELLS - surviving.cells),
+                  remainingNodes: Math.max(0, MAX_DOC_NODES - surviving.nodes - nonTable.nodes - nodeMargin),
+                  remainingTags: Math.max(0, MAX_HTML_TAGS - surviving.tags - nonTable.tags - tagMargin),
                 });
                 const openStart = Math.min(slice.openStart, maxOpenDepth(nextContent, -1));
                 const openEnd = Math.min(slice.openEnd, maxOpenDepth(nextContent, 1));
@@ -1610,28 +1798,8 @@ export function schemaExtensions(renderMermaid) {
               const nextTr = newState.tr.step(
                 new ReplaceStep(0, newState.doc.content.size, new Slice(nextContent, 0, 0)),
               );
-              if (ranges.length === 0) {
-                try {
-                  nextTr.setSelection(Selection.fromJSON(nextTr.doc, newState.selection.toJSON()));
-                } catch {
-                  // Fall back to the mapped selection if verbatim restoration fails.
-                }
-              } else {
-                const selMap = new StepMap(ranges);
-                if (newState.selection instanceof NodeSelection) {
-                  const mapped = selMap.mapResult(newState.selection.from, 1);
-                  if (!mapped.deleted && nextTr.doc.nodeAt(mapped.pos)?.type === newState.selection.node.type) {
-                    nextTr.setSelection(NodeSelection.create(nextTr.doc, mapped.pos));
-                  } else {
-                    const pos = Math.min(mapped.pos, nextTr.doc.content.size);
-                    nextTr.setSelection(Selection.near(nextTr.doc.resolve(pos)));
-                  }
-                } else {
-                  const anchor = Math.min(selMap.map(newState.selection.anchor, 1), nextTr.doc.content.size);
-                  const head = Math.min(selMap.map(newState.selection.head, 1), nextTr.doc.content.size);
-                  nextTr.setSelection(TextSelection.between(nextTr.doc.resolve(anchor), nextTr.doc.resolve(head)));
-                }
-              }
+              const selMap = ranges.length ? new StepMap(ranges) : StepMap.empty;
+              nextTr.setSelection(newState.selection.map(nextTr.doc, selMap));
               return nextTr;
             },
           }),
