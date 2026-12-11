@@ -364,12 +364,12 @@
   }
 
   function openToc(tabIndex = 1) {
-    const panel = document.getElementById('toc-panel');
-    if (!panel || panel.open) return;
+    const panel = $('dialog#toc-panel');
+    if (!(panel instanceof HTMLDialogElement) || panel.open) return;
     const phone = isPhone();
     panel.className = phone ? 'drawer' : 'sheet';
     panel.dataset.side = phone ? 'bottom' : 'right';
-    const tab = document.getElementById(`toc-tabs-tab-${tabIndex}`);
+    const tab = panel.querySelector(`#toc-tabs-tab-${tabIndex}`);
     if (tab instanceof HTMLElement) {
       tab.click();
     }
@@ -701,9 +701,10 @@
     active.prose.replaceChildren(...parsed.body.childNodes);
     const previousTitle = active.title.textContent;
     active.title.textContent = result.name;
-    const updated = $('#meta-edited');
+    const head = active.title.closest('header.ox-head');
+    const updated = head?.querySelector('#meta-edited') ?? null;
     if (updated) updated.textContent = `Updated ${result.updated_relative}`;
-    const meta = updated?.parentElement ?? $('.ox-meta');
+    const meta = updated?.parentElement ?? head?.querySelector('.ox-meta') ?? null;
     meta?.querySelector('.ox-who')?.remove();
     if (meta && result.author_name) {
       const who = document.createElement('span');
@@ -727,9 +728,15 @@
       if (updated && updated.parentElement === meta) meta.insertBefore(who, updated);
       else meta.prepend(who);
     }
-    const crumb = $('#crumb-title');
+    const crumb = $('header.ox-topbar #crumb-title');
     if (crumb) crumb.textContent = result.name;
-    for (const container of $$('[data-ox-editor-rail-toc], #toc-tabs-panel-1')) {
+    const rail = $('.ox-doc > aside.ox-rail');
+    const drawer = $('dialog#toc-panel');
+    const tocContainers = [
+      rail?.querySelector('[data-ox-editor-rail-toc]'),
+      drawer?.querySelector('#toc-tabs-panel-1'),
+    ].filter(Boolean);
+    for (const container of tocContainers) {
       const isRail = container.hasAttribute('data-ox-editor-rail-toc');
       container.querySelector('.ox-toc, .ox-muted')?.remove();
       if (!result.headings.length && !isRail) {
@@ -752,7 +759,7 @@
       }
       if (isRail) container.hidden = !result.headings.length;
     }
-    const railBacklinks = $('[data-ox-rail-backlinks]');
+    const railBacklinks = rail?.querySelector('[data-ox-rail-backlinks]') ?? null;
     const canNavBacklinks = railBacklinks?.dataset.oxCanNavigate === '1';
     const buildBacklinksNode = () => {
       if (!validatedBacklinks.length) {
@@ -803,9 +810,9 @@
         refLink.hidden = validatedBacklinks.length === 0;
       }
     }
-    const mobileBacklinksTab = $('#toc-tabs-tab-2');
+    const mobileBacklinksTab = drawer?.querySelector('#toc-tabs-tab-2') ?? null;
     if (mobileBacklinksTab) mobileBacklinksTab.textContent = `Backlinks · ${validatedBacklinks.length}`;
-    const mobileBacklinksPanel = $('#toc-tabs-panel-2');
+    const mobileBacklinksPanel = drawer?.querySelector('#toc-tabs-panel-2') ?? null;
     if (mobileBacklinksPanel) {
       mobileBacklinksPanel.querySelector('.ox-backlinks, .ox-muted')?.remove();
       const graphEl = mobileBacklinksPanel.querySelector('details.ox-local-graph');
@@ -824,7 +831,7 @@
       ? result.name + document.title.slice(previousTitle.length) : result.name;
     stopInlineEditor(true);
     for (const target of $$('[data-ox-component="cmd-palette"], [data-ox-component="page-menu"], [data-ox-component="nav-tree"]')) {
-      target.dispatchEvent(new CustomEvent('oxshelf:page-published'));
+      if (!target.closest('#prose')) target.dispatchEvent(new CustomEvent('oxshelf:page-published'));
     }
     window.dispatchEvent(new CustomEvent('oxshelf:page-published'));
     active.link.focus();

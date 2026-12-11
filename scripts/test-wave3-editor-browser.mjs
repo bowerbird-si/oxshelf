@@ -708,6 +708,25 @@ async function run() {
   // Publish and confirm 9007199254740993 survives publish losslessly as well.
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'Diagram page published');
+  // Round 28 P3: author headings whose IDs match drawer tab/panel IDs must keep
+  // their prose content untouched while the shell-owned drawer updates properly.
+  assert.ok(
+    await cdp.eval(`(() => {
+      const tabHeading = document.querySelector('#prose h2#toc-tabs-tab-2');
+      const panelHeading = document.querySelector('#prose h2#toc-tabs-panel-2');
+      const tocHeading = document.querySelector('#prose h2#toc-tabs-panel-1');
+      const drawer = document.querySelector('dialog#toc-panel');
+      return tabHeading?.textContent === 'Author Tab Heading'
+        && panelHeading?.textContent === 'Author Panel Heading'
+        && !panelHeading.querySelector('.ox-backlinks, .ox-muted')
+        && tocHeading?.textContent === 'Author TOC Heading'
+        && !tocHeading.querySelector('.ox-toc')
+        && drawer?.querySelector('#toc-tabs-tab-2')?.textContent === 'Backlinks · 0'
+        && drawer?.querySelector('#toc-tabs-panel-2 .ox-muted')?.textContent === 'No pages link here yet.'
+        && Boolean(drawer?.querySelector('#toc-tabs-panel-1 .ox-toc')?.textContent.includes('Author Tab Heading'));
+    })()`),
+    'inline publish scoped TOC and backlink updates to dialog#toc-panel without mutating colliding prose headings',
+  );
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
   assert.ok(publishedText.includes('9007199254740993'),
     `publish must preserve 9007199254740993 losslessly, got: ${publishedText}`);
@@ -885,14 +904,14 @@ async function run() {
   const readerSnapshot = await cdp.eval(`({
     prose: document.querySelector('#prose')?.innerHTML ?? null,
     title: document.querySelector('#title')?.innerHTML ?? null,
-    crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
-    author: document.querySelector('.ox-meta .ox-who')?.outerHTML ?? null,
+    crumb: document.querySelector('header.ox-topbar #crumb-title')?.innerHTML ?? null,
+    author: document.querySelector('header.ox-head .ox-who')?.outerHTML ?? null,
     backlinks: [
-      document.querySelector('[data-ox-rail-backlinks]')?.innerHTML ?? null,
-      document.querySelector('#toc-tabs-tab-2')?.textContent ?? null,
-      document.querySelector('#toc-tabs-panel-2')?.innerHTML ?? null,
+      document.querySelector('aside.ox-rail [data-ox-rail-backlinks]')?.innerHTML ?? null,
+      document.querySelector('dialog#toc-panel #toc-tabs-tab-2')?.textContent ?? null,
+      document.querySelector('dialog#toc-panel #toc-tabs-panel-2')?.innerHTML ?? null,
     ],
-    toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
+    toc: [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc], dialog#toc-panel #toc-tabs-panel-1')].map((el) => el.innerHTML),
   })`);
   const badPublishLabels = [
     'empty 200 {} publish',
@@ -923,14 +942,14 @@ async function run() {
     const readerAfter = await cdp.eval(`({
       prose: document.querySelector('#prose')?.innerHTML ?? null,
       title: document.querySelector('#title')?.innerHTML ?? null,
-      crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
-      author: document.querySelector('.ox-meta .ox-who')?.outerHTML ?? null,
+      crumb: document.querySelector('header.ox-topbar #crumb-title')?.innerHTML ?? null,
+      author: document.querySelector('header.ox-head .ox-who')?.outerHTML ?? null,
       backlinks: [
-        document.querySelector('[data-ox-rail-backlinks]')?.innerHTML ?? null,
-        document.querySelector('#toc-tabs-tab-2')?.textContent ?? null,
-        document.querySelector('#toc-tabs-panel-2')?.innerHTML ?? null,
+        document.querySelector('aside.ox-rail [data-ox-rail-backlinks]')?.innerHTML ?? null,
+        document.querySelector('dialog#toc-panel #toc-tabs-tab-2')?.textContent ?? null,
+        document.querySelector('dialog#toc-panel #toc-tabs-panel-2')?.innerHTML ?? null,
       ],
-      toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
+      toc: [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc], dialog#toc-panel #toc-tabs-panel-1')].map((el) => el.innerHTML),
     })`);
     assert.deepEqual(readerAfter, readerSnapshot, `${label} must not mutate reader prose, title, breadcrumb, or TOC`);
   }

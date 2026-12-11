@@ -2813,7 +2813,10 @@ async fn chromium(strict: bool) -> Result {
             ]},
             {"type":"paragraph","content":[{"type":"text","text":"Trailing break line"},{"type":"hardBreak"}]},
             {"type":"codeBlock","attrs":{"language":"c#"},"content":[{"type":"text","text":"let code_value = 1;"}]},
-            {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]}
+            {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]},
+            {"type":"heading","attrs":{"level":2,"id":"toc-tabs-tab-2"},"content":[{"type":"text","text":"Author Tab Heading"}]},
+            {"type":"heading","attrs":{"level":2,"id":"toc-tabs-panel-2"},"content":[{"type":"text","text":"Author Panel Heading"}]},
+            {"type":"heading","attrs":{"level":2,"id":"toc-tabs-panel-1"},"content":[{"type":"text","text":"Author TOC Heading"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
     let long_page = wiki
