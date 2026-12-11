@@ -409,6 +409,24 @@ async function run() {
   })()`);
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'Setext direct publish from Blocks');
+  // Round 24 P2: renaming a page inline must refresh More actions (#page-menu)
+  // and command palette links to the new slug so Revisions and mobile Edit work.
+  await cdp.waitFor(
+    `(() => {
+      const edit = document.querySelector('#pm-0')?.getAttribute('href') || '';
+      const rev = document.querySelector('#pm-4')?.getAttribute('href') || '';
+      const cmdEdit = document.querySelector('#ox-cmdk-act-edit')?.getAttribute('href') || '';
+      return edit.endsWith(location.pathname + '/edit')
+        && rev.endsWith(location.pathname + '/revisions')
+        && cmdEdit.endsWith(location.pathname + '/edit');
+    })()`,
+    'overflow menu and palette actions refreshed to renamed slug',
+  );
+  assert.equal(
+    await cdp.eval("fetch(document.querySelector('#pm-4').href, { redirect: 'manual' }).then(r => r.status)"),
+    200,
+    'refreshed More actions Revisions link must return 200 after inline rename',
+  );
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'reopen published Setext page in CodeMirror');
   assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('Setext Draft') && ${markdownContent}?.textContent.includes('============')`),

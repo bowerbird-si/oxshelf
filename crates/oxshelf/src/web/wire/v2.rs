@@ -96,8 +96,6 @@ pub(in crate::web) struct V2ShellData {
     pub export_pdf_url: Option<String>,
     /// Active page ID when viewing a published page (used by `ox-page-menu`).
     pub page_id: Option<u64>,
-    /// Active page base URL (unmounted path, e.g. `/books/guide/page/intro`).
-    pub page_base_path: Option<String>,
     /// Screen-specific view data.
     pub screen: V2Screen,
 }

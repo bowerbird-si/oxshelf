@@ -2521,7 +2521,6 @@ async fn home_v2(req: &mut WebRequest<'_>) -> Result<Response> {
                 page_headings: Vec::new(),
                 export_pdf_url: None,
                 page_id: None,
-                page_base_path: None,
                 screen: super::wire::v2::V2Screen::Home(json!({
                     "drafts": drafts,
                     "recently_updated": recently_updated,
@@ -2598,7 +2597,6 @@ async fn render_v2_library(
         page_headings: Vec::new(),
         export_pdf_url: None,
         page_id: None,
-        page_base_path: None,
         screen: super::wire::v2::V2Screen::Library {
             initial_tab: initial_tab.to_owned(),
             initial_view: initial_view.to_owned(),
@@ -2681,7 +2679,6 @@ async fn render_v2_container(
                 page_headings: Vec::new(),
                 export_pdf_url: None,
                 page_id: None,
-                page_base_path: None,
                 screen: super::wire::v2::V2Screen::Shelf(json!({
                     "name": row.name,
                     "description": shelf["description"].as_str().unwrap_or_default(),
@@ -2764,7 +2761,6 @@ async fn render_v2_container(
                 page_headings: Vec::new(),
                 export_pdf_url: Some(req.app.location(&format!("{path}/export/pdf"))),
                 page_id: None,
-                page_base_path: None,
                 screen: super::wire::v2::V2Screen::Book(json!({
                     "name": row.name,
                     "description": book["description"].as_str().unwrap_or_default(),
@@ -2846,7 +2842,6 @@ async fn render_v2_container(
                 page_headings: Vec::new(),
                 export_pdf_url: Some(req.app.location(&format!("{path}/export/pdf"))),
                 page_id: None,
-                page_base_path: None,
                 screen: super::wire::v2::V2Screen::Chapter(json!({
                     "name": row.name,
                     "description": chapter["description"].as_str().unwrap_or_default(),
@@ -3043,7 +3038,6 @@ async fn render_v2_page(
         page_headings: headings.clone(),
         export_pdf_url: Some(req.app.location(&format!("{page_base_path}/export/pdf"))),
         page_id: Some(page.entity.key.id),
-        page_base_path: Some(page_base_path),
         screen: super::wire::v2::V2Screen::Page(json!({
             "id": page.entity.key.id,
             "name": page.entity.name,
@@ -3124,7 +3118,6 @@ async fn render_v2_recently_updated(
         page_headings: Vec::new(),
         export_pdf_url: None,
         page_id: None,
-        page_base_path: None,
         screen: super::wire::v2::V2Screen::RecentlyUpdated(json!({
             "pages": pages,
             "page": current_page,
@@ -3158,7 +3151,7 @@ pub(super) async fn v2_page_headings_for_actor(
     let rendered = if page.html.contains("{{@") {
         PageIncludeParser::new(&app.repo, actor).render(page).await?
     } else {
-        page.html.clone()
+        ContentOptions::default().prepare(&page.html)?.1
     };
     let (_, headings) = v2_prose_for_actor(app, actor, page, &rendered).await?;
     Ok(headings)

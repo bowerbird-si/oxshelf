@@ -22,13 +22,16 @@ async fn content_guard(cx: &mut GuardCx) -> oxwire::Result<()> {
     }
 }
 
-#[oxwire::component(name = "ox-page-menu", view = "oxshelf-wire::page-menu", guard = content_guard)]
+#[oxwire::component(
+    name = "ox-page-menu",
+    view = "oxshelf-wire::page-menu",
+    script = "src/web/wire-views/page-menu.js",
+    guard = content_guard
+)]
 #[derive(Default, Deserialize, Serialize)]
 struct PageMenu {
     #[locked]
     page_id: u64,
-    #[locked]
-    page_base_path: String,
 }
 
 #[oxwire::actions]
@@ -38,10 +41,11 @@ impl PageMenu {
         let _ = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         if let Some(shell) = host.v2_shell.as_ref() {
             self.page_id = shell.page_id.unwrap_or(0);
-            self.page_base_path = shell.page_base_path.clone().unwrap_or_default();
         }
         Ok(())
     }
+
+    pub fn refresh_page(&mut self) {}
 
     pub async fn toggle_favourite(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
@@ -50,13 +54,13 @@ impl PageMenu {
             return Err(laravel::abort(403));
         }
         let repo = &host.app.repo;
-        let page = repo
+        let link = repo
             .resolve_link(actor, self.page_id)
             .await
             .map_err(|err| framework_error(err.into()))?
-            .map(|link| link.page)
-            .filter(|p| !p.draft)
+            .filter(|link| !link.page.draft)
             .ok_or_else(|| laravel::abort(404))?;
+        let page = link.page;
         let favs = Favourites::new(repo);
         let currently = favs
             .contains(actor, page.entity.key)
@@ -80,13 +84,13 @@ impl PageMenu {
             return Err(laravel::abort(403));
         }
         let repo = &host.app.repo;
-        let page = repo
+        let link = repo
             .resolve_link(actor, self.page_id)
             .await
             .map_err(|err| framework_error(err.into()))?
-            .map(|link| link.page)
-            .filter(|p| !p.draft)
+            .filter(|link| !link.page.draft)
             .ok_or_else(|| laravel::abort(404))?;
+        let page = link.page;
         let watches = Watches::new(repo);
         let current = watches
             .level(actor, page.entity.key)
@@ -120,13 +124,13 @@ impl PageMenu {
         let host: WireHost = cx.extract().await?;
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
         let repo = &host.app.repo;
-        let page = repo
+        let link = repo
             .resolve_link(actor, self.page_id)
             .await
             .map_err(|err| framework_error(err.into()))?
-            .map(|link| link.page)
-            .filter(|p| !p.draft)
+            .filter(|link| !link.page.draft)
             .ok_or_else(|| laravel::abort(404))?;
+        let page = link.page;
         let perm = PermissionApplicator::new(repo, actor);
         let can_edit = perm
             .check_ownable_user_access(&page.entity, Permission::PageUpdate)
@@ -166,7 +170,8 @@ impl PageMenu {
         } else {
             false
         };
-        let base = host.app.location(&self.page_base_path);
+        let base_path = crate::web::wiki::url(&page.entity, &link.book_slug, false);
+        let base = host.app.location(&base_path);
         Ok(json!({
             "is_member": !actor.is_guest(),
             "is_favourite": is_favourite,

@@ -2929,3 +2929,87 @@ async fn chromium(strict: bool) -> Result {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn palette_refresh_uses_purified_heading_ids() -> Result {
+    let wiki = Wiki::new(false).await?;
+    let page = wiki
+        .page("Imported Headings", "wysiwyg", "<p>Initial</p>", None)
+        .await?;
+    let page_data = TablePrefix::new("wave3_")?.quoted_table(DbKind::Sqlite, "entity_page_data");
+    wiki.pool
+        .acquire()
+        .await?
+        .execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "UPDATE {page_data} SET html=? WHERE page_id=?"
+            )))
+            .bind(r#"<script id="ox-heading-1">alert(1)</script><h2>Imported Target</h2>"#)
+            .bind(page.entity.key.id as i64),
+        )
+        .await?;
+    let url = format!("{}{}", wiki.base, wiki.path(&page));
+    let html = wiki
+        .client
+        .get(&url)
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(
+        html.contains(r#"<h2 id="ox-heading-1">Imported Target</h2>"#),
+        "reader prose must allocate ox-heading-1 after purifying stripped script ID"
+    );
+    let doc = dom_query::Document::from(html.as_str());
+    let snapshot = doc
+        .select("[wire\\:snapshot]")
+        .nodes()
+        .iter()
+        .filter_map(|node| node.attr("wire:snapshot").map(|s| s.to_string()))
+        .find(|raw| {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| v["memo"]["name"].as_str().map(|n| n == "ox-cmd-palette"))
+                .unwrap_or(false)
+        })
+        .ok_or("missing ox-cmd-palette wire:snapshot")?;
+    let payload = json!({
+        "_token": CSRF,
+        "components": [{
+            "snapshot": snapshot,
+            "updates": {},
+            "calls": [{ "method": "refresh_page", "params": [] }],
+        }],
+    });
+    let resp = wiki
+        .client
+        .post(format!("{}/wire/update", wiki.base))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("accept", "application/json")
+        .header("x-livewire", "1")
+        .header("x-csrf-token", CSRF)
+        .json(&payload)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "wire update failed: {text} (snapshot: {snapshot})"
+    );
+    let body: Value = serde_json::from_str(&text)?;
+    let palette_html = body["components"][0]["effects"]["html"]
+        .as_str()
+        .ok_or("missing refreshed palette HTML")?;
+    assert!(
+        palette_html.contains(r#"id="ox-cmdk-heading-ox-heading-1""#),
+        "refreshed palette must assign ox-heading-1 matching reader prose, got: {palette_html}"
+    );
+    assert!(
+        !palette_html.contains("ox-heading-2"),
+        "refreshed palette must not reserve stripped script IDs"
+    );
+    Ok(())
+}

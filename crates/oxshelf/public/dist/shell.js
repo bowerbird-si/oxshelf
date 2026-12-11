@@ -686,17 +686,27 @@
     }
     if (canonical.origin === location.origin && canonical.pathname !== location.pathname) {
       history.replaceState(history.state, '', canonical);
+      const basePath = canonical.pathname.replace(/\/+$/u, '');
       const editUrl = new URL(canonical.href);
-      editUrl.pathname = `${canonical.pathname.replace(/\/+$/u, '')}/edit`;
+      editUrl.pathname = `${basePath}/edit`;
       editUrl.search = '';
       editUrl.hash = '';
       active.link.href = editUrl.href;
+      const refLink = $('.ox-raillink');
+      if (refLink instanceof HTMLAnchorElement && refLink.pathname.endsWith('/references')) {
+        const refUrl = new URL(canonical.href);
+        refUrl.pathname = `${basePath}/references`;
+        refUrl.search = '';
+        refUrl.hash = '';
+        refLink.href = refUrl.href;
+      }
     }
     document.title = document.title.startsWith(previousTitle)
       ? result.name + document.title.slice(previousTitle.length) : result.name;
     stopInlineEditor(true);
-    document.querySelector('[data-ox-component="cmd-palette"]')
-      ?.dispatchEvent(new CustomEvent('oxshelf:page-published'));
+    for (const target of $$('[data-ox-component="cmd-palette"], [data-ox-component="page-menu"]')) {
+      target.dispatchEvent(new CustomEvent('oxshelf:page-published'));
+    }
     active.link.focus();
     bindScrollSpy();
     enhanceCodeBlocks();
