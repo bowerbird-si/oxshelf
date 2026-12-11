@@ -1357,7 +1357,7 @@ impl Repository {
                     ..Default::default()
                 };
                 self.apply_page_input(actor, &mut page, &draft_body)?;
-            } else if !draft.html().is_empty() {
+            } else {
                 page.html = draft.html().to_owned();
                 page.text = draft.text().to_owned();
                 page.markdown.clear();

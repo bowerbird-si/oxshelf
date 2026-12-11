@@ -2588,6 +2588,69 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         "Pending Private Text Without Scene"
     );
 
+    // Round 14 Finding 1: clearing a nonempty unpublished Markdown page via
+    // private autosave and then issuing a title-only first publish must publish
+    // an empty page and empty version 1 rather than restoring the cleared body.
+    let cleared_draft = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Cleared First Pub"),
+                editor: Some("markdown"),
+                markdown: Some("# Content To Clear\n\nDo not restore me"),
+                html: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let clr_doc = format!("/ajax/pages/{}/doc", cleared_draft.entity.key.id);
+    let clr_draft = format!("/ajax/pages/{}/doc-draft", cleared_draft.entity.key.id);
+    let clr_open = wiki.editor(Method::GET, &clr_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &clr_draft,
+        Some(json!({
+            "expected_revision_count": clr_open["revision_count"],
+            "expected_draft_generation": clr_open["draft_generation"],
+            "markdown": "",
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+    let clr_res = wiki
+        .client
+        .post(format!(
+            "{}/books/{}/draft/{}",
+            wiki.base, wiki.book.slug, cleared_draft.entity.key.id
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("name", "Cleared First Pub Final")])
+        .send()
+        .await?;
+    assert_eq!(clr_res.status(), StatusCode::FOUND);
+    let clr_pub = wiki
+        .repo
+        .page(cleared_draft.entity.key.id)
+        .await?
+        .expect("published cleared draft");
+    assert!(!clr_pub.draft);
+    assert_eq!(clr_pub.entity.name, "Cleared First Pub Final");
+    assert_eq!(clr_pub.html, "");
+    assert_eq!(clr_pub.markdown, "");
+    assert_eq!(clr_pub.text, "");
+    let clr_revs = wiki
+        .repo
+        .list_revisions(&wiki.admin, cleared_draft.entity.key.id)
+        .await?;
+    assert_eq!(clr_revs.len(), 1);
+    assert_eq!(clr_revs[0].html, "");
+    assert_eq!(clr_revs[0].markdown, "");
+    assert_eq!(clr_revs[0].text, "");
+
     // Round 10 Finding 4: initial publish via publish_draft_under must honor
     // REVISION_LIMIT=0 by pruning the initial version revision.
     let zero_limit_cfg = OxShelfConfig::from_pairs([
