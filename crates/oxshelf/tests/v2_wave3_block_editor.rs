@@ -2816,7 +2816,9 @@ async fn chromium(strict: bool) -> Result {
             {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]},
             {"type":"heading","attrs":{"level":2,"id":"toc-tabs-tab-2"},"content":[{"type":"text","text":"Author Tab Heading"}]},
             {"type":"heading","attrs":{"level":2,"id":"toc-tabs-panel-2"},"content":[{"type":"text","text":"Author Panel Heading"}]},
-            {"type":"heading","attrs":{"level":2,"id":"toc-tabs-panel-1"},"content":[{"type":"text","text":"Author TOC Heading"}]}
+            {"type":"heading","attrs":{"level":2,"id":"toc-tabs-panel-1"},"content":[{"type":"text","text":"Author TOC Heading"}]},
+            {"type":"heading","attrs":{"level":2,"id":"ox-editor-host"},"content":[{"type":"text","text":"Author Host Heading"}]},
+            {"type":"heading","attrs":{"level":2,"id":"toc-panel"},"content":[{"type":"text","text":"Author Drawer Heading"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
     let long_page = wiki

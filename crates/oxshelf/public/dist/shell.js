@@ -297,14 +297,14 @@
   }
 
   function toast(title, description = '', category = 'success') {
-    const toaster = document.getElementById('toaster');
+    const toaster = $('body > #toaster');
     if (toaster && typeof toaster.toast === 'function') {
       toaster.toast({ title, description, category, duration: 2800 });
     }
   }
 
   function setWide(enabled) {
-    if (!$('#prose')) {
+    if (!$('article.ox-article > #prose')) {
       root.removeAttribute('data-wide');
       return;
     }
@@ -342,8 +342,8 @@
   }
 
   function openPalette(prefill) {
-    const dialog = document.getElementById('ox-cmdk-dialog');
-    if (!dialog) return;
+    const dialog = $('dialog#ox-cmdk-dialog');
+    if (!(dialog instanceof HTMLDialogElement)) return;
     if (dialog.open) {
       dialog.close();
       return;
@@ -363,21 +363,47 @@
     }
   }
 
+  function selectDrawerTab(tabsRoot, tab, focus = false) {
+    const tablist = tabsRoot?.querySelector('[role="tablist"]');
+    if (!tablist || !(tab instanceof HTMLElement)) return;
+    const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+    if (!tabs.includes(tab)) return;
+    const targetId = tab.getAttribute('aria-controls') || '';
+    for (const candidate of tabs) {
+      const selected = candidate === tab;
+      candidate.setAttribute('aria-selected', String(selected));
+      candidate.tabIndex = selected ? 0 : -1;
+      const controls = candidate.getAttribute('aria-controls');
+      if (controls) {
+        const panelEl = tabsRoot.querySelector(`[role="tabpanel"][id="${CSS.escape(controls)}"]`);
+        if (panelEl) panelEl.hidden = controls !== targetId;
+      }
+    }
+    if (focus) tab.focus();
+  }
+
+  function findProseHeading(targetId) {
+    if (!targetId) return null;
+    const prose = $('article.ox-article > #prose');
+    return prose?.querySelector(`[id="${CSS.escape(targetId)}"]`) ?? document.getElementById(targetId);
+  }
+
   function openToc(tabIndex = 1) {
     const panel = $('dialog#toc-panel');
     if (!(panel instanceof HTMLDialogElement) || panel.open) return;
     const phone = isPhone();
     panel.className = phone ? 'drawer' : 'sheet';
     panel.dataset.side = phone ? 'bottom' : 'right';
-    const tab = panel.querySelector(`#toc-tabs-tab-${tabIndex}`);
+    const tabsRoot = panel.querySelector('#toc-tabs');
+    const tab = tabsRoot?.querySelector(`#toc-tabs-tab-${tabIndex}`);
     if (tab instanceof HTMLElement) {
-      tab.click();
+      selectDrawerTab(tabsRoot, tab);
     }
     panel.showModal();
   }
 
   function saveSidebarUi() {
-    const sidebar = document.getElementById('sidebar');
+    const sidebar = $('aside#sidebar');
     const scroller = sidebar?.querySelector('nav > section');
     if (!sidebar) return;
     const patch = {};
@@ -392,7 +418,7 @@
 
   function restoreSidebarUi() {
     const prefs = readUiPrefs();
-    const sidebar = document.getElementById('sidebar');
+    const sidebar = $('aside#sidebar');
     if (sidebar && !isPhone() && typeof prefs.sidebarCollapsed === 'boolean') {
       sidebar.dataset.initialOpen = prefs.sidebarCollapsed ? 'false' : 'true';
       if (prefs.sidebarCollapsed && typeof sidebar.close === 'function') {
@@ -414,7 +440,7 @@
       scrollCleanup();
       scrollCleanup = null;
     }
-    const prose = document.getElementById('prose');
+    const prose = $('article.ox-article > #prose');
     if (!prose) return;
     const heads = $$('h1[id], h2[id], h3[id], h4[id]', prose);
     const onScroll = () => {
@@ -448,7 +474,7 @@
   }
 
   function enhanceCodeBlocks() {
-    const prose = document.getElementById('prose');
+    const prose = $('article.ox-article > #prose');
     if (!prose) return;
     $$('pre', prose).forEach((pre) => {
       if (pre.closest('.code-block, .ox-mermaid')) return;
@@ -481,7 +507,7 @@
   }
 
   function bindDialogFocusRestore() {
-    const dialog = document.getElementById('ox-cmdk-dialog');
+    const dialog = $('dialog#ox-cmdk-dialog');
     if (!dialog || dialog[FOCUS_BOUND]) return;
     dialog[FOCUS_BOUND] = true;
     dialog.addEventListener('close', () => {
@@ -493,7 +519,7 @@
   }
 
   function showServerFlash() {
-    const flash = document.getElementById('ox-flash');
+    const flash = $('body > #ox-flash');
     if (!flash || flash[FLASH_SHOWN] || flash.dataset.oxShown === '1') return;
     flash[FLASH_SHOWN] = true;
     flash.dataset.oxShown = '1';
@@ -524,7 +550,7 @@
   function applyLibraryHeader(payload) {
     if (!payload || typeof payload !== 'object') return;
     if (typeof payload.breadcrumb === 'string' && payload.breadcrumb) {
-      const crumb = document.getElementById('crumb-title');
+      const crumb = $('header.ox-top #crumb-title');
       if (crumb) crumb.textContent = payload.breadcrumb;
     }
     if (typeof payload.title === 'string' && payload.title) {
@@ -728,7 +754,7 @@
       if (updated && updated.parentElement === meta) meta.insertBefore(who, updated);
       else meta.prepend(who);
     }
-    const crumb = $('header.ox-topbar #crumb-title');
+    const crumb = $('header.ox-top #crumb-title');
     if (crumb) crumb.textContent = result.name;
     const rail = $('.ox-doc > aside.ox-rail');
     const drawer = $('dialog#toc-panel');
@@ -841,10 +867,10 @@
   }
 
   async function beginInlineEditor(link) {
-    const host = $('#ox-editor-host');
-    const topbar = $('#ox-editor-topbar');
-    const title = $('#title');
-    const prose = $('#prose');
+    const host = $('article.ox-article > #ox-editor-host');
+    const topbar = $('header.ox-top #ox-editor-topbar');
+    const title = $('article.ox-article > header.ox-head > #title');
+    const prose = $('article.ox-article > #prose');
     if (!host || !topbar || !SHELL_URL || !title || !prose || !/^\d+$/.test(host.dataset.pageId)) {
       location.assign(link.href);
       return;
@@ -914,7 +940,7 @@
 
   const actions = {
     sidebar: () => {
-      const sidebar = document.getElementById('sidebar');
+      const sidebar = $('aside#sidebar');
       if (sidebar && typeof sidebar.toggle === 'function') {
         sidebar.toggle();
       } else if (sidebar) {
@@ -929,10 +955,10 @@
     toc: () => openToc(1),
     goto: (trigger) => {
       const targetId = trigger?.dataset?.target;
-      const dialog = document.getElementById('ox-cmdk-dialog');
-      if (dialog?.open) dialog.close();
+      const dialog = $('dialog#ox-cmdk-dialog');
+      if (dialog instanceof HTMLDialogElement && dialog.open) dialog.close();
       if (!targetId) return;
-      const heading = document.getElementById(targetId);
+      const heading = findProseHeading(targetId);
       if (heading) {
         heading.scrollIntoView({ behavior: 'instant', block: 'start' });
       }
@@ -964,20 +990,26 @@
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
 
+    const drawerTab = target.closest('dialog#toc-panel #toc-tabs [role="tab"]');
+    if (drawerTab instanceof HTMLElement) {
+      selectDrawerTab(drawerTab.closest('#toc-tabs'), drawerTab);
+      return;
+    }
+
     const edit = target.closest('a[data-ox-edit-href]');
-    if (edit && $('#ox-editor-host') && event.button === 0 && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+    if (edit && $('article.ox-article > #ox-editor-host') && event.button === 0 && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
       event.preventDefault();
       void beginInlineEditor(edit);
       return;
     }
 
-    const tocLink = target.closest('#toc-panel .ox-toc a, #toc-panel .ox-backlinks a');
+    const tocLink = target.closest('dialog#toc-panel .ox-toc a, dialog#toc-panel .ox-backlinks a');
     if (tocLink) {
-      const panel = document.getElementById('toc-panel');
-      if (panel?.open) panel.close();
+      const panel = tocLink.closest('dialog#toc-panel');
+      if (panel instanceof HTMLDialogElement && panel.open) panel.close();
       const href = tocLink.getAttribute('href') || '';
       if (href.startsWith('#')) {
-        const heading = document.getElementById(href.slice(1));
+        const heading = findProseHeading(href.slice(1));
         if (heading) {
           event.preventDefault();
           heading.scrollIntoView({ behavior: 'instant', block: 'start' });
@@ -990,7 +1022,7 @@
     if (railToc) {
       const href = railToc.getAttribute('href') || '';
       if (href.startsWith('#')) {
-        const heading = document.getElementById(href.slice(1));
+        const heading = findProseHeading(href.slice(1));
         if (heading) {
           event.preventDefault();
           heading.scrollIntoView({ behavior: 'instant', block: 'start' });
@@ -1012,6 +1044,27 @@
   });
 
   document.addEventListener('keydown', (event) => {
+    const activeDrawerTab = event.target instanceof Element
+      ? event.target.closest('dialog#toc-panel #toc-tabs [role="tab"]')
+      : null;
+    if (activeDrawerTab instanceof HTMLElement) {
+      const tabsRoot = activeDrawerTab.closest('#toc-tabs');
+      const tabs = tabsRoot ? [...tabsRoot.querySelectorAll('[role="tablist"] [role="tab"]')] : [];
+      const index = tabs.indexOf(activeDrawerTab);
+      if (index !== -1) {
+        let next = null;
+        if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
+        else if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+        else if (event.key === 'Home') next = tabs[0];
+        else if (event.key === 'End') next = tabs[tabs.length - 1];
+        if (next) {
+          event.preventDefault();
+          selectDrawerTab(tabsRoot, next, true);
+          return;
+        }
+      }
+    }
+
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
@@ -1056,7 +1109,7 @@
       actions.theme();
       return;
     }
-    if (key === 'w' && document.getElementById('prose')) {
+    if (key === 'w' && $('article.ox-article > #prose')) {
       event.preventDefault();
       actions.wide();
       return;

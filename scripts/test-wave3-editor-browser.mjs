@@ -708,24 +708,113 @@ async function run() {
   // Publish and confirm 9007199254740993 survives publish losslessly as well.
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'Diagram page published');
-  // Round 28 P3: author headings whose IDs match drawer tab/panel IDs must keep
-  // their prose content untouched while the shell-owned drawer updates properly.
+  // Round 28 & 29: author headings whose IDs match shell chrome IDs
+  // (toc-tabs-tab-2, toc-tabs-panel-2, toc-tabs-panel-1, ox-editor-host, toc-panel)
+  // must keep their prose content visible and untouched across publish, tab
+  // switching inside dialog#toc-panel, and clicking a drawer TOC link.
   assert.ok(
     await cdp.eval(`(() => {
       const tabHeading = document.querySelector('#prose h2#toc-tabs-tab-2');
       const panelHeading = document.querySelector('#prose h2#toc-tabs-panel-2');
       const tocHeading = document.querySelector('#prose h2#toc-tabs-panel-1');
+      const hostHeading = document.querySelector('#prose h2#ox-editor-host');
+      const drawerHeading = document.querySelector('#prose h2#toc-panel');
       const drawer = document.querySelector('dialog#toc-panel');
       return tabHeading?.textContent === 'Author Tab Heading'
         && panelHeading?.textContent === 'Author Panel Heading'
         && !panelHeading.querySelector('.ox-backlinks, .ox-muted')
         && tocHeading?.textContent === 'Author TOC Heading'
         && !tocHeading.querySelector('.ox-toc')
+        && hostHeading?.textContent === 'Author Host Heading'
+        && drawerHeading?.textContent === 'Author Drawer Heading'
         && drawer?.querySelector('#toc-tabs-tab-2')?.textContent === 'Backlinks · 0'
         && drawer?.querySelector('#toc-tabs-panel-2 .ox-muted')?.textContent === 'No pages link here yet.'
         && Boolean(drawer?.querySelector('#toc-tabs-panel-1 .ox-toc')?.textContent.includes('Author Tab Heading'));
     })()`),
     'inline publish scoped TOC and backlink updates to dialog#toc-panel without mutating colliding prose headings',
+  );
+  await cdp.eval(`(() => {
+    const drawer = document.querySelector('dialog#toc-panel');
+    drawer.showModal();
+    drawer.querySelector('#toc-tabs-tab-2').click();
+  })()`);
+  const backlinksTabState = await cdp.eval(`(() => {
+    const drawer = document.querySelector('dialog#toc-panel');
+    const p1 = drawer.querySelector('#toc-tabs-panel-1');
+    const p2 = drawer.querySelector('#toc-tabs-panel-2');
+    const headings = ['#toc-tabs-tab-2', '#toc-tabs-panel-2', '#toc-tabs-panel-1', '#ox-editor-host', '#toc-panel']
+      .map((id) => {
+        const h = document.querySelector('#prose h2' + id);
+        return [id, Boolean(h && !h.hidden && h.checkVisibility())];
+      });
+    return {
+      open: drawer.open,
+      p1Hidden: p1.hidden,
+      p2Hidden: p2.hidden,
+      p2Visible: p2.checkVisibility(),
+      tab2Selected: drawer.querySelector('#toc-tabs-tab-2')?.getAttribute('aria-selected'),
+      headings: Object.fromEntries(headings),
+    };
+  })()`);
+  assert.deepEqual(
+    backlinksTabState,
+    {
+      open: true,
+      p1Hidden: true,
+      p2Hidden: false,
+      p2Visible: true,
+      tab2Selected: 'true',
+      headings: {
+        '#toc-tabs-tab-2': true,
+        '#toc-tabs-panel-2': true,
+        '#toc-tabs-panel-1': true,
+        '#ox-editor-host': true,
+        '#toc-panel': true,
+      },
+    },
+    'switching to Backlinks tab in dialog#toc-panel must reveal drawer Backlinks panel while keeping all colliding prose headings visible',
+  );
+  await cdp.eval("document.querySelector('dialog#toc-panel #toc-tabs-tab-1').click()");
+  const tocTabState = await cdp.eval(`(() => {
+    const drawer = document.querySelector('dialog#toc-panel');
+    const p1 = drawer.querySelector('#toc-tabs-panel-1');
+    const p2 = drawer.querySelector('#toc-tabs-panel-2');
+    const headings = ['#toc-tabs-tab-2', '#toc-tabs-panel-2', '#toc-tabs-panel-1', '#ox-editor-host', '#toc-panel']
+      .map((id) => {
+        const h = document.querySelector('#prose h2' + id);
+        return [id, Boolean(h && !h.hidden && h.checkVisibility())];
+      });
+    return {
+      open: drawer.open,
+      p1Hidden: p1.hidden,
+      p1Visible: p1.checkVisibility(),
+      p2Hidden: p2.hidden,
+      tab1Selected: drawer.querySelector('#toc-tabs-tab-1')?.getAttribute('aria-selected'),
+      headings: Object.fromEntries(headings),
+    };
+  })()`);
+  assert.deepEqual(
+    tocTabState,
+    {
+      open: true,
+      p1Hidden: false,
+      p1Visible: true,
+      p2Hidden: true,
+      tab1Selected: 'true',
+      headings: {
+        '#toc-tabs-tab-2': true,
+        '#toc-tabs-panel-2': true,
+        '#toc-tabs-panel-1': true,
+        '#ox-editor-host': true,
+        '#toc-panel': true,
+      },
+    },
+    'switching back to On this page tab must reveal drawer TOC panel while keeping all colliding prose headings visible',
+  );
+  await cdp.eval("document.querySelector('dialog#toc-panel #toc-tabs-panel-1 .ox-toc a[href=\"#toc-panel\"]').click()");
+  await cdp.waitFor(
+    "!document.querySelector('dialog#toc-panel')?.open",
+    'clicking a drawer TOC link closes dialog#toc-panel even when prose contains h2#toc-panel',
   );
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
   assert.ok(publishedText.includes('9007199254740993'),
@@ -904,7 +993,7 @@ async function run() {
   const readerSnapshot = await cdp.eval(`({
     prose: document.querySelector('#prose')?.innerHTML ?? null,
     title: document.querySelector('#title')?.innerHTML ?? null,
-    crumb: document.querySelector('header.ox-topbar #crumb-title')?.innerHTML ?? null,
+    crumb: document.querySelector('header.ox-top #crumb-title')?.innerHTML ?? null,
     author: document.querySelector('header.ox-head .ox-who')?.outerHTML ?? null,
     backlinks: [
       document.querySelector('aside.ox-rail [data-ox-rail-backlinks]')?.innerHTML ?? null,
@@ -942,7 +1031,7 @@ async function run() {
     const readerAfter = await cdp.eval(`({
       prose: document.querySelector('#prose')?.innerHTML ?? null,
       title: document.querySelector('#title')?.innerHTML ?? null,
-      crumb: document.querySelector('header.ox-topbar #crumb-title')?.innerHTML ?? null,
+      crumb: document.querySelector('header.ox-top #crumb-title')?.innerHTML ?? null,
       author: document.querySelector('header.ox-head .ox-who')?.outerHTML ?? null,
       backlinks: [
         document.querySelector('aside.ox-rail [data-ox-rail-backlinks]')?.innerHTML ?? null,
