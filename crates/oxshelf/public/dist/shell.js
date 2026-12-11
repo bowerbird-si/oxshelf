@@ -1091,12 +1091,21 @@
         || !Array.isArray(result.attachments) || result.attachments.length > 25) {
         throw new Error('Invalid attachment list.');
       }
+      const allowedAttachmentProtocols = new Set([
+        'http:', 'https:', 'mailto:', 'tel:', 'sftp:', 'ftp:', 'nntp:', 'news:',
+      ]);
       const rows = result.attachments.map(({ name, url }) => {
         if (typeof name !== 'string' || typeof url !== 'string') throw new Error('Invalid attachment.');
-        const href = new URL(url, location.href);
-        if (!['http:', 'https:'].includes(href.protocol)) throw new Error('Invalid attachment link.');
+        const cleanUrl = url.trim();
+        if (!cleanUrl || cleanUrl.startsWith('//') || cleanUrl.includes('\\') || /[\x00-\x1f\x7f]/u.test(cleanUrl)) {
+          throw new Error('Invalid attachment link.');
+        }
+        const href = new URL(cleanUrl, location.href);
+        if (!allowedAttachmentProtocols.has(href.protocol) || href.username || href.password) {
+          throw new Error('Invalid attachment link.');
+        }
         const item = document.createElement('li');
-        const anchor = tagLink('', url);
+        const anchor = tagLink('', cleanUrl);
         anchor.rel = 'noopener';
         const label = document.createElement('b');
         label.textContent = name;

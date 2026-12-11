@@ -153,7 +153,7 @@ fn result(doc: Doc, warnings: BTreeSet<ConversionWarning>) -> ConversionResult {
     }
 }
 
-fn rejected(reason: &str) -> ConversionResult {
+pub(crate) fn rejected(reason: &str) -> ConversionResult {
     ConversionResult {
         rejected: true,
         ..result(Doc::empty(), BTreeSet::from([ConversionWarning(reason.into())]))

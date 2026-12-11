@@ -1447,6 +1447,14 @@ impl Repository {
             && page.editor == "markdown"
             && (!page.markdown.is_empty() || page.html.is_empty())
         {
+            if page.markdown.len() > crate::markdown::MAX_CONVERSION_BYTES {
+                return Ok((
+                    None,
+                    Some(crate::doc::rejected(
+                        "Template Markdown exceeds the conversion byte limit.",
+                    )),
+                ));
+            }
             return Ok((Some(page.markdown), None));
         }
         let projection = canonical

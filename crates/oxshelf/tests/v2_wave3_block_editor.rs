@@ -277,6 +277,22 @@ impl Wiki {
                 },
             )
             .await?;
+        service
+            .link(
+                &self.admin,
+                page,
+                "Reader mailto link",
+                "mailto:docs@example.test",
+            )
+            .await?;
+        service
+            .link(
+                &self.admin,
+                page,
+                "Reader ftp link",
+                "ftp://files.example.test/manual.pdf",
+            )
+            .await?;
         Ok(row.id)
     }
 
@@ -3126,6 +3142,14 @@ async fn chromium(strict: bool) -> Result {
         .bind(rejected.entity.key.id)
         .execute(&wiki.pool)
         .await?;
+    let rejected_md = wiki
+        .template(book, "Rejected Markdown template", "", Some("# Placeholder"))
+        .await?;
+    oxshelf_core::db::query("UPDATE wave3_entity_page_data SET markdown=? WHERE page_id=?")
+        .bind("m".repeat(2_097_153))
+        .bind(rejected_md.entity.key.id)
+        .execute(&wiki.pool)
+        .await?;
     let reader_page = wiki
         .page("Reader attachments", "wysiwyg", "<p>Reader body</p>", None)
         .await?;
@@ -3158,7 +3182,7 @@ async fn chromium(strict: bool) -> Result {
         "managed":wiki.path(&managed), "managed_id":managed.entity.key.id,
         "sibling":wiki.path(&sibling), "template_id":template.entity.key.id,
         "native_id":native.entity.key.id, "native_markdown":native_markdown, "lossy_id":lossy.entity.key.id,
-        "rejected_id":rejected.entity.key.id,
+        "rejected_id":rejected.entity.key.id, "rejected_md_id":rejected_md.entity.key.id,
         "reader_page":wiki.path(&reader_page), "reader_attachment":reader_attachment,
         "coauthor":COAUTHOR, "shared_page":wiki.path(&coauthor), "shared_id":coauthor.entity.key.id,
 
@@ -4156,7 +4180,9 @@ async fn readers_can_page_and_download_attachments_but_hidden_pages_stay_hidden(
     assert_eq!(
         result,
         json!({"page":2, "has_more":false, "attachments":[
-            {"name":"Reader attachment 26.txt","url":format!("/docs/attachments/{attachment}")}
+            {"name":"Reader attachment 26.txt","url":format!("/docs/attachments/{attachment}")},
+            {"name":"Reader mailto link","url":"mailto:docs@example.test"},
+            {"name":"Reader ftp link","url":"ftp://files.example.test/manual.pdf"}
         ]})
     );
     let download = format!("/attachments/{attachment}");
@@ -4171,6 +4197,85 @@ async fn readers_can_page_and_download_attachments_but_hidden_pages_stay_hidden(
     for path in [path, list, download] {
         status(
             wiki.request(Method::GET, &path, None, Some(READ), false).await?,
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+    }
+
+    // Revoking chapter visibility must hide the reader attachment list AND file GET/HEAD
+    // even when the reader retains an explicit PageView grant on the page itself.
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "Chapter attachment gate",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+    let chapter_page = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            Some(chapter.key.id),
+            &PageInput {
+                name: Some("Chapter guarded page"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Guarded</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let chapter_attachment = wiki.reader_attachment(chapter_page.entity.key.id).await?;
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &wiki.admin,
+            chapter_page.entity.key,
+            &[EntityPermissionRule {
+                role_id: role,
+                view: true,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+    let chapter_list = format!("/ajax/pages/{}/attachments?page=2", chapter_page.entity.key.id);
+    let chapter_download = format!("/attachments/{chapter_attachment}");
+    status(
+        wiki.request(Method::GET, &chapter_list, None, Some(READ), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        status(
+            wiki.request(Method::GET, &chapter_download, None, Some(READ), false)
+                .await?,
+            StatusCode::OK,
+        )
+        .await?,
+        "Reader attachment download"
+    );
+    status(
+        wiki.request(Method::HEAD, &chapter_download, None, Some(READ), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    wiki.hide(chapter.key, role).await?;
+    for (method, target) in [
+        (Method::GET, chapter_list.as_str()),
+        (Method::GET, chapter_download.as_str()),
+        (Method::HEAD, chapter_download.as_str()),
+    ] {
+        status(
+            wiki.request(method, target, None, Some(READ), false).await?,
             StatusCode::NOT_FOUND,
         )
         .await?;
@@ -4286,6 +4391,31 @@ async fn template_search_and_conversion_keep_visibility_native_source_and_diagno
         .await?;
     assert_eq!(result["code"], "validation_error");
     assert!(result.get("doc").is_none());
+    assert!(
+        result["conversion_warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty())
+    );
+
+    let rejected_md = wiki
+        .template(book, "Rejected Markdown", "", Some("# Placeholder"))
+        .await?;
+    oxshelf_core::db::query("UPDATE wave3_entity_page_data SET markdown=? WHERE page_id=?")
+        .bind("m".repeat(2_097_153))
+        .bind(rejected_md.entity.key.id)
+        .execute(&wiki.pool)
+        .await?;
+    let result = wiki
+        .editor(
+            Method::GET,
+            &format!("{}?mode=markdown", path(rejected_md.entity.key.id)),
+            None,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?;
+    assert_eq!(result["code"], "validation_error");
+    assert_eq!(result["lossless"], false);
+    assert!(result.get("markdown").is_none());
     assert!(
         result["conversion_warnings"]
             .as_array()

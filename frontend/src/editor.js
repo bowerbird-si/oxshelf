@@ -275,9 +275,17 @@ export async function mountEditor(options) {
     };
   }
 
+  function hasPendingSettings() {
+    return tagsDirty || templateDirty || summaryDirty || metadataConflicts.size > 0;
+  }
+
   function updateMetadataStatus() {
     addTag.disabled = tagList.childElementCount >= 50;
     metadataStatus.textContent = Object.keys(metadata()).length ? 'Page settings will be saved on publish.' : '';
+    if (conflict && !state.draft && state.private_draft_stale && hasPendingSettings()
+      && !alerts.querySelector('[data-ox-discard-keep-settings]')) {
+      redrawAlerts();
+    }
   }
 
   function appendTag(tag) {
@@ -449,7 +457,12 @@ export async function mountEditor(options) {
       const node = banner('Conflict: this page or its draft changed while you were editing.');
       node.append(element('p', {}, conflict));
       node.append(button('Reload latest published', () => void reloadConflict()));
-      node.append(button('Discard draft', () => void discard()));
+      if (!state.draft && state.private_draft_stale && hasPendingSettings()) {
+        const keep = button('Discard stale draft (keep settings)', () => void discard(true));
+        keep.dataset.oxDiscardKeepSettings = '';
+        node.append(keep);
+      }
+      node.append(button('Discard draft', () => void discard(false)));
     }
     if (metadataConflicts.size) {
       banner(`Another author changed the page's ${[...metadataConflicts].join(' and ')}. Your local settings were kept and will replace those fields if you publish.`);
@@ -592,6 +605,7 @@ export async function mountEditor(options) {
         }
         state.draft_generation = result.draft_generation;
         state.revision_count = result.revision_count;
+        discardGeneration = undefined;
         if (typeof data.name === 'string') {
           state.name = data.name;
         }
@@ -655,7 +669,7 @@ export async function mountEditor(options) {
       mode = nextMode;
       title.value = state.name;
       conflict = state.private_draft_stale ? 'Discard the stale private draft to continue editing.' : undefined;
-      discardGeneration = state.draft_generation;
+      discardGeneration = conflict ? state.draft_generation : undefined;
       failed = false;
       version = saved = 0;
       setStatus(conflict ? 'Conflict' : state.has_private_draft ? 'Draft saved' : 'No private draft');
@@ -670,8 +684,11 @@ export async function mountEditor(options) {
     }
   }
 
-  async function discard() {
-    if (busy || !window.confirm('Discard your draft and any unsaved changes?')) return;
+  async function discard(keepMetadata = false) {
+    const confirmMessage = keepMetadata
+      ? 'Discard your stale private draft? Your local page settings will be kept.'
+      : 'Discard your draft and any unsaved changes?';
+    if (busy || !window.confirm(confirmMessage)) return;
     busy = true;
     editing.inert = title.inert = settings.inert = true;
     setStatus('Saving…');
@@ -697,14 +714,18 @@ export async function mountEditor(options) {
       const nextMode = defaultMode(result.page);
       renderEditor(result.page, nextMode);
       clearTimeout(timer);
-      state = result.page;
+      if (keepMetadata && !state.draft) {
+        adoptState(result.page);
+      } else {
+        state = result.page;
+        resetMetadata();
+      }
       mode = nextMode;
       conflict = undefined;
       failed = false;
       discardGeneration = undefined;
       version = saved = 0;
       title.value = state.name;
-      resetMetadata();
       setStatus('No private draft');
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
@@ -762,6 +783,8 @@ export async function mountEditor(options) {
           renderEditor(next, 'blocks');
           adoptState(next);
           mode = 'blocks';
+          conflict = state.private_draft_stale ? 'Discard the stale private draft to continue editing.' : undefined;
+          discardGeneration = conflict ? state.draft_generation : undefined;
           failed = false;
           if (pendingTitle !== null && pendingTitle !== state.name) {
             title.value = pendingTitle;
@@ -885,7 +908,12 @@ export async function mountEditor(options) {
       adoptState(next);
       mode = nextMode;
       title.value = state.name;
-      if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';
+      if (state.private_draft_stale) {
+        conflict = 'The published page changed since this draft was saved.';
+        discardGeneration = state.draft_generation;
+      } else {
+        discardGeneration = undefined;
+      }
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
     } finally {
@@ -1136,7 +1164,10 @@ export async function mountEditor(options) {
     }
   }, { capture: true });
   title.addEventListener('input', changed);
-  if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';
+  if (state.private_draft_stale) {
+    conflict = 'The published page changed since this draft was saved.';
+    discardGeneration = state.draft_generation;
+  }
   redrawAlerts();
   setStatus(conflict ? 'Conflict' : state.has_private_draft ? 'Draft saved' : 'No private draft');
   renderEditor();

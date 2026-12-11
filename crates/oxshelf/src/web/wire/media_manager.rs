@@ -157,7 +157,7 @@ impl MediaManager {
 
     pub fn page_gallery(&mut self, next: bool) {
         self.gallery_page = if next {
-            self.gallery_page.saturating_add(1).min(1000)
+            self.gallery_page.saturating_add(1)
         } else {
             self.gallery_page.saturating_sub(1).max(1)
         };
@@ -402,5 +402,22 @@ impl MediaManager {
             "editing_link":self.editing_attachment.is_some() && self.editing_external,
             "editing_file":self.editing_attachment.is_some() && !self.editing_external,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MediaManager;
+
+    #[test]
+    fn gallery_pagination_advances_past_page_one_thousand() {
+        let mut manager = MediaManager {
+            gallery_page: 1000,
+            ..Default::default()
+        };
+        manager.page_gallery(true);
+        assert_eq!(manager.gallery_page, 1001);
+        manager.page_gallery(false);
+        assert_eq!(manager.gallery_page, 1000);
     }
 }

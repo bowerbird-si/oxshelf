@@ -117,7 +117,10 @@ async function run() {
   const requests = [];
   const responses = [];
   const intentionalConflict = new Set();
-  const rejectedTemplate = `${fixture.base}/ajax/editor/templates/${fixture.rejected_id}?mode=blocks`;
+  const rejectedTemplates = new Set([
+    `${fixture.base}/ajax/editor/templates/${fixture.rejected_id}?mode=blocks`,
+    `${fixture.base}/ajax/editor/templates/${fixture.rejected_md_id}?mode=markdown`,
+  ]);
   await Promise.all(['Page', 'Runtime', 'Network', 'Log'].map((domain) => cdp.send(`${domain}.enable`)));
   cdp.on('Runtime.consoleAPICalled', ({ type, args }) => {
     const message = args.map((a) => a.value ?? a.description).join(' ');
@@ -135,7 +138,7 @@ async function run() {
     if (entry.source === 'security') violations.push(entry.text);
     if (entry.level === 'error' && !(entry.source === 'network'
         && ((intentionalConflict.has(entry.url) && entry.text.includes('409'))
-          || (entry.url === rejectedTemplate && entry.text.includes('422'))))) errors.push(entry.text);
+          || (rejectedTemplates.has(entry.url) && entry.text.includes('422'))))) errors.push(entry.text);
   });
   cdp.on('Network.loadingFailed', (event) => {
     if (!event.canceled) failed.push(event.errorText);
@@ -143,7 +146,7 @@ async function run() {
   cdp.on('Network.requestWillBeSent', ({ request }) => requests.push({ ...request, at: Date.now() }));
   cdp.on('Network.responseReceived', ({ type, response }) => {
     if (response.status >= 400 && !(response.status === 409 && intentionalConflict.has(response.url))
-      && !(response.status === 422 && response.url === rejectedTemplate)) {
+      && !(response.status === 422 && rejectedTemplates.has(response.url))) {
       failed.push(`${response.status} ${response.url}`);
     }
     responses.push({ type, ...response });
@@ -1829,8 +1832,13 @@ async function run() {
   assert.equal(await cdp.eval(`document.querySelectorAll(${JSON.stringify(readerList + ' li')}).length`), 25);
   await click('#ox-reader-attachments [data-attachment-step="1"]');
   await cdp.waitFor(`document.querySelector(${JSON.stringify(readerList)})?.textContent.includes('Reader attachment 26.txt')`, 'read-only attachment second page');
-  const download = await cdp.eval(`document.querySelector(${JSON.stringify(readerList + ' a')})?.getAttribute('href')`);
-  assert.equal(download, `/docs/attachments/${fixture.reader_attachment}`);
+  const pageTwoLinks = await cdp.eval(`[...document.querySelectorAll(${JSON.stringify(readerList + ' a')})].map(a => [a.textContent, a.getAttribute('href')])`);
+  assert.deepEqual(pageTwoLinks, [
+    ['Reader attachment 26.txt', `/docs/attachments/${fixture.reader_attachment}`],
+    ['Reader mailto link', 'mailto:docs@example.test'],
+    ['Reader ftp link', 'ftp://files.example.test/manual.pdf'],
+  ]);
+  const download = pageTwoLinks[0][1];
   const downloaded = await fetch(new URL(download, fixture.base), { headers: { cookie: `${fixture.cookie}=${fixture.reader}` } });
   assert.equal(downloaded.status, 200);
   assert.equal(await downloaded.text(), 'Reader attachment download');
@@ -1867,6 +1875,35 @@ async function run() {
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'native Markdown target open');
   await click('.ox-edit-settings summary');
+  // Select the word "Shared" inside "# Shared heading" and verify a 422 oversized Markdown
+  // template leaves both the document text and the active CodeMirror selection intact.
+  await cdp.eval(`(() => {
+    const content = ${markdownContent};
+    content.focus();
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const idx = node.textContent.indexOf('Shared');
+      if (idx !== -1) {
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + 6);
+        const sel = document.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return true;
+      }
+    }
+    throw new Error('Could not locate Shared text node in CodeMirror');
+  })()`);
+  await fill(templateSearch, 'Rejected Markdown template');
+  await selectTemplate(fixture.rejected_md_id);
+  await clickText('Insert template');
+  await cdp.waitFor("document.querySelector('.ox-edit-alerts')?.textContent.includes('Template source could not be converted')", 'oversized Markdown template rejected with 422');
+  assert.equal(await cdp.eval(`${markdownContent}?.textContent`), '# Shared heading');
+  await cdp.eval(`${markdownContent}.focus()`);
+  await cdp.send('Input.insertText', { text: 'KeptSelection' });
+  await cdp.waitFor(`${markdownContent}?.textContent === '# KeptSelection heading'`, 'CodeMirror selection preserved across 422 rejection');
   await fill(templateSearch, 'Native Markdown template');
   await selectTemplate(fixture.native_id);
   await cdp.eval(`${markdownContent}.focus()`);
@@ -1878,7 +1915,7 @@ async function run() {
   assert.equal((await editorJson(sharedUrl, fixture.session)).raw_markdown, fixture.native_markdown);
 
   phase = 'coauthor metadata refresh and conflicts across modes';
-  async function publishOtherAuthor(value, template) {
+  async function publishOtherAuthor(value, template, markdownOverride = null) {
     const state = await editorJson(sharedUrl, fixture.session);
     await editorJson(`${sharedUrl}-publish`, fixture.session, {
       method: 'POST',
@@ -1886,7 +1923,7 @@ async function run() {
       body: JSON.stringify({
         expected_revision_count: state.revision_count,
         expected_draft_generation: state.draft_generation,
-        markdown: state.raw_markdown,
+        markdown: markdownOverride ?? state.raw_markdown,
         tags: [{ name: 'Team', value }],
         template,
       }),
@@ -1921,6 +1958,88 @@ async function run() {
   committed = await editorJson(sharedUrl, fixture.coauthor);
   assert.deepEqual(committed.tags, [{ name: 'Team', value: 'Second server choice' }]);
   await confirmAction(() => clickText('Cancel'));
+
+  phase = 'stale draft recovery preserves local settings and conflict warning';
+  const summaryInput = '.ox-edit-settings label:has(input:not([type=checkbox])) input';
+  const coauthorCsrf = await cdp.eval("document.querySelector('meta[name=csrf-token]').content");
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'coauthor opens for stale-draft recovery');
+  await replaceSelection('.tiptap p', 'Local draft body before conflict');
+  await cdp.waitFor(status('Draft saved'), 'coauthor private draft autosaved');
+  await click('.ox-edit-settings summary');
+  await fill('[aria-label="Tag value"]', 'Recovered local tag');
+  await fill(summaryInput, 'Recovered summary');
+  await publishOtherAuthor('Coauthor published tag', false, '# Coauthor published body');
+  intentionalConflict.add(`${sharedUrl}-publish`);
+  await clickText('Publish');
+  await cdp.waitFor(status('Conflict'), 'coauthor publish hits stale revision conflict');
+  await confirmAction(() => clickText('Reload latest published'));
+  await cdp.waitFor(
+    "document.querySelector('.ox-edit-alerts')?.textContent.includes('Discard the stale private draft') && document.querySelector('.ox-edit-alerts')?.textContent.includes('Another author changed') && Boolean(document.querySelector('[data-ox-discard-keep-settings]'))",
+    'reload surfaces stale-draft recovery with preserved metadata conflict warning',
+  );
+  assert.equal(await cdp.eval("document.querySelector('#ox-editor-topbar button:last-child').disabled"), true);
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Tag value"]').value`), 'Recovered local tag');
+  assert.equal(await cdp.eval(`document.querySelector(${JSON.stringify(summaryInput)}).value`), 'Recovered summary');
+  await confirmAction(() => click('[data-ox-discard-keep-settings]'));
+  await cdp.waitFor(
+    "!document.querySelector('.ox-edit-alerts')?.textContent.includes('Discard the stale private draft') && document.querySelector('.ox-edit-alerts')?.textContent.includes('Another author changed') && !document.querySelector('#ox-editor-topbar button:last-child').disabled",
+    'stale draft removed while keeping local settings and conflict warning',
+  );
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Tag value"]').value`), 'Recovered local tag');
+  assert.equal(await cdp.eval(`document.querySelector(${JSON.stringify(summaryInput)}).value`), 'Recovered summary');
+  intentionalConflict.delete(`${sharedUrl}-publish`);
+  await clickText('Publish');
+  await cdp.waitFor("document.querySelector('#prose')?.textContent.includes('Coauthor published body') && document.querySelector('#prose').checkVisibility()", 'recovered metadata published cleanly');
+  committed = await editorJson(sharedUrl, fixture.coauthor);
+  assert.deepEqual(committed.tags, [{ name: 'Team', value: 'Recovered local tag' }]);
+  const revisionsResp = await fetch(`${fixture.base}${fixture.shared_page}/revisions`, {
+    headers: { cookie: `${fixture.cookie}=${fixture.session}` },
+  });
+  assert.equal(revisionsResp.status, 200);
+  assert.match(await revisionsResp.text(), /Recovered summary/u);
+
+  phase = 'conflict reload clears stale discard generation while protecting newer concurrent drafts';
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'coauthor opens Markdown for discard-generation recovery');
+  await publishOtherAuthor('Fresh server tag', false, '# Fresh server body');
+  intentionalConflict.add(`${sharedUrl}-draft`);
+  await cdp.eval(`${markdownContent}.focus()`);
+  await cdp.send('Input.insertText', { text: ' stale edit' });
+  await cdp.waitFor(status('Conflict'), 'autosave after coauthor publish triggers 409 conflict');
+  await confirmAction(() => clickText('Reload latest published'));
+  await cdp.waitFor(status('No private draft'), 'reload clears conflict cleanly when no private draft exists');
+  await cdp.eval(`${markdownContent}.focus()`);
+  await cdp.send('Input.insertText', { text: ' recovered edit' });
+  await cdp.waitFor(status('Draft saved'), 'new draft autosaved after conflict recovery');
+  intentionalConflict.delete(`${sharedUrl}-draft`);
+  await confirmAction(() => clickText('Discard draft'));
+  await cdp.waitFor(status('No private draft'), 'first discard after recovery and autosave succeeds without spurious 409');
+  // Now verify a genuinely newer concurrent draft written by another tab is still protected.
+  await cdp.eval(`${markdownContent}.focus()`);
+  await cdp.send('Input.insertText', { text: ' tab one draft' });
+  await cdp.waitFor(status('Draft saved'), 'tab one draft autosaved');
+  const currentDraftState = await editorJson(sharedUrl, fixture.coauthor);
+  await editorJson(`${sharedUrl}-draft`, fixture.coauthor, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': coauthorCsrf },
+    body: JSON.stringify({
+      expected_revision_count: currentDraftState.revision_count,
+      expected_draft_generation: currentDraftState.draft_generation,
+      markdown: '# Newer concurrent tab draft',
+    }),
+  });
+  intentionalConflict.add(`${sharedUrl}-draft`);
+  await confirmAction(() => clickText('Discard draft'));
+  await cdp.waitFor(status('Conflict'), 'discard rejects deleting a genuinely newer concurrent draft with 409');
+  assert.equal((await editorJson(sharedUrl, fixture.coauthor)).raw_markdown, '# Newer concurrent tab draft');
+  intentionalConflict.delete(`${sharedUrl}-draft`);
+  await confirmAction(() => clickText('Reload latest published'));
+  await cdp.waitFor(status('Draft saved'), 'reload loads newer concurrent draft');
+  await confirmAction(() => clickText('Discard draft'));
+  await cdp.waitFor(status('No private draft'), 'explicit discard cleans up newer draft');
+  await clickText('Cancel');
+  await cdp.waitFor(visible('#prose'), 'return to prose view');
 
   phase = 'inline publish refreshes tag badges and search links';
   await useSession(fixture.session);

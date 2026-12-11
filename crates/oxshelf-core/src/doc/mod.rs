@@ -12,6 +12,7 @@ mod render;
 mod schema;
 mod validate;
 pub(crate) use crate::revisions::block_doc as storage;
+pub(crate) use convert::rejected;
 pub(crate) use dom::html_equivalent;
 
 pub use convert::{ConversionResult, ConversionWarning, from_html, from_markdown};

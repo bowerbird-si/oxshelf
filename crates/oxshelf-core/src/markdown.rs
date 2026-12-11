@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::{DomainError, DomainResult, entities::ContentOptions};
 
-const MAX_CONVERSION_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_CONVERSION_BYTES: usize = 2 * 1024 * 1024;
 
 struct Strike;
 

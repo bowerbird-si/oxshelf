@@ -115,7 +115,9 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             service.delete(req.member()?, record_id(id)?).await?;
             Ok(Json(json!({"message": "Attachment deleted"})).into_response())
         }
-        ([id], &Method::GET | &Method::HEAD) => download(req, &service, record_id(id)?).await,
+        ([id], &Method::GET | &Method::HEAD) => {
+            download(req, &service.for_page_manager(), record_id(id)?).await
+        }
         ([_] | ["edit" | "upload", _] | ["sort" | "get", "page", _], _) => Err(method_not_allowed()),
         _ => Err(missing()),
     }
