@@ -401,6 +401,45 @@ async function run() {
       `${label} preserved live CodeMirror document content`);
   }
   await cdp.eval('window.__restoreReloadFetch(); delete window.__restoreReloadFetch; delete window.__badReloadMutations;');
+  // Round 22 P2: switching mode when another session changed the page's editor
+  // from markdown to wysiwyg must stay in Blocks (not strand the user in an
+  // empty, unsavable Markdown editor).
+  await clickText('Switch to Blocks');
+  await cdp.waitFor(visible('.tiptap'), 'Setext switched cleanly to Blocks');
+  await cdp.eval(`(() => {
+    const prevFetch = window.fetch;
+    window.__restoreEditorChangeFetch = () => { window.fetch = prevFetch; };
+    window.__editorChangeDone = false;
+    window.fetch = async (...args) => {
+      const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+      if (url.endsWith('/doc') && (!args[1]?.method || args[1].method === 'GET') && !window.__editorChangeDone) {
+        window.__editorChangeDone = true;
+        const res = await prevFetch(...args);
+        const data = await res.json();
+        return new Response(JSON.stringify({
+          ...data,
+          editor: 'wysiwyg',
+          raw_markdown: null,
+          published_markdown: null,
+          draft_mode: 'blocks',
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return prevFetch(...args);
+    };
+  })()`);
+  await clickText('Switch to Markdown');
+  await cdp.waitFor(
+    `(() => {
+      const btn = [...document.querySelectorAll('#ox-editor-topbar button')]
+        .find((b) => /Switch to /.test(b.textContent));
+      return window.__editorChangeDone && Boolean(btn?.hidden) && ${visible('.tiptap')} && !document.querySelector('[data-ox-markdown]');
+    })()`,
+    'mode switch to non-markdown page kept Blocks editor active and hid mode toggle',
+  );
+  await cdp.eval('window.__restoreEditorChangeFetch(); delete window.__restoreEditorChangeFetch; delete window.__editorChangeDone;');
   await clickText('Cancel');
 
   phase = 'diagram';
@@ -728,6 +767,21 @@ async function run() {
   await cdp.waitFor(visible('.tiptap'), 'empty page editor mounted');
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'empty page published');
+  assert.equal(
+    await cdp.eval("document.querySelector('#toc-tabs-panel-1 p.ox-muted')?.textContent ?? null"),
+    'No headings on this page.',
+    'publishing a page with no headings renders the mobile TOC empty state',
+  );
+  assert.equal(
+    await cdp.eval("document.querySelector('#toc-tabs-panel-1 ul.ox-toc')"),
+    null,
+    'publishing a page with no headings removes any empty mobile TOC list',
+  );
+  assert.equal(
+    await cdp.eval("Boolean(document.querySelector('[data-ox-editor-rail-toc]')?.hidden)"),
+    true,
+    'publishing a page with no headings hides the desktop rail TOC',
+  );
   const emptyAfter = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.empty_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
   assert.equal(emptyAfter.revision_count, emptyBefore.revision_count,
     'publishing an untouched empty block document must not increment revision_count');

@@ -662,19 +662,27 @@
     const crumb = $('#crumb-title');
     if (crumb) crumb.textContent = result.name;
     for (const container of $$('[data-ox-editor-rail-toc], #toc-tabs-panel-1')) {
-      const list = document.createElement('ul');
-      list.className = 'ox-toc';
-      for (const heading of result.headings) {
-        const item = document.createElement('li');
-        const link = document.createElement('a');
-        link.setAttribute('href', `#${heading.id}`);
-        link.textContent = heading.text;
-        item.append(link);
-        list.append(item);
-      }
+      const isRail = container.hasAttribute('data-ox-editor-rail-toc');
       container.querySelector('.ox-toc, .ox-muted')?.remove();
-      container.append(list);
-      if (container.hasAttribute('data-ox-editor-rail-toc')) container.hidden = !list.children.length;
+      if (!result.headings.length && !isRail) {
+        const empty = document.createElement('p');
+        empty.className = 'ox-muted';
+        empty.textContent = 'No headings on this page.';
+        container.append(empty);
+      } else {
+        const list = document.createElement('ul');
+        list.className = 'ox-toc';
+        for (const heading of result.headings) {
+          const item = document.createElement('li');
+          const link = document.createElement('a');
+          link.setAttribute('href', `#${heading.id}`);
+          link.textContent = heading.text;
+          item.append(link);
+          list.append(item);
+        }
+        container.append(list);
+      }
+      if (isRail) container.hidden = !result.headings.length;
     }
     if (canonical.origin === location.origin && canonical.pathname !== location.pathname) {
       history.replaceState(history.state, '', canonical);

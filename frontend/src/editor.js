@@ -586,7 +586,7 @@ export async function mountEditor(options) {
       const next = await request(endpoint);
       signal.throwIfAborted();
       if (!validPageState(next)) throw new Error('Invalid editor page state.');
-      const nextMode = mode === 'blocks' ? 'markdown' : 'blocks';
+      const nextMode = next.editor === 'markdown' ? (mode === 'blocks' ? 'markdown' : 'blocks') : 'blocks';
       renderEditor(next, nextMode);
       state = next;
       mode = nextMode;
