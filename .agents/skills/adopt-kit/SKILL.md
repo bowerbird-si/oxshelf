@@ -67,6 +67,7 @@ importers; `go 1.X` stays the minimum that `kit ci minimum` tests.
 
 ## When the framework minor changes in the same upgrade
 
-Requiring a new framework minor (for example `laravel-rust` 0.1 to 0.2) drops the old one, so it is a
+Run `scripts/kit outdated` to see which manifests are behind the latest stable framework minor.
+Requiring a new framework minor when it drops support for the old one is a
 breaking change for the package: the next minor in `0.x`, a major after 1.0 (the `versioning` skill). Do
 it in its own pull request, not inside the kit upgrade.

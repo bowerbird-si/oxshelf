@@ -4,8 +4,8 @@ Thank you for helping. Every kind of contribution is welcome: bug reports, repro
 docs and typo fixes, and new features. Small pull requests are fine.
 
 The general guide is the kit's
-[CONTRIBUTING.md](https://github.com/bowerbird-si/package-kit/blob/f05a62a6e01974d82eecfaa55e0c3544dd7009c2/CONTRIBUTING.md), and the rules
-are the [package standards](https://github.com/bowerbird-si/package-kit/blob/f05a62a6e01974d82eecfaa55e0c3544dd7009c2/STANDARDS.md). This
+[CONTRIBUTING.md](https://github.com/bowerbird-si/package-kit/blob/2a186f65d569102ea4a8517762e17933a5cb3031/CONTRIBUTING.md), and the rules
+are the [package standards](https://github.com/bowerbird-si/package-kit/blob/2a186f65d569102ea4a8517762e17933a5cb3031/STANDARDS.md). This
 page adds what is specific to this package.
 
 ## AI-assisted contributions

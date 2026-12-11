@@ -2,7 +2,7 @@
 
 Self-hosted knowledge base and wiki built on Laravel for Rust, porting BookStack.
 
-This package follows the bowerbird-si [package standards](https://github.com/bowerbird-si/package-kit/blob/f05a62a6e01974d82eecfaa55e0c3544dd7009c2/STANDARDS.md)
+This package follows the bowerbird-si [package standards](https://github.com/bowerbird-si/package-kit/blob/2a186f65d569102ea4a8517762e17933a5cb3031/STANDARDS.md)
 at the kit commit pinned in `kit.toml`. The skills in `.agents/skills/` teach the workflows; read the
 matching one before you start:
 

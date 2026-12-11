@@ -2,8 +2,8 @@
 # `kit upgrade` updates [kit]; the rest is yours. Reference: the kit's README.
 
 [kit]
-version = "0.3.11"
-commit = "f05a62a6e01974d82eecfaa55e0c3544dd7009c2"
+version = "0.3.20"
+commit = "2a186f65d569102ea4a8517762e17933a5cb3031"
 
 [package]
 name = "oxshelf"
