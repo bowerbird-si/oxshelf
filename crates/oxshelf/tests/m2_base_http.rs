@@ -1,14 +1,11 @@
 //! M2 request handling through the mounted web router.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Result, live};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use common::{Result, live};
 use futures_util::stream;
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::{FileSessions, SessionStore};

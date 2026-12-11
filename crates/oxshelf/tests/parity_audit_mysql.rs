@@ -4,15 +4,12 @@
 //! plus a richly populated MySQL HTTP crawl exercising every BookStack web flow where regressions
 //! previously escaped isolated unit tests.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{

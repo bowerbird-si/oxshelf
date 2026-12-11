@@ -2,9 +2,7 @@
 //! enforcement, replay protection, legacy BookStack upgrade, rate limiting, admin reset,
 //! and fail-closed missing `APP_KEY`) against live MariaDB/MySQL.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -12,7 +10,6 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use common::{Fixture, Result, live};
 use laravel_rust_google2fa_core::Google2Fa;
 use oxshelf::{Services, WebApp, startup_mfa_warning, web_router};
 use oxshelf_cache::FileSessions;

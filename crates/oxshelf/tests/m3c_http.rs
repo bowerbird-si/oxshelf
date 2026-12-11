@@ -1,8 +1,6 @@
 //! Exercises queued activity delivery from the mounted REST and web routers.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -11,7 +9,6 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{

@@ -1,14 +1,11 @@
 //! HTTP contracts for collaboration and book sorting on a mounted wiki.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{

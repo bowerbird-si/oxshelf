@@ -3,15 +3,12 @@
 //! tree with negative ACLs, Cmd+K monotonic sequencing, Dense Library filtering/sorting/bulk
 //! actions, Page Reading View with live permission-filtered backlinks, and real Chromium verification.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{

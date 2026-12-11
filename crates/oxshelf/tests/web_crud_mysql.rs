@@ -1,14 +1,11 @@
 //! Browser-equivalent HTTP workflows on an isolated MySQL-family namespace.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::FileSessions;
 use oxshelf_core::{

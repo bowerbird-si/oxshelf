@@ -1,14 +1,11 @@
 //! Exercises BookStack export routes with a real MariaDB-backed mounted router.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use common::{Fixture, Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_core::{
     api_tokens::ApiTokenRepo,

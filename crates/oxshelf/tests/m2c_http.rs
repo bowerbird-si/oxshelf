@@ -1,10 +1,8 @@
 //! Routed M2c media requests, including a signature-validating S3 HTTP peer.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
 use std::{collections::HashMap, path::Path, sync::Arc};
 
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -13,7 +11,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use common::{Fixture, Result, live};
 use hmac::{Hmac, KeyInit, Mac};
 use laravel_rust_image::Image;
 use oxshelf::{Services, WebApp, web_router};

@@ -1,15 +1,12 @@
 //! Live BookStack maintenance and public metadata tests.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live, live_bookstack};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
     routing::get,
 };
-use common::{Fixture, Result, live, live_bookstack};
 use laravel_rust_ldap_core::{LdapEntry, MockTransport};
 use oxshelf::{Services, WebApp, cli, web_router};
 use oxshelf_cache::{FileCache, FileSessions, SessionStore};

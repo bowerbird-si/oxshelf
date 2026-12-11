@@ -4,9 +4,6 @@
 //! debug dumps, `GroupSyncService`, MFA handoff, `AUTH_AUTO_INITIATE`, and UI views)
 //! against live MariaDB/MySQL.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -18,6 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -26,7 +24,6 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use common::{Fixture, Result, live};
 use laravel_rust_google2fa_core::Google2Fa;
 use laravel_rust_image::Image;
 use laravel_rust_ldap_core::{LdapEntry, LdapTransport, MockTransport};

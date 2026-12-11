@@ -4,9 +4,6 @@
 //! verified-only auto-confirm & `registration-restrict` guards, and UI views)
 //! against live MariaDB/MySQL.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -18,6 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::common::{Fixture, Result, live};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -30,7 +28,6 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use common::{Fixture, Result, live};
 use hmac::{Hmac, KeyInit, Mac};
 use laravel_rust_google2fa_core::Google2Fa;
 use laravel_rust_image::Image;

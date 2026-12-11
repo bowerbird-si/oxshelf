@@ -1,14 +1,11 @@
 //! Wave 2 HTTP and strict-CSP browser contract, under a mounted application URL.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{self, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use common::{Result, live};
 use dom_query::Document;
 use oxshelf::{Services, WebApp};
 use oxshelf_cache::{FileSessions, SessionStore};

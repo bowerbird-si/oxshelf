@@ -1,8 +1,5 @@
 //! OAuth consent and MCP Streamable HTTP interoperability against live MariaDB/MySQL.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
 use std::{
     net::SocketAddr,
     path::Path,
@@ -13,8 +10,8 @@ use std::{
     time::Duration,
 };
 
+use crate::common::{Fixture, Result, live};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use common::{Fixture, Result, live};
 use laravel_rust_mcp_oauth::fetch::{Documents, FakeDocuments, FetchError};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::FileSessions;

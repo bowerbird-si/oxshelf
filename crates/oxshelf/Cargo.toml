@@ -28,6 +28,7 @@ license = "MIT AND Apache-2.0 AND BSD-3-Clause AND ISC AND OFL-1.1"
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+autotests = false
 
 [package.metadata.kit]
 asset-licences = [
@@ -112,3 +113,7 @@ ring = "0.17"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

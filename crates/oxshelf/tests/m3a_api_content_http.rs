@@ -1,15 +1,12 @@
 //! Exercises M3a's 37 routes against a real MariaDB-backed mounted router.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use common::{Fixture, Result, live};
 use laravel_rust_image::Image;
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_core::{

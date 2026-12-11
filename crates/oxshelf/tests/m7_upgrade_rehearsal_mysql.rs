@@ -8,11 +8,6 @@
 //! `oxshelf:migrate-from-bookstack` `--dry-run` -> `--apply --rebuild-indexes` -> post-revocation
 //! idempotence, search, cross-link references, attachments, REST API, and MCP OAuth discovery.
 
-#![forbid(unsafe_code)]
-
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -20,13 +15,13 @@ use std::{
     time::Duration,
 };
 
+use crate::common::{Fixture, Result, live_bookstack};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
     extract::ConnectInfo,
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use common::{Fixture, Result, live_bookstack};
 use jiff::{Span, Timestamp};
 use laravel_rust_google2fa_core::Google2Fa;
 use laravel_rust_image::Image;

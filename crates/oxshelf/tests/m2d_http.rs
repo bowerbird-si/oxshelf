@@ -1,10 +1,8 @@
 //! Editor, AJAX, copy, conversion and revision routes against live MariaDB.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
 use std::path::Path;
 
+use crate::common::{Fixture, Result, live};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
@@ -12,7 +10,6 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use common::{Fixture, Result, live};
 use laravel_rust_image::Image;
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_core::{

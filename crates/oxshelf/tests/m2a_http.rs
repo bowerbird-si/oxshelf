@@ -1,14 +1,11 @@
 //! HTTP contracts for search, transclusion and backlinks through the mounted router.
 
-#[path = "../../oxshelf-core/tests/common/mod.rs"]
-mod common;
-
+use crate::common::{self, Result, live};
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use common::{Result, live};
 use oxshelf::{Services, WebApp, web_router};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
