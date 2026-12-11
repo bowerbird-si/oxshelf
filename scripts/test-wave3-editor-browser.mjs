@@ -537,35 +537,64 @@ async function run() {
   await keys('e', 'KeyE');
   await cdp.waitFor(visible('.tiptap'), 'E works once after returning');
   assert.equal(requests.filter(({ url }) => url.endsWith('/doc')).length, before + 1);
-  // Round 16 Finding 1: a 200 OK autosave response with truncated/unreadable JSON
-  // must NOT mark the draft saved or clobber concurrency tokens with undefined.
-  phase = 'unreadable 200 autosave response';
+  // Round 16 & 17 Findings: malformed JSON, missing counters, non-safe/negative
+  // counters (1e400 / -1), and incomplete 200 {} publish responses must NOT
+  // mark the draft saved, clobber concurrency tokens, or clear the dirty guard.
+  phase = 'invalid 200 autosave and publish acknowledgements';
   await cdp.eval(`(() => {
     const prevFetch = window.fetch;
     window.__restoreFetch = () => { window.fetch = prevFetch; };
-    let brokeOnce = false;
+    window.__badDraftBodies = [
+      '{truncated',
+      '{"draft_generation":999}',
+      '{"draft_generation":1e400,"revision_count":-1}',
+    ];
+    window.__badPublishOnce = true;
     window.fetch = (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
-      if (!brokeOnce && url.endsWith('/doc-draft') && args[1]?.method === 'POST') {
-        brokeOnce = true;
-        return Promise.resolve(new Response('{truncated', {
+      if (url.endsWith('/doc-draft') && args[1]?.method === 'POST' && window.__badDraftBodies.length) {
+        const body = window.__badDraftBodies.shift();
+        return Promise.resolve(new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      if (url.endsWith('/doc-publish') && args[1]?.method === 'POST' && window.__badPublishOnce) {
+        window.__badPublishOnce = false;
+        return Promise.resolve(new Response('{}', {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         }));
       }
       return prevFetch(...args);
     };
-    const input = document.querySelector('.ox-edit-title');
-    input.value = 'Diagram Page Bad Ack';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  for (const [label, expectedText] of [
+    ['Diagram Page Bad JSON', 'Invalid JSON response'],
+    ['Diagram Page Missing Counter', 'Incomplete autosave acknowledgement'],
+    ['Diagram Page NonSafe Counter', 'Incomplete autosave acknowledgement'],
+  ]) {
+    await cdp.eval(`(() => {
+      const input = document.querySelector('.ox-edit-title');
+      input.value = ${JSON.stringify(label)};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await cdp.waitFor(
+      `document.querySelector('.ox-edit-alerts')?.textContent.includes(${JSON.stringify(expectedText)}) && !document.querySelector('.ox-edit-status')?.textContent.includes('Draft saved')`,
+      `${label} rejected cleanly without Draft saved`,
+    );
+  }
+  await clickText('Publish');
   await cdp.waitFor(
-    "document.querySelector('.ox-edit-alerts')?.textContent.includes('Invalid JSON response') && !document.querySelector('.ox-edit-status')?.textContent.includes('Draft saved')",
-    'unreadable 200 response triggered error alert instead of Draft saved',
+    "document.querySelector('.ox-edit-alerts')?.textContent.includes('Incomplete publish response') && Boolean(document.querySelector('.tiptap'))",
+    'incomplete 200 {} publish kept editor open with alert',
   );
+  // Confirm dirty state is still set after incomplete publish (beforeunload would guard).
   await cdp.eval(`(() => {
     window.__restoreFetch();
     delete window.__restoreFetch;
+    delete window.__badDraftBodies;
+    delete window.__badPublishOnce;
     const input = document.querySelector('.ox-edit-title');
     input.value = 'Diagram Page Retry Ack';
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -573,12 +602,22 @@ async function run() {
   await cdp.waitFor(status('Draft saved'), 'subsequent autosave succeeded with intact concurrency tokens');
   await clickText('Cancel');
 
-  // Round 16 Finding 3: a >128 KiB paragraph merged by ProseMirror on load must
-  // split cleanly on UTF-8 boundaries in toWire() during a title-only autosave.
-  phase = 'long paragraph split';
+  // Round 16 & 17 Findings: a >128 KiB marked paragraph with a 4-byte scalar
+  // straddling byte 131,072 must (1) publish as a no-op without bumping
+  // revision_count when untouched, and (2) split cleanly on a title-only save
+  // preserving the bold mark and exact UTF-8 bytes.
+  phase = 'long paragraph split and no-op publish';
   await navigate(fixture.long_page, visible('#prose'));
+  const longBefore = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.long_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(visible('.tiptap'), 'long paragraph editor mounted');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'untouched long paragraph published');
+  const longAfterNoop = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.long_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  assert.equal(longAfterNoop.revision_count, longBefore.revision_count,
+    'publishing an untouched >128 KiB paragraph must be a no-op and not increment revision_count');
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'long paragraph editor reopened');
   await cdp.eval(`(() => {
     const input = document.querySelector('.ox-edit-title');
     input.value = 'Long Paragraph Renamed';
@@ -586,11 +625,17 @@ async function run() {
   })()`);
   await cdp.waitFor(status('Draft saved'), 'long paragraph title-only autosave succeeded without 422');
   const longSaved = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.long_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
-  const longJoined = longSaved.doc.content[0].content.map((n) => n.text).join('');
+  const longChunks = longSaved.doc.content[0].content;
+  const longJoined = longChunks.map((n) => n.text).join('');
   assert.equal(new TextEncoder().encode(longJoined).length, fixture.long_page_bytes,
     'split long UTF-8 paragraph preserved exact byte length');
-  assert.ok(longSaved.doc.content[0].content.length >= 2, 'long paragraph serialized as >=2 <=128 KiB text nodes');
-  assert.ok(longJoined.includes('é😀é😀'), 'multibyte UTF-8 characters across 128 KiB boundary survived intact');
+  assert.equal(longChunks.length, 2, 'long paragraph serialized as 2 <=128 KiB text nodes');
+  assert.ok(longChunks.every((n) => new TextEncoder().encode(n.text).length <= 128 * 1024),
+    'every emitted text chunk fits within 128 KiB');
+  assert.ok(longChunks.every((n) => n.marks?.length === 1 && n.marks[0].type === 'bold'),
+    'bold mark preserved on every split chunk');
+  assert.ok(longChunks[1].text.startsWith('😀'),
+    '4-byte scalar straddling byte 131,072 stayed intact at the start of chunk 2');
   await clickText('Cancel');
   if (!fixture.strict) {
     // Real TinyMCE serialization regression: open a canonical page containing

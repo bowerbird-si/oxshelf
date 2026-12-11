@@ -261,6 +261,59 @@ fn node_has_block_only_scene(value: &Value) -> bool {
         .is_some_and(|children| children.iter().any(node_has_block_only_scene))
 }
 
+fn text_marks(node: &Map<String, Value>) -> Option<&[Value]> {
+    node.get("marks")
+        .and_then(Value::as_array)
+        .filter(|marks| !marks.is_empty())
+        .map(Vec::as_slice)
+}
+
+fn as_text_node(value: &Value) -> Option<(&str, Option<&[Value]>)> {
+    let obj = value.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = obj.get("text").and_then(Value::as_str)?;
+    Some((text, text_marks(obj)))
+}
+
+fn children_semantically_eq(ac: &[Value], bc: &[Value]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ac.len() && j < bc.len() {
+        if let (Some((_, marks_a)), Some((_, marks_b))) = (as_text_node(&ac[i]), as_text_node(&bc[j])) {
+            if marks_a != marks_b {
+                return false;
+            }
+            let start_i = i;
+            while i < ac.len() && as_text_node(&ac[i]).is_some_and(|(_, m)| m == marks_a) {
+                i += 1;
+            }
+            let start_j = j;
+            while j < bc.len() && as_text_node(&bc[j]).is_some_and(|(_, m)| m == marks_b) {
+                j += 1;
+            }
+            let bytes_a = ac[start_i..i]
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str))
+                .flat_map(str::bytes);
+            let bytes_b = bc[start_j..j]
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str))
+                .flat_map(str::bytes);
+            if !bytes_a.eq(bytes_b) {
+                return false;
+            }
+        } else {
+            if !node_json_semantically_eq(&ac[i], &bc[j]) {
+                return false;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    i == ac.len() && j == bc.len()
+}
+
 fn node_json_semantically_eq(a: &Value, b: &Value) -> bool {
     let (Some(ao), Some(bo)) = (a.as_object(), b.as_object()) else {
         return a == b;
@@ -268,7 +321,7 @@ fn node_json_semantically_eq(a: &Value, b: &Value) -> bool {
     let kind = ao.get("type").and_then(Value::as_str).unwrap_or_default();
     if ao.get("type") != bo.get("type")
         || ao.get("text") != bo.get("text")
-        || ao.get("marks") != bo.get("marks")
+        || text_marks(ao) != text_marks(bo)
         || !attrs_semantically_eq(kind, ao.get("attrs"), bo.get("attrs"))
     {
         return false;
@@ -276,13 +329,7 @@ fn node_json_semantically_eq(a: &Value, b: &Value) -> bool {
     let ac = ao.get("content").and_then(Value::as_array);
     let bc = bo.get("content").and_then(Value::as_array);
     match (ac, bc) {
-        (Some(ac), Some(bc)) => {
-            ac.len() == bc.len()
-                && ac
-                    .iter()
-                    .zip(bc.iter())
-                    .all(|(x, y)| node_json_semantically_eq(x, y))
-        }
+        (Some(ac), Some(bc)) => children_semantically_eq(ac, bc),
         (None, None) => true,
         (Some(list), None) | (None, Some(list)) => list.is_empty(),
     }

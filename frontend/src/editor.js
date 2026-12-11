@@ -27,6 +27,25 @@ function button(text, fn, variant = 'outline') {
   return node;
 }
 
+const validCounter = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function validPageState(page) {
+  return Boolean(page && typeof page === 'object'
+    && typeof page.name === 'string'
+    && page.doc && typeof page.doc === 'object'
+    && validCounter(page.revision_count)
+    && validCounter(page.draft_generation));
+}
+
+function validPublishResponse(result) {
+  return Boolean(result && typeof result === 'object'
+    && typeof result.html === 'string'
+    && typeof result.name === 'string'
+    && typeof result.updated_relative === 'string'
+    && typeof result.page_url === 'string'
+    && Array.isArray(result.headings));
+}
+
 function validIncludeTarget(input) {
   if (!input || input.length + 5 > 512) return false;
   const hash = input.indexOf('#');
@@ -74,6 +93,7 @@ export async function mountEditor(options) {
 
   let state = await request(endpoint);
   signal.throwIfAborted();
+  if (!validPageState(state)) throw new Error('Invalid editor page state.');
   const draftUrl = `${endpoint}-draft`;
   const publishUrl = `${endpoint}-publish`;
   let mode = state.editor === 'markdown' ? state.draft_mode ?? 'markdown' : 'blocks';
@@ -264,7 +284,7 @@ export async function mountEditor(options) {
       try {
         const result = await request(draftUrl, 'POST', data);
         signal.throwIfAborted();
-        if (typeof result.draft_generation !== 'number' || typeof result.revision_count !== 'number') {
+        if (!validCounter(result.draft_generation) || !validCounter(result.revision_count)) {
           throw new Error('Incomplete autosave acknowledgement.');
         }
         state.draft_generation = result.draft_generation;
@@ -322,6 +342,9 @@ export async function mountEditor(options) {
       const expected = discardGeneration ?? state.draft_generation;
       const result = await request(draftUrl, 'DELETE', { expected_draft_generation: expected });
       signal.throwIfAborted();
+      if (!validPageState(result.page)) {
+        throw new Error('Incomplete discard response.');
+      }
       clearTimeout(timer);
       state = result.page;
       conflict = undefined;
@@ -373,8 +396,10 @@ export async function mountEditor(options) {
       actions.append(button('Keep drawing', async () => {
         modal.close();
         try {
-          state = await request(endpoint);
+          const next = await request(endpoint);
           signal.throwIfAborted();
+          if (!validPageState(next)) throw new Error('Invalid editor page state.');
+          state = next;
           failed = false;
           version = saved = 0;
           mode = 'blocks';
@@ -442,6 +467,9 @@ export async function mountEditor(options) {
       setStatus('Publishing…');
       const result = await request(publishUrl, 'POST', { ...publishPayload(), confirm_conversion_loss: confirm });
       signal.throwIfAborted();
+      if (!validPublishResponse(result)) {
+        throw new Error('Incomplete publish response.');
+      }
       version = saved = 0;
       onPublish(result);
     } catch (error) {
@@ -472,8 +500,10 @@ export async function mountEditor(options) {
       failed = false;
       await save(true);
       if (conflict || failed || signal.aborted) return;
-      state = await request(endpoint);
+      const next = await request(endpoint);
       signal.throwIfAborted();
+      if (!validPageState(next)) throw new Error('Invalid editor page state.');
+      state = next;
       mode = mode === 'blocks' ? 'markdown' : 'blocks';
       title.value = state.name;
       if (state.private_draft_stale) conflict = 'The published page changed since this draft was saved.';

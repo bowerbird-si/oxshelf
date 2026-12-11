@@ -462,10 +462,11 @@ async fn editor_permission_and_hierarchy_for_documents_and_pickers() -> Result {
     let items = get(picker).await?;
     assert!(items.headers()["cache-control"].to_str()?.contains("no-store"));
     assert_eq!(items.json::<Value>().await?["items"][0]["name"], "Visible child");
-    // Round 15 & 16 Findings: pages whose title cannot pass doc validation (such as
-    // containing `&`) must be excluded from the wikilink picker AND must not crowd
-    // valid matches out of the 20-item result cap.
-    for i in 1..=21 {
+    // Round 15, 16 & 17 Findings: pages whose title cannot pass doc validation
+    // (such as containing `&`) must be excluded from the wikilink picker AND
+    // must not crowd valid matches out of the 20-item result cap even when an
+    // entire 64-row SQL batch precedes the valid match.
+    for i in 1..=64 {
         let _ = wiki
             .page(&format!("Research & {i:02}"), "wysiwyg", "<p>Ampersand</p>", None)
             .await?;
@@ -2814,10 +2815,17 @@ async fn chromium(strict: bool) -> Result {
         .repo
         .load_page_doc_for_edit(&wiki.admin, long_page.entity.key.id)
         .await?;
-    // Two adjacent 70 KiB UTF-8 text chunks (with multibyte characters across the
-    // 128 KiB boundary) that ProseMirror merges on load and toWire() must split.
-    let chunk_a = format!("{}é😀", "a".repeat(70 * 1024));
-    let chunk_b = format!("é😀{}", "b".repeat(70 * 1024));
+    // Two adjacent marked UTF-8 text chunks whose merged stream puts a 4-byte
+    // scalar (`😀`) straddling byte 131,072 (128 KiB): bytes 131070..131074.
+    // ProseMirror merges them on load, toWire() must split before `😀` while
+    // preserving the bold mark, and an untouched Publish must be a no-op.
+    let chunk_a = "a".repeat(70 * 1024);
+    let chunk_b = format!(
+        "{}😀{}",
+        "b".repeat(128 * 1024 - 70 * 1024 - 2),
+        "c".repeat(10 * 1024)
+    );
+    assert_eq!(chunk_a.len() + (128 * 1024 - 70 * 1024 - 2), 128 * 1024 - 2);
     let expected_long_len = chunk_a.len() + chunk_b.len();
     wiki.repo
         .publish_page_doc(
@@ -2829,8 +2837,8 @@ async fn chromium(strict: bool) -> Result {
                     "content": [{
                         "type": "paragraph",
                         "content": [
-                            {"type": "text", "text": chunk_a},
-                            {"type": "text", "text": chunk_b}
+                            {"type": "text", "text": chunk_a, "marks": [{"type": "bold"}]},
+                            {"type": "text", "text": chunk_b, "marks": [{"type": "bold"}]}
                         ]
                     }]
                 }),
