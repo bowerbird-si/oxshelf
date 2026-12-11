@@ -604,19 +604,44 @@ export function schemaExtensions(renderMermaid) {
           history(),
           new Plugin({
             props: { clipboardSerializer },
-            appendTransaction(transactions, _oldState, newState) {
+            appendTransaction(transactions, oldState, newState) {
               if (!transactions.some((tr) => tr.docChanged)) return null;
+              const survivingPosById = new Map();
+              oldState.doc.descendants((oldNode, oldPos) => {
+                const oldId = oldNode.attrs?.id;
+                if (typeof oldId !== 'string' || !oldId || survivingPosById.has(oldId)) return;
+                let mappedPos = oldPos;
+                let deleted = false;
+                for (const tr of transactions) {
+                  const res = tr.mapping.mapResult(mappedPos, 1);
+                  if (res.deleted) {
+                    deleted = true;
+                    break;
+                  }
+                  mappedPos = res.pos;
+                }
+                if (deleted) return;
+                const live = newState.doc.nodeAt(mappedPos);
+                if (live && live.type === oldNode.type && live.attrs?.id === oldId) {
+                  survivingPosById.set(oldId, mappedPos);
+                }
+              });
               const seen = new Set();
               let nextTr = null;
               newState.doc.descendants((child, pos) => {
                 const nodeId = child.attrs?.id;
-                if (typeof nodeId === 'string' && nodeId) {
-                  if (seen.has(nodeId)) {
+                if (typeof nodeId !== 'string' || !nodeId) return;
+                const originalPos = survivingPosById.get(nodeId);
+                if (originalPos !== undefined) {
+                  if (pos !== originalPos) {
                     if (!nextTr) nextTr = newState.tr;
                     nextTr.setNodeMarkup(pos, undefined, { ...child.attrs, id: null });
-                  } else {
-                    seen.add(nodeId);
                   }
+                } else if (seen.has(nodeId)) {
+                  if (!nextTr) nextTr = newState.tr;
+                  nextTr.setNodeMarkup(pos, undefined, { ...child.attrs, id: null });
+                } else {
+                  seen.add(nodeId);
                 }
               });
               return nextTr;

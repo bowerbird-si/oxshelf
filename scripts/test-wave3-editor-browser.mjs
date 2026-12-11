@@ -943,6 +943,54 @@ async function run() {
   assert.equal(splitHeadings.tocFirst, '#dox-diagram-1', 'first TOC link targets original anchor');
   assert.equal(splitHeadings.tocSecond, `#${splitHeadings.secondId}`, 'second TOC link targets fresh unique anchor');
   assert.notEqual(splitHeadings.tocSecond, '#dox-diagram-1', 'second TOC link must not alias first anchor');
+  // Round 34 P2: pasting a copy of an anchored heading ABOVE the original must
+  // preserve the bookmark ID on the surviving original, not transfer it to the copy.
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen Diagram page for paste-before-original anchor test');
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    const above = root.querySelector(':scope > p');
+    const textNode = above?.firstChild;
+    if (!textNode) throw new Error('missing top-level paragraph above h2#dox-diagram-1');
+    root.focus();
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 0);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+  })()`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    const dt = new DataTransfer();
+    dt.setData('text/html', '<h2 id="dox-diagram-1">Pasted Copy Above</h2>');
+    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  })()`);
+  await cdp.waitFor(
+    "document.querySelectorAll('.tiptap h2').length === 8",
+    'pasting anchored heading above original inserted a new h2',
+  );
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'Diagram page published after pasting heading above original');
+  const pastedAbove = await cdp.eval(`(() => {
+    const headings = [...document.querySelectorAll('#prose h2')];
+    const copy = headings.find((el) => el.textContent.trim().includes('Pasted Copy Above'));
+    const orig = headings.find((el) => el.textContent.trim() === 'Mermaid');
+    return {
+      copyIndex: headings.indexOf(copy),
+      origIndex: headings.indexOf(orig),
+      copyId: copy?.id ?? null,
+      origId: orig?.id ?? null,
+    };
+  })()`);
+  assert.ok(pastedAbove.copyIndex >= 0 && pastedAbove.copyIndex < pastedAbove.origIndex,
+    `pasted copy must precede original heading: ${JSON.stringify(pastedAbove)}`);
+  assert.equal(pastedAbove.origId, 'dox-diagram-1',
+    `surviving original heading must keep dox-diagram-1 after paste-above: ${JSON.stringify(pastedAbove)}`);
+  assert.ok(pastedAbove.copyId && pastedAbove.copyId !== 'dox-diagram-1',
+    `pasted copy above must receive a fresh distinct ID: ${JSON.stringify(pastedAbove)}`);
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
   assert.ok(publishedText.includes('9007199254740993'),
     `publish must preserve 9007199254740993 losslessly, got: ${publishedText}`);
