@@ -90,6 +90,9 @@ pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Basel
     additive(&mut tx, prefix, tables.contains(&additive_name)).await?;
     crate::db::cutover::verify_schema_unique_keys(&mut tx, prefix).await?;
     tx.commit().await?;
+    if kind == DbKind::Postgres {
+        let _ = crate::search::sync_pgvector_from_portable(pool, prefix).await?;
+    }
     Ok(result)
 }
 
@@ -193,9 +196,6 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
             tx.execute(Sql::new(AssertSqlSafe(record.as_str())).bind(name))
                 .await?;
         }
-    }
-    if kind == DbKind::Postgres {
-        let _ = crate::search::sync_pgvector_from_portable_on(tx, prefix).await?;
     }
     Ok(())
 }

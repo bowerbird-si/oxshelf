@@ -14,12 +14,12 @@ mod query;
 pub use duplicates::{
     DuplicateDetector, DuplicateOptions, DuplicatePageSummary, DuplicatePair, DuplicateReport,
 };
+pub(crate) use embeddings::sync_pgvector_from_portable;
 pub use embeddings::{
     EmbedFuture, EmbedPageOutcome, EmbeddingError, EmbeddingIndex, EmbeddingIndexHook, EmbeddingProvider,
     HttpEmbeddingProvider, MAX_CHUNK_CHARS, MAX_CHUNKS_PER_PAGE, MAX_EMBEDDINGS_RESPONSE_BYTES, PageChunk,
     ReindexSummary, chunk_page_html, cosine_similarity, l2_norm, page_content_hash,
 };
-pub(crate) use embeddings::{sync_pgvector_from_portable, sync_pgvector_from_portable_on};
 pub use index::SearchIndex;
 pub use options::SearchOptions;
 pub use query::{

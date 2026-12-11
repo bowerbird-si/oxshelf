@@ -1351,66 +1351,56 @@ async fn portable_vector_search_crosses_keyset_batch_boundary() -> TestResult {
             },
         )
         .await?;
-    let p1 = repo
-        .create_page(
-            &admin,
-            book.entity.key.id,
-            None,
-            &page_input("Page One", "<p>alpha</p>"),
-        )
-        .await?;
-    let p2 = repo
-        .create_page(
-            &admin,
-            book.entity.key.id,
-            None,
-            &page_input("Page Two", "<p>beta</p>"),
-        )
-        .await?;
-
-    // Insert 520 chunks on p1 (crossing the 512-row portable batch limit!) where chunk 519 is the
-    // best match (`#bkmrk-tail`), plus chunk 0 on p2 (exercising `page_id > ?` after `chunk_index > ?`).
+    // Create 20 pages (> PORTABLE_PAGE_BATCH = 16) so search crosses the page-level keyset
+    // batch boundary without ever splitting one page's chunks across snapshots.
+    let mut pages = Vec::new();
+    for idx in 1..=20 {
+        let name = format!("Batch Page {idx:02}");
+        let page = repo
+            .create_page(
+                &admin,
+                book.entity.key.id,
+                None,
+                &page_input(&name, "<p>batch body</p>"),
+            )
+            .await?;
+        pages.push(page);
+    }
     let emb = prefix.quoted_table(DbKind::Sqlite, "oxshelf_page_embeddings");
     let weak_bytes: Vec<u8> = [0.0_f32, 1.0, 0.0, 0.0]
         .iter()
         .flat_map(|f| f.to_le_bytes())
         .collect();
-    let best_p1_bytes: Vec<u8> = [1.0_f32, 0.0, 0.0, 0.0]
+    let best_bytes: Vec<u8> = [1.0_f32, 0.0, 0.0, 0.0]
         .iter()
         .flat_map(|f| f.to_le_bytes())
         .collect();
-    let good_p2_bytes: Vec<u8> = [0.8_f32, 0.6, 0.0, 0.0]
+    let second_bytes: Vec<u8> = [0.8_f32, 0.6, 0.0, 0.0]
         .iter()
         .flat_map(|f| f.to_le_bytes())
         .collect();
     let mut tx = pool.begin_write().await?;
-    for chunk_idx in 0_u32..520 {
-        let is_tail = chunk_idx == 519;
+    for (idx, page) in pages.iter().enumerate() {
+        let (vec_bytes, anchor, heading) = if idx == 19 {
+            (best_bytes.as_slice(), "bkmrk-tail", "Tail Match")
+        } else if idx == 0 {
+            (second_bytes.as_slice(), "bkmrk-head", "Head Match")
+        } else {
+            (weak_bytes.as_slice(), "bkmrk-miss", "Miss")
+        };
         oxshelf_core::db::query(AssertSqlSafe(format!(
             "INSERT INTO {emb}
              (page_id, chunk_index, content_revision, model, dimensions, heading_id, heading_text, chunk_excerpt, content_hash, vector_f32, vector_norm, updated_at)
-             VALUES (?, ?, ?, 'test-embed-v1', 4, ?, ?, ?, 'h', ?, 1.0, CURRENT_TIMESTAMP)"
+             VALUES (?, 0, ?, 'test-embed-v1', 4, ?, ?, 'excerpt', 'h', ?, 1.0, CURRENT_TIMESTAMP)"
         )))
-        .bind(p1.entity.key.id)
-        .bind(chunk_idx)
-        .bind(p1.revision_count)
-        .bind(if is_tail { "bkmrk-tail" } else { "bkmrk-early" })
-        .bind(if is_tail { "Tail Match" } else { "Early" })
-        .bind(if is_tail { "tail excerpt" } else { "early excerpt" })
-        .bind(if is_tail { best_p1_bytes.as_slice() } else { weak_bytes.as_slice() })
+        .bind(page.entity.key.id)
+        .bind(page.revision_count)
+        .bind(anchor)
+        .bind(heading)
+        .bind(vec_bytes)
         .execute(&mut *tx)
         .await?;
     }
-    oxshelf_core::db::query(AssertSqlSafe(format!(
-        "INSERT INTO {emb}
-         (page_id, chunk_index, content_revision, model, dimensions, heading_id, heading_text, chunk_excerpt, content_hash, vector_f32, vector_norm, updated_at)
-         VALUES (?, 0, ?, 'test-embed-v1', 4, 'bkmrk-p2', 'Second Page', 'second excerpt', 'h', ?, 1.0, CURRENT_TIMESTAMP)"
-    )))
-    .bind(p2.entity.key.id)
-    .bind(p2.revision_count)
-    .bind(good_p2_bytes.as_slice())
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
 
     let provider = DeterministicProvider::new();
@@ -1424,11 +1414,11 @@ async fn portable_vector_search_crosses_keyset_batch_boundary() -> TestResult {
         )
         .await?;
     assert_eq!(hits.results.len(), 2);
-    assert_eq!(hits.results[0].entity.key.id, p1.entity.key.id);
+    assert_eq!(hits.results[0].entity.key.id, pages[19].entity.key.id);
     assert_eq!(hits.results[0].matched_anchor.as_deref(), Some("bkmrk-tail"));
     assert_eq!(hits.results[0].matched_heading.as_deref(), Some("Tail Match"));
-    assert_eq!(hits.results[1].entity.key.id, p2.entity.key.id);
-    assert_eq!(hits.results[1].matched_anchor.as_deref(), Some("bkmrk-p2"));
+    assert_eq!(hits.results[1].entity.key.id, pages[0].entity.key.id);
+    assert_eq!(hits.results[1].matched_anchor.as_deref(), Some("bkmrk-head"));
 
     close(&pool).await;
     Ok(())

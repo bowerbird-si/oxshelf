@@ -1186,45 +1186,77 @@ impl<'a> SearchRunner<'a> {
                 );
             }
         } else {
-            const PORTABLE_VECTOR_BATCH: u64 = 512;
-            type PortableChunkRow = (u64, u32, String, String, String, Vec<u8>, f64);
+            // Paginate strictly on page_id boundaries so one page's chunks are always loaded
+            // together in a single snapshot (never mixing old and new chunks across batches)
+            // while bounding peak per-request vector memory.
+            const PORTABLE_PAGE_BATCH: u64 = 16;
+            type PortableChunkRow = (u64, u32, u32, String, String, String, Vec<u8>, f64);
 
-            let mut cursor: Option<(u64, u32)> = None;
+            let mut after_page: Option<u64> = None;
             loop {
-                let mut q = QueryBuilder::new(
-                    "SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, c.chunk_excerpt, \
-                     c.vector_f32, c.vector_norm FROM (SELECT e.id AS page_id, p.revision_count",
+                let mut page_q = QueryBuilder::new(
+                    "SELECT eligible.page_id, eligible.revision_count \
+                     FROM (SELECT e.id AS page_id, p.revision_count",
                 );
-                self.append_eligible_filter(&mut q, options, scope, false, now);
-                q.push(format!(
-                    " AND e.type='page') eligible \
-                     JOIN {embeddings} c ON c.page_id=eligible.page_id \
-                      AND c.content_revision=eligible.revision_count \
-                      AND c.model="
-                ))
-                .push_bind(model)
-                .push(" AND c.dimensions=")
-                .push_bind(dims as u32);
-                if let Some((after_page, after_chunk)) = cursor {
-                    q.push(" WHERE (eligible.page_id > ")
-                        .push_bind(after_page)
-                        .push(" OR (eligible.page_id = ")
-                        .push_bind(after_page)
-                        .push(" AND c.chunk_index > ")
-                        .push_bind(after_chunk)
-                        .push("))");
+                self.append_eligible_filter(&mut page_q, options, scope, false, now);
+                page_q.push(" AND e.type='page'");
+                if let Some(last_id) = after_page {
+                    page_q.push(" AND e.id > ").push_bind(last_id);
                 }
-                q.push(" ORDER BY eligible.page_id ASC, c.chunk_index ASC LIMIT ")
-                    .push_bind(PORTABLE_VECTOR_BATCH);
+                page_q
+                    .push(format!(
+                        ") eligible WHERE EXISTS (SELECT 1 FROM {embeddings} c \
+                         WHERE c.page_id=eligible.page_id \
+                           AND c.content_revision=eligible.revision_count \
+                           AND c.model="
+                    ))
+                    .push_bind(model)
+                    .push(" AND c.dimensions=")
+                    .push_bind(dims as u32)
+                    .push(") ORDER BY eligible.page_id ASC LIMIT ")
+                    .push_bind(PORTABLE_PAGE_BATCH);
 
-                let rows: Vec<PortableChunkRow> = q.build_query_as().fetch_all(&self.repo.pool).await?;
-                let batch_len = rows.len() as u64;
+                let batch_pages: Vec<(u64, u32)> = page_q.build_query_as().fetch_all(&self.repo.pool).await?;
+                let batch_len = batch_pages.len() as u64;
                 if batch_len == 0 {
                     break;
                 }
-                for (page_id, chunk_index, heading_id, heading_text, chunk_excerpt, raw_vec, vec_norm) in rows
+                if let Some(&(last_id, _)) = batch_pages.last() {
+                    after_page = Some(last_id);
+                }
+                let rev_by_page: HashMap<u64, u32> = batch_pages.iter().copied().collect();
+
+                let mut chunk_q = QueryBuilder::new(format!(
+                    "SELECT c.page_id, c.content_revision, c.chunk_index, c.heading_id, \
+                     c.heading_text, c.chunk_excerpt, c.vector_f32, c.vector_norm \
+                     FROM {embeddings} c WHERE c.model="
+                ));
+                chunk_q
+                    .push_bind(model)
+                    .push(" AND c.dimensions=")
+                    .push_bind(dims as u32)
+                    .push(" AND c.page_id IN (");
+                let mut sep = chunk_q.separated(",");
+                for &(page_id, _) in &batch_pages {
+                    sep.push_bind(page_id);
+                }
+                chunk_q.push(") ORDER BY c.page_id ASC, c.chunk_index ASC");
+
+                let rows: Vec<PortableChunkRow> = chunk_q.build_query_as().fetch_all(&self.repo.pool).await?;
+                for (
+                    page_id,
+                    content_revision,
+                    chunk_index,
+                    heading_id,
+                    heading_text,
+                    chunk_excerpt,
+                    raw_vec,
+                    vec_norm,
+                ) in rows
                 {
-                    cursor = Some((page_id, chunk_index));
+                    if rev_by_page.get(&page_id) != Some(&content_revision) {
+                        continue;
+                    }
                     let Some(vec) = decode_f32_le(&raw_vec, dims) else {
                         continue;
                     };
@@ -1246,7 +1278,7 @@ impl<'a> SearchRunner<'a> {
                         },
                     );
                 }
-                if batch_len < PORTABLE_VECTOR_BATCH {
+                if batch_len < PORTABLE_PAGE_BATCH {
                     break;
                 }
             }
