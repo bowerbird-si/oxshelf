@@ -45,6 +45,10 @@ function validPageState(page) {
   if (!page || typeof page !== 'object' || Array.isArray(page)) return false;
   if (typeof page.name !== 'string' || typeof page.editor !== 'string') return false;
   if (!validCounter(page.revision_count) || !validCounter(page.draft_generation)) return false;
+  if (!validSameOriginPageUrl(page.page_url)) return false;
+  if (typeof page.lossless !== 'boolean') return false;
+  if (!Array.isArray(page.conversion_warnings)
+    || !page.conversion_warnings.every((w) => typeof w === 'string')) return false;
   if (!validDocNode(page.doc) || page.doc.type !== 'doc') return false;
   if (page.editor === 'markdown' && typeof page.raw_markdown !== 'string') return false;
   if (page.draft_mode !== undefined && page.draft_mode !== 'blocks' && page.draft_mode !== 'markdown') return false;
@@ -59,6 +63,8 @@ function validSameOriginPageUrl(raw) {
     const url = new URL(trimmed, window.location.href);
     return (url.protocol === 'http:' || url.protocol === 'https:')
       && url.origin === window.location.origin
+      && !url.username
+      && !url.password
       && url.pathname.startsWith('/')
       && !url.pathname.startsWith('//');
   } catch {
@@ -180,7 +186,9 @@ export async function mountEditor(options) {
 
   function warningList(container, warnings) {
     const list = element('ul');
-    for (const warning of warnings) list.append(element('li', {}, warning));
+    for (const warning of (Array.isArray(warnings) ? warnings : [])) {
+      if (typeof warning === 'string') list.append(element('li', {}, warning));
+    }
     container.append(list);
   }
 
@@ -192,7 +200,7 @@ export async function mountEditor(options) {
       node.append(button('Reload latest published', () => {
         if (window.confirm('Leave this editor and reload the published page? Your saved draft will stay private.')) {
           onFinish(true);
-          location.assign(state.page_url);
+          location.assign(new URL(state.page_url.trim(), window.location.href).href);
         }
       }));
       node.append(button('Discard draft', () => void discard()));
@@ -334,7 +342,8 @@ export async function mountEditor(options) {
           state.name = data.name;
         }
         state.has_private_draft = true;
-        if (Array.isArray(result.conversion_warnings)) {
+        if (Array.isArray(result.conversion_warnings)
+          && result.conversion_warnings.every((w) => typeof w === 'string')) {
           state.conversion_warnings = result.conversion_warnings;
         }
         if (typeof result.lossless === 'boolean') {
@@ -360,7 +369,11 @@ export async function mountEditor(options) {
         if (error.data?.code === 'conversion_loss_confirmation_required') {
           failed = true;
           setStatus('Confirmation required');
-          confirmDraftLoss(error.data.warnings ?? state.conversion_warnings);
+          const warnings = Array.isArray(error.data.warnings)
+            && error.data.warnings.every((w) => typeof w === 'string')
+            ? error.data.warnings
+            : state.conversion_warnings;
+          confirmDraftLoss(warnings);
         } else {
           captureConflict(error);
         }
@@ -395,6 +408,7 @@ export async function mountEditor(options) {
       state = result.page;
       mode = nextMode;
       conflict = undefined;
+      failed = false;
       discardGeneration = undefined;
       version = saved = 0;
       title.value = state.name;
@@ -403,7 +417,10 @@ export async function mountEditor(options) {
       if (!signal.aborted) captureConflict(error);
     } finally {
       editing.inert = title.inert = busy = false;
-      if (!signal.aborted) redrawAlerts();
+      if (!signal.aborted) {
+        if (failed) refreshControls();
+        else redrawAlerts();
+      }
     }
   }
 
@@ -539,7 +556,10 @@ export async function mountEditor(options) {
       if (signal.aborted) return;
       if (error.data?.code === 'conversion_loss_confirmation_required') {
         state.lossless = false;
-        state.conversion_warnings = error.data.warnings;
+        if (Array.isArray(error.data.warnings)
+          && error.data.warnings.every((w) => typeof w === 'string')) {
+          state.conversion_warnings = error.data.warnings;
+        }
         setStatus('Confirmation required');
         confirmConversion();
       } else {

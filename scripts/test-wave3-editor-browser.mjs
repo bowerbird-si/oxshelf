@@ -359,6 +359,48 @@ async function run() {
   assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('Setext Draft') && ${markdownContent}?.textContent.includes('============')`),
     'direct Blocks publish preserved Setext underline heading verbatim');
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-title')?.value"), 'Setext Direct Publish');
+  // Round 20 & 21: malformed reload payloads (unknown node type, cross-origin or
+  // credential-bearing page_url, or non-array conversion_warnings with lossless: false)
+  // must be rejected before tearing down the live editor.
+  await cdp.eval(`(() => {
+    const prevFetch = window.fetch;
+    window.__restoreReloadFetch = () => { window.fetch = prevFetch; };
+    window.__badReloadMutations = [
+      (p) => ({ ...p, page_url: 'https://evil.example/books/x/page/y' }),
+      (p) => ({ ...p, page_url: location.protocol + '//user:pass@' + location.host + '/docs/books/x/page/y' }),
+      (p) => ({ ...p, lossless: false, conversion_warnings: null }),
+      (p) => ({ ...p, doc: { type: 'doc', content: [{ type: 'unknownNode' }] } }),
+    ];
+    window.fetch = async (...args) => {
+      const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+      if (url.endsWith('/doc') && (!args[1]?.method || args[1].method === 'GET') && window.__badReloadMutations.length) {
+        const res = await prevFetch(...args);
+        const data = await res.json();
+        const mutated = window.__badReloadMutations.shift()(data);
+        return new Response(JSON.stringify(mutated), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return prevFetch(...args);
+    };
+  })()`);
+  for (const [index, [label, expectedAlert]] of [
+    ['cross-origin page_url reload', 'Invalid editor page state'],
+    ['credential-bearing page_url reload', 'Invalid editor page state'],
+    ['null conversion_warnings reload', 'Invalid editor page state'],
+    ['unknown ProseMirror node reload', 'Unknown node type'],
+  ].entries()) {
+    const remaining = 3 - index;
+    await clickText('Switch to Blocks');
+    await cdp.waitFor(
+      `window.__badReloadMutations.length === ${remaining} && document.querySelector('.ox-edit-alerts')?.textContent.includes(${JSON.stringify(expectedAlert)}) && ${markdownVisible}`,
+      `${label} rejected while preserving live CodeMirror view`,
+    );
+    assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('Setext Draft')`),
+      `${label} preserved live CodeMirror document content`);
+  }
+  await cdp.eval('window.__restoreReloadFetch(); delete window.__restoreReloadFetch; delete window.__badReloadMutations;');
   await clickText('Cancel');
 
   phase = 'diagram';
@@ -586,6 +628,13 @@ async function run() {
         page_url: location.origin + '//evil.example/books/x/page/y',
         headings: [],
       }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: location.protocol + '//user:pass@' + location.host + '/docs/books/x/page/y',
+        headings: [],
+      }),
     ];
     window.fetch = (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
@@ -623,21 +672,24 @@ async function run() {
   }
   const readerSnapshot = await cdp.eval(`({
     prose: document.querySelector('#prose')?.innerHTML ?? null,
-    title: document.querySelector('#title')?.textContent ?? null,
-    crumb: document.querySelector('#crumb-title')?.textContent ?? null,
+    title: document.querySelector('#title')?.innerHTML ?? null,
+    crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
     toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
   })`);
-  for (const label of [
+  const badPublishLabels = [
     'empty 200 {} publish',
     'malformed headings publish',
     'unparseable page_url publish',
     'empty page_url publish',
     'cross-origin page_url publish',
     'double-slash pathname page_url publish',
-  ]) {
+    'credential-bearing page_url publish',
+  ];
+  for (const [index, label] of badPublishLabels.entries()) {
+    const remaining = badPublishLabels.length - 1 - index;
     await clickText('Publish');
     await cdp.waitFor(
-      "document.querySelector('.ox-edit-alerts')?.textContent.includes('Incomplete publish response') && Boolean(document.querySelector('.tiptap'))",
+      `window.__badPublishBodies.length === ${remaining} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Incomplete publish response') && Boolean(document.querySelector('.tiptap'))`,
       `${label} kept editor open with alert`,
     );
     // Assert immediately (before any further edit) that the unsaved-changes guard
@@ -649,8 +701,8 @@ async function run() {
     })()`), true, `${label} must keep unsaved-changes beforeunload guard active`);
     const readerAfter = await cdp.eval(`({
       prose: document.querySelector('#prose')?.innerHTML ?? null,
-      title: document.querySelector('#title')?.textContent ?? null,
-      crumb: document.querySelector('#crumb-title')?.textContent ?? null,
+      title: document.querySelector('#title')?.innerHTML ?? null,
+      crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
       toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
     })`);
     assert.deepEqual(readerAfter, readerSnapshot, `${label} must not mutate reader prose, title, breadcrumb, or TOC`);

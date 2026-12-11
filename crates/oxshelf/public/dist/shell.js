@@ -645,6 +645,8 @@
     const canonical = new URL(result.page_url.trim(), location.href);
     if ((canonical.protocol !== 'http:' && canonical.protocol !== 'https:')
       || canonical.origin !== location.origin
+      || canonical.username
+      || canonical.password
       || !canonical.pathname.startsWith('/')
       || canonical.pathname.startsWith('//')) {
       throw new Error('Invalid publish page URL.');
