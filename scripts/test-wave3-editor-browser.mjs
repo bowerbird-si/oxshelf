@@ -416,21 +416,58 @@ async function run() {
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-task input[type=\"checkbox\"]')?.checked"), true);
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-callout select')?.value"), 'warning');
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-details input[placeholder=\"Details summary\"]')?.value"), 'Updated summary');
-  // Cutting and pasting the document must preserve drawing scene/attrs, mermaid, callout, and details.
+  // Cutting and pasting the document must remove nodes on cut, autosave a newer
+  // generation after paste, and preserve object/string/array drawing scenes,
+  // zero-ID/empty-label mentions, mermaid, callout, and details.
+  const beforePaste = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
   await cdp.eval("document.querySelector('.tiptap').focus()");
   await keys('a', 'KeyA', 2);
-  await keys('x', 'KeyX', 2);
-  await keys('v', 'KeyV', 2);
-  await cdp.waitFor(status('Draft saved'), 'cut-and-paste autosave');
-  const pastedDoc = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
-  const pastedDrawing = pastedDoc.doc.content.find((node) => node.type === 'drawing');
-  assert.ok(pastedDrawing, 'drawing node survived cut-and-paste');
-  assert.equal(pastedDrawing.attrs.kind, 'drawio');
-  assert.equal(pastedDrawing.attrs.src, '/docs/logo.png');
-  assert.equal(pastedDrawing.attrs.alt, 'Clip Diagram');
-  assert.equal(pastedDrawing.attrs.scene?.elements?.[0]?.id, 'clip-1');
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    const dt = new DataTransfer();
+    window.__wave3Clipboard = dt;
+    root.dispatchEvent(new ClipboardEvent('cut', { clipboardData: dt, bubbles: true, cancelable: true }));
+  })()`);
+  assert.equal(await cdp.eval("document.querySelectorAll('.ox-edit-drawing, .ox-edit-mermaid').length"), 0,
+    'cut removed drawing and mermaid nodes');
+  assert.equal(await cdp.eval("window.__wave3Clipboard.getData('text/html').includes('data-ox-drawing')"), true,
+    'cut serialized drawing payload into clipboard HTML');
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    root.focus();
+    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: window.__wave3Clipboard, bubbles: true, cancelable: true }));
+    delete window.__wave3Clipboard;
+  })()`);
+  await cdp.waitFor("document.querySelectorAll('.ox-edit-drawing').length === 3 && document.querySelectorAll('.ox-edit-mermaid').length >= 2",
+    'paste restored all three drawing nodes and mermaid blocks');
+  await cdp.waitFor(status('Draft saved'), 'cut-and-paste autosave status');
+  const pastedDoc = await (async () => {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const current = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+      if (current.draft_generation > beforePaste.draft_generation) return current;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error(`Timed out waiting for draft_generation > ${beforePaste.draft_generation}`);
+  })();
+  const pastedDrawings = pastedDoc.doc.content.filter((node) => node.type === 'drawing');
+  assert.equal(pastedDrawings.length, 3, 'all three drawing nodes persisted after cut-and-paste');
+  assert.equal(pastedDrawings[0].attrs.kind, 'drawio');
+  assert.equal(pastedDrawings[0].attrs.src, '/docs/logo.png');
+  assert.equal(pastedDrawings[0].attrs.alt, 'Clip Diagram');
+  assert.equal(pastedDrawings[0].attrs.scene?.elements?.[0]?.id, 'clip-1');
+  assert.equal(pastedDrawings[1].attrs.scene, 'drawio-42');
+  assert.deepEqual(pastedDrawings[2].attrs.scene, ['step-a']);
+  const mentionPara = pastedDoc.doc.content.find((node) => node.type === 'paragraph'
+    && node.content?.some((child) => child.type === 'mention'));
+  const pastedMention = mentionPara?.content?.find((child) => child.type === 'mention');
+  assert.deepEqual(pastedMention?.attrs, { userId: 0, label: '' }, 'zero-ID empty-label mention survived cut-and-paste');
   assert.ok(pastedDoc.doc.content.some((node) => node.type === 'mermaid' && node.attrs.code.includes('Persisted')),
     'mermaid node survived cut-and-paste');
+  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'callout' && node.attrs.kind === 'warning'),
+    'callout kind survived cut-and-paste');
+  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'details' && node.attrs.summary === 'Updated summary'),
+    'details summary survived cut-and-paste');
   await cdp.eval(`window.wave3Navigations = 0;
     document.addEventListener('livewire:navigated', () => window.wave3Navigations++);`);
   phase = 'wire navigation';

@@ -526,13 +526,15 @@ impl PrivateDoc {
             .collect()
     }
 
-    pub(super) fn has_block_only_scene(&self) -> bool {
+    pub(super) fn validated_doc(&self) -> Option<Doc> {
         match (self.version, self.json.as_deref()) {
-            (Some(version), Some(json)) => {
-                read_doc(version, json).is_some_and(|doc| doc.has_block_only_scene())
-            }
-            _ => false,
+            (Some(version), Some(json)) => read_doc(version, json),
+            _ => None,
         }
+    }
+
+    pub(super) fn has_block_only_scene(&self) -> bool {
+        self.validated_doc().is_some_and(|doc| doc.has_block_only_scene())
     }
 
     pub(super) fn base_revision(&self) -> Option<u32> {

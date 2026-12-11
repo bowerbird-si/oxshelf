@@ -256,7 +256,7 @@ export function schemaExtensions(renderMermaid) {
       'mention',
       { userId: null, label: null },
       ({ label }) => `@${label}`,
-      (p) => (Number.isInteger(p.userId) && p.userId > 0 && typeof p.label === 'string' && p.label
+      (p) => (Number.isInteger(p.userId) && p.userId >= 0 && p.userId <= 0xffffffff && typeof p.label === 'string'
         ? { userId: p.userId, label: p.label }
         : false),
     ),
@@ -302,7 +302,9 @@ export function schemaExtensions(renderMermaid) {
         getAttrs: (e) => {
           const p = parseJsonAttr(e, 'data-ox-drawing');
           if (!p) return false;
-          const scene = p.scene && typeof p.scene === 'object' && !Array.isArray(p.scene) ? p.scene : null;
+          const scene = (p.scene !== null && typeof p.scene === 'object') || typeof p.scene === 'string'
+            ? p.scene
+            : null;
           return {
             id: typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id'),
             kind: p.kind === 'drawio' ? 'drawio' : 'excalidraw',

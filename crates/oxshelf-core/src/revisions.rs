@@ -1001,6 +1001,64 @@ impl Repository {
                         .await?;
                     SavedDraft::Page(draft)
                 }
+            } else if generation.is_some() {
+                // Keep the original unpublished page row's title and body intact for
+                // bodyless v2 autosaves too so Discard always restores the untouched base.
+                if page.editor != published_snapshot.editor || page.template != published_snapshot.template {
+                    let mut meta_page = published_snapshot.clone();
+                    meta_page.editor = page.editor.clone();
+                    meta_page.template = page.template;
+                    self.write_page(&mut tx, actor, &meta_page).await?;
+                }
+                let rev_id = if let Some(draft) = existing.as_ref() {
+                    let title = if input.name.is_some() {
+                        page.entity.name.as_str()
+                    } else {
+                        draft.title()
+                    };
+                    let revs = self.table("page_revisions");
+                    crate::db::query(AssertSqlSafe(format!(
+                        "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+                    )))
+                    .bind(title)
+                    .bind(draft.revision_id())
+                    .execute(&mut *tx)
+                    .await?;
+                    self.record_draft_metadata_generation(
+                        &mut tx,
+                        page_id,
+                        actor.id(),
+                        draft,
+                        draft.base_revision(),
+                        draft.is_known_stale(),
+                    )
+                    .await?;
+                    draft.revision_id()
+                } else {
+                    let mut draft_page = published_snapshot.clone();
+                    if input.name.is_some() {
+                        draft_page.entity.name = page.entity.name.clone();
+                    }
+                    let id = self
+                        .insert_revision(&mut tx, actor.id(), &draft_page, "update_draft", None)
+                        .await?;
+                    let _ = self
+                        .record_legacy_draft_generation(
+                            &mut tx,
+                            &published_snapshot,
+                            (actor.id(), id),
+                            (Some(published_snapshot.revision_count), false),
+                            (&draft_page.markdown, None),
+                            preflight_base.as_ref(),
+                        )
+                        .await?;
+                    id
+                };
+                self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+                    .await?;
+                self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
+                    .await?;
+                SavedDraft::Update(self.revision_on(&mut tx, page_id, rev_id, "update_draft").await?)
             } else {
                 if input.name.is_none()
                     && let Some(draft) = existing.as_ref()
@@ -1250,9 +1308,31 @@ impl Repository {
         let page_id = page.entity.key.id;
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
         let chapter = page.entity.chapter_id.filter(|id| *id != 0);
+        let preserved_scene_doc = if let Some(draft) = self.private_doc_on(db, actor, &page).await?
+            && draft_preserves_scene(&draft, input)
+        {
+            draft.validated_doc()
+        } else {
+            None
+        };
         let name = input.name.unwrap_or(&page.entity.name).to_owned();
         self.rename(db, &mut page.entity, &name).await?;
-        self.apply_page_input(actor, &mut page, input)?;
+        if let Some(doc) = &preserved_scene_doc {
+            // Preserve the private block draft's canonical document (including
+            // drawing.scene) when the legacy form publishes an unchanged body.
+            let meta_only = PageInput {
+                name: None,
+                html: None,
+                markdown: None,
+                ..input.clone()
+            };
+            self.apply_page_input(actor, &mut page, &meta_only)?;
+            page.html = crate::doc::render_html(doc)?;
+            page.markdown = crate::doc::render_markdown(doc)?;
+            page.text = crate::doc::render_plain_text(doc);
+        } else {
+            self.apply_page_input(actor, &mut page, input)?;
+        }
         page.entity.priority = Some(match priority {
             Some(priority) => priority,
             None => self.next_priority(db, book, chapter).await?,
@@ -1260,7 +1340,11 @@ impl Repository {
         page.draft = false;
         page.revision_count = 1;
         self.write_page(db, actor, &page).await?;
-        block_doc::invalidate_page_doc(db, &self.prefix, page_id).await?;
+        if let Some(doc) = &preserved_scene_doc {
+            self.write_canonical_doc(db, &page, doc).await?;
+        } else {
+            block_doc::invalidate_page_doc(db, &self.prefix, page_id).await?;
+        }
         self.clear_update_draft(db, actor.id(), page_id).await?;
         JointPermissionBuilder(self)
             .rebuild(db, Some(key(page_id)), None)
@@ -1270,8 +1354,12 @@ impl Repository {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Initial publish");
-        self.insert_revision(db, actor.id(), &page, "version", Some(summary))
+        let revision = self
+            .insert_revision_row(db, actor.id(), &page, "version", Some(summary))
             .await?;
+        if let Some(doc) = &preserved_scene_doc {
+            self.write_revision_doc(db, revision, doc, 0).await?;
+        }
         let activity = self
             .record_activity(db, actor.id(), "page_create", key(page_id), "")
             .await?;
@@ -1435,11 +1523,40 @@ impl Repository {
                 editor = Some("wysiwyg2024");
             }
         }
-        let mut input = PageInput {
+        let input = PageInput {
             editor,
             ..input.clone()
         };
-        if generation.is_some()
+        let preserved_scene_doc = if api.is_none()
+            && generation.is_none()
+            && let Some(draft) = self.private_doc_on(&mut tx, actor, &page).await?
+            && draft_preserves_scene(&draft, &input)
+        {
+            draft.validated_doc()
+        } else {
+            None
+        };
+        let (source, mut input) = if let Some(doc) = &preserved_scene_doc {
+            let rendered_html = crate::doc::render_html(doc)?;
+            let rendered_md = crate::doc::render_markdown(doc)?;
+            let meta_only = PageInput {
+                html: None,
+                markdown: None,
+                ..input
+            };
+            (
+                VersionSource::CanonicalDoc {
+                    doc,
+                    html: rendered_html,
+                    markdown: rendered_md,
+                },
+                meta_only,
+            )
+        } else {
+            (VersionSource::Input, input)
+        };
+        if matches!(source, VersionSource::Input)
+            && generation.is_some()
             && page.editor == "markdown"
             && input.markdown.is_some_and(|md| md == page.markdown)
             && self.canonical_doc_on(&mut tx, &page).await?.is_some()
@@ -1450,7 +1567,7 @@ impl Repository {
             input.html = None;
         }
         let (page, activity) = self
-            .update_version(&mut tx, actor, page, &input, false, VersionSource::Input)
+            .update_version(&mut tx, actor, page, &input, false, source)
             .await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
@@ -1483,10 +1600,18 @@ impl Repository {
         if let Some(name) = input.name {
             self.rename(db, &mut page.entity, name).await?;
         }
+        let preserved_html = matches!(source, VersionSource::PreservedHtml { .. });
         let restore_doc = match source {
             VersionSource::RestoreDoc(doc) => {
                 page.html = input.html.unwrap_or_default().into();
                 page.markdown = input.markdown.unwrap_or_default().into();
+                page.text = crate::doc::render_plain_text(doc);
+                Some(doc)
+            }
+            VersionSource::CanonicalDoc { doc, html, markdown } => {
+                self.apply_page_input(actor, &mut page, input)?;
+                page.html = html;
+                page.markdown = markdown;
                 page.text = crate::doc::render_plain_text(doc);
                 Some(doc)
             }
@@ -1512,10 +1637,7 @@ impl Repository {
             .ok_or(DomainError::Invalid("revision limit exceeded"))?;
         self.write_page(db, actor, &page).await?;
         self.clear_update_draft(db, actor.id(), id).await?;
-        let content_written = restore
-            || matches!(source, VersionSource::PreservedHtml { .. })
-            || input.html.is_some()
-            || input.markdown.is_some();
+        let content_written = restore || preserved_html || input.html.is_some() || input.markdown.is_some();
         let mut invalidated = false;
         let retained_doc;
         let revision_doc = if let Some(doc) = restore_doc {
@@ -2221,21 +2343,41 @@ pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -
 enum VersionSource<'a> {
     Input,
     RestoreDoc(&'a crate::doc::Doc),
-    PreservedHtml { html: &'a str, text: &'a str },
+    CanonicalDoc {
+        doc: &'a crate::doc::Doc,
+        html: String,
+        markdown: String,
+    },
+    PreservedHtml {
+        html: &'a str,
+        text: &'a str,
+    },
+}
+
+fn same_line_endings(a: &str, b: &str) -> bool {
+    a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
 }
 
 fn draft_preserves_scene(draft: &block_doc::PrivateDoc, input: &PageInput<'_>) -> bool {
     if !draft.has_block_only_scene() {
         return false;
     }
-    let matches_markdown = input.markdown == Some(draft.markdown())
-        && input
-            .html
-            .is_none_or(|html| html.is_empty() || html == draft.html());
-    let matches_html = input.html == Some(draft.html())
+    if input.html.is_none() && input.markdown.is_none() {
+        return true;
+    }
+    let matches_markdown = input
+        .markdown
+        .is_some_and(|md| same_line_endings(md, draft.markdown()))
+        && (!draft.markdown().is_empty()
+            || input
+                .html
+                .is_none_or(|html| html.is_empty() || same_line_endings(html, draft.html())));
+    let matches_html = input
+        .html
+        .is_some_and(|html| same_line_endings(html, draft.html()))
         && input
             .markdown
-            .is_none_or(|md| md.is_empty() || md == draft.markdown());
+            .is_none_or(|md| md.is_empty() || same_line_endings(md, draft.markdown()));
     matches_markdown || matches_html
 }
 

@@ -1903,6 +1903,118 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             .any(|tag| tag.name == "Release" && tag.value == "v2"),
         "tags must be persisted on unpublished revision-backed save_draft: {saved_tags:?}"
     );
+
+    // Round 9 Finding 2: publishing an unpublished page from the legacy form with
+    // an unchanged body preserves its private block draft's canonical scene.
+    let unpub_legacy_scene = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpub Legacy Scene"),
+                editor: Some("markdown"),
+                html: Some(""),
+                markdown: Some("# Start"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let uls_doc = format!("/ajax/pages/{}/doc", unpub_legacy_scene.entity.key.id);
+    let uls_draft = format!("/ajax/pages/{}/doc-draft", unpub_legacy_scene.entity.key.id);
+    let uls_open = wiki.editor(Method::GET, &uls_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &uls_draft,
+        Some(edit(
+            &uls_open,
+            json!({
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Scene body"}]},
+                    {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "Legacy Form Drawing", "scene": "drawio-legacy-9"}}
+                ]
+            }),
+        )),
+        StatusCode::OK,
+    )
+    .await?;
+    let uls_reopen = wiki.editor(Method::GET, &uls_doc, None, StatusCode::OK).await?;
+    let uls_md_crlf = uls_reopen["raw_markdown"]
+        .as_str()
+        .expect("scene draft markdown")
+        .replace('\n', "\r\n");
+    let legacy_pub_res = wiki
+        .client
+        .post(format!(
+            "{}/books/{}/draft/{}",
+            wiki.base, wiki.book.slug, unpub_legacy_scene.entity.key.id
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("name", "Published Legacy Scene"),
+            ("markdown", uls_md_crlf.as_str()),
+            ("html", "<p>Rendered preview</p>"),
+        ])
+        .send()
+        .await?;
+    assert_eq!(legacy_pub_res.status(), StatusCode::FOUND);
+    let uls_after_pub = wiki.editor(Method::GET, &uls_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        uls_after_pub["doc"]["content"][1]["attrs"]["scene"], "drawio-legacy-9",
+        "unchanged legacy form publish must preserve the private block draft's scene"
+    );
+
+    // Round 9 Finding 3: a bodyless generation-checked save on an unpublished page
+    // must keep the base title intact so Discard cleanly undoes the rename.
+    let unpub_bodyless = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Original Bodyless Title"),
+                editor: Some("markdown"),
+                html: Some(""),
+                markdown: Some("# Base Body"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ub_open = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, unpub_bodyless.entity.key.id)
+        .await?;
+    let ub_gen = wiki
+        .repo
+        .save_markdown_doc_draft(
+            &wiki.admin,
+            unpub_bodyless.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Renamed Pending Title"),
+                expected_revision_count: Some(ub_open.revision_count),
+                ..Default::default()
+            },
+            ub_open.draft_generation,
+            false,
+        )
+        .await?;
+    let discarded = wiki
+        .repo
+        .discard_page_doc_draft(&wiki.admin, unpub_bodyless.entity.key.id, ub_gen)
+        .await?;
+    assert!(
+        discarded,
+        "bodyless generation-checked save must create a discardable draft"
+    );
+    let ub_reopen = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, unpub_bodyless.entity.key.id)
+        .await?;
+    assert_eq!(ub_reopen.title, "Original Bodyless Title");
     Ok(())
 }
 
@@ -1982,6 +2094,9 @@ async fn chromium(strict: bool) -> Result {
             {"type":"callout","attrs":{"kind":"info"},"content":[{"type":"paragraph","content":[{"type":"text","text":"Note body"}]}]},
             {"type":"details","attrs":{"summary":"Initial summary","open":false},"content":[{"type":"paragraph","content":[{"type":"text","text":"Detail body"}]}]},
             {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"Clip Diagram","scene":{"elements":[{"id":"clip-1"}]}}},
+            {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"String Scene","scene":"drawio-42"}},
+            {"type":"drawing","attrs":{"kind":"excalidraw","src":"/docs/logo.png","alt":"Array Scene","scene":["step-a"]}},
+            {"type":"paragraph","content":[{"type":"text","text":"Zero mention: "},{"type":"mention","attrs":{"userId":0,"label":""}}]},
             {"type":"codeBlock","attrs":{"language":"rust"},"content":[{"type":"text","text":"let code_value = 1;"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
