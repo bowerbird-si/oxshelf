@@ -177,8 +177,9 @@ async function run() {
   })()`), true, text);
 
   async function keys(key, code, modifiers = 0) {
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, modifiers });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, modifiers });
+    const vk = key === 'Escape' ? 27 : key === 'Enter' ? 13 : undefined;
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, modifiers, ...(vk && { windowsVirtualKeyCode: vk }) });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, modifiers, ...(vk && { windowsVirtualKeyCode: vk }) });
   }
 
   async function replaceSelection(selector, text) {
@@ -321,11 +322,65 @@ async function run() {
   await keys('a', 'KeyA', 2);
   await cdp.send('Input.insertText', { text: '# Source edit\n\nMarkdown **body**' });
   await cdp.waitFor(status('Draft saved'), 'Markdown autosave');
+  // Round 23 P2: Ctrl+Enter and Escape inside the open command palette must not
+  // publish or cancel the underlying inline editor.
+  const publishBeforePalette = requests.filter(({ url }) => url.endsWith('/doc-publish')).length;
+  await keys('k', 'KeyK', 2);
+  await cdp.waitFor("Boolean(document.querySelector('#ox-cmdk-dialog')?.open)", 'command palette opened over inline editor');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('#ox-cmdk-dialog input');
+    input.focus();
+    input.value = 'zzz-no-palette-match';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    "document.querySelectorAll('#ox-cmdk-dialog [role=\"menuitem\"]').length === 0",
+    'command palette filtered to zero matches before shortcut check',
+  );
+  await keys('Enter', 'Enter', 2);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(
+    requests.filter(({ url }) => url.endsWith('/doc-publish')).length,
+    publishBeforePalette,
+    'Ctrl+Enter in open command palette must not publish the underlying draft',
+  );
+  assert.equal(await cdp.eval("Boolean(document.querySelector('.ox-edit-dialog')?.open)"), false, 'Ctrl+Enter in palette must not open publish confirmation');
+  assert.equal(await cdp.eval(`Boolean(${markdownVisible})`), true, 'inline editor stays open after Ctrl+Enter in palette');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('#ox-cmdk-dialog input');
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    "document.querySelectorAll('#ox-cmdk-dialog [role=\"menuitem\"]').length > 0",
+    'command palette query cleared',
+  );
+  await keys('Escape', 'Escape');
+  await cdp.waitFor("!document.querySelector('#ox-cmdk-dialog')?.open", 'Escape closed command palette');
+  assert.equal(await cdp.eval(`Boolean(${markdownVisible})`), true, 'Escape in palette must not cancel the inline editor');
   await clickText('Publish');
   await cdp.waitFor("document.querySelector('.ox-edit-dialog')?.open", 'confirmation still enforced after editing derived Markdown');
   await clickText('Publish anyway');
   await cdp.waitFor(visible('#prose'), 'Markdown publish after confirmation');
   assert.equal(await cdp.eval("document.querySelector('#prose strong')?.textContent"), 'body');
+  // Round 23 P3: inline publish must refresh command-palette headings for both
+  // newly added headings and heading removal without a full page reload.
+  await cdp.waitFor(
+    "[...document.querySelectorAll('#ox-cmdk-dialog [id^=\"ox-cmdk-heading-\"]')].some((el) => el.textContent.includes('Source edit'))",
+    'command palette refreshed newly published heading',
+  );
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'reopen Markdown page to remove heading');
+  await cdp.eval(`${markdownContent}.focus()`);
+  await keys('a', 'KeyA', 2);
+  await cdp.send('Input.insertText', { text: 'Markdown **body** without headings' });
+  await cdp.waitFor(status('Draft saved'), 'heading-removed Markdown autosave');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'heading-removed Markdown published');
+  await cdp.waitFor(
+    "document.querySelectorAll('#ox-cmdk-dialog [id^=\"ox-cmdk-heading-\"]').length === 0",
+    'command palette cleared removed heading after inline publish',
+  );
 
   // Title-only Markdown edit must preserve exact CRLF line endings; and a
   // warning-free Setext Markdown draft must survive a title-only edit AND

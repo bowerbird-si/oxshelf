@@ -37,6 +37,8 @@ struct CmdPalette {
     #[locked]
     last_seq: u64,
     #[locked]
+    page_id: Option<u64>,
+    #[locked]
     page_headings_json: String,
     #[locked]
     edit_url: String,
@@ -69,6 +71,7 @@ impl CmdPalette {
         if let Some(shell) = host.v2_shell.as_ref() {
             self.can_navigate = host.app.uses_v2_shell() && host.app.scripts_filtered();
             self.is_page = matches!(shell.screen, super::v2::V2Screen::Page(_));
+            self.page_id = shell.page_id;
             self.edit_url = shell.edit_url.clone().unwrap_or_default();
             self.new_url = shell.new_url.clone().unwrap_or_default();
             self.new_label = shell.new_label.clone();
@@ -95,6 +98,42 @@ impl CmdPalette {
     pub fn clear(&mut self) {
         self.last_seq = self.last_seq.saturating_add(1);
         self.query.clear();
+    }
+
+    pub async fn refresh_page(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
+        let Some(page_id) = self.page_id else {
+            return Ok(());
+        };
+        let Some(link) = host
+            .app
+            .repo
+            .resolve_link(actor, page_id)
+            .await
+            .map_err(|err| framework_error(err.into()))?
+        else {
+            self.page_headings_json = "[]".to_owned();
+            self.edit_url.clear();
+            self.export_pdf_url.clear();
+            return Ok(());
+        };
+        let headings = crate::web::wiki::v2_page_headings_for_actor(&host.app, actor, &link.page)
+            .await
+            .map_err(framework_error)?;
+        self.page_headings_json = serde_json::to_string(&headings).unwrap_or_else(|_| "[]".to_owned());
+        let page_base_path = crate::web::wiki::url(&link.page.entity, &link.book_slug, false);
+        let can_edit = oxshelf_core::permissions::PermissionApplicator::new(&host.app.repo, actor)
+            .check_ownable_user_access(&link.page.entity, Permission::PageUpdate)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        self.edit_url = if can_edit {
+            host.app.location(&format!("{page_base_path}/edit"))
+        } else {
+            String::new()
+        };
+        self.export_pdf_url = host.app.location(&format!("{page_base_path}/export/pdf"));
+        Ok(())
     }
 
     async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {

@@ -44,12 +44,15 @@ pub(super) fn kind_name(kind: EntityType) -> &'static str {
     }
 }
 
-pub(super) async fn entity_location(req: &WebRequest<'_>, entity: &Entity) -> Result<Option<String>> {
+async fn entity_location_for_actor(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    entity: &Entity,
+) -> Result<Option<String>> {
     let book_slug = if let Some(id) = entity.book_id.filter(|id| *id != 0) {
-        let Some(book) = req
-            .app
+        let Some(book) = app
             .repo
-            .visible_graph_entity(req.actor()?, EntityKey::new(id, EntityType::Book))
+            .visible_graph_entity(actor, EntityKey::new(id, EntityType::Book))
             .await?
         else {
             return Ok(None);
@@ -58,7 +61,7 @@ pub(super) async fn entity_location(req: &WebRequest<'_>, entity: &Entity) -> Re
     } else {
         String::new()
     };
-    Ok(Some(req.app.location(&wiki::url(entity, &book_slug, false))))
+    Ok(Some(app.location(&wiki::url(entity, &book_slug, false))))
 }
 
 fn route_key(kind: &str, id: &str) -> Result<EntityKey> {
@@ -188,12 +191,13 @@ fn escaped(value: &str) -> String {
 type WikiResolution = (WikiLinkState, Option<Entity>);
 
 async fn wiki_markup(
-    req: &WebRequest<'_>,
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
     link: &WikiLink,
     resolved: Option<&WikiResolution>,
 ) -> Result<String> {
     if let Some((_, Some(entity))) = resolved
-        && let Some(mut url) = entity_location(req, entity).await?
+        && let Some(mut url) = entity_location_for_actor(app, actor, entity).await?
     {
         if let Some(heading) = link.heading() {
             url.push('#');
@@ -203,7 +207,7 @@ async fn wiki_markup(
             .alias()
             .map(|alias| Document::fragment(alias).text().to_string())
             .unwrap_or_else(|| entity.name.clone());
-        let navigate = if req.app.scripts_filtered() {
+        let navigate = if app.scripts_filtered() {
             " wire:navigate"
         } else {
             ""
@@ -230,28 +234,21 @@ async fn wiki_markup(
 /// Resolve authored prose before rendering Markdown, so CommonMark's removal
 /// of backslashes cannot make an escaped occurrence match the index. Markers
 /// are restored only as text or as escaped markup in eligible DOM text nodes.
-pub(super) async fn page_prose(
-    req: &WebRequest<'_>,
+pub(super) async fn page_prose_for_actor(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
     page: &oxshelf_core::models::Page,
     html: &str,
 ) -> Result<String> {
-    let markdown = !page.markdown.is_empty()
-        && !req
-            .app
-            .repo
-            .has_canonical_page_doc(req.actor()?, page.entity.key.id)
-            .await?;
+    let markdown =
+        !page.markdown.is_empty() && !app.repo.has_canonical_page_doc(actor, page.entity.key.id).await?;
     let source = if markdown { &page.markdown } else { &page.html };
     let spans = wikilink_spans(source, markdown);
     let prefix = format!("oxwikilink{}z", token().to_ascii_lowercase());
     let mut markings = Vec::new();
     let mut rendered = html.to_owned();
     if !spans.is_empty() {
-        let mut indexed = req
-            .app
-            .repo
-            .visible_wikilinks(req.actor()?, page.entity.key.id)
-            .await?;
+        let mut indexed = app.repo.visible_wikilinks(actor, page.entity.key.id).await?;
         let mut marked = String::new();
         let mut last = 0;
         for (range, link) in spans {
@@ -259,7 +256,7 @@ pub(super) async fn page_prose(
             marked.push_str(&source[last..range.start]);
             marked.push_str(&placeholder);
             let resolved = indexed.get_mut(link.raw_target()).and_then(VecDeque::pop_front);
-            let markup = wiki_markup(req, &link, resolved.as_ref()).await?;
+            let markup = wiki_markup(app, actor, &link, resolved.as_ref()).await?;
             markings.push((placeholder, &source[range.clone()], markup));
             last = range.end;
         }
@@ -272,13 +269,13 @@ pub(super) async fn page_prose(
         if page.html.contains("{{@") {
             let mut projected = page.clone();
             projected.html = rendered;
-            rendered = oxshelf_core::references::PageIncludeParser::new(&req.app.repo, req.actor()?)
+            rendered = oxshelf_core::references::PageIncludeParser::new(&app.repo, actor)
                 .render(&projected)
                 .await?;
         }
     }
 
-    let parser = CrossLinkParser::from_config(&req.app.config);
+    let parser = CrossLinkParser::from_config(&app.config);
     let mut keys = HashMap::new();
     for target in parser
         .links(&rendered)
@@ -287,7 +284,7 @@ pub(super) async fn page_prose(
         .filter_map(|href| parser.parse_target(&href))
     {
         if let std::collections::hash_map::Entry::Vacant(slot) = keys.entry(target) {
-            let key = anchor_key(req, slot.key()).await?;
+            let key = anchor_key(app, actor, slot.key()).await?;
             slot.insert(key);
         }
     }
@@ -367,30 +364,46 @@ fn decorate_prose(
     doc.html_root().inner_html().to_string()
 }
 
-async fn anchor_key(req: &WebRequest<'_>, target: &CrossLinkTarget) -> Result<Option<EntityKey>> {
+async fn anchor_key(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    target: &CrossLinkTarget,
+) -> Result<Option<EntityKey>> {
     let entity = match target {
         CrossLinkTarget::Permalink(id) => {
-            return Ok(req
-                .app
+            return Ok(app
                 .repo
-                .visible_graph_entity(req.actor()?, EntityKey::new(*id, EntityType::Page))
+                .visible_graph_entity(actor, EntityKey::new(*id, EntityType::Page))
                 .await?
                 .map(|e| e.key));
         }
-        CrossLinkTarget::Shelf(slug) => wiki::entity_by_slug(req, EntityType::Shelf, slug, None).await?,
-        CrossLinkTarget::Book(slug) => wiki::entity_by_slug(req, EntityType::Book, slug, None).await?,
+        CrossLinkTarget::Shelf(slug) => {
+            app.repo
+                .visible_by_slug(actor, EntityType::Shelf, slug, None)
+                .await?
+        }
+        CrossLinkTarget::Book(slug) => {
+            app.repo
+                .visible_by_slug(actor, EntityType::Book, slug, None)
+                .await?
+        }
         CrossLinkTarget::Child { book, kind, slug } => {
-            let Some(book) = wiki::entity_by_slug(req, EntityType::Book, book, None).await? else {
+            let Some(book) = app
+                .repo
+                .visible_by_slug(actor, EntityType::Book, book, None)
+                .await?
+            else {
                 return Ok(None);
             };
-            wiki::entity_by_slug(req, *kind, slug, Some(&book)).await?
+            app.repo
+                .visible_by_slug(actor, *kind, slug, Some(book.key.id))
+                .await?
         }
     };
     let Some(entity) = entity else { return Ok(None) };
-    Ok(req
-        .app
+    Ok(app
         .repo
-        .visible_graph_entity(req.actor()?, entity.key)
+        .visible_graph_entity(actor, entity.key)
         .await?
         .map(|e| e.key))
 }

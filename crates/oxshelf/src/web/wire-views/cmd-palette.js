@@ -34,6 +34,10 @@ if (root && !root[BOUND]) {
     }, 60);
   });
 
+  root.addEventListener('oxshelf:page-published', () => {
+    $wire.refresh_page();
+  });
+
   root.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;

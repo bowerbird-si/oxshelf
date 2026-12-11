@@ -695,6 +695,8 @@
     document.title = document.title.startsWith(previousTitle)
       ? result.name + document.title.slice(previousTitle.length) : result.name;
     stopInlineEditor(true);
+    document.querySelector('[data-ox-component="cmd-palette"]')
+      ?.dispatchEvent(new CustomEvent('oxshelf:page-published'));
     active.link.focus();
     bindScrollSpy();
     enhanceCodeBlocks();
@@ -876,7 +878,7 @@
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
-    if (inlineEditor && !document.querySelector('.ox-edit-dialog[open]')) {
+    if (inlineEditor && !document.querySelector('dialog[open]')) {
       if (key === 'escape' && !event.defaultPrevented) {
         event.preventDefault();
         stopInlineEditor();
@@ -889,7 +891,7 @@
       }
     }
 
-    if (mod && key === 'k') {
+    if (mod && key === 'k' && !document.querySelector('.ox-edit-dialog[open]')) {
       event.preventDefault();
       openPalette();
       return;

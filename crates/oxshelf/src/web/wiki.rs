@@ -3141,7 +3141,36 @@ pub(super) async fn v2_prose(
     page: &Page,
     data: &Value,
 ) -> Result<(String, Vec<Value>)> {
-    let html = graph::page_prose(req, page, data["html"].as_str().unwrap_or_default()).await?;
+    v2_prose_for_actor(
+        req.app,
+        req.actor()?,
+        page,
+        data["html"].as_str().unwrap_or_default(),
+    )
+    .await
+}
+
+pub(super) async fn v2_page_headings_for_actor(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    page: &Page,
+) -> Result<Vec<Value>> {
+    let rendered = if page.html.contains("{{@") {
+        PageIncludeParser::new(&app.repo, actor).render(page).await?
+    } else {
+        page.html.clone()
+    };
+    let (_, headings) = v2_prose_for_actor(app, actor, page, &rendered).await?;
+    Ok(headings)
+}
+
+async fn v2_prose_for_actor(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    page: &Page,
+    raw_html: &str,
+) -> Result<(String, Vec<Value>)> {
+    let html = graph::page_prose_for_actor(app, actor, page, raw_html).await?;
     let doc = dom_query::Document::fragment(html.as_str());
     let mut ids = doc
         .select("[id]")
