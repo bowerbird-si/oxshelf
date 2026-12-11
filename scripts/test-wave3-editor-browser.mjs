@@ -1178,6 +1178,8 @@ async function run() {
   // rejected atomically, keeping both the source cells and destination colspan="64".
   const rejectedMove = await cdp.eval(`(async () => {
     const root = document.querySelector('.tiptap');
+    const editor = root.editor;
+    if (!editor) throw new Error('missing Tiptap editor instance on .tiptap');
     const table = [...root.querySelectorAll('table')].find((el) => el.textContent.includes('FullSpan64'));
     table.scrollIntoView({ block: 'center' });
     await new Promise((r) => setTimeout(r, 50));
@@ -1196,21 +1198,47 @@ async function run() {
     await new Promise((r) => setTimeout(r, 50));
     const srcRect = srcA.getBoundingClientRect();
     const dstRect = dstCell.getBoundingClientRect();
-    const dt = new DataTransfer();
-    root.dispatchEvent(new DragEvent('dragstart', {
-      bubbles: true, cancelable: true, clientX: srcRect.left + 4, clientY: srcRect.top + 4, dataTransfer: dt,
-    }));
-    const dragHtml = dt.getData('text/html');
-    dstCell.dispatchEvent(new DragEvent('drop', {
-      bubbles: true, cancelable: true, clientX: dstRect.left + 4, clientY: dstRect.top + 4, dataTransfer: dt,
-    }));
-    await new Promise((r) => setTimeout(r, 50));
+    const dropEvents = [];
+    const onBeforeTx = ({ transaction, nextState }) => {
+      if (!transaction.docChanged || transaction.getMeta('uiEvent') !== 'drop') return;
+      let proposedRow0Cols = 0;
+      transaction.doc.descendants((node) => {
+        if (node.type.name === 'table' && node.textContent.includes('FullSpan64')) {
+          const row0 = node.child(0);
+          for (let i = 0; i < row0.childCount; i += 1) {
+            proposedRow0Cols += row0.child(i).attrs.colspan ?? 1;
+          }
+        }
+      });
+      dropEvents.push({
+        uiEvent: transaction.getMeta('uiEvent'),
+        docChanged: transaction.docChanged,
+        proposedRow0Cols,
+        appliedDocChanged: !nextState.doc.eq(editor.state.doc),
+      });
+    };
+    editor.on('beforeTransaction', onBeforeTx);
+    let dragHtml = '';
+    try {
+      const dt = new DataTransfer();
+      root.dispatchEvent(new DragEvent('dragstart', {
+        bubbles: true, cancelable: true, clientX: srcRect.left + 4, clientY: srcRect.top + 4, dataTransfer: dt,
+      }));
+      dragHtml = dt.getData('text/html');
+      dstCell.dispatchEvent(new DragEvent('drop', {
+        bubbles: true, cancelable: true, clientX: dstRect.left + 4, clientY: dstRect.top + 4, dataTransfer: dt,
+      }));
+      await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      editor.off('beforeTransaction', onBeforeTx);
+    }
     const afterTable = [...root.querySelectorAll('table')].find((el) => el.textContent.includes('FullSpan64'));
     return {
       beforeHtml,
       afterHtml: afterTable?.outerHTML ?? null,
       dstInViewport: dstRect.top >= 0 && dstRect.bottom <= window.innerHeight,
       dragHtml,
+      dropEvents,
       dstColspan: afterTable?.querySelector('td')?.getAttribute('colspan') ?? null,
       hasSources: Boolean(afterTable?.textContent.includes('MoveSrcA') && afterTable?.textContent.includes('MoveSrcB')),
     };
@@ -1219,6 +1247,10 @@ async function run() {
     `target table must be in viewport for drag/drop regression: ${JSON.stringify(rejectedMove)}`);
   assert.ok(rejectedMove.dragHtml.includes('MoveSrcA') && rejectedMove.dragHtml.includes('<td'),
     `dragstart must serialize table cells for move regression: ${JSON.stringify(rejectedMove)}`);
+  assert.ok(
+    rejectedMove.dropEvents.some((ev) => ev.docChanged && ev.uiEvent === 'drop' && ev.proposedRow0Cols > 64 && !ev.appliedDocChanged),
+    `drop must dispatch a doc-changing >64-col move transaction that filterTransaction rejects: ${JSON.stringify(rejectedMove)}`,
+  );
   assert.equal(rejectedMove.dstColspan, '64',
     `rejected move into 64-col row must preserve destination colspan="64": ${JSON.stringify(rejectedMove)}`);
   assert.equal(rejectedMove.hasSources, true,
