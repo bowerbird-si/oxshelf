@@ -733,16 +733,42 @@ function survivingNodeCost(pmNode, pos, selFrom, selTo, inCode = false, isRoot =
   return { cells, nodes, tags };
 }
 
-function destructiveTableOverflow(doc) {
+function tableCapacityOverflow(doc) {
   let overflow = 0;
   doc.descendants((pmNode) => {
-    if (pmNode.type.name === 'table' && pmNode.childCount > MAX_TABLE_ROWS) {
-      overflow += pmNode.childCount - MAX_TABLE_ROWS;
-    } else if (pmNode.type.name === 'tableRow' && pmNode.childCount > MAX_TABLE_COLS) {
-      overflow += pmNode.childCount - MAX_TABLE_COLS;
+    if (pmNode.type.name !== 'table') return;
+    const rowCount = pmNode.childCount;
+    if (rowCount > MAX_TABLE_ROWS) overflow += rowCount - MAX_TABLE_ROWS;
+    const occupied = new Int32Array(MAX_TABLE_COLS);
+    for (let r = 0; r < rowCount; r += 1) {
+      const row = pmNode.child(r);
+      let col = 0;
+      for (let i = 0; i < row.childCount; i += 1) {
+        while (col < MAX_TABLE_COLS && occupied[col] > r) col += 1;
+        const cell = row.child(i);
+        const width = safeSpan(cell.attrs.colspan);
+        const height = safeSpan(cell.attrs.rowspan);
+        if (col + width > MAX_TABLE_COLS) {
+          overflow += col + width - MAX_TABLE_COLS;
+        } else {
+          for (let c = col; c < col + width; c += 1) {
+            if (occupied[c] > r) overflow += 1;
+          }
+          occupied.fill(Math.min(rowCount, r + height), col, col + width);
+        }
+        col += width;
+      }
     }
   });
   return overflow;
+}
+
+function invalidTableCount(doc) {
+  let invalid = 0;
+  doc.descendants((pmNode) => {
+    if (pmNode.type.name === 'table' && !fitsTable(pmNode, Infinity)) invalid += 1;
+  });
+  return invalid;
 }
 
 function coalesceRanges(ranges) {
@@ -1873,9 +1899,15 @@ export function schemaExtensions(renderMermaid) {
             },
             filterTransaction(tr, state) {
               if (!tr.docChanged || tr.getMeta(cleanupKey)) return true;
-              const afterOverflow = destructiveTableOverflow(tr.doc);
-              if (afterOverflow > 0 && afterOverflow > destructiveTableOverflow(state.doc)) {
+              const afterOverflow = tableCapacityOverflow(tr.doc);
+              if (afterOverflow > 0 && afterOverflow > tableCapacityOverflow(state.doc)) {
                 return false;
+              }
+              if (tr.getMeta('uiEvent') === 'drop') {
+                const afterInvalid = invalidTableCount(tr.doc);
+                if (afterInvalid > 0 && afterInvalid > invalidTableCount(state.doc)) {
+                  return false;
+                }
               }
               const after = docBudgetCost(tr.doc);
               if (after.cells <= MAX_TABLE_CELLS && after.nodes <= MAX_DOC_NODES && after.tags <= MAX_HTML_TAGS) {

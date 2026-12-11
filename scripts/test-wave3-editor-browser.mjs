@@ -1099,7 +1099,7 @@ async function run() {
     const beforeBlockquotes = root.querySelectorAll('blockquote').length;
     for (const html of [
       '<p>' + '{{@'.repeat(4100) + '</p>',
-      '<blockquote><table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table></blockquote>',
+      '<blockquote data-pm-slice="0 0 []"><table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table></blockquote>',
     ]) {
       const dt = new DataTransfer();
       dt.setData('text/html', html);
@@ -1165,14 +1165,66 @@ async function run() {
       root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
     };
     // With ample room in the document, a 4,100-{{@ cell must be rejected by guard
-    // counting while a normal control cell survives.
+    // counting while a normal control cell and a 64-col span table survive.
     pasteHtml('<table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table>');
     pasteHtml('<table><tbody><tr><td>GuardControlCell</td></tr></tbody></table>');
+    pasteHtml('<table><tbody><tr><td colspan="64">FullSpan64</td></tr><tr><td>MoveSrcA</td><td>MoveSrcB</td></tr></tbody></table>');
   })()`);
   await cdp.waitFor(
-    "document.querySelector('.tiptap')?.textContent.includes('GuardControlCell')",
-    'control cell pasted while ample capacity remained',
+    "document.querySelector('.tiptap')?.textContent.includes('FullSpan64')",
+    'control cell and 64-col span table pasted while ample capacity remained',
   );
+  // Moving a cell from Row 1 onto Row 0 (already spanning 64 columns) must be
+  // rejected atomically, keeping both the source cells and destination colspan="64".
+  const rejectedMove = await cdp.eval(`(async () => {
+    const root = document.querySelector('.tiptap');
+    const table = [...root.querySelectorAll('table')].find((el) => el.textContent.includes('FullSpan64'));
+    table.scrollIntoView({ block: 'center' });
+    await new Promise((r) => setTimeout(r, 50));
+    const dstCell = [...table.querySelectorAll('td')].find((el) => el.textContent.includes('FullSpan64'));
+    const srcA = [...table.querySelectorAll('td')].find((el) => el.textContent.includes('MoveSrcA'));
+    const srcB = [...table.querySelectorAll('td')].find((el) => el.textContent.includes('MoveSrcB'));
+    const beforeHtml = table.outerHTML;
+    root.focus();
+    const range = document.createRange();
+    range.setStart(srcA.querySelector('p').firstChild, 0);
+    range.setEnd(srcB.querySelector('p').firstChild, 4);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((r) => setTimeout(r, 50));
+    const srcRect = srcA.getBoundingClientRect();
+    const dstRect = dstCell.getBoundingClientRect();
+    const dt = new DataTransfer();
+    root.dispatchEvent(new DragEvent('dragstart', {
+      bubbles: true, cancelable: true, clientX: srcRect.left + 4, clientY: srcRect.top + 4, dataTransfer: dt,
+    }));
+    const dragHtml = dt.getData('text/html');
+    dstCell.dispatchEvent(new DragEvent('drop', {
+      bubbles: true, cancelable: true, clientX: dstRect.left + 4, clientY: dstRect.top + 4, dataTransfer: dt,
+    }));
+    await new Promise((r) => setTimeout(r, 50));
+    const afterTable = [...root.querySelectorAll('table')].find((el) => el.textContent.includes('FullSpan64'));
+    return {
+      beforeHtml,
+      afterHtml: afterTable?.outerHTML ?? null,
+      dstInViewport: dstRect.top >= 0 && dstRect.bottom <= window.innerHeight,
+      dragHtml,
+      dstColspan: afterTable?.querySelector('td')?.getAttribute('colspan') ?? null,
+      hasSources: Boolean(afterTable?.textContent.includes('MoveSrcA') && afterTable?.textContent.includes('MoveSrcB')),
+    };
+  })()`);
+  assert.equal(rejectedMove.dstInViewport, true,
+    `target table must be in viewport for drag/drop regression: ${JSON.stringify(rejectedMove)}`);
+  assert.ok(rejectedMove.dragHtml.includes('MoveSrcA') && rejectedMove.dragHtml.includes('<td'),
+    `dragstart must serialize table cells for move regression: ${JSON.stringify(rejectedMove)}`);
+  assert.equal(rejectedMove.dstColspan, '64',
+    `rejected move into 64-col row must preserve destination colspan="64": ${JSON.stringify(rejectedMove)}`);
+  assert.equal(rejectedMove.hasSources, true,
+    `rejected move into 64-col row must preserve source cells: ${JSON.stringify(rejectedMove)}`);
+  assert.equal(rejectedMove.afterHtml, rejectedMove.beforeHtml,
+    `rejected move must leave table outerHTML unchanged: ${JSON.stringify(rejectedMove)}`);
   const afterGuardCheck = await cdp.eval(`(() => {
     const text = document.querySelector('.tiptap')?.textContent ?? '';
     return {
