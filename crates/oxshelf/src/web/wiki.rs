@@ -1728,7 +1728,7 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
             )
                 .into_response());
         }
-        let draft = repo
+        let draft = match repo
             .save_draft(
                 actor,
                 id,
@@ -1739,7 +1739,23 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(draft) => draft,
+            Err(oxshelf_core::DomainError::ConversionLossConfirmationRequired(list)) => {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "status": "error",
+                        "code": "conversion_loss_confirmation_required",
+                        "message": list.join(" "),
+                        "warnings": list
+                    })),
+                )
+                    .into_response());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut warnings = Vec::new();
         if !link.page.draft
             && let Some(message) = active_editor_warning(req, &link.page).await?

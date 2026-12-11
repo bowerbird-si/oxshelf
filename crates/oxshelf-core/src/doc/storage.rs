@@ -323,6 +323,15 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub draft_has_block_only_scene: bool,
+    /// Whether the active private draft is an HTML-backed legacy draft whose
+    /// source should be preserved on title-only saves and publishes.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let is_html_draft: bool = state.html_source;
+    /// # }
+    /// ```
+    pub html_source: bool,
 }
 
 /// Successful private autosave.
@@ -469,12 +478,27 @@ impl PrivateDoc {
         &self.title
     }
 
+    pub(super) fn html(&self) -> &str {
+        &self.html
+    }
+
     pub(super) fn markdown(&self) -> &str {
         &self.markdown
     }
 
+    pub(super) fn is_html_backed(&self) -> bool {
+        self.json.is_none() && self.markdown.is_empty() && !self.html.is_empty()
+    }
+
     pub(super) fn has_warnings(&self) -> bool {
         self.warnings_json.is_some()
+    }
+
+    pub(super) fn warnings(&self) -> Vec<String> {
+        decode_warnings(self.warnings_json.as_deref())
+            .into_iter()
+            .map(|w| w.message().to_owned())
+            .collect()
     }
 
     pub(super) fn has_block_only_scene(&self) -> bool {
@@ -634,14 +658,14 @@ impl Repository {
         Ok((actor, page))
     }
 
-    pub(super) async fn checked_markdown_editor_on(
+    pub(super) async fn checked_doc_editor_on(
         &self,
         db: &mut DbConn,
         actor: &UserContext,
         id: u64,
         revision: Option<u32>,
         generation: u64,
-    ) -> DomainResult<(UserContext, Page)> {
+    ) -> DomainResult<(UserContext, Page, Option<PrivateDoc>)> {
         let (actor, page) = self.block_editor_on(db, actor, id).await?;
         let private = self.private_doc_on(db, &actor, &page).await?;
         let latest_version = if private.is_some() && !page.draft {
@@ -670,6 +694,20 @@ impl Repository {
             generation,
             effective_generation(&page, private.as_ref(), high_water, actor_high_water),
         )?;
+        Ok((actor, page, private))
+    }
+
+    pub(super) async fn checked_markdown_editor_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        id: u64,
+        revision: Option<u32>,
+        generation: u64,
+    ) -> DomainResult<(UserContext, Page)> {
+        let (actor, page, _) = self
+            .checked_doc_editor_on(db, actor, id, revision, generation)
+            .await?;
         if page.editor != "markdown" {
             return Err(DomainError::Invalid("source mode requires a Markdown page"));
         }
@@ -826,7 +864,7 @@ impl Repository {
         page: &Page,
         (user_id, revision): (u32, u32),
         base: (Option<u32>, bool),
-        new_markdown: &str,
+        (new_markdown, replaced_html_draft): (&str, Option<&str>),
         preflight_base: Option<&(String, String, Option<String>)>,
     ) -> DomainResult<(u64, bool)> {
         let (base_revision, known_stale) = base;
@@ -864,6 +902,9 @@ impl Repository {
                 _ => legacy_projection(&page.html, &page.markdown).warnings,
             };
             warnings.extend(cached);
+        }
+        if let Some(html) = replaced_html_draft {
+            warnings.extend(legacy_projection(html, "").warnings);
         }
         if existing_had_scene
             || (canonical.as_ref().is_some_and(Doc::has_block_only_scene) && new_markdown != page.markdown)
@@ -1129,10 +1170,12 @@ impl Repository {
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene,
                     draft_has_block_only_scene: false,
+                    html_source: false,
                 })
             }
             Some(draft) => {
                 let preserves_canonical = preserves_canonical_doc(&draft, &page, canonical_blocks);
+                let html_backed_draft = !preserves_canonical && draft.is_html_backed();
                 let mut active = if preserves_canonical {
                     lossless_projection(base.doc)
                 } else {
@@ -1146,14 +1189,20 @@ impl Repository {
                 {
                     draft_warnings.push(ConversionWarning::from_message(SCENE_LOSS_WARNING.into()));
                 }
-                let draft_has_conversion_loss =
-                    !draft_warnings.is_empty() || (draft.json.is_some() && !base.lossless);
+                let draft_has_conversion_loss = !draft_warnings.is_empty()
+                    || (draft.json.is_some() && !base.lossless)
+                    || (html_backed_draft && !active.lossless);
                 let draft_has_block_only_scene = draft.json.is_some() && active.doc.has_block_only_scene();
                 active.warnings.extend(draft_warnings);
                 active.warnings.append(&mut base.warnings);
                 active.warnings.sort_unstable();
                 active.warnings.dedup();
                 active.lossless = active.warnings.is_empty();
+                let raw_markdown = if html_backed_draft {
+                    crate::doc::render_markdown(&active.doc)?
+                } else {
+                    draft.markdown
+                };
                 Ok(PageDocEditorState {
                     title: draft.title,
                     doc: active.doc,
@@ -1164,12 +1213,13 @@ impl Repository {
                     has_draft: true,
                     stale_draft: None,
                     editor: page.editor,
-                    raw_markdown: draft.markdown,
-                    block_source: draft.json.is_some(),
+                    raw_markdown,
+                    block_source: draft.json.is_some() || html_backed_draft,
                     draft_has_conversion_loss,
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene || draft_has_block_only_scene,
                     draft_has_block_only_scene,
+                    html_source: html_backed_draft,
                 })
             }
             None => Ok(PageDocEditorState {
@@ -1188,6 +1238,7 @@ impl Repository {
                 published_markdown,
                 markdown_has_scene_loss: published_has_scene,
                 draft_has_block_only_scene: false,
+                html_source: false,
             }),
         }
     }

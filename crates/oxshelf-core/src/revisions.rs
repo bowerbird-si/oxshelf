@@ -515,9 +515,167 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<SavedDraft> {
-        self.save_draft_with_generation(actor, page_id, input, None, true)
+        self.save_draft_with_generation(actor, page_id, input, None, false)
             .await
             .map(|(saved, _)| saved)
+    }
+
+    /// Saves a title-only edit on an existing HTML-backed private draft while
+    /// preserving its private HTML verbatim.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.save_doc_draft_title(actor, 7, "Renamed", 1, 2).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn save_doc_draft_title(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        name: &str,
+        expected_revision_count: u32,
+        generation: u64,
+    ) -> DomainResult<u64> {
+        validate_name(name)?;
+        let title = name.trim();
+        let mut tx = self.begin_domain().await?;
+        let (actor, mut page, private) = self
+            .checked_doc_editor_on(&mut tx, actor, page_id, Some(expected_revision_count), generation)
+            .await?;
+        let draft = private
+            .as_ref()
+            .filter(|draft| draft.is_html_backed())
+            .ok_or(DomainError::Invalid("an HTML-backed private draft is required"))?;
+        if page.draft {
+            let parent = self
+                .lock_parent(
+                    &mut tx,
+                    page.entity.book_id.ok_or(DomainError::NotFound)?,
+                    page.entity.chapter_id.filter(|id| *id != 0),
+                )
+                .await?;
+            PermissionApplicator::new(self, &actor)
+                .require(&mut tx, &parent, Permission::PageCreate)
+                .await?;
+            page.entity.name = title.into();
+            self.write_page(&mut tx, &actor, &page).await?;
+        }
+        let revs = self.table("page_revisions");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+        )))
+        .bind(title)
+        .bind(draft.revision_id())
+        .execute(&mut *tx)
+        .await?;
+        let saved_generation = self
+            .record_draft_metadata_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                draft,
+                draft.base_revision().or(Some(page.revision_count)),
+                draft.is_known_stale(),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(saved_generation)
+    }
+
+    /// Publishes an existing HTML-backed private draft verbatim with atomic
+    /// revision and draft-generation preconditions.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.publish_html_doc_draft(actor, 7, Some("Renamed"), 1, 2).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn publish_html_doc_draft(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        name: Option<&str>,
+        expected_revision_count: u32,
+        generation: u64,
+    ) -> DomainResult<Page> {
+        let mut tx = self.begin_domain().await?;
+        let (actor, page, private) = self
+            .checked_doc_editor_on(&mut tx, actor, page_id, Some(expected_revision_count), generation)
+            .await?;
+        let draft = private
+            .as_ref()
+            .filter(|draft| draft.is_html_backed())
+            .ok_or(DomainError::Invalid("an HTML-backed private draft is required"))?;
+        let previous = page.entity.clone();
+        let publish_input = PageInput {
+            name: name.or(Some(draft.title())),
+            html: Some(draft.html()),
+            markdown: Some(""),
+            expected_revision_count: Some(expected_revision_count),
+            ..Default::default()
+        };
+        if page.draft {
+            let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
+            let chapter = page.entity.chapter_id.filter(|id| *id != 0);
+            let parent = self.lock_parent(&mut tx, book, chapter).await?;
+            PermissionApplicator::new(self, &actor)
+                .require(&mut tx, &parent, Permission::PageCreate)
+                .await?;
+            if let Some(parent_id) = self.page_parent_on(&mut tx, page_id).await? {
+                self.validate_sub_page_parent_on(&mut tx, &actor, book, chapter, parent_id)
+                    .await?;
+            }
+            let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+            let actor_high_water = self
+                .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                .await?;
+            self.advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                high_water.max(actor_high_water),
+            )
+            .await?;
+            let (page, activity) = self
+                .publish_on(&mut tx, &actor, page, &publish_input, None)
+                .await?;
+            self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
+                .await?;
+            crate::sorting::BookSorter::new(self)
+                .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
+                .await?;
+            let page = self.page_on(&mut tx, page_id).await?;
+            self.commit_with_activities(tx, [&activity]).await?;
+            return Ok(page);
+        }
+        let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+        let actor_high_water = self
+            .actor_draft_generation_on(&mut tx, page_id, actor.id())
+            .await?;
+        self.advance_draft_generation(
+            &mut tx,
+            page_id,
+            actor.id(),
+            high_water,
+            actor_high_water,
+            draft.generation().max(actor_high_water),
+        )
+        .await?;
+        let (page, activity) = self
+            .update_version(&mut tx, &actor, page, &publish_input, false, None)
+            .await?;
+        self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+            .await?;
+        crate::sorting::BookSorter::new(self)
+            .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
+            .await?;
+        let page = self.page_on(&mut tx, page_id).await?;
+        self.commit_with_activities(tx, [&activity]).await?;
+        Ok(page)
     }
 
     /// Saves a Markdown autosave only if both editor preconditions still hold.
@@ -599,36 +757,37 @@ impl Repository {
         let published_snapshot = page.clone();
         self.apply_page_input(actor, &mut page, input)?;
         let saved = if page.draft {
-            let existing = if generation.is_some() {
-                self.private_doc_on(&mut tx, actor, &published_snapshot).await?
-            } else {
-                None
-            };
-            let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
-                draft.has_block_only_scene() && input.markdown == Some(draft.markdown())
-            });
-            if generation.is_some()
-                && !confirm_conversion_loss
+            let existing = self.private_doc_on(&mut tx, actor, &published_snapshot).await?;
+            let body_supplied = input.html.is_some() || input.markdown.is_some();
+            let preserves_scene_draft = existing
+                .as_ref()
+                .is_some_and(|draft| draft_preserves_scene(draft, input));
+            if !confirm_conversion_loss
                 && !preserves_scene_draft
-                && (input.html.is_some() || input.markdown.is_some())
-                && existing
-                    .as_ref()
-                    .is_some_and(|draft| draft.has_block_only_scene())
+                && body_supplied
+                && let Some(draft) = existing.as_ref().filter(|draft| draft.has_block_only_scene())
             {
-                return Err(DomainError::ConversionLossConfirmationRequired(vec![
-                    block_doc::SCENE_LOSS_WARNING.into(),
-                ]));
+                return Err(DomainError::ConversionLossConfirmationRequired(
+                    scene_loss_warnings(draft),
+                ));
             }
             if let Some(draft) = existing.as_ref().filter(|_| preserves_scene_draft) {
-                page.html = published_snapshot.html.clone();
-                page.text = published_snapshot.text.clone();
-                page.markdown = published_snapshot.markdown.clone();
-                self.write_page(&mut tx, actor, &page).await?;
+                let title = if input.name.is_some() {
+                    page.entity.name.as_str()
+                } else {
+                    draft.title()
+                };
+                if input.name.is_some() {
+                    page.html = published_snapshot.html.clone();
+                    page.text = published_snapshot.text.clone();
+                    page.markdown = published_snapshot.markdown.clone();
+                    self.write_page(&mut tx, actor, &page).await?;
+                }
                 let revs = self.table("page_revisions");
                 crate::db::query(AssertSqlSafe(format!(
                     "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                 )))
-                .bind(&page.entity.name)
+                .bind(title)
                 .bind(draft.revision_id())
                 .execute(&mut *tx)
                 .await?;
@@ -643,30 +802,37 @@ impl Repository {
                 .await?;
             } else {
                 self.write_page(&mut tx, actor, &page).await?;
-                if input.html.is_some() || input.markdown.is_some() {
+                if body_supplied {
                     block_doc::invalidate_page_doc(&mut tx, &self.prefix, page_id).await?;
                     if let Some(draft) = existing
                         .as_ref()
-                        .filter(|d| d.has_block_only_scene() || d.has_warnings())
+                        .filter(|d| d.has_block_only_scene() || d.has_warnings() || d.is_html_backed())
                     {
+                        let title = if input.name.is_some() {
+                            page.entity.name.as_str()
+                        } else {
+                            draft.title()
+                        };
                         let revs = self.table("page_revisions");
                         crate::db::query(AssertSqlSafe(format!(
                             "UPDATE {revs} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                         )))
-                        .bind(&page.entity.name)
+                        .bind(title)
                         .bind(&page.html)
                         .bind(&page.text)
                         .bind(&page.markdown)
                         .bind(draft.revision_id())
                         .execute(&mut *tx)
                         .await?;
+                        let replaced_html =
+                            (draft.is_html_backed() && !page.markdown.is_empty()).then(|| draft.html());
                         let _ = self
                             .record_legacy_draft_generation(
                                 &mut tx,
                                 &published_snapshot,
                                 (actor.id(), draft.revision_id()),
                                 (draft.base_revision(), draft.is_known_stale()),
-                                &page.markdown,
+                                (&page.markdown, replaced_html),
                                 preflight_base.as_ref(),
                             )
                             .await?;
@@ -756,21 +922,17 @@ impl Repository {
                 None => (Some(page.revision_count), false),
             };
             let body_supplied = input.html.is_some() || input.markdown.is_some();
-            let preserves_scene_draft = generation.is_some()
-                && existing.as_ref().is_some_and(|draft| {
-                    draft.has_block_only_scene() && input.markdown == Some(draft.markdown())
-                });
-            if generation.is_some()
-                && !confirm_conversion_loss
+            let preserves_scene_draft = existing
+                .as_ref()
+                .is_some_and(|draft| draft_preserves_scene(draft, input));
+            if !confirm_conversion_loss
                 && body_supplied
                 && !preserves_scene_draft
-                && existing
-                    .as_ref()
-                    .is_some_and(|draft| draft.has_block_only_scene())
+                && let Some(draft) = existing.as_ref().filter(|draft| draft.has_block_only_scene())
             {
-                return Err(DomainError::ConversionLossConfirmationRequired(vec![
-                    block_doc::SCENE_LOSS_WARNING.into(),
-                ]));
+                return Err(DomainError::ConversionLossConfirmationRequired(
+                    scene_loss_warnings(draft),
+                ));
             }
             let id = if let (Some(id), Some(draft)) = (id, existing.as_ref())
                 && (!body_supplied || preserves_scene_draft)
@@ -821,13 +983,17 @@ impl Repository {
                     self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
                         .await?
                 };
+                let replaced_html = existing
+                    .as_ref()
+                    .filter(|draft| draft.is_html_backed() && !page.markdown.is_empty())
+                    .map(|draft| draft.html());
                 let _ = self
                     .record_legacy_draft_generation(
                         &mut tx,
                         &published_snapshot,
                         (actor.id(), id),
                         (base_revision, known_stale),
-                        &page.markdown,
+                        (&page.markdown, replaced_html),
                         preflight_base.as_ref(),
                     )
                     .await?;
@@ -1851,6 +2017,31 @@ pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -
     } else {
         Ok(html)
     }
+}
+
+fn draft_preserves_scene(draft: &block_doc::PrivateDoc, input: &PageInput<'_>) -> bool {
+    if !draft.has_block_only_scene() {
+        return false;
+    }
+    let matches_markdown = input.markdown == Some(draft.markdown())
+        && input
+            .html
+            .is_none_or(|html| html.is_empty() || html == draft.html());
+    let matches_html = input.html == Some(draft.html())
+        && input
+            .markdown
+            .is_none_or(|md| md.is_empty() || md == draft.markdown());
+    matches_markdown || matches_html
+}
+
+fn scene_loss_warnings(draft: &block_doc::PrivateDoc) -> Vec<String> {
+    let mut warnings = draft.warnings();
+    if !warnings.iter().any(|w| w == block_doc::SCENE_LOSS_WARNING) {
+        warnings.push(block_doc::SCENE_LOSS_WARNING.into());
+    }
+    warnings.sort_unstable();
+    warnings.dedup();
+    warnings
 }
 
 /// Returns a bounded, inert preview when visual diffing or filtering fails.

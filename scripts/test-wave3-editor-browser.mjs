@@ -327,11 +327,20 @@ async function run() {
   await cdp.waitFor(visible('#prose'), 'Markdown publish after confirmation');
   assert.equal(await cdp.eval("document.querySelector('#prose strong')?.textContent"), 'body');
 
-  // Warning-free Setext Markdown draft must survive a title-only edit AND
+  // Title-only Markdown edit must preserve exact CRLF line endings; and a
+  // warning-free Setext Markdown draft must survive a title-only edit AND
   // direct Publish in Blocks mode without being rewritten to ATX headings.
   await navigate(fixture.setext, "document.querySelector('#prose') !== null");
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'Setext CodeMirror mode');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Setext CRLF Renamed';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(status('Draft saved'), 'CRLF title-only Markdown autosave');
+  const crlfRes = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.setext_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  assert.ok(crlfRes.raw_markdown.includes('\r\n'), 'title-only Markdown autosave preserved CRLF line endings');
   await cdp.eval(`${markdownContent}.focus()`);
   await keys('a', 'KeyA', 2);
   await cdp.send('Input.insertText', { text: 'Setext Draft\n============\n\nDraft body' });

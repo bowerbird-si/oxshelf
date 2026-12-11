@@ -52,6 +52,7 @@ export async function mountEditor(options) {
   let version = 0;
   let saved = 0;
   let blockBodyDirty = false;
+  let markdownBodyDirty = false;
   let busy = false;
   let failed = false;
   let conflict;
@@ -159,6 +160,20 @@ export async function mountEditor(options) {
     }
   }
 
+  function preserveHtmlDraft() {
+    // An HTML-backed private draft (for example from a legacy HTML autosave)
+    // must keep its private HTML intact through title-only saves and publishes.
+    return Boolean(state.html_draft)
+      && ((mode === 'blocks' && !blockBodyDirty) || (mode === 'markdown' && !markdownBodyDirty));
+  }
+
+  function currentMarkdown() {
+    // Preserve exact line endings (such as CRLF) until the Markdown body is edited.
+    return !markdownBodyDirty && state.raw_markdown != null
+      ? state.raw_markdown
+      : source.state.doc.toString();
+  }
+
   function preserveSourceMarkdown() {
     // On a Markdown-sourced page, a title-only edit in Blocks mode must not
     // overwrite the private draft's Markdown (including warning-free Setext
@@ -166,6 +181,7 @@ export async function mountEditor(options) {
     return mode === 'blocks'
       && state.editor === 'markdown'
       && state.draft_mode === 'markdown'
+      && !state.html_draft
       && !state.draft_has_conversion_loss
       && !blockBodyDirty
       && state.raw_markdown != null;
@@ -176,11 +192,13 @@ export async function mountEditor(options) {
       name: title.value,
       expected_revision_count: state.revision_count,
       expected_draft_generation: state.draft_generation,
-      ...(preserveSourceMarkdown()
-        ? { markdown: state.raw_markdown }
-        : mode === 'blocks'
-          ? { doc: toWire(blocks.getJSON()) }
-          : { markdown: source.state.doc.toString() }),
+      ...(preserveHtmlDraft()
+        ? {}
+        : preserveSourceMarkdown()
+          ? { markdown: state.raw_markdown }
+          : mode === 'blocks'
+            ? { doc: toWire(blocks.getJSON()) }
+            : { markdown: currentMarkdown() }),
     };
   }
 
@@ -189,11 +207,13 @@ export async function mountEditor(options) {
       name: title.value,
       expected_revision_count: state.revision_count,
       expected_draft_generation: state.draft_generation,
-      ...(preserveSourceMarkdown() && state.lossless
-        ? { markdown: state.raw_markdown }
-        : mode === 'blocks'
-          ? { doc: toWire(blocks.getJSON()) }
-          : { markdown: source.state.doc.toString() }),
+      ...(preserveHtmlDraft()
+        ? {}
+        : preserveSourceMarkdown() && state.lossless
+          ? { markdown: state.raw_markdown }
+          : mode === 'blocks'
+            ? { doc: toWire(blocks.getJSON()) }
+            : { markdown: currentMarkdown() }),
     };
   }
 
@@ -230,6 +250,9 @@ export async function mountEditor(options) {
         if (typeof result.draft_has_block_only_scene === 'boolean') {
           state.draft_has_block_only_scene = result.draft_has_block_only_scene;
         }
+        if (typeof result.html_draft === 'boolean') {
+          state.html_draft = result.html_draft;
+        }
         saved = sending;
         setStatus(saved === version ? 'Draft saved' : 'Unsaved');
         redrawAlerts();
@@ -237,9 +260,6 @@ export async function mountEditor(options) {
         if (signal.aborted) return;
         if (error.data?.code === 'conversion_loss_confirmation_required') {
           failed = true;
-          if (Array.isArray(error.data.warnings)) {
-            state.conversion_warnings = error.data.warnings;
-          }
           setStatus('Confirmation required');
           confirmDraftLoss(error.data.warnings ?? state.conversion_warnings);
         } else {
@@ -357,12 +377,18 @@ export async function mountEditor(options) {
 
   async function submit(confirm = false) {
     if (busy || conflict || signal.aborted) return;
-    const markdownDiscardsScene = mode === 'markdown'
+    const htmlPreserved = preserveHtmlDraft();
+    const markdownDiscardsScene = !htmlPreserved
+      && mode === 'markdown'
       && state.markdown_has_scene_loss
-      && (state.draft_has_block_only_scene || source.state.doc.toString() !== (state.published_markdown ?? ''));
-    if (((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss || markdownDiscardsScene) && !confirm) {
+      && (state.draft_has_block_only_scene || currentMarkdown() !== (state.published_markdown ?? ''));
+    const htmlDiscardsScene = htmlPreserved && Boolean(state.markdown_has_scene_loss);
+    if (((!htmlPreserved && ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss))
+      || htmlDiscardsScene
+      || markdownDiscardsScene) && !confirm) {
       const list = [...(state.conversion_warnings ?? [])];
-      if (markdownDiscardsScene && !list.includes('Publishing Markdown source will discard embedded drawing scene data.')) {
+      if ((markdownDiscardsScene || htmlDiscardsScene)
+        && !list.includes('Publishing Markdown source will discard embedded drawing scene data.')) {
         list.push('Publishing Markdown source will discard embedded drawing scene data.');
       }
       if (list.length > 0) {
@@ -594,6 +620,7 @@ export async function mountEditor(options) {
   function renderEditor() {
     dismiss();
     blockBodyDirty = false;
+    markdownBodyDirty = false;
     format.hidden = true;
     blocks?.destroy();
     source?.destroy();
@@ -628,7 +655,12 @@ export async function mountEditor(options) {
             EditorView.contentAttributes.of({ 'aria-label': 'Markdown source' }),
             markdown(), history(), drawSelection(), EditorView.lineWrapping,
             keymap.of([...defaultKeymap, ...historyKeymap]),
-            EditorView.updateListener.of((update) => { if (update.docChanged) changed(); }),
+            EditorView.updateListener.of((update) => {
+              if (update.docChanged) {
+                markdownBodyDirty = true;
+                changed();
+              }
+            }),
           ],
         }),
       });

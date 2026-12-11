@@ -971,6 +971,85 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         "draft-1"
     );
 
+    // Legacy PUT /ajax/page/{id}/save-draft must also refuse to overwrite a
+    // private-only drawing.scene without confirmation.
+    let legacy_res = wiki
+        .client
+        .put(format!(
+            "{}/ajax/page/{}/save-draft",
+            wiki.base, draft_scene_page.entity.key.id
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("markdown", "Legacy autosave overwrite")])
+        .send()
+        .await?;
+    assert_eq!(legacy_res.status(), StatusCode::CONFLICT);
+    let legacy_body: Value = legacy_res.json().await?;
+    assert_eq!(legacy_body["code"], "conversion_loss_confirmation_required");
+    let ds_after_legacy = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
+    assert_eq!(ds_after_legacy["draft_has_block_only_scene"], true);
+    assert_eq!(
+        ds_after_legacy["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "draft-1"
+    );
+
+    // Lossy page + private-only drawing scene: autosave 409 carries both the
+    // legacy formatting warnings and the drawing-scene warning.
+    let lossy_scene = wiki
+        .page(
+            "Lossy Draft Scene",
+            "markdown",
+            "",
+            Some("# Heading\n\n<sub>Keep subscript</sub>"),
+        )
+        .await?;
+    let ls_doc = format!("/ajax/pages/{}/doc", lossy_scene.entity.key.id);
+    let ls_draft = format!("/ajax/pages/{}/doc-draft", lossy_scene.entity.key.id);
+    let ls_open = wiki.editor(Method::GET, &ls_doc, None, StatusCode::OK).await?;
+    let ls_saved = wiki
+        .editor(
+            Method::POST,
+            &ls_draft,
+            Some(edit(
+                &ls_open,
+                json!({
+                    "type": "doc",
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Lossy scene"}]},
+                        {"type": "drawing", "attrs": {"kind": "excalidraw", "alt": "Lossy", "scene": {"elements": [{"id": "ls-1"}]}}}
+                    ]
+                }),
+            )),
+            StatusCode::OK,
+        )
+        .await?;
+    let ls_blocked = wiki
+        .editor(
+            Method::POST,
+            &ls_draft,
+            Some(json!({
+                "expected_revision_count": ls_saved["revision_count"],
+                "expected_draft_generation": ls_saved["draft_generation"],
+                "markdown": "# Overwrite lossy scene draft",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    let ls_warnings = ls_blocked["warnings"].as_array().expect("lossy scene warnings");
+    assert!(
+        ls_warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("drawing scene"))),
+        "missing scene warning: {ls_warnings:?}"
+    );
+    assert!(
+        ls_warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| !s.contains("drawing scene"))),
+        "missing legacy formatting warning alongside scene warning: {ls_warnings:?}"
+    );
+
     // After explicit confirmation, the body-changing Markdown autosave succeeds
     // and returns refreshed conversion_warnings + lossless=false for the UI dialog.
     let ds_md_body = wiki
@@ -1047,37 +1126,46 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .editor(
             Method::POST,
             &up_draft,
-            Some(edit(&up_open, up_block_doc)),
+            Some(json!({
+                "name": "Private Draft Title",
+                "expected_revision_count": up_open["revision_count"],
+                "expected_draft_generation": up_open["draft_generation"],
+                "doc": up_block_doc,
+            })),
             StatusCode::OK,
         )
         .await?;
     assert_eq!(up_saved["draft_has_block_only_scene"], true);
     let up_reopen = wiki.editor(Method::GET, &up_doc, None, StatusCode::OK).await?;
+    assert_eq!(up_reopen["name"], "Private Draft Title");
     let up_derived_md = up_reopen["raw_markdown"]
         .as_str()
         .expect("unpublished derived markdown")
         .to_owned();
-    let up_title_save = wiki
+    // Omitting `name` on an unchanged-scene Markdown autosave must keep the
+    // private draft's title instead of reverting to the page row's name.
+    let up_omit_name = wiki
         .editor(
             Method::POST,
             &up_draft,
             Some(json!({
                 "expected_revision_count": up_reopen["revision_count"],
                 "expected_draft_generation": up_reopen["draft_generation"],
-                "name": "Unpublished MD Renamed",
                 "markdown": up_derived_md,
             })),
             StatusCode::OK,
         )
         .await?;
-    assert_eq!(up_title_save["draft_has_block_only_scene"], true);
+    assert_eq!(up_omit_name["draft_has_block_only_scene"], true);
+    let up_after_omit = wiki.editor(Method::GET, &up_doc, None, StatusCode::OK).await?;
+    assert_eq!(up_after_omit["name"], "Private Draft Title");
     let up_body_blocked = wiki
         .editor(
             Method::POST,
             &up_draft,
             Some(json!({
-                "expected_revision_count": up_reopen["revision_count"],
-                "expected_draft_generation": up_title_save["draft_generation"],
+                "expected_revision_count": up_after_omit["revision_count"],
+                "expected_draft_generation": up_after_omit["draft_generation"],
                 "markdown": "# Changed Unpublished Body",
             })),
             StatusCode::CONFLICT,
@@ -1096,7 +1184,6 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             Some(json!({
                 "expected_revision_count": up_still_has_scene["revision_count"],
                 "expected_draft_generation": up_still_has_scene["draft_generation"],
-                "name": "Unpublished MD Final",
                 "markdown": "# Published Markdown Draft",
             })),
             StatusCode::CONFLICT,
@@ -1111,6 +1198,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             .as_array()
             .is_some_and(|list| !list.is_empty())
     );
+    // Publishing with `name` omitted uses the preserved private draft title.
     let up_published = wiki
         .editor(
             Method::POST,
@@ -1118,7 +1206,6 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             Some(json!({
                 "expected_revision_count": up_still_has_scene["revision_count"],
                 "expected_draft_generation": up_still_has_scene["draft_generation"],
-                "name": "Unpublished MD Final",
                 "markdown": "# Published Markdown Draft",
                 "confirm_conversion_loss": true,
             })),
@@ -1127,13 +1214,14 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .await?;
     assert_eq!(up_published["draft"], false);
     assert_eq!(up_published["revision_count"], 1);
-    assert_eq!(up_published["name"], "Unpublished MD Final");
+    assert_eq!(up_published["name"], "Private Draft Title");
 
-    // Finding 3 regression: on a canonical Markdown page with empty Markdown
-    // projection, a legacy HTML autosave with changed HTML must not be hidden
-    // behind the canonical empty block doc on reopen.
+    // Finding 1 & 3 regression: on a canonical Markdown page with empty Markdown
+    // projection, a legacy HTML autosave with changed HTML opens in Blocks mode
+    // as an HTML-backed draft and survives title-only autosave and publish verbatim.
     let empty_canonical = wiki.page("Empty Canonical", "markdown", "", Some("")).await?;
     let ec_doc = format!("/ajax/pages/{}/doc", empty_canonical.entity.key.id);
+    let ec_draft = format!("/ajax/pages/{}/doc-draft", empty_canonical.entity.key.id);
     let ec_publish = format!("/ajax/pages/{}/doc-publish", empty_canonical.entity.key.id);
     let ec_open = wiki.editor(Method::GET, &ec_doc, None, StatusCode::OK).await?;
     wiki.editor(
@@ -1151,7 +1239,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             &wiki.admin,
             empty_canonical.entity.key.id,
             &oxshelf_core::revisions::PageInput {
-                html: Some("<p>Legacy HTML Draft Body</p>"),
+                html: Some("<p><sub>Legacy HTML Draft Body</sub></p>"),
                 markdown: Some(""),
                 ..Default::default()
             },
@@ -1161,6 +1249,46 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(
         ec_reopen["doc"]["content"][0]["content"][0]["text"], "Legacy HTML Draft Body",
         "reopen must expose the edited legacy HTML draft instead of substituting the empty canonical doc"
+    );
+    assert_eq!(ec_reopen["draft_mode"], "blocks");
+    assert_eq!(ec_reopen["html_draft"], true);
+    assert!(
+        ec_reopen["raw_markdown"]
+            .as_str()
+            .is_some_and(|md| md.contains("Legacy HTML Draft Body")),
+        "HTML-backed draft must not expose an empty raw_markdown"
+    );
+    let ec_title_save = wiki
+        .editor(
+            Method::POST,
+            &ec_draft,
+            Some(json!({
+                "expected_revision_count": ec_reopen["revision_count"],
+                "expected_draft_generation": ec_reopen["draft_generation"],
+                "name": "Renamed HTML Draft",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ec_title_save["html_draft"], true);
+    let ec_title_pub = wiki
+        .editor(
+            Method::POST,
+            &ec_publish,
+            Some(json!({
+                "expected_revision_count": ec_title_save["revision_count"],
+                "expected_draft_generation": ec_title_save["draft_generation"],
+                "name": "Published HTML Draft",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ec_title_pub["name"], "Published HTML Draft");
+    assert!(
+        ec_title_pub["html"]
+            .as_str()
+            .is_some_and(|html| html.contains("<sub>Legacy HTML Draft Body</sub>")),
+        "title-only publish of HTML-backed draft must preserve raw HTML verbatim"
     );
     Ok(())
 }
@@ -1217,7 +1345,7 @@ async fn chromium(strict: bool) -> Result {
             "Setext Page",
             "markdown",
             "",
-            Some("Setext Heading\n==============\n\nPlain body"),
+            Some("Setext Heading\r\n==============\r\n\r\nPlain body"),
         )
         .await?;
     let diagram = wiki
@@ -1250,7 +1378,7 @@ async fn chromium(strict: bool) -> Result {
         "base":wiki.base, "cookie":wiki.cookie, "session":SESSION, "reader":READER,
         "normal":wiki.path(&normal), "id":normal.entity.key.id,
         "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
-        "setext":wiki.path(&setext),
+        "setext":wiki.path(&setext), "setext_id":setext.entity.key.id,
         "diagram":wiki.path(&diagram), "authorization":wiki.token().await?,
         "strict":strict,
     });

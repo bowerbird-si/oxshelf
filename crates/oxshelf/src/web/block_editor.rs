@@ -90,6 +90,7 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
         "draft_has_conversion_loss": page.draft_has_conversion_loss,
         "markdown_has_scene_loss": page.markdown_has_scene_loss,
         "draft_has_block_only_scene": page.draft_has_block_only_scene,
+        "html_draft": page.html_source,
         "page_url": req.app.location(&path),
         "edit_url": req.app.location(&edit_path),
         "updated_relative": updated(req, &link.page.entity)
@@ -140,10 +141,92 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
     let edit: Edit = body(req)?;
     let revision = edit.expected_revision_count;
     let generation = edit.expected_draft_generation;
-    if edit.doc.is_some() == edit.markdown.is_some() {
-        return Err(Failure::Invalid("Supply exactly one of doc or markdown"));
+    if edit.doc.is_some() && edit.markdown.is_some() {
+        return Err(Failure::Invalid("Supply at most one of doc or markdown"));
     }
-    let published = if let Some(doc) = edit.doc {
+    let published = if edit.doc.is_none() && edit.markdown.is_none() {
+        if !current.html_source {
+            return Err(Failure::Invalid("Supply exactly one of doc or markdown"));
+        }
+        if publish {
+            if let Some(stale) = &current.stale_draft {
+                return conflict(
+                    req,
+                    id,
+                    DomainError::StaleDraftConflict {
+                        base_revision: stale.base_revision_count,
+                        current_revision: current.revision_count,
+                        draft_generation: current.draft_generation,
+                    },
+                )
+                .await;
+            }
+            if current.revision_count != revision {
+                return conflict(
+                    req,
+                    id,
+                    DomainError::RevisionConflict {
+                        expected: revision,
+                        actual: current.revision_count,
+                        updated_at: None,
+                    },
+                )
+                .await;
+            }
+            if current.draft_generation != generation {
+                return conflict(
+                    req,
+                    id,
+                    DomainError::DraftGenerationConflict {
+                        expected: generation,
+                        actual: current.draft_generation,
+                    },
+                )
+                .await;
+            }
+            if !edit.confirm_conversion_loss && current.markdown_has_scene_loss {
+                let mut list: Vec<String> = warnings(&current).into_iter().map(str::to_owned).collect();
+                let scene_warning = "Publishing Markdown source will discard embedded drawing scene data.";
+                if !list.iter().any(|w| w == scene_warning) {
+                    list.push(scene_warning.into());
+                }
+                return Ok(response(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "code": "conversion_loss_confirmation_required",
+                        "warnings": list
+                    }),
+                ));
+            }
+            repo.publish_html_doc_draft(actor, id, edit.name.as_deref(), revision, generation)
+                .await
+        } else {
+            let name = edit
+                .name
+                .as_deref()
+                .ok_or(Failure::Invalid("Supply doc, markdown, or name"))?;
+            return match repo
+                .save_doc_draft_title(actor, id, name, revision, generation)
+                .await
+            {
+                Ok(saved_generation) => {
+                    let saved = repo.load_page_doc_for_edit(actor, id).await?;
+                    Ok(Json(json!({
+                        "revision_count": revision,
+                        "draft_generation": saved_generation,
+                        "conversion_warnings": warnings(&saved),
+                        "lossless": saved.lossless,
+                        "draft_has_conversion_loss": saved.draft_has_conversion_loss,
+                        "markdown_has_scene_loss": saved.markdown_has_scene_loss,
+                        "draft_has_block_only_scene": saved.draft_has_block_only_scene,
+                        "html_draft": saved.html_source
+                    }))
+                    .into_response())
+                }
+                Err(error) => conflict(req, id, error).await,
+            };
+        }
+    } else if let Some(doc) = edit.doc {
         if let Err(error) = oxshelf_core::doc::validate(&doc) {
             return Ok(response(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -217,7 +300,8 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                         "lossless": state.lossless,
                         "draft_has_conversion_loss": state.draft_has_conversion_loss,
                         "markdown_has_scene_loss": state.markdown_has_scene_loss,
-                        "draft_has_block_only_scene": state.draft_has_block_only_scene
+                        "draft_has_block_only_scene": state.draft_has_block_only_scene,
+                        "html_draft": state.html_source
                     }))
                     .into_response())
                 }
@@ -299,7 +383,8 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                         "lossless": saved.lossless,
                         "draft_has_conversion_loss": saved.draft_has_conversion_loss,
                         "markdown_has_scene_loss": saved.markdown_has_scene_loss,
-                        "draft_has_block_only_scene": saved.draft_has_block_only_scene
+                        "draft_has_block_only_scene": saved.draft_has_block_only_scene,
+                        "html_draft": saved.html_source
                     }))
                     .into_response())
                 }
