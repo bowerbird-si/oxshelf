@@ -402,7 +402,7 @@ async function run() {
     'references rail link starts hidden when backlink count is zero',
   );
   assert.equal(
-    await cdp.eval("document.querySelector('#toc-tabs-tab-2')?.textContent"),
+    await cdp.eval("document.querySelector('dialog#toc-panel [data-ox-toc-tab=\"2\"]')?.textContent"),
     'Backlinks · 0',
     'mobile backlinks tab starts at zero',
   );
@@ -447,13 +447,13 @@ async function run() {
     await cdp.eval(`(() => {
       const rail = document.querySelector('[data-ox-rail-backlinks]');
       const railRef = rail?.querySelector('.ox-raillink');
-      const mobilePanel = document.querySelector('#toc-tabs-panel-2');
+      const mobilePanel = document.querySelector('dialog#toc-panel [data-ox-toc-panel="2"]');
       return rail?.querySelector('.ox-count')?.textContent === '1'
         && Boolean(rail?.querySelector('.ox-backlinks a')?.textContent.includes('Backlink Source'))
         && railRef && !railRef.hidden
         && railRef.textContent.includes('View all references (1)')
         && (railRef.getAttribute('href') || '').endsWith(location.pathname + '/references')
-        && document.querySelector('#toc-tabs-tab-2')?.textContent === 'Backlinks · 1'
+        && document.querySelector('dialog#toc-panel [data-ox-toc-tab="2"]')?.textContent === 'Backlinks · 1'
         && Boolean(mobilePanel?.querySelector('.ox-backlinks a')?.textContent.includes('Backlink Source'));
     })()`),
     'inline rename refreshed desktop rail backlinks, references link, and mobile backlinks drawer',
@@ -720,6 +720,10 @@ async function run() {
       const hostHeading = document.querySelector('#prose h2#ox-editor-host');
       const drawerHeading = document.querySelector('#prose h2#toc-panel');
       const drawer = document.querySelector('dialog#toc-panel');
+      const t1 = drawer?.querySelector('[data-ox-toc-tab="1"]');
+      const t2 = drawer?.querySelector('[data-ox-toc-tab="2"]');
+      const p1 = drawer?.querySelector('[data-ox-toc-panel="1"]');
+      const p2 = drawer?.querySelector('[data-ox-toc-panel="2"]');
       return tabHeading?.textContent === 'Author Tab Heading'
         && panelHeading?.textContent === 'Author Panel Heading'
         && !panelHeading.querySelector('.ox-backlinks, .ox-muted')
@@ -727,21 +731,26 @@ async function run() {
         && !tocHeading.querySelector('.ox-toc')
         && hostHeading?.textContent === 'Author Host Heading'
         && drawerHeading?.textContent === 'Author Drawer Heading'
-        && drawer?.querySelector('#toc-tabs-tab-2')?.textContent === 'Backlinks · 0'
-        && drawer?.querySelector('#toc-tabs-panel-2 .ox-muted')?.textContent === 'No pages link here yet.'
-        && Boolean(drawer?.querySelector('#toc-tabs-panel-1 .ox-toc')?.textContent.includes('Author Tab Heading'));
+        && t2?.textContent === 'Backlinks · 0'
+        && p2?.querySelector('.ox-muted')?.textContent === 'No pages link here yet.'
+        && Boolean(p1?.querySelector('.ox-toc')?.textContent.includes('Author Tab Heading'))
+        && document.getElementById(t1.getAttribute('aria-controls')) === p1
+        && document.getElementById(t2.getAttribute('aria-controls')) === p2
+        && document.getElementById(p1.getAttribute('aria-labelledby')) === t1
+        && document.getElementById(p2.getAttribute('aria-labelledby')) === t2;
     })()`),
-    'inline publish scoped TOC and backlink updates to dialog#toc-panel without mutating colliding prose headings',
+    'inline publish scoped TOC and backlink updates and ARIA IDs to dialog#toc-panel without colliding with prose headings',
   );
   await cdp.eval(`(() => {
     const drawer = document.querySelector('dialog#toc-panel');
     drawer.showModal();
-    drawer.querySelector('#toc-tabs-tab-2').click();
+    drawer.querySelector('[data-ox-toc-tab="2"]').click();
   })()`);
   const backlinksTabState = await cdp.eval(`(() => {
     const drawer = document.querySelector('dialog#toc-panel');
-    const p1 = drawer.querySelector('#toc-tabs-panel-1');
-    const p2 = drawer.querySelector('#toc-tabs-panel-2');
+    const p1 = drawer.querySelector('[data-ox-toc-panel="1"]');
+    const p2 = drawer.querySelector('[data-ox-toc-panel="2"]');
+    const p2Style = getComputedStyle(p2);
     const headings = ['#toc-tabs-tab-2', '#toc-tabs-panel-2', '#toc-tabs-panel-1', '#ox-editor-host', '#toc-panel']
       .map((id) => {
         const h = document.querySelector('#prose h2' + id);
@@ -752,7 +761,8 @@ async function run() {
       p1Hidden: p1.hidden,
       p2Hidden: p2.hidden,
       p2Visible: p2.checkVisibility(),
-      tab2Selected: drawer.querySelector('#toc-tabs-tab-2')?.getAttribute('aria-selected'),
+      p2Padding: [p2Style.paddingTop, p2Style.paddingRight, p2Style.paddingBottom, p2Style.paddingLeft].join(' '),
+      tab2Selected: drawer.querySelector('[data-ox-toc-tab="2"]')?.getAttribute('aria-selected'),
       headings: Object.fromEntries(headings),
     };
   })()`);
@@ -763,6 +773,7 @@ async function run() {
       p1Hidden: true,
       p2Hidden: false,
       p2Visible: true,
+      p2Padding: '12px 16px 28px 16px',
       tab2Selected: 'true',
       headings: {
         '#toc-tabs-tab-2': true,
@@ -772,13 +783,14 @@ async function run() {
         '#toc-panel': true,
       },
     },
-    'switching to Backlinks tab in dialog#toc-panel must reveal drawer Backlinks panel while keeping all colliding prose headings visible',
+    'switching to Backlinks tab in dialog#toc-panel must reveal padded drawer Backlinks panel while keeping all colliding prose headings visible',
   );
-  await cdp.eval("document.querySelector('dialog#toc-panel #toc-tabs-tab-1').click()");
+  await cdp.eval("document.querySelector('dialog#toc-panel [data-ox-toc-tab=\"1\"]').click()");
   const tocTabState = await cdp.eval(`(() => {
     const drawer = document.querySelector('dialog#toc-panel');
-    const p1 = drawer.querySelector('#toc-tabs-panel-1');
-    const p2 = drawer.querySelector('#toc-tabs-panel-2');
+    const p1 = drawer.querySelector('[data-ox-toc-panel="1"]');
+    const p2 = drawer.querySelector('[data-ox-toc-panel="2"]');
+    const p1Style = getComputedStyle(p1);
     const headings = ['#toc-tabs-tab-2', '#toc-tabs-panel-2', '#toc-tabs-panel-1', '#ox-editor-host', '#toc-panel']
       .map((id) => {
         const h = document.querySelector('#prose h2' + id);
@@ -788,8 +800,9 @@ async function run() {
       open: drawer.open,
       p1Hidden: p1.hidden,
       p1Visible: p1.checkVisibility(),
+      p1Padding: [p1Style.paddingTop, p1Style.paddingRight, p1Style.paddingBottom, p1Style.paddingLeft].join(' '),
       p2Hidden: p2.hidden,
-      tab1Selected: drawer.querySelector('#toc-tabs-tab-1')?.getAttribute('aria-selected'),
+      tab1Selected: drawer.querySelector('[data-ox-toc-tab="1"]')?.getAttribute('aria-selected'),
       headings: Object.fromEntries(headings),
     };
   })()`);
@@ -799,6 +812,7 @@ async function run() {
       open: true,
       p1Hidden: false,
       p1Visible: true,
+      p1Padding: '12px 16px 28px 16px',
       p2Hidden: true,
       tab1Selected: 'true',
       headings: {
@@ -809,9 +823,9 @@ async function run() {
         '#toc-panel': true,
       },
     },
-    'switching back to On this page tab must reveal drawer TOC panel while keeping all colliding prose headings visible',
+    'switching back to On this page tab must reveal padded drawer TOC panel while keeping all colliding prose headings visible',
   );
-  await cdp.eval("document.querySelector('dialog#toc-panel #toc-tabs-panel-1 .ox-toc a[href=\"#toc-panel\"]').click()");
+  await cdp.eval("document.querySelector('dialog#toc-panel [data-ox-toc-panel=\"1\"] .ox-toc a[href=\"#toc-panel\"]').click()");
   await cdp.waitFor(
     "!document.querySelector('dialog#toc-panel')?.open",
     'clicking a drawer TOC link closes dialog#toc-panel even when prose contains h2#toc-panel',
@@ -997,10 +1011,10 @@ async function run() {
     author: document.querySelector('header.ox-head .ox-who')?.outerHTML ?? null,
     backlinks: [
       document.querySelector('aside.ox-rail [data-ox-rail-backlinks]')?.innerHTML ?? null,
-      document.querySelector('dialog#toc-panel #toc-tabs-tab-2')?.textContent ?? null,
-      document.querySelector('dialog#toc-panel #toc-tabs-panel-2')?.innerHTML ?? null,
+      document.querySelector('dialog#toc-panel [data-ox-toc-tab="2"]')?.textContent ?? null,
+      document.querySelector('dialog#toc-panel [data-ox-toc-panel="2"]')?.innerHTML ?? null,
     ],
-    toc: [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc], dialog#toc-panel #toc-tabs-panel-1')].map((el) => el.innerHTML),
+    toc: [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc], dialog#toc-panel [data-ox-toc-panel="1"]')].map((el) => el.innerHTML),
   })`);
   const badPublishLabels = [
     'empty 200 {} publish',
@@ -1035,10 +1049,10 @@ async function run() {
       author: document.querySelector('header.ox-head .ox-who')?.outerHTML ?? null,
       backlinks: [
         document.querySelector('aside.ox-rail [data-ox-rail-backlinks]')?.innerHTML ?? null,
-        document.querySelector('dialog#toc-panel #toc-tabs-tab-2')?.textContent ?? null,
-        document.querySelector('dialog#toc-panel #toc-tabs-panel-2')?.innerHTML ?? null,
+        document.querySelector('dialog#toc-panel [data-ox-toc-tab="2"]')?.textContent ?? null,
+        document.querySelector('dialog#toc-panel [data-ox-toc-panel="2"]')?.innerHTML ?? null,
       ],
-      toc: [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc], dialog#toc-panel #toc-tabs-panel-1')].map((el) => el.innerHTML),
+      toc: [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc], dialog#toc-panel [data-ox-toc-panel="1"]')].map((el) => el.innerHTML),
     })`);
     assert.deepEqual(readerAfter, readerSnapshot, `${label} must not mutate reader prose, title, breadcrumb, or TOC`);
   }
@@ -1064,12 +1078,12 @@ async function run() {
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'empty page published');
   assert.equal(
-    await cdp.eval("document.querySelector('#toc-tabs-panel-1 p.ox-muted')?.textContent ?? null"),
+    await cdp.eval("document.querySelector('dialog#toc-panel [data-ox-toc-panel=\"1\"] p.ox-muted')?.textContent ?? null"),
     'No headings on this page.',
     'publishing a page with no headings renders the mobile TOC empty state',
   );
   assert.equal(
-    await cdp.eval("document.querySelector('#toc-tabs-panel-1 ul.ox-toc')"),
+    await cdp.eval("document.querySelector('dialog#toc-panel [data-ox-toc-panel=\"1\"] ul.ox-toc')"),
     null,
     'publishing a page with no headings removes any empty mobile TOC list',
   );

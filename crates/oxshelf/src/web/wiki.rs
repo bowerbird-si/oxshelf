@@ -3009,6 +3009,12 @@ async fn render_v2_page(
     let archived_comment_branches = comment_tree["archived"].clone();
 
     let page_base_path = url(&page.entity, &book.slug, false);
+    let mut toc_id_prefix = "__ox-toc".to_owned();
+    let mut toc_suffix = 1usize;
+    while html.contains(&toc_id_prefix) {
+        toc_suffix += 1;
+        toc_id_prefix = format!("__ox-toc-{toc_suffix}");
+    }
     let reference_count = backlinks.len();
     let references_url = req.app.location(&format!("{page_base_path}/references"));
     let can_edit = access(req, &page.entity, Permission::PageUpdate).await?;
@@ -3045,6 +3051,7 @@ async fn render_v2_page(
             "updated_relative": updated_relative,
             "tags": v2_tag_badges(req, data.get("tags")),
             "headings": headings,
+            "toc_id_prefix": toc_id_prefix,
             "backlinks": backlinks,
             "reference_count": reference_count,
             "references_url": references_url,

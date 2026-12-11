@@ -728,10 +728,10 @@ async function run() {
   assert.equal(phoneDrawer.cls, 'drawer', 'Phone TOC must be a bottom drawer');
   assert.equal(phoneDrawer.side, 'bottom', 'Phone TOC side must be bottom');
   // Switch to Backlinks tab inside drawer
-  await cdp.eval(`document.querySelector('#toc-tabs-tab-2').click()`);
-  await cdp.waitFor(`!document.querySelector('#toc-tabs-panel-2').hidden`, 'Backlinks tab panel visible on phone');
+  await cdp.eval(`document.querySelector('dialog#toc-panel [data-ox-toc-tab="2"]').click()`);
+  await cdp.waitFor(`!document.querySelector('dialog#toc-panel [data-ox-toc-panel="2"]').hidden`, 'Backlinks tab panel visible on phone');
   assert.equal(
-    await cdp.eval(`document.querySelector('#toc-tabs-panel-2').innerText.includes('Release process')`),
+    await cdp.eval(`document.querySelector('dialog#toc-panel [data-ox-toc-panel="2"]').innerText.includes('Release process')`),
     true,
     'Phone backlinks tab missing Release process',
   );

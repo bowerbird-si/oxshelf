@@ -388,6 +388,27 @@
     return prose?.querySelector(`[id="${CSS.escape(targetId)}"]`) ?? document.getElementById(targetId);
   }
 
+  function ensureUniqueDrawerTabIds(drawer, prose) {
+    if (!drawer || !prose) return;
+    const t1 = drawer.querySelector('[data-ox-toc-tab="1"]');
+    const t2 = drawer.querySelector('[data-ox-toc-tab="2"]');
+    const p1 = drawer.querySelector('[data-ox-toc-panel="1"]');
+    const p2 = drawer.querySelector('[data-ox-toc-panel="2"]');
+    const nodes = [t1, t2, p1, p2].filter(Boolean);
+    const hasCollision = (ids) => ids.some((id) => Boolean(prose.querySelector(`[id="${CSS.escape(id)}"]`)));
+    if (!hasCollision(nodes.map((n) => n.id).filter(Boolean))) return;
+    let suffix = 2;
+    let prefix = `__ox-toc-${suffix}`;
+    while (hasCollision([`${prefix}-tab-1`, `${prefix}-tab-2`, `${prefix}-panel-1`, `${prefix}-panel-2`])) {
+      suffix += 1;
+      prefix = `__ox-toc-${suffix}`;
+    }
+    if (t1) { t1.id = `${prefix}-tab-1`; t1.setAttribute('aria-controls', `${prefix}-panel-1`); }
+    if (t2) { t2.id = `${prefix}-tab-2`; t2.setAttribute('aria-controls', `${prefix}-panel-2`); }
+    if (p1) { p1.id = `${prefix}-panel-1`; p1.setAttribute('aria-labelledby', `${prefix}-tab-1`); }
+    if (p2) { p2.id = `${prefix}-panel-2`; p2.setAttribute('aria-labelledby', `${prefix}-tab-2`); }
+  }
+
   function openToc(tabIndex = 1) {
     const panel = $('dialog#toc-panel');
     if (!(panel instanceof HTMLDialogElement) || panel.open) return;
@@ -395,7 +416,7 @@
     panel.className = phone ? 'drawer' : 'sheet';
     panel.dataset.side = phone ? 'bottom' : 'right';
     const tabsRoot = panel.querySelector('#toc-tabs');
-    const tab = tabsRoot?.querySelector(`#toc-tabs-tab-${tabIndex}`);
+    const tab = tabsRoot?.querySelector(`[data-ox-toc-tab="${tabIndex}"]`);
     if (tab instanceof HTMLElement) {
       selectDrawerTab(tabsRoot, tab);
     }
@@ -758,9 +779,10 @@
     if (crumb) crumb.textContent = result.name;
     const rail = $('.ox-doc > aside.ox-rail');
     const drawer = $('dialog#toc-panel');
+    ensureUniqueDrawerTabIds(drawer, active.prose);
     const tocContainers = [
       rail?.querySelector('[data-ox-editor-rail-toc]'),
-      drawer?.querySelector('#toc-tabs-panel-1'),
+      drawer?.querySelector('[data-ox-toc-panel="1"]'),
     ].filter(Boolean);
     for (const container of tocContainers) {
       const isRail = container.hasAttribute('data-ox-editor-rail-toc');
@@ -836,9 +858,9 @@
         refLink.hidden = validatedBacklinks.length === 0;
       }
     }
-    const mobileBacklinksTab = drawer?.querySelector('#toc-tabs-tab-2') ?? null;
+    const mobileBacklinksTab = drawer?.querySelector('[data-ox-toc-tab="2"]') ?? null;
     if (mobileBacklinksTab) mobileBacklinksTab.textContent = `Backlinks · ${validatedBacklinks.length}`;
-    const mobileBacklinksPanel = drawer?.querySelector('#toc-tabs-panel-2') ?? null;
+    const mobileBacklinksPanel = drawer?.querySelector('[data-ox-toc-panel="2"]') ?? null;
     if (mobileBacklinksPanel) {
       mobileBacklinksPanel.querySelector('.ox-backlinks, .ox-muted')?.remove();
       const graphEl = mobileBacklinksPanel.querySelector('details.ox-local-graph');

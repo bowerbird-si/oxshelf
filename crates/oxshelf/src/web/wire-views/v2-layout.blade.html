@@ -400,10 +400,10 @@
                     <section>
                         <div class="ox-drawer-tabs" id="toc-tabs">
                             <nav role="tablist" aria-orientation="horizontal" data-variant="line">
-                                <button type="button" role="tab" id="toc-tabs-tab-1" aria-controls="toc-tabs-panel-1" aria-selected="true" tabindex="0">On this page</button>
-                                <button type="button" role="tab" id="toc-tabs-tab-2" aria-controls="toc-tabs-panel-2" aria-selected="false" tabindex="-1">Backlinks · {{ screen.backlinks.len() }}</button>
+                                <button type="button" role="tab" id="{{ screen.toc_id_prefix }}-tab-1" data-ox-toc-tab="1" aria-controls="{{ screen.toc_id_prefix }}-panel-1" aria-selected="true" tabindex="0">On this page</button>
+                                <button type="button" role="tab" id="{{ screen.toc_id_prefix }}-tab-2" data-ox-toc-tab="2" aria-controls="{{ screen.toc_id_prefix }}-panel-2" aria-selected="false" tabindex="-1">Backlinks · {{ screen.backlinks.len() }}</button>
                             </nav>
-                            <div role="tabpanel" id="toc-tabs-panel-1" aria-labelledby="toc-tabs-tab-1" tabindex="-1">
+                            <div role="tabpanel" id="{{ screen.toc_id_prefix }}-panel-1" data-ox-toc-panel="1" aria-labelledby="{{ screen.toc_id_prefix }}-tab-1" tabindex="-1">
                                 @if(screen.headings.len() == 0)
                                     <p class="ox-muted">No headings on this page.</p>
                                 @else
@@ -414,7 +414,7 @@
                                     </ul>
                                 @endif
                             </div>
-                            <div role="tabpanel" id="toc-tabs-panel-2" aria-labelledby="toc-tabs-tab-2" tabindex="-1" hidden>
+                            <div role="tabpanel" id="{{ screen.toc_id_prefix }}-panel-2" data-ox-toc-panel="2" aria-labelledby="{{ screen.toc_id_prefix }}-tab-2" tabindex="-1" hidden>
                                 @if(screen.backlinks.len() == 0)
                                     <p class="ox-muted">No pages link here yet.</p>
                                 @else

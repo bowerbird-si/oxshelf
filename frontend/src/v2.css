@@ -28,20 +28,6 @@
 
 .ox-editor-topbar { display: flex; align-items: center; gap: .375rem; flex-wrap: wrap; }
 .ox-editor-topbar[hidden], .ox-article > #ox-editor-host[hidden], .ox-article [hidden] { display: none !important; }
-.ox-drawer-tabs { display: flex; flex-direction: column; gap: .5rem; }
-.ox-drawer-tabs > [role="tablist"] { display: flex; align-items: center; gap: .25rem; height: 2.25rem; border-bottom: 1px solid var(--border); }
-.ox-drawer-tabs > [role="tablist"] > [role="tab"] {
-  position: relative; display: inline-flex; align-items: center; gap: .375rem;
-  padding: .25rem .5rem; font-size: .875rem; font-weight: 500;
-  color: var(--muted-foreground); background: transparent; border: 1px solid transparent; border-radius: .375rem; cursor: pointer;
-}
-.ox-drawer-tabs > [role="tablist"] > [role="tab"]:hover,
-.ox-drawer-tabs > [role="tablist"] > [role="tab"][aria-selected="true"] { color: var(--foreground); }
-.ox-drawer-tabs > [role="tablist"] > [role="tab"][aria-selected="true"]::after {
-  content: ""; position: absolute; inset-inline: 0; bottom: -5px; height: 2px; background: var(--foreground);
-}
-.ox-drawer-tabs > [role="tabpanel"] { font-size: .875rem; }
-.ox-drawer-tabs > [role="tabpanel"][hidden] { display: none; }
 .ox-edit-status { font-size: .75rem; min-width: 5rem; color: var(--muted-foreground); }
 .ox-edit-alerts { display: grid; gap: .75rem; }
 .ox-edit-alerts:empty { display: none; }
