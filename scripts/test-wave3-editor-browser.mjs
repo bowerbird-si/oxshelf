@@ -965,24 +965,27 @@ async function run() {
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
     const dt = new DataTransfer();
-    dt.setData('text/html', '<h2 id="dox-diagram-1">Pasted Copy Above</h2>');
+    dt.setData('text/html', '<h2 id="dox-diagram-1">Pasted Copy Above</h2><h2 id="2026-results">Numeric ID Heading</h2>');
     root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   })()`);
   await cdp.waitFor(
-    "document.querySelectorAll('.tiptap h2').length === 8",
-    'pasting anchored heading above original inserted a new h2',
+    "document.querySelectorAll('.tiptap h2').length === 9",
+    'pasting anchored heading and invalid-ID heading above original inserted two new h2s',
   );
+  await cdp.waitFor(status('Draft saved'), 'pasted heading with invalid HTML id 2026-results autosaved cleanly');
   await clickText('Publish');
-  await cdp.waitFor(visible('#prose'), 'Diagram page published after pasting heading above original');
+  await cdp.waitFor(visible('#prose'), 'Diagram page published after pasting headings above original');
   const pastedAbove = await cdp.eval(`(() => {
     const headings = [...document.querySelectorAll('#prose h2')];
     const copy = headings.find((el) => el.textContent.trim().includes('Pasted Copy Above'));
+    const numeric = headings.find((el) => el.textContent.trim().includes('Numeric ID Heading'));
     const orig = headings.find((el) => el.textContent.trim() === 'Mermaid');
     return {
       copyIndex: headings.indexOf(copy),
       origIndex: headings.indexOf(orig),
       copyId: copy?.id ?? null,
       origId: orig?.id ?? null,
+      numericId: numeric?.id ?? null,
     };
   })()`);
   assert.ok(pastedAbove.copyIndex >= 0 && pastedAbove.copyIndex < pastedAbove.origIndex,
@@ -991,6 +994,8 @@ async function run() {
     `surviving original heading must keep dox-diagram-1 after paste-above: ${JSON.stringify(pastedAbove)}`);
   assert.ok(pastedAbove.copyId && pastedAbove.copyId !== 'dox-diagram-1',
     `pasted copy above must receive a fresh distinct ID: ${JSON.stringify(pastedAbove)}`);
+  assert.ok(pastedAbove.numericId && pastedAbove.numericId !== '2026-results' && /^[A-Za-z]/.test(pastedAbove.numericId),
+    `pasted invalid ID 2026-results must be discarded and replaced by a valid heading ID: ${JSON.stringify(pastedAbove)}`);
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
   assert.ok(publishedText.includes('9007199254740993'),
     `publish must preserve 9007199254740993 losslessly, got: ${publishedText}`);

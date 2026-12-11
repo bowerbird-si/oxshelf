@@ -4,6 +4,12 @@ import { DOMSerializer } from '@tiptap/pm/model';
 import { Plugin } from '@tiptap/pm/state';
 
 const MAX_TEXT_NODE_BYTES = 128 * 1024;
+const MAX_MERMAID_BYTES = 64 * 1024;
+const utf8Encoder = new TextEncoder();
+const utf8ByteSize = (text) => utf8Encoder.encode(text).length;
+const safeAttrString = (value, limit = 4096) => (
+  typeof value === 'string' && !value.includes('\0') && utf8ByteSize(value) <= limit ? value : null
+);
 
 function utf8ByteLength(ch) {
   const cp = ch.codePointAt(0);
@@ -174,7 +180,9 @@ const el = (tag, properties = {}, text) => {
 };
 
 export function safeUrl(value, link = false) {
-  if (typeof value !== 'string' || /[\s\\\x00-\x1f]/u.test(value)) return null;
+  if (typeof value !== 'string' || !value || utf8ByteSize(value) > 4096 || /[\s\\\x00-\x1f\x7f-\x9f]/u.test(value)) {
+    return null;
+  }
   if (value.startsWith('/') && !value.startsWith('//')) return value;
   if (link && (value.startsWith('#') || /^mailto:.+$/u.test(value))) return value;
   if (!/^https?:\/\/[^/]/u.test(value)) return null;
@@ -204,12 +212,43 @@ const node = (name, spec, tag, getAttrs = () => ({}), extra = {}) => Node.create
   }),
   ...extra,
 });
-const getId = (e) => ({ id: e.getAttribute('id') });
+const SAFE_ID_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,254}$/u;
+const safeId = (value) => (typeof value === 'string' && SAFE_ID_RE.test(value) ? value : null);
+const getId = (e) => ({ id: safeId(e.getAttribute('id')) });
+const safeIncludeTarget = (value) => {
+  if (typeof value !== 'string' || utf8ByteSize(value) > 512) return null;
+  const match = value.match(/^\{\{@(\d+)(?:#([A-Za-z][A-Za-z0-9_.:-]{0,254}))?\}\}$/u);
+  if (!match) return null;
+  const idNum = BigInt(match[1]);
+  return idNum > 0n && idNum <= 18446744073709551615n ? value : null;
+};
+const safeWikiPart = (value) => {
+  const trimmed = value.trim();
+  return Boolean(trimmed) && !/[\x00-\x1f\x7f-\x9f[\]<>]/u.test(trimmed);
+};
+const safeWikilinkAttrs = (target, label) => {
+  if (typeof target !== 'string') return false;
+  const cleanLabel = typeof label === 'string' ? label : null;
+  const bad = (s) => /[\x00-\x1f\x7f-\x9f|\\&]/u.test(s) || s.includes('{{@');
+  if (bad(target) || (cleanLabel !== null && (bad(cleanLabel) || !safeWikiPart(cleanLabel)))) return false;
+  if (utf8ByteSize(target) + (cleanLabel !== null ? utf8ByteSize(cleanLabel) + 1 : 0) > 512) return false;
+  if (!safeWikiPart(target)) return false;
+  const hashIdx = target.indexOf('#');
+  const path = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
+  if (hashIdx >= 0 && !safeWikiPart(target.slice(hashIdx + 1))) return false;
+  const slashIdx = path.indexOf('/');
+  if (slashIdx >= 0) {
+    if (!safeWikiPart(path.slice(0, slashIdx)) || !safeWikiPart(path.slice(slashIdx + 1))) return false;
+  } else if (!safeWikiPart(path)) {
+    return false;
+  }
+  return { target, label: cleanLabel };
+};
 const textBlock = (extra = {}) => ({ group: 'block', content: 'inline*', ...extra });
 const block = (content) => ({ group: 'block', content });
 const readSpan = (e) => ({
-  colspan: Math.max(1, Math.min(64, Number(e.getAttribute('colspan')) || 1)),
-  rowspan: Math.max(1, Math.min(64, Number(e.getAttribute('rowspan')) || 1)),
+  colspan: Math.max(1, Math.min(64, Math.trunc(Number(e.getAttribute('colspan'))) || 1)),
+  rowspan: Math.max(1, Math.min(64, Math.trunc(Number(e.getAttribute('rowspan'))) || 1)),
 });
 const control = (tag, props, label) => {
   const element = el(tag, props);
@@ -295,7 +334,9 @@ function inlineAtom(name, defaults, text, sanitize) {
 
 function imageAttrs(e) {
   const src = safeUrl(e.getAttribute('src'));
-  return src ? { src, alt: e.getAttribute('alt'), title: e.getAttribute('title') } : false;
+  return src
+    ? { src, alt: safeAttrString(e.getAttribute('alt')), title: safeAttrString(e.getAttribute('title')) }
+    : false;
 }
 
 function image(name, inline) {
@@ -374,7 +415,9 @@ export function schemaExtensions(renderMermaid) {
       addAttributes: () => attrs(id),
       addInputRules() { return [wrappingInputRule({ find: /^[-+*] $/, type: this.type })]; },
     }),
-    node('orderedList', block('listItem+'), 'ol', (e) => ({ ...getId(e), start: Math.max(1, Number(e.start) || 1) }), {
+    node('orderedList', block('listItem+'), 'ol', (e) => ({
+      ...getId(e), start: Math.min(2147483647, Math.max(1, Math.trunc(Number(e.start)) || 1)),
+    }), {
       addAttributes: () => attrs({ ...id, start: 1 }),
       addInputRules() {
         return [wrappingInputRule({ find: /^(\d{1,9})\. $/, type: this.type, getAttributes: (m) => ({ start: Number(m[1]) || 1 }) })];
@@ -423,23 +466,27 @@ export function schemaExtensions(renderMermaid) {
       'includeTag',
       { target: null },
       ({ target }) => target || 'Include',
-      (p) => (typeof p.target === 'string' && p.target ? { target: p.target } : false),
+      (p) => {
+        const target = safeIncludeTarget(p.target);
+        return target ? { target } : false;
+      },
     ),
     inlineAtom(
       'wikilink',
       { target: null, label: null },
       ({ target, label }) => label || `[[${target}]]`,
-      (p) => (typeof p.target === 'string' && p.target
-        ? { target: p.target, label: typeof p.label === 'string' ? p.label : null }
-        : false),
+      (p) => safeWikilinkAttrs(p.target, p.label),
     ),
     inlineAtom(
       'mention',
       { userId: null, label: null },
       ({ label }) => `@${label}`,
-      (p) => (Number.isInteger(p.userId) && p.userId >= 0 && p.userId <= 0xffffffff && typeof p.label === 'string'
-        ? { userId: p.userId, label: p.label }
-        : false),
+      (p) => {
+        const label = safeAttrString(p.label);
+        return Number.isInteger(p.userId) && p.userId >= 0 && p.userId <= 0xffffffff && label !== null
+          ? { userId: p.userId, label }
+          : false;
+      },
     ),
     container(
       'callout',
@@ -473,7 +520,7 @@ export function schemaExtensions(renderMermaid) {
         };
       },
       (a) => ({ 'data-summary': a.summary ?? '', 'data-open': String(Boolean(a.open)) }),
-      (e) => ({ summary: e.dataset.summary ?? '', open: e.dataset.open === 'true' }),
+      (e) => ({ summary: safeAttrString(e.dataset.summary) ?? '', open: e.dataset.open === 'true' }),
     ),
     node('drawing', { group: 'block', atom: true }, null, undefined, {
       addAttributes: () => attrs({ ...id, kind: 'excalidraw', src: null, alt: null, scene: null, rawScene: null }),
@@ -499,10 +546,10 @@ export function schemaExtensions(renderMermaid) {
             }
           }
           return {
-            id: typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id'),
+            id: safeId(typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id')),
             kind: p.kind === 'drawio' ? 'drawio' : 'excalidraw',
             src: safeUrl(p.src),
-            alt: typeof p.alt === 'string' ? p.alt : null,
+            alt: safeAttrString(p.alt),
             scene,
             rawScene,
           };
@@ -539,7 +586,10 @@ export function schemaExtensions(renderMermaid) {
         tag: 'pre[data-ox-mermaid]',
         priority: 60,
         preserveWhitespace: 'full',
-        getAttrs: (e) => ({ code: e.textContent ?? '' }),
+        getAttrs: (e) => {
+          const code = safeAttrString(e.textContent ?? '', MAX_MERMAID_BYTES);
+          return code !== null ? { code } : false;
+        },
       }],
       renderHTML: ({ node: n }) => ['pre', { class: 'ox-mermaid', 'data-ox-mermaid': '' }, ['code', {}, n.attrs.code]],
       addNodeView: view((n, apply) => {
@@ -584,7 +634,7 @@ export function schemaExtensions(renderMermaid) {
       inclusive: false,
       addAttributes: () => attrs({ href: null, title: null, target: null }),
       parseHTML: () => [{ tag: 'a[href]', getAttrs: (e) => ({
-        href: safeUrl(e.getAttribute('href'), true), title: e.getAttribute('title'),
+        href: safeUrl(e.getAttribute('href'), true), title: safeAttrString(e.getAttribute('title')),
         target: ['_blank', '_self'].includes(e.target) ? e.target : null,
       }) }].map((rule) => ({ ...rule, getAttrs: (e) => safeUrl(e.getAttribute('href'), true) ? rule.getAttrs(e) : false })),
       renderHTML: ({ mark: m }) => ['a', { ...m.attrs, href: safeUrl(m.attrs.href, true), rel: 'noopener noreferrer' }, 0],
@@ -606,45 +656,50 @@ export function schemaExtensions(renderMermaid) {
             props: { clipboardSerializer },
             appendTransaction(transactions, oldState, newState) {
               if (!transactions.some((tr) => tr.docChanged)) return null;
+              const firstById = new Map();
+              let duplicates = null;
+              newState.doc.descendants((child, pos) => {
+                const nodeId = child.attrs?.id;
+                if (typeof nodeId !== 'string' || !nodeId) return;
+                const first = firstById.get(nodeId);
+                if (first === undefined) {
+                  firstById.set(nodeId, { pos, node: child });
+                } else {
+                  if (!duplicates) duplicates = new Map();
+                  let list = duplicates.get(nodeId);
+                  if (!list) {
+                    list = [first];
+                    duplicates.set(nodeId, list);
+                  }
+                  list.push({ pos, node: child });
+                }
+              });
+              if (!duplicates) return null;
               const survivingPosById = new Map();
               oldState.doc.descendants((oldNode, oldPos) => {
                 const oldId = oldNode.attrs?.id;
                 if (typeof oldId !== 'string' || !oldId || survivingPosById.has(oldId)) return;
+                const entries = duplicates.get(oldId);
+                if (!entries) return;
                 let mappedPos = oldPos;
-                let deleted = false;
                 for (const tr of transactions) {
                   const res = tr.mapping.mapResult(mappedPos, 1);
-                  if (res.deleted) {
-                    deleted = true;
-                    break;
-                  }
+                  if (res.deleted) return;
                   mappedPos = res.pos;
                 }
-                if (deleted) return;
-                const live = newState.doc.nodeAt(mappedPos);
-                if (live && live.type === oldNode.type && live.attrs?.id === oldId) {
-                  survivingPosById.set(oldId, mappedPos);
-                }
+                const match = entries.find((entry) => entry.pos === mappedPos && entry.node.type === oldNode.type);
+                if (match) survivingPosById.set(oldId, mappedPos);
               });
-              const seen = new Set();
-              let nextTr = null;
-              newState.doc.descendants((child, pos) => {
-                const nodeId = child.attrs?.id;
-                if (typeof nodeId !== 'string' || !nodeId) return;
-                const originalPos = survivingPosById.get(nodeId);
-                if (originalPos !== undefined) {
-                  if (pos !== originalPos) {
-                    if (!nextTr) nextTr = newState.tr;
+              const nextTr = newState.tr;
+              for (const [nodeId, entries] of duplicates) {
+                const keepPos = survivingPosById.get(nodeId) ?? entries[0].pos;
+                for (const { pos, node: child } of entries) {
+                  if (pos !== keepPos) {
                     nextTr.setNodeMarkup(pos, undefined, { ...child.attrs, id: null });
                   }
-                } else if (seen.has(nodeId)) {
-                  if (!nextTr) nextTr = newState.tr;
-                  nextTr.setNodeMarkup(pos, undefined, { ...child.attrs, id: null });
-                } else {
-                  seen.add(nodeId);
                 }
-              });
-              return nextTr;
+              }
+              return nextTr.steps.length ? nextTr : null;
             },
           }),
         ];
