@@ -286,6 +286,13 @@ impl DomArena {
             if depth > MAX_DEPTH || budget > MAX_NODES {
                 return false;
             }
+            if let NodeKind::Element {
+                template_contents: Some(tpl),
+                ..
+            } = self.nodes[id].kind
+            {
+                stack.push((tpl, depth + 1));
+            }
             for &child in self.nodes[id].children.iter().rev() {
                 stack.push((child, depth + 1));
             }
@@ -1306,6 +1313,12 @@ mod equivalence_tests {
             "</div>".repeat(MAX_DEPTH + 4)
         );
         assert!(!html_equivalent(&too_deep, &too_deep, Some(&base)));
+        let deep_template = format!(
+            "<template>{}x{}</template>",
+            "<div>".repeat(MAX_DEPTH + 4),
+            "</div>".repeat(MAX_DEPTH + 4)
+        );
+        assert!(!html_equivalent(&deep_template, &deep_template, Some(&base)));
 
         assert!(!html_equivalent(
             "<p><img src=\"http://127.0.0.1:42000/\"></p>",

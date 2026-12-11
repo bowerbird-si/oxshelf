@@ -1308,18 +1308,29 @@ impl Repository {
         let page_id = page.entity.key.id;
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
         let chapter = page.entity.chapter_id.filter(|id| *id != 0);
-        let preserved_scene_doc = if let Some(draft) = self.private_doc_on(db, actor, &page).await?
-            && draft_preserves_scene(&draft, input, self.content, self.app_base_url.as_ref())
-        {
-            draft.validated_doc()
-        } else {
-            None
+        let body_supplied = input.html.is_some() || input.markdown.is_some();
+        let private_draft = self.private_doc_on(db, actor, &page).await?;
+        let preserved_doc = match private_draft.as_ref() {
+            Some(draft) if !body_supplied => draft.validated_doc(),
+            Some(draft) if draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref()) => {
+                draft.validated_doc()
+            }
+            _ => None,
         };
-        let name = input.name.unwrap_or(&page.entity.name).to_owned();
+        let name = input
+            .name
+            .or_else(|| {
+                (!body_supplied)
+                    .then(|| private_draft.as_ref().map(block_doc::PrivateDoc::title))
+                    .flatten()
+                    .filter(|title| !title.is_empty())
+            })
+            .unwrap_or(&page.entity.name)
+            .to_owned();
         self.rename(db, &mut page.entity, &name).await?;
-        if let Some(doc) = &preserved_scene_doc {
-            // Preserve the private block draft's canonical document (including
-            // drawing.scene) when the legacy form publishes an unchanged body.
+        if let Some(doc) = &preserved_doc {
+            // Preserve the private block draft's canonical document on a bodyless
+            // initial publish or an unchanged legacy form submit of a scene draft.
             let meta_only = PageInput {
                 name: None,
                 html: None,
@@ -1330,6 +1341,27 @@ impl Repository {
             page.html = crate::doc::render_html(doc)?;
             page.markdown = crate::doc::render_markdown(doc)?;
             page.text = crate::doc::render_plain_text(doc);
+        } else if !body_supplied && let Some(draft) = private_draft.as_ref() {
+            let meta_only = PageInput {
+                name: None,
+                html: None,
+                markdown: None,
+                ..input.clone()
+            };
+            self.apply_page_input(actor, &mut page, &meta_only)?;
+            if !draft.markdown().is_empty() {
+                let draft_body = PageInput {
+                    name: None,
+                    html: Some(""),
+                    markdown: Some(draft.markdown()),
+                    ..Default::default()
+                };
+                self.apply_page_input(actor, &mut page, &draft_body)?;
+            } else if !draft.html().is_empty() {
+                page.html = draft.html().to_owned();
+                page.text = draft.text().to_owned();
+                page.markdown.clear();
+            }
         } else {
             self.apply_page_input(actor, &mut page, input)?;
         }
@@ -1340,7 +1372,7 @@ impl Repository {
         page.draft = false;
         page.revision_count = 1;
         self.write_page(db, actor, &page).await?;
-        if let Some(doc) = &preserved_scene_doc {
+        if let Some(doc) = &preserved_doc {
             self.write_canonical_doc(db, &page, doc).await?;
         } else {
             block_doc::invalidate_page_doc(db, &self.prefix, page_id).await?;
@@ -1357,7 +1389,7 @@ impl Repository {
         let revision = self
             .insert_revision_row(db, actor.id(), &page, "version", Some(summary))
             .await?;
-        if let Some(doc) = &preserved_scene_doc {
+        if let Some(doc) = &preserved_doc {
             self.write_revision_doc(db, revision, doc, 0).await?;
         }
         self.prune_revisions(db, page_id).await?;
@@ -1544,13 +1576,6 @@ impl Repository {
             && body_supplied
             && private_stale
             && let Some(draft) = private_draft.as_ref()
-            && matches_stored_projection(
-                draft.html(),
-                draft.markdown(),
-                &input,
-                self.content,
-                self.app_base_url.as_ref(),
-            )
         {
             return Err(DomainError::RevisionConflict {
                 expected: draft.base_revision().unwrap_or(0),
@@ -1620,8 +1645,14 @@ impl Repository {
             && !private_stale
             && let Some(draft) = private_draft.as_ref()
         {
-            self.rebase_private_draft_revision(&mut tx, draft, page.revision_count)
-                .await?;
+            self.rebase_private_draft_revision(
+                &mut tx,
+                draft,
+                page.revision_count,
+                &previous.name,
+                &page.entity.name,
+            )
+            .await?;
         }
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;

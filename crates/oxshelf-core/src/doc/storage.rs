@@ -804,6 +804,8 @@ impl Repository {
         db: &mut DbConn,
         draft: &PrivateDoc,
         revision_count: u32,
+        previous_published_title: &str,
+        new_published_title: &str,
     ) -> DomainResult<()> {
         let docs = self.table("oxshelf_revision_docs");
         let updated = crate::db::query(AssertSqlSafe(format!(
@@ -826,6 +828,14 @@ impl Repository {
                 draft.warnings_json.as_deref(),
             )
             .await?;
+        }
+        if draft.title() == previous_published_title && new_published_title != previous_published_title {
+            let revs = self.table("page_revisions");
+            crate::db::query(AssertSqlSafe(format!("UPDATE {revs} SET name=? WHERE id=?")))
+                .bind(new_published_title)
+                .bind(draft.revision_id)
+                .execute(&mut *db)
+                .await?;
         }
         Ok(())
     }

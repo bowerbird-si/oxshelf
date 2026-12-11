@@ -2405,8 +2405,187 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(fresh_reopened["has_private_draft"], true);
     assert_eq!(fresh_reopened["private_draft_stale"], false);
     assert_eq!(
+        fresh_reopened["name"], "Fresh Scene Renamed",
+        "rebased draft that inherited the old published title must carry the title-only rename"
+    );
+    assert_eq!(
         fresh_reopened["doc"]["content"][1]["attrs"]["scene"], "fresh-only-scene",
         "reopening after a title-only rename must preserve the actor's unsubmitted private scene"
+    );
+
+    // Independently edited draft titles must be preserved across a title-only rename.
+    let mut custom_title_edit = edit(
+        &fresh_reopened,
+        json!({
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Unsubmitted Private Body"}]},
+                {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "Private", "scene": "fresh-only-scene"}}
+            ]
+        }),
+    );
+    custom_title_edit["name"] = json!("Custom Draft Title");
+    wiki.editor(
+        Method::POST,
+        &fresh_draft_url,
+        Some(custom_title_edit),
+        StatusCode::OK,
+    )
+    .await?;
+    let fresh_live = wiki
+        .repo
+        .resolve_link(&wiki.admin, fresh_rename_page.entity.key.id)
+        .await?
+        .expect("fresh renamed page")
+        .page;
+    let custom_rename_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, fresh_live.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("name", "Fresh Scene Renamed Again")])
+        .send()
+        .await?;
+    assert_eq!(custom_rename_res.status(), StatusCode::FOUND);
+    let custom_reopened = wiki
+        .editor(Method::GET, &fresh_doc_url, None, StatusCode::OK)
+        .await?;
+    assert_eq!(
+        custom_reopened["name"], "Custom Draft Title",
+        "independently edited draft title must not be overwritten by a title-only rename"
+    );
+
+    // Round 13 Finding 1: opening a stale HTML-only private draft with
+    // ?editor=markdown-clean and submitting the converted Markdown must still
+    // be rejected with 409 Conflict instead of overwriting a co-editor's body.
+    let clean_md_page = wiki
+        .page("Stale Clean Markdown", "wysiwyg", "<p>Original HTML</p>", None)
+        .await?;
+    wiki.repo
+        .save_draft(
+            &wiki.admin,
+            clean_md_page.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Stale Clean Markdown"),
+                html: Some("<p>Stale HTML Draft</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    wiki.repo
+        .update_page(
+            &co_editor,
+            clean_md_page.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Stale Clean Markdown"),
+                html: Some("<p>Co-Editor Newer HTML</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let stale_html_draft = wiki
+        .repo
+        .user_draft(&wiki.admin, clean_md_page.entity.key.id)
+        .await?
+        .expect("stale html-only draft");
+    let (_, converted_md) = oxshelf_core::editors::Editor::Markdown.content(
+        stale_html_draft.html,
+        stale_html_draft.markdown,
+        Some("markdown-clean"),
+    )?;
+    assert!(!converted_md.is_empty());
+    let clean_md_live = wiki
+        .repo
+        .resolve_link(&wiki.admin, clean_md_page.entity.key.id)
+        .await?
+        .expect("clean md page")
+        .page;
+    let clean_md_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, clean_md_live.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("name", "Stale Clean Markdown"),
+            ("markdown", converted_md.as_str()),
+        ])
+        .send()
+        .await?;
+    assert_eq!(
+        clean_md_res.status(),
+        StatusCode::CONFLICT,
+        "submitting markdown-clean output from a stale HTML-only draft must return 409 Conflict"
+    );
+    let clean_md_after = wiki
+        .repo
+        .page(clean_md_page.entity.key.id)
+        .await?
+        .expect("page after rejected markdown-clean submit");
+    assert!(
+        clean_md_after.html.contains("Co-Editor Newer HTML"),
+        "co-editor body must survive rejected markdown-clean stale draft submit"
+    );
+
+    // Round 13 Finding 2: a bodyless first publish of an unpublished draft page
+    // must preserve pending private block text edits even without a drawing scene.
+    let first_pub_draft = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("First Pub Base"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Base Placeholder</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let fp_doc = format!("/ajax/pages/{}/doc", first_pub_draft.entity.key.id);
+    let fp_draft = format!("/ajax/pages/{}/doc-draft", first_pub_draft.entity.key.id);
+    let fp_open = wiki.editor(Method::GET, &fp_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &fp_draft,
+        Some(edit(&fp_open, document("Pending Private Text Without Scene"))),
+        StatusCode::OK,
+    )
+    .await?;
+    let fp_res = wiki
+        .client
+        .post(format!(
+            "{}/books/{}/draft/{}",
+            wiki.base, wiki.book.slug, first_pub_draft.entity.key.id
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("name", "First Pub Final")])
+        .send()
+        .await?;
+    assert_eq!(fp_res.status(), StatusCode::FOUND);
+    let fp_published = wiki
+        .repo
+        .page(first_pub_draft.entity.key.id)
+        .await?
+        .expect("published first draft");
+    assert!(!fp_published.draft);
+    assert_eq!(fp_published.entity.name, "First Pub Final");
+    assert!(
+        fp_published.html.contains("Pending Private Text Without Scene"),
+        "bodyless first publish must preserve pending private block text edits, got: {}",
+        fp_published.html
+    );
+    let fp_after_doc = wiki.editor(Method::GET, &fp_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        fp_after_doc["doc"]["content"][0]["content"][0]["text"],
+        "Pending Private Text Without Scene"
     );
 
     // Round 10 Finding 4: initial publish via publish_draft_under must honor
