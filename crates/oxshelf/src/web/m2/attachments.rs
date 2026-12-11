@@ -25,7 +25,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Option<
 }
 
 async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
-    let service = AttachmentService::new(&req.app.repo, &req.app.media_storage).for_page_manager();
+    let service = AttachmentService::new(&req.app.repo, &req.app.media_storage).with_strict_hierarchy();
     match (path, &req.method) {
         (["upload"], &Method::POST) => {
             let page = page_id(req.form.text("uploaded_to"))?;

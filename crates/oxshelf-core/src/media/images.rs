@@ -158,6 +158,7 @@ pub struct ImageService<'a> {
     repo: &'a Repository,
     disks: &'a MediaStorage,
     strict_hierarchy: bool,
+    editor_draft_access: bool,
 }
 
 /// A validated, resized avatar upload ready to attach to a user account.
@@ -181,10 +182,26 @@ impl<'a> ImageService<'a> {
             repo,
             disks,
             strict_hierarchy: false,
+            editor_draft_access: false,
         }
     }
 
-    /// Requires chapter visibility in addition to page, book and parent-page visibility.
+    /// Requires chapter visibility in addition to page, book and parent-page visibility
+    /// while preserving legacy page-update authorization on writes.
+    ///
+    /// ```
+    /// # fn example(service: oxshelf_core::media::ImageService<'_>) {
+    /// let strict = service.with_strict_hierarchy();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_strict_hierarchy(mut self) -> Self {
+        self.strict_hierarchy = true;
+        self
+    }
+
+    /// Requires chapter visibility in addition to page, book and parent-page visibility
+    /// and uses block-editor draft authorization for page-manager mutations.
     ///
     /// ```
     /// # fn example(service: oxshelf_core::media::ImageService<'_>) {
@@ -194,6 +211,7 @@ impl<'a> ImageService<'a> {
     #[must_use]
     pub fn for_page_manager(mut self) -> Self {
         self.strict_hierarchy = true;
+        self.editor_draft_access = true;
         self
     }
 
@@ -352,7 +370,7 @@ impl<'a> ImageService<'a> {
     }
 
     async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
-        if update && self.strict_hierarchy {
+        if update && self.editor_draft_access {
             let mut db = self.repo.pool.begin_snapshot().await?;
             let page = self.repo.block_editor_page_on(&mut db, actor, id).await?;
             db.commit().await?;
@@ -510,7 +528,7 @@ impl<'a> ImageService<'a> {
         let result = async {
             let mut tx = self.repo.begin_domain().await?;
             let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
-            if actor.is_guest() && self.strict_hierarchy {
+            if actor.is_guest() && self.editor_draft_access {
                 return Err(DomainError::Forbidden);
             }
             actor.require(Permission::ImageCreateAll)?;
@@ -599,20 +617,14 @@ impl<'a> ImageService<'a> {
         self.repo
             .lock_entity(db, EntityKey::new(page, EntityType::Page))
             .await?;
-        if update && self.strict_hierarchy {
+        if update && self.editor_draft_access {
             self.repo.block_editor_page_on(db, actor, page).await?;
             return Ok(());
         }
-        let target = self.repo.visible_media_page_on(db, actor, page).await?;
-        if let Some(chapter) = target.chapter_id.filter(|id| *id != 0)
-            && !self
-                .repo
-                .graph_entity_on(db, actor, EntityKey::new(chapter, EntityType::Chapter))
-                .await?
-                .is_some_and(|chapter| chapter.book_id == target.book_id)
-        {
-            return Err(DomainError::NotFound);
-        }
+        let target = self
+            .repo
+            .visible_media_page_scoped_on(db, actor, page, self.strict_hierarchy)
+            .await?;
         if update {
             PermissionApplicator::new(self.repo, actor)
                 .require(db, &target, Permission::Update)
@@ -1007,7 +1019,11 @@ impl<'a> ImageService<'a> {
         self.repo
             .kind()
             .contains_text(&mut q, "p.html", &image.url, false);
-        PermissionApplicator::new(self.repo, actor).restrict_media_page_sql(&mut q);
+        let access = PermissionApplicator::new(self.repo, actor);
+        access.restrict_media_page_sql(&mut q);
+        if self.strict_hierarchy {
+            access.restrict_page_chapter_sql(&mut q);
+        }
         q.push(" ORDER BY e.id LIMIT 100");
         Ok(q.build_query_as().fetch_all(&self.repo.pool).await?)
     }

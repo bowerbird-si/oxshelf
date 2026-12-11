@@ -117,6 +117,7 @@ pub struct AttachmentService<'a> {
     repo: &'a Repository,
     disks: &'a MediaStorage,
     strict_hierarchy: bool,
+    editor_draft_access: bool,
 }
 
 impl<'a> AttachmentService<'a> {
@@ -126,10 +127,26 @@ impl<'a> AttachmentService<'a> {
             repo,
             disks,
             strict_hierarchy: false,
+            editor_draft_access: false,
         }
     }
 
-    /// Requires chapter visibility in addition to page, book and parent-page visibility.
+    /// Requires chapter visibility in addition to page, book and parent-page visibility
+    /// while preserving legacy page-update authorization on writes.
+    ///
+    /// ```
+    /// # fn example(service: oxshelf_core::attachments::AttachmentService<'_>) {
+    /// let strict = service.with_strict_hierarchy();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_strict_hierarchy(mut self) -> Self {
+        self.strict_hierarchy = true;
+        self
+    }
+
+    /// Requires chapter visibility in addition to page, book and parent-page visibility
+    /// and uses block-editor draft authorization for page-manager mutations.
     ///
     /// ```
     /// # fn example(service: oxshelf_core::attachments::AttachmentService<'_>) {
@@ -139,6 +156,7 @@ impl<'a> AttachmentService<'a> {
     #[must_use]
     pub fn for_page_manager(mut self) -> Self {
         self.strict_hierarchy = true;
+        self.editor_draft_access = true;
         self
     }
 
@@ -775,7 +793,7 @@ impl<'a> AttachmentService<'a> {
         id: u64,
         update: bool,
     ) -> DomainResult<Entity> {
-        if self.strict_hierarchy && update {
+        if self.editor_draft_access && update {
             return Ok(self.repo.block_editor_page_on(db, actor, id).await?.entity);
         }
         let page = self

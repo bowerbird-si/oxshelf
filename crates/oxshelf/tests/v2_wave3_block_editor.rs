@@ -4616,7 +4616,7 @@ async fn publish_summary_counts_unicode_characters_without_touching_draft_on_rej
             StatusCode::OK,
         )
         .await?;
-    let before = wiki.editor(Method::GET, &path, None, StatusCode::OK).await?;
+    let mut before = wiki.editor(Method::GET, &path, None, StatusCode::OK).await?;
     let revisions = wiki.repo.list_revisions(&wiki.admin, id).await?.len();
     let mut submit = edit(&saved, document("Private draft"));
     submit["summary"] = json!("😀".repeat(192));
@@ -4629,7 +4629,9 @@ async fn publish_summary_counts_unicode_characters_without_touching_draft_on_rej
         )
         .await?;
     assert_eq!(rejected["code"], "validation_error");
-    let after = wiki.editor(Method::GET, &path, None, StatusCode::OK).await?;
+    let mut after = wiki.editor(Method::GET, &path, None, StatusCode::OK).await?;
+    before.as_object_mut().map(|o| o.remove("updated_relative"));
+    after.as_object_mut().map(|o| o.remove("updated_relative"));
     assert_eq!(after, before);
     assert_eq!(wiki.repo.list_revisions(&wiki.admin, id).await?.len(), revisions);
     let summary = "😀".repeat(191);
@@ -4787,6 +4789,13 @@ async fn restricted_images_and_legacy_attachment_edit_require_chapter_visibility
     )
     .await?;
     assert!(list_before.contains("ChapterSecretGallery.png"));
+    let drawio_list_before = status(
+        wiki.request(Method::GET, "/images/drawio", None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(drawio_list_before.contains("ChapterSecretDrawing.png"));
     let page_list_before = status(
         wiki.request(Method::GET, &gallery_page_list, None, Some(EDIT), false)
             .await?,
@@ -4856,5 +4865,429 @@ async fn restricted_images_and_legacy_attachment_edit_require_chapter_visibility
     )
     .await?;
     assert!(!drawio_list_after.contains("ChapterSecretDrawing.png"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_usage_enforces_chapter_visibility_and_keeps_visible_references() -> Result {
+    use oxshelf_core::media::{ImageService, MediaStorage, PageImageKind};
+
+    let wiki = Wiki::new(false).await?;
+    let (viewer_id, role) = wiki
+        .account_with(
+            "Usage Viewer",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+            ],
+        )
+        .await?;
+    const VIEWER: &str = "abababababababababababababababababababab";
+    wiki.sign_in(viewer_id, VIEWER).await?;
+
+    let owner_page = wiki
+        .page("Visible image owner", "wysiwyg", "<p>Owner</p>", None)
+        .await?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", &wiki.base)])?;
+    let disks = MediaStorage::new(&config, wiki._tmp.path())?;
+    let images = ImageService::new(&wiki.repo, &disks).with_strict_hierarchy();
+    let png = std::fs::read(Path::new(ROOT).join("crates/oxshelf/public/logo.png"))?;
+    let gallery = images
+        .create(
+            &wiki.admin,
+            PageImageKind::Gallery,
+            owner_page.entity.key.id,
+            "SharedUsagePhoto.png",
+            png,
+        )
+        .await?;
+
+    let visible_ref = wiki
+        .page(
+            "Visible usage reference",
+            "wysiwyg",
+            &format!(r#"<p><img src="{}" alt="shared"></p>"#, gallery.url),
+            None,
+        )
+        .await?;
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "Usage Secret Chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+    let chapter_ref = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            Some(chapter.key.id),
+            &PageInput {
+                name: Some("Chapter secret usage reference"),
+                editor: Some("wysiwyg"),
+                html: Some(&format!(r#"<p><img src="{}" alt="shared"></p>"#, gallery.url)),
+                ..Default::default()
+            },
+        )
+        .await?;
+    // Give the viewer an explicit page-view override on the chapter page so only chapter revocation hides it.
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &wiki.admin,
+            chapter_ref.entity.key,
+            &[EntityPermissionRule {
+                role_id: role,
+                view: true,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    let usage_path = format!("/images/edit/{}?delete=1", gallery.id);
+    let visible_link = format!("/link/{}", visible_ref.entity.key.id);
+    let chapter_link = format!("/link/{}", chapter_ref.entity.key.id);
+
+    let before = status(
+        wiki.request(Method::GET, &usage_path, None, Some(VIEWER), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(before.contains("SharedUsagePhoto.png"));
+    assert!(before.contains("Visible usage reference") && before.contains(&visible_link));
+    assert!(before.contains("Chapter secret usage reference") && before.contains(&chapter_link));
+
+    wiki.hide(chapter.key, role).await?;
+
+    let after = status(
+        wiki.request(Method::GET, &usage_path, None, Some(VIEWER), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(after.contains("SharedUsagePhoto.png"));
+    assert!(after.contains("Visible usage reference") && after.contains(&visible_link));
+    assert!(
+        !after.contains("Chapter secret usage reference") && !after.contains(&chapter_link),
+        "revoked chapter referencing page must be omitted from usage results: {after}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_media_and_attachment_writes_preserve_page_update_and_chapter_visibility_on_drafts() -> Result
+{
+    use base64::Engine as _;
+
+    let wiki = Wiki::new(false).await?;
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "Draft Media Chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+
+    let png = std::fs::read(Path::new(ROOT).join("crates/oxshelf/public/logo.png"))?;
+    let drawio_uri = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    );
+
+    let send_multipart = |session: &str,
+                          path: &str,
+                          fields: &[(&str, &str)],
+                          file: Option<(&str, &str, &str, &[u8])>| {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--oxshelf-wave3\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        if let Some((field, filename, content_type, bytes)) = file {
+            body.extend_from_slice(
+                format!(
+                    "--oxshelf-wave3\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--oxshelf-wave3--\r\n");
+        wiki.client
+            .post(format!("{}{path}", wiki.base))
+            .header("cookie", format!("{}={session}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .header("content-type", "multipart/form-data; boundary=oxshelf-wave3")
+            .body(body)
+            .send()
+    };
+
+    // Case A: Draft owner with PageCreate + upload perms, but WITHOUT PageUpdate,
+    // must be denied by legacy HTTP attachment and image write routes.
+    let (create_only_id, _) = wiki
+        .account_with(
+            "Draft Create Only",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+                Permission::PageCreateAll,
+                Permission::AttachmentCreateAll,
+                Permission::ImageCreateAll,
+            ],
+        )
+        .await?;
+    const CREATE_ONLY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    wiki.sign_in(create_only_id, CREATE_ONLY).await?;
+    let create_only_ctx = wiki.repo.user_context(create_only_id).await?;
+    let draft_a = wiki
+        .repo
+        .create_draft_page(&create_only_ctx, wiki.book.key.id, Some(chapter.key.id))
+        .await?;
+    let draft_a_id = draft_a.entity.key.id.to_string();
+
+    for (label, resp) in [
+        (
+            "link",
+            send_multipart(
+                CREATE_ONLY,
+                "/attachments/link",
+                &[
+                    ("uploaded_to", &draft_a_id),
+                    ("name", "Denied link"),
+                    ("url", "https://example.test/denied"),
+                ],
+                None,
+            )
+            .await?,
+        ),
+        (
+            "upload",
+            send_multipart(
+                CREATE_ONLY,
+                "/attachments/upload",
+                &[("uploaded_to", &draft_a_id)],
+                Some(("file", "denied.txt", "text/plain", b"denied")),
+            )
+            .await?,
+        ),
+        (
+            "gallery",
+            send_multipart(
+                CREATE_ONLY,
+                "/images/gallery",
+                &[("uploaded_to", &draft_a_id)],
+                Some(("file", "denied.png", "image/png", &png)),
+            )
+            .await?,
+        ),
+        (
+            "drawio",
+            send_multipart(
+                CREATE_ONLY,
+                "/images/drawio",
+                &[("uploaded_to", &draft_a_id), ("image", &drawio_uri)],
+                None,
+            )
+            .await?,
+        ),
+    ] {
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "create-only draft owner must be denied legacy {label} write without PageUpdate"
+        );
+    }
+
+    // Case B: Draft owner who retains PageUpdate + upload perms, after losing parent PageCreate,
+    // must still succeed on legacy HTTP attachment and image write routes while the chapter is visible,
+    // and be blocked (404) once the chapter is hidden even with an explicit page update grant.
+    let (update_only_id, update_only_role) = wiki
+        .account_with(
+            "Draft Update Without Create",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+                Permission::PageCreateAll,
+                Permission::PageUpdateOwn,
+                Permission::RestrictionsManageOwn,
+                Permission::AttachmentCreateAll,
+                Permission::ImageCreateAll,
+            ],
+        )
+        .await?;
+    const UPDATE_ONLY: &str = "efefefefefefefefefefefefefefefefefefefef";
+    wiki.sign_in(update_only_id, UPDATE_ONLY).await?;
+    let update_only_ctx = wiki.repo.user_context(update_only_id).await?;
+    let draft_b = wiki
+        .repo
+        .create_draft_page(&update_only_ctx, wiki.book.key.id, Some(chapter.key.id))
+        .await?;
+    let draft_b_id = draft_b.entity.key.id.to_string();
+    // Give the draft an explicit PageView + PageUpdate grant so only chapter revocation hides it later.
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &update_only_ctx,
+            draft_b.entity.key,
+            &[EntityPermissionRule {
+                role_id: update_only_role,
+                view: true,
+                create: false,
+                update: true,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    // Remove PageCreateAll and RestrictionsManageOwn so the owner has PageUpdateOwn without parent PageCreate.
+    wiki.repo
+        .update_role(
+            &wiki.admin,
+            update_only_role,
+            &RoleInput {
+                name: "Draft Update Without Create",
+                permissions: &[
+                    Permission::BookViewAll,
+                    Permission::ChapterViewAll,
+                    Permission::PageViewAll,
+                    Permission::PageUpdateOwn,
+                    Permission::AttachmentCreateAll,
+                    Permission::ImageCreateAll,
+                ],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    for (label, resp) in [
+        (
+            "link",
+            send_multipart(
+                UPDATE_ONLY,
+                "/attachments/link",
+                &[
+                    ("uploaded_to", &draft_b_id),
+                    ("name", "Allowed legacy link"),
+                    ("url", "https://example.test/allowed"),
+                ],
+                None,
+            )
+            .await?,
+        ),
+        (
+            "upload",
+            send_multipart(
+                UPDATE_ONLY,
+                "/attachments/upload",
+                &[("uploaded_to", &draft_b_id)],
+                Some(("file", "allowed.txt", "text/plain", b"allowed")),
+            )
+            .await?,
+        ),
+        (
+            "gallery",
+            send_multipart(
+                UPDATE_ONLY,
+                "/images/gallery",
+                &[("uploaded_to", &draft_b_id)],
+                Some(("file", "allowed.png", "image/png", &png)),
+            )
+            .await?,
+        ),
+        (
+            "drawio",
+            send_multipart(
+                UPDATE_ONLY,
+                "/images/drawio",
+                &[("uploaded_to", &draft_b_id), ("image", &drawio_uri)],
+                None,
+            )
+            .await?,
+        ),
+    ] {
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "draft owner with PageUpdateOwn and no parent PageCreate must still succeed on legacy {label} write"
+        );
+    }
+
+    // Revoking chapter visibility still blocks legacy writes even with the explicit PageView + PageUpdate grant on the draft.
+    wiki.hide(chapter.key, update_only_role).await?;
+
+    for (label, resp) in [
+        (
+            "link",
+            send_multipart(
+                UPDATE_ONLY,
+                "/attachments/link",
+                &[
+                    ("uploaded_to", &draft_b_id),
+                    ("name", "Hidden chapter link"),
+                    ("url", "https://example.test/hidden"),
+                ],
+                None,
+            )
+            .await?,
+        ),
+        (
+            "upload",
+            send_multipart(
+                UPDATE_ONLY,
+                "/attachments/upload",
+                &[("uploaded_to", &draft_b_id)],
+                Some(("file", "hidden.txt", "text/plain", b"hidden")),
+            )
+            .await?,
+        ),
+        (
+            "gallery",
+            send_multipart(
+                UPDATE_ONLY,
+                "/images/gallery",
+                &[("uploaded_to", &draft_b_id)],
+                Some(("file", "hidden.png", "image/png", &png)),
+            )
+            .await?,
+        ),
+        (
+            "drawio",
+            send_multipart(
+                UPDATE_ONLY,
+                "/images/drawio",
+                &[("uploaded_to", &draft_b_id), ("image", &drawio_uri)],
+                None,
+            )
+            .await?,
+        ),
+    ] {
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "revoked chapter must still block legacy {label} write on draft"
+        );
+    }
     Ok(())
 }

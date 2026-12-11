@@ -1622,12 +1622,12 @@ async function run() {
     })()`);
   }
 
-  async function confirmAction(action) {
+  async function confirmAction(action, accept = true) {
     const saved = cdp.listeners.get('Page.javascriptDialogOpening');
     let confirmed = false;
     cdp.listeners.set('Page.javascriptDialogOpening', [({ type }) => {
       confirmed = type === 'confirm';
-      void cdp.send('Page.handleJavaScriptDialog', { accept: confirmed });
+      void cdp.send('Page.handleJavaScriptDialog', { accept: confirmed && accept });
     }]);
     try {
       await action();
@@ -2218,7 +2218,17 @@ async function run() {
     'mode switch stale reload sets Conflict status and disables Publish',
   );
   await cdp.eval('window.__restoreStaleSwitch(); delete window.__restoreStaleSwitch; delete window.__staleSwitchArmed;');
-  await clickText('Cancel');
+  const draftPostsAfterSwitch = requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'POST').length;
+  await replaceSelection('.tiptap h1', 'Edited body during stale switch conflict');
+  await new Promise((resolve) => setTimeout(resolve, 2300));
+  assert.equal(await cdp.eval(status('Conflict')), true, 'Conflict status persists after body edit on stale mode switch');
+  assert.equal(await cdp.eval("document.querySelector('#ox-editor-topbar button:last-child').disabled"), true, 'Publish stays disabled after body edit on stale mode switch');
+  assert.equal(
+    requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'POST').length,
+    draftPostsAfterSwitch,
+    'no autosave fires after body edit during stale mode switch conflict',
+  );
+  await confirmAction(() => clickText('Cancel'), true);
   await cdp.waitFor(visible('#prose'), 'return to prose after stale mode switch');
 
   await click('a[data-ox-edit-href]');
@@ -2260,7 +2270,28 @@ async function run() {
   );
   await cdp.eval('window.__restoreKeepDrawing(); delete window.__restoreKeepDrawing; delete window.__keepDrawingStage;');
   intentionalConflict.delete(`${sharedUrl}-draft`);
-  await clickText('Cancel');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-title').value"), 'Pending title before Keep drawing');
+  // Retained pending title must remain dirty so Cancel prompts and declining keeps title and conflict controls.
+  await confirmAction(() => clickText('Cancel'), false);
+  assert.equal(await cdp.eval(visible('.tiptap')), true, 'declining Cancel keeps Keep drawing editor open');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-title').value"), 'Pending title before Keep drawing');
+  assert.equal(await cdp.eval(status('Conflict')), true, 'declining Cancel preserves Conflict status');
+  assert.equal(
+    await cdp.eval("Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled"),
+    true,
+    'declining Cancel preserves conflict controls and disabled Publish',
+  );
+  const draftPostsAfterKeepDrawing = requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'POST').length;
+  await fill('.ox-edit-title', 'Pending title edited under conflict');
+  await new Promise((resolve) => setTimeout(resolve, 2300));
+  assert.equal(await cdp.eval(status('Conflict')), true, 'Conflict status persists after title edit on stale Keep drawing reload');
+  assert.equal(await cdp.eval("document.querySelector('#ox-editor-topbar button:last-child').disabled"), true, 'Publish stays disabled after title edit on stale Keep drawing reload');
+  assert.equal(
+    requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'POST').length,
+    draftPostsAfterKeepDrawing,
+    'no autosave fires after title edit during stale Keep drawing conflict',
+  );
+  await confirmAction(() => clickText('Cancel'), true);
   await cdp.waitFor(visible('#prose'), 'return to prose view');
 
   phase = 'inline publish refreshes tag badges and search links';

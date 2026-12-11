@@ -710,15 +710,6 @@ impl Repository {
             .await
     }
 
-    pub(crate) async fn visible_media_page_on(
-        &self,
-        db: &mut DbConn,
-        actor: &UserContext,
-        id: u64,
-    ) -> DomainResult<Entity> {
-        self.visible_media_page_scoped_on(db, actor, id, false).await
-    }
-
     pub(crate) async fn visible_media_page_scoped_on(
         &self,
         db: &mut DbConn,

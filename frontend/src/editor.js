@@ -509,12 +509,14 @@ export async function mountEditor(options) {
   function changed() {
     version++;
     failed = false;
-    setStatus('Unsaved');
-    if (!conflict) {
-      redrawAlerts();
-      clearTimeout(timer);
-      timer = setTimeout(() => { void save(); }, 2000);
+    if (conflict) {
+      setStatus('Conflict');
+      return;
     }
+    setStatus('Unsaved');
+    redrawAlerts();
+    clearTimeout(timer);
+    timer = setTimeout(() => { void save(); }, 2000);
   }
 
   function preserveHtmlDraft() {
@@ -788,8 +790,10 @@ export async function mountEditor(options) {
           discardGeneration = conflict ? state.draft_generation : undefined;
           failed = false;
           if (conflict) {
-            title.value = pendingTitle !== null && pendingTitle !== state.name ? pendingTitle : state.name;
-            version = saved = 0;
+            const hasPendingTitle = pendingTitle !== null && pendingTitle !== state.name;
+            title.value = hasPendingTitle ? pendingTitle : state.name;
+            version = hasPendingTitle ? 1 : 0;
+            saved = 0;
             setStatus('Conflict');
           } else if (pendingTitle !== null && pendingTitle !== state.name) {
             title.value = pendingTitle;
