@@ -2,7 +2,7 @@
 
 Self-hosted knowledge base and wiki built on Laravel for Rust, compatible with BookStack v26.09.3 databases, assets, themes, and REST APIs.
 
-OxShelf runs as a single executable with embedded views, icons, 53 locales, and frontend bundles against MySQL 8.0+ or MariaDB 10.6+. It implements BookStack's entity hierarchy, `joint_permissions` authorization, Lexical/TinyMCE/Markdown editors, draw.io, full-text search, media storage modes, REST API, webhooks, queued notifications, HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP import, Visual Theme System, MFA, enterprise SSO, all 16 `bookstack:*` maintenance commands, an OAuth 2.1 MCP server, and optional OpenTelemetry trace export.
+OxShelf runs as a single executable with embedded views, icons, 53 locales, and strict-CSP v2 frontend bundles against PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+. It implements BookStack's entity hierarchy, `joint_permissions` authorization, inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE/Markdown compatibility), draw.io, nested sub-pages and `[[wikilinks]]`, full-text search, media storage modes, REST API, webhooks, queued notifications, HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP import, Visual Theme System, MFA, enterprise SSO, `oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands, an OAuth 2.1 MCP server, and optional OpenTelemetry trace export.
 
 ## Start
 

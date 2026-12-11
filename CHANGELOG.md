@@ -6,6 +6,46 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- **Multi-database support and offline cutover (`oxshelf migrate-db`):** Added native PostgreSQL
+  and SQLite (WAL + busy timeout) database backends alongside MySQL 8.0+ and MariaDB 10.6+,
+  preserving exact-byte collations across engines, plus checksum-verified offline database cutover
+  with `--confirm-offline-source`, `--verify`, `--verify-only`, and `--abort-cleanup`.
+- **Strict-CSP v2 shell on `oxblade-basecoat` and `oxwire`:** Added a high-density reading and
+  navigation shell with dark mode, `Cmd+K` command palette, reactive sidebar navigation tree, dense
+  library filtering/sorting/bulk actions, reactive page comments, media/attachment uploads with
+  field-bound upload grants, and zero `'unsafe-eval'` under `'nonce-...' 'strict-dynamic'` CSP.
+- **Knowledge graph:** Added additive tables (`oxshelf_page_extensions`, `oxshelf_page_ancestors`,
+  `oxshelf_wikilinks`) supporting nested sub-pages up to depth 16, `[[wikilinks]]`,
+  permission-filtered backlinks, optional workflow status tracking, and YAML frontmatter.
+- **Structured block editor and document contract (`oxshelf_core::doc`):** Added a validated
+  ProseMirror JSON document schema with deterministic HTML rendering, lazy-loaded inline MIT Tiptap
+  block editing, CodeMirror 6 Markdown editing, strict-mode Mermaid diagrams, draft-isolated
+  autosave with monotonic `draft_generation` tracking, atomic locked publish with conflict recovery,
+  and round-trip compatibility with legacy Lexical, TinyMCE, and Markdown pages.
+
+### Changed
+
+- **Framework and template engine upgrade:** Upgraded to `laravel-rust` 0.3, `laravel-rust-http`
+  0.3, `oxblade` / `oxblade-laravel` 0.6, `oxblade-basecoat` 0.3, `oxblade-icons` 0.5, `oxwire`
+  0.3, and matching `0.2`/`0.3` companion crates.
+- **Legacy asset retirement:** Replaced BookStack's legacy `app.js`, `styles.css`, and TinyMCE
+  static bundle with the self-hosted v2 shell CSS/JS and lazy-loaded editor ES modules (0 KB editor
+  JavaScript on reading pages).
+
+### Migration from 0.1.x
+
+- **Operators:** Run `oxshelf migrate` before starting `oxshelf serve` to apply the additive v2
+  schema batches (`oxshelf_page_extensions`, `oxshelf_page_ancestors`, `oxshelf_wikilinks`,
+  `oxshelf_revision_docs`, `oxshelf_draft_generations`). Existing BookStack v26.09.3 tables stay
+  intact; existing MySQL/MariaDB deployments continue in place or can cut over to PostgreSQL or
+  SQLite with `oxshelf migrate-db --confirm-offline-source --verify`.
+- **Rust crate users:** Upgrade `laravel-rust` to `0.3`, `oxblade` / `oxblade-laravel` to `0.6`,
+  and `oxwire` to `0.3`. The `0.1.x` line continues to receive security fixes until 11 March 2027.
+
 ## [0.1.1] - 2026-12-08
 
 ### Added

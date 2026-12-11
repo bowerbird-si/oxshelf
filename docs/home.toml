@@ -2,16 +2,16 @@
 # The docs overview is docs/index.md. Keep every claim and example in step with the README.
 
 tagline = "A self-hosted knowledge base and wiki compatible with BookStack v26.09.3."
-lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust. It opens existing MySQL 8.0+ or MariaDB 10.6+ BookStack databases, embeds all frontend assets, templates, icons, and 53 locales in a single executable, and adds an OAuth 2.1 MCP server and OpenTelemetry tracing."
-install = "cargo install --locked oxshelf"
+lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust 0.3. It runs on PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+, embeds a strict-CSP v2 shell, Tiptap block and CodeMirror Markdown editors, templates, icons, and 53 locales in a single executable, and adds an OAuth 2.1 MCP server and OpenTelemetry tracing."
+install = "cargo install --locked oxshelf@0.2"
 
 [[feature]]
-title = "Keep existing BookStack data"
-text = "Opens existing BookStack v26.09.3 MySQL 8.0+ and MariaDB 10.6+ databases with DB_TABLE_PREFIX, composite entity keys, $2y$ bcrypt passwords, and one-way legacy MFA migration."
+title = "Multi-database and BookStack data"
+text = "Runs on PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+, opens existing BookStack v26.09.3 databases with DB_TABLE_PREFIX and $2y$ bcrypt passwords, and migrates across engines with checksum-verified oxshelf migrate-db."
 
 [[feature]]
-title = "Wiki editors, search, and media"
-text = "Ships Lexical WYSIWYG, legacy TinyMCE, CodeMirror 6 Markdown, draw.io, search_terms indexing, page includes, cross-link references, comments with @mentions, tags, sort rules, and all four storage modes."
+title = "Block editor, knowledge graph, and media"
+text = "Ships an inline Tiptap block editor, CodeMirror 6 Markdown, Mermaid diagrams, draw.io, nested sub-pages, [[wikilinks]], backlinks, search_terms indexing, page includes, reactive comments, and all four storage modes."
 
 [[feature]]
 title = "REST API, exports, themes, and 53 locales"
@@ -34,7 +34,7 @@ title = "Boot a local wiki"
 text = "Install the single binary, configure a local .env for MySQL 8.0+ or MariaDB 10.6+, initialize the schema, create an administrator, and start the HTTP server."
 lang = "sh"
 code = """
-cargo install --locked oxshelf
+cargo install --locked oxshelf@0.2
 oxshelf migrate
 oxshelf bookstack:create-admin
 oxshelf serve

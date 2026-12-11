@@ -83,11 +83,11 @@ oxblade-basecoat = { workspace = true, features = ["laravel"] }
 oxblade-icons = { version = "0.5", features = ["laravel"] }
 oxblade-lucide = "0.1"
 oxwire.workspace = true
-oxshelf-core = { path = "../oxshelf-core", version = "0.1.1" }
-oxshelf-lang = { path = "../oxshelf-lang", version = "0.1.1" }
-oxshelf-cache = { path = "../oxshelf-cache", version = "0.1.1" }
-oxshelf-mail = { path = "../oxshelf-mail", version = "0.1.1" }
-oxshelf-views = { path = "../oxshelf-views", version = "0.1.1" }
+oxshelf-core = { path = "../oxshelf-core", version = "0.2.0" }
+oxshelf-lang = { path = "../oxshelf-lang", version = "0.2.0" }
+oxshelf-cache = { path = "../oxshelf-cache", version = "0.2.0" }
+oxshelf-mail = { path = "../oxshelf-mail", version = "0.2.0" }
+oxshelf-views = { path = "../oxshelf-views", version = "0.2.0" }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "signal"] }
 tempfile.workspace = true
 hex = "0.4"

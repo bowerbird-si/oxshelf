@@ -11,7 +11,7 @@ Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackA
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.1.1`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.2.0`.
 <!-- /kit:install -->
 
 ## Quick start
@@ -35,14 +35,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 CI builds and runs the [example](crates/oxshelf/examples/quickstart.rs).
-From a checkout with MySQL 8.0+ or MariaDB 10.6+ configured, run `cargo run --locked -p oxshelf -- serve`
+From a checkout with PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+ configured, run `cargo run --locked -p oxshelf -- serve`
 to initialize or recognize the BookStack v26.09.3 baseline and serve the wiki under `APP_URL`. OxShelf
-embeds its templates, icons, 53 locales, and frontend bundles in a single executable and includes standard
+embeds its templates, icons, 53 locales, and strict-CSP v2 frontend bundles in a single executable and includes standard
 authentication, TOTP and backup-code MFA, OIDC, all 10 Socialite drivers, encrypted LDAP, SAML 2.0,
-Lexical/TinyMCE/Markdown editors with draw.io, full-text search, media storage modes, the REST API with
+inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE compatibility and draw.io),
+nested sub-pages and `[[wikilinks]]`, full-text search, media storage modes, the REST API with
 webhooks, audit logging, and queued notifications, HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP
 import, visual revision diffs, the Visual Theme System and ViewBlocks, a built-in OAuth 2.1 MCP server,
-all 16 `bookstack:*` maintenance commands plus `oxshelf:migrate-from-bookstack`, and optional OpenTelemetry
+`oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands plus `oxshelf:migrate-from-bookstack`, and optional OpenTelemetry
 OTLP/HTTP trace export.
 
 ## Installation and configuration

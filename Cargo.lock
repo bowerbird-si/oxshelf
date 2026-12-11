@@ -3834,7 +3834,7 @@ dependencies = [
 
 [[package]]
 name = "oxshelf"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3901,7 +3901,7 @@ dependencies = [
 
 [[package]]
 name = "oxshelf-cache"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "hex",
  "sha1 0.11.0",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "oxshelf-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3971,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "oxshelf-lang"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "oxblade",
  "regex",
@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "oxshelf-mail"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lettre",
  "log",
@@ -3992,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "oxshelf-views"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "oxblade",
  "oxblade-basecoat",
