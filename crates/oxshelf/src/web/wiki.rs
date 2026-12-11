@@ -2380,7 +2380,10 @@ fn v2_tag_badges(req: &WebRequest<'_>, raw_tags: Option<&Value>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-async fn v2_author_info(req: &WebRequest<'_>, row: &Entity) -> Result<(String, String, String, String)> {
+pub(super) async fn v2_author_info(
+    req: &WebRequest<'_>,
+    row: &Entity,
+) -> Result<(String, String, String, String)> {
     let uid = row.updated_by.or(row.created_by).or(row.owned_by).unwrap_or(0);
     if uid == 0 {
         return Ok((

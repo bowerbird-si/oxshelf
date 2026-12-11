@@ -651,6 +651,31 @@
       || canonical.pathname.startsWith('//')) {
       throw new Error('Invalid publish page URL.');
     }
+    const hasAuthor = result.author_name !== undefined
+      || result.author_initials !== undefined
+      || result.author_hue !== undefined
+      || result.author_avatar !== undefined;
+    let safeAvatar = '';
+    if (hasAuthor) {
+      if (typeof result.author_name !== 'string'
+        || typeof result.author_initials !== 'string'
+        || typeof result.author_hue !== 'string'
+        || typeof result.author_avatar !== 'string'
+        || !/^(?:ox-avatar-hue-[0-5])?$/u.test(result.author_hue)) {
+        throw new Error('Incomplete publish response.');
+      }
+      if (result.author_avatar) {
+        const trimmed = result.author_avatar.trim();
+        if (!trimmed || trimmed.startsWith('//') || trimmed.includes('\\') || /[\x00-\x1f\x7f]/u.test(trimmed)) {
+          throw new Error('Invalid publish author avatar URL.');
+        }
+        const avatarUrl = new URL(trimmed, location.href);
+        if (avatarUrl.protocol !== 'http:' && avatarUrl.protocol !== 'https:') {
+          throw new Error('Invalid publish author avatar URL.');
+        }
+        safeAvatar = trimmed;
+      }
+    }
     // This field is the server-rendered, purified viewer HTML. All other
     // API fields, including heading text, enter the DOM as plain text.
     const parsed = new DOMParser().parseFromString(result.html, 'text/html');
@@ -659,6 +684,32 @@
     active.title.textContent = result.name;
     const updated = $('#meta-edited');
     if (updated) updated.textContent = `Updated ${result.updated_relative}`;
+    if (hasAuthor) {
+      const meta = updated?.parentElement ?? $('.ox-meta');
+      meta?.querySelector('.ox-who')?.remove();
+      if (meta && result.author_name) {
+        const who = document.createElement('span');
+        who.className = 'ox-who';
+        const avatar = document.createElement('span');
+        avatar.className = result.author_hue ? `avatar ${result.author_hue}` : 'avatar';
+        avatar.dataset.size = 'xs';
+        avatar.setAttribute('data-hue', '');
+        if (safeAvatar) {
+          const img = document.createElement('img');
+          img.setAttribute('src', safeAvatar);
+          img.alt = '';
+          img.className = 'ox-avatar-img';
+          avatar.append(img);
+        } else {
+          const initials = document.createElement('span');
+          initials.textContent = result.author_initials;
+          avatar.append(initials);
+        }
+        who.append(avatar, ' ', result.author_name);
+        if (updated && updated.parentElement === meta) meta.insertBefore(who, updated);
+        else meta.prepend(who);
+      }
+    }
     const crumb = $('#crumb-title');
     if (crumb) crumb.textContent = result.name;
     for (const container of $$('[data-ox-editor-rail-toc], #toc-tabs-panel-1')) {
@@ -704,7 +755,7 @@
     document.title = document.title.startsWith(previousTitle)
       ? result.name + document.title.slice(previousTitle.length) : result.name;
     stopInlineEditor(true);
-    for (const target of $$('[data-ox-component="cmd-palette"], [data-ox-component="page-menu"]')) {
+    for (const target of $$('[data-ox-component="cmd-palette"], [data-ox-component="page-menu"], [data-ox-component="nav-tree"]')) {
       target.dispatchEvent(new CustomEvent('oxshelf:page-published'));
     }
     active.link.focus();

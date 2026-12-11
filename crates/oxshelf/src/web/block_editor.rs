@@ -399,11 +399,15 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
     let data = wiki::rendered_page_data(req, &page).await?;
     let (html, headings) = wiki::v2_prose(req, &page, &data).await?;
     let url = wiki::canonical(req, &page.entity).await?;
+    let (author_name, author_initials, author_hue, author_avatar) =
+        wiki::v2_author_info(req, &page.entity).await?;
     let saved = repo.load_page_doc_for_edit(actor, id).await?;
     Ok(Json(json!({
         "html": html, "name": page.entity.name, "headings": headings,
         "revision_count": page.revision_count, "draft_generation": saved.draft_generation,
-        "updated_relative": updated(req, &page.entity), "page_url": req.app.location(&url), "draft": false
+        "updated_relative": updated(req, &page.entity), "page_url": req.app.location(&url), "draft": false,
+        "author_name": author_name, "author_initials": author_initials,
+        "author_hue": author_hue, "author_avatar": author_avatar
     }))
     .into_response())
 }

@@ -386,6 +386,10 @@ async function run() {
   // warning-free Setext Markdown draft must survive a title-only edit AND
   // direct Publish in Blocks mode without being rewritten to ATX headings.
   await navigate(fixture.setext, "document.querySelector('#prose') !== null");
+  assert.ok(
+    await cdp.eval("document.querySelector('.ox-meta .ox-who')?.textContent.includes('Jane Van Placeholder')"),
+    'Setext page initially credits Jane Van Placeholder in the byline',
+  );
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'Setext CodeMirror mode');
   await cdp.eval(`(() => {
@@ -409,18 +413,27 @@ async function run() {
   })()`);
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'Setext direct publish from Blocks');
-  // Round 24 P2: renaming a page inline must refresh More actions (#page-menu)
-  // and command palette links to the new slug so Revisions and mobile Edit work.
+  // Round 24 P2 & Round 25 P3: renaming a page inline must refresh More actions
+  // (#page-menu), the command palette, the sidebar navigation tree, and the
+  // author byline without requiring a full page reload.
+  assert.ok(
+    await cdp.eval("(() => { const who = document.querySelector('.ox-meta .ox-who'); return Boolean(who) && who.textContent.includes('Admin') && !who.textContent.includes('Jane Van Placeholder') && who.querySelector('.avatar span')?.textContent === 'A'; })()"),
+    'inline publish updated author byline from Jane Van Placeholder to Admin',
+  );
   await cdp.waitFor(
     `(() => {
       const edit = document.querySelector('#pm-0')?.getAttribute('href') || '';
       const rev = document.querySelector('#pm-4')?.getAttribute('href') || '';
       const cmdEdit = document.querySelector('#ox-cmdk-act-edit')?.getAttribute('href') || '';
+      const treeLink = document.querySelector('[data-ox-component="nav-tree"] [data-active-page] a[aria-current="page"]');
+      const treeHref = treeLink?.getAttribute('href') || '';
       return edit.endsWith(location.pathname + '/edit')
         && rev.endsWith(location.pathname + '/revisions')
-        && cmdEdit.endsWith(location.pathname + '/edit');
+        && cmdEdit.endsWith(location.pathname + '/edit')
+        && treeLink?.textContent.trim() === 'Setext Direct Publish'
+        && treeHref.endsWith(location.pathname);
     })()`,
-    'overflow menu and palette actions refreshed to renamed slug',
+    'overflow menu, palette actions, and sidebar nav tree refreshed to renamed title and slug',
   );
   assert.equal(
     await cdp.eval("fetch(document.querySelector('#pm-4').href, { redirect: 'manual' }).then(r => r.status)"),
@@ -747,6 +760,17 @@ async function run() {
         page_url: location.protocol + '//user:pass@' + location.host + '/docs/books/x/page/y',
         headings: [],
       }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: location.pathname,
+        headings: [],
+        author_name: 'Corrupted',
+        author_initials: 'C',
+        author_hue: 'ox-avatar-hue-0',
+        author_avatar: 'javascript:alert(1)',
+      }),
     ];
     window.fetch = (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
@@ -786,6 +810,7 @@ async function run() {
     prose: document.querySelector('#prose')?.innerHTML ?? null,
     title: document.querySelector('#title')?.innerHTML ?? null,
     crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
+    author: document.querySelector('.ox-meta .ox-who')?.outerHTML ?? null,
     toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
   })`);
   const badPublishLabels = [
@@ -796,6 +821,7 @@ async function run() {
     'cross-origin page_url publish',
     'double-slash pathname page_url publish',
     'credential-bearing page_url publish',
+    'unsafe author_avatar publish',
   ];
   for (const [index, label] of badPublishLabels.entries()) {
     const remaining = badPublishLabels.length - 1 - index;
@@ -815,6 +841,7 @@ async function run() {
       prose: document.querySelector('#prose')?.innerHTML ?? null,
       title: document.querySelector('#title')?.innerHTML ?? null,
       crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
+      author: document.querySelector('.ox-meta .ox-who')?.outerHTML ?? null,
       toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
     })`);
     assert.deepEqual(readerAfter, readerSnapshot, `${label} must not mutate reader prose, title, breadcrumb, or TOC`);

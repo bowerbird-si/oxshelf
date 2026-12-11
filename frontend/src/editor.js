@@ -72,6 +72,21 @@ function validSameOriginPageUrl(raw) {
   }
 }
 
+function validSafeAvatarUrl(raw) {
+  if (typeof raw !== 'string') return false;
+  if (!raw) return true;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.includes('\\') || /[\x00-\x1f\x7f]/u.test(trimmed)) {
+    return false;
+  }
+  try {
+    const url = new URL(trimmed, window.location.href);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function validPublishResponse(result) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   if (typeof result.html !== 'string'
@@ -79,6 +94,14 @@ function validPublishResponse(result) {
     || typeof result.updated_relative !== 'string'
     || !validSameOriginPageUrl(result.page_url)
     || !Array.isArray(result.headings)) return false;
+  if (result.author_name !== undefined || result.author_initials !== undefined
+    || result.author_hue !== undefined || result.author_avatar !== undefined) {
+    if (typeof result.author_name !== 'string'
+      || typeof result.author_initials !== 'string'
+      || typeof result.author_hue !== 'string'
+      || !/^(?:ox-avatar-hue-[0-5])?$/u.test(result.author_hue)
+      || !validSafeAvatarUrl(result.author_avatar)) return false;
+  }
   return result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string');
 }
 

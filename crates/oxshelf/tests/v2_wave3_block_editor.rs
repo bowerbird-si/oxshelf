@@ -2891,6 +2891,18 @@ async fn chromium(strict: bool) -> Result {
     let (reader, _) = wiki.account(false).await?;
     const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";
     wiki.sign_in(reader, READER).await?;
+    let entities_tbl = TablePrefix::new("wave3_")?.quoted_table(DbKind::Sqlite, "entities");
+    wiki.pool
+        .acquire()
+        .await?
+        .execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "UPDATE {entities_tbl} SET updated_by=? WHERE id=? AND type='page'"
+            )))
+            .bind(i64::from(reader))
+            .bind(setext.entity.key.id as i64),
+        )
+        .await?;
     let fixtures = json!({
         "base":wiki.base, "cookie":wiki.cookie, "session":SESSION, "reader":READER,
         "normal":wiki.path(&normal), "id":normal.entity.key.id,
