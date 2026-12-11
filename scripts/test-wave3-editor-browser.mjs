@@ -381,6 +381,39 @@ async function run() {
     "document.querySelectorAll('#ox-cmdk-dialog [id^=\"ox-cmdk-heading-\"]').length === 0",
     'command palette cleared removed heading after inline publish',
   );
+  // Round 31 P3: publish prose introducing the drawer's current ID so client-side
+  // collision repair bumps the drawer prefix and preserves all four ARIA links.
+  assert.equal(
+    await cdp.eval("document.querySelector('dialog#toc-panel [data-ox-toc-panel=\"1\"]')?.id"),
+    'ox-toc-drawer-panel-1',
+    'Markdown page drawer starts with default ox-toc-drawer prefix',
+  );
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'reopen Markdown page for post-publish drawer ID collision');
+  await cdp.eval(`${markdownContent}.focus()`);
+  await keys('a', 'KeyA', 2);
+  await cdp.send('Input.insertText', { text: '<h2 id="ox-toc-drawer-panel-1">Post Publish Collision</h2>\n\nMarkdown **body**' });
+  await cdp.waitFor(status('Draft saved'), 'post-publish collision Markdown autosave');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'post-publish collision Markdown published');
+  assert.ok(
+    await cdp.eval(`(() => {
+      const heading = document.querySelector('#prose h2#ox-toc-drawer-panel-1');
+      const drawer = document.querySelector('dialog#toc-panel');
+      const t1 = drawer?.querySelector('[data-ox-toc-tab="1"]');
+      const t2 = drawer?.querySelector('[data-ox-toc-tab="2"]');
+      const p1 = drawer?.querySelector('[data-ox-toc-panel="1"]');
+      const p2 = drawer?.querySelector('[data-ox-toc-panel="2"]');
+      return heading?.textContent === 'Post Publish Collision'
+        && p1?.id === 'ox-toc-drawer-2-panel-1'
+        && t1?.id === 'ox-toc-drawer-2-tab-1'
+        && document.getElementById(t1.getAttribute('aria-controls')) === p1
+        && document.getElementById(t2.getAttribute('aria-controls')) === p2
+        && document.getElementById(p1.getAttribute('aria-labelledby')) === t1
+        && document.getElementById(p2.getAttribute('aria-labelledby')) === t2;
+    })()`),
+    'post-publish collision repair bumped drawer IDs to ox-toc-drawer-2 and preserved ARIA links',
+  );
 
   // Title-only Markdown edit must preserve exact CRLF line endings; and a
   // warning-free Setext Markdown draft must survive a title-only edit AND
@@ -573,6 +606,24 @@ async function run() {
 
   phase = 'diagram';
   await navigate(fixture.diagram, "document.querySelectorAll('#prose .ox-mermaid-output svg').length >= 2");
+  // Round 31 P3: initial server render must detect occupied ox-toc-drawer-* IDs
+  // in prose and bump the drawer prefix to ox-toc-drawer-2 before any edit.
+  assert.ok(
+    await cdp.eval(`(() => {
+      const drawer = document.querySelector('dialog#toc-panel');
+      const t1 = drawer?.querySelector('[data-ox-toc-tab="1"]');
+      const t2 = drawer?.querySelector('[data-ox-toc-tab="2"]');
+      const p1 = drawer?.querySelector('[data-ox-toc-panel="1"]');
+      const p2 = drawer?.querySelector('[data-ox-toc-panel="2"]');
+      return t2?.id === 'ox-toc-drawer-2-tab-2'
+        && p1?.id === 'ox-toc-drawer-2-panel-1'
+        && document.getElementById(t1.getAttribute('aria-controls')) === p1
+        && document.getElementById(t2.getAttribute('aria-controls')) === p2
+        && document.getElementById(p1.getAttribute('aria-labelledby')) === t1
+        && document.getElementById(p2.getAttribute('aria-labelledby')) === t2;
+    })()`),
+    'initial render repaired occupied ox-toc-drawer-* IDs to ox-toc-drawer-2 with valid ARIA links',
+  );
   assert.equal(await cdp.eval(`performance.getEntriesByType('resource').filter(
     entry => /\\/dist\\/editor[^/]*\\.js(?:\\?|$)/u.test(entry.name)).length`), 0);
 
@@ -708,15 +759,16 @@ async function run() {
   // Publish and confirm 9007199254740993 survives publish losslessly as well.
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'Diagram page published');
-  // Round 28 & 29: author headings whose IDs match shell chrome IDs
-  // (toc-tabs-tab-2, toc-tabs-panel-2, toc-tabs-panel-1, ox-editor-host, toc-panel)
-  // must keep their prose content visible and untouched across publish, tab
+  // Round 28, 29, 30 & 31: author headings whose IDs occupy default drawer and
+  // shell chrome IDs (ox-toc-drawer-tab-2, ox-toc-drawer-panel-2,
+  // ox-toc-drawer-panel-1, ox-editor-host, toc-panel) must keep their prose
+  // content visible and untouched across initial render, publish, tab
   // switching inside dialog#toc-panel, and clicking a drawer TOC link.
   assert.ok(
     await cdp.eval(`(() => {
-      const tabHeading = document.querySelector('#prose h2#toc-tabs-tab-2');
-      const panelHeading = document.querySelector('#prose h2#toc-tabs-panel-2');
-      const tocHeading = document.querySelector('#prose h2#toc-tabs-panel-1');
+      const tabHeading = document.querySelector('#prose h2#ox-toc-drawer-tab-2');
+      const panelHeading = document.querySelector('#prose h2#ox-toc-drawer-panel-2');
+      const tocHeading = document.querySelector('#prose h2#ox-toc-drawer-panel-1');
       const hostHeading = document.querySelector('#prose h2#ox-editor-host');
       const drawerHeading = document.querySelector('#prose h2#toc-panel');
       const drawer = document.querySelector('dialog#toc-panel');
@@ -731,6 +783,7 @@ async function run() {
         && !tocHeading.querySelector('.ox-toc')
         && hostHeading?.textContent === 'Author Host Heading'
         && drawerHeading?.textContent === 'Author Drawer Heading'
+        && t2?.id === 'ox-toc-drawer-2-tab-2'
         && t2?.textContent === 'Backlinks · 0'
         && p2?.querySelector('.ox-muted')?.textContent === 'No pages link here yet.'
         && Boolean(p1?.querySelector('.ox-toc')?.textContent.includes('Author Tab Heading'))
@@ -751,7 +804,7 @@ async function run() {
     const p1 = drawer.querySelector('[data-ox-toc-panel="1"]');
     const p2 = drawer.querySelector('[data-ox-toc-panel="2"]');
     const p2Style = getComputedStyle(p2);
-    const headings = ['#toc-tabs-tab-2', '#toc-tabs-panel-2', '#toc-tabs-panel-1', '#ox-editor-host', '#toc-panel']
+    const headings = ['#ox-toc-drawer-tab-2', '#ox-toc-drawer-panel-2', '#ox-toc-drawer-panel-1', '#ox-editor-host', '#toc-panel']
       .map((id) => {
         const h = document.querySelector('#prose h2' + id);
         return [id, Boolean(h && !h.hidden && h.checkVisibility())];
@@ -776,9 +829,9 @@ async function run() {
       p2Padding: '12px 16px 28px 16px',
       tab2Selected: 'true',
       headings: {
-        '#toc-tabs-tab-2': true,
-        '#toc-tabs-panel-2': true,
-        '#toc-tabs-panel-1': true,
+        '#ox-toc-drawer-tab-2': true,
+        '#ox-toc-drawer-panel-2': true,
+        '#ox-toc-drawer-panel-1': true,
         '#ox-editor-host': true,
         '#toc-panel': true,
       },
@@ -791,7 +844,7 @@ async function run() {
     const p1 = drawer.querySelector('[data-ox-toc-panel="1"]');
     const p2 = drawer.querySelector('[data-ox-toc-panel="2"]');
     const p1Style = getComputedStyle(p1);
-    const headings = ['#toc-tabs-tab-2', '#toc-tabs-panel-2', '#toc-tabs-panel-1', '#ox-editor-host', '#toc-panel']
+    const headings = ['#ox-toc-drawer-tab-2', '#ox-toc-drawer-panel-2', '#ox-toc-drawer-panel-1', '#ox-editor-host', '#toc-panel']
       .map((id) => {
         const h = document.querySelector('#prose h2' + id);
         return [id, Boolean(h && !h.hidden && h.checkVisibility())];
@@ -816,9 +869,9 @@ async function run() {
       p2Hidden: true,
       tab1Selected: 'true',
       headings: {
-        '#toc-tabs-tab-2': true,
-        '#toc-tabs-panel-2': true,
-        '#toc-tabs-panel-1': true,
+        '#ox-toc-drawer-tab-2': true,
+        '#ox-toc-drawer-panel-2': true,
+        '#ox-toc-drawer-panel-1': true,
         '#ox-editor-host': true,
         '#toc-panel': true,
       },

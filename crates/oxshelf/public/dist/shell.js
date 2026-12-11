@@ -394,14 +394,18 @@
     const t2 = drawer.querySelector('[data-ox-toc-tab="2"]');
     const p1 = drawer.querySelector('[data-ox-toc-panel="1"]');
     const p2 = drawer.querySelector('[data-ox-toc-panel="2"]');
-    const nodes = [t1, t2, p1, p2].filter(Boolean);
-    const hasCollision = (ids) => ids.some((id) => Boolean(prose.querySelector(`[id="${CSS.escape(id)}"]`)));
-    if (!hasCollision(nodes.map((n) => n.id).filter(Boolean))) return;
+    const current = [t1, t2, p1, p2].map((n) => n?.id).filter(Boolean);
+    const proseIds = new Set();
+    for (const el of prose.querySelectorAll('[id]')) {
+      if (el.id) proseIds.add(el.id);
+    }
+    const collides = (ids) => ids.some((id) => proseIds.has(id));
+    if (!collides(current)) return;
     let suffix = 2;
-    let prefix = `__ox-toc-${suffix}`;
-    while (hasCollision([`${prefix}-tab-1`, `${prefix}-tab-2`, `${prefix}-panel-1`, `${prefix}-panel-2`])) {
+    let prefix = `ox-toc-drawer-${suffix}`;
+    while (collides([`${prefix}-tab-1`, `${prefix}-tab-2`, `${prefix}-panel-1`, `${prefix}-panel-2`])) {
       suffix += 1;
-      prefix = `__ox-toc-${suffix}`;
+      prefix = `ox-toc-drawer-${suffix}`;
     }
     if (t1) { t1.id = `${prefix}-tab-1`; t1.setAttribute('aria-controls', `${prefix}-panel-1`); }
     if (t2) { t2.id = `${prefix}-tab-2`; t2.setAttribute('aria-controls', `${prefix}-panel-2`); }

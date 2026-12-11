@@ -2970,7 +2970,7 @@ async fn render_v2_page(
                 .location(&format!("{base}/create-page?parent_page={}", page.entity.key.id));
         }
     }
-    let (html, headings) = v2_prose(req, page, &data).await?;
+    let (html, headings, toc_id_prefix) = v2_prose_with_drawer_prefix(req, page, &data).await?;
 
     let attachments: Vec<Value> = AttachmentService::new(repo, &req.app.media_storage)
         .list(actor, page.entity.key.id)
@@ -3009,12 +3009,6 @@ async fn render_v2_page(
     let archived_comment_branches = comment_tree["archived"].clone();
 
     let page_base_path = url(&page.entity, &book.slug, false);
-    let mut toc_id_prefix = "__ox-toc".to_owned();
-    let mut toc_suffix = 1usize;
-    while html.contains(&toc_id_prefix) {
-        toc_suffix += 1;
-        toc_id_prefix = format!("__ox-toc-{toc_suffix}");
-    }
     let reference_count = backlinks.len();
     let references_url = req.app.location(&format!("{page_base_path}/references"));
     let can_edit = access(req, &page.entity, Permission::PageUpdate).await?;
@@ -3152,6 +3146,15 @@ pub(super) async fn v2_prose(
     page: &Page,
     data: &Value,
 ) -> Result<(String, Vec<Value>)> {
+    let (html, headings, _) = v2_prose_with_drawer_prefix(req, page, data).await?;
+    Ok((html, headings))
+}
+
+async fn v2_prose_with_drawer_prefix(
+    req: &WebRequest<'_>,
+    page: &Page,
+    data: &Value,
+) -> Result<(String, Vec<Value>, String)> {
     v2_prose_for_actor(
         req.app,
         req.actor()?,
@@ -3171,8 +3174,27 @@ pub(super) async fn v2_page_headings_for_actor(
     } else {
         ContentOptions::default().prepare(&page.html)?.1
     };
-    let (_, headings) = v2_prose_for_actor(app, actor, page, &rendered).await?;
+    let (_, headings, _) = v2_prose_for_actor(app, actor, page, &rendered).await?;
     Ok(headings)
+}
+
+fn unique_toc_prefix(ids: &std::collections::HashSet<String>) -> String {
+    let collides = |prefix: &str| {
+        ["tab-1", "tab-2", "panel-1", "panel-2"]
+            .iter()
+            .any(|part| ids.contains(&format!("{prefix}-{part}")))
+    };
+    if !collides("ox-toc-drawer") {
+        return "ox-toc-drawer".to_owned();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("ox-toc-drawer-{suffix}");
+        if !collides(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 async fn v2_prose_for_actor(
@@ -3180,7 +3202,7 @@ async fn v2_prose_for_actor(
     actor: &oxshelf_core::auth::UserContext,
     page: &Page,
     raw_html: &str,
-) -> Result<(String, Vec<Value>)> {
+) -> Result<(String, Vec<Value>, String)> {
     let html = graph::page_prose_for_actor(app, actor, page, raw_html).await?;
     let doc = dom_query::Document::fragment(html.as_str());
     let mut ids = doc
@@ -3203,9 +3225,10 @@ async fn v2_prose_for_actor(
         };
         node.set_attr("id", &id);
     }
+    let toc_prefix = unique_toc_prefix(&ids);
     let html = doc.html_root().inner_html().to_string();
     let rows = serde_json::to_value(page_headings(&html)).map_err(|_| Failure::Internal)?;
-    Ok((html, v2_headings(&rows)))
+    Ok((html, v2_headings(&rows), toc_prefix))
 }
 
 fn v2_headings(rows: &Value) -> Vec<Value> {
