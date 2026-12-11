@@ -318,7 +318,7 @@ impl<'a> ImageService<'a> {
                         if let Some(chapter) = page.entity.chapter_id.filter(|id| *id != 0)
                             && !self
                                 .repo
-                                .visible_graph_entity(actor, EntityKey::new(chapter, EntityType::Chapter))
+                                .visible_entity(actor, EntityKey::new(chapter, EntityType::Chapter))
                                 .await?
                                 .is_some_and(|chapter| chapter.book_id == page.entity.book_id)
                         {
