@@ -1,11 +1,12 @@
 //! Wave 6 end-to-end upgrade rehearsals and BookStack ZIP export verification:
-//! 1. BookStack v26.09.3 MySQL -> `oxshelf migrate-db` -> SQLite & PostgreSQL with `$2y$` passwords,
-//!    legacy Laravel `mfa_values` one-way upgrade, `local_secure_restricted` image serving,
-//!    `.blade.html` theme override, rollback-safe untouched source, and live v2 feature checks.
-//! 2. OxShelf v0.1.1 (`LegacyOxShelf`) -> `migrate-db` -> SQLite & PostgreSQL preserving explicitly
-//!    revoked `access-mcp` grants while applying all v2 additive migrations cleanly.
-//! 3. Permission-filtered v2 -> BookStack ZIP export fixture omitting restricted chapters,
-//!    restricted sub-pages, and symbolic `{{@hidden#sec}}` includes without leaking hidden content.
+//! 1. BookStack v26.09.3 MySQL -> `oxshelf migrate-db` -> SQLite and MySQL -> PostgreSQL
+//!    (separate explicit tests, both required in CI) with `$2y$` passwords, legacy Laravel
+//!    `mfa_values` one-way upgrade, `local_secure_restricted` image serving, `.blade.html`
+//!    theme override, rollback-safe untouched source, and live v2 feature checks.
+//! 2. OxShelf v0.1.1 (`LegacyOxShelf`) -> `migrate-db` -> SQLite preserving an explicitly
+//!    granted-then-revoked `access-mcp` permission while applying all v2 additive migrations.
+//! 3. Permission-filtered v2 -> BookStack ZIP export fixture proving authorized expansion and
+//!    restricted omission of chapters, sub-pages, and symbolic `{{@hidden#secret-heading}}` includes.
 
 use std::{
     io::{Cursor, Read as _},
@@ -332,7 +333,7 @@ async fn verify_v2_target_runtime(pool: DbPool, prefix: TablePrefix, fixture: Ta
     assert!(csp.contains("connect-src 'self'"), "connect-src missing: {csp}");
 
     // 4. Exercise v2 authoring & knowledge graph on the cut-over database:
-    //    create a nested sub-page with a `[[Legacy Page]]` wikilink, plus signed webhook secret!
+    //    create a nested sub-page with a `[[Legacy Rehearsal Page]]` wikilink, plus signed webhook secret!
     let admin = repo.user_context(1).await?;
     let subpage = repo
         .create_page(
@@ -349,8 +350,51 @@ async fn verify_v2_target_runtime(pool: DbPool, prefix: TablePrefix, fixture: Ta
     repo.move_page_under(&admin, subpage.entity.key.id, page_id)
         .await?;
     assert_eq!(subpage.entity.book_id, Some(book_id));
-    let sub_page_reply = client.get(&format!("/kb/link/{}", subpage.entity.key.id)).await?;
-    assert_eq!(sub_page_reply.status, StatusCode::FOUND);
+
+    // Verify persisted parent relationship in `oxshelf_page_extensions` and `oxshelf_page_ancestors`.
+    let ext_tbl = prefix.quoted_table(pool.kind(), "oxshelf_page_extensions");
+    let persisted_parent: Option<i64> = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT parent_page_id FROM {ext_tbl} WHERE page_id=?"
+    )))
+    .bind(subpage.entity.key.id as i64)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        persisted_parent,
+        Some(page_id as i64),
+        "move_page_under must persist parent_page_id={page_id} on {conn}"
+    );
+    let ancestors = repo
+        .page_ancestors(&admin, subpage.entity.key.id)
+        .await?
+        .ok_or("subpage ancestors missing")?;
+    assert_eq!(
+        ancestors.iter().map(|e| e.key.id).collect::<Vec<_>>(),
+        vec![page_id],
+        "closure table must record Legacy Rehearsal Page as parent on {conn}"
+    );
+
+    // Verify `[[Legacy Rehearsal Page]]` wikilink resolved to `page_id` and renders as a backlink.
+    let wiki_tbl = prefix.quoted_table(pool.kind(), "oxshelf_wikilinks");
+    let resolved_links: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {wiki_tbl} WHERE from_page_id=? AND resolved_entity_id=? AND resolved_entity_type='page' AND state='resolved'"
+    )))
+    .bind(subpage.entity.key.id as i64)
+    .bind(page_id as i64)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        resolved_links, 1,
+        "wikilink from subpage to Legacy Rehearsal Page must resolve on {conn}"
+    );
+    let parent_page_reply = client
+        .get("/kb/books/legacy-rehearsal-book/page/legacy-rehearsal-page")
+        .await?;
+    assert_eq!(parent_page_reply.status, StatusCode::OK);
+    assert!(
+        parent_page_reply.text()?.contains("Wave 6 Cutover Child"),
+        "parent page must display backlink/child reference to Wave 6 Cutover Child on {conn}"
+    );
 
     let webhooks = WebhookRepo::new(&repo);
     let hook_id = webhooks
@@ -378,74 +422,92 @@ async fn verify_v2_target_runtime(pool: DbPool, prefix: TablePrefix, fixture: Ta
     Ok(())
 }
 
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+struct SeededBookStack {
+    png_bytes: Vec<u8>,
+    rel_path: &'static str,
+    book_id: u64,
+    page_id: u64,
+}
+
+async fn seed_bookstack_rehearsal_source(f: &Fixture) -> Result<SeededBookStack> {
+    // Seed realistic BookStack v26.09.3 source data (41 baseline tables ONLY).
+    SettingsRepo::new(&f.repo)
+        .set("app-name", &json!("Wave 6 Rehearsal Wiki"))
+        .await?;
+    let users_tbl = f.table("users");
+    let admin_hash = php_bcrypt("rehearsal-admin-pass")?;
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {users_tbl} SET name='Jane Van Placeholder', email='admin@rehearsal.test', slug='rehearsal-admin', password=?, email_confirmed=1 WHERE id=1"
+    )))
+    .bind(&admin_hash)
+    .execute(&f.pool)
+    .await?;
+    let mfa_tbl = f.table("mfa_values");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {mfa_tbl} (user_id, method, value) VALUES (1, 'totp', ?)"
+    )))
+    .bind(PHP_LEGACY_TOTP)
+    .execute(&f.pool)
+    .await?;
+
+    // Seed a book, legacy page (pure 41-table BookStack schema), and a restricted gallery image.
+    let entities_tbl = f.table("entities");
+    let containers_tbl = f.table("entity_container_data");
+    let pages_tbl = f.table("entity_page_data");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {entities_tbl} (id, type, name, slug, book_id, chapter_id, priority, created_by, updated_by, owned_by)
+         VALUES (1, 'book', 'Legacy Rehearsal Book', 'legacy-rehearsal-book', NULL, NULL, 0, 1, 1, 1),
+                (1, 'page', 'Legacy Rehearsal Page', 'legacy-rehearsal-page', 1, 0, 1, 1, 1, 1)"
+    )))
+    .execute(&f.pool)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {containers_tbl} (entity_id, entity_type, description, description_html, image_id)
+         VALUES (1, 'book', 'Seeded BookStack book', '<p>Seeded BookStack book</p>', NULL)"
+    )))
+    .execute(&f.pool)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {pages_tbl} (page_id, draft, template, revision_count, editor, html, text, markdown)
+         VALUES (1, 0, 0, 1, 'wysiwyg', '<h2 id=\"bkmrk-intro\">Intro</h2><p>Seeded in BookStack v26.09.3.</p>', 'Intro Seeded in BookStack v26.09.3.', '')"
+    )))
+    .execute(&f.pool)
+    .await?;
+
+    let png_bytes = Image::create(16, 16)?.to_png()?.into_bytes();
+    let rel_path = "gallery/2026-12/rehearsal-restricted.png";
+    let images_tbl = f.table("images");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {images_tbl} (name,url,path,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES ('rehearsal-restricted.png',?,?,'gallery',1,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+    )))
+    .bind(format!("{APP_URL}/uploads/images/{rel_path}"))
+    .bind(format!("/uploads/images/{rel_path}"))
+    .execute(&f.pool)
+    .await?;
+
+    // Populate BookStack's baseline derived indexes so offline `--verify` compares consistent state.
+    JointPermissionBuilder::new(&f.repo).rebuild_for_all().await?;
+    SearchIndex::backfill(&f.repo).await?;
+    Ok(SeededBookStack {
+        png_bytes,
+        rel_path,
+        book_id: 1,
+        page_id: 1,
+    })
+}
+
 #[tokio::test]
-async fn v2_bookstack_mysql_cutover_to_sqlite_and_postgres_rehearsal() -> Result {
+async fn v2_bookstack_mysql_cutover_to_sqlite_rehearsal() -> Result {
     live_bookstack(|f| async move {
         let src_prefix = prefix_of(&f);
         let src_url = std::env::var("TEST_MYSQL_URL")?;
+        let seeded = seed_bookstack_rehearsal_source(&f).await?;
 
-        // Seed realistic BookStack v26.09.3 source data (41 baseline tables ONLY).
-        SettingsRepo::new(&f.repo)
-            .set("app-name", &json!("Wave 6 Rehearsal Wiki"))
-            .await?;
-        let users_tbl = f.table("users");
-        let admin_hash = php_bcrypt("rehearsal-admin-pass")?;
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {users_tbl} SET name='Jane Van Placeholder', email='admin@rehearsal.test', slug='rehearsal-admin', password=?, email_confirmed=1 WHERE id=1"
-        )))
-        .bind(&admin_hash)
-        .execute(&f.pool)
-        .await?;
-        let mfa_tbl = f.table("mfa_values");
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {mfa_tbl} (user_id, method, value) VALUES (1, 'totp', ?)"
-        )))
-        .bind(PHP_LEGACY_TOTP)
-        .execute(&f.pool)
-        .await?;
-
-        // Seed a book, legacy page (pure 41-table BookStack schema), and a restricted gallery image.
-        let entities_tbl = f.table("entities");
-        let containers_tbl = f.table("entity_container_data");
-        let pages_tbl = f.table("entity_page_data");
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {entities_tbl} (id, type, name, slug, book_id, chapter_id, priority, created_by, updated_by, owned_by)
-             VALUES (1, 'book', 'Legacy Rehearsal Book', 'legacy-rehearsal-book', NULL, NULL, 0, 1, 1, 1),
-                    (1, 'page', 'Legacy Rehearsal Page', 'legacy-rehearsal-page', 1, 0, 1, 1, 1, 1)"
-        )))
-        .execute(&f.pool)
-        .await?;
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {containers_tbl} (entity_id, entity_type, description, description_html, image_id)
-             VALUES (1, 'book', 'Seeded BookStack book', '<p>Seeded BookStack book</p>', NULL)"
-        )))
-        .execute(&f.pool)
-        .await?;
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {pages_tbl} (page_id, draft, template, revision_count, editor, html, text, markdown)
-             VALUES (1, 0, 0, 1, 'wysiwyg', '<h2 id=\"bkmrk-intro\">Intro</h2><p>Seeded in BookStack v26.09.3.</p>', 'Intro Seeded in BookStack v26.09.3.', '')"
-        )))
-        .execute(&f.pool)
-        .await?;
-
-        let png_bytes = Image::create(16, 16)?.to_png()?.into_bytes();
-        let rel_path = "gallery/2026-12/rehearsal-restricted.png";
-        let images_tbl = f.table("images");
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {images_tbl} (name,url,path,type,uploaded_to,created_by,updated_by,created_at,updated_at) VALUES ('rehearsal-restricted.png',?,?,'gallery',1,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
-        )))
-        .bind(format!("{APP_URL}/uploads/images/{rel_path}"))
-        .bind(format!("/uploads/images/{rel_path}"))
-        .execute(&f.pool)
-        .await?;
-
-        // Populate BookStack's baseline derived indexes so offline `--verify` compares consistent state.
-        JointPermissionBuilder::new(&f.repo).rebuild_for_all().await?;
-        SearchIndex::backfill(&f.repo).await?;
-        let book_id = 1u64;
-        let page_id = 1u64;
-
-        // 1. Cut over directly from raw BookStack MySQL -> SQLite via `oxshelf migrate-db` CLI!
+        // Cut over directly from raw BookStack MySQL -> SQLite via `oxshelf migrate-db` CLI.
         let sqlite_dir = tempfile::tempdir()?;
         let sqlite_file = sqlite_dir.path().join("rehearsal-v2.sqlite");
         let sqlite_url = format!("sqlite://{}?mode=rwc", sqlite_file.display());
@@ -486,7 +548,7 @@ async fn v2_bookstack_mysql_cutover_to_sqlite_and_postgres_rehearsal() -> Result
             "migrate-db must leave source BookStack MySQL untouched for instant rollback"
         );
 
-        // Boot live v2 WebApp on the cut-over SQLite target and exercise all migrated + v2 features!
+        // Boot live v2 WebApp on the cut-over SQLite target and exercise all migrated + v2 features.
         let sqlite_pool = DbPool::connect(DbKind::Sqlite, &sqlite_url, 4).await?;
         let sqlite_db_path = sqlite_file.display().to_string();
         verify_v2_target_runtime(
@@ -495,82 +557,119 @@ async fn v2_bookstack_mysql_cutover_to_sqlite_and_postgres_rehearsal() -> Result
             TargetFixture {
                 conn: "sqlite",
                 db_database: &sqlite_db_path,
-                restricted_image_rel_path: rel_path,
-                png_bytes: &png_bytes,
-                page_id,
-                book_id,
+                restricted_image_rel_path: seeded.rel_path,
+                png_bytes: &seeded.png_bytes,
+                page_id: seeded.page_id,
+                book_id: seeded.book_id,
             },
         )
         .await?;
         drop(sqlite_pool);
-
-        // 2. When TEST_POSTGRES_URL is configured, ALSO verify MySQL -> PostgreSQL cutover!
-        if let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL")
-            && !pg_url.trim().is_empty()
-        {
-            let suffix: u32 = rand::random();
-            let pg_prefix = format!("w6p{:06x}_", suffix & 0x00ff_ffff);
-            let mut pg_out = Vec::new();
-            let mut pg_err = Vec::new();
-            let pg_code = cli::run_migrate_db(
-                &[
-                    format!("--from={src_url}"),
-                    format!("--to={pg_url}"),
-                    format!("--from-prefix={src_prefix}"),
-                    format!("--to-prefix={pg_prefix}"),
-                    format!("--app-url={APP_URL}"),
-                    "--confirm-offline-source".into(),
-                    "--verify".into(),
-                ],
-                &mut pg_out,
-                &mut pg_err,
-            )
-            .await?;
-            assert_eq!(
-                pg_code,
-                0,
-                "migrate-db MySQL->Postgres failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&pg_out),
-                String::from_utf8_lossy(&pg_err)
-            );
-            let pg_report: Value = serde_json::from_slice(&pg_out)?;
-            assert_eq!(pg_report["matched"], true, "Postgres cutover report: {pg_report}");
-
-            let pg_pool = DbPool::connect(DbKind::Postgres, &pg_url, 4).await?;
-            let pg_verify = verify_v2_target_runtime(
-                pg_pool.clone(),
-                TablePrefix::new(&pg_prefix)?,
-                TargetFixture {
-                    conn: "pgsql",
-                    db_database: "unused",
-                    restricted_image_rel_path: rel_path,
-                    png_bytes: &png_bytes,
-                    page_id,
-                    book_id,
-                },
-            )
-            .await;
-            // Clean up isolated Postgres rehearsal tables regardless of verification outcome.
-            let drop_tables: Vec<String> = oxshelf_core::db::query_scalar(AssertSqlSafe(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_name LIKE ?",
-            ))
-            .bind(format!("{pg_prefix}%"))
-            .fetch_all(&pg_pool)
-            .await?;
-            for table in drop_tables {
-                let _ = pg_pool
-                    .acquire()
-                    .await?
-                    .execute(Sql::new(AssertSqlSafe(format!(
-                        r#"DROP TABLE IF EXISTS "{table}" CASCADE"#
-                    ))))
-                    .await;
-            }
-            drop(pg_pool);
-            pg_verify?;
-        }
-
         Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn v2_bookstack_mysql_cutover_to_postgres_rehearsal() -> Result {
+    let require_pg =
+        in_ci() || std::env::var_os("OXSHELF_REQUIRE_POSTGRES_TESTS").as_deref() == Some("1".as_ref());
+    let pg_url = match std::env::var("TEST_POSTGRES_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ if require_pg => {
+            return Err(
+                "TEST_POSTGRES_URL is required in CI or when OXSHELF_REQUIRE_POSTGRES_TESTS=1".into(),
+            );
+        }
+        _ => return Ok(()),
+    };
+    if std::env::var("TEST_MYSQL_URL")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err(
+            "TEST_MYSQL_URL is required for MySQL -> PostgreSQL cutover rehearsal when TEST_POSTGRES_URL is set"
+                .into(),
+        );
+    }
+
+    live_bookstack(move |f| async move {
+        let src_prefix = prefix_of(&f);
+        let src_url = std::env::var("TEST_MYSQL_URL")?;
+        let seeded = seed_bookstack_rehearsal_source(&f).await?;
+
+        let suffix: u32 = rand::random();
+        let pg_prefix = format!("w6p{:06x}_", suffix & 0x00ff_ffff);
+        let mut pg_out = Vec::new();
+        let mut pg_err = Vec::new();
+        let pg_code = cli::run_migrate_db(
+            &[
+                format!("--from={src_url}"),
+                format!("--to={pg_url}"),
+                format!("--from-prefix={src_prefix}"),
+                format!("--to-prefix={pg_prefix}"),
+                format!("--app-url={APP_URL}"),
+                "--confirm-offline-source".into(),
+                "--verify".into(),
+            ],
+            &mut pg_out,
+            &mut pg_err,
+        )
+        .await?;
+        assert_eq!(
+            pg_code,
+            0,
+            "migrate-db MySQL->Postgres failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&pg_out),
+            String::from_utf8_lossy(&pg_err)
+        );
+        let pg_report: Value = serde_json::from_slice(&pg_out)?;
+        assert_eq!(pg_report["matched"], true, "Postgres cutover report: {pg_report}");
+
+        // Verify rollback safety: source MySQL BookStack database was NOT mutated.
+        let src_tables: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{src_prefix}oxshelf_migrations'"
+        )))
+        .fetch_all(&f.pool)
+        .await?;
+        assert!(
+            src_tables.is_empty(),
+            "migrate-db must leave source BookStack MySQL untouched for instant rollback"
+        );
+
+        let pg_pool = DbPool::connect(DbKind::Postgres, &pg_url, 4).await?;
+        let pg_verify = verify_v2_target_runtime(
+            pg_pool.clone(),
+            TablePrefix::new(&pg_prefix)?,
+            TargetFixture {
+                conn: "pgsql",
+                db_database: "unused",
+                restricted_image_rel_path: seeded.rel_path,
+                png_bytes: &seeded.png_bytes,
+                page_id: seeded.page_id,
+                book_id: seeded.book_id,
+            },
+        )
+        .await;
+
+        // Clean up isolated Postgres rehearsal tables regardless of verification outcome.
+        let drop_tables: Vec<String> = oxshelf_core::db::query_scalar(AssertSqlSafe(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_name LIKE ?",
+        ))
+        .bind(format!("{pg_prefix}%"))
+        .fetch_all(&pg_pool)
+        .await?;
+        for table in drop_tables {
+            let _ = pg_pool
+                .acquire()
+                .await?
+                .execute(Sql::new(AssertSqlSafe(format!(
+                    r#"DROP TABLE IF EXISTS "{table}" CASCADE"#
+                ))))
+                .await;
+        }
+        drop(pg_pool);
+        pg_verify
     })
     .await
 }
@@ -588,10 +687,38 @@ async fn v2_oxshelf_v011_cutover_preserves_revoked_access_mcp() -> Result {
     let src_repo = Repository::new(src_pool.clone(), src_prefix.clone()).with_domain_hook(SearchIndex);
     let admin = src_repo.user_context(1).await?;
 
-    // Create a role that holds `access-api` ONLY (explicitly WITHOUT `access-mcp`!).
+    // Create a role WITH both `access-api` and `access-mcp`, verify the grant exists, then
+    // explicitly revoke `access-mcp` before cutover so the test proves revocation survives cutover.
     let api_only_role = src_repo
         .create_role(
             &admin,
+            &RoleInput {
+                name: "API Without MCP",
+                description: "Initially granted access-mcp, then explicitly revoked",
+                permissions: &[
+                    Permission::AccessApi,
+                    Permission::AccessMcp,
+                    Permission::BookViewAll,
+                    Permission::PageViewAll,
+                ],
+                ..Default::default()
+            },
+        )
+        .await?;
+    let src_perms = src_prefix.quoted_table(DbKind::Sqlite, "role_permissions");
+    let src_pivot = src_prefix.quoted_table(DbKind::Sqlite, "permission_role");
+    let initial_mcp: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {src_pivot} pr JOIN {src_perms} p ON p.id=pr.permission_id WHERE pr.role_id=? AND p.name='access-mcp'"
+    )))
+    .bind(api_only_role.id)
+    .fetch_one(&src_pool)
+    .await?;
+    assert_eq!(initial_mcp, 1, "access-mcp must be granted before revocation");
+
+    src_repo
+        .update_role(
+            &admin,
+            api_only_role.id,
             &RoleInput {
                 name: "API Without MCP",
                 description: "Explicitly revoked access-mcp before v2 cutover",
@@ -604,6 +731,16 @@ async fn v2_oxshelf_v011_cutover_preserves_revoked_access_mcp() -> Result {
             },
         )
         .await?;
+    let revoked_mcp: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {src_pivot} pr JOIN {src_perms} p ON p.id=pr.permission_id WHERE pr.role_id=? AND p.name='access-mcp'"
+    )))
+    .bind(api_only_role.id)
+    .fetch_one(&src_pool)
+    .await?;
+    assert_eq!(
+        revoked_mcp, 0,
+        "access-mcp must be revoked in source before cutover"
+    );
 
     // Emulate an OxShelf v0.1.1 (`LegacyOxShelf`) database by dropping all v2 additive tables
     // and removing v2 entries from `oxshelf_migrations` (leaving only the v0.1.1 MCP batches).
@@ -732,7 +869,9 @@ async fn v2_permission_filtered_bookstack_zip_export_fixture() -> Result {
             Some(secret_chapter.entity.key.id),
             &PageInput {
                 name: Some("Top Secret Page"),
-                html: Some("<h2 id=\"secret-heading\">Classified</h2><p>TOP_SECRET_INCLUDE_BODY_999</p>"),
+                html: Some(
+                    "<div id=\"secret-heading\"><h2>Classified</h2><p>TOP_SECRET_INCLUDE_BODY_999</p></div>",
+                ),
                 ..Default::default()
             },
         )
@@ -827,6 +966,10 @@ async fn v2_permission_filtered_bookstack_zip_export_fixture() -> Result {
             .await?;
     }
 
+    let admin_token = ApiTokenRepo::new(&repo)
+        .create(&admin, admin.id(), "Admin Export Token", None)
+        .await?;
+    let admin_auth = format!("Token {}:{}", admin_token.token.token_id, admin_token.secret);
     let created_token = ApiTokenRepo::new(&repo)
         .create(&admin, exporter.id, "Exporter Token", None)
         .await?;
@@ -835,6 +978,44 @@ async fn v2_permission_filtered_bookstack_zip_export_fixture() -> Result {
     let app = Arc::new(WebApp::new(config, repo, services, tmp.path())?);
     let router = app.manual_queue_router();
 
+    // Positive control: an authorized admin export MUST expand `{{@secret_page#secret-heading}}`
+    // inside `Visible Parent Guide` and include the restricted chapters/pages.
+    let admin_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/kb/api/books/{}/export/zip", book.entity.key.id))
+                .header(header::AUTHORIZATION, &admin_auth)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(admin_resp.status(), StatusCode::OK);
+    let admin_zip = to_bytes(admin_resp.into_body(), 8 * 1024 * 1024).await?;
+    let mut admin_archive = ZipArchive::new(Cursor::new(admin_zip))?;
+    let mut admin_json_raw = String::new();
+    admin_archive
+        .by_name("data.json")?
+        .read_to_string(&mut admin_json_raw)?;
+    let admin_json: Value = serde_json::from_str(&admin_json_raw)?;
+    let admin_visible_parent_html = admin_json["book"]["pages"]
+        .as_array()
+        .and_then(|pages| {
+            pages
+                .iter()
+                .find(|p| p["name"] == "Visible Parent Guide")
+                .and_then(|p| p["html"].as_str())
+        })
+        .ok_or("admin ZIP missing Visible Parent Guide")?;
+    assert!(
+        admin_visible_parent_html.contains("TOP_SECRET_INCLUDE_BODY_999"),
+        "authorized admin ZIP export must expand #secret-heading include inside Visible Parent Guide: {admin_visible_parent_html}"
+    );
+    assert!(admin_json_raw.contains("Top Secret Chapter"));
+    assert!(admin_json_raw.contains("Restricted Sibling Subpage"));
+
+    // Restricted exporter: must export visible content ONLY and omit restricted chapters,
+    // sub-pages, and the hidden `#secret-heading` include body.
     let resp = router
         .oneshot(
             Request::builder()
@@ -875,6 +1056,7 @@ async fn v2_permission_filtered_bookstack_zip_export_fixture() -> Result {
     for forbidden in [
         "Top Secret Chapter",
         "Top Secret Page",
+        "Classified",
         "TOP_SECRET_INCLUDE_BODY_999",
         "Restricted Sibling Subpage",
         "RESTRICTED_SUBPAGE_SECRET_777",

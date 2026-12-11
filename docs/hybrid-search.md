@@ -9,8 +9,9 @@ Combine BookStack-compatible lexical search with optional semantic vector embedd
 Out of the box, `EMBEDDINGS_PROVIDER` defaults to `none`:
 
 - OxShelf makes **zero outbound network requests** to any embedding service.
-- Search runs over BookStack's permission-filtered `search_terms` index (and PostgreSQL `tsvector` ranking on PostgreSQL) across `/search`, the `Cmd+K` / `Ctrl+K` command palette, `/api/search`, and MCP `search_wiki`.
+- Lexical search runs over BookStack's permission-filtered `search_terms` index on all four database engines across `/search`, the `Cmd+K` / `Ctrl+K` command palette, `/api/search`, and MCP `search_wiki`.
 - All BookStack search filters (`{type:page}`, `[tag=value]`, `{in_name:...}`, `{updated_after:...}`, `{created_by:...}`, `{is_template}`) work identically in both lexical-only and hybrid modes.
+- When embeddings are enabled, hybrid RRF ranking applies to `/search`, the `Cmd+K` / `Ctrl+K` command palette, and MCP `search_wiki`; `/api/search` remains BookStack-compatible lexical search (preserving BookStack's flat-page REST API visibility semantics).
 
 ## Strict zero-delta permission invariant
 
@@ -31,7 +32,7 @@ Every hybrid search and near-duplicate query enforces a strict non-interference 
 
 OxShelf stores portable float32 vectors in `oxshelf_page_embeddings` on **all four database engines** (PostgreSQL, SQLite, MySQL 8.0+, and MariaDB 10.6+):
 
-- **PostgreSQL with `pgvector`:** When the `vector` extension is installed in your PostgreSQL database, `oxshelf migrate` automatically maintains a native `pgvector` mirror column synced under the domain lock and runs exact cosine scoring in PostgreSQL over the eligible candidate IDs.
+- **PostgreSQL with `pgvector`:** When the `vector` extension is installed in your PostgreSQL database, `oxshelf migrate` automatically maintains a dedicated `oxshelf_page_embeddings_pgv` mirror table synced from `oxshelf_page_embeddings` under the domain lock and runs exact cosine scoring in PostgreSQL over the eligible candidate IDs.
 - **PostgreSQL without `pgvector`, SQLite, MySQL, and MariaDB:** OxShelf streams eligible page chunks in bounded batches and computes exact cosine similarity in Rust — no database extension is required.
 
 To install `pgvector` on PostgreSQL before running `oxshelf migrate`:
@@ -44,8 +45,8 @@ CREATE EXTENSION IF NOT EXISTS vector;
 
 Embeddings have a **dedicated egress policy** that never widens BookStack's webhook `ALLOWED_SSR_HOSTS` or `OXSHELF_ALLOW_INTERNAL_SSR` settings:
 
-- `EMBEDDINGS_ENDPOINT` requires `https://` by default (opt in to plain `http://` only for trusted local/private services with `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`).
-- Private, loopback, link-local, and CGNAT IPs are blocked by default via DNS-pinned `SsrUrlValidator` (opt in explicitly for local Ollama or private network hosts with `EMBEDDINGS_ALLOW_INTERNAL=true`).
+- `EMBEDDINGS_ENDPOINT` requires `https://` at startup unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true` is set for trusted local/private services.
+- At request time, private, loopback, link-local, and CGNAT IPs are blocked via DNS-pinned `SsrUrlValidator` unless you explicitly opt in with `EMBEDDINGS_ALLOW_INTERNAL=true` (for local Ollama or private network hosts).
 - Outbound embedding HTTP calls **never follow redirects**, cap response bodies at **4 MiB**, cap vector dimensions at **4096**, and hold `EMBEDDINGS_API_KEY` in a zeroizing secret wrapper redacted from `Debug` logs.
 
 ### Option A: Local Ollama (self-hosted, zero external APIs)
@@ -86,7 +87,7 @@ EMBEDDINGS_MIN_SIMILARITY=0.25
 | --- | --- | --- |
 | `EMBEDDINGS_PROVIDER` | `none` | `none` (also `false`/`off`), `openai_compatible` (`openai-compatible`), or `ollama`. |
 | `EMBEDDINGS_ENDPOINT` | unset | Required when enabled. `https://` unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`; rejects userinfo, fragments, and control characters. |
-| `EMBEDDINGS_MODEL` | unset | Required when enabled (1–128 characters, no control characters). |
+| `EMBEDDINGS_MODEL` | unset | Required when enabled (1–128 UTF-8 bytes, no control characters). |
 | `EMBEDDINGS_API_KEY` | unset | Optional Bearer token sent to the configured endpoint origin only (never across redirects; redacted in `Debug`). |
 | `EMBEDDINGS_DIMENSIONS` | provider default | Optional positive integer `1..=4096` (`0` or unset uses the model's native dimension). |
 | `EMBEDDINGS_ALLOW_INTERNAL` | `false` | Permits loopback/private/link-local/CGNAT IPs for `EMBEDDINGS_ENDPOINT` without widening webhook SSRF rules. |

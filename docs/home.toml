@@ -3,7 +3,7 @@
 
 tagline = "A self-hosted knowledge base and wiki compatible with BookStack v26.09.3."
 lead = "OxShelf is a Rust port of BookStack v26.09.3 built on Laravel for Rust 0.3. It runs on PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+, embeds a strict-CSP v2 shell, inline Tiptap block and CodeMirror 6 Markdown editors, nested sub-pages, [[wikilinks]], optional RRF hybrid search, OpenAPI 3.1 + Scalar docs, signed webhooks, watch digests, templates, icons, and 53 locales in a single executable, plus an OAuth 2.1 MCP server and OpenTelemetry tracing."
-install = "cargo install --locked oxshelf@0.2"
+install = "cargo install --locked oxshelf"
 
 [[feature]]
 title = "Multi-database and BookStack cutover"
@@ -31,10 +31,10 @@ text = "Embeds views, icons, locales, and JS/CSS bundles in one executable, ship
 
 [[example]]
 title = "Boot a local SQLite wiki"
-text = "Install the single binary, point DB_CONNECTION at SQLite (or PostgreSQL / MySQL / MariaDB), initialize the schema, create an administrator, and start the HTTP server."
+text = "Build from main for every feature on this branch including hybrid search, Scalar OpenAPI 3.1, signed webhooks, and watch digests (or install the published 0.2 release with cargo install --locked oxshelf@0.2), point DB_CONNECTION at SQLite (or PostgreSQL / MySQL / MariaDB), initialize the schema, create an administrator, and start the HTTP server."
 lang = "sh"
 code = """
-cargo install --locked oxshelf@0.2
+cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf
 oxshelf migrate
 oxshelf bookstack:create-admin
 oxshelf serve

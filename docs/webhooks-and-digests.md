@@ -60,6 +60,7 @@ export function verifyOxShelfSignature(
   secret: string,
   toleranceSeconds = 300,
 ): boolean {
+  if (!secret || toleranceSeconds < 0) return false;
   let timestamp: number | null = null;
   const signatures: string[] = [];
 
@@ -70,7 +71,9 @@ export function verifyOxShelfSignature(
     const value = part.slice(idx + 1).trim();
     if (key === "t") {
       if (timestamp !== null || !/^-?\d+$/.test(value)) return false;
-      timestamp = Number(value);
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed)) return false;
+      timestamp = parsed;
     } else if (key === "v1" && /^[0-9a-fA-F]{64}$/.test(value)) {
       signatures.push(value.toLowerCase());
     }
@@ -107,6 +110,8 @@ def verify_oxshelf_signature(
     secret: str,
     tolerance_seconds: int = 300,
 ) -> bool:
+    if not secret or tolerance_seconds < 0:
+        return False
     timestamp = None
     signatures = []
     for part in header.split(","):
@@ -114,14 +119,19 @@ def verify_oxshelf_signature(
             continue
         key, value = (s.strip() for s in part.split("=", 1))
         if key == "t":
-            if timestamp is not None:
+            if timestamp is not None or not value.isascii():
                 return False
             try:
                 timestamp = int(value)
             except ValueError:
                 return False
         elif key == "v1" and len(value) == 64:
-            signatures.append(value.lower())
+            try:
+                decoded = bytes.fromhex(value)
+            except ValueError:
+                continue
+            if len(decoded) == 32:
+                signatures.append(decoded)
 
     if timestamp is None or not signatures:
         return False
@@ -132,7 +142,7 @@ def verify_oxshelf_signature(
         secret.encode("utf-8"),
         f"{timestamp}.".encode("ascii") + raw_body,
         hashlib.sha256,
-    ).hexdigest()
+    ).digest()
     return any(hmac.compare_digest(expected, sig) for sig in signatures)
 ```
 
@@ -152,6 +162,9 @@ import (
 )
 
 func VerifyOxShelfSignature(header string, rawBody []byte, secret string, tolerance time.Duration) bool {
+	if secret == "" || tolerance < 0 {
+		return false
+	}
 	var (
 		hasTS      bool
 		ts         int64
@@ -185,11 +198,15 @@ func VerifyOxShelfSignature(header string, rawBody []byte, secret string, tolera
 	if !hasTS || len(signatures) == 0 {
 		return false
 	}
-	delta := time.Since(time.Unix(ts, 0))
-	if delta < 0 {
-		delta = -delta
+	now := time.Now().Unix()
+	maxSkew := int64(tolerance / time.Second)
+	var diff uint64
+	if now >= ts {
+		diff = uint64(now) - uint64(ts)
+	} else {
+		diff = uint64(ts) - uint64(now)
 	}
-	if delta > tolerance {
+	if diff > uint64(maxSkew) {
 		return false
 	}
 

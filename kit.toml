@@ -53,11 +53,12 @@ package = "laravel-rust-format"
 why = "String, number and date formatting helpers across wiki views"
 
 [ci]
-services = ["mysql"]                   # postgres, redis, mysql: started by `kit ci` in CI
+services = ["mysql", "postgres"]            # postgres, redis, mysql: started by `kit ci` in CI
 run_examples = ["quickstart"]               # examples to run, not just build
 
 [ci.env]
 TEST_MYSQL_URL = "{mysql_url}"
+TEST_POSTGRES_URL = "{postgres_url}"
 
 [ci.skip]
 # step = "Why this step doesn't apply, in a sentence."

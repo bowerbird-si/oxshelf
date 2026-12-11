@@ -4,10 +4,14 @@ use oxshelf_core::schema::TablePrefix;
 
 pub(super) type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 pub(super) fn test_url() -> Result<Option<String>> {
     let Some(url) = std::env::var_os("TEST_MYSQL_URL") else {
-        if std::env::var_os("OXSHELF_REQUIRE_MYSQL_TESTS").as_deref() == Some("1".as_ref()) {
-            return Err("TEST_MYSQL_URL is required when OXSHELF_REQUIRE_MYSQL_TESTS=1".into());
+        if std::env::var_os("OXSHELF_REQUIRE_MYSQL_TESTS").as_deref() == Some("1".as_ref()) || in_ci() {
+            return Err("TEST_MYSQL_URL is required in CI or when OXSHELF_REQUIRE_MYSQL_TESTS=1".into());
         }
         return Ok(None);
     };

@@ -13,22 +13,25 @@ Install OxShelf, configure a SQLite, PostgreSQL, MySQL 8.0+, or MariaDB 10.6+ da
 
 ## Install
 
-Install the single binary from crates.io:
+Install from `main` to get every feature documented in these guides (including hybrid search / `search:reindex-embeddings`, OpenAPI 3.1 / Scalar `/api/reference`, signed webhooks, and `notifications:send-digests`, which follow `v0.2.0`):
 
 ```sh
-cargo install --locked oxshelf@0.2
+cargo install --locked --git https://github.com/bowerbird-si/oxshelf oxshelf
 ```
 
-Or use one of the prebuilt distribution channels:
+Or build from a local checkout:
 
+```sh
+git clone https://github.com/bowerbird-si/oxshelf.git
+cd oxshelf
+cargo build --locked --release -p oxshelf --bin oxshelf
+```
+
+To install the latest published `v0.2.0` release (Waves 0–3 on `laravel-rust` 0.3, without the post-`v0.2.0` hybrid search, OpenAPI/Scalar, signed webhook, and watch digest additions):
+
+- **crates.io:** `cargo install --locked oxshelf@0.2`
 - **Prebuilt Linux archives (`x86_64` and `aarch64`):** Download a verified tarball from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases) and extract the `oxshelf` binary.
 - **OCI container image:** Pull `ghcr.io/bowerbird-si/oxshelf:0.2.0` (see [Container deployment with `/data` volume](cli-and-operations.md#container-deployment-with-data-volume)).
-- **From source:**
-  ```sh
-  git clone https://github.com/bowerbird-si/oxshelf.git
-  cd oxshelf
-  cargo build --locked --release -p oxshelf --bin oxshelf
-  ```
 
 ## Create a minimal `.env`
 

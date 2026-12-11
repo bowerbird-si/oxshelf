@@ -1,6 +1,6 @@
 # Sub-pages, wikilinks, and knowledge graph
 
-Organize documentation beyond flat chapters with nested sub-pages, first-class `[[wikilinks]]`, bi-directional backlinks, DOM-safe hover previews, and permission-filtered knowledge graphs.
+Organize documentation beyond flat chapters with nested sub-pages, first-class `[[wikilinks]]`, bi-directional backlinks, DOM-safe hover previews, and a permission-filtered local knowledge graph.
 
 ## Nested sub-pages
 
@@ -18,7 +18,7 @@ OxShelf enforces a strict, consistent hierarchy visibility rule across **every**
 
 - Parent book visibility is always required.
 - If an intermediate chapter or ancestor page is restricted from the viewer, the descendant subtree is not disclosed and hidden ancestor titles are never exposed in breadcrumbs, hover previews, or backlinks.
-- Revoking access to an ancestor chapter or parent page immediately hides descendants and their private media/attachments on subsequent requests (`Cache-Control: private, no-store`).
+- Revoking access to an ancestor chapter or parent page immediately hides descendants and their private media/attachments (`Cache-Control: private, no-store`) as well as hover previews (`Cache-Control: private, no-cache` with permission-checked ETags and `Vary: Cookie`) on subsequent requests.
 
 ## First-class `[[wikilinks]]`
 
@@ -43,12 +43,15 @@ Every parsed wikilink is indexed in `oxshelf_wikilinks` with a stable `(resolved
 ## Bi-directional backlinks and hover previews
 
 - **Backlinks panel:** Every page displays incoming links from both `[[wikilinks]]` and standard internal page links in the right drawer (and mobile drawer tabs). Both the linking page and its visible ancestor chain are checked **before** computing counts or applying result limits, so restricted incoming links never increment the visible backlink counter.
-- **Hover previews:** Hovering an internal page link or wikilink fetches a permission-checked JSON preview returning title, visible breadcrumb path, plain-text excerpt, workflow status, and last updated timestamp. Previews render exclusively via DOM `textContent` nodes (never `innerHTML`) and invalidate immediately when the page is edited or published inline.
+- **Hover previews:** Hovering an internal page link or wikilink fetches a permission-checked JSON preview (`Cache-Control: private, no-cache`, `Vary: Cookie`, permission-checked `ETag`) returning title, visible breadcrumb path, plain-text excerpt, workflow status, and last updated timestamp. Previews render exclusively via DOM `textContent` nodes (never `innerHTML`) and invalidate immediately when the page is edited or published inline.
 
-## Local and workspace graph views
+## Local knowledge graph
 
-- **Local graph:** Displays the bounded 1–2 hop neighborhood around the current page (incoming and outgoing links, capped node count) directly inside the reader drawer, updating automatically when you publish edits inline.
-- **Workspace graph:** Visualizes visible page connections across a book or workspace, filtered strictly through `PermissionApplicator` on both endpoints and every intermediate hop so invisible pages never appear as nodes, edges, or count deltas.
+The reader drawer includes an interactive **Local graph** view centered on the current entity:
+
+- **1-hop and 2-hop neighborhood:** Renders incoming and outgoing visible links (both `[[wikilinks]]` and internal page references) within 1 or 2 hops of the active entity (`?hops=1` or `?hops=2`), bounded at 64 nodes and 128 edges so large wikis stay fast.
+- **Strict permission filtering:** Every node, edge, and intermediate hop is filtered through `PermissionApplicator` and hierarchy visibility rules so invisible pages never appear as nodes, edges, or count deltas.
+- **Live refresh:** Publishing edits inline updates the open Local graph automatically without reloading the page.
 
 ## Workflow status and library filtering
 

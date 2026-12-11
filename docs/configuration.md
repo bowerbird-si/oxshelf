@@ -59,7 +59,7 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 | `DB_HOST` | `127.0.0.1` | Hostname, IPv4, IPv6, or BookStack `host:port` / `[::1]:port` syntax for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. An inline port in `DB_HOST` overrides `DB_PORT`. |
 | `DB_PORT` | `3306` (`5432` for PostgreSQL) | Positive 16-bit TCP port (`1..=65535`). Ignored for `sqlite`. |
 | `DB_SOCKET` | unset | Optional Unix socket path (or socket directory for PostgreSQL); takes precedence over TCP `DB_HOST`/`DB_PORT` when non-empty. Ignored for `sqlite`. |
-| `DB_DATABASE` | `bookstack` (`oxshelf.sqlite` for SQLite) | Target MySQL 8.0+, MariaDB 10.6+, or PostgreSQL 17+ database name, or filesystem path to the SQLite database file (in-memory `:memory:` paths are rejected for server deployments). |
+| `DB_DATABASE` | `bookstack` (`oxshelf.sqlite` for SQLite) | Target MySQL 8.0+, MariaDB 10.6+, or PostgreSQL 15+ database name, or filesystem path to the SQLite database file (in-memory `:memory:` paths are rejected for server deployments). |
 | `DB_USERNAME` | `bookstack` | Database account username for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. |
 | `DB_PASSWORD` | empty | Database account password for MySQL, MariaDB, and PostgreSQL. Ignored for `sqlite`. |
 | `DB_TABLE_PREFIX` | empty | ASCII letters, digits, and `_` only, sized so the longest prefixed foreign-key identifier (`permission_role_permission_id_foreign`) fits within MySQL's 64-byte identifier limit. Invalid values return `ConfigError::Prefix(InvalidPrefix)`. |
@@ -280,7 +280,7 @@ Semantic embeddings are **disabled by default** (`EMBEDDINGS_PROVIDER=none`) wit
 | --- | --- | --- |
 | `EMBEDDINGS_PROVIDER` | `none` | Accepts `none` (`false`/`off`), `openai_compatible` (`openai-compatible`), or `ollama`. Any other value returns `ConfigError::Invalid("EMBEDDINGS_PROVIDER")`. |
 | `EMBEDDINGS_ENDPOINT` | unset | Required when `EMBEDDINGS_PROVIDER` is enabled. Must be `https://` unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`; rejects userinfo, fragments, and control characters. Outbound calls never follow redirects. |
-| `EMBEDDINGS_MODEL` | unset | Required when enabled (1–128 characters, no control characters). |
+| `EMBEDDINGS_MODEL` | unset | Required when enabled (1–128 UTF-8 bytes, no control characters). |
 | `EMBEDDINGS_API_KEY` | unset | Optional Bearer token held in a zeroizing wrapper, redacted in `Debug`, and sent strictly to `EMBEDDINGS_ENDPOINT`'s origin. |
 | `EMBEDDINGS_DIMENSIONS` | provider default | Optional positive integer `1..=4096` (`0` or unset uses the model's native dimension). |
 | `EMBEDDINGS_ALLOW_INTERNAL` | `false` | Startup-validated boolean permitting loopback, private, link-local, or CGNAT IPs for `EMBEDDINGS_ENDPOINT` only (for local Ollama or private clusters). |

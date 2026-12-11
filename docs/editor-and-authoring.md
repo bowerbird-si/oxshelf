@@ -44,7 +44,7 @@ Every block-edited document is validated in Rust against `oxshelf_core::doc` (`d
 ### Supported nodes and marks
 
 - **Core blocks:** `doc`, `paragraph`, `text`, `heading` (levels 1–6 with validated anchor IDs), `bulletList`, `orderedList`, `listItem`, `taskList`, `taskItem`, `hardBreak`, `blockquote`, `codeBlock`, `horizontalRule`, `table` (with `colspan`/`rowspan` normalization), and `image`.
-- **OxShelf blocks and inline nodes:** `callout` (`info`, `success`, `warning`, `danger`), `details` (collapsible disclosure), `drawing` (Excalidraw scenes and legacy draw.io diagrams), `includeTag` (`{{@123#section}}`), `wikilink`, `mention`, and `mermaid`.
+- **OxShelf blocks and inline nodes:** `callout` (`info`, `success`, `warning`, `danger`), `details` (collapsible disclosure), `drawing` (legacy draw.io diagrams and preserved Excalidraw scene payloads with preview image URLs), `includeTag` (`{{@123#section}}`), `wikilink`, `mention`, and `mermaid`.
 - **Marks:** `bold`, `italic`, `strike`, `code`, `underline`, and `link` (strict `http:`, `https:`, `mailto:`, and relative/fragment URL allowlist).
 
 ### Hard resource bounds
@@ -80,7 +80,7 @@ Non-UI writers (REST API `PUT /api/pages/{id}`, MCP `update_page`, ZIP import, a
 ## Diagrams, drawings, and media
 
 - **Mermaid diagrams:** Rendered client-side with the pinned self-hosted Mermaid bundle (`securityLevel: 'strict'`, `htmlLabels: false`) and collision-free render IDs so diagram cleanup can never touch page headings or shell chrome.
-- **Drawings:** Supports both interactive Excalidraw scenes and legacy BookStack draw.io drawings (controlled by `DRAWIO` and `DISABLE_EXTERNAL_SERVICES`).
+- **Drawings:** Supports legacy BookStack draw.io drawings (controlled by `DRAWIO` and `DISABLE_EXTERNAL_SERVICES`). In the block editor, the `drawing` node displays a drawing's preview image URL and preserves embedded Excalidraw scene JSON losslessly across edits, autosave, and publish (without an embedded interactive Excalidraw canvas editor).
 - **Media and attachments:** Uploaded through reactive `oxwire` components (`WithFileUploads`) honoring `FILE_UPLOAD_SIZE_LIMIT`, `OXSHELF_UPLOAD_SPOOL_LIMIT_MIB`, and all four storage modes (`local`, `local_secure`, `local_secure_restricted`, `s3`). Every upload ticket, ingress byte stream, and preview checks page edit and media permissions live under the domain lock.
 
 ## Workflow status and frontmatter

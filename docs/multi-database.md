@@ -8,7 +8,7 @@ OxShelf maintains one portable schema across all four engines (all 41 BookStack 
 
 | Engine | `DB_CONNECTION` | Best fit | Notes |
 | --- | --- | --- | --- |
-| **PostgreSQL 15+** | `pgsql` / `postgres` / `postgresql` | Production teams, multi-worker deployments, hybrid search | Native `tsvector` lexical ranking and optional automatic `pgvector` mirror (`CREATE EXTENSION vector`). |
+| **PostgreSQL 15+** | `pgsql` / `postgres` / `postgresql` | Production teams, multi-worker deployments, hybrid search | BookStack-compatible `search_terms` lexical ranking and optional automatic `pgvector` mirror table (`oxshelf_page_embeddings_pgv` via `CREATE EXTENSION vector`). |
 | **SQLite 3** | `sqlite` | Single-node self-hosting, personal/small-team wikis, zero external DB daemon | Local filesystem file (no `:memory:` for `serve`); WAL mode, `STRICT` tables, foreign keys enabled, single-writer serialized cleanly. |
 | **MySQL 8.0+** | `mysql` | Existing BookStack deployments and MySQL infrastructure | Requires `utf8mb4_0900_bin` collation and `utf8mb4_unicode_ci` database default. Supports in-place upgrade from BookStack v26.09.3. |
 | **MariaDB 10.6+** | `mariadb` | Existing BookStack deployments and MariaDB infrastructure | Requires `utf8mb4_nopad_bin` collation and `utf8mb4_unicode_ci` database default. Supports in-place upgrade from BookStack v26.09.3. |
@@ -75,10 +75,26 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 1. **Quiesce and back up:** Drain pending webhooks/notifications in `jobs`, stop all web processes, workers, and cron/systemd timers on both source and target, and take a coordinated backup of the source database, `storage/`, `public/uploads/`, `themes/`, and `.env` (including `APP_KEY`).
 2. **Provision an empty target:** Create a blank PostgreSQL database (or empty schema), MySQL/MariaDB database (`utf8mb4` / `utf8mb4_unicode_ci`), or non-existent SQLite file path on local storage.
 3. **Copy and verify in one pass:**
+
+   MySQL/MariaDB to PostgreSQL:
+
    ```sh
    oxshelf migrate-db \
      --from="mysql://bookstack:<pw>@127.0.0.1:3306/bookstack" \
      --to="postgres://oxshelf:<pw>@127.0.0.1:5432/oxshelf?sslmode=verify-full&sslrootcert=/srv/oxshelf/pg-ca.pem" \
+     --from-prefix="" \
+     --to-prefix="" \
+     --app-url="https://wiki.example.test/kb" \
+     --confirm-offline-source \
+     --verify
+   ```
+
+   MySQL/MariaDB to a new file-backed SQLite target (pass `?mode=rwc` so SQLite creates the file):
+
+   ```sh
+   oxshelf migrate-db \
+     --from="mysql://bookstack:<pw>@127.0.0.1:3306/bookstack" \
+     --to="sqlite:///srv/oxshelf/oxshelf.sqlite?mode=rwc" \
      --from-prefix="" \
      --to-prefix="" \
      --app-url="https://wiki.example.test/kb" \

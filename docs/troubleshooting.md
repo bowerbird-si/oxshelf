@@ -39,15 +39,15 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 
 ## `ConfigError::Invalid("EMBEDDINGS_*")` or local Ollama blocked
 
-- **Symptom:** Startup fails with `invalid EMBEDDINGS_ENDPOINT` / `invalid EMBEDDINGS_MODEL`, or `oxshelf search:reindex-embeddings` fails connecting to `http://127.0.0.1:11434/api/embed`.
-- **Cause:** When `EMBEDDINGS_PROVIDER` is enabled (`openai_compatible` or `ollama`), OxShelf requires `EMBEDDINGS_ENDPOINT` and `EMBEDDINGS_MODEL`, enforces `https://` unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`, blocks private/loopback IPs unless `EMBEDDINGS_ALLOW_INTERNAL=true`, and never follows redirects.
+- **Symptom:** Startup fails with `invalid EMBEDDINGS_ENDPOINT` / `invalid EMBEDDINGS_MODEL`, or `oxshelf search:reindex-embeddings` fails at runtime when connecting to `http://127.0.0.1:11434/api/embed`.
+- **Cause:** When `EMBEDDINGS_PROVIDER` is enabled (`openai_compatible` or `ollama`), startup requires `EMBEDDINGS_ENDPOINT` and `EMBEDDINGS_MODEL` and enforces `https://` unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`. At request time, outbound calls block private/loopback IPs unless `EMBEDDINGS_ALLOW_INTERNAL=true` and never follow redirects.
 - **Fix:** For local Ollama, explicitly set `EMBEDDINGS_ALLOW_INTERNAL=true` and `EMBEDDINGS_ALLOW_INSECURE_HTTP=true` alongside `EMBEDDINGS_ENDPOINT=http://127.0.0.1:11434/api/embed` and `EMBEDDINGS_MODEL=<model>`. Keep `ALLOWED_SSR_HOSTS` scoped to webhooks only — embeddings use their own egress settings.
 
 ## Signed webhook fails delivery with secret or redirect error
 
 - **Symptom:** The delivery inspector at `/settings/webhooks/{id}` shows a terminal `failed` attempt mentioning `APP_KEY`, secret decryption, or redirects.
-- **Cause:** Signed webhooks fail closed when `APP_KEY` is missing or rotated without re-generating webhook secrets, or when the webhook endpoint responds with a cross-origin redirect or a `301`/`302`/`303` redirect (which would leak `X-OxShelf-Signature` or change `POST` to `GET`).
-- **Fix:** Restore the original `APP_KEY` (or click **Generate secret** / **Rotate secret** on the webhook to re-encrypt under the current `APP_KEY`), and point the webhook endpoint directly at its final canonical URL (same-origin `307`/`308` redirects are allowed; cross-origin redirects are blocked).
+- **Cause:** Signed webhooks fail closed when `APP_KEY` is missing or changed without replacing encrypted secrets (any non-NULL primary or previous ciphertext that cannot be decrypted with the current `APP_KEY` aborts delivery, even after rotation overlap expires), or when the webhook endpoint responds with a cross-origin redirect or a `301`/`302`/`303` redirect (which would leak `X-OxShelf-Signature` or change `POST` to `GET`).
+- **Fix:** Restore the original `APP_KEY`, or click **Generate secret** on `/settings/webhooks/{id}` (which replaces the primary secret and clears any undecryptable previous secret — note that **Rotate secret** alone retains the old ciphertext as `previous_secret_ciphertext` until you also click **Finalize rotation**). Point the webhook endpoint directly at its final canonical URL (same-origin `307`/`308` redirects are allowed; cross-origin redirects are blocked).
 
 ## `oxshelf migrate-db` reports `target has an interrupted import`
 

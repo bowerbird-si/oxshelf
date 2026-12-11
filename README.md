@@ -40,7 +40,7 @@ to initialize or recognize the BookStack v26.09.3 baseline and serve the wiki un
 embeds its templates, icons, 53 locales, and strict-CSP v2 frontend bundles in a single executable and includes standard
 authentication, TOTP and backup-code MFA, OIDC, all 10 Socialite drivers, encrypted LDAP, SAML 2.0,
 inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE compatibility, strict-CSP Mermaid, and drawings),
-nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, knowledge graphs, workflow status,
+nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, a local knowledge graph, workflow status,
 full-text and optional zero-delta permission-strict RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) plus near-duplicate detection,
 media storage modes, the BookStack REST API with OpenAPI 3.1 (`/api/openapi.json`), self-hosted strict-CSP Scalar (`/api/reference`), and legacy `/api/docs`,
 HMAC-SHA256 signed webhooks with secret rotation and a reactive OxWire delivery inspector, audit logging, queued notifications and watch digests,
@@ -95,7 +95,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-645 tests · 35 PHP fixtures · 14 fuzz targets (counted by `kit readme`)
+646 tests · 35 PHP fixtures · 14 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

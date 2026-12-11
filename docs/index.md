@@ -2,7 +2,7 @@
 
 Self-hosted knowledge base and wiki built on Laravel for Rust, compatible with BookStack v26.09.3 databases, assets, themes, and REST APIs.
 
-OxShelf runs as a single executable with embedded views, icons, 53 locales, and strict-CSP v2 frontend bundles against PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+. It implements BookStack's entity hierarchy, `joint_permissions` authorization, inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE/Markdown compatibility), Mermaid diagrams, draw.io/Excalidraw drawings, nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, knowledge graphs, optional RRF hybrid search and near-duplicate detection, media storage modes, OpenAPI 3.1 + self-hosted Scalar reference docs alongside legacy `/api/docs`, HMAC-signed webhooks with key rotation and a live OxWire delivery inspector, watch digests, HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP import, Visual Theme System, MFA, enterprise SSO, `oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands, an OAuth 2.1 MCP server, and optional OpenTelemetry trace export.
+OxShelf runs as a single executable with embedded views, icons, 53 locales, and strict-CSP v2 frontend bundles against PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+. It implements BookStack's entity hierarchy, `joint_permissions` authorization, inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE/Markdown compatibility), Mermaid diagrams, draw.io drawings and preserved Excalidraw scene payloads, nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, a local knowledge graph, optional RRF hybrid search and near-duplicate detection, media storage modes, OpenAPI 3.1 + self-hosted Scalar reference docs alongside legacy `/api/docs`, HMAC-signed webhooks with key rotation and a live OxWire delivery inspector, watch digests, HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP import, Visual Theme System, MFA, enterprise SSO, `oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands, an OAuth 2.1 MCP server, and optional OpenTelemetry trace export.
 
 ## Start
 
@@ -15,7 +15,7 @@ OxShelf runs as a single executable with embedded views, icons, 53 locales, and 
 | If you want to… | Read |
 | --- | --- |
 | Author pages with the inline Tiptap block editor, CodeMirror Markdown, Mermaid, drawings, and drafts | [Block editor, Markdown, and authoring](editor-and-authoring.md) |
-| Organize nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, graphs, and workflow status | [Sub-pages, wikilinks, and knowledge graph](knowledge-graph.md) |
+| Organize nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, local graph, and workflow status | [Sub-pages, wikilinks, and knowledge graph](knowledge-graph.md) |
 | Enable optional semantic RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) and near-duplicate detection | [Hybrid search and near-duplicates](hybrid-search.md) |
 | Sign and rotate outbound webhooks, inspect delivery retries, or schedule hourly/daily watch digests | [Signed webhooks, delivery logs, and watch digests](webhooks-and-digests.md) |
 | Choose between PostgreSQL, SQLite, MySQL, and MariaDB or cut over engines with `oxshelf migrate-db` | [Multi-database engines and `migrate-db`](multi-database.md) |
