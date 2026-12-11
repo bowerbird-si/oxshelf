@@ -49,16 +49,26 @@ export async function mountEditor(options) {
         body: stringifyLosslessJson(body),
       }),
     });
-    const text = await response.text().catch(() => '');
-    let data = {};
+    let text = '';
+    try {
+      text = await response.text();
+    } catch (cause) {
+      if (response.ok) throw Object.assign(new Error('Failed to read editor response.'), { cause });
+    }
+    let data = null;
     if (text) {
       try {
         data = parseLosslessJson(text);
-      } catch {
-        data = {};
+      } catch (cause) {
+        if (response.ok) throw Object.assign(new Error('Invalid JSON response from editor endpoint.'), { cause });
       }
     }
-    if (!response.ok) throw Object.assign(new Error(data.error || data.message || 'Editor request failed.'), { data });
+    if (!response.ok) {
+      throw Object.assign(new Error(data?.error || data?.message || 'Editor request failed.'), { data: data ?? {} });
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error('Unexpected empty editor response.');
+    }
     return data;
   }
 
@@ -254,6 +264,9 @@ export async function mountEditor(options) {
       try {
         const result = await request(draftUrl, 'POST', data);
         signal.throwIfAborted();
+        if (typeof result.draft_generation !== 'number' || typeof result.revision_count !== 'number') {
+          throw new Error('Incomplete autosave acknowledgement.');
+        }
         state.draft_generation = result.draft_generation;
         state.revision_count = result.revision_count;
         state.has_private_draft = true;

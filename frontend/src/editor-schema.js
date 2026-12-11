@@ -1,5 +1,37 @@
 import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { undo, redo, history } from '@tiptap/pm/history';
+import { DOMSerializer } from '@tiptap/pm/model';
+import { Plugin } from '@tiptap/pm/state';
+
+const MAX_TEXT_NODE_BYTES = 128 * 1024;
+
+function utf8ByteLength(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function splitUtf8Text(text, limit = MAX_TEXT_NODE_BYTES) {
+  if (text.length * 3 <= limit) return [text];
+  const chunks = [];
+  let chunk = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const size = utf8ByteLength(ch);
+    if (bytes + size > limit && chunk) {
+      chunks.push(chunk);
+      chunk = ch;
+      bytes = size;
+    } else {
+      chunk += ch;
+      bytes += size;
+    }
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
+}
 
 export class RawJson {
   constructor(raw) {
@@ -312,6 +344,10 @@ export function schemaExtensions(renderMermaid) {
       },
     }),
     node('hardBreak', { group: 'inline', inline: true, selectable: false }, 'br', undefined, {
+      parseHTML: () => [
+        { tag: 'span[data-ox-hard-break]', priority: 60 },
+        { tag: 'br' },
+      ],
       addKeyboardShortcuts() {
         return { 'Shift-Enter': () => this.editor.commands.insertContent({ type: this.name }) };
       },
@@ -550,7 +586,20 @@ export function schemaExtensions(renderMermaid) {
     }),
     Extension.create({
       name: 'oxHistory',
-      addProseMirrorPlugins: () => [history()],
+      addProseMirrorPlugins() {
+        const { schema } = this.editor;
+        const clipboardSerializer = new DOMSerializer(
+          {
+            ...DOMSerializer.nodesFromSchema(schema),
+            hardBreak: () => ['span', { 'data-ox-hard-break': '' }, ['br']],
+          },
+          DOMSerializer.marksFromSchema(schema),
+        );
+        return [
+          history(),
+          new Plugin({ props: { clipboardSerializer } }),
+        ];
+      },
       addKeyboardShortcuts() {
         const run = (command) => () => command(this.editor.state, this.editor.view.dispatch);
         return { 'Mod-z': run(undo), 'Mod-Shift-z': run(redo), 'Mod-y': run(redo) };
@@ -581,10 +630,19 @@ export function toWire({ type, attrs: attributes, content, marks, text }, parent
     filtered.scene = new RawJson(attributes.rawScene);
   }
   const allowMarks = wireType === 'text' && parentType !== 'codeBlock';
+  const wireContent = content?.length
+    ? content.flatMap((child) => {
+      const mapped = toWire(child, wireType);
+      if (mapped.type === 'text' && typeof mapped.text === 'string' && mapped.text.length * 3 > MAX_TEXT_NODE_BYTES) {
+        return splitUtf8Text(mapped.text).map((piece) => ({ ...mapped, text: piece }));
+      }
+      return [mapped];
+    })
+    : undefined;
   return {
     type: wireType,
     ...(Object.keys(filtered).length && { attrs: filtered }),
-    ...(content?.length && { content: content.map((child) => toWire(child, wireType)) }),
+    ...(wireContent?.length && { content: wireContent }),
     ...(allowMarks && marks?.length && { marks: marks.map((m) => toWire(m, wireType)) }),
     ...(text !== undefined && { text }),
   };

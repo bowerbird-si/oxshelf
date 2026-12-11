@@ -163,13 +163,43 @@ impl Repository {
         search: &str,
     ) -> DomainResult<Vec<(u64, String, String, String, String)>> {
         actor.require_editor_grant()?;
-        let mut query = QueryBuilder::new("SELECT e.id,e.name,e.slug,b.name,b.slug");
-        self.graph_visible_from(&mut query, actor);
-        PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
-        query.push(" AND e.type='page' AND ");
-        self.kind().contains_text(&mut query, "e.name", search, true);
-        query.push(" ORDER BY e.name,e.id LIMIT 20");
-        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+        const LIMIT: usize = 20;
+        const BATCH: i64 = 64;
+        let mut out = Vec::with_capacity(LIMIT);
+        let mut offset = 0i64;
+        while out.len() < LIMIT {
+            let mut query = QueryBuilder::new("SELECT e.id,e.name,e.slug,b.name,b.slug");
+            self.graph_visible_from(&mut query, actor);
+            PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
+            query.push(" AND e.type='page' AND ");
+            self.kind().contains_text(&mut query, "e.name", search, true);
+            query.push(" ORDER BY e.name,e.id LIMIT ");
+            query.push_bind(BATCH);
+            query.push(" OFFSET ");
+            query.push_bind(offset);
+            let rows: Vec<(u64, String, String, String, String)> =
+                query.build_query_as().fetch_all(&self.pool).await?;
+            let count = rows.len();
+            for row in rows {
+                let target = format!("{}/{}", row.4, row.1);
+                let probe = format!("[[{target}]]");
+                if crate::knowledge_graph::valid_doc_wikilink(&target, None)
+                    && crate::knowledge_graph::parse_wikilinks(&probe)
+                        .first()
+                        .is_some_and(|link| link.raw_target() == target && link.heading().is_none())
+                {
+                    out.push(row);
+                    if out.len() == LIMIT {
+                        break;
+                    }
+                }
+            }
+            if count < BATCH as usize {
+                break;
+            }
+            offset = offset.saturating_add(BATCH);
+        }
+        Ok(out)
     }
 
     pub(crate) fn graph_visible_from(&self, q: &mut QueryBuilder, viewer: &UserContext) {

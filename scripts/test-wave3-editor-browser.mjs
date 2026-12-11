@@ -537,6 +537,60 @@ async function run() {
   await keys('e', 'KeyE');
   await cdp.waitFor(visible('.tiptap'), 'E works once after returning');
   assert.equal(requests.filter(({ url }) => url.endsWith('/doc')).length, before + 1);
+  // Round 16 Finding 1: a 200 OK autosave response with truncated/unreadable JSON
+  // must NOT mark the draft saved or clobber concurrency tokens with undefined.
+  phase = 'unreadable 200 autosave response';
+  await cdp.eval(`(() => {
+    const prevFetch = window.fetch;
+    window.__restoreFetch = () => { window.fetch = prevFetch; };
+    let brokeOnce = false;
+    window.fetch = (...args) => {
+      const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+      if (!brokeOnce && url.endsWith('/doc-draft') && args[1]?.method === 'POST') {
+        brokeOnce = true;
+        return Promise.resolve(new Response('{truncated', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      return prevFetch(...args);
+    };
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Diagram Page Bad Ack';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(
+    "document.querySelector('.ox-edit-alerts')?.textContent.includes('Invalid JSON response') && !document.querySelector('.ox-edit-status')?.textContent.includes('Draft saved')",
+    'unreadable 200 response triggered error alert instead of Draft saved',
+  );
+  await cdp.eval(`(() => {
+    window.__restoreFetch();
+    delete window.__restoreFetch;
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Diagram Page Retry Ack';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(status('Draft saved'), 'subsequent autosave succeeded with intact concurrency tokens');
+  await clickText('Cancel');
+
+  // Round 16 Finding 3: a >128 KiB paragraph merged by ProseMirror on load must
+  // split cleanly on UTF-8 boundaries in toWire() during a title-only autosave.
+  phase = 'long paragraph split';
+  await navigate(fixture.long_page, visible('#prose'));
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(visible('.tiptap'), 'long paragraph editor mounted');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Long Paragraph Renamed';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(status('Draft saved'), 'long paragraph title-only autosave succeeded without 422');
+  const longSaved = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.long_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  const longJoined = longSaved.doc.content[0].content.map((n) => n.text).join('');
+  assert.equal(new TextEncoder().encode(longJoined).length, fixture.long_page_bytes,
+    'split long UTF-8 paragraph preserved exact byte length');
+  assert.ok(longSaved.doc.content[0].content.length >= 2, 'long paragraph serialized as >=2 <=128 KiB text nodes');
+  assert.ok(longJoined.includes('é😀é😀'), 'multibyte UTF-8 characters across 128 KiB boundary survived intact');
   await clickText('Cancel');
   if (!fixture.strict) {
     // Real TinyMCE serialization regression: open a canonical page containing

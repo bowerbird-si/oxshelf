@@ -462,12 +462,14 @@ async fn editor_permission_and_hierarchy_for_documents_and_pickers() -> Result {
     let items = get(picker).await?;
     assert!(items.headers()["cache-control"].to_str()?.contains("no-store"));
     assert_eq!(items.json::<Value>().await?["items"][0]["name"], "Visible child");
-    // Round 15 Finding 2: pages whose title cannot pass doc validation (such as
-    // containing `&`) must be excluded from the wikilink picker so selecting a
-    // suggestion never blocks autosave or publish.
-    let _amp_page = wiki
-        .page("Research & Design", "wysiwyg", "<p>Ampersand</p>", None)
-        .await?;
+    // Round 15 & 16 Findings: pages whose title cannot pass doc validation (such as
+    // containing `&`) must be excluded from the wikilink picker AND must not crowd
+    // valid matches out of the 20-item result cap.
+    for i in 1..=21 {
+        let _ = wiki
+            .page(&format!("Research & {i:02}"), "wysiwyg", "<p>Ampersand</p>", None)
+            .await?;
+    }
     let _clean_page = wiki
         .page("Research Guide", "wysiwyg", "<p>Clean</p>", None)
         .await?;
@@ -481,12 +483,12 @@ async fn editor_permission_and_hierarchy_for_documents_and_pickers() -> Result {
     assert!(
         !research_items
             .iter()
-            .any(|item| item["name"] == "Research & Design"),
+            .any(|item| item["name"].as_str().is_some_and(|n| n.contains('&'))),
         "wikilink picker must omit titles rejected by doc validation: {research_items:?}"
     );
     assert!(
         research_items.iter().any(|item| item["name"] == "Research Guide"),
-        "wikilink picker must still offer doc-valid titles: {research_items:?}"
+        "wikilink picker must still offer valid matches past 21 invalid titles: {research_items:?}"
     );
     wiki.hide(parent.entity.key, role).await?;
     assert_eq!(get(&doc).await?.status(), StatusCode::NOT_FOUND);
@@ -2800,10 +2802,43 @@ async fn chromium(strict: bool) -> Result {
                 {"type":"text","text":" "},
                 {"type":"text","text":"Manual","marks":[{"type":"link","attrs":{"href":"/books/editor-manual","title":"false"}}]}
             ]},
+            {"type":"paragraph","content":[{"type":"text","text":"Trailing break line"},{"type":"hardBreak"}]},
             {"type":"codeBlock","attrs":{"language":"c#"},"content":[{"type":"text","text":"let code_value = 1;"}]},
             {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
+    let long_page = wiki
+        .page("Long Paragraph Page", "wysiwyg", "<p>Init</p>", None)
+        .await?;
+    let long_open = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, long_page.entity.key.id)
+        .await?;
+    // Two adjacent 70 KiB UTF-8 text chunks (with multibyte characters across the
+    // 128 KiB boundary) that ProseMirror merges on load and toWire() must split.
+    let chunk_a = format!("{}é😀", "a".repeat(70 * 1024));
+    let chunk_b = format!("é😀{}", "b".repeat(70 * 1024));
+    let expected_long_len = chunk_a.len() + chunk_b.len();
+    wiki.repo
+        .publish_page_doc(
+            &wiki.admin,
+            long_page.entity.key.id,
+            &PageDocPublishInput::new(
+                json!({
+                    "type": "doc",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [
+                            {"type": "text", "text": chunk_a},
+                            {"type": "text", "text": chunk_b}
+                        ]
+                    }]
+                }),
+                long_open.revision_count,
+                long_open.draft_generation,
+            ),
+        )
+        .await?;
     let tinymce_live = wiki
         .page("TinyMCE Scene Live", "wysiwyg", "<p>Init</p>", None)
         .await?;
@@ -2838,6 +2873,7 @@ async fn chromium(strict: bool) -> Result {
         "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
         "setext":wiki.path(&setext), "setext_id":setext.entity.key.id,
         "diagram":wiki.path(&diagram), "diagram_id":diagram.entity.key.id,
+        "long_page":wiki.path(&long_page), "long_page_id":long_page.entity.key.id, "long_page_bytes":expected_long_len,
         "tinymce_live_edit":format!("{}/edit", wiki.path(&tinymce_live)),
         "tinymce_live_id":tinymce_live.entity.key.id,
         "authorization":wiki.token().await?,
