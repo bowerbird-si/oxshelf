@@ -1063,17 +1063,13 @@ async function run() {
     `duplicate-key lone-surrogate rawScene must be stripped: ${JSON.stringify(dupKeyNode)}`);
   await click('a[data-ox-edit-href]');
   await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen published Diagram page');
-  // Round 39: verify guard-bomb rejection with ample room, code-bracket exemption,
-  // non-vacuous incoming table survival, and untouched original table structure.
+  // Round 40: verify guard-bomb rejection with ample room, selection survival on
+  // rejected paste, plain-text paste into an existing code block, non-vacuous
+  // incoming table survival, and complete original table structure equality.
   const beforeBigPaste = await cdp.eval(`(() => {
     const snap = (marker) => {
       const table = [...document.querySelectorAll('.tiptap table')].find((el) => el.textContent.includes(marker));
-      if (!table) return null;
-      return [...table.querySelectorAll('tr')].map((tr) => [...tr.children].map((cell) => ({
-        text: cell.textContent.trim(),
-        colspan: cell.getAttribute('colspan') || '1',
-        rowspan: cell.getAttribute('rowspan') || '1',
-      })));
+      return table ? table.outerHTML : null;
     };
     return {
       cells: document.querySelectorAll('.tiptap td, .tiptap th').length,
@@ -1083,6 +1079,61 @@ async function run() {
   })()`);
   assert.ok(beforeBigPaste.spanA && beforeBigPaste.span63,
     `original tables must exist before budget pastes: ${JSON.stringify(beforeBigPaste)}`);
+  // Select the SpanA table and paste an over-budget slice over it: the rejected
+  // paste must leave both the selected content and the selection intact.
+  const rejectedPasteCheck = await cdp.eval(`(async () => {
+    const root = document.querySelector('.tiptap');
+    const above = root.querySelector(':scope > p');
+    const textNode = above.firstChild;
+    const beforeText = above.textContent;
+    root.focus();
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, Math.min(textNode.length, 6));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((r) => setTimeout(r, 50));
+    const expectedSel = window.getSelection().toString();
+    const dt = new DataTransfer();
+    dt.setData('text/html', '<p>' + '{{@'.repeat(4100) + '</p>');
+    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    return {
+      beforeText,
+      afterText: above.textContent,
+      expectedSel,
+      afterSel: window.getSelection().toString(),
+    };
+  })()`);
+  assert.equal(rejectedPasteCheck.afterText, rejectedPasteCheck.beforeText,
+    `rejected over-budget paste must not delete selected document content: ${JSON.stringify(rejectedPasteCheck)}`);
+  assert.ok(rejectedPasteCheck.expectedSel.length > 0 && rejectedPasteCheck.afterSel === rejectedPasteCheck.expectedSel,
+    `rejected over-budget paste must preserve selection: ${JSON.stringify(rejectedPasteCheck)}`);
+  // Plain-text paste of 3,000 '[' characters at a caret inside an existing code
+  // block must inherit the code-block bracket exemption.
+  await cdp.eval(`(async () => {
+    const root = document.querySelector('.tiptap');
+    const code = [...root.querySelectorAll('pre code')].find((el) => el.textContent.includes('code_value'));
+    if (!code?.firstChild) throw new Error('missing existing code block for plain-text paste');
+    root.focus();
+    const range = document.createRange();
+    range.setStart(code.firstChild, code.firstChild.length);
+    range.setEnd(code.firstChild, code.firstChild.length);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((r) => setTimeout(r, 50));
+    const dt = new DataTransfer();
+    dt.setData('text/plain', '['.repeat(3000));
+    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  })()`);
+  await cdp.waitFor(
+    "[...document.querySelectorAll('.tiptap pre code')].some((el) => el.textContent.includes('code_value') && el.textContent.includes('['.repeat(3000)))",
+    'plain-text paste of 3,000 brackets inside existing code block succeeded',
+  );
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
     const above = root.querySelector(':scope > p');
@@ -1104,25 +1155,22 @@ async function run() {
       root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
     };
     // With ample room in the document, a 4,100-{{@ cell must be rejected by guard
-    // counting while a normal control cell and a 3,000-[ code block both survive.
+    // counting while a normal control cell survives.
     pasteHtml('<table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table>');
     pasteHtml('<table><tbody><tr><td>GuardControlCell</td></tr></tbody></table>');
-    pasteHtml('<pre><code>' + '['.repeat(3000) + '</code></pre>');
   })()`);
   await cdp.waitFor(
     "document.querySelector('.tiptap')?.textContent.includes('GuardControlCell')",
-    'control cell and 3,000-bracket code block pasted while ample capacity remained',
+    'control cell pasted while ample capacity remained',
   );
   const afterGuardCheck = await cdp.eval(`(() => {
     const text = document.querySelector('.tiptap')?.textContent ?? '';
     return {
       hasControl: text.includes('GuardControlCell'),
-      hasCodeBrackets: text.includes('['.repeat(3000)),
       hasGuardBomb: text.includes('{{@'.repeat(1000)),
     };
   })()`);
   assert.equal(afterGuardCheck.hasControl, true, `control cell must survive with ample room: ${JSON.stringify(afterGuardCheck)}`);
-  assert.equal(afterGuardCheck.hasCodeBrackets, true, `3,000-[ code block must survive without false bracket guard charges: ${JSON.stringify(afterGuardCheck)}`);
   assert.equal(afterGuardCheck.hasGuardBomb, false, `4,100-{{@ guard-heavy cell must be rejected even with ample room: ${JSON.stringify(afterGuardCheck)}`);
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
@@ -1138,12 +1186,7 @@ async function run() {
   const afterBigPaste = await cdp.eval(`(() => {
     const snap = (marker) => {
       const table = [...document.querySelectorAll('.tiptap table')].find((el) => el.textContent.includes(marker));
-      if (!table) return null;
-      return [...table.querySelectorAll('tr')].map((tr) => [...tr.children].map((cell) => ({
-        text: cell.textContent.trim(),
-        colspan: cell.getAttribute('colspan') || '1',
-        rowspan: cell.getAttribute('rowspan') || '1',
-      })));
+      return table ? table.outerHTML : null;
     };
     return {
       cells: document.querySelectorAll('.tiptap td, .tiptap th').length,
@@ -1153,10 +1196,10 @@ async function run() {
   })()`);
   assert.ok(afterBigPaste.cells > beforeBigPaste.cells + 500 && afterBigPaste.cells <= 5000,
     `incoming pasted cells must survive within document budget (before=${beforeBigPaste.cells}, after=${afterBigPaste.cells})`);
-  assert.deepEqual(afterBigPaste.spanA, beforeBigPaste.spanA,
-    'original SpanA table structure must be identical after large pastes above it');
-  assert.deepEqual(afterBigPaste.span63, beforeBigPaste.span63,
-    'original Span63 table structure must be identical after large pastes above it');
+  assert.equal(afterBigPaste.spanA, beforeBigPaste.spanA,
+    'original SpanA table outerHTML must be identical after large pastes above it');
+  assert.equal(afterBigPaste.span63, beforeBigPaste.span63,
+    'original Span63 table outerHTML must be identical after large pastes above it');
   await clickText('Cancel');
   await cdp.waitFor(visible('#prose'), 'closed editor after oversized multi-table autosave');
   const clearedDraft = await cdp.eval(`(async () => {

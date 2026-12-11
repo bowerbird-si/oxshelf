@@ -1387,19 +1387,19 @@ function sanitizePastedFragment(fragment, parentName, budget) {
   return changed ? Fragment.fromArray(children) : fragment;
 }
 
-function budgetSlice(slice, doc, selFrom, selTo, reserveMargin = true) {
+function budgetSlice(slice, doc, selFrom, selTo, reserveMargin = true, inCode = false) {
   if (slice.size === 0) return slice;
   const surviving = survivingNodeCost(doc, 0, selFrom, selTo, false, true);
-  const nonTable = countNonTableSliceCost(slice.content);
+  const nonTable = countNonTableSliceCost(slice.content, inCode);
   const hasTable = fragmentHasTableContent(slice.content);
   const nodeMargin = hasTable && reserveMargin ? 4 : 0;
   const tagMargin = hasTable && reserveMargin ? 8 : 0;
   if (surviving.nodes + nonTable.nodes + nodeMargin > MAX_DOC_NODES
     || surviving.tags + nonTable.tags + tagMargin > MAX_HTML_TAGS) {
-    return Slice.empty;
+    return null;
   }
   if (!hasTable) return slice;
-  const totalSlice = fragmentBudgetCost(slice.content);
+  const totalSlice = fragmentBudgetCost(slice.content, inCode);
   if (surviving.cells + totalSlice.cells <= MAX_TABLE_CELLS
     && surviving.nodes + totalSlice.nodes + nodeMargin <= MAX_DOC_NODES
     && surviving.tags + totalSlice.tags + tagMargin <= MAX_HTML_TAGS) {
@@ -1410,6 +1410,7 @@ function budgetSlice(slice, doc, selFrom, selTo, reserveMargin = true) {
     remainingNodes: Math.max(0, MAX_DOC_NODES - surviving.nodes - nonTable.nodes - nodeMargin),
     remainingTags: Math.max(0, MAX_HTML_TAGS - surviving.tags - nonTable.tags - tagMargin),
   });
+  if (nextContent.childCount === 0) return null;
   if (nextContent === slice.content) return slice;
   const openStart = Math.min(slice.openStart, maxOpenDepth(nextContent, -1));
   const openEnd = Math.min(slice.openEnd, maxOpenDepth(nextContent, 1));
@@ -1794,25 +1795,13 @@ export function schemaExtensions(renderMermaid) {
           DOMSerializer.marksFromSchema(schema),
         );
         const cleanupKey = new PluginKey('oxCleanup');
-        let inDrop = false;
         return [
           history(),
           new Plugin({
             key: cleanupKey,
             props: {
               clipboardSerializer,
-              handleDOMEvents: {
-                drop() {
-                  inDrop = true;
-                  queueMicrotask(() => { inDrop = false; });
-                  return false;
-                },
-                paste() {
-                  inDrop = false;
-                  return false;
-                },
-              },
-              transformPasted(slice, view) {
+              transformPasted(slice) {
                 const sanitizedContent = sanitizePastedFragment(slice.content, null, {
                   remainingCells: MAX_TABLE_CELLS,
                   remainingNodes: Infinity,
@@ -1820,29 +1809,47 @@ export function schemaExtensions(renderMermaid) {
                 });
                 const openStart = Math.min(slice.openStart, maxOpenDepth(sanitizedContent, -1));
                 const openEnd = Math.min(slice.openEnd, maxOpenDepth(sanitizedContent, 1));
-                const sanitized = new Slice(sanitizedContent, openStart, openEnd);
-                if (inDrop || !view) return sanitized;
-                return budgetSlice(sanitized, view.state.doc, view.state.selection.from, view.state.selection.to);
+                return new Slice(sanitizedContent, openStart, openEnd);
               },
-              handleDrop(view, event, slice, moved) {
-                inDrop = false;
+              handlePaste(view, event, slice) {
                 if (!slice || slice.size === 0) return false;
-                const selFrom = moved ? view.state.selection.from : 0;
-                const selTo = moved ? view.state.selection.to : 0;
-                const budgeted = budgetSlice(slice, view.state.doc, selFrom, selTo, !moved);
+                const { from, to, $from } = view.state.selection;
+                const targetInCode = Boolean($from.parent.type.spec.code) && Boolean(slice.content.firstChild?.isInline);
+                const budgeted = budgetSlice(slice, view.state.doc, from, to, true, targetInCode);
                 if (budgeted === slice) return false;
                 event.preventDefault();
-                if (budgeted.size === 0) return true;
+                if (!budgeted || budgeted.size === 0) return true;
+                view.dispatch(
+                  view.state.tr
+                    .replaceSelection(budgeted)
+                    .scrollIntoView()
+                    .setMeta('paste', true)
+                    .setMeta('uiEvent', 'paste'),
+                );
+                return true;
+              },
+              handleDrop(view, event, slice, moved) {
+                if (!slice || slice.size === 0) return false;
+                // Keep internal moves atomic: let ProseMirror apply the full move,
+                // and let filterTransaction reject it intact if the result exceeds limits.
+                if (moved) return false;
                 const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+                const targetInCode = Boolean(
+                  coords
+                  && view.state.doc.resolve(coords.pos).parent.type.spec.code
+                  && slice.content.firstChild?.isInline,
+                );
+                const budgeted = budgetSlice(slice, view.state.doc, 0, 0, true, targetInCode);
+                if (budgeted === slice) return false;
+                event.preventDefault();
+                if (!budgeted || budgeted.size === 0) return true;
                 if (!coords) return true;
                 const insertPos = dropPoint(view.state.doc, coords.pos, budgeted) ?? coords.pos;
                 const tr = view.state.tr;
-                if (moved) tr.deleteSelection();
-                const pos = tr.mapping.map(insertPos);
                 if (budgeted.openStart === 0 && budgeted.openEnd === 0 && budgeted.content.childCount === 1) {
-                  tr.replaceRangeWith(pos, pos, budgeted.content.firstChild);
+                  tr.replaceRangeWith(insertPos, insertPos, budgeted.content.firstChild);
                 } else {
-                  tr.replaceRange(pos, pos, budgeted);
+                  tr.replaceRange(insertPos, insertPos, budgeted);
                 }
                 view.focus();
                 view.dispatch(tr.setMeta('uiEvent', 'drop'));
