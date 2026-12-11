@@ -2291,6 +2291,41 @@ async function run() {
     draftPostsAfterKeepDrawing,
     'no autosave fires after title edit during stale Keep drawing conflict',
   );
+  // Failed recovery actions (Reload latest published and Discard draft) must keep Conflict status,
+  // display the error banner, retain conflict controls, and keep Publish disabled.
+  await cdp.eval(`(() => {
+    const prevFetch = window.fetch;
+    window.__failRecovery = true;
+    window.__restoreFailRecovery = () => { window.fetch = prevFetch; };
+    window.fetch = async (...args) => {
+      const url = typeof args[0] === 'string' ? args[0] : args[0]?.href || args[0]?.url || '';
+      const method = (args[1]?.method || 'GET').toUpperCase();
+      if (window.__failRecovery && url.endsWith('/doc') && method === 'GET') {
+        return new Response(JSON.stringify({ error: 'Simulated reload outage' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (window.__failRecovery && url.includes('/doc-draft') && method === 'DELETE') {
+        return new Response(JSON.stringify({ error: 'Simulated discard outage' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return prevFetch(...args);
+    };
+  })()`);
+  await confirmAction(() => clickText('Reload latest published'), true);
+  await cdp.waitFor(
+    `${status('Conflict')} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Simulated reload outage') && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Reload latest published')) && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled`,
+    'failed Reload latest published keeps Conflict status, error banner, conflict controls, and disabled Publish',
+  );
+  await confirmAction(() => clickText('Discard draft'), true);
+  await cdp.waitFor(
+    `${status('Conflict')} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Simulated discard outage') && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Reload latest published')) && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled`,
+    'failed Discard draft keeps Conflict status, error banner, conflict controls, and disabled Publish',
+  );
+  await cdp.eval('window.__restoreFailRecovery(); delete window.__restoreFailRecovery; delete window.__failRecovery;');
   await confirmAction(() => clickText('Cancel'), true);
   await cdp.waitFor(visible('#prose'), 'return to prose view');
 

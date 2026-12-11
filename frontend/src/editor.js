@@ -501,7 +501,8 @@ export async function mountEditor(options) {
       redrawAlerts();
     } else {
       failed = true;
-      setStatus('Unsaved');
+      setStatus(conflict ? 'Conflict' : 'Unsaved');
+      redrawAlerts();
       banner(error.message);
     }
   }

@@ -5291,3 +5291,212 @@ async fn legacy_media_and_attachment_writes_preserve_page_update_and_chapter_vis
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_revocation() -> Result {
+    use oxshelf_core::media::{ImageService, MediaStorage};
+
+    let wiki = Wiki::new(false).await?;
+    let (user_id, role) = wiki
+        .account_with(
+            "API Image Editor",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+                Permission::PageUpdateAll,
+                Permission::ImageCreateAll,
+                Permission::ImageUpdateAll,
+                Permission::ImageDeleteAll,
+                Permission::AccessApi,
+            ],
+        )
+        .await?;
+    let token = ApiTokenRepo::new(&wiki.repo)
+        .create(&wiki.admin, user_id, "API image mutation token", None)
+        .await?;
+    let auth = format!("Token {}:{}", token.token.token_id, token.secret);
+
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "API Secret Chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+    let page = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            Some(chapter.key.id),
+            &PageInput {
+                name: Some("API chapter page"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>API chapter body</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    // Explicit page view + update override ensures only chapter revocation removes access.
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &wiki.admin,
+            page.entity.key,
+            &[EntityPermissionRule {
+                role_id: role,
+                view: true,
+                create: false,
+                update: true,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    let png = std::fs::read(Path::new(ROOT).join("crates/oxshelf/public/logo.png"))?;
+    let page_id_str = page.entity.key.id.to_string();
+
+    let send_api_multipart = |method: Method,
+                              path: &str,
+                              fields: &[(&str, &str)],
+                              file: Option<(&str, &str, &[u8])>| {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--oxshelf-api\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        if let Some((filename, content_type, bytes)) = file {
+            body.extend_from_slice(
+                format!(
+                    "--oxshelf-api\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--oxshelf-api--\r\n");
+        wiki.client
+            .request(method, format!("{}{path}", wiki.base))
+            .header("authorization", &auth)
+            .header("content-type", "multipart/form-data; boundary=oxshelf-api")
+            .body(body)
+            .send()
+    };
+
+    // Before chapter revocation: create, update/replace, and delete succeed over the REST API.
+    let created_keep_resp = send_api_multipart(
+        Method::POST,
+        "/api/image-gallery",
+        &[
+            ("type", "gallery"),
+            ("uploaded_to", &page_id_str),
+            ("name", "KeepBeforeRevoke"),
+        ],
+        Some(("keep.png", "image/png", &png)),
+    )
+    .await?;
+    assert_eq!(created_keep_resp.status(), StatusCode::OK);
+    let created_keep: Value = created_keep_resp.json().await?;
+    let keep_id = created_keep["id"].as_u64().ok_or("missing keep id")? as u32;
+
+    let created_del_resp = send_api_multipart(
+        Method::POST,
+        "/api/image-gallery",
+        &[
+            ("type", "gallery"),
+            ("uploaded_to", &page_id_str),
+            ("name", "DeleteBeforeRevoke"),
+        ],
+        Some(("delete.png", "image/png", &png)),
+    )
+    .await?;
+    assert_eq!(created_del_resp.status(), StatusCode::OK);
+    let created_del: Value = created_del_resp.json().await?;
+    let del_id = created_del["id"].as_u64().ok_or("missing del id")? as u32;
+
+    let updated_before = send_api_multipart(
+        Method::PUT,
+        &format!("/api/image-gallery/{keep_id}"),
+        &[("name", "RenamedBeforeRevoke")],
+        Some(("replaced.png", "image/png", &png)),
+    )
+    .await?;
+    assert_eq!(updated_before.status(), StatusCode::OK);
+
+    let deleted_before = wiki
+        .client
+        .delete(format!("{}/api/image-gallery/{del_id}", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(deleted_before.status(), StatusCode::NO_CONTENT);
+
+    // Snapshot surviving image record and stored bytes before revoking chapter visibility.
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", &wiki.base)])?;
+    let disks = MediaStorage::new(&config, wiki._tmp.path())?;
+    let admin_images = ImageService::new(&wiki.repo, &disks);
+    let before_record = admin_images.details(&wiki.admin, keep_id).await?;
+    let before_file = wiki
+        .request(Method::GET, &before_record.path, None, Some(SESSION), false)
+        .await?;
+    assert_eq!(before_file.status(), StatusCode::OK);
+    let before_bytes = before_file.bytes().await?;
+    assert!(!before_bytes.is_empty());
+
+    // Revoke chapter visibility while retaining explicit page view + update and image grants.
+    wiki.hide(chapter.key, role).await?;
+
+    let create_after = send_api_multipart(
+        Method::POST,
+        "/api/image-gallery",
+        &[
+            ("type", "gallery"),
+            ("uploaded_to", &page_id_str),
+            ("name", "CreateAfterRevoke"),
+        ],
+        Some(("after.png", "image/png", &png)),
+    )
+    .await?;
+    assert_eq!(create_after.status(), StatusCode::NOT_FOUND);
+
+    let update_after = send_api_multipart(
+        Method::PUT,
+        &format!("/api/image-gallery/{keep_id}"),
+        &[("name", "TamperedAfterRevoke")],
+        Some(("tampered.png", "image/png", &png)),
+    )
+    .await?;
+    assert_eq!(update_after.status(), StatusCode::NOT_FOUND);
+
+    let delete_after = wiki
+        .client
+        .delete(format!("{}/api/image-gallery/{keep_id}", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(delete_after.status(), StatusCode::NOT_FOUND);
+
+    // Confirm surviving record and file bytes remain intact.
+    let after_record = admin_images.details(&wiki.admin, keep_id).await?;
+    assert_eq!(after_record.name, before_record.name);
+    assert_eq!(after_record.path, before_record.path);
+    assert_eq!(after_record.url, before_record.url);
+    let after_file = wiki
+        .request(Method::GET, &after_record.path, None, Some(SESSION), false)
+        .await?;
+    assert_eq!(after_file.status(), StatusCode::OK);
+    let after_bytes = after_file.bytes().await?;
+    assert_eq!(after_bytes, before_bytes);
+    Ok(())
+}

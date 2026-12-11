@@ -623,7 +623,7 @@ impl<'a> ImageService<'a> {
         }
         let target = self
             .repo
-            .visible_media_page_scoped_on(db, actor, page, self.strict_hierarchy)
+            .visible_media_page_scoped_on(db, actor, page, true)
             .await?;
         if update {
             PermissionApplicator::new(self.repo, actor)
