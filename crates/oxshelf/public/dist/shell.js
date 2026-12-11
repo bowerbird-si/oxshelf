@@ -1096,8 +1096,9 @@
       ]);
       const rows = result.attachments.map(({ name, url }) => {
         if (typeof name !== 'string' || typeof url !== 'string') throw new Error('Invalid attachment.');
+        if (/\p{Cc}/u.test(url)) throw new Error('Invalid attachment link.');
         const cleanUrl = url.trim();
-        if (!cleanUrl || cleanUrl.startsWith('//') || cleanUrl.includes('\\') || /[\x00-\x1f\x7f]/u.test(cleanUrl)) {
+        if (!cleanUrl || cleanUrl.startsWith('//') || cleanUrl.includes('\\')) {
           throw new Error('Invalid attachment link.');
         }
         const href = new URL(cleanUrl, location.href);
@@ -1141,7 +1142,7 @@
     if (!target) return;
 
     const attachmentPage = target.closest('a[data-attachment-step][href]');
-    const readerAttachments = $('#ox-reader-attachments[data-endpoint]');
+    const readerAttachments = $('article.ox-article > section#ox-reader-attachments[data-endpoint]');
     if (attachmentPage && readerAttachments?.contains(attachmentPage) && event.button === 0
       && !event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
       event.preventDefault();
@@ -1150,15 +1151,15 @@
     }
 
     const media = target.closest('[data-ox-media-open]');
-    const dialog = $('#ox-media-dialog');
-    if (media && dialog instanceof HTMLDialogElement && !media.closest('#prose')) {
+    const dialog = $('[data-ox-media-manager] > dialog.ox-media-dialog');
+    if (media && dialog instanceof HTMLDialogElement && !dialog.closest('#prose') && !media.closest('#prose')) {
       if (!dialog.open) dialog.showModal();
       const tabs = dialog.querySelectorAll('button[aria-pressed]');
       tabs[media.dataset.oxMediaOpen === 'attachments' ? 1 : 0]?.click();
       return;
     }
     const image = target.closest('[data-ox-insert-image]');
-    if (image && dialog?.contains(image)) {
+    if (image && dialog instanceof HTMLDialogElement && !dialog.closest('#prose') && dialog.contains(image)) {
       dialog.close();
       window.dispatchEvent(new CustomEvent('oxshelf:insert-image', {
         detail: { src: image.dataset.oxInsertImage, alt: image.dataset.alt },

@@ -19,7 +19,7 @@ use oxshelf_core::{
     search::SearchIndex,
     users::UserInput,
 };
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, StatusCode, header};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -277,22 +277,18 @@ impl Wiki {
                 },
             )
             .await?;
-        service
-            .link(
-                &self.admin,
-                page,
-                "Reader mailto link",
-                "mailto:docs@example.test",
-            )
-            .await?;
-        service
-            .link(
-                &self.admin,
-                page,
-                "Reader ftp link",
-                "ftp://files.example.test/manual.pdf",
-            )
-            .await?;
+        for (name, url) in [
+            ("Reader http link", "http://http.example.test/doc"),
+            ("Reader https link", "https://https.example.test/doc"),
+            ("Reader mailto link", "mailto:docs@example.test"),
+            ("Reader tel link", "tel:+3212345678"),
+            ("Reader sftp link", "sftp://sftp.example.test/file"),
+            ("Reader ftp link", "ftp://files.example.test/manual.pdf"),
+            ("Reader nntp link", "nntp://news.example.test/group"),
+            ("Reader news link", "news:comp.lang.rust"),
+        ] {
+            service.link(&self.admin, page, name, url).await?;
+        }
         Ok(row.id)
     }
 
@@ -3062,7 +3058,12 @@ async fn chromium(strict: bool) -> Result {
         )
         .await?;
     let managed = wiki
-        .page("Managed Page", "wysiwyg", "<p>Manage this page</p>", None)
+        .page(
+            "Managed Page",
+            "wysiwyg",
+            "<h2 id=\"ox-media-dialog\">Media heading</h2><h2 id=\"ox-media-title\">Title heading</h2><p>Manage this page</p>",
+            None,
+        )
         .await?;
     let (reader, _) = wiki.account(false).await?;
     const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";
@@ -4181,8 +4182,14 @@ async fn readers_can_page_and_download_attachments_but_hidden_pages_stay_hidden(
         result,
         json!({"page":2, "has_more":false, "attachments":[
             {"name":"Reader attachment 26.txt","url":format!("/docs/attachments/{attachment}")},
+            {"name":"Reader http link","url":"http://http.example.test/doc"},
+            {"name":"Reader https link","url":"https://https.example.test/doc"},
             {"name":"Reader mailto link","url":"mailto:docs@example.test"},
-            {"name":"Reader ftp link","url":"ftp://files.example.test/manual.pdf"}
+            {"name":"Reader tel link","url":"tel:+3212345678"},
+            {"name":"Reader sftp link","url":"sftp://sftp.example.test/file"},
+            {"name":"Reader ftp link","url":"ftp://files.example.test/manual.pdf"},
+            {"name":"Reader nntp link","url":"nntp://news.example.test/group"},
+            {"name":"Reader news link","url":"news:comp.lang.rust"}
         ]})
     );
     let download = format!("/attachments/{attachment}");
@@ -4202,8 +4209,9 @@ async fn readers_can_page_and_download_attachments_but_hidden_pages_stay_hidden(
         .await?;
     }
 
-    // Revoking chapter visibility must hide the reader attachment list AND file GET/HEAD
+    // Revoking chapter visibility must hide the reader list, legacy list, and file GET/HEAD
     // even when the reader retains an explicit PageView grant on the page itself.
+    // Authorized file responses must emit Cache-Control: private, no-store while keeping ETag/If-Range.
     let chapter = wiki
         .repo
         .create_chapter(
@@ -4246,6 +4254,7 @@ async fn readers_can_page_and_download_attachments_but_hidden_pages_stay_hidden(
         )
         .await?;
     let chapter_list = format!("/ajax/pages/{}/attachments?page=2", chapter_page.entity.key.id);
+    let chapter_legacy_list = format!("/attachments/get/page/{}", chapter_page.entity.key.id);
     let chapter_download = format!("/attachments/{chapter_attachment}");
     status(
         wiki.request(Method::GET, &chapter_list, None, Some(READ), false)
@@ -4253,24 +4262,106 @@ async fn readers_can_page_and_download_attachments_but_hidden_pages_stay_hidden(
         StatusCode::OK,
     )
     .await?;
-    assert_eq!(
-        status(
-            wiki.request(Method::GET, &chapter_download, None, Some(READ), false)
-                .await?,
-            StatusCode::OK,
-        )
-        .await?,
-        "Reader attachment download"
-    );
-    status(
-        wiki.request(Method::HEAD, &chapter_download, None, Some(READ), false)
+    let legacy_html = status(
+        wiki.request(Method::GET, &chapter_legacy_list, None, Some(READ), false)
             .await?,
         StatusCode::OK,
     )
     .await?;
+    assert!(legacy_html.contains("Reader attachment 26.txt"));
+
+    let get_resp = wiki
+        .request(Method::GET, &chapter_download, None, Some(READ), false)
+        .await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let etag = get_resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing ETag on attachment download")?
+        .to_owned();
+    assert_eq!(get_resp.text().await?, "Reader attachment download");
+
+    let head_resp = wiki
+        .request(Method::HEAD, &chapter_download, None, Some(READ), false)
+        .await?;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(etag.as_str())
+    );
+
+    let ranged_resp = wiki
+        .client
+        .get(format!("{}{chapter_download}", wiki.base))
+        .header(header::COOKIE, format!("{}={READ}", wiki.cookie))
+        .header(header::RANGE, "bytes=0-5")
+        .header(header::IF_RANGE, &etag)
+        .send()
+        .await?;
+    assert_eq!(ranged_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        ranged_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        ranged_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(etag.as_str())
+    );
+    assert_eq!(
+        ranged_resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-5/26")
+    );
+    assert_eq!(ranged_resp.text().await?, "Reader");
+
+    let mismatch_resp = wiki
+        .client
+        .get(format!("{}{chapter_download}", wiki.base))
+        .header(header::COOKIE, format!("{}={READ}", wiki.cookie))
+        .header(header::RANGE, "bytes=0-5")
+        .header(header::IF_RANGE, "\"stale-etag\"")
+        .send()
+        .await?;
+    assert_eq!(mismatch_resp.status(), StatusCode::OK);
+    assert_eq!(
+        mismatch_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(mismatch_resp.text().await?, "Reader attachment download");
+
     wiki.hide(chapter.key, role).await?;
     for (method, target) in [
         (Method::GET, chapter_list.as_str()),
+        (Method::GET, chapter_legacy_list.as_str()),
         (Method::GET, chapter_download.as_str()),
         (Method::HEAD, chapter_download.as_str()),
     ] {

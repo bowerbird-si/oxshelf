@@ -219,7 +219,8 @@ export async function mountEditor(options) {
   media.dataset.oxMediaOpen = 'images';
   const attachments = button('Attachments', () => {});
   attachments.dataset.oxMediaOpen = 'attachments';
-  media.hidden = attachments.hidden = !document.querySelector('#ox-media-dialog');
+  const mediaDialog = document.querySelector('[data-ox-media-manager] > dialog.ox-media-dialog');
+  media.hidden = attachments.hidden = !(mediaDialog instanceof HTMLDialogElement) || Boolean(mediaDialog.closest('#prose'));
   const settings = element('details', { className: 'ox-edit-settings' });
   settings.append(element('summary', {}, 'Page settings'));
   const details = element('div', { className: 'ox-edit-settings-fields' });
@@ -721,12 +722,12 @@ export async function mountEditor(options) {
         resetMetadata();
       }
       mode = nextMode;
-      conflict = undefined;
+      conflict = state.private_draft_stale ? 'Discard the stale private draft to continue editing.' : undefined;
       failed = false;
-      discardGeneration = undefined;
+      discardGeneration = conflict ? state.draft_generation : undefined;
       version = saved = 0;
       title.value = state.name;
-      setStatus('No private draft');
+      setStatus(conflict ? 'Conflict' : state.has_private_draft ? 'Draft saved' : 'No private draft');
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
     } finally {

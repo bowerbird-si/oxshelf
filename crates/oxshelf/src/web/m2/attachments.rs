@@ -69,6 +69,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             render_edit(req, row)
         }
         (["get", "page", id], &Method::GET) => {
+            let service = service.for_page_manager();
             let rows = service.list(req.actor()?, page_id(id)?).await?;
             let actor = req.actor()?;
             let updates_allowed = service.can_edit_page(actor, page_id(id)?).await?;
@@ -201,6 +202,7 @@ async fn download(req: &WebRequest<'_>, service: &AttachmentService<'_>, id: u32
     let mut response = Response::builder()
         .header(header::DATE, date)
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some(etag) = meta.etag {
         response = response.header(header::ETAG, etag);
