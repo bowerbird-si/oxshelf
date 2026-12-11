@@ -381,6 +381,21 @@ impl SettingsRepo<'_> {
         Ok(truthy(&fallback))
     }
 
+    /// Reads a user's watch digest cadence (`immediate`, `hourly`, or `daily`).
+    pub(crate) async fn digest_cadence_on(
+        &self,
+        db: &mut DbConn,
+        user_id: u32,
+    ) -> sqlx::Result<crate::notifications::DigestCadence> {
+        let key = format!("user:{user_id}:notifications#digest-cadence");
+        let cadence = self
+            .read_on(db, &key, false)
+            .await?
+            .and_then(|row| crate::notifications::DigestCadence::parse(&row.value))
+            .unwrap_or(crate::notifications::DigestCadence::Immediate);
+        Ok(cadence)
+    }
+
     /// Updates notification preferences as a single transaction.
     pub async fn update_notification_preferences(
         &self,
@@ -388,17 +403,46 @@ impl SettingsRepo<'_> {
         changes: &[(&str, bool)],
     ) -> crate::DomainResult<()> {
         actor.require(crate::permissions::Permission::ReceiveNotifications)?;
-        let mut tx = self.0.pool.begin_write().await?;
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(crate::permissions::Permission::ReceiveNotifications)?;
         for (key, enabled) in changes {
             if crate::notifications::PREFERENCES.contains(key) {
                 self.set_on(
                     &mut tx,
-                    &format!("user:{}:notifications#{key}", actor.id()),
+                    &format!("user:{}:notifications#{key}", fresh.id()),
                     &json!(enabled),
                 )
                 .await?;
             }
         }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Updates a member's watch digest cadence (`immediate`, `hourly`, or `daily`).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, member: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::{notifications::DigestCadence, settings::SettingsRepo};
+    /// SettingsRepo::new(repo).update_digest_cadence(member, DigestCadence::Daily).await
+    /// # }
+    /// ```
+    pub async fn update_digest_cadence(
+        &self,
+        actor: &crate::auth::UserContext,
+        cadence: crate::notifications::DigestCadence,
+    ) -> crate::DomainResult<()> {
+        actor.require(crate::permissions::Permission::ReceiveNotifications)?;
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(crate::permissions::Permission::ReceiveNotifications)?;
+        self.set_on(
+            &mut tx,
+            &format!("user:{}:notifications#digest-cadence", fresh.id()),
+            &json!(cadence.as_str()),
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }

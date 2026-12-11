@@ -10,6 +10,7 @@ pub(super) mod page_menu;
 pub(super) mod page_status;
 mod upload_grants;
 pub(super) mod v2;
+pub(super) mod webhook_deliveries;
 
 pub(super) use upload_grants::authorize_ingress;
 
@@ -62,6 +63,7 @@ pub(super) struct WireHost {
     pub(super) raw_query: String,
     pub(super) screen: Option<(String, String)>,
     pub(super) v2_shell: Option<v2::V2ShellData>,
+    pub(super) webhook_id: Option<u32>,
 }
 
 impl ReplayExtension for WireHost {}
@@ -239,6 +241,7 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
     let script = app.location(SCRIPT);
     let basecoat_base = app.location(BASECOAT_PREFIX);
     let audit_page = app.location(audit::PAGE);
+    let webhook_page = app.location(webhook_deliveries::ROUTE);
     let slice_a = app.location(SLICE_A);
     let slice_b = app.location(SLICE_B);
     let v2_paths = vec![
@@ -341,6 +344,10 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
             routing.web(move |routes| {
                 routes
                     .get(&audit_page, audit::host)
+                    .middleware(ApplyHostNonce)
+                    .middleware(oxwire::CaptureGuardContext);
+                routes
+                    .get(&webhook_page, webhook_deliveries::host)
                     .middleware(ApplyHostNonce)
                     .middleware(oxwire::CaptureGuardContext);
                 routes
@@ -477,6 +484,9 @@ pub(super) async fn forward(
             .extensions_mut()
             .insert(ConnectInfo(std::net::SocketAddr::new(ip, 0)));
     }
+    let webhook_id = path
+        .strip_prefix("/settings/webhooks/")
+        .and_then(|rest| rest.parse::<u32>().ok());
     request.extensions_mut().insert(WireHost {
         app: req.app.clone(),
         actor: req.actor.clone(),
@@ -484,6 +494,7 @@ pub(super) async fn forward(
         raw_query: req.raw_query.clone(),
         screen,
         v2_shell,
+        webhook_id,
     });
 
     let mut response = serve(req.app.clone(), request).await?;

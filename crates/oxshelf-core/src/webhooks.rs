@@ -1,20 +1,313 @@
 //! Webhook administration and safe outbound event projections.
 
-use crate::db::DbConn;
+use crate::access::mfa::AppKeyEncrypter;
+use crate::db::{DbConn, DbKind, QueryBuilder};
 use crate::{
     DomainError, DomainResult,
     activity::{ActivityDetail, ActivityEvent, ActivityType},
     auth::UserContext,
-    config::OxShelfConfig,
+    config::{AppKey, OxShelfConfig},
     jobs::JobQueue,
     models::{Entity, EntityKey, EntityType},
     permissions::Permission,
     repository::Repository,
 };
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use rand::Rng as _;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use sqlx::AssertSqlSafe;
-use time::OffsetDateTime;
+use subtle::ConstantTimeEq;
+use time::{Duration as TimeDuration, OffsetDateTime};
+use ulid::Ulid;
 use url::Url;
+use zeroize::Zeroizing;
+
+/// Header carrying timestamped HMAC-SHA256 webhook signatures (`t=<unix>,v1=<hex>`).
+pub const SIGNATURE_HEADER: &str = "X-OxShelf-Signature";
+/// Header carrying the stable ULID identifier shared across retries of one webhook delivery.
+pub const DELIVERY_HEADER: &str = "X-OxShelf-Delivery";
+/// Default replay tolerance window in seconds when verifying [SIGNATURE_HEADER].
+pub const DEFAULT_REPLAY_WINDOW_SECS: i64 = 300;
+/// Default maximum delivery attempts per webhook when no custom setting is stored.
+pub const DEFAULT_WEBHOOK_MAX_ATTEMPTS: u8 = 5;
+/// Maximum allowed delivery attempts per webhook.
+pub const MAX_WEBHOOK_ATTEMPTS_CAP: u8 = 10;
+/// Maximum number of recent delivery log rows retained per webhook.
+pub const MAX_DELIVERIES_PER_WEBHOOK: u32 = 100;
+/// Default secret rotation overlap window in hours.
+pub const DEFAULT_ROTATION_OVERLAP_HOURS: u32 = 24;
+/// Maximum allowed secret rotation overlap window in hours (7 days).
+pub const MAX_ROTATION_OVERLAP_HOURS: u32 = 168;
+
+const WEBHOOK_SECRET_HKDF_INFO: &[u8] = b"oxshelf-webhook-secret-v1";
+const WEBHOOK_SECRET_ENVELOPE_PREFIX: &str = "oxshelf:whsec:v1:";
+const WEBHOOK_SECRET_PLAINTEXT_PREFIX: &str = "oxwhsec_";
+const MAX_WEBHOOK_ENVELOPE_BYTES: usize = 4096;
+const MAX_SIGNATURE_CANDIDATES: usize = 8;
+
+/// Computes the `X-OxShelf-Signature` header value over exact UTF-8 JSON `body` bytes.
+///
+/// Each non-empty secret in `secrets` produces a `v1=<hex>` entry computed as
+/// `HMAC-SHA256(secret, "{timestamp_unix}." || body)`. During secret rotation, passing
+/// `[primary, previous]` emits both `v1=` values so receivers can migrate with zero downtime.
+///
+/// ```
+/// use oxshelf_core::webhooks::{sign_webhook_payload, verify_webhook_signature};
+/// let body = br#"{"event":"page_update"}"#;
+/// let header = sign_webhook_payload(1_700_000_000, body, &["secret-new", "secret-old"]);
+/// assert!(verify_webhook_signature(&header, body, "secret-new", 1_700_000_010, 300));
+/// assert!(verify_webhook_signature(&header, body, "secret-old", 1_700_000_010, 300));
+/// ```
+pub fn sign_webhook_payload(timestamp_unix: i64, body: &[u8], secrets: &[&str]) -> String {
+    let mut header = format!("t={timestamp_unix}");
+    let prefix = format!("{timestamp_unix}.");
+    for secret in secrets.iter().copied().filter(|secret| !secret.is_empty()) {
+        if let Ok(mut mac) = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(secret.as_bytes()) {
+            mac.update(prefix.as_bytes());
+            mac.update(body);
+            let digest = mac.finalize().into_bytes();
+            header.push_str(",v1=");
+            header.push_str(&hex::encode(digest));
+        }
+    }
+    header
+}
+
+/// Verifies an `X-OxShelf-Signature` header against exact raw `body` bytes in constant time.
+///
+/// Requires a single `t=<unix>` timestamp within `replay_window_secs` of `now_unix` and at least
+/// one `v1=<hex>` signature matching `HMAC-SHA256(secret, "{t}." || body)`.
+///
+/// ```
+/// use oxshelf_core::webhooks::{sign_webhook_payload, verify_webhook_signature};
+/// let body = br#"{"id":42}"#;
+/// let header = sign_webhook_payload(1_700_000_000, body, &["oxwhsec_demo"]);
+/// assert!(verify_webhook_signature(&header, body, "oxwhsec_demo", 1_700_000_060, 300));
+/// assert!(!verify_webhook_signature(&header, body, "oxwhsec_demo", 1_700_000_500, 300));
+/// assert!(!verify_webhook_signature(&header, br#"{"id":43}"#, "oxwhsec_demo", 1_700_000_060, 300));
+/// ```
+pub fn verify_webhook_signature(
+    header: &str,
+    body: &[u8],
+    secret: &str,
+    now_unix: i64,
+    replay_window_secs: i64,
+) -> bool {
+    if secret.is_empty() || replay_window_secs < 0 {
+        return false;
+    }
+    let mut timestamp: Option<i64> = None;
+    let mut signatures: Vec<[u8; 32]> = Vec::new();
+    for part in header.split(',') {
+        let Some((raw_key, raw_value)) = part.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let value = raw_value.trim();
+        match key {
+            "t" => {
+                if timestamp.is_some() {
+                    return false;
+                }
+                let Ok(ts) = value.parse::<i64>() else {
+                    return false;
+                };
+                timestamp = Some(ts);
+            }
+            "v1" => {
+                if signatures.len() >= MAX_SIGNATURE_CANDIDATES || value.len() != 64 {
+                    continue;
+                }
+                let Ok(decoded) = hex::decode(value) else {
+                    continue;
+                };
+                let Ok(bytes): Result<[u8; 32], _> = decoded.try_into() else {
+                    continue;
+                };
+                signatures.push(bytes);
+            }
+            _ => {}
+        }
+    }
+    let Some(ts) = timestamp else {
+        return false;
+    };
+    if signatures.is_empty() {
+        return false;
+    }
+    let delta = (i128::from(now_unix) - i128::from(ts)).abs();
+    if delta > i128::from(replay_window_secs) {
+        return false;
+    }
+    let Ok(mut mac) = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    let prefix = format!("{ts}.");
+    mac.update(prefix.as_bytes());
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
+    let mut matched = subtle::Choice::from(0u8);
+    for candidate in &signatures {
+        matched |= expected.as_slice().ct_eq(candidate.as_slice());
+    }
+    bool::from(matched)
+}
+
+/// Generates a random webhook signing secret with the `oxwhsec_` prefix.
+fn generate_plaintext_secret() -> Zeroizing<String> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(raw.as_mut());
+    Zeroizing::new(format!("{WEBHOOK_SECRET_PLAINTEXT_PREFIX}{}", hex::encode(*raw)))
+}
+
+fn webhook_secret_aad(webhook_id: u32) -> String {
+    format!("webhook:{webhook_id}")
+}
+
+/// Encrypts a webhook signing secret with `APP_KEY` via HKDF-SHA256 + AES-256-GCM bound to `webhook_id`.
+pub(crate) fn encrypt_webhook_secret(
+    app_key: &AppKey,
+    webhook_id: u32,
+    secret: &str,
+) -> DomainResult<String> {
+    if secret.is_empty() {
+        return Err(DomainError::Invalid("Webhook signing secret cannot be empty"));
+    }
+    let aad = webhook_secret_aad(webhook_id);
+    let encoded = AppKeyEncrypter::new(app_key)
+        .encrypt_aead(WEBHOOK_SECRET_HKDF_INFO, aad.as_bytes(), secret.as_bytes())
+        .map_err(|_| DomainError::Invalid("Webhook signing secret encryption failed"))?;
+    Ok(format!("{WEBHOOK_SECRET_ENVELOPE_PREFIX}{encoded}"))
+}
+
+/// Decrypts an encrypted webhook signing secret and verifies its `webhook_id` AAD binding.
+pub(crate) fn decrypt_webhook_secret(
+    app_key: &AppKey,
+    webhook_id: u32,
+    stored: &str,
+) -> DomainResult<Zeroizing<String>> {
+    if stored.len() > MAX_WEBHOOK_ENVELOPE_BYTES {
+        return Err(DomainError::Invalid(
+            "Webhook signing secret envelope is too large",
+        ));
+    }
+    let encoded = stored
+        .strip_prefix(WEBHOOK_SECRET_ENVELOPE_PREFIX)
+        .ok_or(DomainError::Invalid("Webhook signing secret format is invalid"))?;
+    let aad = webhook_secret_aad(webhook_id);
+    let bytes = AppKeyEncrypter::new(app_key)
+        .decrypt_aead(
+            WEBHOOK_SECRET_HKDF_INFO,
+            aad.as_bytes(),
+            encoded,
+            MAX_WEBHOOK_ENVELOPE_BYTES,
+        )
+        .map_err(|_| DomainError::Invalid("Webhook signing secret could not be decrypted"))?;
+    let secret = String::from_utf8(bytes.to_vec())
+        .map_err(|_| DomainError::Invalid("Webhook signing secret is not valid UTF-8"))?;
+    if secret.is_empty() {
+        return Err(DomainError::Invalid("Webhook signing secret is empty"));
+    }
+    Ok(Zeroizing::new(secret))
+}
+
+/// Non-secret signing and retry settings for a webhook, safe to expose in admin views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookSigningState {
+    /// Owning webhook ID.
+    pub webhook_id: u32,
+    /// Whether a primary signing secret is currently configured.
+    pub has_secret: bool,
+    /// Whether a previous secret is still retained for dual-signature rotation.
+    pub has_previous_secret: bool,
+    /// Whether the rotation overlap window is currently active.
+    pub rotation_active: bool,
+    /// Expiry timestamp for the previous signing secret during rotation, if any.
+    pub rotation_expires_at: Option<OffsetDateTime>,
+    /// Whether bounded response excerpts are recorded in delivery history.
+    pub store_response_excerpt: bool,
+    /// Maximum delivery attempts for this webhook (1..=10).
+    pub max_attempts: u8,
+}
+
+/// A single recorded outbound webhook delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookDelivery {
+    /// Delivery log row ID.
+    pub id: u64,
+    /// Owning webhook ID.
+    pub webhook_id: u32,
+    /// Stable delivery identifier sent in `X-OxShelf-Delivery`.
+    pub delivery_id: String,
+    /// BookStack/OxShelf activity event name.
+    pub event: String,
+    /// 1-based attempt number.
+    pub attempt: u16,
+    /// Outcome status: `"succeeded"`, `"retrying"`, or `"failed"`.
+    pub status: String,
+    /// HTTP status code received from the endpoint, if any.
+    pub http_status: Option<u16>,
+    /// Attempt duration in milliseconds.
+    pub duration_ms: u32,
+    /// Short, secret-free error summary on failure.
+    pub error_summary: String,
+    /// Opt-in sanitized response excerpt (always `None` unless enabled on the webhook).
+    pub response_excerpt: Option<String>,
+    /// Scheduled retry timestamp when `status == "retrying"`.
+    pub next_retry_at: Option<OffsetDateTime>,
+    /// Timestamp when this attempt was recorded.
+    pub created_at: Option<OffsetDateTime>,
+}
+crate::db::row_projection!(WebhookDelivery {
+    id,
+    webhook_id,
+    delivery_id,
+    event,
+    attempt,
+    status,
+    http_status,
+    duration_ms,
+    error_summary,
+    response_excerpt,
+    next_retry_at,
+    created_at,
+});
+
+#[derive(Debug)]
+struct SecretRow {
+    secret_ciphertext: Option<String>,
+    previous_secret_ciphertext: Option<String>,
+    rotation_expires_at: Option<OffsetDateTime>,
+    store_response_excerpt: bool,
+    max_attempts: u8,
+}
+crate::db::row_projection!(SecretRow {
+    secret_ciphertext,
+    previous_secret_ciphertext,
+    rotation_expires_at,
+    store_response_excerpt,
+    max_attempts,
+});
+
+pub(crate) struct WebhookDeliveryRuntime {
+    pub(crate) signing_secrets: Vec<Zeroizing<String>>,
+    pub(crate) store_response_excerpt: bool,
+    pub(crate) max_attempts: u8,
+}
+
+pub(crate) struct NewWebhookDelivery<'a> {
+    pub(crate) webhook_id: u32,
+    pub(crate) delivery_id: &'a str,
+    pub(crate) event: &'a str,
+    pub(crate) attempt: u16,
+    pub(crate) status: &'a str,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) duration_ms: u32,
+    pub(crate) error_summary: &'a str,
+    pub(crate) response_excerpt: Option<&'a str>,
+    pub(crate) next_retry_at: Option<OffsetDateTime>,
+}
 
 /// The writable settings for a webhook.
 pub struct WebhookInput<'a> {
@@ -201,13 +494,27 @@ impl<'a> WebhookRepo<'a> {
         Ok(id)
     }
 
-    /// Deletes a webhook, its subscriptions, and records the mutation.
+    /// Deletes a webhook, its subscriptions, signing secrets, delivery history, and records the mutation.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         actor.require(Permission::SettingsManage)?;
         let table = self.0.table("webhooks");
         let tracked = self.0.table("webhook_tracked_events");
-        let mut tx = self.0.pool.begin_write().await?;
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let deliveries = self.0.table("oxshelf_webhook_deliveries");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
         let webhook = self.get_on(&mut tx, id, true).await?;
+        crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {deliveries} WHERE webhook_id=?"
+        )))
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        crate::db::query(AssertSqlSafe(format!("DELETE FROM {secrets} WHERE webhook_id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         crate::db::query(AssertSqlSafe(format!("DELETE FROM {tracked} WHERE webhook_id=?")))
             .bind(id)
             .execute(&mut *tx)
@@ -217,9 +524,484 @@ impl<'a> WebhookRepo<'a> {
             .execute(&mut *tx)
             .await?;
         let event = self
-            .activity(&mut tx, actor, ActivityType::WEBHOOK_DELETE, &webhook)
+            .activity(&mut tx, &fresh, ActivityType::WEBHOOK_DELETE, &webhook)
             .await?;
         self.0.commit_with_activities(tx, [&event]).await?;
+        Ok(())
+    }
+
+    /// Reads the non-secret signing and retry configuration for a webhook.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let state = WebhookRepo::new(repo).signing_state(admin, 1).await?;
+    /// assert!(state.max_attempts >= 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn signing_state(
+        &self,
+        actor: &UserContext,
+        webhook_id: u32,
+    ) -> DomainResult<WebhookSigningState> {
+        actor.require(Permission::SettingsManage)?;
+        let mut db = self.0.pool.acquire().await?;
+        self.get_on(&mut db, webhook_id, false).await?;
+        self.signing_state_on(&mut db, webhook_id).await
+    }
+
+    async fn signing_state_on(&self, db: &mut DbConn, webhook_id: u32) -> DomainResult<WebhookSigningState> {
+        let row = self.secret_row_on(db, webhook_id).await?;
+        let now = OffsetDateTime::now_utc();
+        Ok(match row {
+            Some(row) => {
+                let has_secret = row.secret_ciphertext.as_deref().is_some_and(|ct| !ct.is_empty());
+                let has_previous_secret = row
+                    .previous_secret_ciphertext
+                    .as_deref()
+                    .is_some_and(|ct| !ct.is_empty());
+                let rotation_active =
+                    has_previous_secret && row.rotation_expires_at.is_some_and(|expires| expires > now);
+                WebhookSigningState {
+                    webhook_id,
+                    has_secret,
+                    has_previous_secret,
+                    rotation_active,
+                    rotation_expires_at: row.rotation_expires_at,
+                    store_response_excerpt: row.store_response_excerpt,
+                    max_attempts: row.max_attempts.clamp(1, MAX_WEBHOOK_ATTEMPTS_CAP),
+                }
+            }
+            None => WebhookSigningState {
+                webhook_id,
+                has_secret: false,
+                has_previous_secret: false,
+                rotation_active: false,
+                rotation_expires_at: None,
+                store_response_excerpt: false,
+                max_attempts: DEFAULT_WEBHOOK_MAX_ATTEMPTS,
+            },
+        })
+    }
+
+    async fn secret_row_on(&self, db: &mut DbConn, webhook_id: u32) -> sqlx::Result<Option<SecretRow>> {
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT secret_ciphertext,previous_secret_ciphertext,rotation_expires_at,store_response_excerpt,max_attempts FROM {secrets} WHERE webhook_id=?"
+        )))
+        .bind(webhook_id)
+        .fetch_optional(&mut *db)
+        .await
+    }
+
+    /// Generates and encrypts a fresh primary signing secret for `webhook_id`, returning the
+    /// plaintext secret once. Any prior rotation overlap is cleared.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext, key: &oxshelf_core::config::AppKey) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let secret = WebhookRepo::new(repo).generate_secret(admin, 1, key).await?;
+    /// assert!(secret.starts_with("oxwhsec_"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn generate_secret(
+        &self,
+        actor: &UserContext,
+        webhook_id: u32,
+        app_key: &AppKey,
+    ) -> DomainResult<Zeroizing<String>> {
+        actor.require(Permission::SettingsManage)?;
+        let plaintext = generate_plaintext_secret();
+        let ciphertext = encrypt_webhook_secret(app_key, webhook_id, &plaintext)?;
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        let webhook = self.get_on(&mut tx, webhook_id, true).await?;
+        let existing = self.secret_row_on(&mut tx, webhook_id).await?;
+        if existing.is_some() {
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {secrets} SET secret_ciphertext=?,previous_secret_ciphertext=NULL,rotation_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE webhook_id=?"
+            )))
+            .bind(&ciphertext)
+            .bind(webhook_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {secrets} (webhook_id,secret_ciphertext,previous_secret_ciphertext,rotation_expires_at,store_response_excerpt,max_attempts,created_at,updated_at) VALUES (?,?,NULL,NULL,FALSE,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+            )))
+            .bind(webhook_id)
+            .bind(&ciphertext)
+            .bind(DEFAULT_WEBHOOK_MAX_ATTEMPTS)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let event = self
+            .activity(&mut tx, &fresh, ActivityType::WEBHOOK_UPDATE, &webhook)
+            .await?;
+        self.0.commit_with_activities(tx, [&event]).await?;
+        Ok(plaintext)
+    }
+
+    /// Rotates a webhook's signing secret, retaining the prior secret for `overlap_hours`
+    /// (`1..=168`) so outgoing deliveries emit dual `v1=` signatures until rotation expires or is finalized.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext, key: &oxshelf_core::config::AppKey) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let next_secret = WebhookRepo::new(repo).rotate_secret(admin, 1, key, 24).await?;
+    /// assert!(next_secret.starts_with("oxwhsec_"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn rotate_secret(
+        &self,
+        actor: &UserContext,
+        webhook_id: u32,
+        app_key: &AppKey,
+        overlap_hours: u32,
+    ) -> DomainResult<Zeroizing<String>> {
+        actor.require(Permission::SettingsManage)?;
+        if !(1..=MAX_ROTATION_OVERLAP_HOURS).contains(&overlap_hours) {
+            return Err(DomainError::Invalid(
+                "Rotation overlap window must be between 1 and 168 hours",
+            ));
+        }
+        let plaintext = generate_plaintext_secret();
+        let ciphertext = encrypt_webhook_secret(app_key, webhook_id, &plaintext)?;
+        let expires_at = OffsetDateTime::now_utc() + TimeDuration::hours(i64::from(overlap_hours));
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        let webhook = self.get_on(&mut tx, webhook_id, true).await?;
+        let existing = self.secret_row_on(&mut tx, webhook_id).await?;
+        match existing {
+            Some(row) => {
+                let previous = row.secret_ciphertext.filter(|ct| !ct.is_empty());
+                let rotation_expires = previous.as_ref().map(|_| expires_at);
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {secrets} SET secret_ciphertext=?,previous_secret_ciphertext=?,rotation_expires_at=?,updated_at=CURRENT_TIMESTAMP WHERE webhook_id=?"
+                )))
+                .bind(&ciphertext)
+                .bind(previous)
+                .bind(rotation_expires)
+                .bind(webhook_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                crate::db::query(AssertSqlSafe(format!(
+                    "INSERT INTO {secrets} (webhook_id,secret_ciphertext,previous_secret_ciphertext,rotation_expires_at,store_response_excerpt,max_attempts,created_at,updated_at) VALUES (?,?,NULL,NULL,FALSE,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+                )))
+                .bind(webhook_id)
+                .bind(&ciphertext)
+                .bind(DEFAULT_WEBHOOK_MAX_ATTEMPTS)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        let event = self
+            .activity(&mut tx, &fresh, ActivityType::WEBHOOK_UPDATE, &webhook)
+            .await?;
+        self.0.commit_with_activities(tx, [&event]).await?;
+        Ok(plaintext)
+    }
+
+    /// Ends an active secret rotation overlap immediately, dropping the previous secret.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// WebhookRepo::new(repo).finalize_rotation(admin, 1).await
+    /// # }
+    /// ```
+    pub async fn finalize_rotation(&self, actor: &UserContext, webhook_id: u32) -> DomainResult<()> {
+        actor.require(Permission::SettingsManage)?;
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        let webhook = self.get_on(&mut tx, webhook_id, true).await?;
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {secrets} SET previous_secret_ciphertext=NULL,rotation_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE webhook_id=?"
+        )))
+        .bind(webhook_id)
+        .execute(&mut *tx)
+        .await?;
+        let event = self
+            .activity(&mut tx, &fresh, ActivityType::WEBHOOK_UPDATE, &webhook)
+            .await?;
+        self.0.commit_with_activities(tx, [&event]).await?;
+        Ok(())
+    }
+
+    /// Revokes all signing secrets for `webhook_id`, returning it to unsigned delivery mode.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// WebhookRepo::new(repo).revoke_secret(admin, 1).await
+    /// # }
+    /// ```
+    pub async fn revoke_secret(&self, actor: &UserContext, webhook_id: u32) -> DomainResult<()> {
+        actor.require(Permission::SettingsManage)?;
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        let webhook = self.get_on(&mut tx, webhook_id, true).await?;
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {secrets} SET secret_ciphertext=NULL,previous_secret_ciphertext=NULL,rotation_expires_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE webhook_id=?"
+        )))
+        .bind(webhook_id)
+        .execute(&mut *tx)
+        .await?;
+        let event = self
+            .activity(&mut tx, &fresh, ActivityType::WEBHOOK_UPDATE, &webhook)
+            .await?;
+        self.0.commit_with_activities(tx, [&event]).await?;
+        Ok(())
+    }
+
+    /// Updates opt-in response excerpt logging and maximum delivery attempts for `webhook_id`.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let state = WebhookRepo::new(repo).update_delivery_options(admin, 1, true, 6).await?;
+    /// assert_eq!(state.max_attempts, 6);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_delivery_options(
+        &self,
+        actor: &UserContext,
+        webhook_id: u32,
+        store_response_excerpt: bool,
+        max_attempts: u8,
+    ) -> DomainResult<WebhookSigningState> {
+        actor.require(Permission::SettingsManage)?;
+        if !(1..=MAX_WEBHOOK_ATTEMPTS_CAP).contains(&max_attempts) {
+            return Err(DomainError::Invalid(
+                "Webhook maximum attempts must be between 1 and 10",
+            ));
+        }
+        let secrets = self.0.table("oxshelf_webhook_secrets");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        let webhook = self.get_on(&mut tx, webhook_id, true).await?;
+        if self.secret_row_on(&mut tx, webhook_id).await?.is_some() {
+            crate::db::query(AssertSqlSafe(format!(
+                "UPDATE {secrets} SET store_response_excerpt=?,max_attempts=?,updated_at=CURRENT_TIMESTAMP WHERE webhook_id=?"
+            )))
+            .bind(store_response_excerpt)
+            .bind(max_attempts)
+            .bind(webhook_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            crate::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {secrets} (webhook_id,secret_ciphertext,previous_secret_ciphertext,rotation_expires_at,store_response_excerpt,max_attempts,created_at,updated_at) VALUES (?,NULL,NULL,NULL,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+            )))
+            .bind(webhook_id)
+            .bind(store_response_excerpt)
+            .bind(max_attempts)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let state = self.signing_state_on(&mut tx, webhook_id).await?;
+        let event = self
+            .activity(&mut tx, &fresh, ActivityType::WEBHOOK_UPDATE, &webhook)
+            .await?;
+        self.0.commit_with_activities(tx, [&event]).await?;
+        Ok(state)
+    }
+
+    /// Lists recent delivery attempts for `webhook_id`, newest first (capped at 100 rows).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let rows = WebhookRepo::new(repo).list_deliveries(admin, 1, None, 25).await?;
+    /// assert!(rows.len() <= 25);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_deliveries(
+        &self,
+        actor: &UserContext,
+        webhook_id: u32,
+        status_filter: Option<&str>,
+        limit: u32,
+    ) -> DomainResult<Vec<WebhookDelivery>> {
+        actor.require(Permission::SettingsManage)?;
+        let mut db = self.0.pool.acquire().await?;
+        self.get_on(&mut db, webhook_id, false).await?;
+        let deliveries = self.0.table("oxshelf_webhook_deliveries");
+        let capped = limit.clamp(1, MAX_DELIVERIES_PER_WEBHOOK);
+        let desc = self.0.kind().desc();
+        let filter = status_filter
+            .map(str::trim)
+            .filter(|status| matches!(*status, "succeeded" | "retrying" | "failed"));
+        if let Some(status) = filter {
+            Ok(crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT id,webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at FROM {deliveries} WHERE webhook_id=? AND status=? ORDER BY created_at{desc},id DESC LIMIT ?"
+            )))
+            .bind(webhook_id)
+            .bind(status)
+            .bind(capped)
+            .fetch_all(&mut db)
+            .await?)
+        } else {
+            Ok(crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT id,webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at FROM {deliveries} WHERE webhook_id=? ORDER BY created_at{desc},id DESC LIMIT ?"
+            )))
+            .bind(webhook_id)
+            .bind(capped)
+            .fetch_all(&mut db)
+            .await?)
+        }
+    }
+
+    /// Deletes all recorded delivery attempts for `webhook_id`.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let _cleared = WebhookRepo::new(repo).clear_deliveries(admin, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn clear_deliveries(&self, actor: &UserContext, webhook_id: u32) -> DomainResult<u64> {
+        actor.require(Permission::SettingsManage)?;
+        let deliveries = self.0.table("oxshelf_webhook_deliveries");
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        self.get_on(&mut tx, webhook_id, true).await?;
+        let deleted = crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {deliveries} WHERE webhook_id=?"
+        )))
+        .bind(webhook_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(deleted.rows_affected())
+    }
+
+    pub(crate) async fn max_attempts_for(&self, webhook_id: u32) -> sqlx::Result<u8> {
+        let mut db = self.0.pool.acquire().await?;
+        Ok(self
+            .secret_row_on(&mut db, webhook_id)
+            .await?
+            .map_or(DEFAULT_WEBHOOK_MAX_ATTEMPTS, |row| {
+                row.max_attempts.clamp(1, MAX_WEBHOOK_ATTEMPTS_CAP)
+            }))
+    }
+
+    pub(crate) async fn load_delivery_runtime(
+        &self,
+        webhook_id: u32,
+        app_key: Option<&AppKey>,
+    ) -> DomainResult<WebhookDeliveryRuntime> {
+        let mut db = self.0.pool.acquire().await?;
+        let Some(row) = self.secret_row_on(&mut db, webhook_id).await? else {
+            return Ok(WebhookDeliveryRuntime {
+                signing_secrets: Vec::new(),
+                store_response_excerpt: false,
+                max_attempts: DEFAULT_WEBHOOK_MAX_ATTEMPTS,
+            });
+        };
+        let mut signing_secrets = Vec::new();
+        if let Some(primary_ct) = row.secret_ciphertext.as_deref().filter(|ct| !ct.is_empty()) {
+            let key = app_key.ok_or(DomainError::Invalid(
+                "APP_KEY is required to sign webhook deliveries",
+            ))?;
+            signing_secrets.push(decrypt_webhook_secret(key, webhook_id, primary_ct)?);
+            let now = OffsetDateTime::now_utc();
+            if let Some(prev_ct) = row
+                .previous_secret_ciphertext
+                .as_deref()
+                .filter(|ct| !ct.is_empty())
+                && row.rotation_expires_at.is_some_and(|expires| expires > now)
+            {
+                signing_secrets.push(decrypt_webhook_secret(key, webhook_id, prev_ct)?);
+            }
+        }
+        Ok(WebhookDeliveryRuntime {
+            signing_secrets,
+            store_response_excerpt: row.store_response_excerpt,
+            max_attempts: row.max_attempts.clamp(1, MAX_WEBHOOK_ATTEMPTS_CAP),
+        })
+    }
+
+    /// Inserts a delivery log entry with crash-after-send deduplication on `(webhook_id, delivery_id, attempt)`
+    /// and enforces the bounded retention cap of 100 rows per webhook.
+    pub(crate) async fn record_delivery_attempt_on(
+        &self,
+        db: &mut DbConn,
+        record: NewWebhookDelivery<'_>,
+    ) -> sqlx::Result<()> {
+        let table = self.0.table("oxshelf_webhook_deliveries");
+        let sql = match self.0.kind() {
+            DbKind::Sqlite => format!(
+                "INSERT OR IGNORE INTO {table} (webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"
+            ),
+            DbKind::MySql | DbKind::MariaDb => format!(
+                "INSERT IGNORE INTO {table} (webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"
+            ),
+            DbKind::Postgres => format!(
+                "INSERT INTO {table} (webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT (webhook_id,delivery_id,attempt) DO NOTHING"
+            ),
+        };
+        let event: String = record.event.chars().take(120).collect();
+        let error_summary: String = record.error_summary.chars().take(500).collect();
+        let excerpt: Option<String> = record
+            .response_excerpt
+            .map(|text| text.chars().take(512).collect());
+        crate::db::query(AssertSqlSafe(sql))
+            .bind(record.webhook_id)
+            .bind(record.delivery_id)
+            .bind(event)
+            .bind(record.attempt)
+            .bind(record.status)
+            .bind(record.http_status)
+            .bind(record.duration_ms)
+            .bind(error_summary)
+            .bind(excerpt)
+            .bind(record.next_retry_at)
+            .execute(&mut *db)
+            .await?;
+
+        let desc = self.0.kind().desc();
+        let keep_plus_one: Vec<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE webhook_id=? ORDER BY created_at{desc},id DESC LIMIT ?"
+        )))
+        .bind(record.webhook_id)
+        .bind(MAX_DELIVERIES_PER_WEBHOOK + 1)
+        .fetch_all(&mut *db)
+        .await?;
+        if keep_plus_one.len() > MAX_DELIVERIES_PER_WEBHOOK as usize {
+            let mut delete = QueryBuilder::new(format!("DELETE FROM {table} WHERE webhook_id="));
+            delete.push_bind(record.webhook_id).push(" AND id NOT IN (");
+            for (index, id) in keep_plus_one
+                .into_iter()
+                .take(MAX_DELIVERIES_PER_WEBHOOK as usize)
+                .enumerate()
+            {
+                if index > 0 {
+                    delete.push(',');
+                }
+                delete.push_bind(id);
+            }
+            delete.push(')');
+            delete.build().execute(&mut *db).await?;
+        }
         Ok(())
     }
 
@@ -307,10 +1089,29 @@ impl<'a> WebhookFormatter<'a> {
             }
         }
         let queue = JobQueue::new(self.repo);
+        let secrets = self.repo.table("oxshelf_webhook_secrets");
         for (id, name) in targets {
+            let max_attempts: Option<u8> = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT max_attempts FROM {secrets} WHERE webhook_id=?"
+            )))
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?;
+            let delivery_id = Ulid::new().to_string();
             payload["webhook_id"] = json!(id);
             payload["webhook_name"] = json!(name);
-            queue.enqueue_webhook_on(db, id, payload.clone()).await?;
+            queue
+                .enqueue_webhook_delivery_on(
+                    db,
+                    id,
+                    payload.clone(),
+                    delivery_id,
+                    event.record.event.clone(),
+                    max_attempts
+                        .unwrap_or(DEFAULT_WEBHOOK_MAX_ATTEMPTS)
+                        .clamp(1, MAX_WEBHOOK_ATTEMPTS_CAP),
+                )
+                .await?;
         }
         Ok(())
     }

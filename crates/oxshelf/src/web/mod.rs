@@ -19,6 +19,7 @@ mod mcp_tools;
 mod meta;
 mod mfa;
 mod oidc;
+mod openapi;
 mod saml2;
 mod social;
 mod wiki;
@@ -313,6 +314,7 @@ impl WebApp {
         let _hold = self.job_pump.lock().await;
         let worker =
             oxshelf_core::jobs::JobWorker::new(&self.repo, &self.ssr_validator, self.services.mail.as_ref())
+                .with_app_key(self.config.app_key())
                 .with_import_storage(&self.media_storage)
                 .with_embeddings(self.embedding_provider());
         let translate = |locale: &str, key: &str| self.activity_queue.translate_notification(locale, key);
@@ -325,6 +327,34 @@ impl WebApp {
             worker
         };
         worker.drain(64).await
+    }
+
+    /// Flushes queued watch digest emails for `cadence` (`Hourly` or `Daily`), re-verifying
+    /// recipient permissions and watches at send time.
+    ///
+    /// ```no_run
+    /// # async fn example(app: &oxshelf::WebApp) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::notifications::DigestCadence;
+    /// let summary = app.flush_watch_digests(DigestCadence::Hourly).await?;
+    /// assert_eq!(summary.cadence, "hourly");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn flush_watch_digests(
+        &self,
+        cadence: oxshelf_core::notifications::DigestCadence,
+    ) -> oxshelf_core::DomainResult<oxshelf_core::notifications::DigestFlushSummary> {
+        let _hold = self.job_pump.lock().await;
+        let Some(mail_config) = &self.activity_queue.mail else {
+            return Ok(oxshelf_core::notifications::DigestFlushSummary {
+                cadence: cadence.as_str().to_owned(),
+                ..Default::default()
+            });
+        };
+        let translate = |locale: &str, key: &str| self.activity_queue.translate_notification(locale, key);
+        oxshelf_core::notifications::NotificationManager::new(&self.repo, &self.config, mail_config)
+            .flush_digests(cadence, &translate, self.services.mail.as_ref())
+            .await
     }
 
     /// Builds a router with manually managed queue processing.
@@ -634,6 +664,7 @@ struct WebRequest<'a> {
     session_id: Option<String>,
     session: Session,
     api_token_secret: Option<Value>,
+    webhook_signing_secret: Option<Value>,
     rotate: bool,
     actor: Option<UserContext>,
     ctx: RenderRequestContext,
@@ -1417,12 +1448,19 @@ async fn dynamic(
     } else {
         None
     };
+    let webhook_signing_secret = if method == Method::GET {
+        m3c::pull_webhook_secret(&mut session, path)
+    } else {
+        None
+    };
     let mut flash = if keep_flash {
         session.flash.clone()
     } else {
         std::mem::take(&mut session.flash)
     };
-    flash.retain(|key, _| !key.starts_with(api_tokens_web::SECRET_PREFIX));
+    flash.retain(|key, _| {
+        !key.starts_with(api_tokens_web::SECRET_PREFIX) && !key.starts_with(m3c::WEBHOOK_SECRET_PREFIX)
+    });
     let ctx = RenderRequestContext {
         csp_nonce: nonce,
         csrf_token: session.csrf.clone(),
@@ -1459,6 +1497,7 @@ async fn dynamic(
         session_id: old_id.map(str::to_owned),
         session,
         api_token_secret,
+        webhook_signing_secret,
         rotate: false,
         actor: None,
         ctx,

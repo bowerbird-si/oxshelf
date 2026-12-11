@@ -11,6 +11,7 @@ use oxshelf_core::{
     config::OxShelfConfig,
     entities::ContentOptions,
     media::{ImageService, MediaStorage},
+    notifications::{DigestCadence, NotificationManager},
     permissions::{JointPermissionBuilder, PermissionsUpdater},
     references::{CrossLinkParser, ReferenceStore},
     repository::Repository,
@@ -42,6 +43,12 @@ const COMMANDS: &[(&str, &str, usize, usize)] = &[
     (
         "search:reindex-embeddings",
         "[--batch-size=<n>] [-f] [--json]",
+        0,
+        0,
+    ),
+    (
+        "notifications:send-digests",
+        "--cadence=<hourly|daily> [--json]",
         0,
         0,
     ),
@@ -665,6 +672,48 @@ async fn run_console(
                     summary.chunks_written,
                     summary.orphans_pruned,
                     summary.pages_scanned,
+                )?;
+            }
+        }
+        "notifications:send-digests" => {
+            let raw_cadence = args
+                .value("cadence")
+                .ok_or_else(|| invalid("--cadence=<hourly|daily> is required"))?;
+            let cadence = match DigestCadence::parse(raw_cadence) {
+                Some(cadence @ (DigestCadence::Hourly | DigestCadence::Daily)) => cadence,
+                _ => return Err(invalid("--cadence must be hourly or daily")),
+            };
+            let mail_cfg = oxshelf_mail::MailConfig::from_env(|key| config.get(key))
+                .map_err(|_| invalid("mail configuration is invalid or incomplete"))?;
+            let transport = mail_cfg
+                .transport()
+                .map_err(|_| invalid("mail transport could not be initialized"))?;
+            let assets = crate::RuntimeAssets::resolve(root)?;
+            let locale = config.get("APP_LANG").unwrap_or("en");
+            let catalogs = oxshelf_lang::Catalogs::load(assets.root().join("lang"), None, locale)?;
+            let translate = |lang: &str, key: &str| {
+                use oxshelf_lang::Translator as _;
+                catalogs.translate(&format!("notifications.{key}"), &[], Some(lang))
+            };
+            let manager = NotificationManager::new(&ctx.repo, config, &mail_cfg);
+            let summary = manager
+                .flush_digests(cadence, &translate, transport.as_ref())
+                .await?;
+            if args.has("json") {
+                writeln!(
+                    console.out,
+                    "{}",
+                    serde_json::to_string(&summary).map_err(|_| invalid("json encode failed"))?
+                )?;
+            } else {
+                writeln!(
+                    console.out,
+                    "Watch digests ({}): {} email(s) sent ({} item(s)), {} dropped, {} delivery failure(s).",
+                    summary.cadence,
+                    summary.emails_sent,
+                    summary.items_sent,
+                    summary.items_dropped,
+                    summary.delivery_failures,
                 )?;
             }
         }

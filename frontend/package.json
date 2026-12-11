@@ -18,6 +18,7 @@
     "@codemirror/lang-markdown": "6.5.3",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.3",
+    "@scalar/api-reference": "1.88.0",
     "@tiptap/core": "3.35.2",
     "@tiptap/pm": "3.35.2",
     "mermaid": "12.4.1"

@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta property="csp-nonce" content="{{ csp_nonce }}">
+    <title>{{ page_title }} | {{ app_name }}</title>
+    <link rel="stylesheet" href="{{ url(context('app_url'), '/dist/scalar.css') }}">
+</head>
+<body>
+    <div id="ox-scalar-root" data-spec-url="{{ url(context('app_url'), '/api/openapi.json') }}" data-server-url="{{ base_url }}" data-app-name="{{ app_name }}"></div>
+    <script type="module" nonce="{{ csp_nonce }}" src="{{ url(context('app_url'), '/dist/scalar.js') }}"></script>
+</body>
+</html>

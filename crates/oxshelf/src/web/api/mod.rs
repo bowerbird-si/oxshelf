@@ -185,7 +185,8 @@ struct ApiRequest<'a> {
 
 pub(super) fn is_path(path: &str) -> bool {
     let path = path.trim_end_matches('/');
-    (path == "/api" || path.starts_with("/api/")) && !matches!(path, "/api/docs" | "/api/docs/download")
+    (path == "/api" || path.starts_with("/api/"))
+        && !matches!(path, "/api/docs" | "/api/docs/download" | "/api/reference")
 }
 
 pub(super) fn invalid_path() -> Response {

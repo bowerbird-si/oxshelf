@@ -1559,6 +1559,9 @@ impl Fixture {
             "oxshelf_revision_docs",
             "oxshelf_draft_generations",
             "oxshelf_page_embeddings",
+            "oxshelf_webhook_secrets",
+            "oxshelf_webhook_deliveries",
+            "oxshelf_watch_digest_events",
         ] {
             self.run(format!("DROP TABLE {}", self.table(table))).await?;
         }
@@ -1570,7 +1573,7 @@ impl Fixture {
             .await?;
         }
         self.run(format!(
-            "DELETE FROM {} WHERE migration IN ('{BATCH}','2026_12_11_000001_create_page_embeddings_table')",
+            "DELETE FROM {} WHERE migration IN ('{BATCH}','2026_12_11_000001_create_page_embeddings_table','2026_12_11_000002_add_signed_webhooks_and_digests')",
             self.table("oxshelf_migrations")
         ))
         .await?;

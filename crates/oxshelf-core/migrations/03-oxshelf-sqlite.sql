@@ -237,3 +237,54 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_embeddings" (
         REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_page_embeddings_model_idx" ON "__PREFIX__oxshelf_page_embeddings" (model, dimensions, page_id);
+
+-- batch
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_webhook_secrets" (
+    webhook_id INTEGER PRIMARY KEY,
+    secret_ciphertext TEXT,
+    previous_secret_ciphertext TEXT,
+    rotation_expires_at TEXT,
+    store_response_excerpt INTEGER NOT NULL DEFAULT 0 CHECK (store_response_excerpt IN (0, 1)),
+    max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 10),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "__PREFIX__oxshelf_wh_secret_fk" FOREIGN KEY (webhook_id)
+        REFERENCES "__PREFIX__webhooks" (id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_webhook_deliveries" (
+    id INTEGER PRIMARY KEY,
+    webhook_id INTEGER NOT NULL,
+    delivery_id TEXT COLLATE BINARY NOT NULL,
+    event TEXT COLLATE BINARY NOT NULL,
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    status TEXT COLLATE BINARY NOT NULL CHECK (status IN ('succeeded','retrying','failed')),
+    http_status INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    error_summary TEXT NOT NULL DEFAULT '',
+    response_excerpt TEXT,
+    next_retry_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "__PREFIX__oxshelf_wh_deliv_fk" FOREIGN KEY (webhook_id)
+        REFERENCES "__PREFIX__webhooks" (id) ON DELETE CASCADE
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wh_deliv_dedup_uq" ON "__PREFIX__oxshelf_webhook_deliveries" (webhook_id, delivery_id, attempt);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wh_deliv_hook_idx" ON "__PREFIX__oxshelf_webhook_deliveries" (webhook_id, created_at, id);
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_watch_digest_events" (
+    id INTEGER PRIMARY KEY,
+    recipient_user_id INTEGER NOT NULL,
+    initiator_user_id INTEGER NOT NULL,
+    kind TEXT COLLATE BINARY NOT NULL CHECK (kind IN ('page_creation','page_update','comment_creation','comment_mention')),
+    page_id INTEGER NOT NULL,
+    comment_id INTEGER,
+    cadence TEXT COLLATE BINARY NOT NULL CHECK (cadence IN ('hourly','daily')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at TEXT,
+    CONSTRAINT "__PREFIX__oxshelf_digest_user_fk" FOREIGN KEY (recipient_user_id)
+        REFERENCES "__PREFIX__users" (id) ON DELETE CASCADE,
+    CONSTRAINT "__PREFIX__oxshelf_digest_page_fk" FOREIGN KEY (page_id)
+        REFERENCES "__PREFIX__entity_page_data" (page_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_digest_pending_idx" ON "__PREFIX__oxshelf_watch_digest_events" (recipient_user_id, cadence, sent_at, id);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_digest_sent_idx" ON "__PREFIX__oxshelf_watch_digest_events" (sent_at, created_at);

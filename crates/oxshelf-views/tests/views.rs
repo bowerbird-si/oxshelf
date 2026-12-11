@@ -2,7 +2,7 @@
 use oxshelf_views::ViewEngine;
 use std::path::Path;
 
-const BASE_VIEW_COUNT: usize = 315;
+const BASE_VIEW_COUNT: usize = 316;
 
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../oxshelf"))

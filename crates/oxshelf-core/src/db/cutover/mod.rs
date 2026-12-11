@@ -57,6 +57,9 @@ const ADDITIVE: &[&str] = &[
     "oxshelf_revision_docs",
     "oxshelf_draft_generations",
     "oxshelf_page_embeddings",
+    "oxshelf_webhook_secrets",
+    "oxshelf_webhook_deliveries",
+    "oxshelf_watch_digest_events",
 ];
 const GRAPH_TABLES: &[&str] = &[
     "oxshelf_page_extensions",
@@ -68,6 +71,12 @@ const DOC_TABLES: &[&str] = &["oxshelf_revision_docs", "oxshelf_draft_generation
 const BLOCK_DOCS: &str = crate::mcp::schema::BLOCK_DOCS;
 const EMBEDDING_TABLES: &[&str] = &["oxshelf_page_embeddings"];
 const PAGE_EMBEDDINGS: &str = crate::mcp::schema::PAGE_EMBEDDINGS;
+const WAVE5_TABLES: &[&str] = &[
+    "oxshelf_webhook_secrets",
+    "oxshelf_webhook_deliveries",
+    "oxshelf_watch_digest_events",
+];
+const WEBHOOK_SIGNING_DIGESTS: &str = crate::mcp::schema::WEBHOOK_SIGNING_DIGESTS;
 const WAVE2_EXT_COLUMNS: &[&str] = &[
     "page_id",
     "parent_page_id",
@@ -85,6 +94,7 @@ enum Source {
     LegacyOxShelf,
     Wave2,
     Wave3,
+    Wave4,
     OxShelf,
 }
 const SEMANTIC: &[(&str, &[&str])] = &[
@@ -376,10 +386,16 @@ fn authority(source: Source) -> Vec<&'static str> {
         .filter(|table| !SEMANTIC.iter().any(|(name, _)| name == table))
         .chain(ADDITIVE.iter().copied().filter(|table| match source {
             Source::OxShelf => true,
-            Source::Wave3 => !EMBEDDING_TABLES.contains(table),
-            Source::Wave2 => !EMBEDDING_TABLES.contains(table) && !DOC_TABLES.contains(table),
+            Source::Wave4 => !WAVE5_TABLES.contains(table),
+            Source::Wave3 => !WAVE5_TABLES.contains(table) && !EMBEDDING_TABLES.contains(table),
+            Source::Wave2 => {
+                !WAVE5_TABLES.contains(table)
+                    && !EMBEDDING_TABLES.contains(table)
+                    && !DOC_TABLES.contains(table)
+            }
             Source::LegacyOxShelf => {
-                !EMBEDDING_TABLES.contains(table)
+                !WAVE5_TABLES.contains(table)
+                    && !EMBEDDING_TABLES.contains(table)
                     && !DOC_TABLES.contains(table)
                     && !GRAPH_TABLES.contains(table)
             }
@@ -606,12 +622,15 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     let graph = applied.iter().any(|name| name == GRAPH_BATCH);
     let docs = applied.iter().any(|name| name == BLOCK_DOCS);
     let embeddings = applied.iter().any(|name| name == PAGE_EMBEDDINGS);
+    let wave5 = applied.iter().any(|name| name == WEBHOOK_SIGNING_DIGESTS);
     if (docs && !graph)
         || (embeddings && !docs)
+        || (wave5 && !embeddings)
         || ADDITIVE.iter().any(|t| {
             if (GRAPH_TABLES.contains(t) && !graph)
                 || (DOC_TABLES.contains(t) && !docs)
                 || (EMBEDDING_TABLES.contains(t) && !embeddings)
+                || (WAVE5_TABLES.contains(t) && !wave5)
             {
                 tables.contains_key(t)
             } else {
@@ -630,15 +649,24 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
             .copied()
             .filter(|name| graph || !matches!(*name, GRAPH_BATCH | STATUS_AUDIT))
             .filter(|name| docs || *name != BLOCK_DOCS)
-            .filter(|name| embeddings || *name != PAGE_EMBEDDINGS),
+            .filter(|name| embeddings || *name != PAGE_EMBEDDINGS)
+            .filter(|name| wave5 || *name != WEBHOOK_SIGNING_DIGESTS),
     )
     .await?;
     if docs {
-        let excluded: &[&str] = if embeddings { &[] } else { EMBEDDING_TABLES };
-        objects::verify_required_columns_excluding(db, prefix, excluded).await?;
+        let mut excluded: Vec<&str> = Vec::new();
+        if !embeddings {
+            excluded.extend_from_slice(EMBEDDING_TABLES);
+        }
+        if !wave5 {
+            excluded.extend_from_slice(WAVE5_TABLES);
+        }
+        objects::verify_required_columns_excluding(db, prefix, &excluded).await?;
     }
-    Ok(if embeddings {
+    Ok(if wave5 {
         Source::OxShelf
+    } else if embeddings {
+        Source::Wave4
     } else if docs {
         Source::Wave3
     } else if graph {
@@ -850,14 +878,19 @@ async fn verify(
     let ignore = |table, id: Option<i64>, is_source: bool| match (table, id) {
         ("oxshelf_migrations", _) if source == Source::LegacyOxShelf && !is_source => {
             format!(
-                " WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}','{BLOCK_DOCS}','{PAGE_EMBEDDINGS}')"
+                " WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}','{BLOCK_DOCS}','{PAGE_EMBEDDINGS}','{WEBHOOK_SIGNING_DIGESTS}')"
             )
         }
         ("oxshelf_migrations", _) if source == Source::Wave2 && !is_source => {
-            format!(" WHERE migration NOT IN ('{BLOCK_DOCS}','{PAGE_EMBEDDINGS}')")
+            format!(
+                " WHERE migration NOT IN ('{BLOCK_DOCS}','{PAGE_EMBEDDINGS}','{WEBHOOK_SIGNING_DIGESTS}')"
+            )
         }
         ("oxshelf_migrations", _) if source == Source::Wave3 && !is_source => {
-            format!(" WHERE migration <> '{PAGE_EMBEDDINGS}'")
+            format!(" WHERE migration NOT IN ('{PAGE_EMBEDDINGS}','{WEBHOOK_SIGNING_DIGESTS}')")
+        }
+        ("oxshelf_migrations", _) if source == Source::Wave4 && !is_source => {
+            format!(" WHERE migration <> '{WEBHOOK_SIGNING_DIGESTS}'")
         }
         ("permission_role", Some(id)) => format!(" WHERE permission_id <> {id}"),
         ("role_permissions", Some(id)) if !is_source && from_id.is_none() => format!(" WHERE id <> {id}"),

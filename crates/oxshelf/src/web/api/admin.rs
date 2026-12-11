@@ -35,7 +35,7 @@ pub(super) async fn dispatch(request: &mut ApiRequest<'_>) -> ApiResult<Option<R
     let allowed = match path.as_slice() {
         [
             "api",
-            "system" | "search" | "docs.json" | "audit-log" | "recycle-bin",
+            "system" | "search" | "docs.json" | "openapi.json" | "audit-log" | "recycle-bin",
         ]
         | ["api", "search", "book" | "chapter", _]
         | ["api", "tags", "names" | "values-for-name"] => READ,
@@ -61,6 +61,15 @@ pub(super) async fn dispatch(request: &mut ApiRequest<'_>) -> ApiResult<Option<R
     let response = match path.as_slice() {
         ["api", "system"] => system(request).await?,
         ["api", "docs.json"] => Json(crate::web::api_docs::docs(&request.app.config)).into_response(),
+        ["api", "openapi.json"] => {
+            let app_name = SettingsRepo::new(repo)
+                .get("app-name")
+                .await?
+                .as_str()
+                .unwrap_or("OxShelf")
+                .to_owned();
+            Json(crate::web::openapi::spec(&request.app.config, &app_name)).into_response()
+        }
         ["api", "search"] => search(request, None).await?,
         ["api", "search", kind, value] => {
             let kind = if *kind == "book" {

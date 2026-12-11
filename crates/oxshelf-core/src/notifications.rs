@@ -14,9 +14,10 @@ use crate::{
     repository::Repository,
     settings::SettingsRepo,
 };
-use oxshelf_mail::{EmailMessage, MailConfig};
+use oxshelf_mail::{EmailMessage, MailConfig, MailTransport};
 use serde::{Deserialize, Serialize};
 use sqlx::AssertSqlSafe;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 /// Resolves inherited watches in book, chapter, entity order.
 pub struct EntityWatchers(BTreeMap<u32, u8>);
@@ -79,10 +80,81 @@ pub const PREFERENCES: &[&str] = &[
     "comment-mentions",
 ];
 
+/// Per-user notification delivery cadence for watched activity.
+///
+/// ```
+/// use oxshelf_core::notifications::DigestCadence;
+/// assert_eq!(DigestCadence::parse("hourly"), Some(DigestCadence::Hourly));
+/// assert_eq!(DigestCadence::Daily.as_str(), "daily");
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestCadence {
+    /// Send every notification immediately (default BookStack behavior).
+    #[default]
+    Immediate,
+    /// Batch authorized notifications into hourly digest emails.
+    Hourly,
+    /// Batch authorized notifications into daily digest emails.
+    Daily,
+}
+
+impl DigestCadence {
+    /// Returns the canonical lowercase string stored in user settings and CLI flags.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::Hourly => "hourly",
+            Self::Daily => "daily",
+        }
+    }
+
+    /// Parses a cadence name (`"immediate"`, `"hourly"`, or `"daily"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "immediate" => Some(Self::Immediate),
+            "hourly" => Some(Self::Hourly),
+            "daily" => Some(Self::Daily),
+            _ => None,
+        }
+    }
+}
+
+/// Summary returned after flushing pending watch digests for one cadence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DigestFlushSummary {
+    /// Cadence that was flushed (`"hourly"` or `"daily"`).
+    pub cadence: String,
+    /// Number of recipient digest emails successfully delivered.
+    pub emails_sent: u64,
+    /// Number of authorized activity items included across delivered emails.
+    pub items_sent: u64,
+    /// Number of queued items dropped at send time due to revoked access, ignores, or missing targets.
+    pub items_dropped: u64,
+    /// Number of recipients whose email transport failed and remains queued for retry.
+    pub delivery_failures: u64,
+}
+
 /// Reads a BookStack notification preference.
 pub async fn preference(repo: &Repository, id: u32, key: &str) -> sqlx::Result<bool> {
     SettingsRepo::new(repo)
         .notification_preference_on(&mut repo.pool.acquire().await?, id, key)
+        .await
+}
+
+/// Reads a user's watch digest cadence (defaults to [DigestCadence::Immediate]).
+///
+/// ```no_run
+/// # async fn example(repo: &oxshelf_core::repository::Repository) -> sqlx::Result<()> {
+/// use oxshelf_core::notifications::{DigestCadence, digest_cadence};
+/// let cadence = digest_cadence(repo, 1).await?;
+/// assert!(matches!(cadence, DigestCadence::Immediate | DigestCadence::Hourly | DigestCadence::Daily));
+/// # Ok(())
+/// # }
+/// ```
+pub async fn digest_cadence(repo: &Repository, user_id: u32) -> sqlx::Result<DigestCadence> {
+    SettingsRepo::new(repo)
+        .digest_cadence_on(&mut repo.pool.acquire().await?, user_id)
         .await
 }
 
@@ -108,7 +180,7 @@ struct VisibleWatch {
 }
 crate::db::row_projection!(VisibleWatch { entity => (flatten), level });
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NotificationKind {
     PageCreation,
@@ -118,6 +190,25 @@ pub(crate) enum NotificationKind {
 }
 
 impl NotificationKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PageCreation => "page_creation",
+            Self::PageUpdate => "page_update",
+            Self::CommentCreation => "comment_creation",
+            Self::CommentMention => "comment_mention",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "page_creation" => Some(Self::PageCreation),
+            "page_update" => Some(Self::PageUpdate),
+            "comment_creation" => Some(Self::CommentCreation),
+            "comment_mention" => Some(Self::CommentMention),
+            _ => None,
+        }
+    }
+
     const fn translation_prefix(self) -> &'static str {
         match self {
             Self::PageCreation => "new_page",
@@ -126,6 +217,30 @@ impl NotificationKind {
             Self::CommentMention => "comment_mention",
         }
     }
+}
+
+struct PendingDigestRow {
+    id: u64,
+    initiator_user_id: u32,
+    kind: String,
+    page_id: u64,
+    comment_id: Option<u32>,
+}
+crate::db::row_projection!(PendingDigestRow {
+    id,
+    initiator_user_id,
+    kind,
+    page_id,
+    comment_id,
+});
+
+struct DigestEntry {
+    label: String,
+    page_name: String,
+    path: Option<String>,
+    initiator: String,
+    comment_excerpt: Option<String>,
+    url: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -216,6 +331,7 @@ impl<'a> NotificationManager<'a> {
                 .map(|&id| (id, NotificationKind::CommentMention)),
         );
         let queue = JobQueue::new(self.repo);
+        let digest_table = self.repo.table("oxshelf_watch_digest_events");
         for (recipient_user_id, kind) in targets {
             if recipient_user_id != initiator_user_id
                 && self
@@ -223,18 +339,386 @@ impl<'a> NotificationManager<'a> {
                     .await?
                     .is_some()
             {
-                queue
-                    .enqueue_notification_on(
-                        db,
-                        NotificationJob {
-                            recipient_user_id,
-                            initiator_user_id,
-                            kind,
-                            page_id,
-                            comment_id: event.comment_id,
-                        },
-                    )
-                    .await?;
+                let cadence = settings.digest_cadence_on(db, recipient_user_id).await?;
+                match cadence {
+                    DigestCadence::Immediate => {
+                        queue
+                            .enqueue_notification_on(
+                                db,
+                                NotificationJob {
+                                    recipient_user_id,
+                                    initiator_user_id,
+                                    kind,
+                                    page_id,
+                                    comment_id: event.comment_id,
+                                },
+                            )
+                            .await?;
+                    }
+                    DigestCadence::Hourly | DigestCadence::Daily => {
+                        crate::db::query(AssertSqlSafe(format!(
+                            "INSERT INTO {digest_table} (recipient_user_id,initiator_user_id,kind,page_id,comment_id,cadence,created_at,sent_at) VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP,NULL)"
+                        )))
+                        .bind(recipient_user_id)
+                        .bind(initiator_user_id)
+                        .bind(kind.as_str())
+                        .bind(page_id)
+                        .bind(event.comment_id)
+                        .bind(cadence.as_str())
+                        .execute(&mut *db)
+                        .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes pending watch digest items for `cadence` (`Hourly` or `Daily`), re-verifying
+    /// recipient permissions, ancestor visibility, watches, preferences, and target existence
+    /// at send time before sending one batched email per recipient.
+    ///
+    /// ```no_run
+    /// # async fn example(manager: &oxshelf_core::notifications::NotificationManager<'_>, mail: &dyn oxshelf_mail::MailTransport) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::notifications::DigestCadence;
+    /// let summary = manager.flush_digests(DigestCadence::Hourly, &|_locale, key| key.to_owned(), mail).await?;
+    /// assert_eq!(summary.cadence, "hourly");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn flush_digests(
+        &self,
+        cadence: DigestCadence,
+        translate: &(dyn Fn(&str, &str) -> String + Sync),
+        mail: &dyn MailTransport,
+    ) -> DomainResult<DigestFlushSummary> {
+        if cadence == DigestCadence::Immediate {
+            return Err(DomainError::Invalid("Digest cadence must be hourly or daily"));
+        }
+        let table = self.repo.table("oxshelf_watch_digest_events");
+        let recipients: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT DISTINCT recipient_user_id FROM {table} WHERE cadence=? AND sent_at IS NULL ORDER BY recipient_user_id LIMIT 250"
+        )))
+        .bind(cadence.as_str())
+        .fetch_all(&self.repo.pool)
+        .await?;
+
+        let mut summary = DigestFlushSummary {
+            cadence: cadence.as_str().to_owned(),
+            ..DigestFlushSummary::default()
+        };
+
+        for recipient_user_id in recipients {
+            self.flush_recipient_digest(recipient_user_id, cadence, translate, mail, &mut summary)
+                .await?;
+        }
+
+        // Prune already-sent digest rows older than 30 days to keep table growth bounded.
+        let cutoff = OffsetDateTime::now_utc() - TimeDuration::days(30);
+        let _ = crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE sent_at IS NOT NULL AND sent_at<?"
+        )))
+        .bind(cutoff)
+        .execute(&self.repo.pool)
+        .await;
+
+        Ok(summary)
+    }
+
+    async fn flush_recipient_digest(
+        &self,
+        recipient_user_id: u32,
+        cadence: DigestCadence,
+        translate: &(dyn Fn(&str, &str) -> String + Sync),
+        mail: &dyn MailTransport,
+        summary: &mut DigestFlushSummary,
+    ) -> DomainResult<()> {
+        let table = self.repo.table("oxshelf_watch_digest_events");
+        let mut tx = self.repo.begin_domain().await?;
+        let rows: Vec<PendingDigestRow> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT id,initiator_user_id,kind,page_id,comment_id FROM {table} WHERE recipient_user_id=? AND cadence=? AND sent_at IS NULL ORDER BY created_at ASC,id ASC LIMIT 500 FOR UPDATE"
+        )))
+        .bind(recipient_user_id)
+        .bind(cadence.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.is_empty() {
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        let all_ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
+        let actor = match self.repo.user_context_on(&mut tx, recipient_user_id).await {
+            Ok(actor)
+                if !actor.is_guest()
+                    && actor.has(Permission::ReceiveNotifications)
+                    && !actor.user().email.trim().is_empty() =>
+            {
+                Some(actor)
+            }
+            Ok(_) | Err(DomainError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+
+        let Some(actor) = actor else {
+            mark_digest_rows_sent(&mut tx, &table, &all_ids).await?;
+            tx.commit().await?;
+            summary.items_dropped += all_ids.len() as u64;
+            return Ok(());
+        };
+
+        let settings = SettingsRepo::new(self.repo);
+        let app_name = settings
+            .get_on(&mut tx, "app-name")
+            .await?
+            .as_str()
+            .unwrap_or("OxShelf")
+            .to_owned();
+        let locale = settings
+            .get_user_on(&mut tx, recipient_user_id, "language")
+            .await?
+            .as_str()
+            .filter(|locale| !locale.is_empty())
+            .unwrap_or(self.config.get("APP_LANG").unwrap_or("en"))
+            .to_owned();
+
+        let access = PermissionApplicator::new(self.repo, &actor);
+        let users = self.repo.table("users");
+        let comments_table = self.repo.table("comments");
+        let mut kept_ids = Vec::new();
+        let mut dropped_count = 0u64;
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for row in rows {
+            let Some(kind) = NotificationKind::parse(&row.kind) else {
+                dropped_count += 1;
+                continue;
+            };
+            let Some(page) = self.published_page_on(&mut tx, row.page_id).await? else {
+                dropped_count += 1;
+                continue;
+            };
+            let watchers = EntityWatchers::load_on(self.repo, &mut tx, &page).await?;
+            if self
+                .eligible_on(&mut tx, recipient_user_id, &page, &watchers, kind)
+                .await?
+                .is_none()
+            {
+                dropped_count += 1;
+                continue;
+            }
+
+            let comment = if let Some(comment_id) = row.comment_id {
+                let found: Option<(u32, String, Option<u32>)> = crate::db::query_as(AssertSqlSafe(format!(
+                    "SELECT c.local_id,COALESCE(c.html,''),p.created_by FROM {comments_table} c LEFT JOIN {comments_table} p ON p.commentable_type=c.commentable_type AND p.commentable_id=c.commentable_id AND p.local_id=c.parent_id WHERE c.id=? AND c.commentable_type='page' AND c.commentable_id=?"
+                )))
+                .bind(comment_id)
+                .bind(row.page_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(found) = found else {
+                    dropped_count += 1;
+                    continue;
+                };
+                Some(found)
+            } else {
+                None
+            };
+
+            let still_subscribed = match kind {
+                NotificationKind::PageCreation => watchers.watcher_ids(1).any(|id| id == recipient_user_id),
+                NotificationKind::PageUpdate => {
+                    watchers.watcher_ids(2).any(|id| id == recipient_user_id)
+                        || (page.owned_by == Some(recipient_user_id)
+                            && settings
+                                .notification_preference_on(&mut tx, recipient_user_id, "own-page-changes")
+                                .await?)
+                }
+                NotificationKind::CommentCreation => {
+                    let reply_author = comment.as_ref().and_then(|(_, _, parent_by)| *parent_by);
+                    watchers.watcher_ids(3).any(|id| id == recipient_user_id)
+                        || (page.owned_by == Some(recipient_user_id)
+                            && settings
+                                .notification_preference_on(&mut tx, recipient_user_id, "own-page-comments")
+                                .await?)
+                        || (reply_author == Some(recipient_user_id)
+                            && settings
+                                .notification_preference_on(&mut tx, recipient_user_id, "comment-replies")
+                                .await?)
+                }
+                NotificationKind::CommentMention => true,
+            };
+            if !still_subscribed {
+                dropped_count += 1;
+                continue;
+            }
+
+            kept_ids.push(row.id);
+            if !seen.insert((kind, row.page_id, row.comment_id)) {
+                continue;
+            }
+
+            let mut path = Vec::new();
+            let mut book_slug = None;
+            for key in parents(&page) {
+                if let Some(parent) = self
+                    .repo
+                    .audit_entity_on(&mut tx, key)
+                    .await?
+                    .filter(|parent| parent.deleted_at.is_none())
+                    && access.check_on(&mut tx, &parent, Permission::View).await?
+                {
+                    path.push(parent.name);
+                    if key.kind == EntityType::Book {
+                        book_slug = Some(parent.slug);
+                    }
+                }
+            }
+            let page_id_str = row.page_id.to_string();
+            let Ok(mut action_url) = self.config.url(&match &book_slug {
+                Some(slug) => vec!["books", slug, "page", &page.slug],
+                None => vec!["link", &page_id_str],
+            }) else {
+                continue;
+            };
+            let comment_excerpt = comment.map(|(local_id, html, _)| {
+                action_url.set_fragment(Some(&format!("comment{local_id}")));
+                let dom = dom_query::Document::from(html.as_str());
+                let text = dom.root().text();
+                let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut excerpt: String = trimmed.chars().take(240).collect();
+                if trimmed.chars().count() > 240 {
+                    excerpt.push_str("...");
+                }
+                excerpt
+            });
+            let initiator: String =
+                crate::db::query_scalar(AssertSqlSafe(format!("SELECT name FROM {users} WHERE id=?")))
+                    .bind(row.initiator_user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .unwrap_or_default();
+            let label = match kind {
+                NotificationKind::PageCreation => "New page",
+                NotificationKind::PageUpdate => "Updated page",
+                NotificationKind::CommentCreation => "New comment",
+                NotificationKind::CommentMention => "Mentioned in comment",
+            }
+            .to_owned();
+            entries.push(DigestEntry {
+                label,
+                page_name: page.name,
+                path: (!path.is_empty()).then(|| path.join(" > ")),
+                initiator,
+                comment_excerpt,
+                url: action_url.into(),
+            });
+        }
+
+        // Claim all rows atomically before releasing the transaction so concurrent flush runs
+        // cannot emit duplicate digest emails; if mail transport fails, kept rows are released.
+        mark_digest_rows_sent(&mut tx, &table, &all_ids).await?;
+        tx.commit().await?;
+        summary.items_dropped += dropped_count;
+
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let Ok(footer_url) = self.config.url(&["my-account", "notifications"]) else {
+            return Ok(());
+        };
+        let cadence_label = match cadence {
+            DigestCadence::Hourly => "Hourly",
+            DigestCadence::Daily => "Daily",
+            DigestCadence::Immediate => "Activity",
+        };
+        let subject = format!(
+            "{app_name}: {cadence_label} watch digest ({} update{})",
+            entries.len(),
+            if entries.len() == 1 { "" } else { "s" }
+        );
+        let tr = |key: &str| translate(&locale, key);
+        let reason_link = tr("footer_reason_link");
+        let reason = tr("footer_reason");
+        let mut text_items = Vec::with_capacity(entries.len());
+        let mut html_items = String::new();
+        for entry in &entries {
+            let mut text_line = format!("- [{}] {}", entry.label, entry.page_name);
+            if let Some(path) = &entry.path {
+                text_line.push_str(&format!(" ({path})"));
+            }
+            if !entry.initiator.is_empty() {
+                text_line.push_str(&format!(" by {}", entry.initiator));
+            }
+            if let Some(excerpt) = &entry.comment_excerpt
+                && !excerpt.is_empty()
+            {
+                text_line.push_str(&format!(" — \"{excerpt}\""));
+            }
+            text_line.push_str(&format!("\n  {}", entry.url));
+            text_items.push(text_line);
+
+            html_items.push_str("<li><strong>");
+            html_items.push_str(&escape(&entry.label));
+            html_items.push_str("</strong>: <a href=\"");
+            html_items.push_str(&escape(&entry.url));
+            html_items.push_str("\">");
+            html_items.push_str(&escape(&entry.page_name));
+            html_items.push_str("</a>");
+            if let Some(path) = &entry.path {
+                html_items.push_str(" (");
+                html_items.push_str(&escape(path));
+                html_items.push(')');
+            }
+            if !entry.initiator.is_empty() {
+                html_items.push_str(" — ");
+                html_items.push_str(&escape(&entry.initiator));
+            }
+            if let Some(excerpt) = &entry.comment_excerpt
+                && !excerpt.is_empty()
+            {
+                html_items.push_str("<br><em>");
+                html_items.push_str(&escape(excerpt));
+                html_items.push_str("</em>");
+            }
+            html_items.push_str("</li>");
+        }
+        let body = format!(
+            "Here is your {} watch digest from {app_name}:\n\n{}\n\n{}\n{footer_url}",
+            cadence.as_str(),
+            text_items.join("\n"),
+            reason.replace(":link", &reason_link)
+        );
+        let Ok(mut message) = self.mail.message(&actor.user().email, &subject, body) else {
+            return Ok(());
+        };
+        message.html_body = Some(format!(
+            "<p>Here is your {} watch digest from {}:</p><ul>{html_items}</ul><p>{}</p>",
+            escape(cadence.as_str()),
+            escape(&app_name),
+            escape(&reason).replace(
+                ":link",
+                &format!(
+                    "<a href=\"{}\">{}</a>",
+                    escape(footer_url.as_str()),
+                    escape(&reason_link)
+                )
+            )
+        ));
+
+        match tokio::time::timeout(std::time::Duration::from_secs(60), mail.send(message)).await {
+            Ok(Ok(())) => {
+                summary.emails_sent += 1;
+                summary.items_sent += kept_ids.len() as u64;
+            }
+            _ => {
+                // Release claimed items so a subsequent digest run retries them.
+                let mut tx = self.repo.pool.begin_write().await?;
+                clear_digest_rows_sent(&mut tx, &table, &kept_ids).await?;
+                tx.commit().await?;
+                summary.delivery_failures += 1;
             }
         }
         Ok(())
@@ -431,6 +915,38 @@ impl<'a> NotificationManager<'a> {
         .bind(event.record.created_at.map(|ts| ts - time::Duration::minutes(15))).bind(key.id).bind(event.record.id).fetch_optional(&mut *db).await?;
         Ok(prior.is_some_and(|(id, recent)| id == event.record.user_id && recent))
     }
+}
+
+async fn mark_digest_rows_sent(db: &mut DbConn, table: &str, ids: &[u64]) -> sqlx::Result<()> {
+    for chunk in ids.chunks(100) {
+        let mut query = QueryBuilder::new(format!(
+            "UPDATE {table} SET sent_at=CURRENT_TIMESTAMP WHERE id IN ("
+        ));
+        for (index, id) in chunk.iter().enumerate() {
+            if index > 0 {
+                query.push(',');
+            }
+            query.push_bind(*id);
+        }
+        query.push(')');
+        query.build().execute(&mut *db).await?;
+    }
+    Ok(())
+}
+
+async fn clear_digest_rows_sent(db: &mut DbConn, table: &str, ids: &[u64]) -> sqlx::Result<()> {
+    for chunk in ids.chunks(100) {
+        let mut query = QueryBuilder::new(format!("UPDATE {table} SET sent_at=NULL WHERE id IN ("));
+        for (index, id) in chunk.iter().enumerate() {
+            if index > 0 {
+                query.push(',');
+            }
+            query.push_bind(*id);
+        }
+        query.push(')');
+        query.build().execute(&mut *db).await?;
+    }
+    Ok(())
 }
 
 fn escape(text: &str) -> String {

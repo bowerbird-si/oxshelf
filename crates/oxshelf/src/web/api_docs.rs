@@ -29,7 +29,10 @@ pub(super) fn docs(config: &oxshelf_core::config::OxShelfConfig) -> Value {
 }
 
 pub(super) fn matches_route(path: &[&str]) -> bool {
-    matches!(path, ["api"] | ["api", "docs"] | ["api", "docs", "download"])
+    matches!(
+        path,
+        ["api"] | ["api", "docs"] | ["api", "docs", "download"] | ["api", "reference"]
+    )
 }
 
 pub(super) fn dispatch(req: &WebRequest<'_>, path: &[&str]) -> Option<Result<Response>> {
@@ -54,6 +57,16 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         .get("app-name")
         .and_then(Value::as_str)
         .unwrap_or("OxShelf");
+    if path == ["api", "reference"] {
+        return req.render(
+            "api-docs.reference",
+            json!({
+                "page_title": "API Reference",
+                "app_name": app_name,
+                "base_url": req.ctx.base_url,
+            }),
+        );
+    }
     let config = &req.app.config;
     let catalog = docs(config);
     let data = json!({

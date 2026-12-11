@@ -64,5 +64,7 @@ mod v2_wave2_knowledge_graph;
 mod v2_wave3_block_editor;
 #[path = "v2_wave4_hybrid_search.rs"]
 mod v2_wave4_hybrid_search;
+#[path = "v2_wave5_platform.rs"]
+mod v2_wave5_platform;
 #[path = "web_crud_mysql.rs"]
 mod web_crud_mysql;

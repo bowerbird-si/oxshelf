@@ -93,6 +93,88 @@ const mermaidPatch = {
   },
 };
 
+const scalarPatch = {
+  name: 'oxshelf-scalar-strict-csp',
+  setup(build) {
+    // OxShelf never ships in-product LLM/agent chat UI; stubbing the disabled
+    // Agent Scalar module removes all AI SDK bytes from the self-hosted bundle.
+    build.onResolve({ filter: /^@scalar\/agent-chat$/ }, () => ({
+      path: 'oxshelf-scalar-agent-stub',
+      namespace: 'oxshelf-stub',
+    }));
+    build.onLoad({ filter: /.*/, namespace: 'oxshelf-stub' }, () => ({
+      contents: 'export const Chat = { name: "DisabledAgentChat", render() { return null; } };',
+      loader: 'js',
+    }));
+    // Replace setAttribute("style", ...) in scrollbar probe with CSSOM properties
+    // so style-src without 'unsafe-inline' never emits CSP violations.
+    build.onLoad({ filter: /[/\\]@scalar[/\\]themes[/\\]dist[/\\]index\.js$/ }, async ({ path }) => {
+      const contents = await readFile(path, 'utf8');
+      const needle1 = 'parent.setAttribute("style", "width:30px;height:30px;overflow-y:scroll;");';
+      const needle2 = 'child.setAttribute("style", "width:100%;height:40px");';
+      if (contents.split(needle1).length !== 2 || contents.split(needle2).length !== 2) {
+        throw new Error('Recheck Scalar scrollbar style probe patch');
+      }
+      return {
+        contents: contents
+          .replace(needle1, 'parent.style.width = "30px"; parent.style.height = "30px"; parent.style.overflowY = "scroll";')
+          .replace(needle2, 'child.style.width = "100%"; child.style.height = "40px";'),
+        loader: 'js',
+      };
+    });
+    // Force Zod v4 jitless under strict CSP so Function("") is never probed.
+    build.onLoad({ filter: /[/\\]zod[/\\]v4[/\\]core[/\\]util\.js$/ }, async ({ path }) => {
+      const contents = await readFile(path, 'utf8');
+      const needle = 'export const allowsEval = /* @__PURE__*/ cached(() => {';
+      if (contents.split(needle).length !== 2) {
+        throw new Error('Recheck Zod v4 allowsEval CSP patch');
+      }
+      return {
+        contents: contents.replace(needle, 'export const allowsEval = /* @__PURE__*/ cached(() => { return false;'),
+        loader: 'js',
+      };
+    });
+    // Attach the request CSP nonce from <meta property="csp-nonce"> to Scalar's two Vue <style> blocks.
+    build.onLoad({ filter: /[/\\]@scalar[/\\]api-reference[/\\]dist[/\\]components[/\\]ApiReference\.vue\.js$/ }, async ({ path }) => {
+      let contents = await readFile(path, 'utf8');
+      const nonceExpr = 'nonce: typeof document !== "undefined" ? document.head?.querySelector(\'meta[property="csp-nonce"]\')?.content || void 0 : void 0,';
+      const needle1 = 'createBlock(resolveDynamicComponent("style"), {\n\t\t\t\t\tkey: 1,';
+      const needle2 = 'createBlock(resolveDynamicComponent("style"), {\n\t\t\t\t\t"data-scalar-registered-theme": activeRegisteredTheme.value?.slug,';
+      if (contents.split(needle1).length !== 2 || contents.split(needle2).length !== 2) {
+        throw new Error('Recheck Scalar ApiReference.vue.js <style> nonce patch');
+      }
+      contents = contents
+        .replace(needle1, `createBlock(resolveDynamicComponent("style"), {\n\t\t\t\t\tkey: 1,\n\t\t\t\t\t${nonceExpr}`)
+        .replace(needle2, `createBlock(resolveDynamicComponent("style"), {\n\t\t\t\t\t${nonceExpr}\n\t\t\t\t\t"data-scalar-registered-theme": activeRegisteredTheme.value?.slug,`);
+      return { contents, loader: 'js' };
+    });
+    // Avoid el.style.cssText string assignment in Vue's patchStyle under strict style-src-attr CSP.
+    build.onLoad({ filter: /[/\\]@vue[/\\]runtime-dom[/\\]dist[/\\]runtime-dom\.esm-bundler\.js$/ }, async ({ path }) => {
+      const contents = await readFile(path, 'utf8');
+      const needle = '        style.cssText = next;';
+      if (contents.split(needle).length !== 2) {
+        throw new Error('Recheck Vue runtime-dom patchStyle cssText CSP patch');
+      }
+      const replacement = `        while (style.length > 0) style.removeProperty(style.item(0));
+        for (const decl of next.split(";")) {
+          const colon = decl.indexOf(":");
+          if (colon > 0) setStyle(style, decl.slice(0, colon).trim(), decl.slice(colon + 1).trim());
+        }`;
+      return { contents: contents.replace(needle, replacement), loader: 'js' };
+    });
+    // Avoid inline style="--line-count:..." inside v-html highlighted code blocks under strict CSP.
+    build.onLoad({ filter: /[/\\]@scalar[/\\]highlight[/\\]dist[/\\]compat[/\\]syntax-highlight\.js$/ }, async ({ path }) => {
+      const contents = await readFile(path, 'utf8');
+      const needle = 'const style = lineMode ? ` style="--line-count: ${count}; --line-digits: ${count.toString().length};"` : \'\';';
+      if (contents.split(needle).length !== 2) {
+        throw new Error('Recheck Scalar syntax-highlight inline style CSP patch');
+      }
+      const replacement = 'const style = lineMode ? ` data-line-count="${count}" data-line-digits="${count.toString().length}"` : \'\';';
+      return { contents: contents.replace(needle, replacement), loader: 'js' };
+    });
+  },
+};
+
 const opts = {
   bundle: true, minify: true, format: 'esm', target: 'es2022',
   // Emit whitespace inside upstream template literals as JS escapes so
@@ -104,6 +186,8 @@ const results = await Promise.all([
   build({ ...opts, entryPoints: { editor: 'src/editor.js' } }),
   build({ ...opts, entryPoints: { mermaid: 'src/mermaid.js' }, splitting: true,
     chunkNames: 'mermaid-chunk-[hash]', plugins: [mermaidPatch] }),
+  build({ ...opts, entryPoints: { scalar: 'src/scalar.js' },
+    define: { 'process.env.NODE_ENV': '"production"' }, plugins: [scalarPatch] }),
 ]);
 
 // Fail the build if any emitted Mermaid bundle tries to inject a runtime <style>.
@@ -208,13 +292,13 @@ for (const name of embedded) {
 }
 await mkdir(dirname(attribution), { recursive: true });
 await writeFile(attribution, [
-  'Runtime packages contributing bytes to the OxShelf v2 editor and Mermaid bundles.',
+  'Runtime packages contributing bytes to the OxShelf v2 editor, Mermaid, and Scalar API Reference bundles.',
   'Generated by frontend/build-editor.mjs from esbuild metadata and pinned npm package licenses.',
   '',
   ...texts.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([name, text]) => `===== ${name} =====\n${text}\n`),
   'End of runtime inventory.',
   '',
-].join('\n').replaceAll('\r\n', '\n'));
+].join('\n').replaceAll('\r\n', '\n').replace(/[ \t]+$/gmu, ''));
 await mkdir(dist, { recursive: true });
 for (const name of await readdir(dist)) {
   if (/^mermaid-chunk-[A-Z0-9]+\.js$/u.test(name)) await rm(join(dist, name));

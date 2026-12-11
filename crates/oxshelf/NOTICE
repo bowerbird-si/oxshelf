@@ -55,13 +55,13 @@ OxShelf v2 UI assets
 - Geist and Geist Mono variable fonts (https://vercel.com/font):
   Copyright 2023 Vercel, SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt).
 
-OxShelf v2 block editor and diagram viewer
------------------------------------------
-The prebuilt editor.js and mermaid*.js modules use Tiptap and ProseMirror,
-CodeMirror, Mermaid, and the dependencies listed by exact npm version in
-resources/licenses/editor-dist-js.txt. That inventory includes each
-package's verbatim license and any distributed root notices. DOMPurify
-is used under its Apache-2.0 option. BSD-3-Clause text is additionally
-available at LICENSES/BSD-3-Clause.txt.
+OxShelf v2 block editor, diagram viewer, and API reference
+----------------------------------------------------------
+The prebuilt editor.js, mermaid*.js, and scalar.js/scalar.css modules use
+Tiptap, ProseMirror, CodeMirror, Mermaid, @scalar/api-reference, and the
+dependencies listed by exact npm version in resources/licenses/editor-dist-js.txt.
+That inventory includes each package's verbatim license and any distributed root
+notices. DOMPurify is used under its Apache-2.0 option. BSD-3-Clause text is
+additionally available at LICENSES/BSD-3-Clause.txt.
 The v2 stylesheet includes Livewire v4.4.11 directive defaults (MIT).
 See resources/licenses/livewire-css.txt.

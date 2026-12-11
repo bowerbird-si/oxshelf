@@ -54,6 +54,93 @@
             </form>
         </div>
 
+        <div class="card content-wrap auto-height">
+            <h2 class="list-heading">HMAC Signing &amp; Delivery Options</h2>
+            <p class="text-small text-muted">
+                Signed deliveries include <code>X-OxShelf-Signature: t=&lt;unix&gt;,v1=&lt;hex&gt;</code> and <code>X-OxShelf-Delivery</code> headers,
+                computed over the exact UTF-8 JSON body bytes, with cross-origin redirects disabled.
+            </p>
+
+            @if(php::boolval(generated_secret ?? false))
+                <div class="mb-m p-m" role="alert" data-webhook-secret-once="true">
+                    <strong>New signing secret (shown once):</strong><br>
+                    <code>{{ generated_secret }}</code>
+                </div>
+            @endif
+
+            <div class="mb-m">
+                @if(php::boolval(signing.has_secret ?? false))
+                    <p class="mb-xs"><strong>Status:</strong> HMAC-SHA256 signing enabled
+                        @if(php::boolval(signing.rotation_active ?? false))
+                            — dual-signature rotation active until <code>{{ signing.rotation_expires_at }}</code>
+                        @endif
+                    </p>
+                @else
+                    <p class="mb-xs text-muted"><strong>Status:</strong> Unsigned (legacy BookStack mode)</p>
+                @endif
+            </div>
+
+            @if(php::boolval(signing.app_key_configured ?? false))
+                <div class="flex-container-row wrap gap-s mb-m">
+                    @if(!php::boolval(signing.has_secret ?? false))
+                        <form action="{{ php::echo(entity_url(context('app_url'), webhook, '/secret')) }}" method="POST">
+                            {!! csrf_field() !!}
+                            <input type="hidden" name="action" value="generate">
+                            <button type="submit" class="button">Generate signing secret</button>
+                        </form>
+                    @else
+                        <form action="{{ php::echo(entity_url(context('app_url'), webhook, '/secret')) }}" method="POST" class="flex-container-row items-center gap-xs">
+                            {!! csrf_field() !!}
+                            <input type="hidden" name="action" value="rotate">
+                            <label class="text-small" for="webhook-overlap-hours">Overlap (hours)</label>
+                            <input id="webhook-overlap-hours" type="number" name="overlap_hours" value="24" min="1" max="168">
+                            <button type="submit" class="button">Rotate secret</button>
+                        </form>
+                        @if(php::boolval(signing.has_previous_secret ?? false))
+                            <form action="{{ php::echo(entity_url(context('app_url'), webhook, '/secret')) }}" method="POST">
+                                {!! csrf_field() !!}
+                                <input type="hidden" name="action" value="finalize">
+                                <button type="submit" class="button outline">Finalize rotation</button>
+                            </form>
+                        @endif
+                        <form action="{{ php::echo(entity_url(context('app_url'), webhook, '/secret')) }}" method="POST">
+                            {!! csrf_field() !!}
+                            <input type="hidden" name="action" value="revoke">
+                            <button type="submit" class="button outline">Revoke signing secret</button>
+                        </form>
+                    @endif
+                </div>
+            @else
+                <p class="text-small text-warn mb-m">Set <code>APP_KEY</code> in the server environment to enable encrypted webhook signing secrets.</p>
+            @endif
+
+            <hr>
+
+            <form action="{{ php::echo(entity_url(context('app_url'), webhook, '/secret')) }}" method="POST">
+                {!! csrf_field() !!}
+                <input type="hidden" name="action" value="options">
+                <div class="grid half gap-m mb-m">
+                    <div>
+                        <label for="webhook-max-attempts">Maximum delivery attempts (1–10)</label>
+                        <input id="webhook-max-attempts" type="number" name="max_attempts" value="{{ signing.max_attempts ?? 5 }}" min="1" max="10">
+                    </div>
+                    <div>
+                        <label>
+                            <input type="checkbox" name="store_response_excerpt" value="1" @if(php::boolval(signing.store_response_excerpt ?? false)) checked @endif>
+                            Store sanitized response excerpts (up to 512 chars; disabled by default)
+                        </label>
+                    </div>
+                </div>
+                <div class="text-right">
+                    <button type="submit" class="button outline">Save delivery options</button>
+                </div>
+            </form>
+        </div>
+
+        @if(php::boolval(webhook_deliveries_mount ?? false))
+            <div data-webhook-deliveries-mount="{{ csp_nonce }}"></div>
+        @endif
+
         @include('settings.webhooks.parts.format-example')
     </div>
 

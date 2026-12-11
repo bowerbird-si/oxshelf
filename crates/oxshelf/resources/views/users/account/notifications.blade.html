@@ -25,6 +25,15 @@
                             @include('form.toggle-switch', { name: 'preferences[comment-mentions]', value: preferences.notify_on_comment_mentions, label: trans('preferences.notifications_opt_comment_mentions') })
                         </div>
                     @endif
+                    <div class="mt-m">
+                        <label for="digest_cadence" class="setting-list-label">Watch delivery cadence</label>
+                        <p class="text-small text-muted mb-xs">Choose whether watched page updates and comments arrive immediately or as a batched digest.</p>
+                        <select id="digest_cadence" name="digest_cadence">
+                            <option value="immediate" @if((digest_cadence ?? 'immediate') == 'immediate') selected @endif>Immediate</option>
+                            <option value="hourly" @if((digest_cadence ?? 'immediate') == 'hourly') selected @endif>Hourly digest</option>
+                            <option value="daily" @if((digest_cadence ?? 'immediate') == 'daily') selected @endif>Daily digest</option>
+                        </select>
+                    </div>
                 </div>
 
                 <div class="mt-auto">

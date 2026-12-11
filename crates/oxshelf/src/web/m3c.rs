@@ -7,11 +7,14 @@ use oxshelf_core::{
     },
     config::OxShelfConfig,
     models::{Entity, EntityKey, EntityType},
-    notifications::{self, NotificationManager},
+    notifications::{self, DigestCadence, NotificationManager},
     permissions::{Permission, PermissionApplicator},
     repository::Repository,
     settings::SettingsRepo,
-    webhooks::{Webhook, WebhookFormatter, WebhookInput, WebhookRepo},
+    webhooks::{
+        DEFAULT_ROTATION_OVERLAP_HOURS, Webhook, WebhookFormatter, WebhookInput, WebhookRepo,
+        WebhookSigningState,
+    },
 };
 use oxshelf_lang::{Catalogs, Translator};
 use oxshelf_mail::MailConfig;
@@ -62,12 +65,25 @@ impl ActivityQueue {
     }
 }
 
+pub(super) const WEBHOOK_SECRET_PREFIX: &str = "webhook-signing-secret:";
+
+// Move the one-time webhook signing secret out of the flash map before rendering any template.
+pub(super) fn pull_webhook_secret(session: &mut super::Session, request_path: &str) -> Option<Value> {
+    let parts: Vec<_> = request_path.trim_matches('/').split('/').collect();
+    let ["settings", "webhooks", id] = parts.as_slice() else {
+        return None;
+    };
+    let id: u32 = id.parse().ok()?;
+    session.flash.remove(&format!("{WEBHOOK_SECRET_PREFIX}{id}"))
+}
+
 pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
     match path {
         ["settings", "audit" | "webhooks"] => Some("GET, HEAD"),
         ["settings", "webhooks", "create"] => Some("GET, HEAD, POST"),
         ["settings", "webhooks", id] if id.parse::<u32>().is_ok() => Some("GET, HEAD, PUT, DELETE"),
         ["settings", "webhooks", id, "delete"] if id.parse::<u32>().is_ok() => Some("GET, HEAD"),
+        ["settings", "webhooks", id, "secret"] if id.parse::<u32>().is_ok() => Some("POST"),
         ["my-account", "notifications"] => Some("GET, HEAD, PUT"),
         _ => None,
     }
@@ -253,6 +269,18 @@ fn webhook_view(hook: &Webhook, events: Vec<String>) -> Value {
     })
 }
 
+fn signing_view(state: &WebhookSigningState, app_key_configured: bool) -> Value {
+    json!({
+        "has_secret": state.has_secret,
+        "has_previous_secret": state.has_previous_secret,
+        "rotation_active": state.rotation_active,
+        "rotation_expires_at": state.rotation_expires_at.map(|ts| ts.to_string()),
+        "store_response_excerpt": state.store_response_excerpt,
+        "max_attempts": state.max_attempts,
+        "app_key_configured": app_key_configured,
+    })
+}
+
 async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
     if !req.member()?.has(Permission::SettingsManage) {
         return Err(forbidden());
@@ -298,29 +326,117 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             json!({"activity_types":types,"model":{"timeout":3,"active":true},"page_title":"Create New Webhook"}),
         ),
         ["create"] if req.method == Method::POST => save_webhook(req, None).await,
+        [id, "secret"] if req.method == Method::POST => {
+            let id: u32 = id.parse().map_err(|_| missing())?;
+            manage_webhook_secret(req, id).await
+        }
         [id] | [id, "delete"] => {
-            let id = id.parse().map_err(|_| missing())?;
+            let id: u32 = id.parse().map_err(|_| missing())?;
             if !get && rest.len() == 1 {
                 if req.method == Method::PUT {
                     return save_webhook(req, Some(id)).await;
                 }
                 if req.method == Method::DELETE {
                     repo.delete(actor, id).await?;
+                    req.session
+                        .flash
+                        .remove(&format!("{WEBHOOK_SECRET_PREFIX}{id}"));
                     return Ok(req.redirect(path));
                 }
                 return Err(method_not_allowed());
             }
             let webhook = repo.get(actor, id).await?;
-            let webhook = webhook_view(&webhook, repo.events(actor, id).await?);
-            let view = if rest.len() == 1 {
-                "settings.webhooks.edit"
-            } else {
-                "settings.webhooks.delete"
-            };
-            req.render(view, json!({"webhook":webhook,"activity_types":types,"page_title":if rest.len() == 1 { "Edit Webhook" } else { "Delete Webhook" }}))
+            let webhook_json = webhook_view(&webhook, repo.events(actor, id).await?);
+            if rest.len() == 2 {
+                return req.render(
+                    "settings.webhooks.delete",
+                    json!({"webhook": webhook_json, "activity_types": types, "page_title": "Delete Webhook"}),
+                );
+            }
+            let signing = repo.signing_state(actor, id).await?;
+            let app_key_configured = req.app.config.app_key().is_some();
+            let data = json!({
+                "webhook": webhook_json,
+                "signing": signing_view(&signing, app_key_configured),
+                "generated_secret": req.webhook_signing_secret.clone(),
+                "activity_types": types,
+                "page_title": "Edit Webhook",
+            });
+            super::wire::webhook_deliveries::mount(req, id, data).await
         }
         _ => Err(missing()),
     }
+}
+
+async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Response> {
+    let actor = req.member()?.clone();
+    let repo = WebhookRepo::new(&req.app.repo);
+    let action = req.form.text("action").trim().to_owned();
+    let edit_url = format!("/settings/webhooks/{id}");
+    match action.as_str() {
+        "generate" => {
+            let key = req.app.config.app_key().ok_or(Failure::Invalid(
+                "APP_KEY must be configured to enable webhook signing",
+            ))?;
+            let secret = repo.generate_secret(&actor, id, key).await?;
+            req.session
+                .flash
+                .insert(format!("{WEBHOOK_SECRET_PREFIX}{id}"), json!(secret.as_str()));
+            req.flash(
+                "success",
+                "Webhook signing secret generated. Copy it now — it will not be shown again.",
+            );
+        }
+        "rotate" => {
+            let key = req.app.config.app_key().ok_or(Failure::Invalid(
+                "APP_KEY must be configured to rotate webhook signing",
+            ))?;
+            let overlap_hours = match req.form.get("overlap_hours").map(str::trim) {
+                Some("") | None => DEFAULT_ROTATION_OVERLAP_HOURS,
+                Some(raw) => raw.parse::<u32>().map_err(|_| {
+                    Failure::Invalid("Rotation overlap window must be between 1 and 168 hours")
+                })?,
+            };
+            let secret = repo.rotate_secret(&actor, id, key, overlap_hours).await?;
+            req.session
+                .flash
+                .insert(format!("{WEBHOOK_SECRET_PREFIX}{id}"), json!(secret.as_str()));
+            req.flash(
+                "success",
+                "Webhook signing secret rotated. Both secrets will sign deliveries during the overlap window.",
+            );
+        }
+        "finalize" => {
+            repo.finalize_rotation(&actor, id).await?;
+            req.flash(
+                "success",
+                "Secret rotation finalized. Previous signing secret has been dropped.",
+            );
+        }
+        "revoke" => {
+            repo.revoke_secret(&actor, id).await?;
+            req.session.flash.remove(&format!("{WEBHOOK_SECRET_PREFIX}{id}"));
+            req.flash(
+                "success",
+                "Webhook signing secret revoked. Deliveries are now unsigned.",
+            );
+        }
+        "options" => {
+            let store_response_excerpt =
+                matches!(req.form.get("store_response_excerpt"), Some("true" | "1" | "on"));
+            let max_attempts = req
+                .form
+                .text("max_attempts")
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| Failure::Invalid("Webhook maximum attempts must be between 1 and 10"))?;
+            repo.update_delivery_options(&actor, id, store_response_excerpt, max_attempts)
+                .await?;
+            req.flash("success", "Webhook delivery options updated.");
+        }
+        _ => return Err(Failure::Invalid("Unsupported webhook secret action")),
+    }
+    Ok(req.redirect(&edit_url))
 }
 
 async fn save_webhook(req: &mut WebRequest<'_>, id: Option<u32>) -> Result<Response> {
@@ -379,9 +495,20 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
         {
             return Err(Failure::Invalid("Notification preferences are required"));
         }
+        let digest_cadence = match req.form.get("digest_cadence") {
+            Some(raw) => Some(DigestCadence::parse(raw).ok_or(Failure::Invalid(
+                "Digest cadence must be immediate, hourly, or daily",
+            ))?),
+            None => None,
+        };
         SettingsRepo::new(repo)
             .update_notification_preferences(actor, &changes)
             .await?;
+        if let Some(cadence) = digest_cadence {
+            SettingsRepo::new(repo)
+                .update_digest_cadence(actor, cadence)
+                .await?;
+        }
         req.flash("success", "Notification preferences have been updated!");
         return Ok(req.redirect(path));
     }
@@ -390,6 +517,7 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
         preferences[format!("notify_on_{}", pref.replace('-', "_"))] =
             json!(notifications::preference(repo, actor.id(), pref).await?);
     }
+    let digest_cadence = notifications::digest_cadence(repo, actor.id()).await?;
     let mut watches = notifications::visible_watches(repo, actor)
         .await?
         .into_iter()
@@ -424,7 +552,7 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
     req.render(
         "users.account.notifications",
         json!({
-            "category":"notifications","preferences":preferences,"watches":projected,
+            "category":"notifications","preferences":preferences,"digest_cadence":digest_cadence.as_str(),"watches":projected,
             "watches_pagination":pagination(req,path,watches.next().is_some()),
             "page_title":"Notification Preferences"
         }),

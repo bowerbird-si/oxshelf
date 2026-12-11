@@ -1295,14 +1295,21 @@ async fn wave3_source_without_embeddings_table_cuts_over_cleanly_to_wave4() -> T
     let dst_prefix = TablePrefix::new("w4dst_")?;
     schema::migrate_db(&src_pool, &src_prefix).await?;
 
-    // Emulate a valid Wave 3 source database (has block docs, does NOT yet have Wave 4 embeddings).
-    let emb_table = src_prefix.quoted_table(DbKind::Sqlite, "oxshelf_page_embeddings");
+    // Emulate a valid Wave 3 source database (has block docs, does NOT yet have Wave 4/5 tables).
+    for tbl in [
+        "oxshelf_webhook_secrets",
+        "oxshelf_webhook_deliveries",
+        "oxshelf_watch_digest_events",
+        "oxshelf_page_embeddings",
+    ] {
+        let q = src_prefix.quoted_table(DbKind::Sqlite, tbl);
+        oxshelf_core::db::query(AssertSqlSafe(format!("DROP TABLE {q}")))
+            .execute(&src_pool)
+            .await?;
+    }
     let ledger = src_prefix.quoted_table(DbKind::Sqlite, "oxshelf_migrations");
-    oxshelf_core::db::query(AssertSqlSafe(format!("DROP TABLE {emb_table}")))
-        .execute(&src_pool)
-        .await?;
     oxshelf_core::db::query(AssertSqlSafe(format!(
-        "DELETE FROM {ledger} WHERE migration='2026_12_11_000001_create_page_embeddings_table'"
+        "DELETE FROM {ledger} WHERE migration IN ('2026_12_11_000001_create_page_embeddings_table','2026_12_11_000002_add_signed_webhooks_and_digests')"
     )))
     .execute(&src_pool)
     .await?;

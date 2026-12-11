@@ -2,11 +2,14 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
 use regex::Regex;
-use reqwest::{Client, Method, StatusCode, header};
+use reqwest::{
+    Client, Method, StatusCode,
+    header::{self, HeaderName, HeaderValue},
+};
 use url::{Host, Url};
 
 use crate::config::OxShelfConfig;
@@ -41,6 +44,74 @@ pub enum SsrError {
     /// The response body exceeded the allowed byte limit.
     #[error("Response exceeded allowed byte size limit")]
     TooLarge,
+}
+
+/// Result of a single outbound webhook HTTP delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookHttpOutcome {
+    /// Final HTTP status code returned by the endpoint.
+    pub status_code: u16,
+    /// Parsed `Retry-After` delay in seconds, if supplied by the endpoint.
+    pub retry_after_secs: Option<u64>,
+    /// Bounded, sanitized response excerpt when explicitly enabled for the webhook.
+    pub response_excerpt: Option<String>,
+    /// End-to-end delivery duration in milliseconds.
+    pub duration_ms: u32,
+}
+
+/// Failure details from an outbound webhook HTTP delivery attempt.
+#[derive(Debug)]
+pub struct WebhookTransportError {
+    /// Underlying server-side request failure category.
+    pub error: SsrError,
+    /// HTTP status code if an error response was received.
+    pub status_code: Option<u16>,
+    /// Parsed `Retry-After` delay in seconds, if supplied on the error response.
+    pub retry_after_secs: Option<u64>,
+    /// Bounded, sanitized response excerpt when explicitly enabled for the webhook.
+    pub response_excerpt: Option<String>,
+    /// End-to-end delivery duration in milliseconds.
+    pub duration_ms: u32,
+}
+
+impl WebhookTransportError {
+    fn from_error(error: SsrError, started: Instant) -> Self {
+        Self {
+            error,
+            status_code: None,
+            retry_after_secs: None,
+            response_excerpt: None,
+            duration_ms: elapsed_ms(started),
+        }
+    }
+}
+
+/// Sanitizes and truncates an HTTP response body excerpt for bounded delivery storage.
+///
+/// ```
+/// use oxshelf_core::ssr::sanitize_response_excerpt;
+/// assert_eq!(sanitize_response_excerpt(b"ok\r\nline2\x00!", 64), "ok line2 !");
+/// ```
+pub fn sanitize_response_excerpt(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in text.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Validates webhook destinations and pins the resulting DNS answers for delivery.
@@ -234,62 +305,188 @@ impl SsrUrlValidator {
     ///
     /// The timeout bounds the entire exchange, including DNS and response discard.
     pub async fn post_json(&self, endpoint: &str, json: Vec<u8>, seconds: u32) -> Result<(), SsrError> {
-        tokio::time::timeout(Duration::from_secs(u64::from(seconds.clamp(1, 600))), async {
-            let mut location = endpoint.to_owned();
-            let mut method = Method::POST;
-            for hop in 0..=5 {
-                let (url, sockets) = self.validate(&location).await?;
-                let mut builder = Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(10));
-                if let Some(Host::Domain(host)) = url.host() {
-                    builder = builder.resolve_to_addrs(host, &sockets);
-                }
-                let client = builder.build().map_err(|_| SsrError::Request)?;
-                let mut request = client.request(method.clone(), url.clone());
-                if method == Method::POST {
-                    request = request
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(json.clone());
-                }
-                let response = request.send().await.map_err(|_| SsrError::Request)?;
-                let status = response.status();
-                if matches!(
-                    status,
-                    StatusCode::MOVED_PERMANENTLY
-                        | StatusCode::FOUND
-                        | StatusCode::SEE_OTHER
-                        | StatusCode::TEMPORARY_REDIRECT
-                        | StatusCode::PERMANENT_REDIRECT
-                ) && let Some(next) = response.headers().get(header::LOCATION)
-                {
-                    if hop == 5 {
-                        return Err(SsrError::Redirect);
+        self.post_json_webhook(endpoint, json, &[], seconds, true, false)
+            .await
+            .map(|_| ())
+            .map_err(|failure| failure.error)
+    }
+
+    /// Posts exact JSON bytes for a webhook delivery without proxies, DNS-pinning every hop.
+    ///
+    /// When `allow_cross_origin_redirects` is `false` (used for signed deliveries), cross-origin
+    /// redirects and method-changing `301`/`302`/`303` redirects are rejected before connecting to
+    /// the redirect target so `X-OxShelf-Signature` is never leaked to another origin. When
+    /// `capture_excerpt` is `false`, no response body bytes are read or stored.
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// use oxshelf_core::ssr::SsrUrlValidator;
+    /// let validator = SsrUrlValidator::new("https://hooks.example.test", false);
+    /// let outcome = validator
+    ///     .post_json_webhook(
+    ///         "https://hooks.example.test/events",
+    ///         br#"{"event":"page_update"}"#.to_vec(),
+    ///         &[("X-OxShelf-Delivery", "01J00000000000000000000000")],
+    ///         10,
+    ///         false,
+    ///         false,
+    ///     )
+    ///     .await
+    ///     .map_err(|err| err.error)?;
+    /// assert!(outcome.status_code < 400);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn post_json_webhook(
+        &self,
+        endpoint: &str,
+        json: Vec<u8>,
+        extra_headers: &[(&str, &str)],
+        seconds: u32,
+        allow_cross_origin_redirects: bool,
+        capture_excerpt: bool,
+    ) -> Result<WebhookHttpOutcome, WebhookTransportError> {
+        const MAX_EXCERPT_RAW_BYTES: usize = 2048;
+        const MAX_EXCERPT_CHARS: usize = 512;
+
+        let started = Instant::now();
+        let mut parsed_headers = Vec::with_capacity(extra_headers.len());
+        for (name, value) in extra_headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| WebhookTransportError::from_error(SsrError::Request, started))?;
+            let header_value = HeaderValue::from_str(value)
+                .map_err(|_| WebhookTransportError::from_error(SsrError::Request, started))?;
+            parsed_headers.push((header_name, header_value));
+        }
+
+        let exchange =
+            tokio::time::timeout(Duration::from_secs(u64::from(seconds.clamp(1, 600))), async {
+                let mut location = endpoint.to_owned();
+                let mut method = Method::POST;
+                let mut initial_origin = None;
+                for hop in 0..=5 {
+                    let (url, sockets) = self
+                        .validate(&location)
+                        .await
+                        .map_err(|err| WebhookTransportError::from_error(err, started))?;
+                    let origin = url.origin();
+                    let expected_origin = initial_origin.get_or_insert_with(|| origin.clone());
+                    if !allow_cross_origin_redirects && origin != *expected_origin {
+                        return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
                     }
-                    let mut next = url
-                        .join(next.to_str().map_err(|_| SsrError::Redirect)?)
-                        .map_err(|_| SsrError::Redirect)?;
-                    if url.origin() != next.origin() {
-                        let _ = next.set_password(None);
-                        let _ = next.set_username("");
+                    let mut builder = Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
+                        .connect_timeout(Duration::from_secs(10));
+                    if let Some(Host::Domain(host)) = url.host() {
+                        builder = builder.resolve_to_addrs(host, &sockets);
                     }
-                    location = next.into();
-                    if status == StatusCode::SEE_OTHER {
-                        method = Method::GET;
+                    let client = builder
+                        .build()
+                        .map_err(|_| WebhookTransportError::from_error(SsrError::Request, started))?;
+                    let mut request = client.request(method.clone(), url.clone());
+                    for (name, value) in &parsed_headers {
+                        request = request.header(name.clone(), value.clone());
                     }
-                    continue;
+                    if method == Method::POST {
+                        request = request
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(json.clone());
+                    }
+                    let mut response = request
+                        .send()
+                        .await
+                        .map_err(|_| WebhookTransportError::from_error(SsrError::Request, started))?;
+                    let status = response.status();
+                    if is_redirect_status(status) {
+                        let Some(next) = response.headers().get(header::LOCATION) else {
+                            if !allow_cross_origin_redirects {
+                                return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
+                            }
+                            return Ok(WebhookHttpOutcome {
+                                status_code: status.as_u16(),
+                                retry_after_secs: None,
+                                response_excerpt: None,
+                                duration_ms: elapsed_ms(started),
+                            });
+                        };
+                        if hop == 5 {
+                            return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
+                        }
+                        if !allow_cross_origin_redirects
+                            && !matches!(
+                                status,
+                                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+                            )
+                        {
+                            return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
+                        }
+                        let mut next = url
+                            .join(next.to_str().map_err(|_| {
+                                WebhookTransportError::from_error(SsrError::Redirect, started)
+                            })?)
+                            .map_err(|_| WebhookTransportError::from_error(SsrError::Redirect, started))?;
+                        if next.origin() != *expected_origin {
+                            if !allow_cross_origin_redirects {
+                                return Err(WebhookTransportError::from_error(SsrError::Redirect, started));
+                            }
+                            let _ = next.set_password(None);
+                            let _ = next.set_username("");
+                        }
+                        location = next.into();
+                        if status == StatusCode::SEE_OTHER {
+                            method = Method::GET;
+                        }
+                        continue;
+                    }
+                    let retry_after_secs = response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_retry_after);
+                    let response_excerpt = if capture_excerpt {
+                        let mut raw = Vec::new();
+                        while raw.len() < MAX_EXCERPT_RAW_BYTES {
+                            match response.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    let remaining = MAX_EXCERPT_RAW_BYTES - raw.len();
+                                    raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                                }
+                                Ok(None) => break,
+                                Err(_) => break,
+                            }
+                        }
+                        let sanitized = sanitize_response_excerpt(&raw, MAX_EXCERPT_CHARS);
+                        (!sanitized.is_empty()).then_some(sanitized)
+                    } else {
+                        None
+                    };
+                    let duration_ms = elapsed_ms(started);
+                    if status.as_u16() >= 400 {
+                        return Err(WebhookTransportError {
+                            error: SsrError::Status(status.as_u16()),
+                            status_code: Some(status.as_u16()),
+                            retry_after_secs,
+                            response_excerpt,
+                            duration_ms,
+                        });
+                    }
+                    // Dropping the response keeps discard bounded, even for an infinite stream.
+                    return Ok(WebhookHttpOutcome {
+                        status_code: status.as_u16(),
+                        retry_after_secs,
+                        response_excerpt,
+                        duration_ms,
+                    });
                 }
-                if status.as_u16() >= 400 {
-                    return Err(SsrError::Status(status.as_u16()));
-                }
-                // Dropping the body keeps discard bounded, even for an infinite stream.
-                return Ok(());
-            }
-            Err(SsrError::Redirect)
-        })
-        .await
-        .map_err(|_| SsrError::Timeout)?
+                Err(WebhookTransportError::from_error(SsrError::Redirect, started))
+            })
+            .await;
+
+        match exchange {
+            Ok(result) => result,
+            Err(_) => Err(WebhookTransportError::from_error(SsrError::Timeout, started)),
+        }
     }
 
     /// Posts JSON without proxies or redirects, DNS-pinning the resolved sockets and bounding the
@@ -514,6 +711,23 @@ impl SsrUrlValidator {
 enum HopOutcome {
     Redirect(String),
     Body(Vec<u8>),
+}
+
+fn elapsed_ms(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
+fn parse_retry_after(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(seconds);
+    }
+    let at = httpdate::parse_http_date(trimmed).ok()?;
+    let now = SystemTime::now();
+    Some(at.duration_since(now).map_or(0, |delta| delta.as_secs()))
 }
 
 fn is_redirect_status(status: StatusCode) -> bool {

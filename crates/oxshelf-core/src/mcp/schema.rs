@@ -16,6 +16,8 @@ pub(crate) const BLOCK_DOCS: &str = "2026_12_10_000003_add_block_editor_docs";
 
 pub(crate) const PAGE_EMBEDDINGS: &str = "2026_12_11_000001_create_page_embeddings_table";
 
+pub(crate) const WEBHOOK_SIGNING_DIGESTS: &str = "2026_12_11_000002_add_signed_webhooks_and_digests";
+
 const STATUS_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("status_updated_at", "TIMESTAMP(6) NULL"),
     ("status_updated_by", "INT UNSIGNED NULL"),
@@ -42,6 +44,7 @@ pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
             STATUS_AUDIT,
             BLOCK_DOCS,
             PAGE_EMBEDDINGS,
+            WEBHOOK_SIGNING_DIGESTS,
         ],
         PERMISSION,
     )
@@ -94,6 +97,7 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
         (GRANT_IDENTITIES, GRANT_IDENTITIES_DDL),
         (KNOWLEDGE_GRAPH, KNOWLEDGE_GRAPH_DDL),
         (PAGE_EMBEDDINGS, PAGE_EMBEDDINGS_DDL),
+        (WEBHOOK_SIGNING_DIGESTS, WEBHOOK_SIGNING_DIGESTS_DDL),
     ] {
         if applied.iter().any(|applied| applied == name) {
             continue;
@@ -205,6 +209,7 @@ pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<I
                 KNOWLEDGE_GRAPH_DDL,
                 REVISION_DOC_DDL,
                 PAGE_EMBEDDINGS_DDL,
+                WEBHOOK_SIGNING_DIGESTS_DDL,
             ]
             .into_iter()
             .flatten()
@@ -415,3 +420,53 @@ const PAGE_EMBEDDINGS_DDL: &[&str] = &["`__P__oxshelf_page_embeddings` (
         CONSTRAINT `__P__oxshelf_page_embeddings_page_fk` FOREIGN KEY (page_id)
             REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
     )"];
+
+const WEBHOOK_SIGNING_DIGESTS_DDL: &[&str] = &[
+    "`__P__oxshelf_webhook_secrets` (
+        webhook_id INT UNSIGNED PRIMARY KEY,
+        secret_ciphertext TEXT NULL,
+        previous_secret_ciphertext TEXT NULL,
+        rotation_expires_at TIMESTAMP(6) NULL,
+        store_response_excerpt TINYINT(1) NOT NULL DEFAULT 0,
+        max_attempts SMALLINT UNSIGNED NOT NULL DEFAULT 5,
+        created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        CONSTRAINT `__P__oxshelf_wh_secret_fk` FOREIGN KEY (webhook_id)
+            REFERENCES `__P__webhooks` (id) ON DELETE CASCADE
+    )",
+    "`__P__oxshelf_webhook_deliveries` (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        webhook_id INT UNSIGNED NOT NULL,
+        delivery_id VARCHAR(64) NOT NULL,
+        event VARCHAR(100) NOT NULL,
+        attempt SMALLINT UNSIGNED NOT NULL,
+        status VARCHAR(24) NOT NULL CHECK (status IN ('succeeded','retrying','failed')),
+        http_status SMALLINT UNSIGNED NULL,
+        duration_ms INT UNSIGNED NOT NULL DEFAULT 0,
+        error_summary VARCHAR(500) NOT NULL DEFAULT '',
+        response_excerpt VARCHAR(512) NULL,
+        next_retry_at TIMESTAMP(6) NULL,
+        created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        UNIQUE KEY `__P__oxshelf_wh_deliv_dedup_uq` (webhook_id, delivery_id, attempt),
+        KEY `__P__oxshelf_wh_deliv_hook_idx` (webhook_id, created_at, id),
+        CONSTRAINT `__P__oxshelf_wh_deliv_fk` FOREIGN KEY (webhook_id)
+            REFERENCES `__P__webhooks` (id) ON DELETE CASCADE
+    )",
+    "`__P__oxshelf_watch_digest_events` (
+        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        recipient_user_id INT UNSIGNED NOT NULL,
+        initiator_user_id INT UNSIGNED NOT NULL,
+        kind VARCHAR(32) NOT NULL CHECK (kind IN ('page_creation','page_update','comment_creation','comment_mention')),
+        page_id BIGINT UNSIGNED NOT NULL,
+        comment_id INT UNSIGNED NULL,
+        cadence VARCHAR(16) NOT NULL CHECK (cadence IN ('hourly','daily')),
+        created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        sent_at TIMESTAMP(6) NULL,
+        KEY `__P__oxshelf_digest_pending_idx` (recipient_user_id, cadence, sent_at, id),
+        KEY `__P__oxshelf_digest_sent_idx` (sent_at, created_at),
+        CONSTRAINT `__P__oxshelf_digest_user_fk` FOREIGN KEY (recipient_user_id)
+            REFERENCES `__P__users` (id) ON DELETE CASCADE,
+        CONSTRAINT `__P__oxshelf_digest_page_fk` FOREIGN KEY (page_id)
+            REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
+    )",
+];
