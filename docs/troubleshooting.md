@@ -8,9 +8,11 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 | --- | --- | --- |
 | `ConfigError::Invalid("APP_URL")` / `APP_URL mount path` | Missing scheme, credentials, query, fragment, `//`, or `.`/`..` in `APP_URL` | Set a clean canonical `https://host[/subpath]` |
 | `ConfigError::Invalid("APP_URL (MCP requires HTTPS)")` | `APP_ENV` defaults to `production` and `MCP_ENABLED=true` requires HTTPS | Set `APP_ENV=local` locally, `https://` in production, or `MCP_ENABLED=false` |
-| `ConfigError::DatabaseDriver` | `DB_CONNECTION` is `pgsql`, `sqlite`, or unsupported | Use MySQL 8.0+ (`mysql`) or MariaDB 10.6+ (`mariadb`) |
+| `ConfigError::DatabaseDriver` | `DB_CONNECTION` is unrecognized | Set `DB_CONNECTION` to `pgsql`, `sqlite`, `mysql`, or `mariadb` |
+| `ConfigError::Invalid("EMBEDDINGS_*")` | Embeddings enabled without HTTPS endpoint, model, or internal opt-in | Set `EMBEDDINGS_ENDPOINT` + `EMBEDDINGS_MODEL`, and opt in with `EMBEDDINGS_ALLOW_INTERNAL=true` / `EMBEDDINGS_ALLOW_INSECURE_HTTP=true` for local Ollama |
 | `MigrationError::Incompatible` | DB engine version, binary collation, prefix, or v26.09.3 ledger mismatch | Run `oxshelf oxshelf:migrate-from-bookstack --dry-run --json` |
-| `MigrationError::Locked` | Another process holds the 15 s MySQL migration advisory lock | Run `oxshelf migrate` once before starting replicas |
+| `MigrationError::Locked` | Another process holds the migration advisory lock | Run `oxshelf migrate` once before starting replicas |
+| `target has an interrupted import` | A previous `oxshelf migrate-db` copy died mid-run | Run `oxshelf migrate-db --to=<url> --abort-cleanup` before retrying |
 | `ConfigError::Invalid("LDAP_START_TLS")` | Unencrypted `ldap://` (`false`) or `StartTLS` on `ldaps://` (`true`) | Leave `LDAP_START_TLS` unset (or `true` for `ldap://`, `false` for `ldaps://`) |
 | `mfa_values` warning / `unreadable_rows > 0` | `APP_KEY` missing or differs from BookStack's `APP_KEY` | Copy BookStack's exact `APP_KEY`, or reset affected users with `bookstack:reset-mfa` |
 | `ApiAuthError::CookieGetOnly` (`403`) | Session cookie sent alongside `Authorization: Token` on a non-`GET` `/api/*` call | Drop session cookies from API token requests |
@@ -31,9 +33,27 @@ Diagnose and fix real OxShelf startup errors, database and collation mismatches,
 
 ## `ConfigError::DatabaseDriver` (`unsupported DB_CONNECTION`)
 
-- **Symptom:** Startup fails with `unsupported DB_CONNECTION: OxShelf v1 supports MySQL and MariaDB only; PostgreSQL and SQLite are deferred to v2`.
-- **Cause:** `DB_CONNECTION` is set to `pgsql`, `sqlite`, or another unsupported driver.
-- **Fix:** Point OxShelf at MySQL 8.0+ or MariaDB 10.6+ and set `DB_CONNECTION=mysql` or `DB_CONNECTION=mariadb`.
+- **Symptom:** Startup fails with `unsupported DB_CONNECTION: expected mysql, mariadb, pgsql, postgres, postgresql, or sqlite`.
+- **Cause:** `DB_CONNECTION` is set to an unsupported driver name.
+- **Fix:** Set `DB_CONNECTION` to `pgsql` (or `postgres` / `postgresql`), `sqlite`, `mysql`, or `mariadb`. See [Multi-database engines and `migrate-db`](multi-database.md).
+
+## `ConfigError::Invalid("EMBEDDINGS_*")` or local Ollama blocked
+
+- **Symptom:** Startup fails with `invalid EMBEDDINGS_ENDPOINT` / `invalid EMBEDDINGS_MODEL`, or `oxshelf search:reindex-embeddings` fails connecting to `http://127.0.0.1:11434/api/embed`.
+- **Cause:** When `EMBEDDINGS_PROVIDER` is enabled (`openai_compatible` or `ollama`), OxShelf requires `EMBEDDINGS_ENDPOINT` and `EMBEDDINGS_MODEL`, enforces `https://` unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`, blocks private/loopback IPs unless `EMBEDDINGS_ALLOW_INTERNAL=true`, and never follows redirects.
+- **Fix:** For local Ollama, explicitly set `EMBEDDINGS_ALLOW_INTERNAL=true` and `EMBEDDINGS_ALLOW_INSECURE_HTTP=true` alongside `EMBEDDINGS_ENDPOINT=http://127.0.0.1:11434/api/embed` and `EMBEDDINGS_MODEL=<model>`. Keep `ALLOWED_SSR_HOSTS` scoped to webhooks only — embeddings use their own egress settings.
+
+## Signed webhook fails delivery with secret or redirect error
+
+- **Symptom:** The delivery inspector at `/settings/webhooks/{id}` shows a terminal `failed` attempt mentioning `APP_KEY`, secret decryption, or redirects.
+- **Cause:** Signed webhooks fail closed when `APP_KEY` is missing or rotated without re-generating webhook secrets, or when the webhook endpoint responds with a cross-origin redirect or a `301`/`302`/`303` redirect (which would leak `X-OxShelf-Signature` or change `POST` to `GET`).
+- **Fix:** Restore the original `APP_KEY` (or click **Generate secret** / **Rotate secret** on the webhook to re-encrypt under the current `APP_KEY`), and point the webhook endpoint directly at its final canonical URL (same-origin `307`/`308` redirects are allowed; cross-origin redirects are blocked).
+
+## `oxshelf migrate-db` reports `target has an interrupted import`
+
+- **Symptom:** `oxshelf migrate-db` exits with `target has an interrupted import; run --abort-cleanup`.
+- **Cause:** An earlier cutover run was terminated before verification completed, leaving the `oxshelf_cutover_in_progress_v1` ownership marker table in the target namespace.
+- **Fix:** Run `oxshelf migrate-db --to="<target-url>" --to-prefix="<prefix>" --abort-cleanup` to drop only OxShelf tables belonging to the incomplete import, then re-run the copy command.
 
 ## Incompatible database version, collation, ledger, or `DB_TABLE_PREFIX`
 

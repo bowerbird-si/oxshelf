@@ -199,9 +199,103 @@ oxshelf theme-migrate --preflight themes/acme --json
 
 Place `custom-before.blade.html`, `custom-after.blade.html`, and `custom-block.blade.html` inside `<OXSHELF_DATA_DIR>/themes/acme/` (regular files only, no symlinks), set `APP_THEME=acme` in `.env`, and confirm `oxshelf theme-migrate --preflight` exits `0`.
 
+## 7. Enable local Ollama hybrid search with PostgreSQL `pgvector`
+
+Combine exact permission-filtered lexical search with self-hosted semantic embeddings without sending wiki text to external APIs or widening `ALLOWED_SSR_HOSTS`:
+
+1. Enable `pgvector` once in PostgreSQL and pull a local embedding model:
+
+```sh
+psql -d oxshelf -c "CREATE EXTENSION IF NOT EXISTS vector;"
+ollama pull nomic-embed-text
+```
+
+2. Add the dedicated embeddings settings to `<OXSHELF_DATA_DIR>/.env`:
+
+```dotenv
+EMBEDDINGS_PROVIDER=ollama
+EMBEDDINGS_ENDPOINT=http://127.0.0.1:11434/api/embed
+EMBEDDINGS_MODEL=nomic-embed-text
+EMBEDDINGS_ALLOW_INTERNAL=true
+EMBEDDINGS_ALLOW_INSECURE_HTTP=true
+EMBEDDINGS_TIMEOUT_SECS=15
+EMBEDDINGS_MIN_SIMILARITY=0.25
+```
+
+3. Run migrations (which detect `pgvector` and wire the native vector mirror) and backfill existing pages:
+
+```sh
+oxshelf migrate
+oxshelf search:reindex-embeddings --batch-size=64 --json
+```
+
+See [Hybrid search and near-duplicates](hybrid-search.md) for the strict zero-delta permission invariant and OpenAI-compatible endpoints.
+
+## 8. Schedule hourly and daily watch digests with systemd timers
+
+Run `oxshelf notifications:send-digests` as the unprivileged `oxshelf` service user so users who pick **Hourly** or **Daily** on `/my-account/notifications` receive batched, permission-reverified digest emails:
+
+`/etc/systemd/system/oxshelf-digests-hourly.service`:
+
+```ini
+[Unit]
+Description=OxShelf hourly watch digests
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=oxshelf
+Group=oxshelf
+WorkingDirectory=/srv/oxshelf
+Environment=OXSHELF_DATA_DIR=/srv/oxshelf
+ExecStart=/usr/local/bin/oxshelf notifications:send-digests --cadence=hourly --json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/oxshelf
+```
+
+`/etc/systemd/system/oxshelf-digests-hourly.timer`:
+
+```ini
+[Unit]
+Description=Run OxShelf hourly watch digests
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Create a matching `oxshelf-digests-daily.service` (with `--cadence=daily --json`) and `oxshelf-digests-daily.timer` (`OnCalendar=*-*-* 07:00:00`, `RandomizedDelaySec=300`), then enable both timers:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now oxshelf-digests-hourly.timer oxshelf-digests-daily.timer
+```
+
+## 9. Cut over a BookStack MySQL database to PostgreSQL or SQLite
+
+After freezing PHP writes and taking a coordinated backup of the MySQL database, `storage/`, `public/uploads/`, and `.env`, migrate directly to a blank PostgreSQL database with full checksum verification:
+
+```sh
+oxshelf migrate-db \
+  --from="mysql://bookstack:<pw>@127.0.0.1:3306/bookstack" \
+  --to="postgres://oxshelf:<pw>@127.0.0.1:5432/oxshelf" \
+  --app-url="https://wiki.example.test/kb" \
+  --confirm-offline-source \
+  --verify
+```
+
+Confirm `"matched":true` in the JSON report, update `DB_CONNECTION=pgsql` and target credentials in `.env` (keeping `APP_KEY` and `APP_URL` unchanged), and start `oxshelf serve`. See [Multi-database engines and `migrate-db`](multi-database.md) for SQLite targets, `--verify-only`, and `--abort-cleanup`.
+
 ## Next steps
 
 - Look up every environment variable in [Configuration](configuration.md).
 - Configure reverse proxies, systemd, containers, and OpenTelemetry in [CLI and operations](cli-and-operations.md).
+- Review receiver HMAC verification examples in [Signed webhooks, delivery logs, and watch digests](webhooks-and-digests.md).
 - Plan a BookStack v26.09.3 cutover in [Migrating from PHP](migrating-from-php.md).
 - Diagnose startup, SSO, storage, and theme errors in [Troubleshooting](troubleshooting.md).

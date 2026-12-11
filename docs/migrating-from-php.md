@@ -1,8 +1,8 @@
 # Migrating from PHP
 
-Migrate an existing BookStack v26.09.3 MySQL or MariaDB installation to OxShelf with preflight audits, cutover steps, rollback notes, and parity differences.
+Migrate an existing BookStack v26.09.3 MySQL or MariaDB installation to OxShelf — either in place on MySQL/MariaDB or directly onto PostgreSQL or SQLite via `oxshelf migrate-db` — with preflight audits, cutover steps, rollback notes, and parity differences.
 
-OxShelf targets BookStack **v26.09.3** (commit `bf680915b6dbaf93eee5234ec72dc33bc5abafbf`) on MySQL 8.0+ or MariaDB 10.6+. If your BookStack instance runs an older release, upgrade PHP BookStack to `v26.09.3` first so all 41 tables and all 103 rows in the `migrations` ledger match before cutting over.
+OxShelf targets BookStack **v26.09.3** (commit `bf680915b6dbaf93eee5234ec72dc33bc5abafbf`) on MySQL 8.0+ or MariaDB 10.6+. If your BookStack instance runs an older release, upgrade PHP BookStack to `v26.09.3` first so all 41 tables and all 103 rows in the `migrations` ledger match before cutting over. If you also want to move off MySQL/MariaDB onto **PostgreSQL 15+** or **SQLite 3** during cutover, see [Multi-database engines and `migrate-db`](multi-database.md) — `oxshelf migrate-db` reads an offline BookStack v26.09.3 MySQL/MariaDB database directly, writes the upgraded OxShelf schema on PostgreSQL or SQLite, rebuilds indexes, and verifies SHA-256 row digests.
 
 Never run PHP BookStack and OxShelf concurrently against the same database or upload volume. Rehearse the procedure against a cloned backup before touching production.
 
@@ -94,7 +94,7 @@ oxshelf oxshelf:migrate-from-bookstack --apply --rebuild-indexes
 What `--apply` does:
 
 1. Verifies the baseline compatibility gate again; refuses to write anything if the database engine, binary collation, table count, migration ledger, or `users.external_auth_id` collation does not match.
-2. Preserves all 41 BookStack table schemas and the 103-row `migrations` ledger unchanged, while creating OxShelf's additive `{prefix}oxshelf_migrations` ledger and the OAuth 2.1 MCP tables (`mcp_*`).
+2. Preserves all 41 BookStack table schemas and the 103-row `migrations` ledger unchanged, while creating OxShelf's additive `{prefix}oxshelf_migrations` ledger, OAuth 2.1 MCP tables (`mcp_*`), and v2 additive tables (`oxshelf_page_extensions`, `oxshelf_page_ancestors`, `oxshelf_wikilinks`, `oxshelf_revision_docs`, `oxshelf_draft_generations`, `oxshelf_page_embeddings`, `oxshelf_webhook_secrets`, `oxshelf_webhook_deliveries`, and `oxshelf_watch_digest_events`). Existing Lexical, TinyMCE, and Markdown pages remain directly readable and editable without rewriting existing page rows.
 3. **One-time `access-mcp` seeding:** Inserts `access-mcp` into BookStack's `{prefix}role_permissions` table and inserts matching grants into `{prefix}permission_role` for every role that currently holds `access-api`, recording the seed batch in `{prefix}oxshelf_migrations`. Later revocations of `access-mcp` persist across restarts and upgrades.
 4. When `--rebuild-indexes` is passed, runs `permissions`, `references`, and `search` rebuilds in sequence.
 
@@ -137,7 +137,7 @@ Every ability and parity test is tracked in [`parity.toml`](../parity.toml). The
 | Area | BookStack v26.09.3 (PHP) | OxShelf (Rust) | Operator action |
 | --- | --- | --- | --- |
 | Logical Theme System (`themes.logical_php_hooks`, `diverged`) | Executes PHP `functions.php` hooks and `.blade.php` / `@php` blocks | No PHP runtime. Supports Visual Theme System overrides (`.blade.html`, JSON catalogs, icons, `public/`, modules), `oxshelf-theme.json` adjacent views and `ViewBlock` declarations, and typed Rust `ThemeViews` / `DomainHook` hooks | Run `oxshelf theme-migrate --preflight`; convert `.blade.php` to `.blade.html`, PHP lang files to JSON, and `functions.php` hooks to `oxshelf-theme.json`, ViewBlocks, or Rust hooks. |
-| Database engines | MySQL 8.0+ / MariaDB | MySQL 8.0+ (`utf8mb4_0900_bin`) or MariaDB 10.6+ (`utf8mb4_nopad_bin`) only in v1; PostgreSQL and SQLite deferred to v2 | Keep `DB_CONNECTION` set to `mysql` or `mariadb` on a supported server version. |
+| Database engines | MySQL 8.0+ / MariaDB | Supports PostgreSQL 15+ (with optional `pgvector`), SQLite 3 (WAL), MySQL 8.0+ (`utf8mb4_0900_bin`), and MariaDB 10.6+ (`utf8mb4_nopad_bin`), plus offline cross-engine cutover via `oxshelf migrate-db` | Upgrade in place on MySQL/MariaDB, or cut over directly to PostgreSQL or SQLite using [Multi-database engines and `migrate-db`](multi-database.md). |
 | Runtime assets | Served from checkout directories on disk | Embedded in the single `oxshelf` binary and staged into a private `0700` temp directory unless all assets exist in `OXSHELF_DATA_DIR` | Keep only `.env`, `storage/`, `public/uploads/`, and `themes/` in `OXSHELF_DATA_DIR`. |
 | Browser sessions | PHP file/database/Redis sessions | `SESSION_DRIVER=file` (and `CACHE_DRIVER=file` or `array`), incompatible with live PHP session files | Expect users to sign in once after cutover. |
 | `mfa_values` encryption and replay | Laravel AES-256-CBC + PHP `unserialize`; no TOTP step replay guard | Verifies legacy rows without `unserialize`, rewrites one-way to AES-256-GCM `oxshelf-mfa:v1:`, enforces strictly increasing TOTP `last_step`, and deduplicates backup codes transactionally | Keep `APP_KEY` unchanged across cutover; back up before cutover for rollback. |

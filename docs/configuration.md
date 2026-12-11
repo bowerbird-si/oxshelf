@@ -4,7 +4,7 @@ Configure OxShelf with BookStack-compatible `.env` keys and process environment 
 
 OxShelf reads `<OXSHELF_DATA_DIR>/.env` (if present) and merges the process environment on top so process variables always override `.env`. Missing `.env` files are allowed for environment-only deployments; malformed `.env` files fail startup with `ConfigError::Dotenv`.
 
-Startup-validated boolean settings accept `true`, `(true)`, or `1` to enable a flag and `false`, `(false)`, or `0` to disable it, rejecting any other string with `ConfigError::Invalid("<KEY>")`. Four runtime-evaluated flags follow BookStack's lax evaluation instead of failing startup: `SESSION_SECURE_COOKIE`, `APP_DEFAULT_DARK_MODE`, and `ALLOW_CONTENT_SCRIPTS` evaluate unrecognized strings as `false`, while `APP_CONTENT_FILTERING` treats `""`, `false`, `(false)`, or `0` as disabled and otherwise enables write filtering (passing letter flags such as `j`, `h`, `f`, `a` to CSP and revision-diff filters). Secret values (`APP_KEY`, `DB_PASSWORD`, `MAIL_PASSWORD`, `LDAP_PASS`, `OIDC_CLIENT_SECRET`, `SAML2_SP_x509_KEY`, `SAML2_ONELOGIN_OVERRIDES`, Socialite `*_APP_SECRET`, and `OTEL_EXPORTER_OTLP_*HEADERS`) are redacted in `Debug` output and never printed in error messages.
+Startup-validated boolean settings accept `true`, `(true)`, or `1` to enable a flag and `false`, `(false)`, or `0` to disable it, rejecting any other string with `ConfigError::Invalid("<KEY>")`. Four runtime-evaluated flags follow BookStack's lax evaluation instead of failing startup: `SESSION_SECURE_COOKIE`, `APP_DEFAULT_DARK_MODE`, and `ALLOW_CONTENT_SCRIPTS` evaluate unrecognized strings as `false`, while `APP_CONTENT_FILTERING` treats `""`, `false`, `(false)`, or `0` as disabled and otherwise enables write filtering (passing letter flags such as `j`, `h`, `f`, `a` to CSP and revision-diff filters). Secret values (`APP_KEY`, `DB_PASSWORD`, `MAIL_PASSWORD`, `LDAP_PASS`, `OIDC_CLIENT_SECRET`, `SAML2_SP_x509_KEY`, `SAML2_ONELOGIN_OVERRIDES`, Socialite `*_APP_SECRET`, `EMBEDDINGS_API_KEY`, and `OTEL_EXPORTER_OTLP_*HEADERS`) are redacted in `Debug` output and never printed in error messages.
 
 ## Core application and URL mount
 
@@ -34,7 +34,7 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 | `APP_ENV` | `production` | Unset or blank defaults to `production`. Non-`local`/non-`testing` environments enforce HTTPS for `APP_URL` when `MCP_ENABLED=true`. `demo` enables demo restrictions on admin API endpoints. |
 | `APP_URL` | `http://localhost` | Must be canonical `http://` or `https://` with a host, no userinfo, no query or fragment, no backslashes or percent-encoded path tricks, no `//`, and no `.` or `..` segments. Its path becomes both the URL base and the router mount prefix (for example `/kb`). |
 | `APP_NAME` | `BookStack` (in DB settings) | Used as a fallback OpenTelemetry service name and protected against MCP look-alike client names. |
-| `APP_KEY` | unset | 32-byte key as `base64:<44 chars>` or 32 raw bytes. Required for MFA (`mfa_values`) and the SAML2 ACS handoff. Invalid lengths or base64 return `ConfigError::Invalid("APP_KEY")`. |
+| `APP_KEY` | unset | 32-byte key as `base64:<44 chars>` or 32 raw bytes. Required for MFA (`mfa_values`), SAML2 ACS handoffs, signed webhook secret encryption and one-time reveals, and multi-worker OxWire snapshot verification. Invalid lengths or base64 return `ConfigError::Invalid("APP_KEY")`. |
 | `APP_TIMEZONE` | `UTC` | IANA timezone name (validated via `jiff`) used for calendar dates and API token expiry checks. |
 | `APP_DISPLAY_TIMEZONE` | `APP_TIMEZONE` | IANA timezone name for displayed timestamps. |
 | `APP_LANG` | `en` | Default locale code across the 53 bundled BookStack catalogs. |
@@ -272,6 +272,22 @@ Supported driver prefixes `<P>`: `GOOGLE`, `GITHUB`, `FACEBOOK`, `SLACK`, `TWITT
 | `MCP_OAUTH_APPROVALS_PER_HOUR` | `10` | Per-user `/oauth/approve/{id}` decision rate limit. |
 | `MCP_ALLOWED_ORIGINS` | empty | Comma-separated canonical browser origins (`https://host[:port]`, no path, query, fragment, trailing slash, or `*`) allowed to call `/mcp` in addition to `APP_URL`'s own origin. |
 
+## Hybrid search and embeddings
+
+Semantic embeddings are **disabled by default** (`EMBEDDINGS_PROVIDER=none`) with zero outbound network requests. Settings in this section enforce a dedicated egress policy and never widen BookStack's webhook `ALLOWED_SSR_HOSTS` or `OXSHELF_ALLOW_INTERNAL_SSR` rules. See [Hybrid search and near-duplicates](hybrid-search.md) for Ollama and `pgvector` guides.
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `EMBEDDINGS_PROVIDER` | `none` | Accepts `none` (`false`/`off`), `openai_compatible` (`openai-compatible`), or `ollama`. Any other value returns `ConfigError::Invalid("EMBEDDINGS_PROVIDER")`. |
+| `EMBEDDINGS_ENDPOINT` | unset | Required when `EMBEDDINGS_PROVIDER` is enabled. Must be `https://` unless `EMBEDDINGS_ALLOW_INSECURE_HTTP=true`; rejects userinfo, fragments, and control characters. Outbound calls never follow redirects. |
+| `EMBEDDINGS_MODEL` | unset | Required when enabled (1–128 characters, no control characters). |
+| `EMBEDDINGS_API_KEY` | unset | Optional Bearer token held in a zeroizing wrapper, redacted in `Debug`, and sent strictly to `EMBEDDINGS_ENDPOINT`'s origin. |
+| `EMBEDDINGS_DIMENSIONS` | provider default | Optional positive integer `1..=4096` (`0` or unset uses the model's native dimension). |
+| `EMBEDDINGS_ALLOW_INTERNAL` | `false` | Startup-validated boolean permitting loopback, private, link-local, or CGNAT IPs for `EMBEDDINGS_ENDPOINT` only (for local Ollama or private clusters). |
+| `EMBEDDINGS_ALLOW_INSECURE_HTTP` | `false` | Startup-validated boolean permitting plain `http://` for `EMBEDDINGS_ENDPOINT` (intended for loopback or private tunnels). |
+| `EMBEDDINGS_TIMEOUT_SECS` | `15` | Per-request timeout in seconds (`1..=120`). |
+| `EMBEDDINGS_MIN_SIMILARITY` | `0.25` | Minimum cosine similarity threshold (`0.0..=1.0`) for semantic matches. |
+
 ## OpenTelemetry
 
 OpenTelemetry trace export is built in via `laravel-rust` (`reqwest` + `rustls`, no OpenSSL) and **disabled by default** (zero outbound network traffic) until an OTLP endpoint is configured.
@@ -302,6 +318,6 @@ OpenTelemetry trace export is built in via `laravel-rust` (`reqwest` + `rustls`,
 | Variant | Trigger | Recovery |
 | --- | --- | --- |
 | `ConfigError::Dotenv` | `<data_dir>/.env` exists but cannot be read or parsed | Check file permissions and `.env` quoting/escape syntax. |
-| `ConfigError::DatabaseDriver` | `DB_CONNECTION` is set to something other than `mysql` or `mariadb` | Use MySQL 8.0+ or MariaDB 10.6+ and set `DB_CONNECTION=mysql` or `mariadb`. |
+| `ConfigError::DatabaseDriver` | `DB_CONNECTION` is set to something other than `mysql`, `mariadb`, `pgsql`, `postgres`, `postgresql`, or `sqlite` | Set `DB_CONNECTION` to `pgsql`, `sqlite`, `mysql`, or `mariadb`. |
 | `ConfigError::Prefix(InvalidPrefix)` | `DB_TABLE_PREFIX` contains non-`[A-Za-z0-9_]` characters or exceeds the 64-byte identifier budget | Restrict `DB_TABLE_PREFIX` to short ASCII alphanumeric/underscore identifiers. |
 | `ConfigError::Invalid(&'static str)` | The named key failed validation (for example `APP_URL`, `APP_URL mount path`, `APP_URL (MCP requires HTTPS)`, `APP_KEY`, `LDAP_START_TLS`, `OTEL_TRACES_SAMPLER`) | Fix the named environment variable using the rules above. |

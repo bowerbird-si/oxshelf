@@ -39,16 +39,23 @@ From a checkout with PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+ configured
 to initialize or recognize the BookStack v26.09.3 baseline and serve the wiki under `APP_URL`. OxShelf
 embeds its templates, icons, 53 locales, and strict-CSP v2 frontend bundles in a single executable and includes standard
 authentication, TOTP and backup-code MFA, OIDC, all 10 Socialite drivers, encrypted LDAP, SAML 2.0,
-inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE compatibility and draw.io),
-nested sub-pages and `[[wikilinks]]`, full-text search, media storage modes, the REST API with
-webhooks, audit logging, and queued notifications, HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP
-import, visual revision diffs, the Visual Theme System and ViewBlocks, a built-in OAuth 2.1 MCP server,
-`oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands plus `oxshelf:migrate-from-bookstack`, and optional OpenTelemetry
-OTLP/HTTP trace export.
+inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE compatibility, strict-CSP Mermaid, and drawings),
+nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, knowledge graphs, workflow status,
+full-text and optional zero-delta permission-strict RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) plus near-duplicate detection,
+media storage modes, the BookStack REST API with OpenAPI 3.1 (`/api/openapi.json`), self-hosted strict-CSP Scalar (`/api/reference`), and legacy `/api/docs`,
+HMAC-SHA256 signed webhooks with secret rotation and a reactive OxWire delivery inspector, audit logging, queued notifications and watch digests,
+HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP import, visual revision diffs, the Visual Theme System and ViewBlocks,
+a built-in OAuth 2.1 MCP server, `oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands plus `oxshelf:migrate-from-bookstack`,
+`search:reindex-embeddings`, `notifications:send-digests`, and optional OpenTelemetry OTLP/HTTP trace export.
 
 ## Installation and configuration
 
 See the [documentation](docs/index.md) for [getting started](docs/getting-started.md),
+[block editor and authoring](docs/editor-and-authoring.md),
+[sub-pages and knowledge graph](docs/knowledge-graph.md),
+[hybrid search](docs/hybrid-search.md),
+[signed webhooks and watch digests](docs/webhooks-and-digests.md),
+[multi-database and `migrate-db`](docs/multi-database.md),
 [configuration](docs/configuration.md), [CLI and operations](docs/cli-and-operations.md),
 [MCP and REST API](docs/mcp-and-api.md), and [migrating from PHP BookStack](docs/migrating-from-php.md).
 
@@ -88,7 +95,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-642 tests · 35 PHP fixtures · 14 fuzz targets (counted by `kit readme`)
+645 tests · 35 PHP fixtures · 14 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

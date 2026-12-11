@@ -4,7 +4,13 @@ Use OxShelf's BookStack-compatible REST API, webhooks, audit log, and built-in O
 
 ## REST API (`/api/*`)
 
-OxShelf implements BookStack v26.09.3's REST API surface: 60 core content, collaboration, search, and administration routes, 15 export routes (`/api/{books,chapters,pages}/{id}/export/{html,pdf,markdown,plaintext,zip}`), and 5 portable ZIP import routes (`/api/imports*`), alongside the web documentation UI at `GET <mount>/api/docs`, `GET <mount>/api/docs/download` (`?format=html|json`), and machine-readable metadata at `GET <mount>/api/docs.json`.
+OxShelf implements BookStack v26.09.3's REST API surface: 60 core content, collaboration, search, and administration routes, 15 export routes (`/api/{books,chapters,pages}/{id}/export/{html,pdf,markdown,plaintext,zip}`), and 5 portable ZIP import routes (`/api/imports*`). Alongside the preserved BookStack documentation routes (`GET <mount>/api`, `GET <mount>/api/docs`, `GET <mount>/api/docs/download?format=html|json`, and `GET <mount>/api/docs.json`), OxShelf publishes an **OpenAPI 3.1.0** specification at `GET <mount>/api/openapi.json` and a self-hosted, strict-CSP **Scalar API Reference** at `GET <mount>/api/reference`.
+
+### OpenAPI 3.1 (`/api/openapi.json`) and self-hosted Scalar (`/api/reference`)
+
+- **`GET <mount>/api/openapi.json`:** Requires `Permission::AccessApi` (accepting API tokens or GET-only session cookies), honors `API_REQUESTS_PER_MIN`, emits `Cache-Control: private, no-store`, sets `servers[0].url` to `APP_URL` (preserving subpath mounts), documents all 80+ BookStack REST endpoints with nested JSON Schema 2020-12 request bodies (`role_permissions`, conditional `fallback_permissions` `if`/`then`, `roles`, `permissions`), multipart/binary uploads, `application/octet-stream` forced-download exports, `PaginatedList`, and `ErrorEnvelope`.
+- **`GET <mount>/api/reference`:** Requires a signed-in member holding `Permission::AccessApi`. Serves the pinned, self-hosted `@scalar/api-reference` bundle (`/dist/scalar.js` and `/dist/scalar.css`, zero external CDN or font fetches, zero LLM/chat code) under a dedicated strict nonce-based CSP (`default-src 'none'; script-src 'nonce-…' 'strict-dynamic'; style-src 'self' 'nonce-…'; connect-src 'self'`) regardless of `ALLOWED_STYLE_SOURCES`.
+- **Legacy compatibility:** `/api`, `/api/docs`, `/api/docs/download`, and `/api/docs.json` remain unchanged for existing BookStack integrations and scripts.
 
 ### Authentication precedence and API tokens
 
@@ -65,9 +71,10 @@ curl -fsS -X POST -H "Authorization: Token <token-id>:<token-secret>" \
 - **Exports and imports:** `/api/{books,chapters,pages}/{id}/export/{html,pdf,markdown,plaintext,zip}` (requires `content-export`) and `/api/imports` (requires `content-import`).
 - **Administration:** `/api/content-permissions/{contentType}/{contentId}`, `/api/recycle-bin`, `/api/roles`, `/api/users`, `/api/system`, `/api/audit-log` (requires both `settings-manage` and `users-manage`).
 
-### Webhooks and audit log
+### Webhooks, watch digests, and audit log
 
-- **Webhooks (`/settings/webhooks`, requires `settings-manage`):** Subscribe to specific `ActivityType` event keys or `all`. Payloads match BookStack's JSON structure (`event`, `text`, `triggered_at`, `triggered_by`, `triggered_by_profile_url`, `webhook_id`, `webhook_name`, optional `url`, and `related_item`). Deliveries run asynchronously through `jobs` / `failed_jobs`, validated on the initial URL and every redirect hop (up to 5 hops) by DNS-pinned `SsrUrlValidator` obeying `ALLOWED_SSR_HOSTS` and blocking private/loopback/link-local/CGNAT addresses unless explicitly opted in.
+- **Signed webhooks and delivery inspector (`/settings/webhooks`, requires `settings-manage`):** Subscribe to specific `ActivityType` event keys or `all` using BookStack's exact JSON payload shape. Per-webhook HMAC-SHA256 signing (`X-OxShelf-Signature: t=<unix>,v1=<hex>`), dual-signature zero-downtime key rotation, stable `X-OxShelf-Delivery` ULID headers, cross-origin redirect blocking, configurable retries, opt-in sanitized response excerpts, and the reactive OxWire delivery inspector are documented in [Signed webhooks, delivery logs, and watch digests](webhooks-and-digests.md).
+- **Watch digests (`/my-account/notifications` and `notifications:send-digests`):** Users can opt into `hourly` or `daily` batched email digests with full send-time permission re-verification (see [Watch digests](webhooks-and-digests.md#watch-digests)).
 - **Audit log (`/settings/audit` and `GET /api/audit-log`):** Records mutations across web, REST API, CLI, and MCP in `activities` with client IPs masked by `IP_ADDRESS_PRECISION` (`0..=4`). Filterable by `event`, `user`, `date_from`, `date_to`, and `ip`.
 
 ## Built-in OAuth 2.1 MCP server (`/mcp`)
@@ -111,7 +118,7 @@ Calling a tool without its required scope returns HTTP `403` with `WWW-Authentic
 | `mcp:write` | `create_shelf`, `update_shelf`, `create_book`, `update_book`, `create_chapter`, `update_chapter`, `create_page`, `update_page`, `restore_page_revision`, `create_comment`, `update_comment`, `update_entity_tags` |
 | `mcp:delete` | `delete_shelf`, `delete_book`, `delete_chapter`, `delete_page`, `delete_comment` |
 
-All list and search tools cap `limit` at `50` items (default `20`). No MCP tool performs outbound HTTP fetches or filesystem reads, and submitted HTML/Markdown passes through `laravel-rust-purifier`.
+All list and search tools cap `limit` at `50` items (default `20`). When optional [hybrid search](hybrid-search.md) is enabled, `search_wiki` blends permission-filtered lexical and semantic RRF rankings and returns matching section anchors. No MCP tool performs outbound HTTP fetches or filesystem reads, and submitted HTML/Markdown passes through `laravel-rust-purifier` while keeping `oxshelf_page_extensions.doc` synchronized.
 
 ### Optimistic concurrency (`expected_revision_count`)
 

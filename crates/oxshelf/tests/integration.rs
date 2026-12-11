@@ -66,5 +66,7 @@ mod v2_wave3_block_editor;
 mod v2_wave4_hybrid_search;
 #[path = "v2_wave5_platform.rs"]
 mod v2_wave5_platform;
+#[path = "v2_wave6_rehearsal.rs"]
+mod v2_wave6_rehearsal;
 #[path = "web_crud_mysql.rs"]
 mod web_crud_mysql;
