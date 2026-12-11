@@ -170,7 +170,7 @@ async function run() {
     return true;
   })()`), true, selector);
   const clickText = async (text) => assert.equal(await cdp.eval(`(() => {
-    const item = [...document.querySelectorAll('button')].find(node => node.textContent === ${JSON.stringify(text)} && node.checkVisibility());
+    const item = [...document.querySelectorAll('button')].find(node => node.textContent.trim() === ${JSON.stringify(text)} && node.checkVisibility());
     if (!item) return false;
     item.click();
     return true;
@@ -211,6 +211,7 @@ async function run() {
   assert.deepEqual(failed, []);
   const policy = responses.find(({ type }) => type === 'Document')?.headers['content-security-policy'];
   assert.match(policy, /'strict-dynamic'/u);
+  assert.ok(!policy.includes("'unsafe-eval'"));
   const style = policy.split(';').find((directive) => directive.trim().startsWith('style-src '));
   assert.equal(style.includes("'unsafe-inline'"), !fixture.strict);
   if (fixture.strict) assert.match(style, /style-src 'self' 'nonce-[^']+'/u);
@@ -1592,7 +1593,7 @@ async function run() {
     input.value = 'Long Paragraph Renamed';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await cdp.waitFor(status('Draft saved'), 'long paragraph title-only autosave succeeded without 422');
+  await cdp.waitFor(status('Draft saved'), 'long paragraph title-only autosave succeeded without 422', 30000);
   const longSaved = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.long_page_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
   const longChunks = longSaved.doc.content[0].content;
   const longJoined = longChunks.map((n) => n.text).join('');
@@ -1606,39 +1607,168 @@ async function run() {
   assert.ok(longChunks[1].text.startsWith('😀'),
     '4-byte scalar straddling byte 131,072 stayed intact at the start of chunk 2');
   await clickText('Cancel');
-  if (!fixture.strict) {
-    // Real TinyMCE serialization regression: open a canonical page containing
-    // both an empty paragraph and a drawing in the shipped TinyMCE editor,
-    // verify TinyMCE pads the empty paragraph and absolutizes the image URL,
-    // rename the title, save, and assert the drawing scene survives intact.
-    phase = 'tinymce live empty paragraph + drawing';
-    await navigate(fixture.tinymce_live_edit, 'Boolean(window.tinymce?.activeEditor?.initialized)');
-    const serialized = await cdp.eval('window.tinymce.activeEditor.getContent()');
-    assert.ok(serialized.includes('&nbsp;'), `expected TinyMCE to pad empty paragraph with &nbsp;, got: ${serialized}`);
-    assert.ok(serialized.includes(`${new URL(fixture.base).origin}/docs/logo.png`),
-      `expected TinyMCE to absolutize /docs/logo.png, got: ${serialized}`);
+  async function fill(selector, value) {
     await cdp.eval(`(() => {
-      const name = document.querySelector('#name');
-      name.value = 'TinyMCE Scene Live Renamed';
-      name.dispatchEvent(new Event('input', { bubbles: true }));
-      const save = document.querySelector('#save-button');
-      save.click();
+      const field = document.querySelector(${JSON.stringify(selector)});
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    await cdp.waitFor(`${visible('#prose')} && document.title.includes('TinyMCE Scene Live Renamed')`,
-      'TinyMCE form save redirected back to reader view');
-    const afterTiny = await cdp.eval(
-      `fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.tinymce_live_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`,
-    );
-    assert.equal(afterTiny.doc.content[2]?.attrs?.scene, 'tinymce-live-scene',
-      'unchanged real TinyMCE publish preserved drawing scene alongside empty paragraph');
   }
+
+  async function confirmAction(action) {
+    const saved = cdp.listeners.get('Page.javascriptDialogOpening');
+    let confirmed = false;
+    cdp.listeners.set('Page.javascriptDialogOpening', [({ type }) => {
+      confirmed = type === 'confirm';
+      void cdp.send('Page.handleJavaScriptDialog', { accept: confirmed });
+    }]);
+    try {
+      await action();
+      assert.ok(confirmed);
+    } finally {
+      cdp.listeners.set('Page.javascriptDialogOpening', saved);
+    }
+  }
+
+  phase = 'unified direct edit, gallery, and attachments';
+  await navigate(`${fixture.managed}/edit?editor=wysiwyg2024`, visible('.tiptap'));
+  const requestStart = requests.length;
+  await click('[data-ox-media-open="images"]');
+  await cdp.waitFor(visible('#ox-image-upload'), 'images dialog visible');
+  await cdp.eval(`(async () => {
+    const png = await fetch(${JSON.stringify(fixture.base + '/logo.png')}).then(r => r.blob());
+    const files = new DataTransfer();
+    files.items.add(new File([png], 'integration.png', { type: 'image/png' }));
+    const input = document.querySelector('#ox-image-upload');
+    input.files = files.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await cdp.waitFor("document.querySelector('.ox-media-preview[alt=\"Temporary image preview\"]')?.naturalWidth > 0", 'signed image preview');
+  const preview = responses.find(({ url }) => url.startsWith(`${fixture.base}/wire/preview/`));
+  assert.ok(preview, 'received signed preview under the mount');
+  const previewHeaders = Object.fromEntries(Object.entries(preview.headers).map(([k, v]) => [k.toLowerCase(), v]));
+  assert.equal(previewHeaders['content-security-policy'], "sandbox; default-src 'none'");
+  assert.equal(previewHeaders['x-content-type-options'], 'nosniff');
+  assert.equal(previewHeaders['cache-control'], 'private, no-store');
+  const foreignPreview = await fetch(preview.url, { headers: { cookie: `${fixture.cookie}=${fixture.reader}` } });
+  assert.equal(foreignPreview.status, 403, 'preview URL cannot be used from another authenticated session');
+
+  assert.ok(requests.slice(requestStart).some(({ url, method }) => method === 'POST'
+    && url.startsWith(`${fixture.base}/wire/upload?`) && new URL(url).searchParams.has('signature')), 'signed multipart request');
+  const buttonBefore = await cdp.eval(`[...document.querySelectorAll('#ox-media-dialog button')].find(x => x.textContent.trim() === 'Save image')?.outerHTML`);
+  await clickText('Save image');
+  try {
+    await cdp.waitFor(visible('[data-ox-insert-image]'), 'gallery image persisted');
+  } catch (error) {
+    const info = await cdp.eval(`({dialog:document.querySelector('#ox-media-dialog')?.innerText,
+      editing:document.querySelector('.ox-article')?.hasAttribute('data-ox-editing')})`);
+    const recent = responses.slice(-10).map(({url, status}) => ({path: new URL(url).pathname, status}));
+    throw new Error(`${error.message}: ${JSON.stringify({buttonBefore, info, errors, failed, recent})}`);
+  }
+  await click('[data-ox-insert-image]');
+  await cdp.waitFor(visible('.tiptap img'), 'media inserted into the block editor');
+  await click('[data-ox-media-open="attachments"]');
+  await cdp.waitFor(visible('#ox-attachment-upload'), 'attachments tab');
+  await cdp.eval(`(() => {
+    const files = new DataTransfer();
+    files.items.add(new File(['Reactive attachment'], 'integration.txt', { type: 'text/plain' }));
+    const input = document.querySelector('#ox-attachment-upload');
+    input.files = files.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(`[...document.querySelectorAll('#ox-media-dialog button')].some(b => b.textContent.trim() === 'Save attachment' && !b.disabled)`, 'attachment uploaded temporarily');
+  await clickText('Save attachment');
+  await cdp.waitFor(`document.querySelector('[aria-label="Attachments"] .ox-panel-list')?.textContent.includes('integration')`, 'attachment list updated');
+  await confirmAction(() => click('#ox-media-dialog [wire\\:click^="delete_attachment"]'));
+  await cdp.waitFor(`!document.querySelector('[aria-label="Attachments"] .ox-panel-list')`, 'attachment removed without navigation');
+  await click('#ox-media-dialog button[aria-label="Close media manager"]');
+  await cdp.waitFor(status('Draft saved'), 'route-backed editor autosave');
+  await clickText('Publish');
+  await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + fixture.managed)} && ${visible('#prose img')}`, 'published route returns to reader');
+
+  phase = 'reactive discussion';
+  await cdp.waitFor(`document.readyState === 'complete' && Boolean(document.querySelector('#comments')?.__livewire)`, 'discussion hydrated');
+
+  await fill('#ox-comment-body', 'Phase three root');
+  await clickText('Save comment');
+  try {
+    await cdp.waitFor("document.querySelector('#comment-1')?.textContent.includes('Phase three root')", 'added root comment');
+  } catch (error) {
+    const info = await cdp.eval(`document.querySelector('#comments')?.innerText`);
+    throw new Error(`${error.message}: ${JSON.stringify({info, errors, failed})}`);
+  }
+
+  await click('#comment-1 [wire\\:click^="reply"]');
+  await cdp.waitFor("document.querySelector('label[for=ox-comment-body]')?.textContent.includes('Reply to comment')", 'reply composer ready');
+  await fill('#ox-comment-body', 'Phase three reply');
+  await clickText('Save comment');
+  await cdp.waitFor("document.querySelector('#comment-2[data-indent=\"1\"]')?.textContent.includes('Phase three reply')", 'threaded reply rendered');
+  await click('#comment-2 [wire\\:click^="begin_edit"]');
+  await cdp.waitFor("document.querySelector('label[for=ox-comment-body]')?.textContent.includes('Edit comment')", 'edit composer ready');
+  await fill('#ox-comment-body', '<p>Edited <strong>reply</strong></p>');
+  await clickText('Save comment');
+  await cdp.waitFor("document.querySelector('#comment-2 strong')?.textContent === 'reply'", 'purified HTML rendered after update');
+  await clickText('Archive thread');
+  await cdp.waitFor("document.querySelector('.ox-thread summary')?.textContent.includes('Archived thread')", 'archived thread');
+  await click('.ox-thread summary');
+  await clickText('Unarchive thread');
+  await cdp.waitFor("document.querySelector('.ox-thread summary')?.textContent.includes('Comment thread')", 'unarchived thread');
+  if (!await cdp.eval("document.querySelector('.ox-thread').open")) await click('.ox-thread summary');
+  await confirmAction(() => click('#comment-2 [wire\\:click^="delete_comment"]'));
+  await cdp.waitFor("!document.querySelector('#comment-2')", 'deleted reply');
+  await cdp.send('Network.setCookie', {
+    name: fixture.cookie, value: fixture.reader, url: fixture.base, path: '/docs',
+  });
+  await navigate(fixture.managed, "document.querySelector('#comment-1') && !document.querySelector('#ox-comment-body, #ox-media-dialog')");
+  await cdp.send('Network.setCookie', {
+    name: fixture.cookie, value: fixture.session, url: fixture.base, path: '/docs',
+  });
+
+  phase = 'new draft editor and discard';
+  await cdp.send('Page.navigate', { url: fixture.base + fixture.create + '?editor=markdown' });
+  try {
+    await cdp.waitFor(`${visible('[data-ox-markdown]')} && location.pathname.includes('/draft/')`, 'create opened Markdown draft');
+  } catch (error) {
+    const info = await cdp.eval(`({path:location.pathname, body:document.querySelector('main')?.innerText.slice(0,200),
+      editor:document.querySelector('#ox-editor-host')?.dataset.initialMode})`);
+    throw new Error(`${error.message}: ${JSON.stringify({info, errors, failed})}`);
+  }
+  await fill('.ox-edit-title', 'Phase 3 New Page');
+  await cdp.waitFor(status('Draft saved'), 'new draft autosaved');
+  await clickText('Publish');
+  const published = `${fixture.book}/page/phase-3-new-page`;
+  await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + published)} && ${visible('#prose')}`, 'new draft published to canonical page URL');
+  await cdp.send('Page.navigate', { url: fixture.base + fixture.create });
+  await cdp.waitFor(`${visible('.tiptap')} && location.pathname.includes('/draft/')`, 'create opened Blocks draft');
+  await confirmAction(() => clickText('Discard draft'));
+  await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + fixture.book)} && document.readyState === 'complete'`, 'unpublished draft discarded');
+
+  phase = 'Basecoat form screens';
+  for (const path of ['/settings/roles', `${fixture.managed}/permissions`, `${fixture.managed}/revisions`,
+    '/settings/recycle-bin', '/my-account/profile', '/settings/customization', '/search?term=Phase']) {
+    await navigate(path, "document.querySelector('link[href*=\"/dist/v2.css\"]') && document.querySelector('#main-content')");
+    assert.deepEqual(await cdp.eval(`[...document.querySelectorAll('[style], [onclick]')].map(e => e.outerHTML.slice(0, 100))`), [], path);
+    if (path.endsWith('/revisions')) {
+      const revision = await cdp.eval(`[...document.querySelectorAll('#main-content a')].find(a => {
+        const parts = a.pathname.split('/');
+        return parts.at(-2) === 'revisions' && Number(parts.at(-1)) > 0;
+      })?.href`);
+      assert.ok(revision?.startsWith(fixture.base + fixture.managed + '/revisions/'));
+      await navigate(revision.slice(fixture.base.length) + '/changes', "document.querySelector('.page-revision') && document.querySelector('link[href*=\"/dist/v2.css\"]')");
+    }
+  }
+  await cdp.send('Network.deleteCookies', { name: fixture.cookie, url: fixture.base, path: '/docs' });
+  await navigate('/login', "document.querySelector('link[href*=\"/dist/v2.css\"]') && document.querySelector('input[type=password]')");
+  const retired = /\/libs\/tinymce\/|\/dist\/(?:app\.js|styles\.css|wysiwyg\.js|markdown\.js|code\.js|legacy-modes\.js)(?:[?#]|$)/u;
+  assert.deepEqual(requests.map(({ url }) => url).filter((url) => retired.test(url)), [], 'no retired assets requested');
   assert.equal(violations.length, 0, [...diagnostics].join('\n'));
   assert.deepEqual(errors, [], 'browser console errors');
   assert.deepEqual(failed, [], 'failed requests (except the expected HTTP 409)');
   gracefulClose = true;
   await cdp.send('Browser.close').catch(() => {});
   ws.close();
-  console.log(`Wave 3 Chromium ${fixture.strict ? 'nonce-only styles' : 'default CSP'}: 7 scenarios passed, 0 CSP/console errors, 0 unexpected failed requests.`);
+  console.log(`Wave 3 Chromium ${fixture.strict ? 'nonce-only styles' : 'default CSP'}: editor, collaboration, and Basecoat scenarios passed, 0 CSP/console errors, 0 unexpected failed requests.`);
 }
 
 try {

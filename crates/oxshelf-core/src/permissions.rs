@@ -974,6 +974,10 @@ impl<'a> PermissionApplicator<'a> {
     /// Appends an `AND` predicate for a page relation projected as `r.page_id`.
     /// Includes only visible pages in visible books, with drafts limited to their creator.
     pub fn restrict_page_relation_sql(&self, query: &mut QueryBuilder) {
+        self.restrict_media_relation_sql(query, false);
+    }
+
+    pub(crate) fn restrict_media_relation_sql(&self, query: &mut QueryBuilder, strict: bool) {
         let entities = self.repo.table("entities");
         let pages = self.repo.table("entity_page_data");
         query.push(format!(
@@ -982,6 +986,9 @@ impl<'a> PermissionApplicator<'a> {
              WHERE e.id=r.page_id AND e.type='page' AND e.deleted_at IS NULL"
         ));
         self.restrict_media_page_sql(query);
+        if strict {
+            self.restrict_page_chapter_sql(query);
+        }
         query.push(")");
     }
 

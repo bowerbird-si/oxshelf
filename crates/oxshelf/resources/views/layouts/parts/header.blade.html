@@ -19,6 +19,7 @@
     <nav refs="header-mobile-toggle@menu" class="header-links">
         <div class="links text-center">
             @include('layouts.parts.header-links')
+            <button type="button" class="button outline small" data-ox="theme">{{ php::echo(trans('common.dark_mode')) }}</button>
         </div>
         @if(!php::boolval(current_user(context('user')).is_guest))
             @include('layouts.parts.header-user-menu', { user: current_user(context('user')) })

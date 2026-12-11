@@ -3918,9 +3918,9 @@ dependencies = [
 
 [[package]]
 name = "oxwire"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccdb6f1fde053f10b146f629a3dadda655dcdc479630b5351eca602007f36be0"
+checksum = "c6fb109c5f4b481692085ef8eefa0916f9ccbf6767bafa122f4460d099b94dfd"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3955,9 +3955,9 @@ dependencies = [
 
 [[package]]
 name = "oxwire-core"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de66b16ecc68406a9f248e97fa071305ef9991bf187ceab02b172df4e94b9216"
+checksum = "bf146a1b18533a449af29a429912d5552efc336b7713f0ffc029d276e4be2aa0"
 dependencies = [
  "hkdf",
  "hmac",
@@ -3970,9 +3970,9 @@ dependencies = [
 
 [[package]]
 name = "oxwire-macros"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79b30cef1972ecbd04e99f59e63c65bcfb17cac2febc9056c7bc18f19ffab480"
+checksum = "44cdfd4258098c7fe39163a5d8dc2a7cf39ed5e3d317dd36fb365ce1cd1d837a"
 dependencies = [
  "heck",
  "proc-macro-crate",

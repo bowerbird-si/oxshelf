@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files = Vec::new();
     // Explicitly allowlist tracked asset subtrees so operator content under
     // `public/uploads/` is never embedded when the crate directory is used as a data dir.
-    for entry in ["lang", "resources", "public/dist", "public/libs"]
+    for entry in ["lang", "resources", "public/dist"]
         .into_iter()
         .chain(PUBLIC_ROOT_FILES.iter().copied())
     {

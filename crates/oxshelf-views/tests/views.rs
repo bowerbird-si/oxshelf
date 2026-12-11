@@ -2,7 +2,7 @@
 use oxshelf_views::ViewEngine;
 use std::path::Path;
 
-const BASE_VIEW_COUNT: usize = 323;
+const BASE_VIEW_COUNT: usize = 314;
 
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../oxshelf"))
@@ -52,7 +52,7 @@ fn smoke_renders_bookstack_screens_at_both_mounts() -> Result<(), Box<dyn std::e
         ("books.show", "Team handbook", false),
         ("chapters.show", "Getting started", false),
         ("pages.show", "Welcome from the handbook.", true),
-        ("pages.edit", "page-editor@titleContainer", true),
+        ("pages.edit", "guest-page-name", true),
         ("settings.roles.index", "Shelf editors", false),
         ("settings.users.index", "Jane Van Placeholder", false),
         ("settings.recycle-bin.index", "Archived notes", false),
@@ -90,20 +90,15 @@ fn smoke_renders_bookstack_screens_at_both_mounts() -> Result<(), Box<dyn std::e
             };
             match engine.render(screen, shared.clone(), &req) {
                 Ok(html) => {
-                    let app_js = format!("{base}/dist/app.js?version=v26.09.3");
-                    let styles = format!("{base}/dist/styles.css?version=v26.09.3");
+                    let app_js = format!("{base}/dist/shell.js?version=v26.09.3");
+                    let styles = format!("{base}/dist/v2.css?version=v26.09.3");
                     for needle in [expected, &app_js, &styles, "<svg", "nonce=\"nonce-123\""] {
                         if !html.contains(needle) {
                             failures.push(format!("{mount} {screen}: missing {needle:?}"));
                         }
                     }
                     if screen == "pages.edit" {
-                        for hook in [
-                            "component=\"wysiwyg-editor\"",
-                            "window.editor_translations",
-                            "refs=\"wysiwyg-editor@input\"",
-                            "name=\"_method\" value=\"PUT\"",
-                        ] {
+                        for hook in ["id=\"guest-page-body\"", "name=\"_method\" value=\"PUT\""] {
                             if !html.contains(hook) {
                                 failures.push(format!("{mount} {screen}: missing editor hook {hook:?}"));
                             }
@@ -177,8 +172,8 @@ fn public_files_are_confined_and_typed() -> std::io::Result<()> {
     use std::fs;
     let public = root().join("public");
     for (name, mime) in [
-        ("dist/app.js", "text/javascript; charset=utf-8"),
-        ("dist/styles.css", "text/css; charset=utf-8"),
+        ("dist/shell.js", "text/javascript; charset=utf-8"),
+        ("dist/v2.css", "text/css; charset=utf-8"),
         ("icon.png", "image/png"),
         ("loading.gif", "image/gif"),
         ("icon.ico", "image/vnd.microsoft.icon"),
@@ -188,7 +183,7 @@ fn public_files_are_confined_and_typed() -> std::io::Result<()> {
         assert!(asset.file.metadata()?.len() > 0);
     }
     for file in [
-        "/dist/app.js",
+        "/dist/shell.js",
         "../secret.js",
         "dist/../icon.png",
         "dist//app.js",
@@ -379,9 +374,7 @@ fn page_edit_action_cannot_leave_the_mount() -> Result<(), oxshelf_views::ViewEr
                 &request,
             )?;
             assert!(
-                html.contains(&format!(
-                    r#"<form action="{mount}{expected}" autocomplete="off" data-page-id="5" method="POST""#
-                )),
+                html.contains(&format!(r#"<form action="{mount}{expected}" method="POST""#)),
                 "{app_url} {path}"
             );
         }
@@ -468,14 +461,15 @@ fn asset_version_is_present_by_default_and_when_explicitly_empty() -> Result<(),
             request.asset_version.clear();
         }
         let html = engine.render("errors.404", json!({}), &request)?;
-        assert!(html.contains(r#"href="/dist/styles.css?version=v26.09.3""#));
-        assert!(html.contains(r#"src="/dist/app.js?version=v26.09.3" type="module" nonce="nonce-123""#));
+        assert!(html.contains(r#"href="/dist/v2.css?version=v26.09.3""#));
+        assert!(html.contains(r#"src="/dist/shell.js?version=v26.09.3" defer nonce="nonce-123""#));
     }
     Ok(())
 }
 
 #[test]
-fn editors_offer_all_stock_choices_and_legacy_pages_render_tinymce() -> Result<(), oxshelf_views::ViewError> {
+fn settings_keep_editor_identifiers_and_guest_edit_remains_a_native_form()
+-> Result<(), oxshelf_views::ViewError> {
     use oxshelf_views::RenderRequestContext;
     use serde_json::json;
 
@@ -497,23 +491,15 @@ fn editors_offer_all_stock_choices_and_legacy_pages_render_tinymce() -> Result<(
     assert!(html.contains(r#"value="wysiwyg2024""#), "{html}");
 
     let model = json!({"id": 5, "url": "/books/guide/page/start", "editor": "wysiwyg", "name": "Welcome", "tags": [], "markdown": "Welcome"});
-    let legacy = engine.render("pages.edit", edit_data(model.clone(), None), &request)?;
-    let projected_legacy =
-        engine.render("pages.edit", edit_data(model.clone(), Some("wysiwyg")), &request)?;
-    for html in [&legacy, &projected_legacy] {
-        assert!(html.contains(r#"component="wysiwyg-editor-tinymce""#));
-        assert!(html.contains(r#"name="editor" value="wysiwyg""#));
-        assert!(html.contains("?editor=markdown-clean"));
-        assert!(html.contains("/kb/libs/tinymce/tinymce.min.js"));
+    for (mode, field) in [
+        ("wysiwyg", "html"),
+        ("wysiwyg2024", "html"),
+        ("markdown", "markdown"),
+    ] {
+        let html = engine.render("pages.edit", edit_data(model.clone(), Some(mode)), &request)?;
+        assert!(html.contains(&format!(r#"name="{field}""#)));
+        assert!(!html.contains("/libs/tinymce"));
     }
-    let markdown = engine.render("pages.edit", edit_data(model.clone(), Some("markdown")), &request)?;
-    assert!(markdown.contains(r#"component="markdown-editor""#));
-    assert!(markdown.contains("?editor=wysiwyg2024"));
-    assert!(markdown.contains(r#"?editor=wysiwyg""#));
-    assert!(!markdown.contains("/libs/tinymce"));
-    let lexical = engine.render("pages.edit", edit_data(model, Some("wysiwyg2024")), &request)?;
-    assert!(lexical.contains(r#"component="wysiwyg-editor""#));
-    assert!(!lexical.contains("/libs/tinymce"));
     Ok(())
 }
 
@@ -612,13 +598,6 @@ fn empty_and_archived_only_comments_use_the_empty_active_state() -> Result<(), o
         assert!(page.contains(r#"refs="page-comments@add-button-container""#));
         assert!(!page.contains(r#"refs="page-comments@addButtonContainer""#));
         assert_eq!(page.contains("Archived note"), has_archive);
-        let toolbox = engine.render(
-            "pages.parts.toolbox-comments",
-            json!({"comments": comments}),
-            &request,
-        )?;
-        assert!(toolbox.contains(r#"<p class="italic text-muted">No comments to display</p>"#));
-        assert_eq!(toolbox.contains("Archived note"), has_archive);
     }
     Ok(())
 }
@@ -687,24 +666,16 @@ fn oxblade_icons_blade_directive_and_component_render() -> Result<(), Box<dyn st
 }
 
 #[test]
-fn editor_help_uses_stock_shortcuts_and_mounted_license_links() -> Result<(), oxshelf_views::ViewError> {
+fn editor_help_links_to_the_mounted_licenses() -> Result<(), oxshelf_views::ViewError> {
     let engine = ViewEngine::new(root(), None)?;
     let request = oxshelf_views::RenderRequestContext {
         app_url: "/kb".into(),
         ..Default::default()
     };
-    for (view, project, license) in [
-        (
-            "help.tinymce",
-            "https://www.tiny.cloud/",
-            "/kb/libs/tinymce/license.txt",
-        ),
-        ("help.wysiwyg", "https://lexical.dev/", "/kb/licenses"),
-    ] {
+    for view in ["help.tinymce", "help.wysiwyg"] {
         let html = engine.render(view, serde_json::json!({}), &request)?;
-        assert!(html.contains(project), "{html}");
-        assert!(html.contains(license), "{html}");
-        assert!(html.contains("Shortcuts"), "{html}");
+        assert!(html.contains("Tiptap"));
+        assert!(html.contains("/kb/licenses"));
     }
     Ok(())
 }

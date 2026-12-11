@@ -31,6 +31,8 @@ struct Edit {
     doc: Option<Value>,
     markdown: Option<String>,
     #[serde(default)]
+    switch_to_markdown: bool,
+    #[serde(default)]
     confirm_conversion_loss: bool,
 }
 
@@ -38,6 +40,8 @@ struct Edit {
 #[serde(deny_unknown_fields)]
 struct Discard {
     expected_draft_generation: u64,
+    #[serde(default)]
+    unpublished: bool,
 }
 
 fn body<T: serde::de::DeserializeOwned>(req: &WebRequest<'_>) -> Result<T> {
@@ -73,6 +77,11 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
     } else {
         format!("{path}/edit")
     };
+    let markdown = if page.editor == "markdown" || !page.raw_markdown.is_empty() {
+        page.raw_markdown.clone()
+    } else {
+        oxshelf_core::doc::render_markdown(&page.doc)?
+    };
     Ok(json!({
         "page_id": id,
         "name": page.title,
@@ -84,7 +93,8 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
         "private_draft_stale": page.stale_draft.is_some(),
         "conversion_warnings": warnings(page),
         "lossless": page.lossless,
-        "raw_markdown": (page.editor == "markdown").then_some(&page.raw_markdown),
+        "raw_markdown": markdown,
+        "draft": link.page.draft,
         "published_markdown": (page.editor == "markdown").then_some(&page.published_markdown),
         "draft_mode": if page.block_source { "blocks" } else { "markdown" },
         "draft_has_conversion_loss": page.draft_has_conversion_loss,
@@ -312,6 +322,7 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
         let input = PageInput {
             name: edit.name.as_deref(),
             markdown: edit.markdown.as_deref(),
+            editor: edit.switch_to_markdown.then_some("markdown"),
             html: Some(""),
             expected_revision_count: Some(revision),
             ..Default::default()
@@ -355,7 +366,11 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             let submitted_md = edit.markdown.as_deref().unwrap_or_default();
             let discards_scene = current.markdown_has_scene_loss
                 && (current.draft_has_block_only_scene || submitted_md != current.published_markdown);
-            if !edit.confirm_conversion_loss && (current.draft_has_conversion_loss || discards_scene) {
+            let switches_lossy_source =
+                edit.switch_to_markdown && current.editor != "markdown" && !current.lossless;
+            if !edit.confirm_conversion_loss
+                && (current.draft_has_conversion_loss || discards_scene || switches_lossy_source)
+            {
                 let mut list: Vec<String> = warnings(&current).into_iter().map(str::to_owned).collect();
                 let scene_warning = "Publishing Markdown source will discard embedded drawing scene data.";
                 if discards_scene && !list.iter().any(|w| w == scene_warning) {
@@ -426,6 +441,15 @@ pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<
                 }
                 ("doc-draft", &Method::DELETE) => {
                     let input: Discard = body(req)?;
+                    if input.unpublished {
+                        let outcome = oxshelf_core::trash::TrashCan::new(repo)
+                            .discard_unpublished(actor, id, input.expected_draft_generation)
+                            .await;
+                        return match outcome {
+                            Ok(_) => Ok(Json(json!({"discarded": true})).into_response()),
+                            Err(error) => conflict(req, id, error).await,
+                        };
+                    }
                     match repo
                         .discard_page_doc_draft(actor, id, input.expected_draft_generation)
                         .await

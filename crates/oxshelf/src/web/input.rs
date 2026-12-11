@@ -61,7 +61,7 @@ impl UploadLimiter {
         })
     }
 
-    fn acquire(&self) -> Result<UploadPermit> {
+    pub(super) fn acquire(&self) -> Result<UploadPermit> {
         let slot = self
             .slots
             .clone()

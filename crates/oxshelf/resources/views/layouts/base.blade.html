@@ -1,13 +1,14 @@
 <!DOCTYPE html>
 <html lang="{{ php::echo(if isset(locale) { locale.html_lang } else { config(context('config'), 'app.default_locale') }) }}"
       dir="{{ php::echo(if isset(locale) { locale.html_direction } else { 'auto' }) }}"
-      class="{{ if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { 'dark-mode ' } else { '' } }}">
+      class="{{ if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { 'dark dark-mode ' } else { '' } }}">
 <head>
     <title>{{ if isset(page_title) { format('{} | ', php::strval(page_title)) } else { '' } }}{{ php::echo(setting(context('settings'), 'app-name')) }}</title>
 
     <!-- Meta -->
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width">
+    <meta name="ox-dark-toggle" content="{{ php::echo(url(context('app_url'), '/preferences/toggle-dark-mode')) }}">
     <meta name="token" content="{{ php::echo(csrf_token()) }}">
     <meta name="base-url" content="{{ php::echo(context('base_url')) }}">
     <meta name="theme-color" content="{{php::echo(if php::boolval(preference(context('preferences'), 'dark-mode-enabled')) { setting(context('settings'), 'app-color-dark') } else { setting(context('settings'), 'app-color') })}}"/>
@@ -18,7 +19,7 @@
     @stack('social-meta')
 
     <!-- Styles -->
-    <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/styles.css')) }}">
+    <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/v2.css')) }}">
 
     <!-- Icons -->
     <link rel="icon" type="image/png" sizes="256x256" href="{{ php::echo((|_oxblade_candidate| if php::boolval(_oxblade_candidate) { external_url(context('app_url'), _oxblade_candidate) } else { url(context('app_url'), '/icon.png') })(setting(context('settings'), 'app-icon'))) }}">
@@ -49,7 +50,7 @@
         component="shortcuts"
         option:shortcuts:key-map="{{ json(setting(context('preferences'), 'shortcut-key-map', {})) }}"
     @endif
-      class="@stack('body-class')">
+      class="ox-form-shell @stack('body-class')">
 
     @include('layouts.parts.base-body-start')
     @include('layouts.parts.skip-to-content')
@@ -64,7 +65,7 @@
     @include('layouts.parts.back-to-top')
 
     @if(php::boolval(csp_nonce ?? false))
-        <script src="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/app.js')) }}" type="module" nonce="{{ php::echo(csp_nonce) }}"></script>
+        <script src="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/shell.js')) }}" defer nonce="{{ php::echo(csp_nonce) }}"></script>
     @endif
     @stack('body-end')
 

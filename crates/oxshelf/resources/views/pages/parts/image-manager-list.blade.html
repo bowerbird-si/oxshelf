@@ -10,7 +10,7 @@
          option:event-emit-select:name="image"
          option:event-emit-select:data="{{ php::json_encode(image) }}"
          class="image anim fadeIn text-link"
-         style="animation-delay: {{ format('{}ms', if index < 26 { index * 10 } else { 260 }) }};">
+         >
         <img src="{{ php::echo(external_url(context('app_url'), php::offset_coalesce(image.thumbs ?? None, 'gallery') ?? '')) }}"
              alt="{{ php::echo(image.name) }}"
              role="none"

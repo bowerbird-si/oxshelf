@@ -108,7 +108,7 @@ oxshelf --healthcheck
 
 ## Embedded runtime assets and `OXSHELF_DATA_DIR`
 
-The compiled `oxshelf` binary embeds BookStack's read-only views (`resources/views/`), SVG icons (`resources/icons/`), 53 JSON translation catalogs (`lang/`), license texts, and unmodified JavaScript, CSS, and TinyMCE bundles (`public/dist/`, `public/libs/tinymce/`, and root images).
+The compiled `oxshelf` binary embeds read-only Blade views, SVG icons, 53 JSON translation catalogs, and license texts. It also embeds the Basecoat shell, the Tiptap and CodeMirror editor, the BookStack export stylesheet, and root images.
 
 At startup, `RuntimeAssets::resolve` checks `OXSHELF_DATA_DIR`:
 

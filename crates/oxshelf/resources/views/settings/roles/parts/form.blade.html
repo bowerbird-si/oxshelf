@@ -71,10 +71,10 @@
                 <div class="flex py-s px-m min-width-s">
                     <a href="#" refs="permissions-table@toggle-all" class="text-small text-link">{{ php::echo(trans('common.toggle_all')) }}</a>
                 </div>
-                <div refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.create')) }}</div>
-                <div refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.view')) }}</div>
-                <div refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.edit')) }}</div>
-                <div refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.delete')) }}</div>
+                <button type="button" refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.create')) }}</button>
+                <button type="button" refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.view')) }}</button>
+                <button type="button" refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.edit')) }}</button>
+                <button type="button" refs="permissions-table@toggle-column" class="flex py-s px-m min-width-xxs">{{ php::echo(trans('common.delete')) }}</button>
             </div>
             @include('settings.roles.parts.asset-permissions-row', { title: trans('entities.shelves'), permission_prefix: 'bookshelf' })
             @include('settings.roles.parts.asset-permissions-row', { title: trans('entities.books'), permission_prefix: 'book' })

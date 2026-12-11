@@ -784,6 +784,7 @@ impl Repository {
                     page_id,
                     input.expected_revision_count,
                     generation,
+                    input.editor,
                 )
                 .await?;
             refreshed = current_actor;
@@ -1459,6 +1460,7 @@ impl Repository {
                     page_id,
                     input.expected_revision_count,
                     generation,
+                    input.editor,
                 )
                 .await?;
             refreshed = current_actor;

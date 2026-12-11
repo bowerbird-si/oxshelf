@@ -10,13 +10,14 @@
     <meta charset="utf-8">
 
     <!-- Styles -->
-    <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/styles.css')) }}">
+    <link rel="stylesheet" href="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/v2.css')) }}">
 
     <!-- Custom Styles & Head Content -->
     @include('layouts.parts.custom-styles')
     @include('layouts.parts.custom-head')
 </head>
-<body>
+<body class="ox-form-shell">
     @yield('content')
+    <script defer nonce="{{ csp_nonce }}" src="{{ php::echo(versioned_asset(context('app_url'), context('asset_version'), 'dist/shell.js')) }}"></script>
 </body>
 </html>

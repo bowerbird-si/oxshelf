@@ -101,6 +101,24 @@ impl<'a> TrashCan<'a> {
             .await
     }
 
+    /// Discards an unpublished page only at the observed draft generation.
+    ///
+    /// ```no_run
+    /// # async fn example(trash: &oxshelf_core::trash::TrashCan<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let deletion = trash.discard_unpublished(actor, 7, 1).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discard_unpublished(
+        &self,
+        actor: &UserContext,
+        id: u64,
+        generation: u64,
+    ) -> DomainResult<u32> {
+        self.soft_destroy_checked(actor, EntityKey::new(id, EntityType::Page), Some(generation))
+            .await
+    }
+
     /// Sends the specified composite entity to the recycle bin.
     ///
     /// ```no_run
@@ -110,6 +128,15 @@ impl<'a> TrashCan<'a> {
     /// # }
     /// ```
     pub async fn soft_destroy(&self, actor: &UserContext, key: EntityKey) -> DomainResult<u32> {
+        self.soft_destroy_checked(actor, key, None).await
+    }
+
+    async fn soft_destroy_checked(
+        &self,
+        actor: &UserContext,
+        key: EntityKey,
+        generation: Option<u64>,
+    ) -> DomainResult<u32> {
         let repo = self.0;
         let mut tx = repo.begin_domain().await?;
         let root = repo.lock_entity(&mut tx, key).await?;
@@ -120,6 +147,10 @@ impl<'a> TrashCan<'a> {
         }
         access.require(&mut tx, &root, Permission::View).await?;
         access.require(&mut tx, &root, Permission::Delete).await?;
+        if let Some(generation) = generation {
+            repo.check_unpublished_doc_generation_on(&mut tx, actor, key.id, generation)
+                .await?;
+        }
         let tree = self.tree(&mut tx, key).await?;
         for row in tree
             .iter()

@@ -66,24 +66,24 @@ conformance/bookstack/rehearse-upgrade.sh mysql
 
 The deterministic Rust integration suite in `crates/oxshelf/tests/m7_upgrade_rehearsal_mysql.rs` replays this contract in package CI against the MySQL 8.4 service configured in [`kit.toml`](../kit.toml) (and `crates/oxshelf-core/tests/permission_scenarios.rs` verifies all 35 scenarios against `conformance/bookstack/permission-scenarios.expected.json`). Run `conformance/bookstack/rehearse-upgrade.sh mariadb` and `conformance/bookstack/rehearse-upgrade.sh mysql` manually for live two-engine PHP-to-Rust upgrade rehearsals across both MariaDB 10.6 and MySQL 8.0.
 
-## Verifying unmodified frontend and TinyMCE bundles
+## Verifying the BookStack export stylesheet and root images
 
-OxShelf ships BookStack's unmodified frontend JavaScript, CSS, root images, and 62-file TinyMCE bundle inside `crates/oxshelf/public/`. Verify every distributed file byte for byte against a local BookStack Git checkout (requires Git, Node.js 22+, and npm; the upstream checkout is never modified):
+OxShelf ships BookStack's unmodified export stylesheet and root images inside `crates/oxshelf/public/`. Verify every distributed file byte for byte against a local BookStack Git checkout (requires Git, Node.js 22+, and npm; the upstream checkout is never modified):
 
 ```sh
 scripts/verify-assets.sh /path/to/BookStack
 ```
 
-The script archives the pinned commit into a temporary directory, checks the exact file set and contents of all 62 files in `public/libs/tinymce/`, runs `npm ci && npm run production`, and runs `cmp` on `app.js`, `styles.css`, `export-styles.css`, `wysiwyg.js`, `markdown.js`, `code.js`, `legacy-modes.js`, and all 11 root image files.
+The script archives the pinned commit, runs `npm ci && npm run production` in the temporary checkout, and compares `export-styles.css` and the 11 root images byte for byte.
 
 ## Updating to a newer BookStack release tag
 
 Follow this sequence when advancing OxShelf from `v26.09.3` to a newer BookStack release tag:
 
-1. **Inspect upstream changes:** Diff BookStack between `bf680915b6dbaf93eee5234ec72dc33bc5abafbf` and the target tag commit, checking `database/migrations/`, `app/Permissions/`, `app/Config/`, `resources/views/`, `lang/`, `public/libs/tinymce/`, `resources/js/`, `resources/sass/`, and `routes/`.
+1. **Inspect upstream changes:** Diff BookStack between `bf680915b6dbaf93eee5234ec72dc33bc5abafbf` and the target tag commit, checking `database/migrations/`, `app/Permissions/`, `app/Config/`, `resources/views/`, `lang/`, `resources/sass/`, and `routes/`.
 2. **Update the upstream pins:** Update the tag and 40-character commit SHA in [`parity.toml`](../parity.toml) (`[upstream]` and `[environment.packages]`), `crates/oxshelf-core/src/schema.rs` (`BOOKSTACK_TAG`, `BOOKSTACK_COMMIT`), `conformance/bookstack/Dockerfile`, the `oracle_image` tag in `conformance/bookstack/check-permissions.sh` and `conformance/bookstack/rehearse-upgrade.sh`, `conformance/bookstack/regenerate-baseline.sh`, the standalone fallback constants in `conformance/bookstack/capture-baseline.php` and `conformance/bookstack/run-permission-scenarios.php`, and `scripts/verify-assets.sh`. (Rebuild any cached `oxshelf-bookstack-oracle:<tag>` Docker image when bumping the tag.)
 3. **Regenerate database baseline and permission fixtures:** Run `./scripts/kit parity regenerate` (or `./scripts/kit parity check` once committed) and inspect the diff in `crates/oxshelf-core/migrations/01-schema.sql`, `02-seed.sql`, `bookstack-ledger.txt`, and `conformance/bookstack/permission-scenarios.expected.json`.
-4. **Update assets, locales, and views:** Rebuild BookStack's production assets (`npm ci && npm run production`) into `crates/oxshelf/public/`, refresh `crates/oxshelf/lang/` JSON catalogs and `crates/oxshelf/resources/views/` `.blade.html` templates where upstream changed, and update `crates/oxshelf/NOTICE` and `crates/oxshelf/LICENSES/` if third-party frontend licenses changed.
+4. **Update assets, locales, and views:** Rebuild BookStack’s production assets and copy only `dist/export-styles.css` and the root images, refresh `crates/oxshelf/lang/` JSON catalogs and `crates/oxshelf/resources/views/` `.blade.html` templates where upstream changed, and update `crates/oxshelf/NOTICE` and `crates/oxshelf/LICENSES/` if third-party frontend licenses changed.
 5. **Verify assets byte for byte:** Run `scripts/verify-assets.sh /path/to/BookStack`.
 6. **Port behavior changes and update API docs:** Implement any new routes, settings, or permission changes in `oxshelf-core` and `oxshelf`, updating `crates/oxshelf/src/web/api/admin/docs-*.json` and `parity.toml` abilities if needed.
 7. **Run all differential and CI checks:**

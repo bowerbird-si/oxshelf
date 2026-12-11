@@ -7,7 +7,7 @@
     </button>
     <ul refs="chapter-contents@list"
         class="chapter-contents-list sub-menu inset-list @if(php::boolval(is_open)) open @endif" @if(php::boolval(is_open))
-        style="display: block;" @endif
+        data-expanded="true" @endif
         role="menu">
         @foreach(child_page in book_child.visible_pages)
             <li class="list-item-page {{ if php::boolval([child_page.type].contains_strict('page')) && php::boolval(child_page.draft) { 'draft' } else { '' } }}" role="presentation">

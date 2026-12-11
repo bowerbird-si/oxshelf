@@ -21,7 +21,7 @@ laravel-rust-socialite-providers-core = "0.1"
 axum = "0.8"
 dotenvy = "0.15"
 laravel-rust = { version = "0.2", default-features = false, features = ["opentelemetry"] }
-oxwire = "0.2.1"
+oxwire = "0.2.2"
 oxblade = { version = "0.5.1", default-features = false, features = ["check", "derive", "format", "structural"] }
 oxblade-basecoat = { version = "0.2", default-features = false }
 serde = { version = "1", features = ["derive"] }

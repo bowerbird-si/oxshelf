@@ -1,7 +1,10 @@
 <a href="{{ php::echo(entity_url(context('app_url'), entity)) }}" class="grid-card"
    data-entity-type="{{ php::echo(entity.type) }}" data-entity-id="{{ php::echo(entity.id) }}">
     <div class="bg-{{ php::echo(entity.type) }} featured-image-container-wrap">
-        <div class="featured-image-container" @if(php::boolval(isset(entity.cover_url))) style="background-image: url('{{ css_url(context('app_url'), entity.cover_url ?? '') }}')"@endif>
+        <div class="featured-image-container">
+            @if(php::boolval(entity.cover_url ?? ''))
+                <img class="ox-cover" alt="" loading="lazy" src="{{ php::echo(external_url(context('app_url'), entity.cover_url)) }}">
+            @endif
         </div>
         @icon(entity.type)
     </div>

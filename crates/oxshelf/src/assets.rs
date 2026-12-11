@@ -18,7 +18,7 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// ```
 /// let data = tempfile::tempdir()?;
 /// let assets = oxshelf::RuntimeAssets::resolve(data.path())?;
-/// assert!(assets.root().join("public/dist/app.js").is_file());
+/// assert!(assets.root().join("public/dist/v2.css").is_file());
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub struct RuntimeAssets {

@@ -2,7 +2,7 @@
     <span class="api-method text-mono" data-method="{{ endpoint.method }}">{{ endpoint.method }}</span>
     <h5 id="{{ endpoint.name }}" class="text-mono pb-xs">
         @if(endpoint.linkable)
-            <a style="color: inherit;" target="_blank" rel="noopener" href="{{ endpoint.url }}">{{ endpoint.url }}</a>
+            <a class="text-inherit" target="_blank" rel="noopener" href="{{ endpoint.url }}">{{ endpoint.url }}</a>
         @else
             <span>{{ endpoint.url }}</span>
         @endif

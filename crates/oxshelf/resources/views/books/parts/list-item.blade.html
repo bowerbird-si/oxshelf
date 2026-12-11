@@ -1,5 +1,8 @@
 <a href="{{ php::echo(entity_url(context('app_url'), book)) }}" class="book entity-list-item" data-entity-type="book" data-entity-id="{{php::echo(book.id)}}">
-    <div class="entity-list-item-image bg-book" style="background-image: url('{{ css_url(context('app_url'), book.cover_url ?? '/book_default_cover.png') }}')">
+    <div class="entity-list-item-image bg-book">
+        @if(php::boolval(book.cover_url ?? '/book_default_cover.png'))
+            <img class="ox-cover" alt="" loading="lazy" src="{{ php::echo(external_url(context('app_url'), book.cover_url ?? '/book_default_cover.png')) }}">
+        @endif
         @icon('book')
     </div>
     <div class="content">

@@ -17,7 +17,7 @@
 
     <div refs="dropzone@status-area dropzone@drop-target"></div>
 
-    <script id="image-manager-form-image-data" type="application/json">@json(image)</script>
+    <script id="image-manager-form-image-data" type="application/json" nonce="{{ csp_nonce }}">@json(image)</script>
 
     <form component="ajax-form"
           option:ajax-form:success-message="{{ php::echo(trans('components.image_update_success')) }}"

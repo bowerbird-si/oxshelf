@@ -1,0 +1,41 @@
+    @if(threads.len() == 0)
+        <p class="text-muted-foreground">No comments yet.</p>
+    @endif
+    @foreach(thread in threads)
+        <details class="ox-thread" wire:key="thread-{{ thread.id }}" @if(!thread.archived) open @endif>
+            <summary>@if(thread.archived) Archived thread @else Comment thread @endif</summary>
+            @foreach(comment in thread.nodes)
+                @if(comment.open)
+                <div class="comment-branch" option:page-comment:comment-local-id="{{ comment.local_id }}">
+                <article class="ox-comment" data-indent="{{ comment.indent }}" id="comment-{{ comment.local_id }}" wire:key="comment-{{ comment.id }}">
+                    <header class="ox-comment-head">
+                        <b>{{ comment.author }}</b>
+                        <a href="#comment-{{ comment.local_id }}">#{{ comment.local_id }}</a>
+                    </header>
+                    <div class="typeset ox-comment-body">{!! trusted_html(comment.html) !!}</div>
+                    <div class="ox-action-row">
+                        @if(can_create && !thread.archived)
+                            <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="reply({{ comment.id }})">Reply</button>
+                        @endif
+                        @if(comment.can_edit)
+                            <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="begin_edit({{ comment.id }})">Edit comment</button>
+                        @endif
+                        @if(comment.root && (comment.can_edit || comment.can_delete))
+                            @if(thread.archived)
+                                <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="archive({{ comment.id }}, false)">Unarchive thread</button>
+                            @else
+                                <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="archive({{ comment.id }}, true)">Archive thread</button>
+                            @endif
+                        @endif
+                        @if(comment.can_delete)
+                            <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="delete_comment({{ comment.id }})" wire:confirm="Delete this comment? Replies are kept.">Delete comment</button>
+                        @endif
+                    </div>
+                </article>
+                <div class="comment-branch-children flex">
+                @else
+                </div></div>
+                @endif
+            @endforeach
+        </details>
+    @endforeach

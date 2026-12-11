@@ -103,7 +103,7 @@ impl Wiki {
             .await?
             .entity;
         let cookie = config.session_cookie_name().to_owned();
-        let app = Arc::new(WebApp::new(config, repo.clone(), services, root)?);
+        let app = Arc::new(WebApp::new(config, repo.clone(), services, tmp.path())?);
         let server = tokio::spawn(axum::serve(listener, app.manual_queue_router()).into_future());
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1682,7 +1682,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(ur_md_save["draft_has_conversion_loss"], true);
     // Round 8 Finding 1: opening the legacy draft edit form must show the pending
     // update_draft Markdown body instead of reverting to the untouched page row.
-    let legacy_edit_res = wiki
+    let full_edit_res = wiki
         .client
         .get(format!(
             "{}/books/{}/draft/{}",
@@ -1691,12 +1691,11 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .header("cookie", format!("{}={SESSION}", wiki.cookie))
         .send()
         .await?;
-    assert_eq!(legacy_edit_res.status(), StatusCode::OK);
-    let legacy_edit_html = legacy_edit_res.text().await?;
-    assert!(
-        legacy_edit_html.contains("# Pending Markdown Conversion"),
-        "legacy edit form for unpublished page must load pending update_draft body"
-    );
+    assert_eq!(full_edit_res.status(), StatusCode::OK);
+    let full_edit_html = full_edit_res.text().await?;
+    assert!(full_edit_html.contains("data-auto-open"));
+    let pending = wiki.editor(Method::GET, &ur_doc, None, StatusCode::OK).await?;
+    assert_eq!(pending["raw_markdown"], "# Pending Markdown Conversion");
     let ur_discarded = wiki
         .editor(
             Method::DELETE,
@@ -2718,6 +2717,111 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
 }
 
 #[tokio::test]
+async fn reactive_page_actions_reject_cross_page_ids_and_revoked_ancestors() -> Result {
+    use oxshelf_core::collaboration::CommentRepo;
+    let wiki = Wiki::new(true).await?;
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "Restricted chapter",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            Some(chapter.entity.key.id),
+            &PageInput {
+                name: Some("Discuss"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let unrelated = wiki.page("Unrelated", "wysiwyg", "", None).await?;
+    let comments = CommentRepo::new(&wiki.repo);
+    let valid = comments
+        .create(
+            &wiki.admin,
+            page.entity.key.id,
+            "<p>Private discussion</p>",
+            None,
+            "",
+        )
+        .await?;
+    let wrong = comments
+        .create(
+            &wiki.admin,
+            unrelated.entity.key.id,
+            "<p>Unrelated discussion</p>",
+            None,
+            "",
+        )
+        .await?;
+    let path = wiki.path(&page);
+    let html = wiki
+        .request(Method::GET, &path, None, Some(SESSION), false)
+        .await?
+        .text()
+        .await?;
+    let snapshot = |page: &str| {
+        dom_query::Document::fragment(page)
+            .select("#comments")
+            .attr("wire:snapshot")
+            .map(|value| value.to_string())
+    };
+    let admin = snapshot(&html).ok_or("missing discussion snapshot")?;
+    let action = |snapshot: String, method, params, session: &str| {
+        wiki.client.post(format!("{}/wire/update", wiki.base))
+            .header("cookie", format!("{}={session}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .header("x-livewire", "1")
+            .json(&json!({
+                "_token":CSRF, "components":[{"snapshot":snapshot, "updates":{}, "calls":[{"method":method, "params":params}]}]
+            })).send()
+    };
+    let allowed = action(admin.clone(), "cancel", json!([]), SESSION).await?;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let response = action(admin, "delete_comment", json!([wrong.id]), SESSION).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        comments
+            .list(&wiki.admin, unrelated.entity.key.id)
+            .await?
+            .unwrap_or_default()
+            .len(),
+        1
+    );
+    let (reader, role) = wiki.account(false).await?;
+    const OTHER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    wiki.sign_in(reader, OTHER).await?;
+    let html = wiki
+        .request(Method::GET, &path, None, Some(OTHER), false)
+        .await?
+        .text()
+        .await?;
+    let reader = snapshot(&html).ok_or("missing reader discussion snapshot")?;
+    assert!(!html.contains("Delete comment"));
+    let response = action(reader.clone(), "delete_comment", json!([valid.id]), OTHER).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    wiki.hide(chapter.entity.key, role).await?;
+    let response = action(reader, "cancel", json!([]), OTHER).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let html = wiki
+        .request(Method::GET, &path, None, Some(OTHER), false)
+        .await?
+        .text()
+        .await?;
+    assert!(!html.contains("Private discussion"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn chromium_default_csp() -> Result {
     chromium(false).await
 }
@@ -2877,30 +2981,8 @@ async fn chromium(strict: bool) -> Result {
             ),
         )
         .await?;
-    let tinymce_live = wiki
-        .page("TinyMCE Scene Live", "wysiwyg", "<p>Init</p>", None)
-        .await?;
-    let tm_open = wiki
-        .repo
-        .load_page_doc_for_edit(&wiki.admin, tinymce_live.entity.key.id)
-        .await?;
-    wiki.repo
-        .publish_page_doc(
-            &wiki.admin,
-            tinymce_live.entity.key.id,
-            &PageDocPublishInput::new(
-                json!({
-                    "type": "doc",
-                    "content": [
-                        {"type": "paragraph", "content": [{"type": "text", "text": "TinyMCE Live"}]},
-                        {"type": "paragraph"},
-                        {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "Live Tiny", "scene": "tinymce-live-scene"}}
-                    ]
-                }),
-                tm_open.revision_count,
-                tm_open.draft_generation,
-            ),
-        )
+    let managed = wiki
+        .page("Managed Page", "wysiwyg", "<p>Manage this page</p>", None)
         .await?;
     let (reader, _) = wiki.account(false).await?;
     const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";
@@ -2925,8 +3007,9 @@ async fn chromium(strict: bool) -> Result {
         "diagram":wiki.path(&diagram), "diagram_id":diagram.entity.key.id,
         "long_page":wiki.path(&long_page), "long_page_id":long_page.entity.key.id, "long_page_bytes":expected_long_len,
         "empty_page":wiki.path(&empty_page), "empty_page_id":empty_page.entity.key.id,
-        "tinymce_live_edit":format!("{}/edit", wiki.path(&tinymce_live)),
-        "tinymce_live_id":tinymce_live.entity.key.id,
+        "managed":wiki.path(&managed), "managed_id":managed.entity.key.id,
+        "create":format!("/books/{}/create-page", wiki.book.slug),
+        "book":format!("/books/{}", wiki.book.slug),
         "authorization":wiki.token().await?,
         "strict":strict,
     });

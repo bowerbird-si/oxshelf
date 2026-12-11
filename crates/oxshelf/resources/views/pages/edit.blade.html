@@ -1,52 +1,21 @@
-@extends('layouts.base')
+@extends('layouts.simple')
 
-@push('body-class', 'flexbox ')
-
-@section('content')
-
-    <div id="main-content" class="flex-fill flex height-fill">
-        <form action="{{ php::echo(entity_url(context('app_url'), page)) }}" autocomplete="off" data-page-id="{{ php::echo(page.id) }}" method="POST" class="flex flex-fill">
+@section('body')
+    <main class="card">
+        <h1>{{ page_title ?? 'Edit page' }}</h1>
+        <form action="{{ php::echo(entity_url(context('app_url'), page)) }}" method="POST" class="ox-action-form">
             {!! csrf_field() !!}
-            @if(php::boolval(parent_page ?? 0))
-                <input type="hidden" name="parent_page" value="{{ parent_page }}">
+            {!! method_field('PUT') !!}
+            <label for="guest-page-name">Title</label>
+            <input id="guest-page-name" class="input" name="name" value="{{ page.name }}" required>
+            @if((editor ?? '') == 'markdown')
+                <label for="guest-page-body">Markdown</label>
+                <textarea id="guest-page-body" class="textarea" name="markdown" rows="18">{{ page.markdown ?? '' }}</textarea>
+            @else
+                <label for="guest-page-body">Page HTML</label>
+                <textarea id="guest-page-body" class="textarea" name="html" rows="18">{{ page.html ?? '' }}</textarea>
             @endif
-
-            @if(!php::boolval(is_draft)) {!! method_field('PUT') !!} @endif
-            @include('pages.parts.form', { model: page })
+            <button type="submit" class="btn">Save page</button>
         </form>
-    </div>
-
-    @if(is_new_page ?? false)
-        @push('body-end')
-            <script nonce="{{ php::echo(csp_nonce) }}">
-                (() => {
-                    const form = document.querySelector('#main-content > form');
-                    let saveDraft = false;
-                    let switchEditor = null;
-
-                    // The WYSIWYG editor serializes HTML and resubmits without the original button.
-                    form.addEventListener('submit', event => {
-                        if (event.submitter) {
-                            saveDraft = event.submitter.name === 'save_draft';
-                            switchEditor = event.submitter.name === 'switch_editor' ? event.submitter.value : null;
-                        }
-                    });
-                    form.addEventListener('formdata', event => {
-                        if (saveDraft) {
-                            event.formData.set('save_draft', '1');
-                            saveDraft = false;
-                        }
-                        if (switchEditor) {
-                            event.formData.set('switch_editor', switchEditor);
-                            switchEditor = null;
-                        }
-                    });
-                })();
-            </script>
-        @endpush
-    @endif
-
-    @include('pages.parts.image-manager', { uploaded_to: page.id })
-    @include('pages.parts.code-editor')
-    @include('entities.selector-popup')
+    </main>
 @stop

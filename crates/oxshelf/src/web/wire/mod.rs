@@ -3,7 +3,9 @@
 pub(super) mod audit;
 pub(super) mod cmd_palette;
 pub(super) mod library;
+mod media_manager;
 pub(super) mod nav_tree;
+mod page_comments;
 pub(super) mod page_menu;
 pub(super) mod page_status;
 pub(super) mod v2;
@@ -31,6 +33,8 @@ use std::sync::{Arc, atomic::Ordering};
 use tower::ServiceExt as _;
 
 pub(super) const PREFIX: &str = "/wire";
+pub(super) const UPLOAD: &str = "/wire/upload";
+pub(super) const PREVIEW: &str = "/wire/preview/";
 pub(super) const UPDATE: &str = "/wire/update";
 pub(super) const SCRIPT: &str = "/wire/livewire.csp.min.js";
 pub(super) const BASECOAT_PREFIX: &str = "/vendor/basecoat";
@@ -96,6 +100,13 @@ pub(super) fn framework_error(error: Failure) -> laravel::Error {
     })
 }
 
+fn domain_error(error: oxshelf_core::DomainError) -> laravel::Error {
+    match error.into() {
+        Failure::Invalid(message) => laravel::abort_with(422, message),
+        other => framework_error(other),
+    }
+}
+
 pub(super) fn is_asset_path(path: &str) -> bool {
     if path == SCRIPT {
         return true;
@@ -128,7 +139,8 @@ fn safe_module_name(file: &str, suffix: &str) -> bool {
 
 pub(super) fn allowed(path: &[&str]) -> Option<&'static str> {
     match path {
-        ["wire", "update"] => Some("POST"),
+        ["wire", "update" | "upload"] => Some("POST"),
+        ["wire", "preview", _] => Some("GET"),
         ["_v2", "shell"] | ["_v2", "shell", "other"] => Some("GET, HEAD"),
         _ => None,
     }
@@ -142,6 +154,23 @@ pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'stat
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
         ["wire", "update"] => update(req).await,
+        ["wire", "upload"] => {
+            req.member()?;
+            let body = req.wire_body.take().ok_or(Failure::Internal)?;
+            forward(req, Method::POST, UPLOAD, None, None, Body::from(body)).await
+        }
+        ["wire", "preview", filename] => {
+            req.member()?;
+            forward(
+                req,
+                Method::GET,
+                &format!("{PREVIEW}{filename}"),
+                None,
+                None,
+                Body::empty(),
+            )
+            .await
+        }
         ["_v2", "shell"] => mount_slice(req, SLICE_A).await,
         ["_v2", "shell", "other"] => mount_slice(req, SLICE_B).await,
         _ => Err(super::missing()),
@@ -217,8 +246,31 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
         app.location("/books/{book}"),
         app.location("/books/{book}/chapter/{chapter}"),
         app.location("/books/{book}/page/{page}"),
+        app.location("/books/{book}/page/{page}/edit"),
+        app.location("/books/{book}/draft/{id}"),
+        app.location("/books/{book}/create-page"),
+        app.location("/books/{book}/chapter/{chapter}/create-page"),
         app.location("/pages/recently-updated"),
     ];
+    let disk = app.root.join("storage/framework/oxwire-tmp");
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.create(&disk)?;
+    if !disk.symlink_metadata()?.is_dir() {
+        return Err(laravel::abort(500));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let limit_kib = usize::try_from(app.config.file_upload_limit_bytes().div_ceil(1024))
+        .map_err(|_| laravel::abort(500))?;
     let app = Application::configure()
         .replace_env(Env::from_iter([
             ("APP_ENV", "production"),
@@ -249,6 +301,9 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
             config.app.url = url.to_string();
             config.app.key = Some(key);
             config.set(BasecoatConfig::default().asset_base_url(basecoat_base));
+            config
+                .filesystems
+                .add_disk("oxwire-tmp", laravel::config::filesystems::LocalDisk::new(disk));
             let wire = config.section_mut::<OxwireConfig>();
             wire.path = prefix;
             wire.update_uri = Some(update);
@@ -257,6 +312,14 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
             wire.inject_morph_markers = true;
             wire.payload.max_body_bytes = Some(MAX_BODY);
             wire.bind = BindMode::Session;
+            wire.temporary_file_upload.disk = Some("oxwire-tmp".into());
+            wire.temporary_file_upload.session_binding = oxwire::UploadSessionBinding::SessionBinding;
+            wire.temporary_file_upload.rules = vec![
+                oxwire::UploadRule::File,
+                oxwire::UploadRule::MaxKilobytes(limit_kib),
+            ];
+            wire.temporary_file_upload.preview_mimes =
+                ["png", "jpg", "gif", "webp", "bmp"].map(str::to_owned).into();
             wire.component_locations.clear();
             wire.component_namespaces.clear();
         })
@@ -366,11 +429,15 @@ pub(super) async fn forward(
     v2_shell: Option<v2::V2ShellData>,
     body: Body,
 ) -> Result<Response> {
-    let is_mount = method == Method::GET;
+    let is_mount = method == Method::GET && !path.starts_with(PREVIEW);
     if is_mount {
         req.rendered.store(true, Ordering::Relaxed);
     }
-    let query = if is_mount { req.raw_query.as_str() } else { "" };
+    let query = if is_mount || path == UPLOAD || path.starts_with(PREVIEW) {
+        req.raw_query.as_str()
+    } else {
+        ""
+    };
     let mut request = inner_request(req.app, method, path, query, body)?;
     for name in [
         "accept",

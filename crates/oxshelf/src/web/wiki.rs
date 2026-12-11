@@ -1432,7 +1432,7 @@ fn requested_page_parent(req: &WebRequest<'_>) -> Result<Option<u64>> {
 }
 
 async fn create_page(
-    req: &WebRequest<'_>,
+    req: &mut WebRequest<'_>,
     book: &Entity,
     chapter: Option<&Entity>,
     guest: bool,
@@ -1468,7 +1468,11 @@ async fn create_page(
                         .await?
                 };
                 let mut target = url(&page.entity, &book.slug, true);
-                if let Some(editor) = switch {
+                let bootstrap = req
+                    .form
+                    .get("_v2_editor")
+                    .filter(|value| Editor::parse(value).is_some() && actor.has(Permission::EditorChange));
+                if let Some(editor) = switch.or(bootstrap) {
                     target.push_str("?editor=");
                     target.push_str(editor);
                 }
@@ -1527,17 +1531,40 @@ async fn create_page(
     let (html, markdown) = editor.content(html, markdown, requested)?;
     let editor = editor.as_str();
     let path = format!("{}/create-page", url(parent, &book.slug, false));
-    let name = "New Page";
-    req.render(
-        "pages.edit",
-        json!({
-            "page":{"id":0,"type":"page","name":name,"html":html,"markdown":markdown,
-                    "parent":parent_view,"book":book_view,"url":path,"tags":[],"attachments":[],
-                "draft":true,"template":false},
-            "editor":editor,"parent_page":page_parent,"is_draft":true,"is_new_page":true,"is_draft_revision":false,
-            "drafts_enabled":false,"image_types":[],"page_title":name,"changelog":""
-        }),
-    )
+    let mut shell = editor_shell(book, chapter_id);
+    shell.page_title = "New Page".into();
+    shell.screen = super::wire::v2::V2Screen::CreatePage(json!({
+        "action": req.app.location(&path),
+        // The read-only page may be reached through a cross-site link.
+        // Only a same-origin or address-bar navigation starts a draft automatically.
+        "auto_start": req.headers.get("sec-fetch-site").and_then(|value| value.to_str().ok())
+            .is_some_and(|site| matches!(site, "same-origin" | "none")),
+        "parent_page": page_parent.unwrap_or_default(),
+        "editor": editor,
+        "html": html,
+        "markdown": markdown,
+        "cancel_url": req.app.location(&url(parent, &book.slug, false)),
+    }));
+    super::wire::v2::render_v2(req, &path, shell).await
+}
+
+fn editor_shell(book: &Entity, chapter: Option<u64>) -> super::wire::v2::V2ShellData {
+    super::wire::v2::V2ShellData {
+        page_title: String::new(),
+        active_nav: "",
+        active_shelf_id: None,
+        active_book_id: Some(book.key.id),
+        active_chapter_id: chapter,
+        active_page_id: None,
+        breadcrumbs: Vec::new(),
+        new_url: None,
+        new_label: String::new(),
+        edit_url: None,
+        page_headings: Vec::new(),
+        export_pdf_url: None,
+        page_id: None,
+        screen: super::wire::v2::V2Screen::Editor(Value::Null),
+    }
 }
 
 fn editor<'a>(req: &'a WebRequest<'_>, stored: &str, fallback: Option<&'a str>) -> (Editor, Option<&'a str>) {
@@ -1601,7 +1628,7 @@ async fn active_editor_warning(req: &WebRequest<'_>, page: &Page) -> Result<Opti
     )))
 }
 
-async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> {
+async fn render_guest_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> {
     if !page.draft {
         require(req, &page.entity, Permission::Update).await?;
     }
@@ -1657,6 +1684,70 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
     )
 }
 
+async fn render_edit(req: &mut WebRequest<'_>, page: &Page, book: &Entity) -> Result<Response> {
+    let actor = req.actor()?;
+    if actor.is_guest() {
+        return render_guest_edit(req, page).await;
+    }
+    let id = page.entity.key.id;
+    let state = req.app.repo.load_page_doc_for_edit(actor, id).await?;
+    let (_, requested) = editor(req, &page.editor, None);
+    let initial_mode = requested
+        .and_then(|editor| match editor {
+            "markdown" | "markdown-clean" | "markdown-stable" => Some("markdown"),
+            "wysiwyg" | "wysiwyg2024" => Some("blocks"),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let chapter = page.entity.chapter_id.filter(|id| *id != 0);
+    let base = url(&page.entity, &book.slug, page.draft);
+    let path = if page.draft {
+        base.clone()
+    } else {
+        format!("{base}/edit")
+    };
+    let cancel = if page.draft {
+        let parent = req
+            .app
+            .repo
+            .page_extension(id)
+            .await?
+            .and_then(|row| row.parent_page_id);
+        if let Some(parent) = parent {
+            let parent = req
+                .app
+                .repo
+                .visible_graph_entity(actor, EntityKey::new(parent, PageKind))
+                .await?
+                .ok_or_else(missing)?;
+            url(&parent, &book.slug, false)
+        } else {
+            parent_location(req, page).await?
+        }
+    } else {
+        base
+    };
+    let requested = requested.map(str::to_owned);
+    let mut shell = editor_shell(book, chapter);
+    shell.breadcrumbs.push(json!({
+        "label": book.name, "url": req.app.location(&book_url(&book.slug)),
+        "crumb_kind": "book", "current": false, "navigable": true,
+    }));
+    shell.page_title = format!(
+        "Editing {} {}",
+        if page.draft { "Draft" } else { "Page" },
+        state.title
+    );
+    shell.page_id = Some(id);
+    shell.active_page_id = (!page.draft).then_some(id);
+    shell.screen = super::wire::v2::V2Screen::Editor(json!({
+        "id": id, "name": state.title, "draft": page.draft, "mode": initial_mode,
+        "cancel_url": req.app.location(&cancel),
+    }));
+    req.session.page_editor = requested.map(|value| (id, value));
+    super::wire::v2::render_v2(req, &path, shell).await
+}
+
 async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]) -> Result<Response> {
     let repo = &req.app.repo;
     let actor = req.member()?;
@@ -1675,7 +1766,7 @@ async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]
                 book.clone()
             };
             require(req, &parent, Permission::PageCreate).await?;
-            render_edit(req, &page).await
+            render_edit(req, &page, book).await
         }
         [] if req.method == Method::POST => {
             let page = repo
@@ -1885,7 +1976,7 @@ async fn published(
             Ok(req.redirect(&location))
         }
         ["parent"] => Err(method_not_allowed()),
-        ["edit"] if get(req) => render_edit(req, &page).await,
+        ["edit"] if get(req) => render_edit(req, &page, book).await,
         [] if req.method == Method::PUT => {
             let page = repo.update_page(req.actor()?, row.key.id, &input(req)?).await?;
             req.flash("success", "Page updated.");
@@ -2972,41 +3063,17 @@ async fn render_v2_page(
     }
     let (html, headings, toc_id_prefix) = v2_prose_with_drawer_prefix(req, page, &data).await?;
 
-    let attachments: Vec<Value> = AttachmentService::new(repo, &req.app.media_storage)
-        .list(actor, page.entity.key.id)
-        .await?
-        .into_iter()
-        .filter_map(|att| {
-            let link = if att.external {
-                att.external_url()
-            } else {
-                Some(req.app.location(&format!("/attachments/{}", att.id)))
-            }?;
-            Some(json!({
-                "id": att.id,
-                "name": att.name,
-                "url": link,
-            }))
-        })
-        .collect();
-
     let comments_enabled = comment_tree["enabled"].as_bool().unwrap_or(false);
-    let count_comments = |key: &str| -> usize {
-        comment_tree[key]
-            .as_array()
-            .map(|branches| {
-                branches
-                    .iter()
-                    .filter_map(Value::as_array)
-                    .map(|nodes| nodes.iter().filter(|n| n.get("comment").is_some()).count())
-                    .sum()
-            })
-            .unwrap_or(0)
+    // Keep discussions and attachments off a directly shared page under a hidden chapter.
+    let can_read_media = match AttachmentService::new(repo, &req.app.media_storage)
+        .for_page_manager()
+        .can_edit_page(actor, page.entity.key.id)
+        .await
+    {
+        Ok(_) => true,
+        Err(oxshelf_core::DomainError::NotFound) => false,
+        Err(error) => return Err(error.into()),
     };
-    let active_comment_count = count_comments("active");
-    let archived_comment_count = count_comments("archived");
-    let active_comment_branches = comment_tree["active"].clone();
-    let archived_comment_branches = comment_tree["archived"].clone();
 
     let page_base_path = url(&page.entity, &book.slug, false);
     let reference_count = backlinks.len();
@@ -3049,12 +3116,9 @@ async fn render_v2_page(
             "backlinks": backlinks,
             "reference_count": reference_count,
             "references_url": references_url,
-            "attachments": attachments,
+            "can_read_media": can_read_media,
+            "can_manage_media": can_read_media && can_edit && !actor.is_guest(),
             "comments_enabled": comments_enabled,
-            "active_comment_count": active_comment_count,
-            "archived_comment_count": archived_comment_count,
-            "active_comment_branches": active_comment_branches,
-            "archived_comment_branches": archived_comment_branches,
         })),
     };
     super::wire::v2::render_v2(req, path, shell).await

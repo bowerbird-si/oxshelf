@@ -9,7 +9,7 @@
         --color-page: {{ php::echo(setting(context('settings'), 'page-color')) }};
         --color-page-draft: {{ php::echo(setting(context('settings'), 'page-draft-color')) }};
     }
-    :root.dark-mode {
+    :root.dark {
         --color-primary: {{ php::echo(setting(context('settings'), 'app-color-dark')) }};
         --color-primary-light: {{ php::echo(setting(context('settings'), 'app-color-light-dark')) }};
         --color-link: {{ php::echo(setting(context('settings'), 'link-color-dark')) }};

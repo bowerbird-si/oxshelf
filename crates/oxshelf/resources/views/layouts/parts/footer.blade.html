@@ -1,5 +1,5 @@
 @if(setting(context('settings'), 'app-footer-links', []).len() > 0)
-<footer class="print-hidden">
+<footer class="ox-shell-footer print-hidden">
     @foreach(link in setting(context('settings'), 'app-footer-links', []))
         <a href="{{ php::echo(external_url(context('app_url'), php::offset_get(link, 'url'))) }}" target="_blank" rel="noopener">{{ if link.label.starts_with('trans::') { trans(php::str_replace('trans::', '', link.label)) } else { link.label } }}</a>
     @endforeach

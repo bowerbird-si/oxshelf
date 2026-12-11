@@ -116,12 +116,30 @@ pub enum AttachmentDownload {
 pub struct AttachmentService<'a> {
     repo: &'a Repository,
     disks: &'a MediaStorage,
+    strict_hierarchy: bool,
 }
 
 impl<'a> AttachmentService<'a> {
     /// Constructs the attachment service.
     pub fn new(repo: &'a Repository, disks: &'a MediaStorage) -> Self {
-        Self { repo, disks }
+        Self {
+            repo,
+            disks,
+            strict_hierarchy: false,
+        }
+    }
+
+    /// Requires chapter visibility in addition to page, book and parent-page visibility.
+    ///
+    /// ```
+    /// # fn example(service: oxshelf_core::attachments::AttachmentService<'_>) {
+    /// let manager = service.for_page_manager();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn for_page_manager(mut self) -> Self {
+        self.strict_hierarchy = true;
+        self
     }
 
     async fn row(&self, db: &mut DbConn, id: u32, lock: bool) -> DomainResult<Attachment> {
@@ -137,7 +155,10 @@ impl<'a> AttachmentService<'a> {
     }
 
     async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
-        let page = self.repo.visible_media_page(actor, id).await?;
+        let page = self
+            .repo
+            .visible_media_page(actor, id, self.strict_hierarchy)
+            .await?;
         if update
             && !PermissionApplicator::new(self.repo, actor)
                 .check_ownable_user_access(&page, Permission::Update)
@@ -617,7 +638,10 @@ impl<'a> AttachmentService<'a> {
     }
 
     async fn page_on(&self, db: &mut DbConn, actor: &UserContext, id: u64, update: bool) -> DomainResult<()> {
-        let page = self.repo.visible_media_page_on(db, actor, id).await?;
+        let page = self
+            .repo
+            .visible_media_page_scoped_on(db, actor, id, self.strict_hierarchy)
+            .await?;
         let access = PermissionApplicator::new(self.repo, actor);
         if update {
             access.require(db, &page, Permission::Update).await?;

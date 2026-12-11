@@ -4,7 +4,7 @@ use std::{fs::File, io, path::Path};
 ///
 /// ```no_run
 /// # fn example() -> std::io::Result<()> {
-/// let asset = oxshelf_views::resolve_public_asset("public", "dist/app.js")?;
+/// let asset = oxshelf_views::resolve_public_asset("public", "dist/shell.js")?;
 /// assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
 /// # Ok(())
 /// # }
@@ -163,9 +163,6 @@ pub fn resolve_public_asset(public_root: impl AsRef<Path>, rel_path: &str) -> io
         Some("gif") => "image/gif",
         Some("svg") => "image/svg+xml",
         Some("woff2") => "font/woff2",
-        Some("woff") if rel_path.starts_with("libs/tinymce/") => "font/woff",
-        Some("json") if rel_path.starts_with("libs/tinymce/") => "application/json",
-        Some("txt" | "md" | "ts") if rel_path.starts_with("libs/tinymce/") => "text/plain; charset=utf-8",
         Some("map") => "application/json",
         _ => return Err(invalid_path()),
     };
@@ -266,15 +263,15 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
-    fn tinymce_rejects_directory_and_leaf_symlinks() -> io::Result<()> {
+    fn public_assets_reject_directory_and_leaf_symlinks() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let outside = tempfile::tempdir()?;
         fs::write(outside.path().join("script.js"), "not public")?;
-        let tinymce = root.path().join("libs/tinymce");
-        fs::create_dir_all(&tinymce)?;
-        symlink(outside.path(), tinymce.join("plugins"))?;
-        symlink(outside.path().join("script.js"), tinymce.join("tinymce.min.js"))?;
-        for path in ["libs/tinymce/plugins/script.js", "libs/tinymce/tinymce.min.js"] {
+        let dist = root.path().join("dist");
+        fs::create_dir_all(&dist)?;
+        symlink(outside.path(), dist.join("plugins"))?;
+        symlink(outside.path().join("script.js"), dist.join("shell.js"))?;
+        for path in ["dist/plugins/script.js", "dist/shell.js"] {
             assert!(resolve_public_asset(root.path(), path).is_err());
         }
         Ok(())

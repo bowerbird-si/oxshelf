@@ -85,12 +85,12 @@ core = true
 
 [[ability]]
 id = "editors.wysiwyg_markdown_tinymce_drawio"
-upstream = "Lexical WYSIWYG, legacy TinyMCE static bundle, CodeMirror 6 Markdown, draw.io, and HTML/Markdown switching"
+upstream = "Legacy editor identifiers, HTML/Markdown conversion, drawing compatibility, and private edit drafts"
 status = "covered"
 tests = [
     "crates/oxshelf-core/tests/m2d_editors_integration_mysql.rs::markdown_extensions_and_purification",
     "crates/oxshelf-core/tests/m2d_editors_integration_mysql.rs::editor_switch_modes_and_drawio_config_fail_closed",
-    "crates/oxshelf/tests/m2_base_http.rs::mounted_tinymce_assets_match_the_vendored_bundle",
+    "crates/oxshelf/tests/m2_base_http.rs::mounted_v2_assets_match_the_vendored_bundle",
     "crates/oxshelf/tests/m2d_http.rs::editors_help_and_own_draft_ajax_contract",
 ]
 core = true

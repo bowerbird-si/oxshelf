@@ -26,9 +26,9 @@
                 </div>
                 <div>
                     <select name="setting-app-editor" id="setting-app-editor">
-                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg')) selected @endif value="wysiwyg">WYSIWYG</option>
+                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg')) selected @endif value="wysiwyg">Blocks</option>
                         <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('markdown')) selected @endif value="markdown">Markdown</option>
-                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg2024')) selected @endif value="wysiwyg2024">New WYSIWYG (beta testing)</option>
+                        <option @if([supported_editor(setting(context('settings'), 'app-editor'))].contains_strict('wysiwyg2024')) selected @endif value="wysiwyg2024">Blocks (legacy wysiwyg2024 identifier)</option>
                     </select>
                 </div>
             </div>
@@ -114,7 +114,7 @@
                         <option @if([setting(context('settings'), 'app-homepage-type')].contains_strict('page')) selected @endif value="page">{{ php::echo(trans('entities.pages_specific')) }}</option>
                     </select>
 
-                    <div refs="setting-homepage-control@page-picker-container" style="display: none;" class="mt-m">
+                    <div refs="setting-homepage-control@page-picker-container" @if(!['page'].contains_strict(setting(context('settings'), 'app-homepage-type'))) hidden @endif class="mt-m">
                         @include('form.page-picker', { name: 'setting-app-homepage', placeholder: trans('settings.app_homepage_select'), value: setting(context('settings'), 'app-homepage'), selector_endpoint: '/search/entity-selector' })
                     </div>
                 </div>

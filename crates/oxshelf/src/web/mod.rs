@@ -996,7 +996,9 @@ fn headers(response: &mut Response, nonce: &str, dynamic: bool, config: &OxShelf
         if allows_external_frames {
             h.remove("x-frame-options");
         }
-        if let Ok(value) = HeaderValue::from_str(&policy) {
+        if !h.contains_key(header::CONTENT_SECURITY_POLICY)
+            && let Ok(value) = HeaderValue::from_str(&policy)
+        {
             h.insert(header::CONTENT_SECURITY_POLICY, value);
         }
     }
@@ -1070,7 +1072,6 @@ fn static_meta(app: &WebApp, path: &str, raw_query: &[u8]) -> Option<Response> {
             None => StatusCode::NOT_FOUND.into_response(),
         },
         _ if path.starts_with("/dist/")
-            || path.starts_with("/libs/tinymce/")
             || matches!(
                 path,
                 "/book_default_cover.png"
@@ -1235,13 +1236,15 @@ async fn dynamic(
     raw_query: String,
 ) -> Response {
     let is_wire = path.trim_end_matches('/') == wire::UPDATE;
-    let ajax = is_wire || path.starts_with("/ajax/");
+    let is_wire_upload = path.trim_end_matches('/') == wire::UPLOAD;
+    let ajax = is_wire || is_wire_upload || path.starts_with(wire::PREVIEW) || path.starts_with("/ajax/");
     let changing = matches!(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     let mut wire_body = None;
     let mut editor_body = None;
+    let mut raw_upload = None;
     let segments: Vec<_> = path.trim_matches('/').split('/').collect();
     let editor_methods = block_editor::allowed(&segments);
     let parsed = if is_wire && parts.method == Method::POST {
@@ -1257,6 +1260,9 @@ async fn dynamic(
             Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         }
+        ParsedBody::default()
+    } else if is_wire_upload && parts.method == Method::POST {
+        raw_upload = Some(body);
         ParsedBody::default()
     } else if changing && editor_methods.is_some() {
         if !parts
@@ -1439,6 +1445,25 @@ async fn dynamic(
         method,
     };
     let result = match req.load_context().await {
+        Ok(()) if raw_upload.is_some() => {
+            async {
+                req.member()?;
+                req._upload_permit = Some(app.upload_limiter.acquire()?);
+                let max = app.config.file_upload_limit_bytes().saturating_add(1024 * 1024);
+                let max = usize::try_from(max).map_err(|_| Failure::Internal)?;
+                req.wire_body = Some(
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        axum::body::to_bytes(raw_upload.take().ok_or(Failure::Internal)?, max),
+                    )
+                    .await
+                    .map_err(|_| Failure::Status(StatusCode::REQUEST_TIMEOUT))?
+                    .map_err(|_| Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))?,
+                );
+                dispatch(&mut req, path, ajax).await
+            }
+            .await
+        }
         Ok(()) => dispatch(&mut req, path, ajax).await,
         Err(error) => Err(error),
     };
@@ -1661,6 +1686,6 @@ mod tests {
         }
         assert_eq!(relative("/kb", "/kb"), Some("/"));
         assert_eq!(relative("/kb", "/kbc"), None);
-        assert!(decode_path("/dist/%2fapp.js").is_none());
+        assert!(decode_path("/dist/%2fshell.js").is_none());
     }
 }

@@ -96,3 +96,172 @@
 [wire\:dirty]:not(textarea):not(input):not(select) {display: none;}
 [x-cloak="x-cloak"],[x-cloak=""] {display: none !important;}
 [wire\:cloak="wire:cloak"],[wire\:cloak=""] {display: none !important;}dialog#livewire-error::backdrop {background-color: rgba(0, 0, 0, .6);}
+
+/* Page discussion and media controls share Basecoat form primitives. */
+.ox-action-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.ox-action-form { display: grid; gap: .5rem; align-items: start; }
+.ox-action-form > .btn { justify-self: start; }
+.ox-action-form > label { font-weight: 550; }
+.ox-action-form > [role=alert] { color: var(--destructive); font-size: .875rem; }
+.ox-thread { margin-block: .75rem; }
+.ox-thread > summary { cursor: pointer; color: var(--muted-foreground); }
+.ox-thread .ox-comment { margin-block: .5rem; overflow-wrap: anywhere; }
+.ox-comment[data-indent="1"] { margin-inline-start: .75rem; }
+.ox-comment[data-indent="2"] { margin-inline-start: 1.5rem; }
+.ox-comment[data-indent="3"] { margin-inline-start: 2.25rem; }
+.ox-comment[data-indent="4"] { margin-inline-start: 3rem; }
+.ox-media-dialog {
+  position: fixed; inset: 0; margin: auto; width: min(52rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem); overflow: auto; padding: 1.25rem;
+  color: var(--foreground); background: var(--background); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: 0 16px 48px #0004;
+}
+.ox-media-dialog::backdrop { background: #0007; }
+.ox-media-dialog > .ox-action-row { margin-block: .75rem; }
+.ox-media-dialog [aria-pressed=false] { background: var(--muted); color: var(--muted-foreground); }
+.ox-media-dialog form { max-width: 100%; }
+.ox-media-dialog .input[type=search] { width: min(100%, 15rem); }
+.ox-media-preview { max-height: 7rem; max-width: 100%; object-fit: contain; }
+.ox-media-items { display: grid; gap: .5rem; }
+.ox-media-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.ox-media-items li { display: grid; gap: .5rem; border: 1px solid var(--border); padding: .5rem; border-radius: var(--radius); overflow-wrap: anywhere; }
+.ox-article:not([data-ox-editing]) .ox-media-insert { display: none; }
+
+/* Server-rendered forms keep their routes and field names, with Basecoat
+   tokens and controls shared by settings, account, auth, and CRUD. */
+.ox-form-shell {
+  min-height: 100dvh; display: flex; flex-direction: column;
+  background: var(--background); color: var(--foreground); font-family: var(--font-sans);
+  font-size: .9375rem;
+}
+.ox-form-shell [hidden] { display: none !important; }
+.ox-form-shell #content { flex: 1; min-width: 0; }
+.ox-form-shell #main-content { width: 100%; min-width: 0; }
+.ox-form-shell :is(.container, .container-small, .container-medium, .container-large) {
+  width: min(100% - 2rem, 76rem); margin-inline: auto; padding-block: 1rem;
+}
+.ox-form-shell .container-small { max-width: 37rem; }
+.ox-form-shell .container-medium { max-width: 55rem; }
+.ox-form-shell h1 { font-size: clamp(1.5rem, 3vw, 2rem); font-weight: 650; letter-spacing: -.025em; }
+.ox-form-shell h2 { font-size: 1.25rem; font-weight: 600; }
+.ox-form-shell h3 { font-size: 1.0625rem; font-weight: 600; }
+.ox-form-shell :is(h1, h2, h3, p) { margin-block-end: .6rem; }
+.ox-form-shell label { font-weight: 530; }
+.ox-form-shell a:not(.button, .btn) { color: var(--color-link, var(--foreground)); overflow-wrap: anywhere; }
+.ox-form-shell a:hover { text-decoration: underline; }
+.ox-form-shell :is(.text-muted, .small, .text-small) { color: var(--muted-foreground); }
+.ox-form-shell :is(.text-neg, .text-danger) { color: var(--destructive); }
+.ox-form-shell :is(.text-pos, .diff-added, ins) { color: light-dark(#166534, #86efac); }
+.ox-form-shell :is(.text-warn, .warning) { color: light-dark(#92400e, #fde68a); }
+.ox-form-shell :is(.card, .sub-card) { color: var(--card-foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
+.ox-form-shell :is(.content-wrap, .card.drag-card) { padding: clamp(.85rem, 2.5vw, 1.5rem); }
+.ox-form-shell .grid { display: grid; gap: 1rem; }
+.ox-form-shell :is(.form-group, .setting-list > div) { margin-block-end: 1rem; }
+.ox-form-shell .setting-list > div { border-block-end: 1px solid var(--border); padding-block: .75rem; }
+.ox-form-shell :is(.flex-container-row, .flex-container-column) { display: flex; gap: .5rem; }
+.ox-form-shell .flex-container-column { flex-direction: column; }
+.ox-form-shell .wrap { flex-wrap: wrap; }
+.ox-form-shell .justify-space-between { justify-content: space-between; }
+.ox-form-shell .justify-flex-end { justify-content: flex-end; }
+.ox-form-shell :is(.item-list-row, .entity-list-item, .scroll-box-header-item) { padding: .45rem .65rem; border-block-end: 1px solid var(--border); }
+.ox-form-shell :is(.entity-list-item, .breadcrumb-list) { display: flex; align-items: center; gap: .65rem; }
+.ox-form-shell :is(.button, button[role=tab], .text-button, .icon-button, .collapse-title, .mobile-menu-toggle) {
+  display: inline-flex; gap: .375rem; align-items: center; justify-content: center; cursor: pointer;
+  min-height: 2rem; padding: .35rem .7rem; font-weight: 520; border-radius: var(--radius);
+}
+.ox-form-shell .button { background: var(--primary); color: var(--primary-foreground); border: 1px solid transparent; }
+.ox-form-shell .button.outline, .ox-form-shell button[aria-selected=true] { border: 1px solid var(--border); background: var(--background); color: var(--foreground); }
+.ox-form-shell :is(.text-button, .icon-button, .collapse-title, .mobile-menu-toggle):hover { background: var(--accent); }
+.ox-form-shell :is(a, button, input, textarea, select, summary):focus-visible {
+  outline: 2px solid var(--ring); outline-offset: 2px;
+}
+.ox-form-shell :is(input:not([type=hidden], [type=checkbox], [type=radio], [type=submit]), textarea, select, .input-base) {
+  display: block; width: 100%; min-width: 0; padding: .45rem .65rem;
+  color: var(--foreground); background: var(--background);
+  border: 1px solid var(--input); border-radius: var(--radius);
+}
+.ox-form-shell textarea { min-height: 5rem; resize: vertical; }
+.ox-form-shell :is(input[type=checkbox], input[type=radio]) { appearance: auto; accent-color: var(--primary); }
+.ox-form-shell .toggle-switch { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; }
+.ox-form-shell .custom-checkbox { display: none; }
+.ox-form-shell [role=tablist] { display: flex; gap: .375rem; flex-wrap: wrap; background: var(--muted); padding: .25rem; border-radius: var(--radius); }
+.ox-form-shell [component=collapsible] > [refs="collapsible@trigger"][aria-expanded=false] ~ [refs="collapsible@content"] { display: none; }
+.ox-form-shell :is(.dropdown-container, .dropdown-search) { position: relative; }
+.ox-form-shell [refs~="dropdown@menu"],
+.ox-form-shell .global-search-suggestions {
+  position: absolute; z-index: 20; inset-inline-end: 0; min-width: min(12rem, 90vw);
+  border: 1px solid var(--border); border-radius: var(--radius); color: var(--popover-foreground);
+  background: var(--popover); box-shadow: 0 8px 18px #0002; padding: .4rem;
+}
+.ox-form-shell [refs~="dropdown@menu"]:not([data-open]), .ox-form-shell .global-search-suggestions:not([data-open]),
+.ox-form-shell [component=popup]:not([data-open]), .ox-form-shell [components~="popup"]:not([data-open]) { display: none; }
+.ox-form-shell [refs~="dropdown@menu"] :is(button, a) { display: flex; width: 100%; padding: .35rem; }
+.ox-form-shell [refs~="dropdown@menu"] :is(button, a):hover { background: var(--accent); }
+.ox-form-shell #header {
+  position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: .75rem; min-height: 3.5rem; padding: .6rem 1rem; border-bottom: 1px solid var(--border); background: var(--card);
+}
+.ox-form-shell #header .logo { display: flex; gap: .5rem; align-items: center; font-weight: 650; }
+.ox-form-shell #header .logo img { width: 2rem; height: 2rem; object-fit: contain; }
+.ox-form-shell #header :is(nav, .links) { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.ox-form-shell footer { border-top: 1px solid var(--border); padding: .75rem 1rem; display: flex; gap: .75rem; flex-wrap: wrap; }
+.ox-form-shell .notification {
+  display: flex; gap: .6rem; justify-content: space-between; align-items: center;
+  padding: .75rem 1rem; border-block-end: 1px solid var(--border); background: var(--muted);
+}
+.ox-form-shell :is(.svg-icon, .icon-button > svg, .notification svg, .logo svg) { width: 1.2em; height: 1.2em; display: inline-block; flex: none; vertical-align: middle; }
+.ox-form-shell .icon { width: 1.15em; height: 1.15em; display: inline-block; }
+.ox-form-shell .ox-cover { width: 100%; height: 100%; object-fit: cover; border-radius: var(--radius); }
+.ox-form-shell .entity-list-item-image { width: 5rem; height: 3rem; flex: none; }
+.ox-form-shell .featured-image-container { aspect-ratio: 16 / 9; background: var(--muted); }
+.ox-form-shell .avatar { border-radius: 50%; object-fit: cover; }
+.ox-form-shell :is(.scroll-box, .item-list, .diff, pre) { overflow: auto; }
+.ox-form-shell .scroll-box { max-height: 20rem; }
+.ox-form-shell :is(.sort-list, .sortable-page-sublist) { padding-inline-start: .75rem; }
+.ox-form-shell :is(.tri-layout-container, .tri-layout-sides-content) { display: grid; gap: 1rem; }
+.ox-form-shell .tri-layout-container { padding: 1rem; }
+.ox-form-shell .tri-layout-left, .ox-form-shell .tri-layout-right { min-width: 0; }
+.ox-form-shell .tri-layout-mobile-tab[aria-selected=true] { border-block-end: 2px solid var(--ring); }
+.ox-form-shell .page-content { overflow-wrap: anywhere; }
+.ox-form-shell .page-content :is(ul, ol) { padding-inline-start: 1.5em; }
+.ox-form-shell .page-content ul { list-style: disc; }
+.ox-form-shell .page-content ol { list-style: decimal; }
+.ox-form-shell :is(.page-content, .page-revision) :is(ins, .diff-added) { background: light-dark(#dcfce7, #14532d); }
+.ox-form-shell :is(.page-content, .page-revision) :is(del, .diff-removed) { background: light-dark(#ffe4e6, #881337); }
+.ox-form-shell table { width: 100%; border-collapse: collapse; }
+.ox-form-shell :is(td, th) { padding: .45rem; border: 1px solid var(--border); text-align: start; }
+@media (min-width: 768px) {
+  .ox-form-shell .grid.half { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ox-form-shell .grid.left-focus { grid-template-columns: minmax(0, 2fr) minmax(12rem, 1fr); }
+  .ox-form-shell .tri-layout-container { grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr); }
+  .ox-form-shell .tri-layout-mobile-tabs, .ox-form-shell .hide-over-l { display: none; }
+}
+@media (max-width: 767.98px) {
+  .ox-form-shell :is(.hide-under-l, .hide-under-s, .hide-under-m, .available-option-list [data-action=remove], .configured-option-list [data-action=add]) { display: none; }
+  .ox-form-shell #header > div:first-child { width: 100%; justify-content: space-between; }
+  .ox-form-shell #header nav:not([data-open]) { display: none; }
+  .ox-form-shell .tri-layout-container:not([data-pane=info]) .tri-layout-sides,
+  .ox-form-shell .tri-layout-container[data-pane=info] .tri-layout-middle { display: none; }
+}
+@media print {
+  .ox-form-shell .print-hidden { display: none !important; }
+  .ox-form-shell .tri-layout-container { display: block; }
+}
+.ox-form-shell .back-to-top-container { align-self: end; padding: .5rem 1rem; }
+.ox-form-shell .back-to-top-progress { display: none; }
+.ox-form-shell .back-to-top .inner { display: flex; align-items: center; gap: .375rem; }
+.ox-form-shell .available-option-list :is([data-action=remove], [data-action^=move_]),
+.ox-form-shell .configured-option-list [data-action=add],
+.ox-form-shell [data-column=unused] [data-action]:not([data-action=add]),
+.ox-form-shell [data-column]:not([data-column=unused]) [data-action=add],
+.ox-form-shell [data-column]:has(li[data-block-id]) .empty-state { display: none; }
+.ox-form-shell :is(.sort-box, .scroll-box-item, .drag-card) { border: 1px solid var(--border); border-radius: var(--radius); margin-block: .25rem; padding: .5rem; }
+.ox-form-shell :is(.scroll-box-item, .drag-card) { display: flex; align-items: center; gap: .5rem; }
+.ox-form-shell .entity-selector [aria-current=true] { border-radius: var(--radius); background: var(--accent); }
+.ox-form-shell .entity-selector .disabled { opacity: .65; cursor: not-allowed; }
+.ox-form-shell .entity-selector :is(.entity-list, .loading) { margin: .4rem 0; }
+.ox-form-shell .entity-selector .entity-list { max-height: 18rem; overflow: auto; }
+.ox-form-shell .ox-simple-layout { width: 100%; }
+.ox-form-shell .user-name { display: flex; align-items: center; gap: .35rem; }
+.ox-form-shell .user-name .avatar { width: 2rem; height: 2rem; }
+.ox-thread .comment-branch-children { display: block; }

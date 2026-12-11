@@ -1,7 +1,7 @@
 
 
 @if(context('route_name') != 'settings.category')
-<!-- Start: custom user content -->
+{{-- The theme provider filters custom head markup and attaches the request nonce. --}}
 {!! theme(context('theme'), 'head') !!}
 <!-- End: custom user content -->
 @endif

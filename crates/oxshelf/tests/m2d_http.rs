@@ -207,35 +207,28 @@ async fn editors_help_and_own_draft_ajax_contract() -> Result {
         let draft_url = format!("/page-revisions/user-drafts/{}", page.entity.key.id);
         let browser = Browser::new(&f, Some(other.id), &[("DRAWIO", "https://diagrams.example.test:8443/embed?q=a&b=c")]).await?;
 
-        for (name, component) in [("wysiwyg", "wysiwyg-editor-tinymce"), ("wysiwyg2024", "wysiwyg-editor"), ("markdown", "markdown-editor")] {
+        for (name, mode) in [("wysiwyg", "blocks"), ("wysiwyg2024", "blocks"), ("markdown", "markdown"), ("markdown-clean", "markdown"), ("markdown-stable", "markdown")] {
             let response = browser.get(&format!("{page_path}/edit?editor={name}")).await?;
             response.status(StatusCode::OK);
             let html = response.text()?;
-            assert!(html.contains(&format!("component=\"{component}\"")), "{name}");
-            assert!(html.contains(&format!("name=\"editor\" value=\"{name}\"")), "{name}");
-            assert_eq!(html.contains("/wiki/libs/tinymce/tinymce.min.js"), name == "wysiwyg");
-            assert!(html.contains("drawio-url=\"https://diagrams.example.test:8443/embed?q=a&amp;b=c\""), "{name}");
+            assert!(html.contains("data-auto-open"), "{name}");
+            assert!(html.contains(&format!("data-initial-mode=\"{mode}\"")), "{name}");
+            assert!(!html.contains("/wiki/libs/tinymce/"));
+            assert!(html.contains("/wiki/dist/v2.css"));
             let policy = response.1.get(header::CONTENT_SECURITY_POLICY).ok_or("no CSP")?.to_str()?;
             assert!(policy.contains("frame-src 'self' about: https://diagrams.example.test:8443"), "{policy}");
         }
-        browser.get("/libs/tinymce/tinymce.min.js").await?.status(StatusCode::OK);
-        let stable = browser.get(&format!("{page_path}/edit?editor=markdown-stable")).await?;
-        assert!(stable.text()?.contains("&lt;h2&gt;Published text&lt;/h2&gt;"));
-        let clean = browser.get(&format!("{page_path}/edit?editor=markdown-clean")).await?;
-        assert!(clean.text()?.contains("## Published text"));
         let gated = browser.send(Some(EDITOR), Method::GET, &format!("{page_path}/edit?editor=markdown-clean"), None).await?;
         gated.status(StatusCode::OK);
-        assert!(gated.text()?.contains("component=\"wysiwyg-editor-tinymce\""));
-        assert!(!gated.text()?.contains("## Published text"));
-
-        for (path, expected) in [("/help/tinymce", "/wiki/libs/tinymce/license.txt"), ("/help/wysiwyg", "https://lexical.dev/")] {
+        assert!(gated.text()?.contains("data-initial-mode=\"\""));
+        for (path, expected) in [("/help/tinymce", "/wiki/licenses"), ("/help/wysiwyg", "Tiptap")] {
             let reply = browser.send(None, Method::GET, path, None).await?;
             reply.status(StatusCode::OK);
             assert!(reply.text()?.contains(expected));
         }
         let licenses = browser.send(None, Method::GET, "/licenses", None).await?;
         licenses.status(StatusCode::OK);
-        assert!(licenses.text()?.contains("Meta Platforms"));
+        assert!(licenses.text()?.contains("OxShelf Editor JavaScript"));
         let original = browser.get(&ajax).await?.value()?;
         assert_eq!(original["html"], "<h2>Published text</h2>");
         assert_eq!(original["markdown"], "");
@@ -249,8 +242,11 @@ async fn editors_help_and_own_draft_ajax_contract() -> Result {
             assert!(saved["timestamp"].is_u64());
         }
         let clean = browser.get(&format!("{page_path}/edit?editor=markdown-clean")).await?;
-        assert!(clean.text()?.contains("## My draft contents"));
-        assert!(!clean.text()?.contains("## Their draft contents"));
+        assert!(clean.text()?.contains("My draft"));
+        assert!(!clean.text()?.contains("Their draft"));
+        let doc = browser.get(&format!("/ajax/pages/{}/doc", page.entity.key.id)).await?.value()?;
+        assert!(doc["raw_markdown"].as_str().unwrap_or_default().contains("My draft contents"));
+        assert!(!doc["raw_markdown"].as_str().unwrap_or_default().contains("Their draft contents"));
         let deleted = browser.send(Some(ADMIN), Method::DELETE, &draft_url, None).await?;
         deleted.status(StatusCode::OK);
         assert!(deleted.2.is_empty());
@@ -343,7 +339,8 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
         let stable = format!("{path}/edit?editor=markdown-stable");
         let view = browser.get(&stable).await?;
         view.status(StatusCode::OK);
-        assert!(view.text()?.contains("&lt;input") && view.text()?.contains("legacy source"));
+        assert!(view.text()?.contains("data-initial-mode=\"markdown\""));
+        assert!(!view.text()?.contains("legacy source"));
         let policy = view.1.get(header::CONTENT_SECURITY_POLICY).ok_or("missing CSP")?.to_str()?;
         assert_eq!(policy.split("; ").find(|rule| rule.starts_with("frame-src ")),
             Some("frame-src 'self' about: https://diagrams.example.test:8443 https://*.embed.example.test https://video.example.test:444"));
@@ -369,7 +366,7 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
             "name": "Draft title", "markdown": "## Draft source",
         }))).await?.status(StatusCode::OK);
         let overlay = browser.get(&stable).await?;
-        assert!(overlay.text()?.contains("Draft title") && overlay.text()?.contains("## Draft source"));
+        assert!(overlay.text()?.contains("Draft title"));
         assert!(!overlay.text()?.contains("legacy source"));
         // Without a Referer or query string, AJAX discard still recovers the session's active editor.
         let no_referer = browser.send(Some(ADMIN), Method::GET, &ajax, None).await?.value()?;
@@ -430,16 +427,10 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             new_page.status(StatusCode::OK);
             assert!(!new_page.text()?.contains("drawio-url="));
             assert!(!new_page.text()?.contains("data-tab=\"files\""));
-            assert!(
-                new_page
-                    .text()?
-                    .contains("name=\"switch_editor\" value=\"markdown-clean\"")
-            );
-            assert!(!new_page.text()?.contains("refs=\"page-editor@changeEditor\""));
+            assert!(new_page.text()?.contains("id=\"ox-create-draft\""));
             let md_page = browser.get(&format!("{path}?editor=markdown-clean")).await?;
             md_page.status(StatusCode::OK);
-            assert!(md_page.text()?.contains("component=\"markdown-editor\""));
-            assert!(!md_page.text()?.contains("drawio-url=") && !md_page.text()?.contains("insertDrawing"));
+            assert!(md_page.text()?.contains("name=\"editor\" value=\"markdown\""));
         }
         let pages = f.table("entity_page_data");
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {pages}")))
@@ -474,13 +465,8 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             .await?;
         switched_draft.status(StatusCode::OK);
         let switched_html = switched_draft.text()?;
-        assert!(
-            switched_html.contains("Typed before switch") && switched_html.contains("## Keep these edits")
-        );
-        assert!(
-            switched_html.contains("drawio-url=")
-                && switched_html.contains("refs=\"page-editor@changeEditor\"")
-        );
+        assert!(switched_html.contains("Typed before switch"));
+        assert!(switched_html.contains("data-initial-mode=\"markdown\""));
         let saved = browser.post(in_chapter, json!({
             "name": "Draft with drawing", "editor": "markdown", "markdown": "# Draft body", "save_draft": "1",
         })).await?;
@@ -500,8 +486,8 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             .await?;
         draft.status(StatusCode::OK);
         let html = draft.text()?;
-        assert!(html.contains("drawio-url=") && html.contains("data-action=\"insertDrawing\""));
-        assert!(html.contains("refs=\"page-editor@changeEditor\"") && html.contains("data-tab=\"files\""));
+        assert!(html.contains("data-auto-open") && html.contains("id=\"ox-media-dialog\""));
+        assert!(!html.contains("/libs/tinymce/"));
         let png = Image::create(32, 24)?.to_png()?.into_bytes();
         let image = browser
             .post(

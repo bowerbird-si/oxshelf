@@ -33,7 +33,7 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
         assert_eq!(staging.metadata()?.permissions().mode() & 0o777, 0o700);
         assert_eq!(
             staging
-                .join("public/dist/app.js")
+                .join("public/dist/shell.js")
                 .metadata()?
                 .permissions()
                 .mode()
@@ -49,12 +49,12 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
     for (url, source) in [
         ("/wiki/licenses", None),
         (
-            "/wiki/dist/app.js",
-            Some(include_bytes!("../public/dist/app.js").as_slice()),
+            "/wiki/dist/shell.js",
+            Some(include_bytes!("../public/dist/shell.js").as_slice()),
         ),
         (
-            "/wiki/libs/tinymce/tinymce.min.js",
-            Some(include_bytes!("../public/libs/tinymce/tinymce.min.js").as_slice()),
+            "/wiki/dist/v2.css",
+            Some(include_bytes!("../public/dist/v2.css").as_slice()),
         ),
     ] {
         let reply = router
@@ -71,13 +71,25 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
                 "OxShelf MIT License",
                 "BookStack MIT License",
                 "Google Material Icons",
-                "TinyMCE",
-                "BSD-2-Clause",
+                "OxShelf Editor JavaScript",
+                "Livewire CSS",
+                "Lucide and Feather Icons",
                 "ISC",
             ] {
                 assert!(licenses.contains(text), "{text} is absent from {url}");
             }
         }
+    }
+    for asset in [
+        "dist/app.js",
+        "dist/styles.css",
+        "dist/wysiwyg.js",
+        "dist/markdown.js",
+        "dist/code.js",
+        "dist/legacy-modes.js",
+        "libs/tinymce",
+    ] {
+        assert!(!staging.join("public").join(asset).exists());
     }
     assert!(staging.is_dir());
     assert!(!data.path().join("resources").exists());
@@ -111,7 +123,11 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
     let repo = Repository::new(pool, config.table_prefix().clone());
     let app = WebApp::new(config, repo, services, partial.path())?;
     let reply = web_router(app)
-        .oneshot(Request::builder().uri("/wiki/dist/app.js").body(Body::empty())?)
+        .oneshot(
+            Request::builder()
+                .uri("/wiki/dist/shell.js")
+                .body(Body::empty())?,
+        )
         .await?;
     assert_eq!(reply.status(), StatusCode::OK);
 
@@ -121,7 +137,7 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
         copy_dir_all(crate_root.join(dir), complete.path().join(dir))?;
     }
     let custom_js = b"/* disk-override-marker */";
-    std::fs::write(complete.path().join("public/dist/app.js"), custom_js)?;
+    std::fs::write(complete.path().join("public/dist/shell.js"), custom_js)?;
     let config = OxShelfConfig::from_pairs(pairs)?;
     let services = Services::load(&config, complete.path())?;
     assert_eq!(services.assets.root(), complete.path());
@@ -129,7 +145,11 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
     let repo = Repository::new(pool, config.table_prefix().clone());
     let app = WebApp::new(config, repo, services, complete.path())?;
     let reply = web_router(app)
-        .oneshot(Request::builder().uri("/wiki/dist/app.js").body(Body::empty())?)
+        .oneshot(
+            Request::builder()
+                .uri("/wiki/dist/shell.js")
+                .body(Body::empty())?,
+        )
         .await?;
     assert_eq!(reply.status(), StatusCode::OK);
     let body = to_bytes(reply.into_body(), 1024).await?;

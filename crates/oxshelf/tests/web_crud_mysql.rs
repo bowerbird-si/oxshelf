@@ -214,8 +214,18 @@ impl Browser {
         fields: &[(&str, &str)],
     ) -> Result<Reply> {
         page.has_form(path, verb);
+        self.post_with_token(path, page.token()?, verb, fields).await
+    }
+
+    async fn post_with_token(
+        &mut self,
+        path: &str,
+        token: &str,
+        verb: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> Result<Reply> {
         let mut fields = fields.to_vec();
-        fields.push(("_token", page.token()?));
+        fields.push(("_token", token));
         if let Some(method) = verb {
             fields.push(("_method", method));
         }
@@ -271,7 +281,7 @@ async fn authentication_rotation_csrf_and_intended_url() -> Result {
         assert_eq!(first.len(), 40);
         let login = browser.get("/kb/login?redirect=https://evil.example/").await?;
         login.status(200);
-        assert!(login.text.contains("/kb/dist/app.js?version="));
+        assert!(login.text.contains("/kb/dist/shell.js?version="));
         let csp = login
             .headers
             .get(header::CONTENT_SECURITY_POLICY)
@@ -362,11 +372,11 @@ async fn static_assets_and_mount_confinement() -> Result {
             browser.get(&format!("{mount}/robots.txt")).await?.status(200);
             browser.get(&format!("{mount}/manifest.json")).await?.status(200);
             browser.get(&format!("{mount}/favicon.ico")).await?.status(200);
-            let js = browser.get(&format!("{mount}/dist/app.js")).await?;
+            let js = browser.get(&format!("{mount}/dist/shell.js")).await?;
             js.status(200);
             assert_eq!(js.headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
             let css = browser
-                .get(&format!("{mount}/dist/styles.css?version=v26.09.3"))
+                .get(&format!("{mount}/dist/v2.css?version=v26.09.3"))
                 .await?;
             css.status(200);
             assert_eq!(css.headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
@@ -376,7 +386,7 @@ async fn static_assets_and_mount_confinement() -> Result {
             }
             if !mount.is_empty() {
                 browser.get("/status").await?.status(404);
-                browser.get("/dist/app.js").await?.status(404);
+                browser.get("/dist/shell.js").await?.status(404);
             }
             assert_eq!(std::fs::read_dir(browser.storage.path())?.count(), 0);
             let login = browser.get(&format!("{mount}/login")).await?;
@@ -435,7 +445,7 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         assert!(save.text.contains("\"status\":\"success\""));
         let draft_json = browser.get(&format!("/kb/ajax/page/{id}")).await?;
         assert!(draft_json.text.contains("autosave content"));
-        let page = browser.form(draft_path,&edit,None,&[("name","Start"),("html","<p>first version</p><script>window.injected=true</script>")]).await?;
+        let page = browser.post_with_token(draft_path,edit.token()?,None,&[("name","Start"),("html","<p>first version</p><script>window.injected=true</script>")]).await?;
         page.status(302);
         let page_path = page.location()?;
         let shown = browser.get(page_path).await?;
@@ -445,7 +455,7 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         assert!(shown.text.contains("book-tree"));
         let edit = browser.get(&format!("{page_path}/edit")).await?;
         edit.status(200);
-        let page = browser.form(page_path,&edit,Some("PUT"),&[("name","New Start"),("html","<p>second version</p>"),("summary","Build the next version")]).await?;
+        let page = browser.post_with_token(page_path,edit.token()?,Some("PUT"),&[("name","New Start"),("html","<p>second version</p>"),("summary","Build the next version")]).await?;
         page.status(302);
         let new_path = page.location()?;
         assert_ne!(new_path,page_path);
@@ -1713,7 +1723,7 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
             let form = browser.get(path).await?;
             form.status(200);
             form.has_form(path, None);
-            assert!(form.text.contains("page-editor"));
+            assert!(form.text.contains("ox-create-draft"));
             assert!(!form.text.contains("name=\"_method\" value=\"PUT\""));
             assert_eq!(count().await?, before);
         }
@@ -1762,7 +1772,7 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
                 form.text
                     .contains("type=\"submit\" name=\"save_draft\" value=\"1\"")
             );
-            assert!(form.text.contains("Save Draft"));
+            assert!(form.text.contains("Start editing"));
             assert_eq!(count().await?, count_before);
             browser
                 .request(
@@ -1809,8 +1819,7 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
             }
             let edit = browser.get(path).await?;
             edit.status(200);
-            edit.has_form(path, None);
-            assert!(edit.text.contains("option:page-editor:drafts-enabled=\"true\""));
+            assert!(edit.text.contains("id=\"ox-editor-host\"") && edit.text.contains("data-auto-open"));
             assert!(!edit.text.contains("name=\"save_draft\""));
             let autosave = format!("/ajax/page/{id}/save-draft");
             browser
@@ -1827,7 +1836,7 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
                 .status(200);
             let edit = browser.get(path).await?;
             assert!(edit.text.contains("Autosaved"));
-            let result = browser.form(path, &edit, None, &[]).await?;
+            let result = browser.post_with_token(path, edit.token()?, None, &[]).await?;
             result.status(302);
             let shown = browser.get(result.location()?).await?;
             shown.status(200);

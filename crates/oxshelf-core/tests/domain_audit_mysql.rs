@@ -896,7 +896,7 @@ async fn markdown_is_authoritative_and_revision_actions_are_audited() -> Result 
 }
 
 #[tokio::test]
-async fn pruning_uses_creation_order_includes_autosaves_and_caps_each_pass() -> Result {
+async fn pruning_uses_creation_order_preserves_private_drafts_and_caps_each_pass() -> Result {
     live(|f| async move {
         let base = f.repo.clone().with_content_options(ContentOptions {
             revision_limit: None,
@@ -978,12 +978,13 @@ async fn pruning_uses_creation_order_includes_autosaves_and_caps_each_pass() -> 
                 &admin,
                 id,
                 &PageInput {
-                    summary: Some("Prune autosave"),
+                    summary: Some("Prune published history only"),
                     ..Default::default()
                 },
             )
             .await?;
-        assert_eq!(count().await?, 2);
+        assert_eq!(count().await?, 3);
+        assert!(limited.user_draft(&editor, id).await?.is_some());
         assert_eq!(limited.list_revisions(&admin, id).await?.len(), 2);
 
         for _ in 0..11 {
@@ -997,7 +998,7 @@ async fn pruning_uses_creation_order_includes_autosaves_and_caps_each_pass() -> 
             )
             .await?;
         }
-        assert_eq!(count().await?, 13);
+        assert_eq!(count().await?, 14);
         zero.update_page(
             &admin,
             id,
@@ -1007,7 +1008,7 @@ async fn pruning_uses_creation_order_includes_autosaves_and_caps_each_pass() -> 
             },
         )
         .await?;
-        assert_eq!(count().await?, 4);
+        assert_eq!(count().await?, 5);
         Ok(())
     })
     .await

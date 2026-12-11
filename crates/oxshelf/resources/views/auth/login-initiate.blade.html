@@ -9,7 +9,7 @@
         <div class="card content-wrap auto-height">
             <h1 class="list-heading">{{ php::echo(trans('auth.auto_init_starting')) }}</h1>
 
-            <div style="display:none">
+            <div hidden>
                 @include(format('auth.parts.login-form-{}', php::strval(auth_method)))
             </div>
 

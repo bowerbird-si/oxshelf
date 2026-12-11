@@ -265,8 +265,8 @@ impl Harness {
 
 fn assert_clean_html_invariants(path: &str, html: &str) -> Result<()> {
     assert!(
-        html.contains("/dist/styles.css") || html.contains("/dist/v2.css"),
-        "{path}: missing /dist/styles.css or /dist/v2.css (unstyled HTML stub)"
+        html.contains("/dist/v2.css"),
+        "{path}: missing /dist/v2.css (unstyled HTML stub)"
     );
     assert!(
         !html.contains("--color-book: ;") && !html.contains("--color-primary-light: ;"),
@@ -581,7 +581,7 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
         // 9. GET /books/{slug}/create-page keeps CSRF-safe read-only GET (200), then Save Draft redirects -> /draft/{id}
         let (st, _, create_html) = h.get(ADMIN, &format!("{book_url}/create-page")).await?;
         assert_eq!(st, StatusCode::OK);
-        assert!(create_html.contains("page-editor"));
+        assert!(create_html.contains("ox-create-draft"));
         let (st, loc, _) = h
             .send(
                 ADMIN,
@@ -596,7 +596,7 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
         assert!(draft_url.starts_with(&format!("{book_url}/draft/")), "unexpected create-page redirect: {draft_url}");
         let (st, _, draft_html) = h.get(ADMIN, &draft_url).await?;
         assert_eq!(st, StatusCode::OK);
-        assert!(draft_html.contains("option:page-editor:drafts-enabled=\"true\""));
+        assert!(draft_html.contains("data-auto-open"));
 
         // Verify role edit page renders real assigned users & avatars, and audit log renders real avatars
         let (st, _, role_edit_html) = h.get(ADMIN, "/settings/roles/1").await?;
@@ -747,7 +747,7 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
         // 11. 403 web view renders styled errors.403 template (not plain text fallback)
         let (st, _, forbidden_html) = h.get(MEMBER, "/settings/features").await?;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        assert!(forbidden_html.contains("/dist/styles.css"), "403 page did not render errors.403 view");
+        assert!(forbidden_html.contains("/dist/v2.css"), "403 page did not render errors.403 view");
 
         // 11b. Read-only viewer sending invalid cover image to PUT /books/{slug} gets 403 before decode
         let (st, _, _) = h.get(MEMBER, &book_url).await?;

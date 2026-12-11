@@ -396,12 +396,12 @@ async fn licenses(app: &WebApp, headers: &HeaderMap, nonce: &str) -> Response {
     for (title, path) in [
         ("OxShelf MIT License", "LICENSE"),
         ("BookStack MIT License", "NOTICE"),
-        ("Lexical", "resources/licenses/lexical.txt"),
-        ("TinyMCE", "public/libs/tinymce/license.txt"),
         (
-            "BookStack JavaScript Distribution",
-            "resources/licenses/bookstack-dist-js.txt",
+            "OxShelf Editor JavaScript",
+            "resources/licenses/editor-dist-js.txt",
         ),
+        ("Lucide and Feather Icons", "resources/licenses/lucide.txt"),
+        ("Livewire CSS", "resources/licenses/livewire-css.txt"),
         ("Google Material Icons", "resources/licenses/material-icons.txt"),
     ] {
         let mut contents = String::new();
@@ -410,11 +410,6 @@ async fn licenses(app: &WebApp, headers: &HeaderMap, nonce: &str) -> Response {
             .and_then(|file| file.take(limit + 1).read_to_string(&mut contents));
         match result {
             Ok(size) if size as u64 <= limit => {}
-            Err(error)
-                if path == "public/libs/tinymce/license.txt" && error.kind() == io::ErrorKind::NotFound =>
-            {
-                continue;
-            }
             // The crate's notices are compiled separately from the three asset trees.
             Err(error) if error.kind() == io::ErrorKind::NotFound && path == "LICENSE" => {
                 contents = include_str!("../../LICENSE").to_owned();

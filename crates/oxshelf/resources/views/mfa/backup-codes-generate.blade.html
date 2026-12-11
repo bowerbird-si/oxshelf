@@ -8,7 +8,7 @@
             <p>{{ php::echo(trans('auth.mfa_gen_backup_codes_desc')) }}</p>
 
             <div class="text-center mb-xs">
-                <div class="text-bigger code-base p-m" style="column-count: 2">
+                <div class="text-bigger code-base p-m columns-2">
                     @foreach(code in codes)
                         {{ php::echo(code) }} <br>
                     @endforeach

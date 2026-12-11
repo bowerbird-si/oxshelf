@@ -121,7 +121,7 @@ pub struct GalleryFilter<'a> {
     pub page: u32,
     /// Editor's page context, which must be visible if supplied.
     pub uploaded_to: Option<u64>,
-    /// BookStack's `page`, `book` or unfiltered gallery selection.
+    /// The `page`, `book`, `user` or unfiltered gallery selection.
     pub filter_type: Option<&'a str>,
     /// Name search substring.
     pub search: Option<&'a str>,
@@ -157,6 +157,7 @@ enum PathOwner {
 pub struct ImageService<'a> {
     repo: &'a Repository,
     disks: &'a MediaStorage,
+    strict_hierarchy: bool,
 }
 
 /// A validated, resized avatar upload ready to attach to a user account.
@@ -176,7 +177,24 @@ pub struct PreparedSystemImage {
 impl<'a> ImageService<'a> {
     /// Constructs the image service for the given repository and configured disks.
     pub fn new(repo: &'a Repository, disks: &'a MediaStorage) -> Self {
-        Self { repo, disks }
+        Self {
+            repo,
+            disks,
+            strict_hierarchy: false,
+        }
+    }
+
+    /// Requires chapter visibility in addition to page, book and parent-page visibility.
+    ///
+    /// ```
+    /// # fn example(service: oxshelf_core::media::ImageService<'_>) {
+    /// let manager = service.for_page_manager();
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn for_page_manager(mut self) -> Self {
+        self.strict_hierarchy = true;
+        self
     }
 
     async fn row(&self, id: u32) -> DomainResult<ImageRecord> {
@@ -324,7 +342,10 @@ impl<'a> ImageService<'a> {
     }
 
     async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
-        let page = self.repo.visible_media_page(actor, id).await?;
+        let page = self
+            .repo
+            .visible_media_page(actor, id, self.strict_hierarchy)
+            .await?;
         if update
             && !PermissionApplicator::new(self.repo, actor)
                 .check_ownable_user_access(&page, Permission::Update)
@@ -367,7 +388,8 @@ impl<'a> ImageService<'a> {
             "SELECT {SELECT} FROM (SELECT i.*,i.uploaded_to AS page_id FROM {table} i) r WHERE r.type="
         ));
         q.push_bind(kind.name());
-        PermissionApplicator::new(self.repo, actor).restrict_page_relation_sql(&mut q);
+        PermissionApplicator::new(self.repo, actor)
+            .restrict_media_relation_sql(&mut q, self.strict_hierarchy);
         if let Some(page) = page {
             if filter.filter_type == Some("page") {
                 q.push(" AND r.page_id=").push_bind(page.key.id);
@@ -379,6 +401,9 @@ impl<'a> ImageService<'a> {
                 .push_bind(book)
                 .push(")");
             }
+        }
+        if filter.filter_type == Some("user") {
+            q.push(" AND r.created_by=").push_bind(actor.id());
         }
         if let Some(search) = filter.search.filter(|s| !s.is_empty()) {
             use crate::db::DbKind;

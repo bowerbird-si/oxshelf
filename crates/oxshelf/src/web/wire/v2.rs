@@ -63,6 +63,10 @@ pub(in crate::web) enum V2Screen {
     Chapter(Value),
     /// Page reading screen (`/books/{book}/page/{page}`).
     Page(Value),
+    /// Full-screen mount of the same editor used inline.
+    Editor(Value),
+    /// A CSRF-protected draft bootstrap for a new page.
+    CreatePage(Value),
     /// Recently updated pages list (`/pages/recently-updated`).
     RecentlyUpdated(Value),
 }
@@ -233,7 +237,7 @@ fn custom_brand_css(settings: &serde_json::Map<String, Value>) -> Option<String>
     Some(css)
 }
 
-fn escape_html(input: &str) -> String {
+pub(super) fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -243,48 +247,6 @@ fn escape_html(input: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
             _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn render_comment_branches_html(screen: &Value, key: &str) -> String {
-    let Some(branches) = screen.get(key).and_then(Value::as_array) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for branch in branches {
-        let Some(nodes) = branch.as_array() else {
-            continue;
-        };
-        let mut depth = 0usize;
-        for node in nodes {
-            if let Some(c) = node.get("comment") {
-                let local_id = c.get("local_id").and_then(Value::as_u64).unwrap_or(0);
-                let author = escape_html(
-                    c.get("created_by")
-                        .and_then(|u| u.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("User"),
-                );
-                let created = escape_html(
-                    c.get("created_at_relative")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("recently"),
-                );
-                let safe_html = c.get("safe_html").and_then(Value::as_str).unwrap_or_default();
-                out.push_str(&format!(
-                    "<div class=\"comment-branch\" id=\"comment-{local_id}\" option:page-comment:comment-local-id=\"{local_id}\"><article class=\"ox-comment\"><div class=\"ox-comment-head\"><b>{author}</b><span>{created}</span></div><div class=\"ox-comment-body\">{safe_html}</div></article><div class=\"comment-branch-children flex\">"
-                ));
-                depth += 1;
-            } else if depth > 0 {
-                out.push_str("</div></div>");
-                depth -= 1;
-            }
-        }
-        for _ in 0..depth {
-            out.push_str("</div></div>");
         }
     }
     out
@@ -500,6 +462,8 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
         V2Screen::Book(data) => ("book", data.clone()),
         V2Screen::Chapter(data) => ("chapter", data.clone()),
         V2Screen::Page(data) => ("page", data.clone()),
+        V2Screen::Editor(data) => ("editor", data.clone()),
+        V2Screen::CreatePage(data) => ("create-page", data.clone()),
         V2Screen::RecentlyUpdated(data) => ("recent", data.clone()),
     };
 
@@ -511,16 +475,6 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned()
-    } else {
-        String::new()
-    };
-    let comments_html = if matches!(shell.screen, V2Screen::Page(_)) {
-        render_comment_branches_html(&screen_data, "active_comment_branches")
-    } else {
-        String::new()
-    };
-    let archived_comments_html = if matches!(shell.screen, V2Screen::Page(_)) {
-        render_comment_branches_html(&screen_data, "archived_comment_branches")
     } else {
         String::new()
     };
@@ -587,12 +541,7 @@ pub(super) async fn host(request: laravel::http::Request) -> oxwire::Result<oxwi
     Ok(oxwire::view("oxshelf-wire::v2-layout", view)
         .with_html("brand_css_html", laravel::view::Html::raw(brand_css))
         .with_html("custom_head_html", laravel::view::Html::raw(custom_head))
-        .with_html("page_body_html", laravel::view::Html::raw(page_body_html))
-        .with_html("comments_html", laravel::view::Html::raw(comments_html))
-        .with_html(
-            "archived_comments_html",
-            laravel::view::Html::raw(archived_comments_html),
-        ))
+        .with_html("page_body_html", laravel::view::Html::raw(page_body_html)))
 }
 
 #[cfg(test)]

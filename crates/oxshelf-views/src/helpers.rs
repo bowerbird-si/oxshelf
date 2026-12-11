@@ -470,15 +470,15 @@ mod tests {
     #[test]
     fn versioned_asset_preserves_query_and_fragment() {
         for (path, expected) in [
-            ("dist/styles.css", "/dist/styles.css?version=v26.09.3"),
+            ("dist/v2.css", "/dist/v2.css?version=v26.09.3"),
             (
-                "dist/styles.css?theme=dark",
-                "/dist/styles.css?theme=dark&version=v26.09.3",
+                "dist/v2.css?theme=dark",
+                "/dist/v2.css?theme=dark&version=v26.09.3",
             ),
-            ("dist/styles.css#print", "/dist/styles.css?version=v26.09.3#print"),
+            ("dist/v2.css#print", "/dist/v2.css?version=v26.09.3#print"),
             (
-                "dist/styles.css?theme=dark#print",
-                "/dist/styles.css?theme=dark&version=v26.09.3#print",
+                "dist/v2.css?theme=dark#print",
+                "/dist/v2.css?theme=dark&version=v26.09.3#print",
             ),
         ] {
             assert_eq!(asset("", "v26.09.3", path), expected);

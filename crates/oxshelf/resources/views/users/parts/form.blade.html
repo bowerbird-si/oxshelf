@@ -56,7 +56,7 @@
             @include('form.toggle-switch', { name: 'send_invite', value: [old('send_invite', 'true')].contains_strict('true'), label: trans('settings.users_send_invite_option') })
         @endif
 
-        <div refs="new-user-password@input-container" @if(!(isset(model))) style="display: none;" @endif>
+        <div refs="new-user-password@input-container" @if(!(isset(model))) hidden @endif>
             <p class="small mb-none">{{ php::echo(trans('settings.users_password_desc')) }}</p>
             @if(isset(model))
                 <p class="small">

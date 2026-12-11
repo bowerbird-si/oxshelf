@@ -700,8 +700,13 @@ impl Repository {
             .map(|rows| rows.into_iter().next())
     }
 
-    pub(crate) async fn visible_media_page(&self, actor: &UserContext, id: u64) -> DomainResult<Entity> {
-        self.visible_media_page_on(&mut self.pool.acquire().await?, actor, id)
+    pub(crate) async fn visible_media_page(
+        &self,
+        actor: &UserContext,
+        id: u64,
+        strict: bool,
+    ) -> DomainResult<Entity> {
+        self.visible_media_page_scoped_on(&mut self.pool.acquire().await?, actor, id, strict)
             .await
     }
 
@@ -711,6 +716,16 @@ impl Repository {
         actor: &UserContext,
         id: u64,
     ) -> DomainResult<Entity> {
+        self.visible_media_page_scoped_on(db, actor, id, false).await
+    }
+
+    pub(crate) async fn visible_media_page_scoped_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        id: u64,
+        strict: bool,
+    ) -> DomainResult<Entity> {
         let entities = self.table("entities");
         let pages = self.table("entity_page_data");
         let mut query = QueryBuilder::new(format!(
@@ -719,7 +734,11 @@ impl Repository {
              WHERE e.type='page' AND e.deleted_at IS NULL AND e.id="
         ));
         query.push_bind(id);
-        PermissionApplicator::new(self, actor).restrict_media_page_sql(&mut query);
+        let access = PermissionApplicator::new(self, actor);
+        access.restrict_media_page_sql(&mut query);
+        if strict {
+            access.restrict_page_chapter_sql(&mut query);
+        }
         query
             .build_query_as()
             .fetch_optional(&mut *db)

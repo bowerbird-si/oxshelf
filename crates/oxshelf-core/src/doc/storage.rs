@@ -681,7 +681,22 @@ impl Repository {
             .await?
             .ok_or(DomainError::NotFound)?;
         let page = self.page_on(db, page_id).await?;
-        access.require(db, &page.entity, Permission::Update).await?;
+        if page.draft {
+            let parent = match page.entity.chapter_id.filter(|id| *id != 0) {
+                Some(id) => EntityKey::new(id, EntityType::Chapter),
+                None => EntityKey::new(
+                    page.entity.book_id.ok_or(DomainError::NotFound)?,
+                    EntityType::Book,
+                ),
+            };
+            let parent = self
+                .graph_entity_on(db, &actor, parent)
+                .await?
+                .ok_or(DomainError::NotFound)?;
+            access.require(db, &parent, Permission::PageCreate).await?;
+        } else {
+            access.require(db, &page.entity, Permission::Update).await?;
+        }
         Ok((actor, page))
     }
 
@@ -724,6 +739,26 @@ impl Repository {
         Ok((actor, page, private))
     }
 
+    pub(crate) async fn check_unpublished_doc_generation_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        id: u64,
+        expected: u64,
+    ) -> DomainResult<()> {
+        let (actor, page) = self.block_editor_on(db, actor, id).await?;
+        if !page.draft {
+            return Err(DomainError::NotFound);
+        }
+        let private = self.private_doc_on(db, &actor, &page).await?;
+        let high_water = self.draft_high_water_on(db, id).await?;
+        let actor_high_water = self.actor_draft_generation_on(db, id, actor.id()).await?;
+        check_generation(
+            expected,
+            effective_generation(&page, private.as_ref(), high_water, actor_high_water),
+        )
+    }
+
     pub(super) async fn checked_markdown_editor_on(
         &self,
         db: &mut DbConn,
@@ -731,11 +766,14 @@ impl Repository {
         id: u64,
         revision: Option<u32>,
         generation: u64,
+        requested_editor: Option<&str>,
     ) -> DomainResult<(UserContext, Page)> {
         let (actor, page, _) = self
             .checked_doc_editor_on(db, actor, id, revision, generation)
             .await?;
-        if page.editor != "markdown" {
+        if page.editor != "markdown"
+            && !(requested_editor == Some("markdown") && actor.has(Permission::EditorChange))
+        {
             return Err(DomainError::Invalid("source mode requires a Markdown page"));
         }
         Ok((actor, page))

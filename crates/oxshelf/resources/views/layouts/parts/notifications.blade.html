@@ -2,28 +2,28 @@
      option:notification:type="success"
      option:notification:auto-hide="true"
      option:notification:show="{{ if isset(session('success')) { 'true' } else { 'false' } }}"
-     style="display: none;"
+     hidden
      class="notification pos"
      role="alert">
-    @icon('check-circle') <span>@if(isset(session('success'))){!! flash_html(session('success')) !!}@endif</span><div class="dismiss">@icon('close')</div>
+    @icon('check-circle') <span>@if(isset(session('success'))){!! flash_html(session('success')) !!}@endif</span><button type="button" class="dismiss" aria-label="Dismiss message">@icon('close')</button>
 </div>
 
 <div component="notification"
      option:notification:type="warning"
      option:notification:auto-hide="false"
      option:notification:show="{{ if isset(session('warning')) { 'true' } else { 'false' } }}"
-     style="display: none;"
+     hidden
      class="notification warning"
      role="alert">
-    @icon('info') <span>@if(isset(session('warning'))){!! flash_html(session('warning')) !!}@endif</span><div class="dismiss">@icon('close')</div>
+    @icon('info') <span>@if(isset(session('warning'))){!! flash_html(session('warning')) !!}@endif</span><button type="button" class="dismiss" aria-label="Dismiss message">@icon('close')</button>
 </div>
 
 <div component="notification"
      option:notification:type="error"
      option:notification:auto-hide="false"
      option:notification:show="{{ if isset(session('error')) { 'true' } else { 'false' } }}"
-     style="display: none;"
+     hidden
      class="notification neg"
      role="alert">
-    @icon('danger') <span>@if(isset(session('error'))){!! flash_html(session('error')) !!}@endif</span><div class="dismiss">@icon('close')</div>
+    @icon('danger') <span>@if(isset(session('error'))){!! flash_html(session('error')) !!}@endif</span><button type="button" class="dismiss" aria-label="Dismiss message">@icon('close')</button>
 </div>

@@ -2,7 +2,7 @@
 
     <h1 class="break-text" id="bkmrk-page-title">{{php::echo(page.name)}}</h1>
 
-    <div style="clear:left;"></div>
+    <div class="clear-start"></div>
 
     @if (isset(diff) && php::boolval(diff))
         {!! trusted_html(diff) !!}

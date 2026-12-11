@@ -228,15 +228,22 @@
                     data-tooltip="Theme  D"
                     data-side="bottom"
                 ><x-lucide-sun class="lucide-sun" /><x-lucide-moon class="lucide-moon" /></button>
+                @if(screen_kind == 'editor')
+                    <a class="btn" data-variant="outline" id="ox-editor-return" href="{{ screen.cancel_url }}">Return</a>
+                    <div id="ox-editor-topbar" class="ox-editor-topbar" hidden wire:ignore></div>
+                @endif
+                @if(screen_kind == 'page' && screen.can_manage_media)
+                    <button class="btn" data-variant="outline" type="button" data-ox-media-open="images" aria-haspopup="dialog">Media</button>
+                @endif
                 @if(edit_url != '')
                     <a
                         href="{{ edit_url }}"
                         class="btn"
                         data-variant="outline"
                         data-size="sm"
-                        data-ox-edit-href="1"
+                        @if(!is_guest) data-ox-edit-href="1" @endif
                     ><x-lucide-pencil />Edit<kbd class="kbd">E</kbd></a>
-                    @if(screen_kind == 'page')
+                    @if(screen_kind == 'page' && !is_guest)
                         <div id="ox-editor-topbar" class="ox-editor-topbar" hidden wire:ignore></div>
                     @endif
                 @elseif(new_url != '' || has_library_create)
@@ -259,6 +266,37 @@
 
         @if(screen_kind == 'library')
             <oxwire:ox-library />
+        @elseif(screen_kind == 'editor')
+            <div class="ox-doc">
+                <article class="ox-article">
+                    <header class="ox-head"><h1 id="title" class="ox-title">{{ screen.name }}</h1></header>
+                    <div id="prose"></div>
+                    <div id="ox-editor-host" data-page-id="{{ screen.id }}" data-initial-mode="{{ screen.mode }}" data-auto-open hidden wire:ignore></div>
+                    <oxwire:ox-media-manager />
+                </article>
+            </div>
+        @elseif(screen_kind == 'create-page')
+            <div class="ox-doc">
+                <article class="ox-article">
+                    <h1 class="ox-title">New page</h1>
+                    <form id="ox-create-draft" @if(screen.auto_start) data-auto-start @endif class="ox-action-form" method="POST" action="{{ screen.action }}">
+                        <input type="hidden" name="_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="name" value="New Page">
+                        <input type="hidden" name="editor" value="{{ screen.editor }}">
+                        <input type="hidden" name="_v2_editor" value="{{ screen.editor }}">
+                        @if(screen.parent_page > 0)
+                            <input type="hidden" name="parent_page" value="{{ screen.parent_page }}">
+                        @endif
+                        <textarea name="html" hidden>{{ screen.html }}</textarea>
+                        <textarea name="markdown" hidden>{{ screen.markdown }}</textarea>
+                        @if(screen.auto_start) <p role="status">Opening the page editor…</p> @endif
+                        <div class="ox-action-row">
+                            <button class="btn" type="submit" name="save_draft" value="1">Start editing</button>
+                            <a class="btn" data-variant="outline" href="{{ screen.cancel_url }}">Cancel</a>
+                        </div>
+                    </form>
+                </article>
+            </div>
         @elseif(screen_kind == 'page')
             <div class="ox-doc">
                 <article class="ox-article">
@@ -296,7 +334,7 @@
                     </header>
 
                     <div class="typeset ox-prose" id="prose">{!! page_body_html !!}</div>
-                    @if(edit_url != '')
+                    @if(edit_url != '' && !is_guest)
                         <div id="ox-editor-host" data-page-id="{{ screen.id }}" hidden wire:ignore></div>
                     @endif
 
@@ -322,35 +360,12 @@
                         </section>
                     @endif
 
-                    @if(screen.attachments.len() > 0)
-                        <section class="ox-section" aria-label="Attachments">
-                            <div class="ox-section-head">
-                                <h2>Attachments</h2>
-                            </div>
-                            <ul class="ox-panel-list">
-                                @foreach(att in screen.attachments)
-                                    <li>
-                                        <a href="{{ att.url }}" rel="noopener">
-                                            <x-lucide-download />
-                                            <b>{{ att.name }}</b>
-                                        </a>
-                                    </li>
-                                @endforeach
-                            </ul>
-                        </section>
+                    @if(screen.can_read_media)
+                        <oxwire:ox-media-manager />
                     @endif
 
                     @if(screen.comments_enabled)
-                        <section class="ox-comments" id="comments" aria-label="Comments">
-                            <h2>Comments ({{ screen.active_comment_count }})</h2>
-                            {!! comments_html !!}
-                            @if(screen.archived_comment_count > 0)
-                                <details class="ox-archived-comments">
-                                    <summary>Archived comments ({{ screen.archived_comment_count }})</summary>
-                                    {!! archived_comments_html !!}
-                                </details>
-                            @endif
-                        </section>
+                        <oxwire:ox-page-comments />
                     @endif
                 </article>
 
@@ -387,7 +402,7 @@
                                 <div data-ox-graph-result aria-live="polite"></div>
                             </details>
                         @endif
-                        <a href="{{ screen.references_url }}" class="ox-raillink" @if(screen.reference_count == 0) hidden @endif>
+                        <a class="ox-raillink" @if(screen.reference_count == 0) hidden @else href="{{ screen.references_url }}" @endif>
                             <x-lucide-waypoints />View all references (<span data-ox-ref-count>{{ screen.reference_count }}</span>)
                         </a>
                     </section>

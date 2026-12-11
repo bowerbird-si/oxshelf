@@ -58,7 +58,7 @@ SMTP requires TLS even when the relay does not require credentials. By default, 
 - New pages start as unpublished drafts (`draft = 1`, `revision_count = 0`, `owned_by = actor.id`), visible only to their current owner. Guests with create permission publish directly in one transaction without committing a shared draft.
 - Publishing a draft sets `draft = 0`, `revision_count = 1`, assigns priority within its parent book/chapter, rebuilds permissions, and stores revision `1` (`type = 'version'`).
 - Autosaving an edit on a published page upserts an `update_draft` row in `page_revisions` for `(page_id, created_by)`.
-- Updating a published page increments `revision_count`, clears the user's `update_draft` rows for that page, and stores a new `version` revision when name, HTML, Markdown, or summary changed. Each stored version triggers a pass that prunes at most ten excess revision rows (including autosaves), ordered newest first by creation time and ID. `REVISION_LIMIT` defaults to 100, zero makes every row eligible for pruning, and `false` disables pruning. Non-empty Markdown is rendered before HTML purification and takes precedence over submitted HTML.
+- Updating a published page increments `revision_count`, clears the user's `update_draft` rows for that page, and stores a new `version` revision when name, HTML, Markdown, or summary changed. Each stored version triggers a pass that prunes at most ten excess published version rows (excluding private drafts), ordered newest first by creation time and ID. `REVISION_LIMIT` defaults to 100, zero makes every published version eligible for pruning, and `false` disables pruning. Non-empty Markdown is rendered before HTML purification and takes precedence over submitted HTML.
 - Viewing revisions requires `revision-view-all`; restoring a revision creates a new version snapshot; deleting the active latest revision is rejected.
 
 ### Authentication, roles, users, settings, and recycle bin
@@ -503,10 +503,31 @@ ADR 0011 and threat-model items T32–T35 govern M7.
 
 OxShelf v2 keeps the Laravel-for-Rust server monolith and replaces BookStack's legacy v1 UI and MySQL-only storage with:
 
-- **UI stack (ADR 0013):** `oxblade 0.5+` + `oxblade-basecoat 0.2+` (Basecoat v1.3.0 / Tailwind CSS v4 + OxShelf flat high-density theme + self-hosted Geist / Geist Mono fonts) + `oxwire 0.2.1+` (Livewire 4 CSP build under strict `'nonce-...' 'strict-dynamic'` on a unified `/wire/update` host with per-component guards) + small vanilla JS controllers. No Leptos/WASM islands and no built-in "Ask the Wiki" LLM chat (users connect their own AI client over OxShelf's OAuth 2.1 MCP server).
+- **UI stack (ADR 0013):** `oxblade 0.5+` + `oxblade-basecoat 0.2+` (Basecoat v1.3.0 / Tailwind CSS v4 + OxShelf flat high-density theme + self-hosted Geist / Geist Mono fonts) + `oxwire 0.2.2+` (Livewire 4 CSP build under strict `'nonce-...' 'strict-dynamic'` on a unified `/wire/update` host with per-component guards) + small vanilla JS controllers. No Leptos/WASM islands and no built-in "Ask the Wiki" LLM chat (users connect their own AI client over OxShelf's OAuth 2.1 MCP server).
 - **Multi-database storage & cutover (ADR 0014):** PostgreSQL, SQLite (WAL + busy timeout), and MySQL 8.0 / MariaDB 10.6 behind a single dialect-aware database layer preserving exact-byte collations (`utf8mb4_0900_bin` / `utf8mb4_nopad_bin` / `COLLATE "C"` / `BINARY`) plus an offline-guarded, checksum-verified `oxshelf migrate-db` cutover tool.
 - **Knowledge graph & unified document contract (ADR 0015):** Additive v2 tables (`oxshelf_page_extensions`, `oxshelf_page_ancestors`, `oxshelf_revision_docs`, `oxshelf_wikilinks`) preserving BookStack's physical `entities` / `entity_page_data` / `page_revisions` schema; optional nested sub-pages (depth cap 16), `[[wikilinks]]` and permission-checked backlinks, optional workflow status + frontmatter, and an internal `oxshelf_core::doc` ProseMirror JSON validator/renderer paired with a prebuilt MIT Tiptap block editor (`wire:ignore`, draft-isolated autosave, atomic locked publish).
 - **Optional hybrid search & platform (Waves 4–5):** Strictly opt-in hybrid lexical + vector RRF search (`EMBEDDINGS_PROVIDER=none` default, pre-filtered through `PermissionApplicator` before scoring) and near-duplicate reporting; generated OpenAPI 3.1 (`/api/openapi.json`) + self-hosted strict-CSP Scalar (`/api/reference`) alongside preserved BookStack `/api/docs*`; HMAC-signed webhooks with delivery logs; and permission-rechecked watch digests.
+
+### Wave 3 editor and asset migration
+
+The browser uses the same Tiptap Blocks or CodeMirror Markdown editor on the
+inline reader, the page edit route, and the draft edit route. The
+`wysiwyg` and `wysiwyg2024` identifiers select Blocks. Creating a page starts
+with a read-only GET followed by a CSRF-protected draft POST from the browser.
+Publishing and autosave enforce both the published revision and the private
+draft generation. Discarding an unpublished draft also checks its generation.
+
+Discussion mutations use the permission-checked comment repository. The
+media manager uses session-bound OxWire uploads on a private disk, including
+signed raster previews with a sandbox CSP. Gallery and attachment operations
+check the page, chapter, book, and parent-page chain. Legacy HTTP writes and
+import projections retain their existing contract.
+
+Interactive pages use `dist/v2.css` and `dist/shell.js`. The BookStack
+export stylesheet remains on export layouts. The legacy BookStack browser
+editor bundles and TinyMCE files described under M2 are no longer distributed.
+The `/licenses` page lists the editor bundle, Lucide, Livewire CSS, and Material
+Icons alongside the OxShelf and BookStack notices.
 
 ## Deferred post-v2 work
 

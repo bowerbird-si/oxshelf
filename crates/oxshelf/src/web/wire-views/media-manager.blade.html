@@ -1,0 +1,131 @@
+<div data-ox-media-manager>
+    @if(attachments.len() > 0)
+        <section class="ox-section" aria-label="Attachments">
+            <div class="ox-section-head"><h2>Attachments</h2></div>
+            <ul class="ox-panel-list">
+                @foreach(att in attachments)
+                    <li wire:key="page-attachment-{{ att.id }}">
+                        <a href="{{ att.url }}" rel="noopener"><x-lucide-download /><b>{{ att.name }}</b></a>
+                    </li>
+                @endforeach
+            </ul>
+        </section>
+    @endif
+    @if(can_edit)
+        <dialog id="ox-media-dialog" class="ox-media-dialog" aria-labelledby="ox-media-title" wire:ignore.self>
+            <header class="ox-section-head">
+                <h2 id="ox-media-title">Media and attachments</h2>
+                <form method="dialog"><button class="btn" data-variant="ghost" aria-label="Close media manager">Close</button></form>
+            </header>
+            <div class="ox-action-row" aria-label="Media categories">
+                <button type="button" class="btn" @if(on_attachments) aria-pressed="false" @else aria-pressed="true" @endif wire:click="show_tab(false)">Images</button>
+                <button type="button" class="btn" @if(on_attachments) aria-pressed="true" @else aria-pressed="false" @endif wire:click="show_tab(true)">Attachments</button>
+            </div>
+            @if(on_attachments)
+                <section wire:key="attachment-tab" class="ox-action-form" aria-label="Manage attachments">
+                    @if(can_upload_attachment)
+                        <form class="ox-action-form" wire:submit="save_attachment">
+                            <label for="ox-attachment-upload">Choose an attachment</label>
+                            <input type="file" id="ox-attachment-upload" class="input" wire:model="attachment_upload">
+                            @error('attachment_upload') <p role="alert">{{ message }}</p> @enderror
+                            @if(attachment_ready)
+                                <button class="btn" type="submit" wire:loading.attr="disabled" wire:target="save_attachment">Save attachment</button>
+                            @endif
+                        </form>
+                    @endif
+                    @if(can_upload_attachment || editing_link || editing_file)
+                        <form class="ox-action-form" wire:submit="save_link">
+                            <label for="ox-attachment-name">Attachment name</label>
+                            <input id="ox-attachment-name" class="input" maxlength="255" wire:model="attachment_name" required>
+                            @if(!editing_file)
+                                <label for="ox-attachment-url">Link URL</label>
+                                <input id="ox-attachment-url" type="url" class="input" maxlength="2000" wire:model="attachment_url" required>
+                            @endif
+                            <div class="ox-action-row">
+                                <button class="btn" type="submit">@if(editing_link || editing_file) Update attachment @else Add link @endif</button>
+                                @if(editing_link || editing_file)
+                                    <button class="btn" type="button" data-variant="outline" wire:click="cancel_attachment_edit">Cancel</button>
+                                @endif
+                            </div>
+                        </form>
+                    @endif
+                    <ul class="ox-media-items">
+                        @foreach(att in attachments)
+                            <li wire:key="manager-attachment-{{ att.id }}">
+                                <a href="{{ att.url }}" rel="noopener">{{ att.name }}</a>
+                                <div class="ox-action-row">
+                                    @if(att.can_update)
+                                        <button type="button" class="btn" data-size="sm" data-variant="outline" wire:click="edit_attachment({{ att.id }})">Edit</button>
+                                    @endif
+                                    @if(att.can_delete)
+                                        <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="delete_attachment({{ att.id }})" wire:confirm="Delete this attachment?">Delete</button>
+                                    @endif
+                                </div>
+                            </li>
+                        @endforeach
+                    </ul>
+                </section>
+            @else
+                <section wire:key="image-tab" class="ox-action-form" aria-label="Manage images">
+                    @if(can_upload_image)
+                        <form class="ox-action-form" wire:submit="save_image">
+                            <label for="ox-image-upload">Choose an image</label>
+                            <input type="file" id="ox-image-upload" class="input" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" wire:model="image_upload">
+                            @error('image_upload') <p role="alert">{{ message }}</p> @enderror
+                            @if(preview_url != '')
+                                <img class="ox-media-preview" src="{{ preview_url }}" alt="Temporary image preview">
+                            @endif
+                            @if(image_ready)
+                                <button class="btn" type="submit" wire:loading.attr="disabled" wire:target="save_image">Save image</button>
+                            @endif
+                        </form>
+                    @endif
+                    <form class="ox-action-row" wire:submit="filter_gallery">
+                        <label for="ox-media-search">Search images</label>
+                        <input id="ox-media-search" class="input" type="search" maxlength="255" wire:model="search">
+                        <label for="ox-media-filter" class="sr-only">Image scope</label>
+                        <select id="ox-media-filter" class="select" wire:model="filter">
+                            <option value="all">All images</option>
+                            <option value="page">This page</option>
+                            <option value="user">My images</option>
+                        </select>
+                        <button class="btn" type="submit" data-variant="outline">Search</button>
+                    </form>
+                    @if(renaming)
+                        <form class="ox-action-row" wire:submit="rename_image">
+                            <label for="ox-image-name">Image name</label>
+                            <input id="ox-image-name" class="input" maxlength="255" wire:model="image_name" required>
+                            <button class="btn" type="submit">Rename image</button>
+                            <button class="btn" type="button" data-variant="outline" wire:click="cancel_image_edit">Cancel</button>
+                        </form>
+                    @endif
+                    <ul class="ox-media-items ox-media-grid">
+                        @foreach(image in images)
+                            <li wire:key="gallery-image-{{ image.id }}">
+                                <img class="ox-media-preview" src="{{ image.thumb }}" loading="lazy" alt="">
+                                <span>{{ image.name }}</span>
+                                <div class="ox-action-row">
+                                    <button type="button" class="btn ox-media-insert" data-size="sm" data-ox-insert-image="{{ image.url }}" data-alt="{{ image.name }}">Insert into page</button>
+                                    @if(image.can_update)
+                                        <button type="button" class="btn" data-size="sm" data-variant="outline" wire:click="edit_image({{ image.id }})">Rename</button>
+                                    @endif
+                                    @if(image.can_delete)
+                                        <button type="button" class="btn" data-size="sm" data-variant="ghost" wire:click="delete_image({{ image.id }})" wire:confirm="Delete this image? Pages using it will no longer display it.">Delete</button>
+                                    @endif
+                                </div>
+                            </li>
+                        @endforeach
+                    </ul>
+                    <div class="ox-action-row">
+                        @if(has_previous)
+                            <button class="btn" type="button" data-variant="outline" wire:click="page_gallery(false)">Previous</button>
+                        @endif
+                        @if(has_more)
+                            <button class="btn" type="button" data-variant="outline" wire:click="page_gallery(true)">Next</button>
+                        @endif
+                    </div>
+                </section>
+            @endif
+        </dialog>
+    @endif
+</div>

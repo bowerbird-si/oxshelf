@@ -319,7 +319,7 @@
     const nextDark = !root.classList.contains('dark');
     root.classList.toggle('dark', nextDark);
     const endpoint = shellMeta('ox-dark-toggle');
-    const csrf = shellMeta('csrf-token');
+    const csrf = shellMeta('csrf-token') || shellMeta('token');
     if (!endpoint || !csrf) return;
     try {
       const res = await fetch(endpoint, {
@@ -856,7 +856,8 @@
       else railBacklinks.append(buildBacklinksNode());
       const refLink = railBacklinks.querySelector('.ox-raillink');
       if (refLink instanceof HTMLAnchorElement) {
-        refLink.href = refUrl.href;
+        if (validatedBacklinks.length > 0) refLink.href = refUrl.href;
+        else refLink.removeAttribute('href');
         const refCount = refLink.querySelector('[data-ox-ref-count]');
         if (refCount) refCount.textContent = String(validatedBacklinks.length);
         refLink.hidden = validatedBacklinks.length === 0;
@@ -902,6 +903,7 @@
       return;
     }
     if (inlineEditor) return;
+    const fullPage = host.hasAttribute('data-auto-open');
     const active = { controller: new AbortController(), link, host, topbar, title, prose };
     inlineEditor = active;
     link.setAttribute('aria-busy', 'true');
@@ -913,16 +915,25 @@
       link.hidden = title.hidden = prose.hidden = true;
       document.querySelector('.ox-article')?.setAttribute('data-ox-editing', '');
       active.editor = await mountEditor({
-        host, topbar, nonce: PAGE_NONCE, signal: active.controller.signal, legacyUrl: link.href,
+        host, topbar, nonce: PAGE_NONCE, signal: active.controller.signal, initialMode: host.dataset.initialMode,
         csrf: $('meta[name="csrf-token"]')?.content ?? '',
         endpoint: new URL(`../ajax/pages/${host.dataset.pageId}/doc`, SHELL_URL).href,
         pickers: new URL('../ajax/editor', SHELL_URL).href,
-        loadMermaid, onFinish: stopInlineEditor, onPublish: updatePublishedPage,
+        loadMermaid,
+        onFinish: () => { if (stopInlineEditor() && fullPage) location.assign(link.href); },
+        onPublish: fullPage ? (result) => {
+          stopInlineEditor(true);
+          location.assign(result.page_url);
+        } : updatePublishedPage,
+        onDiscardPage: fullPage ? () => {
+          stopInlineEditor(true);
+          location.assign(link.href);
+        } : undefined,
       });
     } catch (error) {
       if (active.controller.signal.aborted) return;
       stopInlineEditor(true);
-      toast('Could not open inline editor', error.message || 'Use Shift-click to open the legacy editor.', 'error');
+      toast('Could not open inline editor', error.message || 'Use Shift-click to open the full-page editor.', 'error');
       link.focus();
     }
   }
@@ -962,6 +973,13 @@
     bindDialogFocusRestore();
     bindLibraryHeaderSync();
     showServerFlash();
+    const returnLink = $('#ox-editor-return');
+    if (returnLink && !inlineEditor) void beginInlineEditor(returnLink);
+    const create = $('#ox-create-draft[data-auto-start]');
+    if (create && !create.dataset.submitted) {
+      create.dataset.submitted = 'true';
+      create.requestSubmit(create.querySelector('[name="save_draft"]'));
+    }
   }
 
   const actions = {
@@ -1016,6 +1034,22 @@
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
 
+    const media = target.closest('[data-ox-media-open]');
+    const dialog = $('#ox-media-dialog');
+    if (media && dialog instanceof HTMLDialogElement && !media.closest('#prose')) {
+      if (!dialog.open) dialog.showModal();
+      const tabs = dialog.querySelectorAll('button[aria-pressed]');
+      tabs[media.dataset.oxMediaOpen === 'attachments' ? 1 : 0]?.click();
+      return;
+    }
+    const image = target.closest('[data-ox-insert-image]');
+    if (image && dialog?.contains(image)) {
+      dialog.close();
+      window.dispatchEvent(new CustomEvent('oxshelf:insert-image', {
+        detail: { src: image.dataset.oxInsertImage, alt: image.dataset.alt },
+      }));
+      return;
+    }
     const drawerTab = target.closest('dialog#toc-panel #toc-tabs [role="tab"]');
     if (drawerTab instanceof HTMLElement) {
       selectDrawerTab(drawerTab.closest('#toc-tabs'), drawerTab);
@@ -1470,4 +1504,473 @@
   }
   document.addEventListener('livewire:navigate', reset);
   window.addEventListener('popstate', reset);
+})();
+
+/* Delegated, CSP-safe controls for server-rendered settings and account forms. */
+(() => {
+  const selector = (ref) => `[refs~="${ref}"]`;
+  const ref = (root, name) => root?.querySelector(selector(name));
+  const all = (root, query) => Array.from(root.querySelectorAll(query));
+  const root = document.body;
+  if (!root.classList.contains('ox-form-shell')) return;
+  const mount = new URL('../', document.currentScript.src);
+  const local = (path) => new URL(path.replace(/^\//, ''), mount);
+  const formError = (inside, message) => {
+    let output = inside.querySelector('[data-ox-form-error]');
+    if (!output) {
+      output = document.createElement('p');
+      output.dataset.oxFormError = '';
+      output.setAttribute('role', 'alert');
+      output.className = 'text-neg';
+      inside.append(output);
+    }
+    output.textContent = message;
+  };
+  const fragment = async (url, signal) => {
+    const response = await fetch(url, { signal, redirect: 'error' });
+    if (!response.ok) throw new Error('The requested options could not be loaded.');
+    return new DOMParser().parseFromString(await response.text(), 'text/html').body;
+  };
+
+  function dropdown(toggle, open) {
+    const menu = ref(toggle.parentElement.closest('[component=dropdown], [components~=dropdown]'), 'dropdown@menu');
+    if (!menu) return;
+    if (open === undefined) open = toggle.getAttribute('aria-expanded') !== 'true';
+    toggle.setAttribute('aria-expanded', String(open));
+    menu.toggleAttribute('data-open', open);
+    if (open) {
+      const search = ref(menu, 'dropdown-search@searchInput');
+      if (search) { search.focus(); search.dispatchEvent(new Event('input', { bubbles: true })); }
+    }
+  }
+
+  function tab(button) {
+    const group = button.closest('[role=tablist]');
+    if (!group) return;
+    for (const other of all(group, '[role=tab]')) {
+      other.setAttribute('aria-selected', String(other === button));
+      const panel = document.getElementById(other.getAttribute('aria-controls'));
+      if (panel) panel.hidden = other !== button;
+    }
+  }
+
+  let rowSeq = 0;
+  function addRow(group) {
+    const model = ref(group, 'add-remove-rows@model');
+    if (!model) return;
+    const clone = model.cloneNode(true);
+    clone.removeAttribute('refs');
+    clone.removeAttribute('id');
+    clone.classList.remove('hidden');
+    const key = `new-${++rowSeq}`;
+    for (const input of all(clone, 'input, select, textarea')) {
+      input.name = input.name.replaceAll('randrowid', key);
+      input.value = '';
+      input.removeAttribute('id');
+      input.disabled = false;
+    }
+    model.before(clone);
+    clone.querySelector('input, select, textarea')?.focus();
+  }
+
+  function checkboxes(box, control) {
+    let fields = all(box, 'input[type=checkbox]:not(:disabled)');
+    if (control.matches(selector('permissions-table@toggle-row'))) {
+      const row = control.closest('.item-list-row');
+      if (row) fields = all(row, 'input[type=checkbox]:not(:disabled)');
+    } else if (control.matches(selector('permissions-table@toggle-column'))) {
+      const index = Array.prototype.indexOf.call(control.parentElement.children, control);
+      fields = all(box, '.item-list-row').flatMap((row) =>
+        row.children[index] ? all(row.children[index], 'input[type=checkbox]:not(:disabled)') : []);
+    }
+    const next = fields.some((input) => !input.checked);
+    fields.forEach((input) => { input.checked = next; input.dispatchEvent(new Event('change', { bubbles: true })); });
+  }
+
+  function move(row, direction) {
+    if (direction === 'up' && row.previousElementSibling) row.previousElementSibling.before(row);
+    if (direction === 'down' && row.nextElementSibling) row.nextElementSibling.after(row);
+  }
+
+  function order(list, by) {
+    const rows = all(list, ':scope > li[data-id]');
+    const compare = (a, b) => {
+      if (by === 'name') return a.dataset.name.localeCompare(b.dataset.name, undefined, { numeric: true });
+      if (by === 'created' || by === 'updated') return Number(a.dataset[by]) - Number(b.dataset[by]);
+      if (by === 'chaptersFirst' || by === 'chaptersLast') {
+        return (Number(a.dataset.type === 'chapter') - Number(b.dataset.type === 'chapter'))
+          * (by === 'chaptersFirst' ? -1 : 1);
+      }
+      return 0;
+    };
+    list.append(...rows.sort(compare));
+  }
+
+  function sortMove(row, action) {
+    if (action === 'up' || action === 'down') { move(row, action); return; }
+    const box = row.closest('.sort-box');
+    const main = box.querySelector('.sortable-page-list');
+    const chapter = row.parentElement.closest('li[data-type=chapter]');
+    if (action === 'book_start') main.prepend(row);
+    if (action === 'book_end') main.append(row);
+    if (action === 'before_chapter') chapter?.before(row);
+    if (action === 'after_chapter') chapter?.after(row);
+    if (row.dataset.type === 'page' && (action === 'prev_chapter' || action === 'next_chapter')) {
+      const hierarchy = all(main, ':scope > li');
+      const from = hierarchy.indexOf(chapter ?? row);
+      const toward = action === 'prev_chapter' ? hierarchy.slice(0, from).reverse() : hierarchy.slice(from + 1);
+      toward.find((candidate) => candidate.dataset.type === 'chapter')?.querySelector('ul').append(row);
+    }
+    if (action === 'prev_book' || action === 'next_book') {
+      const next = action === 'prev_book' ? box.previousElementSibling : box.nextElementSibling;
+      next?.querySelector('.sortable-page-list')?.append(row);
+    }
+  }
+
+  const typeahead = new WeakMap();
+  function searchUsers(input) {
+    const box = input.closest('[components~=dropdown-search]');
+    const output = ref(box, 'dropdown-search@listContainer');
+    const path = box?.getAttribute('option:dropdown-search:url');
+    if (!output || !path) return;
+    typeahead.get(input)?.abort();
+    const controller = new AbortController();
+    typeahead.set(input, controller);
+    const url = local(path);
+    url.searchParams.set('search', input.value);
+    setTimeout(async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const body = await fragment(url, controller.signal);
+        output.replaceChildren(...all(body, 'a.dropdown-search-item'));
+      } catch {
+        if (!controller.signal.aborted) output.textContent = 'Could not load matching users.';
+      }
+    }, 140);
+  }
+
+  function entitySearch(box, endpoint, kinds, permission, onSelect) {
+    const input = ref(box, 'entity-selector@search');
+    const output = ref(box, 'entity-selector@results');
+    const busy = ref(box, 'entity-selector@loading');
+    if (!input || !output) return;
+    let active;
+    const run = () => {
+      active?.abort();
+      const controller = new AbortController();
+      active = controller;
+      const url = local(endpoint || 'search/entity-selector');
+      url.searchParams.set('types', kinds);
+      url.searchParams.set('permission', permission);
+      if (input.value.trim()) url.searchParams.set('term', input.value.trim());
+      if (busy) busy.hidden = false;
+      setTimeout(async () => {
+        if (controller.signal.aborted) return;
+        try {
+          const body = await fragment(url, controller.signal);
+          if (!controller.signal.aborted) output.replaceChildren(...body.children);
+        } catch {
+          if (!controller.signal.aborted) output.textContent = 'Could not load matching items.';
+        } finally {
+          if (busy && active === controller) busy.hidden = true;
+        }
+      }, 140);
+    };
+    input.addEventListener('input', run);
+    output.addEventListener('click', (event) => {
+      const row = event.target.closest('a[data-entity-type][data-entity-id]');
+      if (!row) return;
+      event.preventDefault();
+      if (row.classList.contains('disabled')) return;
+      all(output, '[aria-current=true]').forEach((el) => el.removeAttribute('aria-current'));
+      row.setAttribute('aria-current', 'true');
+      onSelect(row);
+    });
+    run();
+  }
+
+  async function addSortBook(row) {
+    const sort = root.querySelector('[component=book-sort]');
+    const container = ref(sort, 'book-sort@sortContainer');
+    if (!container || all(container, '.sort-box').some((box) => box.dataset.id === row.dataset.entityId)) return;
+    try {
+      const target = new URL(row.href);
+      if (target.origin !== mount.origin || !target.pathname.startsWith(mount.pathname)) return;
+      target.pathname += '/sort-item';
+      const body = await fragment(target);
+      const box = body.querySelector('.sort-box');
+      if (box && !all(container, '.sort-box').some((other) => other.dataset.id === box.dataset.id)) container.append(box);
+    } catch { formError(sort, 'Could not load the selected book.'); }
+  }
+
+  for (const box of all(root, '[component=entity-selector]')) {
+    if (box.closest('#entity-selector-wrap')) continue;
+    const attr = (name) => box.getAttribute(`option:entity-selector:${name}`);
+    entitySearch(box, attr('search-endpoint'), attr('entity-types'), attr('entity-permission'), (row) => {
+      const input = ref(box, 'entity-selector@input');
+      input.value = `${row.dataset.entityType}:${row.dataset.entityId}`;
+      if (input.name === 'books_list') void addSortBook(row);
+    });
+  }
+
+  function pagePicker(box, choose) {
+    const value = ref(box, 'page-picker@input');
+    const display = ref(box, 'page-picker@display');
+    const placeholder = ref(box, 'page-picker@default-display');
+    const reset = ref(box, 'page-picker@reset-button');
+    const separator = ref(box, 'page-picker@button-seperator');
+    if (!choose) {
+      value.value = '';
+      reset.hidden = separator.hidden = display.hidden = true;
+      placeholder.hidden = false;
+      return;
+    }
+    const picker = ref(root, 'entity-selector-popup@selector');
+    if (!picker) return;
+    const overlay = document.createElement('dialog');
+    overlay.className = 'ox-media-dialog';
+    overlay.setAttribute('aria-label', 'Select a page');
+    const copy = picker.cloneNode(true);
+    const close = document.createElement('button');
+    close.className = 'button outline';
+    close.textContent = 'Cancel';
+    close.addEventListener('click', () => overlay.close());
+    overlay.append(copy, close);
+    root.append(overlay);
+    overlay.addEventListener('close', () => overlay.remove(), { once: true });
+    entitySearch(copy, box.getAttribute('option:page-picker:selector-endpoint'), 'page', 'view', (row) => {
+      value.value = row.dataset.entityId;
+      display.href = row.href;
+      display.textContent = row.querySelector('h4')?.textContent.trim() || row.dataset.entityId;
+      reset.hidden = separator.hidden = display.hidden = false;
+      placeholder.hidden = true;
+      overlay.close();
+    });
+    overlay.showModal();
+  }
+
+  root.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    const target = event.target;
+    const dropdownToggle = target.closest(selector('dropdown@toggle'));
+    for (const open of all(root, `${selector('dropdown@toggle')}[aria-expanded=true]`)) {
+      if (open !== dropdownToggle && !open.parentElement.contains(target)) dropdown(open, false);
+    }
+    if (dropdownToggle) { event.preventDefault(); dropdown(dropdownToggle); return; }
+    const trigger = target.closest('a, button, [role=tab]');
+    if (!trigger) return;
+    const mobile = trigger.matches(selector('header-mobile-toggle@toggle'));
+    if (mobile) {
+      const menu = ref(root, 'header-mobile-toggle@menu');
+      trigger.setAttribute('aria-expanded', String(menu.toggleAttribute('data-open')));
+    } else if (trigger.matches(selector('tri-layout@tab'))) {
+      ref(root, 'tri-layout@container').dataset.pane = trigger.dataset.tab;
+      all(root, selector('tri-layout@tab')).forEach((el) => el.setAttribute('aria-selected', String(el === trigger)));
+    } else if (trigger.matches('[role=tab]')) {
+      tab(trigger);
+    } else if (trigger.matches(selector('collapsible@trigger'))) {
+      trigger.setAttribute('aria-expanded', String(trigger.getAttribute('aria-expanded') !== 'true'));
+    } else if (trigger.matches('.notification .dismiss')) {
+      trigger.closest('.notification').hidden = true;
+    } else if (trigger.matches(selector('add-remove-rows@add'))) {
+      addRow(trigger.closest('[component=add-remove-rows], [components~=add-remove-rows]'));
+    } else if (trigger.matches('button.text-neg')) {
+      const group = trigger.closest('[component=add-remove-rows], [components~=add-remove-rows]');
+      const row = group?.getAttribute('option:add-remove-rows:row-selector');
+      if (row) trigger.closest(row)?.remove();
+    }
+
+    const permissions = trigger.closest('[component=permissions-table]');
+    if (permissions && trigger.matches('[refs^="permissions-table@toggle-"]')) {
+      event.preventDefault();
+      checkboxes(permissions, trigger);
+    }
+    const roleForm = trigger.closest('[component=entity-permissions]');
+    if (roleForm && trigger.dataset.roleId) {
+      const option = new Option(trigger.dataset.roleName, trigger.dataset.roleId);
+      ref(roleForm, 'entity-permissions@role-select')?.add(option);
+      trigger.closest('.item-list-row')?.remove();
+    }
+    const person = trigger.closest('a.dropdown-search-item');
+    if (person) {
+      const box = person.closest('[components~=user-select]');
+      const input = ref(box, 'user-select@input');
+      if (!input) return;
+      event.preventDefault();
+      input.value = person.dataset.id;
+      ref(box, 'user-select@user-info').textContent = person.textContent.trim();
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      dropdown(ref(box, 'dropdown@toggle'), false);
+    }
+    const picker = trigger.closest('[component=image-picker]');
+    if (picker && trigger.matches('[refs$="-button"]')) {
+      const remove = trigger.matches(selector('image-picker@remove-button'));
+      const resetInput = ref(picker, 'image-picker@reset-input');
+      const removeInput = ref(picker, 'image-picker@remove-input');
+      const image = ref(picker, 'image-picker@image');
+      ref(picker, 'image-picker@image-input').value = '';
+      resetInput.disabled = remove;
+      if (removeInput) removeInput.disabled = !remove;
+      image.hidden = remove;
+      if (!remove) image.src = picker.getAttribute('option:image-picker:default-image');
+    }
+    const listManager = trigger.closest('[component=shelf-sort], [component=sort-rule-manager]');
+    if (listManager) {
+      const shelf = listManager.getAttribute('component') === 'shelf-sort';
+      const configured = ref(listManager, shelf ? 'shelf-sort@shelf-book-list' : 'sort-rule-manager@configured-operations-list');
+      const available = ref(listManager, shelf ? 'shelf-sort@all-book-list' : 'sort-rule-manager@available-operations-list');
+      const row = trigger.closest('li[data-id]');
+      if (trigger.dataset.sort) order(configured, trigger.dataset.sort);
+      if (row && trigger.dataset.action) {
+        const action = trigger.dataset.action;
+        if (action === 'add' && !all(configured, 'li[data-id]').some((li) => li.dataset.id === row.dataset.id)) configured.append(row);
+        if (action === 'remove') {
+          if (all(available, 'li[data-id]').some((li) => li.dataset.id === row.dataset.id)) row.remove();
+          else available.append(row);
+        }
+        if (action.startsWith('move_')) move(row, action.slice(5));
+      }
+      ref(listManager, shelf ? 'shelf-sort@input' : 'sort-rule-manager@input').value =
+        all(configured, ':scope > li[data-id]').map((li) => li.dataset.id).join(',');
+    }
+    const pagePick = trigger.closest('[component=page-picker]');
+    if (pagePick && trigger.matches('[refs^="page-picker@"]') && trigger instanceof HTMLButtonElement) {
+      pagePicker(pagePick, trigger.matches(selector('page-picker@select-button')));
+    }
+    const colors = trigger.closest('[component=setting-color-picker]');
+    if (colors && trigger.matches('[refs^="setting-color-picker@"]')) {
+      const key = trigger.matches(selector('setting-color-picker@default-button')) ? 'default' : 'current';
+      const value = colors.getAttribute(`option:setting-color-picker:${key}`);
+      if (/^#[0-9a-f]{6}$/i.test(value)) ref(colors, 'setting-color-picker@input').value = value;
+    }
+    if (trigger.matches(selector('back-to-top@button'))) window.scrollTo({ top: 0 });
+    const layout = trigger.closest('[component=layout-editor]');
+    if (layout && trigger.dataset.action) {
+      const row = trigger.closest('[data-block-id]');
+      const columns = all(layout, selector('layout-editor@column'));
+      const enabled = columns.filter((col) => col.dataset.column !== 'unused');
+      const index = enabled.indexOf(row.parentElement);
+      const action = trigger.dataset.action;
+      if (action === 'remove') columns.find(col => col.dataset.column === 'unused')?.append(row);
+      if (action === 'add' && index === -1) enabled[0]?.append(row);
+      if (action === 'move_left' && index > 0) enabled[index - 1].append(row);
+      if (action === 'move_right' && index >= 0) enabled[index + 1]?.append(row);
+      if (action === 'move_up') move(row, 'up');
+      if (action === 'move_down') move(row, 'down');
+      const toggle = ref(row, 'dropdown@toggle');
+      if (toggle) dropdown(toggle, false);
+    }
+    const book = trigger.closest('.sort-box');
+    if (book && trigger.dataset.sort) {
+      all(book, '.sortable-page-list, .sortable-page-sublist').forEach((list) => order(list, trigger.dataset.sort));
+    }
+    if (book && trigger.dataset.move) sortMove(trigger.closest('li[data-id]'), trigger.dataset.move);
+  });
+
+  root.addEventListener('input', (event) => {
+    const input = event.target;
+    if (input.matches(selector('dropdown-search@searchInput'))) searchUsers(input);
+    if (input.matches(selector('shelf-sort@book-search'))) {
+      const list = ref(input.closest('[component=shelf-sort]'), 'shelf-sort@all-book-list');
+      all(list, 'li[data-name]').forEach((row) => {
+        row.hidden = !row.dataset.name.toLowerCase().includes(input.value.toLowerCase());
+      });
+    }
+  });
+
+  root.addEventListener('change', async (event) => {
+    const input = event.target;
+    if (input.matches(selector('api-nav@select')) && input.value.startsWith('#')) {
+      document.getElementById(input.value.slice(1))?.scrollIntoView();
+    }
+    const toggle = input.closest('[components~=toggle-switch]');
+    if (toggle && input.type === 'checkbox') {
+      toggle.querySelector('input[type=hidden]').value = String(input.checked);
+      const invite = toggle.closest('[component=new-user-password]');
+      if (invite) ref(invite, 'new-user-password@input-container').hidden = input.checked;
+    }
+    if (input.matches('[name="entity-permissions-inherit"]')) {
+      all(input.closest('.item-list-row'), 'input[name^="permissions["]').forEach((el) => { el.disabled = input.checked; });
+    }
+    if (input.matches('[name="events[all]"]')) {
+      all(input.closest('[component=webhook-events]'), 'input[name^="events["]').forEach((el) => {
+        if (el !== input) el.disabled = input.checked;
+      });
+    }
+    if (input.matches(selector('setting-homepage-control@type-control'))) {
+      ref(input.closest('[component=setting-homepage-control]'), 'setting-homepage-control@page-picker-container').hidden = input.value !== 'page';
+    }
+    if (input.matches(selector('entity-permissions@role-select')) && /^\d+$/.test(input.value)) {
+      const form = input.closest('form');
+      const kind = form.getAttribute('option:entity-permissions:entity-type');
+      const option = input.selectedOptions[0];
+      input.disabled = true;
+      try {
+        const body = await fragment(local(`permissions/form-row/${encodeURIComponent(kind)}/${option.value}`));
+        const row = body.querySelector('[component=permissions-table]');
+        if (!row) throw new Error('No permission row');
+        ref(form, 'entity-permissions@role-container').append(row);
+        option.remove();
+      } catch {
+        formError(form, 'Could not load permission controls for this role.');
+      } finally {
+        input.value = '';
+        input.disabled = false;
+      }
+    }
+  });
+
+  root.addEventListener('keydown', (event) => {
+    const toggle = event.target.closest(selector('dropdown@toggle'));
+    if (toggle && !(toggle instanceof HTMLButtonElement) && ['Enter', ' '].includes(event.key)) {
+      event.preventDefault();
+      dropdown(toggle);
+    }
+    if (event.key === 'Escape') {
+      for (const open of all(root, `${selector('dropdown@toggle')}[aria-expanded=true]`)) {
+        const focused = open.parentElement.contains(document.activeElement);
+        dropdown(open, false);
+        if (focused) open.focus();
+      }
+    }
+    const currentTab = event.target.closest('[role=tab]');
+    if (currentTab && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+      const buttons = all(currentTab.closest('[role=tablist]'), '[role=tab]');
+      const index = buttons.indexOf(currentTab);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+        : (index + (event.key === 'ArrowLeft' ? -1 : 1) + buttons.length) % buttons.length;
+      event.preventDefault();
+      tab(buttons[next]);
+      buttons[next].focus();
+    }
+  });
+
+  root.addEventListener('submit', (event) => {
+    if (!(event.target instanceof HTMLFormElement)) return;
+    const form = event.target;
+    if (form.matches('[component=layout-editor]')) {
+      const layout = Object.fromEntries(all(form, selector('layout-editor@column')).map((column) =>
+        [column.dataset.column, all(column, 'li[data-block-id]').map(row => row.dataset.blockId)]));
+      ref(form, 'layout-editor@input').value = JSON.stringify(layout);
+    }
+    const bookSort = form.closest('[component=book-sort]');
+    if (bookSort) {
+      const tree = all(bookSort, '.sort-box').flatMap((book) =>
+        all(book, '.sortable-page-list, .sortable-page-sublist').flatMap((list) =>
+          all(list, ':scope > li[data-id]').map((row, sort) => ({
+            type: row.dataset.type, id: row.dataset.id, sort,
+            book: book.dataset.id, parentChapter: list.closest('li[data-type=chapter]')?.dataset.id,
+          }))));
+      ref(bookSort, 'book-sort@input').value = JSON.stringify(tree);
+    }
+    const message = form.dataset.confirm;
+    if (message && !window.confirm(message)) event.preventDefault();
+  });
+
+  for (const notification of all(root, '.notification[option\\:notification\\:show="true"]')) {
+    notification.hidden = false;
+    if (notification.getAttribute('option:notification:auto-hide') === 'true') {
+      setTimeout(() => { notification.hidden = true; }, 5000);
+    }
+  }
 })();

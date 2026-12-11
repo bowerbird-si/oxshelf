@@ -77,10 +77,10 @@ REQUIRED_PUBLIC_ASSETS = [
     "loading_error.png",
     "logo.png",
     "user_avatar.png",
-    "dist/styles.css",
-    "dist/app.js",
-    "dist/wysiwyg.js",
-    "dist/markdown.js",
+    "dist/v2.css",
+    "dist/shell.js",
+    "dist/editor.js",
+    "dist/export-styles.css",
 ]
 
 # Documented intentional security divergences from upstream BookStack v26.09.3.
@@ -477,7 +477,7 @@ def parse_page_snapshot(base: str, status: int, headers: dict[str, str], html: s
             method = mm.group(1).upper() if mm else "GET"
         forms.append(f"{method} {act}")
     css_empty = re.findall(r"(--[a-z0-9-]+):\s*;", html)
-    has_styles = "/dist/styles.css" in html
+    has_styles = any(f"/dist/{name}.css" in html for name in ("v2", "styles", "export-styles"))
     meta_m = re.search(r'<div class="entity-meta">(.*?)</div>\s*</div>', html, re.S)
     meta = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", meta_m.group(1))).strip() if meta_m else ""
     blank_timestamps = bool(
@@ -699,7 +699,7 @@ def run_live_audit(
             continue
         if st == 200:
             if not snap["has_styles"]:
-                report.fail("live-layout", f"{path} missing /dist/styles.css (unstyled stub)")
+                report.fail("live-layout", f"{path} missing an application stylesheet (unstyled stub)")
             if snap["css_empty"]:
                 report.fail("live-css", f"{path} has {len(snap['css_empty'])} empty CSS custom properties")
             if snap["blank_timestamps"]:

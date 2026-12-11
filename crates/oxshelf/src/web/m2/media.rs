@@ -56,7 +56,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     GalleryFilter {
                         page: req.query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1),
                         uploaded_to: req.query.get("uploaded_to").map(page_id).transpose()?,
-                        filter_type: req.query.get("filter_type"),
+                        filter_type: req.query.get("filter_type").filter(|filter| *filter != "user"),
                         search: req.query.get("search"),
                     },
                 )

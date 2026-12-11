@@ -77,7 +77,7 @@
                     <div refs="collapsible@content" class="collapse-content">
                         <div class="flex-container-row justify-space-between gap-m wrap items-center">
                             <p class="text-small text-muted mb-none flex-2 min-width-m">{{ php::echo(trans('settings.users_mfa_reset_desc')) }}</p>
-                            <form action="{{ php::echo(url(context('app_url'), format('/settings/users/{}/mfa', php::strval(user.id)))) }}" method="POST" style="display: inline;">
+                            <form action="{{ php::echo(url(context('app_url'), format('/settings/users/{}/mfa', php::strval(user.id)))) }}" method="POST" class="inline">
                                 {!! csrf_field() !!}
                                 {!! method_field('DELETE') !!}
                                 <div class="dropdown-container" component="dropdown" option:dropdown:bubble-escapes="true">

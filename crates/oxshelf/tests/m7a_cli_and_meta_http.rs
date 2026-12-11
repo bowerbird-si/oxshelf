@@ -203,9 +203,9 @@ async fn metadata_is_mount_aware_escaped_and_stateless() -> Result {
                 "BookStack MIT License",
                 "registered trade mark",
                 "Rust crate licenses",
-                "Lexical",
-                "TinyMCE",
-                "JavaScript Distribution",
+                "OxShelf Editor JavaScript",
+                "Lucide and Feather Icons",
+                "Livewire CSS",
                 "Google Material Icons",
             ] {
                 assert!(body.contains(notice), "missing {notice}");

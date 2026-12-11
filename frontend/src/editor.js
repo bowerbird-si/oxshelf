@@ -128,7 +128,7 @@ function validIncludeTarget(input) {
 }
 
 export async function mountEditor(options) {
-  const { host, topbar, endpoint, pickers, csrf, nonce, signal, legacyUrl, onFinish, onPublish } = options;
+  const { host, topbar, endpoint, pickers, csrf, nonce, signal, initialMode, onDiscardPage, onFinish, onPublish } = options;
   async function request(url, method = 'GET', body) {
     const response = await fetch(url, {
       method, signal, cache: 'no-store',
@@ -165,7 +165,10 @@ export async function mountEditor(options) {
   if (!validPageState(state)) throw new Error('Invalid editor page state.');
   const draftUrl = `${endpoint}-draft`;
   const publishUrl = `${endpoint}-publish`;
-  let mode = state.editor === 'markdown' ? state.draft_mode ?? 'markdown' : 'blocks';
+  const sourceEnabled = (page) => page.editor === 'markdown' || initialMode === 'markdown';
+  const lossySourceSwitch = () => mode === 'markdown' && state.editor !== 'markdown' && !state.lossless;
+  const defaultMode = (page) => initialMode || (page.editor === 'markdown' ? page.draft_mode ?? 'markdown' : 'blocks');
+  let mode = defaultMode(state);
   let blocks;
   let source;
   let timer;
@@ -197,13 +200,16 @@ export async function mountEditor(options) {
   const cancel = button('Cancel', () => onFinish());
   const publish = button('Publish', () => void submit());
   const toggle = button('', () => void switchMode());
-  const legacy = element('a', { href: legacyUrl, className: 'btn' }, 'Legacy editor');
-  legacy.dataset.size = 'sm';
-  legacy.dataset.variant = 'ghost';
+  const discardButton = button('Discard draft', () => void discard());
+  const media = button('Images', () => {});
+  media.dataset.oxMediaOpen = 'images';
+  const attachments = button('Attachments', () => {});
+  attachments.dataset.oxMediaOpen = 'attachments';
+  media.hidden = attachments.hidden = !document.querySelector('#ox-media-dialog');
   editing.append(handle, editorPane, format, commands);
   region.append(alerts, title, editing);
   host.replaceChildren(region);
-  topbar.replaceChildren(status, toggle, legacy, cancel, publish);
+  topbar.replaceChildren(status, toggle, media, attachments, discardButton, cancel, publish);
 
   function setStatus(text) {
     status.textContent = text;
@@ -238,13 +244,11 @@ export async function mountEditor(options) {
       }));
       node.append(button('Discard draft', () => void discard()));
     }
-    if ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss) {
+    if ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss || lossySourceSwitch()) {
       const node = banner(mode === 'blocks'
         ? 'Some legacy formatting cannot be represented in blocks.'
         : 'This draft was derived from a lossy block conversion; some legacy formatting may be lost.');
       warningList(node, state.conversion_warnings);
-      const old = element('a', { href: legacyUrl }, 'Open the legacy editor');
-      node.append(old);
     }
     if (mode === 'markdown' && state.markdown_has_scene_loss) {
       banner('This page contains embedded drawing scene data stored only in blocks. Editing Markdown source will discard scene data on publish.');
@@ -255,7 +259,9 @@ export async function mountEditor(options) {
   function refreshControls() {
     publish.disabled = busy || Boolean(conflict);
     toggle.disabled = busy || Boolean(conflict);
-    toggle.hidden = state.editor !== 'markdown';
+    toggle.hidden = !sourceEnabled(state);
+    discardButton.hidden = !state.draft && !state.has_private_draft;
+    discardButton.disabled = busy;
     toggle.textContent = mode === 'blocks' ? 'Switch to Markdown' : 'Switch to Blocks';
   }
 
@@ -332,7 +338,7 @@ export async function mountEditor(options) {
           ? { markdown: state.raw_markdown }
           : mode === 'blocks'
             ? { doc: currentBlockDoc() }
-            : { markdown: currentMarkdown() }),
+            : { markdown: currentMarkdown(), ...(state.editor !== 'markdown' && { switch_to_markdown: true }) }),
     };
   }
 
@@ -347,7 +353,7 @@ export async function mountEditor(options) {
           ? { markdown: state.raw_markdown }
           : mode === 'blocks'
             ? { doc: currentBlockDoc() }
-            : { markdown: currentMarkdown() }),
+            : { markdown: currentMarkdown(), ...(state.editor !== 'markdown' && { switch_to_markdown: true }) }),
     };
   }
 
@@ -421,7 +427,7 @@ export async function mountEditor(options) {
   }
 
   async function discard() {
-    if (busy || !window.confirm('Discard your private draft and any unsaved changes?')) return;
+    if (busy || !window.confirm('Discard your draft and any unsaved changes?')) return;
     busy = true;
     editing.inert = title.inert = true;
     setStatus('Saving…');
@@ -430,12 +436,21 @@ export async function mountEditor(options) {
       // Use the generation last observed by the user or server conflict. A
       // newer draft written after that observation must not be deleted.
       const expected = discardGeneration ?? state.draft_generation;
-      const result = await request(draftUrl, 'DELETE', { expected_draft_generation: expected });
+      const result = await request(draftUrl, 'DELETE', {
+        expected_draft_generation: expected,
+        ...(state.draft && { unpublished: true }),
+      });
       signal.throwIfAborted();
+      if (state.draft && result.discarded === true && onDiscardPage) {
+        clearTimeout(timer);
+        version = saved = 0;
+        onDiscardPage();
+        return;
+      }
       if (!validPageState(result.page)) {
         throw new Error('Incomplete discard response.');
       }
-      const nextMode = result.page.editor === 'markdown' ? result.page.draft_mode ?? 'markdown' : 'blocks';
+      const nextMode = defaultMode(result.page);
       renderEditor(result.page, nextMode);
       clearTimeout(timer);
       state = result.page;
@@ -556,7 +571,7 @@ export async function mountEditor(options) {
       && state.markdown_has_scene_loss
       && (state.draft_has_block_only_scene || currentMarkdown() !== (state.published_markdown ?? ''));
     const htmlDiscardsScene = htmlPreserved && Boolean(state.markdown_has_scene_loss);
-    if (((!htmlPreserved && ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss))
+    if (((!htmlPreserved && ((mode === 'blocks' && !state.lossless) || state.draft_has_conversion_loss || lossySourceSwitch()))
       || htmlDiscardsScene
       || markdownDiscardsScene) && !confirm) {
       const list = [...(state.conversion_warnings ?? [])];
@@ -583,8 +598,8 @@ export async function mountEditor(options) {
       if (!validPublishResponse(result)) {
         throw new Error('Incomplete publish response.');
       }
-      onPublish(result);
       version = saved = 0;
+      onPublish(result);
     } catch (error) {
       if (signal.aborted) return;
       if (error.data?.code === 'conversion_loss_confirmation_required') {
@@ -619,7 +634,7 @@ export async function mountEditor(options) {
       const next = await request(endpoint);
       signal.throwIfAborted();
       if (!validPageState(next)) throw new Error('Invalid editor page state.');
-      const nextMode = next.editor === 'markdown' ? (mode === 'blocks' ? 'markdown' : 'blocks') : 'blocks';
+      const nextMode = sourceEnabled(next) && mode === 'blocks' ? 'markdown' : 'blocks';
       renderEditor(next, nextMode);
       state = next;
       mode = nextMode;
@@ -891,6 +906,20 @@ export async function mountEditor(options) {
     host.replaceChildren();
     topbar.replaceChildren();
   }
+  window.addEventListener('oxshelf:insert-image', ({ detail }) => {
+    if (busy || conflict || !detail?.src) return;
+    const url = new URL(detail.src, location.href);
+    if (!['http:', 'https:'].includes(url.protocol)) return;
+    const alt = String(detail.alt ?? '');
+    if (mode === 'blocks') {
+      blocks.chain().focus().insertContent({ type: 'blockImage', attrs: { src: detail.src, alt } }).run();
+    } else {
+      const label = alt.replace(/[\[\]\\]/g, '\\$&').replace(/[\r\n]/g, ' ');
+      const src = detail.src.replace(/[<>\s]/g, encodeURIComponent);
+      source.dispatch(source.state.replaceSelection(`![${label}](<${src}>)`));
+      source.focus();
+    }
+  }, { signal });
   signal.addEventListener('abort', destroy, { once: true });
   return { dirty: () => busy || Boolean(flight) || version !== saved, publish: submit };
 }

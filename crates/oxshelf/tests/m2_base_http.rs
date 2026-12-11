@@ -167,7 +167,7 @@ async fn mounted_multipart_and_typed_json_keep_csrf_and_method_rules() -> Result
 }
 
 #[tokio::test]
-async fn mounted_tinymce_assets_match_the_vendored_bundle() -> Result {
+async fn mounted_v2_assets_match_the_vendored_bundle() -> Result {
     // Static assets and path rejection must work without dialing a database.
     let pool = MySqlPoolOptions::new().connect_lazy("mysql://unused@127.0.0.1/unused")?;
     let session_dir = tempfile::tempdir()?;
@@ -177,17 +177,11 @@ async fn mounted_tinymce_assets_match_the_vendored_bundle() -> Result {
         FileSessions::new(session_dir.path(), Duration::from_secs(3600)),
     )?;
     for (name, mime) in [
-        ("tinymce.min.js", "text/javascript; charset=utf-8"),
-        ("themes/silver/theme.min.js", "text/javascript; charset=utf-8"),
-        ("models/dom/model.min.js", "text/javascript; charset=utf-8"),
-        // BookStack v26.09.3 ships tinymce-5 instead of oxide.
-        ("skins/ui/tinymce-5/skin.min.css", "text/css; charset=utf-8"),
-        ("plugins/table/plugin.min.js", "text/javascript; charset=utf-8"),
-        ("license.txt", "text/plain; charset=utf-8"),
+        ("v2.css", "text/css; charset=utf-8"),
+        ("shell.js", "text/javascript; charset=utf-8"),
+        ("editor.js", "text/javascript; charset=utf-8"),
     ] {
-        let uri = format!(
-            "/wiki/libs/tinymce/{name}?types[]=page&types[]=book&exact[]=hello&filters[created_by]=me&version=&version=pinned"
-        );
+        let uri = format!("/wiki/dist/{name}?types[]=page&version=pinned");
         let response = router
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty())?)
@@ -202,17 +196,16 @@ async fn mounted_tinymce_assets_match_the_vendored_bundle() -> Result {
             to_bytes(response.into_body(), 2 * MIB).await?.as_ref(),
             std::fs::read(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("public/libs/tinymce")
+                    .join("public/dist")
                     .join(name)
             )?,
         );
     }
     for path in [
-        "/libs/tinymce/tinymce.min.js",
-        "/wiki/libs/tinymce/themes/../tinymce.min.js",
-        "/wiki/libs/tinymce/themes/%2e%2e/tinymce.min.js",
-        "/wiki/libs/tinymce/themes%2f../tinymce.min.js",
-        "/wiki/libs/tinymce/themes/%252e%252e/tinymce.min.js",
+        "/dist/editor.js",
+        "/wiki/dist/app.js",
+        "/wiki/dist/styles.css",
+        "/wiki/dist/%2e%2e/editor.js",
     ] {
         let response = router
             .clone()
