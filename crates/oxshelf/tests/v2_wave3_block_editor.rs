@@ -1567,6 +1567,218 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
             .any(|w| w.as_str().is_some_and(|s| !s.contains("drawing scene"))),
         "missing inferred base loss warning on NULL-warnings draft: {nw_warnings:?}"
     );
+
+    // Round 7 regressions:
+    // 1) Legacy Markdown autosave sending BOTH nonempty markdown and rendered
+    //    HTML over a lossy HTML-backed private draft must preserve loss warnings.
+    let legacy_both = wiki
+        .page("Legacy Both Base", "markdown", "", Some("# Clean"))
+        .await?;
+    let lb_doc = format!("/ajax/pages/{}/doc", legacy_both.entity.key.id);
+    let lb_publish = format!("/ajax/pages/{}/doc-publish", legacy_both.entity.key.id);
+    wiki.repo
+        .save_draft(
+            &wiki.admin,
+            legacy_both.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                html: Some("<p><sub>Legacy Private Loss</sub></p>"),
+                markdown: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let lb_legacy_res = wiki
+        .client
+        .put(format!(
+            "{}/ajax/page/{}/save-draft",
+            wiki.base, legacy_both.entity.key.id
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("markdown", "# Replaced via Legacy"),
+            ("html", "<h1>Replaced via Legacy</h1>"),
+        ])
+        .send()
+        .await?;
+    assert_eq!(lb_legacy_res.status(), StatusCode::OK);
+    let lb_after = wiki.editor(Method::GET, &lb_doc, None, StatusCode::OK).await?;
+    assert_eq!(lb_after["draft_has_conversion_loss"], true);
+    let lb_pub_blocked = wiki
+        .editor(
+            Method::POST,
+            &lb_publish,
+            Some(json!({
+                "expected_revision_count": lb_after["revision_count"],
+                "expected_draft_generation": lb_after["draft_generation"],
+                "markdown": "# Replaced via Legacy",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(lb_pub_blocked["code"], "conversion_loss_confirmation_required");
+
+    // 2) Markdown autosave over an unpublished lossy HTML page keeps the original
+    //    HTML on the page row so discarding the draft recovers it verbatim.
+    let unpub_recover = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpub Recover"),
+                editor: Some("markdown"),
+                html: Some("<p><sub>Recoverable Unpublished HTML</sub></p>"),
+                markdown: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ur_doc = format!("/ajax/pages/{}/doc", unpub_recover.entity.key.id);
+    let ur_draft = format!("/ajax/pages/{}/doc-draft", unpub_recover.entity.key.id);
+    let ur_open = wiki.editor(Method::GET, &ur_doc, None, StatusCode::OK).await?;
+    let ur_md_save = wiki
+        .editor(
+            Method::POST,
+            &ur_draft,
+            Some(json!({
+                "expected_revision_count": ur_open["revision_count"],
+                "expected_draft_generation": ur_open["draft_generation"],
+                "markdown": "# Pending Markdown Conversion",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ur_md_save["draft_has_conversion_loss"], true);
+    let ur_discarded = wiki
+        .editor(
+            Method::DELETE,
+            &ur_draft,
+            Some(json!({"expected_draft_generation": ur_md_save["draft_generation"]})),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ur_discarded["page"]["html_draft"], true);
+    let ur_page = wiki
+        .repo
+        .resolve_link(&wiki.admin, unpub_recover.entity.key.id)
+        .await?
+        .expect("unpublished page")
+        .page;
+    assert!(
+        ur_page.html.contains("<sub>Recoverable Unpublished HTML</sub>"),
+        "discarding pending Markdown draft must recover untouched unpublished HTML: {}",
+        ur_page.html
+    );
+
+    // 3) Older non-scene unpublished block draft with NULL warnings over a lossy
+    //    base keeps its inferred warnings across a body-only Markdown autosave.
+    let unpub_null_warn = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpub Null Warn"),
+                editor: Some("markdown"),
+                html: Some(""),
+                markdown: Some("# Base\n\n<sub>Unpublished Base Loss</sub>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let unw_doc = format!("/ajax/pages/{}/doc", unpub_null_warn.entity.key.id);
+    let unw_draft = format!("/ajax/pages/{}/doc-draft", unpub_null_warn.entity.key.id);
+    let unw_publish = format!("/ajax/pages/{}/doc-publish", unpub_null_warn.entity.key.id);
+    let unw_open = wiki.editor(Method::GET, &unw_doc, None, StatusCode::OK).await?;
+    let unw_block = wiki
+        .editor(
+            Method::POST,
+            &unw_draft,
+            Some(edit(
+                &unw_open,
+                json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Plain block"}]}]}),
+            )),
+            StatusCode::OK,
+        )
+        .await?;
+    wiki.pool
+        .acquire()
+        .await?
+        .execute(Sql::new(sqlx::AssertSqlSafe(format!(
+            "UPDATE {rev_docs_table} SET conversion_warnings=NULL"
+        ))))
+        .await?;
+    let unw_md = wiki
+        .editor(
+            Method::POST,
+            &unw_draft,
+            Some(json!({
+                "expected_revision_count": unw_block["revision_count"],
+                "expected_draft_generation": unw_block["draft_generation"],
+                "markdown": "# Converted Body Only",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(unw_md["draft_has_conversion_loss"], true);
+    let unw_pub_blocked = wiki
+        .editor(
+            Method::POST,
+            &unw_publish,
+            Some(json!({
+                "expected_revision_count": unw_md["revision_count"],
+                "expected_draft_generation": unw_md["draft_generation"],
+                "markdown": "# Converted Body Only",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(unw_pub_blocked["code"], "conversion_loss_confirmation_required");
+
+    // 4) Title-only publish of an HTML-backed page/draft must preserve stored
+    //    HTML verbatim without re-running the purifier over untouched markup.
+    let raw_html_page = wiki.page("Raw Policy HTML", "markdown", "", Some("")).await?;
+    let raw_markup = "<p>Keep</p><style>.custom-policy{color:blue}</style>";
+    let page_data_table = TablePrefix::new("wave3_")?.quoted_table(DbKind::Sqlite, "entity_page_data");
+    wiki.pool
+        .acquire()
+        .await?
+        .execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "UPDATE {page_data_table} SET html=?,markdown='' WHERE page_id=?"
+            )))
+            .bind(raw_markup)
+            .bind(i64::try_from(raw_html_page.entity.key.id)?),
+        )
+        .await?;
+    let rh_doc = format!("/ajax/pages/{}/doc", raw_html_page.entity.key.id);
+    let rh_publish = format!("/ajax/pages/{}/doc-publish", raw_html_page.entity.key.id);
+    let rh_open = wiki.editor(Method::GET, &rh_doc, None, StatusCode::OK).await?;
+    assert_eq!(rh_open["html_draft"], true);
+    wiki.editor(
+        Method::POST,
+        &rh_publish,
+        Some(json!({
+            "expected_revision_count": rh_open["revision_count"],
+            "expected_draft_generation": rh_open["draft_generation"],
+            "name": "Raw Policy HTML Renamed",
+        })),
+        StatusCode::OK,
+    )
+    .await?;
+    let rh_after = wiki
+        .repo
+        .resolve_link(&wiki.admin, raw_html_page.entity.key.id)
+        .await?
+        .expect("published raw HTML page")
+        .page;
+    assert_eq!(
+        rh_after.html, raw_markup,
+        "title-only publish must not re-purify or alter untouched stored HTML"
+    );
     Ok(())
 }
 

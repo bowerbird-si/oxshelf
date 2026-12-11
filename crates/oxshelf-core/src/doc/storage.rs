@@ -454,6 +454,7 @@ pub(super) struct PrivateDoc {
     json: Option<String>,
     warnings_json: Option<String>,
     html: String,
+    text: String,
     markdown: String,
     updated_at: Option<time::OffsetDateTime>,
 }
@@ -467,6 +468,7 @@ crate::db::row_projection!(PrivateDoc {
     json,
     warnings_json,
     html,
+    text,
     markdown,
     updated_at
 });
@@ -497,8 +499,16 @@ impl PrivateDoc {
         &self.html
     }
 
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
     pub(super) fn markdown(&self) -> &str {
         &self.markdown
+    }
+
+    pub(super) fn has_doc(&self) -> bool {
+        self.json.is_some()
     }
 
     pub(super) fn is_html_backed(&self) -> bool {
@@ -741,7 +751,7 @@ impl Repository {
             "SELECT r.id AS revision_id,r.name AS title,d.base_revision_count AS base_revision,
                     d.known_stale AS known_stale,d.draft_generation AS generation,
                     d.doc_schema_version AS version,d.doc AS json,
-                    d.conversion_warnings AS warnings_json,r.html,r.markdown,r.updated_at
+                    d.conversion_warnings AS warnings_json,r.html,r.text,r.markdown,r.updated_at
              FROM {revs} r LEFT JOIN {docs} d ON d.revision_id=r.id
              WHERE r.page_id=? AND r.created_by=? AND r.type='update_draft'
              ORDER BY r.updated_at{},r.id DESC LIMIT 1",
@@ -764,7 +774,7 @@ impl Repository {
             "SELECT r.id AS revision_id,r.name AS title,d.base_revision_count AS base_revision,
                     d.known_stale AS known_stale,d.draft_generation AS generation,
                     d.doc_schema_version AS version,d.doc AS json,
-                    d.conversion_warnings AS warnings_json,r.html,r.markdown,r.updated_at
+                    d.conversion_warnings AS warnings_json,r.html,r.text,r.markdown,r.updated_at
              FROM {revs} r LEFT JOIN {docs} d ON d.revision_id=r.id
              WHERE r.id=?"
         )))
