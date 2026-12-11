@@ -449,7 +449,18 @@ pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<
                     .editor_mention_candidates(actor, query)
                     .await?
                     .into_iter()
-                    .map(|user| json!({"id": user.id, "name": user.name}))
+                    .filter_map(|user| {
+                        let candidate = json!({
+                            "type": "doc",
+                            "content": [{
+                                "type": "paragraph",
+                                "content": [{"type": "mention", "attrs": {"userId": user.id, "label": &user.name}}]
+                            }]
+                        });
+                        oxshelf_core::doc::validate(&candidate)
+                            .ok()
+                            .map(|_| json!({"id": user.id, "name": user.name}))
+                    })
                     .collect::<Vec<_>>();
                 return Ok(Json(json!({"items":items})).into_response());
             }
@@ -459,6 +470,16 @@ pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<
                 .into_iter()
                 .filter_map(|(id, name, slug, book_name, book_slug)| {
                     let target = format!("{book_slug}/{name}");
+                    let candidate = json!({
+                        "type": "doc",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "wikilink", "attrs": {"target": &target}}]
+                        }]
+                    });
+                    if oxshelf_core::doc::validate(&candidate).is_err() {
+                        return None;
+                    }
                     let probe = format!("[[{target}]]");
                     let links = oxshelf_core::knowledge_graph::parse_wikilinks(&probe);
                     if !links

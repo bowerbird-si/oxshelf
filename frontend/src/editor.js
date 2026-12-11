@@ -3,7 +3,9 @@ import { keymap, EditorView, drawSelection } from '@codemirror/view';
 import { EditorState } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
-import { schemaExtensions, safeUrl, toEditor, toWire } from './editor-schema.js';
+import {
+  parseLosslessJson, safeUrl, schemaExtensions, stringifyLosslessJson, toEditor, toWire,
+} from './editor-schema.js';
 
 function element(tag, props = {}, text) {
   const node = Object.assign(document.createElement(tag), props);
@@ -25,6 +27,18 @@ function button(text, fn, variant = 'outline') {
   return node;
 }
 
+function validIncludeTarget(input) {
+  if (!input || input.length + 5 > 512) return false;
+  const hash = input.indexOf('#');
+  const page = hash === -1 ? input : input.slice(0, hash);
+  const section = hash === -1 ? null : input.slice(hash + 1);
+  if (!/^\d+$/u.test(page)) return false;
+  const id = BigInt(page);
+  if (id < 1n || id > 18446744073709551615n) return false;
+  if (section !== null && !/^[A-Za-z][A-Za-z0-9_.:-]{0,254}$/u.test(section)) return false;
+  return true;
+}
+
 export async function mountEditor(options) {
   const { host, topbar, endpoint, pickers, csrf, nonce, signal, legacyUrl, onFinish, onPublish } = options;
   async function request(url, method = 'GET', body) {
@@ -32,10 +46,18 @@ export async function mountEditor(options) {
       method, signal, cache: 'no-store',
       ...(body && {
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-        body: JSON.stringify(body),
+        body: stringifyLosslessJson(body),
       }),
     });
-    const data = await response.json().catch(() => ({}));
+    const text = await response.text().catch(() => '');
+    let data = {};
+    if (text) {
+      try {
+        data = parseLosslessJson(text);
+      } catch {
+        data = {};
+      }
+    }
     if (!response.ok) throw Object.assign(new Error(data.error || data.message || 'Editor request failed.'), { data });
     return data;
   }
@@ -538,7 +560,7 @@ export async function mountEditor(options) {
         return true;
       })],
       ['Include page', () => fieldModal('Include target', 'Page ID or ID#heading', (input) => {
-        if (!/^[1-9]\d*(?:#[\w.-]+)?$/u.test(input)) return false;
+        if (!validIncludeTarget(input)) return false;
         menuInsert({ type: 'includeTag', attrs: { target: `{{@${input}}}` } }, trigger);
         return true;
       })],

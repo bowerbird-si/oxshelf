@@ -462,6 +462,32 @@ async fn editor_permission_and_hierarchy_for_documents_and_pickers() -> Result {
     let items = get(picker).await?;
     assert!(items.headers()["cache-control"].to_str()?.contains("no-store"));
     assert_eq!(items.json::<Value>().await?["items"][0]["name"], "Visible child");
+    // Round 15 Finding 2: pages whose title cannot pass doc validation (such as
+    // containing `&`) must be excluded from the wikilink picker so selecting a
+    // suggestion never blocks autosave or publish.
+    let _amp_page = wiki
+        .page("Research & Design", "wysiwyg", "<p>Ampersand</p>", None)
+        .await?;
+    let _clean_page = wiki
+        .page("Research Guide", "wysiwyg", "<p>Clean</p>", None)
+        .await?;
+    let research_items = get("/ajax/editor/wikilinks?q=Research")
+        .await?
+        .json::<Value>()
+        .await?["items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !research_items
+            .iter()
+            .any(|item| item["name"] == "Research & Design"),
+        "wikilink picker must omit titles rejected by doc validation: {research_items:?}"
+    );
+    assert!(
+        research_items.iter().any(|item| item["name"] == "Research Guide"),
+        "wikilink picker must still offer doc-valid titles: {research_items:?}"
+    );
     wiki.hide(parent.entity.key, role).await?;
     assert_eq!(get(&doc).await?.status(), StatusCode::NOT_FOUND);
     assert_eq!(get(picker).await?.json::<Value>().await?["items"], json!([]));
@@ -2763,7 +2789,7 @@ async fn chromium(strict: bool) -> Result {
             ]},
             {"type":"callout","attrs":{"kind":"info"},"content":[{"type":"paragraph","content":[{"type":"text","text":"Note body"}]}]},
             {"type":"details","attrs":{"summary":"Initial summary","open":false},"content":[{"type":"paragraph","content":[{"type":"text","text":"Detail body"}]}]},
-            {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"Clip Diagram","scene":{"elements":[{"id":"clip-1"}]}}},
+            {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"Clip Diagram","scene":{"elements":[{"id":"clip-1","bigId":9007199254740993_u64}]}}},
             {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"String Scene","scene":"drawio-42"}},
             {"type":"drawing","attrs":{"kind":"excalidraw","src":"/docs/logo.png","alt":"Array Scene","scene":["step-a"]}},
             {"type":"image","attrs":{"src":"/docs/logo.png","alt":"Standalone Image","title":"Stand"}},

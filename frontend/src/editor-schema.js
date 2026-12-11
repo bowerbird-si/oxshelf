@@ -1,6 +1,130 @@
 import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { undo, redo, history } from '@tiptap/pm/history';
 
+export class RawJson {
+  constructor(raw) {
+    this.raw = raw;
+  }
+}
+
+export function stringifyLosslessJson(value) {
+  if (value instanceof RawJson) return value.raw;
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined || typeof item === 'function' || typeof item === 'symbol'
+      ? 'null' : stringifyLosslessJson(item))).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const entries = [];
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined && typeof entry !== 'function' && typeof entry !== 'symbol') {
+        entries.push(`${JSON.stringify(key)}:${stringifyLosslessJson(entry)}`);
+      }
+    }
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function parseLosslessJson(text) {
+  const parsed = JSON.parse(text);
+  if (!text.includes('"drawing"') || !text.includes('"scene"')) return parsed;
+  const len = text.length;
+  let pos = 0;
+  const sceneRanges = new WeakMap();
+  const skipWs = () => {
+    while (pos < len) {
+      const code = text.charCodeAt(pos);
+      if (code === 32 || code === 9 || code === 10 || code === 13) pos += 1;
+      else break;
+    }
+  };
+  const scanString = () => {
+    pos += 1;
+    while (pos < len) {
+      const code = text.charCodeAt(pos);
+      if (code === 92) pos += 2;
+      else if (code === 34) { pos += 1; return; }
+      else pos += 1;
+    }
+  };
+  const skipValue = () => {
+    skipWs();
+    const ch = text[pos];
+    if (ch === '"') {
+      scanString();
+      return;
+    }
+    if (ch === '{' || ch === '[') {
+      const close = ch === '{' ? '}' : ']';
+      pos += 1;
+      let depth = 1;
+      while (pos < len && depth > 0) {
+        const cur = text[pos];
+        if (cur === '"') scanString();
+        else if (cur === '{' || cur === '[') { depth += 1; pos += 1; }
+        else if (cur === '}' || cur === ']') { depth -= 1; pos += 1; }
+        else pos += 1;
+      }
+      if (close === '}') return;
+      return;
+    }
+    while (pos < len) {
+      const code = text.charCodeAt(pos);
+      if (code === 32 || code === 9 || code === 10 || code === 13 || code === 44 || code === 125 || code === 93) break;
+      pos += 1;
+    }
+  };
+  const walk = (node) => {
+    skipWs();
+    const ch = text[pos];
+    if (ch === '{') {
+      pos += 1;
+      let sceneRange = null;
+      while (pos < len) {
+        skipWs();
+        if (text[pos] === '}') { pos += 1; break; }
+        const kStart = pos;
+        scanString();
+        const key = JSON.parse(text.slice(kStart, pos));
+        skipWs();
+        pos += 1;
+        skipWs();
+        if (key === 'scene') {
+          const vStart = pos;
+          skipValue();
+          sceneRange = [vStart, pos];
+        } else {
+          walk(node && typeof node === 'object' ? node[key] : undefined);
+        }
+        skipWs();
+        if (text[pos] === ',') pos += 1;
+      }
+      if (sceneRange && node && typeof node === 'object') sceneRanges.set(node, sceneRange);
+      if (node && typeof node === 'object' && node.type === 'drawing' && node.attrs && typeof node.attrs === 'object') {
+        const range = sceneRanges.get(node.attrs);
+        if (range) node.attrs.rawScene = text.slice(range[0], range[1]);
+      }
+      return;
+    }
+    if (ch === '[') {
+      pos += 1;
+      let index = 0;
+      while (pos < len) {
+        skipWs();
+        if (text[pos] === ']') { pos += 1; break; }
+        walk(Array.isArray(node) ? node[index] : undefined);
+        index += 1;
+        skipWs();
+        if (text[pos] === ',') pos += 1;
+      }
+      return;
+    }
+    skipValue();
+  };
+  walk(parsed);
+  return parsed;
+}
+
 const attrs = (defaults) => Object.fromEntries(Object.entries(defaults).map(([name, value]) => [
   name, { default: value, rendered: false, parseHTML: () => undefined },
 ]));
@@ -311,22 +435,35 @@ export function schemaExtensions(renderMermaid) {
       (e) => ({ summary: e.dataset.summary ?? '', open: e.dataset.open === 'true' }),
     ),
     node('drawing', { group: 'block', atom: true }, null, undefined, {
-      addAttributes: () => attrs({ ...id, kind: 'excalidraw', src: null, alt: null, scene: null }),
+      addAttributes: () => attrs({ ...id, kind: 'excalidraw', src: null, alt: null, scene: null, rawScene: null }),
       parseHTML: () => [{
         tag: 'div[data-ox-drawing]',
         priority: 60,
         getAttrs: (e) => {
           const p = parseJsonAttr(e, 'data-ox-drawing');
           if (!p) return false;
-          const scene = (p.scene !== null && typeof p.scene === 'object') || typeof p.scene === 'string'
+          let scene = (p.scene !== null && typeof p.scene === 'object') || typeof p.scene === 'string'
             ? p.scene
             : null;
+          let rawScene = null;
+          if (typeof p.rawScene === 'string') {
+            try {
+              const checked = JSON.parse(p.rawScene);
+              if ((checked !== null && typeof checked === 'object') || typeof checked === 'string') {
+                scene = checked;
+                rawScene = p.rawScene;
+              }
+            } catch {
+              rawScene = null;
+            }
+          }
           return {
             id: typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id'),
             kind: p.kind === 'drawio' ? 'drawio' : 'excalidraw',
             src: safeUrl(p.src),
             alt: typeof p.alt === 'string' ? p.alt : null,
             scene,
+            rawScene,
           };
         },
       }],
@@ -435,11 +572,14 @@ export function toWire({ type, attrs: attributes, content, marks, text }, parent
   const wireType = type === 'blockImage' ? 'image' : type;
   const filtered = Object.fromEntries(Object.entries(attributes ?? {}).filter(([key, value]) =>
     value != null
-    && !['colwidth'].includes(key)
+    && !['colwidth', 'rawScene'].includes(key)
     && !(value === '' && ['id', 'language'].includes(key))
     && !(wireType === 'orderedList' && key === 'start' && value === 1)
     && !((wireType === 'tableCell' || wireType === 'tableHeader') && (key === 'colspan' || key === 'rowspan') && value === 1)
   ));
+  if (wireType === 'drawing' && typeof attributes?.rawScene === 'string') {
+    filtered.scene = new RawJson(attributes.rawScene);
+  }
   const allowMarks = wireType === 'text' && parentType !== 'codeBlock';
   return {
     type: wireType,

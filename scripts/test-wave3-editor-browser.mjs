@@ -417,9 +417,20 @@ async function run() {
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-callout select')?.value"), 'warning');
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-details input[placeholder=\"Details summary\"]')?.value"), 'Updated summary');
   // Cutting and pasting the document must remove nodes on cut, autosave a newer
-  // generation after paste, and preserve object/string/array drawing scenes,
-  // zero-ID/empty-label mentions, mermaid, callout, and details.
-  const beforePaste = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  // generation after paste, and preserve object/string/array drawing scenes
+  // (including >2^53 integers like 9007199254740993), zero-ID/empty-label
+  // mentions, mermaid, callout, and details.
+  // First verify a title-only Blocks autosave preserves 9007199254740993 losslessly.
+  await cdp.eval(`(() => {
+    const input = document.querySelector('.ox-edit-title');
+    input.value = 'Diagram Page Precision';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await cdp.waitFor(status('Draft saved'), 'title-only Blocks autosave with >2^53 scene integer');
+  const beforePasteText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
+  assert.ok(beforePasteText.includes('9007199254740993'),
+    `title-only Blocks autosave must preserve 9007199254740993 losslessly, got: ${beforePasteText}`);
+  const beforePaste = JSON.parse(beforePasteText);
   await cdp.eval("document.querySelector('.tiptap').focus()");
   await keys('a', 'KeyA', 2);
   await cdp.eval(`(() => {
@@ -442,20 +453,56 @@ async function run() {
   await cdp.waitFor("document.querySelectorAll('.ox-edit-drawing').length === 3 && document.querySelectorAll('.ox-edit-mermaid').length >= 2",
     'paste restored all three drawing nodes and mermaid blocks');
   await cdp.waitFor(status('Draft saved'), 'cut-and-paste autosave status');
-  const pastedDoc = await (async () => {
+  const { text: pastedText, parsed: pastedDoc } = await (async () => {
     const deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
-      const current = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
-      if (current.draft_generation > beforePaste.draft_generation) return current;
+      const text = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
+      const parsed = JSON.parse(text);
+      if (parsed.draft_generation > beforePaste.draft_generation) return { text, parsed };
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     throw new Error(`Timed out waiting for draft_generation > ${beforePaste.draft_generation}`);
   })();
+  assert.ok(pastedText.includes('9007199254740993'),
+    `cut-and-paste autosave must preserve 9007199254740993 losslessly, got: ${pastedText}`);
   assert.deepEqual(
     pastedDoc.doc,
     beforePaste.doc,
     'cut-and-paste restored the complete document identically',
   );
+  // Round 15 Finding 3: Include dialog must reject 42#2nd (digit-leading
+  // section ID rejected by server) and accept 42#part:one (colon allowed by
+  // server), then autosave cleanly without 422.
+  await click('.ox-edit-handle');
+  await clickText('Include page');
+  await cdp.waitFor("Boolean(document.querySelector('.ox-edit-dialog input[aria-label=\"Include target\"]'))", 'Include dialog opened');
+  await cdp.eval(`(() => {
+    const field = document.querySelector('.ox-edit-dialog input[aria-label="Include target"]');
+    field.value = '42#2nd';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.ox-edit-dialog button[type="submit"]').click();
+  })()`);
+  assert.equal(await cdp.eval("Boolean(document.querySelector('.ox-edit-dialog')?.open)"), true,
+    'Include dialog must reject 42#2nd and stay open');
+  await cdp.eval(`(() => {
+    const field = document.querySelector('.ox-edit-dialog input[aria-label="Include target"]');
+    field.value = '42#part:one';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.ox-edit-dialog button[type="submit"]').click();
+  })()`);
+  await cdp.waitFor("!document.querySelector('.ox-edit-dialog')?.open", 'Include dialog accepted 42#part:one and closed');
+  await cdp.waitFor(status('Draft saved'), 'Include 42#part:one autosaved cleanly');
+  const includeText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
+  assert.ok(includeText.includes('{{@42#part:one}}'), 'Include target 42#part:one persisted');
+  assert.ok(includeText.includes('9007199254740993'), '9007199254740993 still lossless after Include autosave');
+  // Publish and confirm 9007199254740993 survives publish losslessly as well.
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'Diagram page published');
+  const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
+  assert.ok(publishedText.includes('9007199254740993'),
+    `publish must preserve 9007199254740993 losslessly, got: ${publishedText}`);
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen published Diagram page');
   const pastedDrawings = pastedDoc.doc.content.filter((node) => node.type === 'drawing');
   assert.equal(pastedDrawings.length, 3, 'all three drawing nodes persisted after cut-and-paste');
   assert.equal(pastedDrawings[0].attrs.scene?.elements?.[0]?.id, 'clip-1');
