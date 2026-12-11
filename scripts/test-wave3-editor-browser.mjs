@@ -428,8 +428,9 @@ async function run() {
     window.__wave3Clipboard = dt;
     root.dispatchEvent(new ClipboardEvent('cut', { clipboardData: dt, bubbles: true, cancelable: true }));
   })()`);
-  assert.equal(await cdp.eval("document.querySelectorAll('.ox-edit-drawing, .ox-edit-mermaid').length"), 0,
-    'cut removed drawing and mermaid nodes');
+  assert.equal(await cdp.eval(
+    "document.querySelectorAll('.ox-edit-drawing, .ox-edit-mermaid, .ox-edit-callout, .ox-edit-details, .ox-edit-task, .ox-edit-token, .tiptap img, .tiptap pre').length",
+  ), 0, 'cut removed all custom blocks, tokens, images, and code blocks');
   assert.equal(await cdp.eval("window.__wave3Clipboard.getData('text/html').includes('data-ox-drawing')"), true,
     'cut serialized drawing payload into clipboard HTML');
   await cdp.eval(`(() => {
@@ -458,6 +459,11 @@ async function run() {
   assert.equal(pastedDrawings[0].attrs.scene?.elements?.[0]?.id, 'clip-1');
   assert.equal(pastedDrawings[1].attrs.scene, 'drawio-42');
   assert.deepEqual(pastedDrawings[2].attrs.scene, ['step-a']);
+  const pastedBlockImg = pastedDoc.doc.content.find((node) => node.type === 'image');
+  assert.deepEqual(pastedBlockImg?.attrs, { src: '/docs/logo.png', alt: 'Standalone Image', title: 'Stand' },
+    'standalone block image survived cut-and-paste as top-level block image');
+  const pastedCodeLangs = pastedDoc.doc.content.filter((node) => node.type === 'codeBlock').map((n) => n.attrs?.language);
+  assert.deepEqual(pastedCodeLangs, ['c#', 'foo.bar'], 'c# and foo.bar codeBlock languages survived cut-and-paste');
   const mentionPara = pastedDoc.doc.content.find((node) => node.type === 'paragraph'
     && node.content?.some((child) => child.type === 'mention'));
   const pastedMention = mentionPara?.content?.find((child) => child.type === 'mention');
@@ -468,6 +474,9 @@ async function run() {
     'callout kind survived cut-and-paste');
   assert.ok(pastedDoc.doc.content.some((node) => node.type === 'details' && node.attrs.summary === 'Updated summary'),
     'details summary survived cut-and-paste');
+  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'taskList'
+    && node.content?.[0]?.attrs?.checked === true),
+    'checked taskItem survived cut-and-paste');
   await cdp.eval(`window.wave3Navigations = 0;
     document.addEventListener('livewire:navigated', () => window.wave3Navigations++);`);
   phase = 'wire navigation';

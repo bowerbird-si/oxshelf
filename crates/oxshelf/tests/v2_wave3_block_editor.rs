@@ -2015,6 +2015,158 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .load_page_doc_for_edit(&wiki.admin, unpub_bodyless.entity.key.id)
         .await?;
     assert_eq!(ub_reopen.title, "Original Bodyless Title");
+
+    // Round 10 Finding 1: unchanged legacy Markdown publish (no private draft,
+    // title-only change) must preserve an already-published canonical scene.
+    let uls_pub_page = wiki
+        .repo
+        .resolve_link(&wiki.admin, unpub_legacy_scene.entity.key.id)
+        .await?
+        .expect("published scene page")
+        .page;
+    let legacy_md_rename = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, uls_pub_page.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("name", "Legacy Renamed Published Scene"),
+            ("markdown", uls_pub_page.markdown.replace('\n', "\r\n").as_str()),
+            ("html", "<p>Rendered preview</p>"),
+        ])
+        .send()
+        .await?;
+    assert_eq!(legacy_md_rename.status(), StatusCode::FOUND);
+    let uls_after_rename = wiki.editor(Method::GET, &uls_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        uls_after_rename["doc"]["content"][1]["attrs"]["scene"], "drawio-legacy-9",
+        "title-only legacy Markdown publish must preserve the published canonical scene"
+    );
+
+    // Round 10 Finding 2 & 3: unchanged legacy WYSIWYG publish (posting the
+    // Markdown-projected HTML from Editor::Wysiwyg) preserves a scene-only private
+    // draft update AND records a version revision snapshot for the new scene.
+    let wysiwyg_scene = wiki.page("WYSIWYG Scene", "wysiwyg", "<p>Init</p>", None).await?;
+    let ws_doc = format!("/ajax/pages/{}/doc", wysiwyg_scene.entity.key.id);
+    let ws_draft = format!("/ajax/pages/{}/doc-draft", wysiwyg_scene.entity.key.id);
+    let ws_publish = format!("/ajax/pages/{}/doc-publish", wysiwyg_scene.entity.key.id);
+    let ws_open = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &ws_publish,
+        Some(edit(
+            &ws_open,
+            json!({
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Same body"}]},
+                    {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "W", "scene": "scene-v1"}}
+                ]
+            }),
+        )),
+        StatusCode::OK,
+    )
+    .await?;
+    let ws_before_revs = wiki
+        .repo
+        .list_revisions(&wiki.admin, wysiwyg_scene.entity.key.id)
+        .await?
+        .len();
+    let ws_v1 = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &ws_draft,
+        Some(edit(
+            &ws_v1,
+            json!({
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Same body"}]},
+                    {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "W", "scene": "scene-v2"}}
+                ]
+            }),
+        )),
+        StatusCode::OK,
+    )
+    .await?;
+    let ws_draft_rev = wiki
+        .repo
+        .user_draft(&wiki.admin, wysiwyg_scene.entity.key.id)
+        .await?
+        .expect("wysiwyg private draft");
+    let (ws_form_html, _) =
+        oxshelf_core::editors::Editor::TinyMce.content(ws_draft_rev.html, ws_draft_rev.markdown, None)?;
+    let ws_pub_page = wiki
+        .repo
+        .resolve_link(&wiki.admin, wysiwyg_scene.entity.key.id)
+        .await?
+        .expect("wysiwyg page")
+        .page;
+    let ws_legacy_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, ws_pub_page.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("name", "WYSIWYG Scene"), ("html", ws_form_html.as_str())])
+        .send()
+        .await?;
+    assert_eq!(ws_legacy_res.status(), StatusCode::FOUND);
+    let ws_after = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        ws_after["doc"]["content"][1]["attrs"]["scene"], "scene-v2",
+        "unchanged legacy WYSIWYG form publish must preserve the private draft's scene-v2"
+    );
+    let ws_after_revs = wiki
+        .repo
+        .list_revisions(&wiki.admin, wysiwyg_scene.entity.key.id)
+        .await?
+        .len();
+    assert_eq!(
+        ws_after_revs,
+        ws_before_revs + 1,
+        "scene-only legacy publish must record a new version snapshot"
+    );
+
+    // Round 10 Finding 4: initial publish via publish_draft_under must honor
+    // REVISION_LIMIT=0 by pruning the initial version revision.
+    let zero_limit_cfg = OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("APP_URL", &wiki.base),
+        ("REVISION_LIMIT", "0"),
+    ])?;
+    let zero_repo = Repository::new(wiki.pool.clone(), TablePrefix::new("wave3_")?).with_content_options(
+        oxshelf_core::entities::ContentOptions::from_config(&zero_limit_cfg),
+    );
+    let zero_draft = zero_repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Zero Limit Initial"),
+                editor: Some("markdown"),
+                markdown: Some("# Pruned"),
+                html: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let zero_pub = zero_repo
+        .publish_draft_under(&wiki.admin, zero_draft.entity.key.id, &Default::default(), None)
+        .await?;
+    assert!(
+        zero_repo
+            .list_revisions(&wiki.admin, zero_pub.entity.key.id)
+            .await?
+            .is_empty(),
+        "initial publish must prune revisions when REVISION_LIMIT=0"
+    );
     Ok(())
 }
 
@@ -2096,8 +2248,10 @@ async fn chromium(strict: bool) -> Result {
             {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"Clip Diagram","scene":{"elements":[{"id":"clip-1"}]}}},
             {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"String Scene","scene":"drawio-42"}},
             {"type":"drawing","attrs":{"kind":"excalidraw","src":"/docs/logo.png","alt":"Array Scene","scene":["step-a"]}},
+            {"type":"image","attrs":{"src":"/docs/logo.png","alt":"Standalone Image","title":"Stand"}},
             {"type":"paragraph","content":[{"type":"text","text":"Zero mention: "},{"type":"mention","attrs":{"userId":0,"label":""}}]},
-            {"type":"codeBlock","attrs":{"language":"rust"},"content":[{"type":"text","text":"let code_value = 1;"}]}
+            {"type":"codeBlock","attrs":{"language":"c#"},"content":[{"type":"text","text":"let code_value = 1;"}]},
+            {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
     let (reader, _) = wiki.account(false).await?;

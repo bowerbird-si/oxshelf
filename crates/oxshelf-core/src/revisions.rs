@@ -818,7 +818,7 @@ impl Repository {
                 .is_some_and(|md| !md.is_empty() || input.html.is_none_or(str::is_empty));
             let preserves_scene_draft = existing
                 .as_ref()
-                .is_some_and(|draft| draft_preserves_scene(draft, input));
+                .is_some_and(|draft| draft_preserves_scene(draft, input, self.content));
             if !confirm_conversion_loss
                 && !preserves_scene_draft
                 && body_supplied
@@ -1139,7 +1139,7 @@ impl Repository {
                 .is_some_and(|md| !md.is_empty() || input.html.is_none_or(str::is_empty));
             let preserves_scene_draft = existing
                 .as_ref()
-                .is_some_and(|draft| draft_preserves_scene(draft, input));
+                .is_some_and(|draft| draft_preserves_scene(draft, input, self.content));
             if !confirm_conversion_loss
                 && body_supplied
                 && !preserves_scene_draft
@@ -1309,7 +1309,7 @@ impl Repository {
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
         let chapter = page.entity.chapter_id.filter(|id| *id != 0);
         let preserved_scene_doc = if let Some(draft) = self.private_doc_on(db, actor, &page).await?
-            && draft_preserves_scene(&draft, input)
+            && draft_preserves_scene(&draft, input, self.content)
         {
             draft.validated_doc()
         } else {
@@ -1360,6 +1360,7 @@ impl Repository {
         if let Some(doc) = &preserved_scene_doc {
             self.write_revision_doc(db, revision, doc, 0).await?;
         }
+        self.prune_revisions(db, page_id).await?;
         let activity = self
             .record_activity(db, actor.id(), "page_create", key(page_id), "")
             .await?;
@@ -1530,7 +1531,7 @@ impl Repository {
         let preserved_scene_doc = if api.is_none()
             && generation.is_none()
             && let Some(draft) = self.private_doc_on(&mut tx, actor, &page).await?
-            && draft_preserves_scene(&draft, &input)
+            && draft_preserves_scene(&draft, &input, self.content)
         {
             draft.validated_doc()
         } else {
@@ -1556,13 +1557,12 @@ impl Repository {
             (VersionSource::Input, input)
         };
         if matches!(source, VersionSource::Input)
-            && generation.is_some()
-            && page.editor == "markdown"
-            && input.markdown.is_some_and(|md| md == page.markdown)
+            && api.is_none()
             && self.canonical_doc_on(&mut tx, &page).await?.is_some()
+            && matches_stored_projection(&page.html, &page.markdown, &input, self.content)
         {
-            // Publishing unchanged derived Markdown over a canonical block page
-            // must preserve the canonical document (including drawing scenes).
+            // Publishing unchanged derived Markdown or WYSIWYG HTML over a canonical
+            // block page (from v2 or legacy forms) must preserve the canonical document.
             input.markdown = None;
             input.html = None;
         }
@@ -1596,6 +1596,12 @@ impl Repository {
         }
         let id = page.entity.key.id;
         let old = (page.entity.name.clone(), page.html.clone(), page.markdown.clone());
+        let prev_canonical = match &source {
+            VersionSource::RestoreDoc(_) | VersionSource::CanonicalDoc { .. } => {
+                self.canonical_doc_on(db, &page).await?
+            }
+            _ => None,
+        };
         let summary = input.summary.map(str::trim).unwrap_or_default();
         if let Some(name) = input.name {
             self.rename(db, &mut page.entity, name).await?;
@@ -1626,7 +1632,13 @@ impl Repository {
                 None
             }
         };
+        let doc_changed = restore_doc.is_some_and(|doc| {
+            prev_canonical
+                .as_ref()
+                .is_none_or(|prev| prev.as_json() != doc.as_json())
+        });
         let changed = restore
+            || doc_changed
             || !summary.is_empty()
             || old.0 != page.entity.name
             || old.1 != page.html
@@ -2358,27 +2370,74 @@ fn same_line_endings(a: &str, b: &str) -> bool {
     a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
 }
 
-fn draft_preserves_scene(draft: &block_doc::PrivateDoc, input: &PageInput<'_>) -> bool {
-    if !draft.has_block_only_scene() {
-        return false;
-    }
+fn matches_stored_projection(
+    stored_html: &str,
+    stored_markdown: &str,
+    input: &PageInput<'_>,
+    content: ContentOptions,
+) -> bool {
     if input.html.is_none() && input.markdown.is_none() {
         return true;
     }
     let matches_markdown = input
         .markdown
-        .is_some_and(|md| same_line_endings(md, draft.markdown()))
-        && (!draft.markdown().is_empty()
+        .is_some_and(|md| same_line_endings(md, stored_markdown))
+        && (!stored_markdown.is_empty()
             || input
                 .html
-                .is_none_or(|html| html.is_empty() || same_line_endings(html, draft.html())));
-    let matches_html = input
-        .html
-        .is_some_and(|html| same_line_endings(html, draft.html()))
-        && input
-            .markdown
-            .is_none_or(|md| md.is_empty() || same_line_endings(md, draft.markdown()));
-    matches_markdown || matches_html
+                .is_none_or(|html| html.is_empty() || same_line_endings(html, stored_html)));
+    if matches_markdown {
+        return true;
+    }
+    if !input
+        .markdown
+        .is_none_or(|md| md.is_empty() || same_line_endings(md, stored_markdown))
+    {
+        return false;
+    }
+    let Some(submitted_html) = input.html else {
+        return false;
+    };
+    if same_line_endings(submitted_html, stored_html) {
+        return true;
+    }
+    if !stored_markdown.is_empty() {
+        if let Ok(md_html) = crate::markdown::markdown_to_html(stored_markdown) {
+            if same_line_endings(submitted_html, &md_html) {
+                return true;
+            }
+            if let Ok((_, purified)) = ContentOptions::default().prepare(&md_html)
+                && same_line_endings(submitted_html, &purified)
+            {
+                return true;
+            }
+            if let Ok((_, purified)) = content.prepare(&md_html)
+                && same_line_endings(submitted_html, &purified)
+            {
+                return true;
+            }
+        }
+    } else {
+        if let Ok((_, purified)) = ContentOptions::default().prepare(stored_html)
+            && same_line_endings(submitted_html, &purified)
+        {
+            return true;
+        }
+        if let Ok((_, purified)) = content.prepare(stored_html)
+            && same_line_endings(submitted_html, &purified)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn draft_preserves_scene(
+    draft: &block_doc::PrivateDoc,
+    input: &PageInput<'_>,
+    content: ContentOptions,
+) -> bool {
+    draft.has_block_only_scene() && matches_stored_projection(draft.html(), draft.markdown(), input, content)
 }
 
 fn scene_loss_warnings(

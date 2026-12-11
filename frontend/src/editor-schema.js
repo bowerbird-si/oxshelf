@@ -140,11 +140,27 @@ function imageAttrs(e) {
 function image(name, inline) {
   return node(name, { group: inline ? 'inline' : 'block', inline, atom: true, draggable: true }, null, undefined, {
     addAttributes: () => attrs({ src: null, alt: null, title: null }),
-    parseHTML: () => !inline ? [] : [{ tag: 'img[src]', getAttrs: imageAttrs }],
-    renderHTML: ({ node: n }) => ['img', {
-      src: safeUrl(n.attrs.src), alt: n.attrs.alt, title: n.attrs.title, loading: 'lazy',
-    }],
+    parseHTML: () => inline
+      ? [{ tag: 'img[src]', getAttrs: imageAttrs }]
+      : [{
+        tag: 'figure[data-ox-block-image]',
+        priority: 60,
+        getAttrs: (e) => {
+          const img = e.querySelector('img[src]');
+          return img ? imageAttrs(img) : false;
+        },
+      }],
+    renderHTML: ({ node: n }) => {
+      const img = ['img', {
+        src: safeUrl(n.attrs.src), alt: n.attrs.alt, title: n.attrs.title, loading: 'lazy',
+      }];
+      return inline ? img : ['figure', { 'data-ox-block-image': '' }, img];
+    },
   });
+}
+
+function readCodeLanguage(e) {
+  return e.firstElementChild?.className.match(/^language-([A-Za-z0-9_+.#-]{1,64})$/u)?.[1] ?? null;
 }
 
 const mark = (name, tag, selector = tag, keys = []) => Mark.create({
@@ -182,10 +198,10 @@ export function schemaExtensions(renderMermaid) {
       addInputRules() { return [wrappingInputRule({ find: /^> $/, type: this.type })]; },
     }),
     node('codeBlock', { ...block('text*'), marks: '', code: true, defining: true }, 'pre',
-      (e) => ({ ...getId(e), language: e.firstElementChild?.className.match(/^language-([\w+-]+)$/u)?.[1] }), {
+      (e) => ({ ...getId(e), language: readCodeLanguage(e) }), {
         addAttributes: () => attrs({ ...id, language: null }),
         parseHTML: () => [{ tag: 'pre', preserveWhitespace: 'full', getAttrs: (e) => ({
-          ...getId(e), language: e.firstElementChild?.className.match(/^language-([\w+-]+)$/u)?.[1],
+          ...getId(e), language: readCodeLanguage(e),
         }) }],
         renderHTML: ({ node: n }) => ['pre', { id: n.attrs.id }, ['code', { class: n.attrs.language ? `language-${n.attrs.language}` : null }, 0]],
       }),
