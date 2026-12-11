@@ -158,7 +158,12 @@ export function parseLosslessJson(text) {
 }
 
 const attrs = (defaults) => Object.fromEntries(Object.entries(defaults).map(([name, value]) => [
-  name, { default: value, rendered: false, parseHTML: () => undefined },
+  name, {
+    default: value,
+    rendered: false,
+    parseHTML: () => undefined,
+    ...(name === 'id' ? { keepOnSplit: false } : {}),
+  },
 ]));
 const id = { id: null };
 const el = (tag, properties = {}, text) => {
@@ -597,7 +602,26 @@ export function schemaExtensions(renderMermaid) {
         );
         return [
           history(),
-          new Plugin({ props: { clipboardSerializer } }),
+          new Plugin({
+            props: { clipboardSerializer },
+            appendTransaction(transactions, _oldState, newState) {
+              if (!transactions.some((tr) => tr.docChanged)) return null;
+              const seen = new Set();
+              let nextTr = null;
+              newState.doc.descendants((child, pos) => {
+                const nodeId = child.attrs?.id;
+                if (typeof nodeId === 'string' && nodeId) {
+                  if (seen.has(nodeId)) {
+                    if (!nextTr) nextTr = newState.tr;
+                    nextTr.setNodeMarkup(pos, undefined, { ...child.attrs, id: null });
+                  } else {
+                    seen.add(nodeId);
+                  }
+                }
+              });
+              return nextTr;
+            },
+          }),
         ];
       },
       addKeyboardShortcuts() {

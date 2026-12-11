@@ -13,6 +13,7 @@ mermaid.initialize({
 });
 
 let sequence = 0;
+const activeIds = new Set();
 const NS = 'http://www.w3.org/2000/svg';
 const elements = new Set(('svg g path rect circle ellipse line polyline polygon text tspan title desc ' +
   'defs marker clipPath mask linearGradient radialGradient stop').split(' '));
@@ -43,6 +44,24 @@ function clean(source) {
   return node;
 }
 
+function allocateDiagramId() {
+  const existing = new Set(activeIds);
+  for (const el of document.querySelectorAll('[id]')) {
+    if (el.id) existing.add(el.id);
+  }
+  while (true) {
+    const candidate = `ox-diagram-${++sequence}`;
+    const wrapper = `d${candidate}`;
+    const frame = `i${candidate}`;
+    if (!existing.has(candidate) && !existing.has(wrapper) && !existing.has(frame)) {
+      activeIds.add(candidate);
+      activeIds.add(wrapper);
+      activeIds.add(frame);
+      return candidate;
+    }
+  }
+}
+
 export async function renderMermaid(code) {
   // Configuration is controlled by this module, never by document authors.
   // Click statements are unnecessary in a reader preview, and HTML labels
@@ -57,13 +76,17 @@ export async function renderMermaid(code) {
   sandbox.className = 'ox-mermaid-measure';
   sandbox.setAttribute('aria-hidden', 'true');
   document.body.append(sandbox);
+  const diagramId = allocateDiagramId();
   try {
-    const { svg } = await mermaid.render(`ox-diagram-${++sequence}`, source, sandbox);
+    const { svg } = await mermaid.render(diagramId, source, sandbox);
     const parsed = new DOMParser().parseFromString(svg, 'image/svg+xml').documentElement;
     const safe = clean(parsed);
     if (!safe || safe.localName !== 'svg') throw new Error('Invalid diagram output');
     return safe;
   } finally {
+    activeIds.delete(diagramId);
+    activeIds.delete(`d${diagramId}`);
+    activeIds.delete(`i${diagramId}`);
     sandbox.remove();
   }
 }

@@ -615,6 +615,11 @@ async function run() {
 
   phase = 'diagram';
   await navigate(fixture.diagram, "document.querySelectorAll('#prose .ox-mermaid-output svg').length >= 2");
+  assert.equal(
+    await cdp.eval("document.querySelector('#prose h2#dox-diagram-1')?.textContent ?? null"),
+    'Mermaid Protected Heading',
+    'Mermaid cleanup must not remove a prose heading owning dox-diagram-1',
+  );
   // Round 31 P3: initial server render must detect occupied ox-toc-drawer-* IDs
   // in prose and bump the drawer prefix to ox-toc-drawer-2 before any edit.
   assert.ok(
@@ -892,6 +897,52 @@ async function run() {
     "!document.querySelector('dialog#toc-panel')?.open",
     'clicking a drawer TOC link closes dialog#toc-panel even when prose contains h2#toc-panel',
   );
+  // Round 33 P2 & P3: Mermaid cleanup must keep h2#dox-diagram-1 intact after
+  // publish too, and splitting a heading with an explicit ID in the middle must
+  // preserve the original anchor on one half and assign a distinct anchor to the other.
+  assert.equal(
+    await cdp.eval("document.querySelector('#prose h2#dox-diagram-1')?.textContent ?? null"),
+    'Mermaid Protected Heading',
+    'Mermaid cleanup preserved h2#dox-diagram-1 after inline publish',
+  );
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen Diagram page to split anchored heading');
+  await cdp.eval(`(() => {
+    const heading = document.querySelector('.tiptap h2#dox-diagram-1');
+    const textNode = heading?.firstChild;
+    if (!textNode) throw new Error('missing h2#dox-diagram-1 text node');
+    const range = document.createRange();
+    range.setStart(textNode, 'Mermaid '.length);
+    range.setEnd(textNode, 'Mermaid '.length);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  })()`);
+  await keys('Enter', 'Enter');
+  await cdp.waitFor(
+    "document.querySelectorAll('.tiptap h2').length === 7",
+    'splitting anchored heading produced a second h2 in the editor',
+  );
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'Diagram page published after splitting anchored heading');
+  const splitHeadings = await cdp.eval(`(() => {
+    const first = document.querySelector('#prose h2#dox-diagram-1');
+    const second = [...document.querySelectorAll('#prose h2')].find((el) => el.textContent.trim() === 'Protected Heading');
+    const tocLinks = [...document.querySelectorAll('aside.ox-rail [data-ox-editor-rail-toc] .ox-toc a')]
+      .map((a) => [a.textContent.trim(), a.getAttribute('href')]);
+    return {
+      firstText: first?.textContent.trim() ?? null,
+      secondId: second?.id ?? null,
+      distinct: Boolean(first && second && first.id && second.id && first.id !== second.id),
+      tocFirst: tocLinks.find(([t]) => t === 'Mermaid')?.[1] ?? null,
+      tocSecond: tocLinks.find(([t]) => t === 'Protected Heading')?.[1] ?? null,
+    };
+  })()`);
+  assert.equal(splitHeadings.firstText, 'Mermaid', 'first half kept original dox-diagram-1 anchor');
+  assert.equal(splitHeadings.distinct, true, `split heading halves must have distinct IDs: ${JSON.stringify(splitHeadings)}`);
+  assert.equal(splitHeadings.tocFirst, '#dox-diagram-1', 'first TOC link targets original anchor');
+  assert.equal(splitHeadings.tocSecond, `#${splitHeadings.secondId}`, 'second TOC link targets fresh unique anchor');
+  assert.notEqual(splitHeadings.tocSecond, '#dox-diagram-1', 'second TOC link must not alias first anchor');
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
   assert.ok(publishedText.includes('9007199254740993'),
     `publish must preserve 9007199254740993 losslessly, got: ${publishedText}`);

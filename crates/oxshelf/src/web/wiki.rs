@@ -3212,14 +3212,18 @@ async fn v2_prose_for_actor(
         .filter_map(|node| node.attr("id").map(|id| id.to_string()))
         .collect::<std::collections::HashSet<_>>();
     let mut index = 0;
+    let mut seen_heading_ids = std::collections::HashSet::new();
     for node in doc.select("h1,h2,h3,h4,h5,h6").nodes() {
-        if node.attr("id").is_some_and(|id| !id.is_empty()) {
+        if let Some(existing) = node.attr("id").filter(|id| !id.is_empty())
+            && seen_heading_ids.insert(existing.to_string())
+        {
             continue;
         }
         let id = loop {
             index += 1;
             let id = format!("ox-heading-{index}");
             if ids.insert(id.clone()) {
+                seen_heading_ids.insert(id.clone());
                 break id;
             }
         };
