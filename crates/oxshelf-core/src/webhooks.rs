@@ -938,6 +938,38 @@ impl<'a> WebhookRepo<'a> {
             }))
     }
 
+    /// Returns whether `candidate` matches the currently stored primary signing secret for
+    /// `webhook_id` in constant time, verifying permissions under the domain lock.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, admin: &oxshelf_core::auth::UserContext, key: &oxshelf_core::config::AppKey) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::webhooks::WebhookRepo;
+    /// let current = WebhookRepo::new(repo).matches_primary_secret(admin, 1, key, "oxwhsec_demo").await?;
+    /// let _ = current;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn matches_primary_secret(
+        &self,
+        actor: &UserContext,
+        webhook_id: u32,
+        app_key: &AppKey,
+        candidate: &str,
+    ) -> DomainResult<bool> {
+        actor.require(Permission::SettingsManage)?;
+        let mut tx = self.0.begin_domain().await?;
+        let fresh = self.0.user_context_on(&mut tx, actor.id()).await?;
+        fresh.require(Permission::SettingsManage)?;
+        self.get_on(&mut tx, webhook_id, false).await?;
+        let row = self.secret_row_on(&mut tx, webhook_id).await?;
+        tx.commit().await?;
+        let Some(primary_ct) = row.and_then(|row| row.secret_ciphertext) else {
+            return Ok(false);
+        };
+        let current = decrypt_webhook_secret(app_key, webhook_id, &primary_ct)?;
+        Ok(bool::from(current.as_bytes().ct_eq(candidate.as_bytes())))
+    }
+
     pub(crate) async fn has_succeeded_delivery(
         &self,
         webhook_id: u32,
@@ -984,12 +1016,12 @@ impl<'a> WebhookRepo<'a> {
                 ))?;
                 signing_secrets.push(decrypt_webhook_secret(key, webhook_id, primary_ct)?);
                 if let Some(prev_ct) = prev_ct_opt {
-                    if prev_ct.is_empty() {
-                        return Err(DomainError::Invalid("Webhook signing secret decryption failed"));
-                    }
+                    // Fail closed on ANY non-NULL malformed or empty previous ciphertext,
+                    // even if its overlap window has expired or is missing.
+                    let prev_secret = decrypt_webhook_secret(key, webhook_id, prev_ct)?;
                     let now = OffsetDateTime::now_utc();
                     if row.rotation_expires_at.is_some_and(|expires| expires > now) {
-                        signing_secrets.push(decrypt_webhook_secret(key, webhook_id, prev_ct)?);
+                        signing_secrets.push(prev_secret);
                     }
                 }
             }

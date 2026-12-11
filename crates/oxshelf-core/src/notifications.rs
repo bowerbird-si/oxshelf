@@ -751,24 +751,29 @@ impl<'a> NotificationManager<'a> {
             return Ok(());
         };
 
-        // Stamp a recoverable claim lease before releasing the transaction; if the process dies
-        // before SMTP finishes, the expired lease lets a subsequent flush recover these rows.
-        mark_digest_rows_claimed(&mut tx, &table, &kept_ids, OffsetDateTime::now_utc()).await?;
+        // Stamp a recoverable claim lease (microsecond-aligned across all four SQL engines)
+        // before releasing the transaction; completion and release both fence on `claim_ts` so an
+        // expired worker resuming late can never overwrite or clear a newer worker's active claim.
+        let now_utc = OffsetDateTime::now_utc();
+        let claim_ts = now_utc
+            .replace_nanosecond((now_utc.nanosecond() / 1_000) * 1_000)
+            .unwrap_or(now_utc);
+        mark_digest_rows_claimed(&mut tx, &table, &kept_ids, claim_ts).await?;
         tx.commit().await?;
         summary.items_dropped += dropped_ids.len() as u64;
 
         match tokio::time::timeout(std::time::Duration::from_secs(60), mail.send(message)).await {
             Ok(Ok(())) => {
                 let mut tx = self.repo.pool.begin_write().await?;
-                mark_digest_rows_sent(&mut tx, &table, &kept_ids).await?;
+                mark_digest_rows_sent_if_claimed(&mut tx, &table, &kept_ids, claim_ts).await?;
                 tx.commit().await?;
                 summary.emails_sent += 1;
                 summary.items_sent += entries.len() as u64;
             }
             _ => {
-                // Release claimed items immediately so the next digest run retries them.
+                // Release claimed items only if this worker still owns `claim_ts`.
                 let mut tx = self.repo.pool.begin_write().await?;
-                release_digest_rows_claim(&mut tx, &table, &kept_ids).await?;
+                release_digest_rows_claim(&mut tx, &table, &kept_ids, claim_ts).await?;
                 tx.commit().await?;
                 summary.delivery_failures += 1;
             }
@@ -1007,9 +1012,40 @@ async fn mark_digest_rows_sent(db: &mut DbConn, table: &str, ids: &[u64]) -> sql
     Ok(())
 }
 
-async fn release_digest_rows_claim(db: &mut DbConn, table: &str, ids: &[u64]) -> sqlx::Result<()> {
+async fn mark_digest_rows_sent_if_claimed(
+    db: &mut DbConn,
+    table: &str,
+    ids: &[u64],
+    claim_ts: OffsetDateTime,
+) -> sqlx::Result<()> {
     for chunk in ids.chunks(100) {
-        let mut query = QueryBuilder::new(format!("UPDATE {table} SET claimed_at=NULL WHERE id IN ("));
+        let mut query = QueryBuilder::new(format!(
+            "UPDATE {table} SET sent_at=CURRENT_TIMESTAMP,claimed_at=NULL WHERE sent_at IS NULL AND claimed_at="
+        ));
+        query.push_bind(claim_ts).push(" AND id IN (");
+        for (index, id) in chunk.iter().enumerate() {
+            if index > 0 {
+                query.push(',');
+            }
+            query.push_bind(*id);
+        }
+        query.push(')');
+        query.build().execute(&mut *db).await?;
+    }
+    Ok(())
+}
+
+async fn release_digest_rows_claim(
+    db: &mut DbConn,
+    table: &str,
+    ids: &[u64],
+    claim_ts: OffsetDateTime,
+) -> sqlx::Result<()> {
+    for chunk in ids.chunks(100) {
+        let mut query = QueryBuilder::new(format!(
+            "UPDATE {table} SET claimed_at=NULL WHERE sent_at IS NULL AND claimed_at="
+        ));
+        query.push_bind(claim_ts).push(" AND id IN (");
         for (index, id) in chunk.iter().enumerate() {
             if index > 0 {
                 query.push(',');

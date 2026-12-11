@@ -452,6 +452,20 @@ async fn openapi_31_contract_and_legacy_docs_compatibility() -> Result {
         "boolean"
     );
     assert_eq!(
+        perm_props["fallback_permissions"].pointer("/if/properties/inheriting/const"),
+        Some(&json!(false))
+    );
+    let fb_then_req = perm_props["fallback_permissions"]
+        .pointer("/then/required")
+        .and_then(Value::as_array)
+        .ok_or("missing fallback_permissions then.required")?;
+    for flag in ["view", "create", "update", "delete"] {
+        assert!(
+            fb_then_req.iter().any(|v| v.as_str() == Some(flag)),
+            "fallback_permissions.then.required must require {flag} when inheriting=false: {perm_schema}"
+        );
+    }
+    assert_eq!(
         spec.pointer("/paths/~1api~1roles/post/requestBody/content/application~1json/schema/properties/permissions/items/type"),
         Some(&json!("string"))
     );
@@ -806,6 +820,33 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         !reload_html.contains(&once_secret),
         "signing secret must never be shown again after one-time display"
     );
+
+    // Superseded reveal regression: if a newer secret replaces the DB primary after a reveal
+    // record was staged, GET must NOT display the superseded secret.
+    let (gen2_status, _) = h
+        .post_form(
+            &format!("/kb/settings/webhooks/{webhook_id}/secret"),
+            &[("action", "generate")],
+        )
+        .await?;
+    assert_eq!(gen2_status, StatusCode::FOUND);
+    let key_cfg = AppHarness::make_config(&h.app_url, &h.allowed_ssr_hosts)?;
+    let app_key = key_cfg.app_key().ok_or("missing APP_KEY")?;
+    let active_secret = WebhookRepo::new(&h.repo)
+        .generate_secret(&h.admin, webhook_id, app_key)
+        .await?;
+    let (superseded_status, superseded_html) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
+    assert_eq!(superseded_status, StatusCode::OK);
+    let superseded_shown = Document::from(superseded_html.as_str())
+        .select("[data-webhook-secret-once='true'] code")
+        .text()
+        .to_string();
+    assert!(
+        superseded_shown.is_empty(),
+        "GET must not reveal a superseded secret after a newer key committed: {superseded_shown:?}"
+    );
+    // Keep using the active DB secret for the end-to-end signed webhook delivery check below!
+    let once_secret = active_secret.to_string();
 
     // Update delivery options (opt-in excerpt + max_attempts=4).
     let (opt_status, _) = h

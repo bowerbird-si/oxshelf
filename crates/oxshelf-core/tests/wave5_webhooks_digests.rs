@@ -624,6 +624,42 @@ async fn run_signed_webhook_suite(pool: DbPool, prefix: TablePrefix) -> TestResu
     assert_eq!(empty_ct_rows.len(), 1);
     assert_eq!(empty_ct_rows[0].status, "failed");
 
+    // 10b. Malformed non-NULL previous_secret_ciphertext must ALSO fail closed even when
+    //      rotation_expires_at is NULL / expired.
+    let before_bad_prev = receiver.requests().len();
+    let bad_prev_hook = webhooks
+        .save(
+            &admin,
+            None,
+            WebhookInput {
+                name: "Malformed Previous Ciphertext Hook",
+                endpoint: &receiver.url("/bad-prev"),
+                events: &["page_update"],
+                active: true,
+                timeout: 10,
+            },
+        )
+        .await?;
+    let _valid_primary = webhooks.generate_secret(&admin, bad_prev_hook, &key).await?;
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "UPDATE {secrets_tbl} SET previous_secret_ciphertext='corrupt-envelope',rotation_expires_at=NULL WHERE webhook_id=?"
+    )))
+    .bind(bad_prev_hook)
+    .execute(&pool)
+    .await?;
+    queue
+        .enqueue_webhook(bad_prev_hook, json!({"event": "page_update", "case": "bad_prev"}))
+        .await?;
+    assert_eq!(worker.drain(4).await?, 1);
+    assert_eq!(
+        receiver.requests().len(),
+        before_bad_prev,
+        "malformed previous_secret_ciphertext must fail closed even with expired/NULL overlap"
+    );
+    let bad_prev_rows = webhooks.list_deliveries(&admin, bad_prev_hook, None, 5).await?;
+    assert_eq!(bad_prev_rows.len(), 1);
+    assert_eq!(bad_prev_rows[0].status, "failed");
+
     // 11. Blocking #2 regression: recovered job whose delivery_id already succeeded skips duplicate POST.
     let before_dedup = receiver.requests().len();
     let pre_did = "01JPRESUCCEEDEDDELIVERY00001";
@@ -1058,6 +1094,63 @@ async fn run_watch_digest_suite(pool: DbPool, prefix: TablePrefix) -> TestResult
     let repaired = manager.flush_digests(DigestCadence::Hourly, &tr, &mail).await?;
     assert_eq!(repaired.emails_sent, 1);
     assert_eq!(repaired.items_sent, 1);
+
+    // (c) Fenced claim lease: if Worker B reclaims a row with a newer `claimed_at` while
+    //     Worker A's SMTP send fails, Worker A's release must NOT clear Worker B's claim!
+    oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {digest_tbl} (recipient_user_id,initiator_user_id,kind,page_id,comment_id,cadence,created_at,claimed_at,sent_at) VALUES (?,1,'page_update',?,NULL,'hourly',CURRENT_TIMESTAMP,NULL,NULL)"
+    )))
+    .bind(reader_id)
+    .bind(kept_page.entity.key.id)
+    .execute(&pool)
+    .await?;
+    let newer_claim = {
+        let ts = OffsetDateTime::now_utc() + time::Duration::seconds(30);
+        ts.replace_nanosecond((ts.nanosecond() / 1_000) * 1_000)
+            .unwrap_or(ts)
+    };
+    struct HijackClaimThenFailMail {
+        pool: DbPool,
+        table: String,
+        newer_claim: OffsetDateTime,
+    }
+    impl MailTransport for HijackClaimThenFailMail {
+        fn send(&self, _message: EmailMessage) -> SendFuture<'_> {
+            Box::pin(async move {
+                // Simulate Worker B reclaiming the row with a newer lease before Worker A fails.
+                oxshelf_core::db::query(AssertSqlSafe(format!(
+                    "UPDATE {} SET claimed_at=? WHERE sent_at IS NULL AND claimed_at IS NOT NULL",
+                    self.table
+                )))
+                .bind(self.newer_claim)
+                .execute(&self.pool)
+                .await
+                .map_err(|_| MailError::Delivery)?;
+                Err(MailError::Delivery)
+            })
+        }
+    }
+    let hijack_mail = HijackClaimThenFailMail {
+        pool: pool.clone(),
+        table: digest_tbl.clone(),
+        newer_claim,
+    };
+    let fenced_fail = manager
+        .flush_digests(DigestCadence::Hourly, &tr, &hijack_mail)
+        .await?;
+    assert_eq!(fenced_fail.delivery_failures, 1);
+    // Worker B's active claim must STILL be intact (so Worker C sees 0 claimable rows!).
+    let worker_c = manager.flush_digests(DigestCadence::Hourly, &tr, &mail).await?;
+    assert_eq!(
+        worker_c.emails_sent, 0,
+        "Worker A's late failure must not clear Worker B's newer claim lease"
+    );
+    let still_claimed: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {digest_tbl} WHERE sent_at IS NULL AND claimed_at IS NOT NULL"
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(still_claimed, 1, "Worker B's claim must remain set");
 
     Ok(())
 }

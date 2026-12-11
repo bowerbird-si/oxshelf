@@ -298,8 +298,7 @@ impl<'a> JobWorker<'a> {
                         .unwrap_or_else(|| format!("job-{id}"));
                     WebhookRepo::new(self.repo)
                         .has_succeeded_delivery(*webhook_id, &resolved_delivery_id)
-                        .await
-                        .unwrap_or(false)
+                        .await?
                 }
                 _ => false,
             };

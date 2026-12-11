@@ -495,8 +495,14 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             let app_key = req.app.config.app_key();
             let generated_secret = if req.method == Method::GET
                 && let (Some(key), Some(session_id)) = (app_key, req.session_id.as_deref())
+                && let Some(candidate) =
+                    take_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id)
+                && repo
+                    .matches_primary_secret(actor, id, key, &candidate)
+                    .await
+                    .unwrap_or(false)
             {
-                take_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id)
+                Some(candidate)
             } else {
                 None
             };
@@ -525,11 +531,32 @@ async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Resp
             ))?;
             let session_id = req.session_id.as_deref().ok_or(Failure::Internal)?;
             let secret = repo.generate_secret(&actor, id, key).await?;
-            store_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id, secret.as_str())?;
-            req.flash(
-                "success",
-                "Webhook signing secret generated. Copy it now — it will not be shown again.",
-            );
+            if repo
+                .matches_primary_secret(&actor, id, key, secret.as_str())
+                .await
+                .unwrap_or(false)
+            {
+                if store_webhook_secret_reveal(
+                    &req.app.root,
+                    key,
+                    session_id,
+                    actor.id(),
+                    id,
+                    secret.as_str(),
+                )
+                .is_ok()
+                {
+                    req.flash(
+                        "success",
+                        "Webhook signing secret generated. Copy it now — it will not be shown again.",
+                    );
+                } else {
+                    req.flash(
+                        "error",
+                        "Webhook signing secret was saved, but one-time display staging failed. Regenerate or rotate to view a new secret.",
+                    );
+                }
+            }
         }
         "rotate" => {
             let key = req.app.config.app_key().ok_or(Failure::Invalid(
@@ -543,11 +570,32 @@ async fn manage_webhook_secret(req: &mut WebRequest<'_>, id: u32) -> Result<Resp
                 })?,
             };
             let secret = repo.rotate_secret(&actor, id, key, overlap_hours).await?;
-            store_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id, secret.as_str())?;
-            req.flash(
-                "success",
-                "Webhook signing secret rotated. Both secrets will sign deliveries during the overlap window.",
-            );
+            if repo
+                .matches_primary_secret(&actor, id, key, secret.as_str())
+                .await
+                .unwrap_or(false)
+            {
+                if store_webhook_secret_reveal(
+                    &req.app.root,
+                    key,
+                    session_id,
+                    actor.id(),
+                    id,
+                    secret.as_str(),
+                )
+                .is_ok()
+                {
+                    req.flash(
+                        "success",
+                        "Webhook signing secret rotated. Both secrets will sign deliveries during the overlap window.",
+                    );
+                } else {
+                    req.flash(
+                        "error",
+                        "Webhook signing secret was rotated, but one-time display staging failed. Rotate again to view a new secret.",
+                    );
+                }
+            }
         }
         "finalize" => {
             repo.finalize_rotation(&actor, id).await?;

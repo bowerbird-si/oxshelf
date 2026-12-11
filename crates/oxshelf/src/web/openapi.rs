@@ -469,6 +469,36 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
                     field_schema,
                     is_required || required_with_parent,
                 );
+                let parent_prefix = format!("required_if:{}.", parent.to_ascii_lowercase());
+                for rule in &rules {
+                    let lower = rule.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix(&parent_prefix)
+                        && let Some((flag, raw_val)) = rest.split_once(',')
+                    {
+                        let const_val = match raw_val.trim() {
+                            "true" => Value::Bool(true),
+                            "false" => Value::Bool(false),
+                            other => Value::String(other.to_owned()),
+                        };
+                        container.entry("if".to_owned()).or_insert_with(|| {
+                            json!({
+                                "type": "object",
+                                "properties": { flag: { "const": const_val } },
+                                "required": [flag]
+                            })
+                        });
+                        let then_obj = container
+                            .entry("then".to_owned())
+                            .or_insert_with(|| json!({ "required": [] }));
+                        if let Some(req_arr) = then_obj
+                            .as_object_mut()
+                            .and_then(|m| m.get_mut("required"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            push_unique_required(req_arr, child);
+                        }
+                    }
+                }
             }
             _ => {
                 if is_required {
