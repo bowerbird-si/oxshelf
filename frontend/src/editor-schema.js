@@ -1,8 +1,8 @@
 import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTypeInputRule } from '@tiptap/core';
 import { undo, redo, history } from '@tiptap/pm/history';
 import { DOMSerializer, Fragment, Slice } from '@tiptap/pm/model';
-import { Plugin, Selection } from '@tiptap/pm/state';
-import { ReplaceStep } from '@tiptap/pm/transform';
+import { NodeSelection, Plugin, Selection, TextSelection } from '@tiptap/pm/state';
+import { ReplaceStep, StepMap } from '@tiptap/pm/transform';
 
 const MAX_TEXT_NODE_BYTES = 128 * 1024;
 const MAX_MERMAID_BYTES = 64 * 1024;
@@ -11,6 +11,10 @@ const MAX_JSON_DEPTH = 32;
 const MAX_TABLE_ROWS = 500;
 const MAX_TABLE_COLS = 64;
 const MAX_TABLE_CELLS = 5000;
+// Match validate.rs (10,000 ProseMirror nodes / 5,000 cells) and the wiki HTML
+// purifier ceilings (8,192 DOM nodes and 8,192 `<` markup tags) with headroom.
+const MAX_DOC_NODES = 8000;
+const MAX_HTML_TAGS = 8000;
 const utf8Encoder = new TextEncoder();
 const utf8ByteSize = (text) => utf8Encoder.encode(text).length;
 const hasLoneSurrogate = (text) => {
@@ -69,10 +73,109 @@ const jsonDepthAndWellFormed = (value, remaining) => {
   }
   return false;
 };
+function rawJsonWellFormed(raw) {
+  let i = 0;
+  const len = raw.length;
+  let depth = 0;
+  const hex4 = (idx) => {
+    if (idx + 4 > len) return -1;
+    let val = 0;
+    for (let k = 0; k < 4; k += 1) {
+      const c = raw.charCodeAt(idx + k);
+      let d;
+      if (c >= 48 && c <= 57) d = c - 48;
+      else if (c >= 65 && c <= 70) d = c - 55;
+      else if (c >= 97 && c <= 102) d = c - 87;
+      else return -1;
+      val = (val << 4) | d;
+    }
+    return val;
+  };
+  const scanString = () => {
+    i += 1;
+    while (i < len) {
+      const c = raw.charCodeAt(i);
+      if (c === 34) { i += 1; return true; }
+      if (c < 0x20) return false;
+      if (c === 92) {
+        i += 1;
+        if (i >= len) return false;
+        const esc = raw.charCodeAt(i);
+        if (esc === 117) {
+          const code = hex4(i + 1);
+          if (code < 0) return false;
+          i += 5;
+          if (code >= 0xd800 && code <= 0xdbff) {
+            if (i + 6 > len || raw.charCodeAt(i) !== 92 || raw.charCodeAt(i + 1) !== 117) return false;
+            const low = hex4(i + 2);
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            i += 6;
+          } else if (code >= 0xdc00 && code <= 0xdfff) {
+            return false;
+          }
+        } else {
+          i += 1;
+        }
+      } else if (c >= 0xd800 && c <= 0xdbff) {
+        const next = raw.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+        i += 2;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return false;
+      } else {
+        i += 1;
+      }
+    }
+    return false;
+  };
+  while (i < len) {
+    const c = raw.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 44 || c === 58) {
+      i += 1;
+      continue;
+    }
+    if (c === 123 || c === 91) {
+      if (depth >= MAX_JSON_DEPTH) return false;
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (c === 125 || c === 93) {
+      if (depth === 0) return false;
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (c === 34) {
+      if (!scanString()) return false;
+      let j = i;
+      while (j < len) {
+        const ws = raw.charCodeAt(j);
+        if (ws === 32 || ws === 9 || ws === 10 || ws === 13) j += 1;
+        else break;
+      }
+      if (raw.charCodeAt(j) !== 58 && depth >= MAX_JSON_DEPTH) return false;
+      continue;
+    }
+    if (depth >= MAX_JSON_DEPTH) return false;
+    const start = i;
+    while (i < len) {
+      const tc = raw.charCodeAt(i);
+      if (tc === 32 || tc === 9 || tc === 10 || tc === 13 || tc === 44 || tc === 58 || tc === 125 || tc === 93) break;
+      i += 1;
+    }
+    const token = raw.slice(start, i);
+    if (token !== 'true' && token !== 'false' && token !== 'null' && !Number.isFinite(Number(token))) {
+      return false;
+    }
+  }
+  return depth === 0;
+}
+
 function safeDrawingScene(sceneCandidate, rawSceneCandidate) {
   if (typeof rawSceneCandidate === 'string'
-    && !hasLoneSurrogate(rawSceneCandidate)
-    && utf8ByteSize(rawSceneCandidate) <= MAX_SCENE_BYTES) {
+    && utf8ByteSize(rawSceneCandidate) <= MAX_SCENE_BYTES
+    && rawJsonWellFormed(rawSceneCandidate)) {
     try {
       const checked = JSON.parse(rawSceneCandidate);
       if (((checked !== null && typeof checked === 'object') || typeof checked === 'string')
@@ -465,7 +568,79 @@ const mark = (name, tag, selector = tag, keys = []) => Mark.create({
   },
 });
 
-function fitsTable(table) {
+function renderedCost(pmNode) {
+  switch (pmNode.type.name) {
+    case 'text':
+      return { nodes: 1 + pmNode.marks.length, tags: 2 * pmNode.marks.length };
+    case 'hardBreak':
+    case 'horizontalRule':
+    case 'image':
+      return { nodes: 1, tags: 1 };
+    case 'blockImage':
+    case 'drawing':
+      return { nodes: 2, tags: 3 };
+    case 'taskItem':
+    case 'codeBlock':
+      return { nodes: 2, tags: 4 };
+    case 'details':
+    case 'mermaid':
+      return { nodes: 3, tags: 4 };
+    case 'table':
+      return { nodes: 2, tags: 4 };
+    default:
+      return { nodes: 1, tags: 2 };
+  }
+}
+
+function countNonTableCost(pmNode, isRoot = false) {
+  if (pmNode.type.name === 'table') return { nodes: 0, tags: 0 };
+  const self = isRoot ? { nodes: 1, tags: 0 } : renderedCost(pmNode);
+  if (pmNode.childCount === 0) return self;
+  let innerNodes = 0;
+  let innerTags = 0;
+  for (let i = 0; i < pmNode.childCount; i += 1) {
+    const child = countNonTableCost(pmNode.child(i), false);
+    innerNodes += child.nodes;
+    innerTags += child.tags;
+  }
+  if (!isRoot && innerNodes === 0) {
+    // Reserve space for a fallback empty paragraph if all inner tables are dropped.
+    innerNodes = 1;
+    innerTags = 2;
+  }
+  return { nodes: self.nodes + innerNodes, tags: self.tags + innerTags };
+}
+
+function countNonTableCostInFragment(fragment) {
+  let nodes = 0;
+  let tags = 0;
+  for (let i = 0; i < fragment.childCount; i += 1) {
+    const child = countNonTableCost(fragment.child(i), false);
+    nodes += child.nodes;
+    tags += child.tags;
+  }
+  return { nodes, tags };
+}
+
+function tableOwnStats(table) {
+  let cells = 0;
+  let nodes = 2;
+  let tags = 4;
+  for (let r = 0; r < table.childCount; r += 1) {
+    const row = table.child(r);
+    nodes += 1;
+    tags += 2;
+    for (let i = 0; i < row.childCount; i += 1) {
+      cells += 1;
+      const cell = countNonTableCost(row.child(i), false);
+      nodes += cell.nodes;
+      tags += cell.tags;
+    }
+  }
+  return { cells, nodes, tags };
+}
+
+function fitsTable(table, maxCells = MAX_TABLE_CELLS) {
   const rowCount = table.childCount;
   if (rowCount === 0 || rowCount > MAX_TABLE_ROWS) return false;
   const occupied = new Int32Array(MAX_TABLE_COLS);
@@ -476,7 +651,7 @@ function fitsTable(table) {
     let col = 0;
     for (let i = 0; i < row.childCount; i += 1) {
       cells += 1;
-      if (cells > MAX_TABLE_CELLS) return false;
+      if (cells > maxCells) return false;
       const cell = row.child(i);
       while (col < MAX_TABLE_COLS && occupied[col] > r) col += 1;
       const width = cell.attrs.colspan ?? 1;
@@ -496,66 +671,289 @@ function fitsTable(table) {
   return true;
 }
 
-function normalizeTable(table) {
-  if (fitsTable(table)) return table;
+function fitsPlan(plannedRows) {
+  const rowCount = plannedRows.length;
+  if (rowCount === 0 || rowCount > MAX_TABLE_ROWS) return false;
+  const occupied = new Int32Array(MAX_TABLE_COLS);
+  for (let r = 0; r < rowCount; r += 1) {
+    const row = plannedRows[r];
+    if (!row.cells.length) return false;
+    let col = 0;
+    for (const entry of row.cells) {
+      while (col < MAX_TABLE_COLS && occupied[col] > r) col += 1;
+      if (col + entry.colspan > MAX_TABLE_COLS || r + entry.rowspan > rowCount) return false;
+      for (let c = col; c < col + entry.colspan; c += 1) {
+        if (occupied[c] > r) return false;
+      }
+      occupied.fill(r + entry.rowspan, col, col + entry.colspan);
+      col += entry.colspan;
+    }
+  }
+  return true;
+}
+
+function planTableLayout(table, maxCells, maxNodes, maxTags) {
+  if (maxCells <= 0 || maxNodes < 5 || maxTags < 10) return null;
+  const stats = tableOwnStats(table);
+  if (stats.nodes <= maxNodes && stats.tags <= maxTags && fitsTable(table, maxCells)) {
+    return { unchanged: true, totalCells: stats.cells, totalNodes: stats.nodes, totalTags: stats.tags };
+  }
   const rowCount = Math.min(table.childCount, MAX_TABLE_ROWS);
   const occupied = new Int32Array(MAX_TABLE_COLS);
-  const rows = [];
+  const planned = [];
   let totalCells = 0;
+  let totalNodes = 2;
+  let totalTags = 4;
   let fallback = false;
-  for (let r = 0; r < rowCount; r += 1) {
+  let budgetExhausted = false;
+  for (let r = 0; r < rowCount && totalCells < maxCells && !budgetExhausted; r += 1) {
     const row = table.child(r);
+    const targetCols = Math.min(row.childCount, MAX_TABLE_COLS);
     const cells = [];
     let col = 0;
-    for (let i = 0; i < row.childCount && totalCells < MAX_TABLE_CELLS; i += 1) {
+    for (let i = 0; i < targetCols && totalCells < maxCells; i += 1) {
       while (col < MAX_TABLE_COLS && occupied[col] > r) col += 1;
-      if (col >= MAX_TABLE_COLS) break;
+      if (col >= MAX_TABLE_COLS) {
+        fallback = true;
+        break;
+      }
+      const cell = row.child(i);
+      const cellCost = countNonTableCost(cell, false);
+      const addNodes = (cells.length === 0 ? 1 : 0) + cellCost.nodes;
+      const addTags = (cells.length === 0 ? 2 : 0) + cellCost.tags;
+      if (totalNodes + addNodes > maxNodes || totalTags + addTags > maxTags) {
+        budgetExhausted = true;
+        break;
+      }
       let freeCols = 0;
       while (col + freeCols < MAX_TABLE_COLS && occupied[col + freeCols] <= r) freeCols += 1;
-      const cell = row.child(i);
       const rawW = safeSpan(cell.attrs.colspan);
       const rawH = safeSpan(cell.attrs.rowspan);
-      const remainingCells = row.childCount - 1 - i;
-      const roomForRest = Math.max(1, MAX_TABLE_COLS - col - remainingCells);
+      const remainingInRow = targetCols - 1 - i;
+      const roomForRest = Math.max(1, MAX_TABLE_COLS - col - remainingInRow);
       const width = Math.max(1, Math.min(rawW, freeCols, roomForRest, MAX_TABLE_COLS));
       const height = Math.max(1, Math.min(rawH, rowCount - r, MAX_TABLE_COLS));
       occupied.fill(r + height, col, col + width);
       col += width;
-      cells.push(
-        width === cell.attrs.colspan && height === cell.attrs.rowspan
-          ? cell
-          : cell.type.create({ ...cell.attrs, colspan: width, rowspan: height }, cell.content, cell.marks),
-      );
+      cells.push({ index: i, colspan: width, rowspan: height });
       totalCells += 1;
+      totalNodes += addNodes;
+      totalTags += addTags;
     }
+    if (fallback) break;
     if (cells.length === 0) {
+      if (budgetExhausted) break;
       fallback = true;
       break;
     }
-    rows.push(row.copy(Fragment.fromArray(cells)));
+    planned.push({ index: r, cells });
   }
-  if (!fallback && rows.length > 0) {
-    const candidate = table.copy(Fragment.fromArray(rows));
-    if (fitsTable(candidate)) return candidate;
+  if (!fallback && fitsPlan(planned)) {
+    return { unchanged: false, rows: planned, totalCells, totalNodes, totalTags };
   }
   const flatRows = [];
   let flatCells = 0;
-  for (let r = 0; r < rowCount && flatCells < MAX_TABLE_CELLS; r += 1) {
+  let flatNodes = 2;
+  let flatTags = 4;
+  for (let r = 0; r < rowCount && flatCells < maxCells; r += 1) {
     const row = table.child(r);
+    const maxCols = Math.min(row.childCount, MAX_TABLE_COLS, maxCells - flatCells);
+    if (maxCols <= 0) break;
     const cells = [];
-    const maxCols = Math.min(row.childCount, MAX_TABLE_COLS, MAX_TABLE_CELLS - flatCells);
     for (let i = 0; i < maxCols; i += 1) {
-      const cell = row.child(i);
-      cells.push(
-        cell.attrs.colspan === 1 && cell.attrs.rowspan === 1
-          ? cell
-          : cell.type.create({ ...cell.attrs, colspan: 1, rowspan: 1 }, cell.content, cell.marks),
-      );
+      const cellCost = countNonTableCost(row.child(i), false);
+      const addNodes = (cells.length === 0 ? 1 : 0) + cellCost.nodes;
+      const addTags = (cells.length === 0 ? 2 : 0) + cellCost.tags;
+      if (flatNodes + addNodes > maxNodes || flatTags + addTags > maxTags) break;
+      cells.push({ index: i, colspan: 1, rowspan: 1 });
       flatCells += 1;
+      flatNodes += addNodes;
+      flatTags += addTags;
     }
-    if (cells.length > 0) flatRows.push(row.copy(Fragment.fromArray(cells)));
+    if (cells.length === 0) break;
+    flatRows.push({ index: r, cells });
   }
-  return table.copy(Fragment.fromArray(flatRows));
+  return flatRows.length
+    ? { unchanged: false, rows: flatRows, totalCells: flatCells, totalNodes: flatNodes, totalTags: flatTags }
+    : null;
+}
+
+const avlH = (n) => (n ? n.h : 0);
+const avlApply = (n, d) => { if (n && d) { n.pos += d; n.lazy += d; } };
+const avlPush = (n) => {
+  if (n && n.lazy) {
+    avlApply(n.left, n.lazy);
+    avlApply(n.right, n.lazy);
+    n.lazy = 0;
+  }
+};
+const avlUpd = (n) => {
+  n.h = 1 + Math.max(avlH(n.left), avlH(n.right));
+  return n;
+};
+const avlRotR = (y) => {
+  avlPush(y);
+  const x = y.left;
+  avlPush(x);
+  y.left = x.right;
+  x.right = avlUpd(y);
+  return avlUpd(x);
+};
+const avlRotL = (x) => {
+  avlPush(x);
+  const y = x.right;
+  avlPush(y);
+  x.right = y.left;
+  y.left = avlUpd(x);
+  return avlUpd(y);
+};
+const avlBal = (n) => {
+  const bf = avlH(n.left) - avlH(n.right);
+  if (bf > 1) {
+    avlPush(n.left);
+    if (avlH(n.left.left) < avlH(n.left.right)) n.left = avlRotL(n.left);
+    return avlRotR(n);
+  }
+  if (bf < -1) {
+    avlPush(n.right);
+    if (avlH(n.right.right) < avlH(n.right.left)) n.right = avlRotR(n.right);
+    return avlRotL(n);
+  }
+  return avlUpd(n);
+};
+const avlJoinRight = (l, k, r) => {
+  if (avlH(l) <= avlH(r) + 1) {
+    k.left = l;
+    k.right = r;
+    k.lazy = 0;
+    return avlUpd(k);
+  }
+  avlPush(l);
+  l.right = avlJoinRight(l.right, k, r);
+  return avlBal(l);
+};
+const avlJoinLeft = (l, k, r) => {
+  if (avlH(r) <= avlH(l) + 1) {
+    k.left = l;
+    k.right = r;
+    k.lazy = 0;
+    return avlUpd(k);
+  }
+  avlPush(r);
+  r.left = avlJoinLeft(l, k, r.left);
+  return avlBal(r);
+};
+const avlJoin = (l, k, r) => {
+  if (avlH(l) > avlH(r) + 1) return avlJoinRight(l, k, r);
+  if (avlH(r) > avlH(l) + 1) return avlJoinLeft(l, k, r);
+  k.left = l;
+  k.right = r;
+  k.lazy = 0;
+  return avlUpd(k);
+};
+const avlPopMax = (n) => {
+  avlPush(n);
+  if (!n.right) return [n.left, n];
+  const [rest, max] = avlPopMax(n.right);
+  n.right = rest;
+  return [avlBal(n), max];
+};
+const avlJoin2 = (l, r) => {
+  if (!l) return r;
+  if (!r) return l;
+  const [rest, max] = avlPopMax(l);
+  max.left = null;
+  max.right = null;
+  return avlJoin(rest, max, r);
+};
+const avlSplit = (n, key) => {
+  if (!n) return [null, null];
+  avlPush(n);
+  const { left, right } = n;
+  n.left = null;
+  n.right = null;
+  if (n.pos < key) {
+    const [lt, ge] = avlSplit(right, key);
+    return [avlJoin(left, n, lt), ge];
+  }
+  const [lt, ge] = avlSplit(left, key);
+  return [lt, avlJoin(ge, n, right)];
+};
+const avlBuild = (items, lo, hi) => {
+  if (lo >= hi) return null;
+  const mid = (lo + hi) >> 1;
+  const item = items[mid];
+  return avlUpd({
+    pos: item.pos,
+    id: item.id,
+    type: item.type,
+    lazy: 0,
+    h: 1,
+    left: avlBuild(items, lo, mid),
+    right: avlBuild(items, mid + 1, hi),
+  });
+};
+const avlVisit = (n, fn) => {
+  if (!n) return;
+  avlPush(n);
+  avlVisit(n.left, fn);
+  fn(n);
+  avlVisit(n.right, fn);
+};
+
+function mapSurvivingCandidates(candidates, transactions, duplicates) {
+  const survivingPosById = new Map();
+  if (!candidates.length) return survivingPosById;
+  const hasMirrors = transactions.some((tr) => tr.mapping.mirror?.length);
+  if (hasMirrors) {
+    for (const item of candidates) {
+      if (survivingPosById.has(item.id)) continue;
+      let mappedPos = item.pos;
+      let deleted = false;
+      for (const tr of transactions) {
+        const res = tr.mapping.mapResult(mappedPos, 1);
+        if (res.deleted) {
+          deleted = true;
+          break;
+        }
+        mappedPos = res.pos;
+      }
+      if (!deleted && duplicates.get(item.id)?.get(mappedPos) === item.type) {
+        survivingPosById.set(item.id, mappedPos);
+      }
+    }
+    return survivingPosById;
+  }
+  let root = avlBuild(candidates, 0, candidates.length);
+  for (const tr of transactions) {
+    if (!root) break;
+    const { maps, from, to } = tr.mapping;
+    for (let i = from; i < to && root; i += 1) {
+      maps[i].forEach((oldStart, oldEnd, newStart, newEnd) => {
+        if (!root) return;
+        const oldSize = oldEnd - oldStart;
+        const newSize = newEnd - newStart;
+        const delta = newSize - oldSize;
+        if (oldSize === 0) {
+          if (newSize === 0) return;
+          const [lt, ge] = avlSplit(root, newStart);
+          avlApply(ge, newSize);
+          root = avlJoin2(lt, ge);
+        } else {
+          const [lt, rest] = avlSplit(root, newStart);
+          const [, ge] = avlSplit(rest, newStart + oldSize);
+          avlApply(ge, delta);
+          root = avlJoin2(lt, ge);
+        }
+      });
+    }
+  }
+  avlVisit(root, (item) => {
+    if (!survivingPosById.has(item.id) && duplicates.get(item.id)?.get(item.pos) === item.type) {
+      survivingPosById.set(item.id, item.pos);
+    }
+  });
+  return survivingPosById;
 }
 
 function sanitizeMarks(marks) {
@@ -659,7 +1057,54 @@ function attrsEqual(left, right) {
   return true;
 }
 
-function sanitizePastedNode(pmNode, parentName) {
+function sanitizePastedTable(table, tableAttrs, cleanMarks, budget) {
+  const plan = planTableLayout(table, budget.remainingCells, budget.remainingNodes, budget.remainingTags);
+  if (!plan) return null;
+  budget.remainingCells -= plan.totalCells;
+  budget.remainingNodes -= plan.totalNodes;
+  budget.remainingTags -= plan.totalTags;
+  let changed = !attrsEqual(table.attrs, tableAttrs) || cleanMarks !== table.marks || !plan.unchanged;
+  const rows = [];
+  const rowPlan = plan.unchanged
+    ? Array.from({ length: table.childCount }, (_, r) => ({
+      index: r,
+      cells: Array.from({ length: table.child(r).childCount }, (_, i) => {
+        const cell = table.child(r).child(i);
+        return { index: i, colspan: safeSpan(cell.attrs.colspan), rowspan: safeSpan(cell.attrs.rowspan) };
+      }),
+    }))
+    : plan.rows;
+  for (const plannedRow of rowPlan) {
+    const row = table.child(plannedRow.index);
+    let rowChanged = plannedRow.cells.length !== row.childCount;
+    const cells = [];
+    for (const plannedCell of plannedRow.cells) {
+      const cell = row.child(plannedCell.index);
+      const cellContent = sanitizePastedFragment(cell.content, cell.type.name, budget);
+      const cellAttrs = { colspan: plannedCell.colspan, rowspan: plannedCell.rowspan };
+      const cellMarks = cell.marks.length ? [] : cell.marks;
+      if (cellContent !== cell.content || !attrsEqual(cell.attrs, cellAttrs) || cellMarks !== cell.marks) {
+        rowChanged = true;
+        if (cell.type.validContent(cellContent)) {
+          cells.push(cell.type.create(cellAttrs, cellContent, cellMarks));
+        } else {
+          cells.push(cell.type.createAndFill(cellAttrs, null, cellMarks));
+        }
+      } else {
+        cells.push(cell);
+      }
+    }
+    if (rowChanged) {
+      changed = true;
+      rows.push(row.copy(Fragment.fromArray(cells)));
+    } else {
+      rows.push(row);
+    }
+  }
+  return changed ? table.type.create(tableAttrs, Fragment.fromArray(rows), cleanMarks) : table;
+}
+
+function sanitizePastedNode(pmNode, parentName, budget) {
   if (pmNode.isText) {
     const cleanText = sanitizeTextString(pmNode.text);
     if (!cleanText) return null;
@@ -672,28 +1117,25 @@ function sanitizePastedNode(pmNode, parentName) {
   const cleanMarks = pmNode.isInline && parentName !== 'codeBlock'
     ? sanitizeMarks(pmNode.marks)
     : (pmNode.marks.length ? [] : pmNode.marks);
-  const nextContent = pmNode.isLeaf ? pmNode.content : sanitizePastedFragment(pmNode.content, pmNode.type.name);
-  let rebuilt = pmNode;
+  if (pmNode.type.name === 'table') {
+    return sanitizePastedTable(pmNode, nextAttrs, cleanMarks, budget);
+  }
+  const nextContent = pmNode.isLeaf ? pmNode.content : sanitizePastedFragment(pmNode.content, pmNode.type.name, budget);
   if (!attrsEqual(pmNode.attrs, nextAttrs) || nextContent !== pmNode.content || cleanMarks !== pmNode.marks) {
     if (pmNode.isLeaf || pmNode.type.validContent(nextContent)) {
-      rebuilt = pmNode.type.create(nextAttrs, nextContent, cleanMarks);
-    } else {
-      rebuilt = pmNode.type.createAndFill(nextAttrs, null, cleanMarks);
-      if (!rebuilt) return null;
+      return pmNode.type.create(nextAttrs, nextContent, cleanMarks);
     }
+    return pmNode.type.createAndFill(nextAttrs, null, cleanMarks);
   }
-  if (rebuilt.type.name === 'table') {
-    rebuilt = normalizeTable(rebuilt);
-  }
-  return rebuilt;
+  return pmNode;
 }
 
-function sanitizePastedFragment(fragment, parentName) {
+function sanitizePastedFragment(fragment, parentName, budget) {
   let changed = false;
   const children = [];
   for (let i = 0; i < fragment.childCount; i += 1) {
     const child = fragment.child(i);
-    const nextChild = sanitizePastedNode(child, parentName);
+    const nextChild = sanitizePastedNode(child, parentName, budget);
     if (nextChild !== child) changed = true;
     if (nextChild) children.push(nextChild);
   }
@@ -712,7 +1154,69 @@ function maxOpenDepth(fragment, side) {
   return depth;
 }
 
-function rebuildFragment(fragment, parentOffset, clearPositions, badTables) {
+function rebuildTable(table, tablePos, clearPositions, budget, ranges, schema) {
+  const plan = planTableLayout(table, budget.remainingCells, budget.remainingNodes, budget.remainingTags);
+  if (!plan) return null;
+  budget.remainingCells -= plan.totalCells;
+  budget.remainingNodes -= plan.totalNodes;
+  budget.remainingTags -= plan.totalTags;
+  let changed = !plan.unchanged;
+  const nextAttrs = clearPositions.has(tablePos) ? { ...table.attrs, id: null } : table.attrs;
+  if (nextAttrs !== table.attrs) changed = true;
+  const rows = [];
+  let rowPos = tablePos + 1;
+  let planRowIdx = 0;
+  const planRows = plan.unchanged ? null : plan.rows;
+  for (let r = 0; r < table.childCount; r += 1) {
+    const row = table.child(r);
+    const curRowPos = rowPos;
+    rowPos += row.nodeSize;
+    const plannedRow = planRows ? (planRows[planRowIdx]?.index === r ? planRows[planRowIdx++] : null) : { index: r };
+    if (!plannedRow) {
+      changed = true;
+      ranges.push(curRowPos, row.nodeSize, 0);
+      continue;
+    }
+    let rowChanged = false;
+    const cells = [];
+    let cellPos = curRowPos + 1;
+    let planCellIdx = 0;
+    const planCells = plannedRow.cells ?? null;
+    for (let i = 0; i < row.childCount; i += 1) {
+      const cell = row.child(i);
+      const curCellPos = cellPos;
+      cellPos += cell.nodeSize;
+      const plannedCell = planCells
+        ? (planCells[planCellIdx]?.index === i ? planCells[planCellIdx++] : null)
+        : { colspan: cell.attrs.colspan, rowspan: cell.attrs.rowspan };
+      if (!plannedCell) {
+        rowChanged = true;
+        ranges.push(curCellPos, cell.nodeSize, 0);
+        continue;
+      }
+      const nextContent = rebuildFragment(cell.content, curCellPos + 1, clearPositions, budget, ranges, schema, false);
+      const spanChanged = plannedCell.colspan !== cell.attrs.colspan || plannedCell.rowspan !== cell.attrs.rowspan;
+      if (spanChanged || nextContent !== cell.content) {
+        rowChanged = true;
+        const attrsObj = spanChanged
+          ? { ...cell.attrs, colspan: plannedCell.colspan, rowspan: plannedCell.rowspan }
+          : cell.attrs;
+        cells.push(cell.type.create(attrsObj, nextContent, cell.marks));
+      } else {
+        cells.push(cell);
+      }
+    }
+    if (rowChanged) {
+      changed = true;
+      rows.push(row.copy(Fragment.fromArray(cells)));
+    } else {
+      rows.push(row);
+    }
+  }
+  return changed ? table.type.create(nextAttrs, Fragment.fromArray(rows), table.marks) : table;
+}
+
+function rebuildFragment(fragment, parentOffset, clearPositions, budget, ranges, schema, allowEmpty) {
   let changed = false;
   const children = [];
   let offset = parentOffset;
@@ -720,15 +1224,29 @@ function rebuildFragment(fragment, parentOffset, clearPositions, badTables) {
     const child = fragment.child(i);
     const pos = offset;
     offset += child.nodeSize;
+    if (child.type.name === 'table') {
+      const nextTable = rebuildTable(child, pos, clearPositions, budget, ranges, schema);
+      if (nextTable === null) {
+        changed = true;
+        if (!allowEmpty && children.length === 0 && i === fragment.childCount - 1) {
+          const fallbackPara = schema.nodes.paragraph.create();
+          children.push(fallbackPara);
+          ranges.push(pos, child.nodeSize, fallbackPara.nodeSize);
+        } else {
+          ranges.push(pos, child.nodeSize, 0);
+        }
+      } else {
+        if (nextTable !== child) changed = true;
+        children.push(nextTable);
+      }
+      continue;
+    }
     let nextChild = child;
     if (child.childCount > 0) {
-      const nextContent = rebuildFragment(child.content, pos + 1, clearPositions, badTables);
+      const nextContent = rebuildFragment(child.content, pos + 1, clearPositions, budget, ranges, schema, false);
       if (nextContent !== child.content) {
         nextChild = child.copy(nextContent);
       }
-    }
-    if (badTables?.has(pos)) {
-      nextChild = normalizeTable(nextChild);
     }
     if (clearPositions.has(pos)) {
       nextChild = nextChild.type.create({ ...nextChild.attrs, id: null }, nextChild.content, nextChild.marks);
@@ -1007,7 +1525,12 @@ export function schemaExtensions(renderMermaid) {
             props: {
               clipboardSerializer,
               transformPasted(slice) {
-                const nextContent = sanitizePastedFragment(slice.content, null);
+                const nonTable = countNonTableCostInFragment(slice.content);
+                const nextContent = sanitizePastedFragment(slice.content, null, {
+                  remainingCells: MAX_TABLE_CELLS,
+                  remainingNodes: Math.max(0, MAX_DOC_NODES - 1 - nonTable.nodes),
+                  remainingTags: Math.max(0, MAX_HTML_TAGS - nonTable.tags),
+                });
                 const openStart = Math.min(slice.openStart, maxOpenDepth(nextContent, -1));
                 const openEnd = Math.min(slice.openEnd, maxOpenDepth(nextContent, 1));
                 return new Slice(nextContent, openStart, openEnd);
@@ -1017,11 +1540,20 @@ export function schemaExtensions(renderMermaid) {
               if (!transactions.some((tr) => tr.docChanged)) return null;
               const firstById = new Map();
               let duplicates = null;
-              let badTables = null;
+              let hasBadTable = false;
+              let hasTable = false;
+              let totalCells = 0;
+              let totalNodes = 1;
+              let totalTags = 0;
               newState.doc.descendants((child, pos) => {
-                if (child.type.name === 'table' && !fitsTable(child)) {
-                  if (!badTables) badTables = new Set();
-                  badTables.add(pos);
+                const cost = renderedCost(child);
+                totalNodes += cost.nodes;
+                totalTags += cost.tags;
+                if (child.type.name === 'tableCell' || child.type.name === 'tableHeader') {
+                  totalCells += 1;
+                } else if (child.type.name === 'table') {
+                  hasTable = true;
+                  if (!fitsTable(child)) hasBadTable = true;
                 }
                 const nodeId = child.attrs?.id;
                 if (typeof nodeId !== 'string' || !nodeId) return;
@@ -1038,25 +1570,20 @@ export function schemaExtensions(renderMermaid) {
                   entries.set(pos, child.type);
                 }
               });
-              if (!duplicates && !badTables) return null;
+              const overBudget = totalCells > MAX_TABLE_CELLS
+                || (hasTable && (totalNodes > MAX_DOC_NODES || totalTags > MAX_HTML_TAGS));
+              if (!duplicates && !hasBadTable && !overBudget) {
+                return null;
+              }
               const clearPositions = new Set();
               if (duplicates) {
-                const survivingPosById = new Map();
+                const candidates = [];
                 oldState.doc.descendants((oldNode, oldPos) => {
                   const oldId = oldNode.attrs?.id;
-                  if (typeof oldId !== 'string' || !oldId || survivingPosById.has(oldId)) return;
-                  const entries = duplicates.get(oldId);
-                  if (!entries) return;
-                  let mappedPos = oldPos;
-                  for (const tr of transactions) {
-                    const res = tr.mapping.mapResult(mappedPos, 1);
-                    if (res.deleted) return;
-                    mappedPos = res.pos;
-                  }
-                  if (entries.get(mappedPos) === oldNode.type) {
-                    survivingPosById.set(oldId, mappedPos);
-                  }
+                  if (typeof oldId !== 'string' || !oldId || !duplicates.has(oldId)) return;
+                  candidates.push({ pos: oldPos, id: oldId, type: oldNode.type });
                 });
+                const survivingPosById = mapSurvivingCandidates(candidates, transactions, duplicates);
                 for (const [nodeId, entries] of duplicates) {
                   const keepPos = survivingPosById.get(nodeId) ?? entries.keys().next().value;
                   for (const pos of entries.keys()) {
@@ -1064,20 +1591,46 @@ export function schemaExtensions(renderMermaid) {
                   }
                 }
               }
-              const nextContent = rebuildFragment(newState.doc.content, 0, clearPositions, badTables);
+              const ranges = [];
+              const nonTable = countNonTableCost(newState.doc, true);
+              const nextContent = rebuildFragment(
+                newState.doc.content,
+                0,
+                clearPositions,
+                {
+                  remainingCells: MAX_TABLE_CELLS,
+                  remainingNodes: Math.max(0, MAX_DOC_NODES - nonTable.nodes),
+                  remainingTags: Math.max(0, MAX_HTML_TAGS - nonTable.tags),
+                },
+                ranges,
+                newState.schema,
+                true,
+              );
               if (nextContent === newState.doc.content) return null;
               const nextTr = newState.tr.step(
                 new ReplaceStep(0, newState.doc.content.size, new Slice(nextContent, 0, 0)),
               );
-              if (nextContent.size === newState.doc.content.size) {
+              if (ranges.length === 0) {
                 try {
                   nextTr.setSelection(Selection.fromJSON(nextTr.doc, newState.selection.toJSON()));
                 } catch {
                   // Fall back to the mapped selection if verbatim restoration fails.
                 }
               } else {
-                const clamped = Math.min(newState.selection.from, nextTr.doc.content.size);
-                nextTr.setSelection(Selection.near(nextTr.doc.resolve(clamped)));
+                const selMap = new StepMap(ranges);
+                if (newState.selection instanceof NodeSelection) {
+                  const mapped = selMap.mapResult(newState.selection.from, 1);
+                  if (!mapped.deleted && nextTr.doc.nodeAt(mapped.pos)?.type === newState.selection.node.type) {
+                    nextTr.setSelection(NodeSelection.create(nextTr.doc, mapped.pos));
+                  } else {
+                    const pos = Math.min(mapped.pos, nextTr.doc.content.size);
+                    nextTr.setSelection(Selection.near(nextTr.doc.resolve(pos)));
+                  }
+                } else {
+                  const anchor = Math.min(selMap.map(newState.selection.anchor, 1), nextTr.doc.content.size);
+                  const head = Math.min(selMap.map(newState.selection.head, 1), nextTr.doc.content.size);
+                  nextTr.setSelection(TextSelection.between(nextTr.doc.resolve(anchor), nextTr.doc.resolve(head)));
+                }
               }
               return nextTr;
             },

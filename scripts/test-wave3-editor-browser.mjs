@@ -974,13 +974,17 @@ async function run() {
     for (let i = 0; i < 35; i += 1) deep = [deep];
     const oversizedAttr = JSON.stringify({ kind: 'excalidraw', src: '/docs/logo.png', alt: 'Oversized Scene', scene: big, rawScene: JSON.stringify(big) });
     const deepAttr = JSON.stringify({ kind: 'excalidraw', src: '/docs/logo.png', alt: 'Deep Scene', scene: deep });
+    const dupKeyRawScene = '{"k":"\\\\ud800","k":"ok"}';
+    const dupKeyAttr = JSON.stringify({ kind: 'excalidraw', src: '/docs/logo.png', alt: 'DupKey Surrogate', rawScene: dupKeyRawScene });
     const esc = (s) => s.replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     pasteHtml(
       '<h2 id="dox-diagram-1">Pasted Copy Above</h2>'
       + '<h2 id="2026-results">Numeric ID Heading</h2>'
       + '<table><tbody><tr><td rowspan="3">SpanA</td><td colspan="64">WideB</td><td>TailC</td></tr><tr><td>Row2D</td></tr></tbody></table>'
+      + '<table><tbody><tr><td colspan="63" rowspan="2">Span63</td></tr><tr><td>RowTwoA</td><td>RowTwoB</td></tr></tbody></table>'
       + '<div data-ox-drawing=\\'' + esc(oversizedAttr) + '\\'>Oversized</div>'
       + '<div data-ox-drawing=\\'' + esc(deepAttr) + '\\'>Deep</div>'
+      + '<div data-ox-drawing=\\'' + esc(dupKeyAttr) + '\\'>DupKey</div>'
       + '<p>Before <span data-ox-mention=\\'{&quot;userId&quot;:1,&quot;label&quot;:&quot;bad\\\\ud800label&quot;}\\'>@bad</span> After</p>',
     );
     pasteHtml(
@@ -1001,6 +1005,7 @@ async function run() {
     const orig = headings.find((el) => el.textContent.trim() === 'Mermaid');
     const ol = [...document.querySelectorAll('#prose ol')].find((el) => el.textContent.includes('Slice Item'));
     const table = [...document.querySelectorAll('#prose table')].find((el) => el.textContent.includes('SpanA'));
+    const span63Table = [...document.querySelectorAll('#prose table')].find((el) => el.textContent.includes('Span63'));
     return {
       copyIndex: headings.indexOf(copy),
       origIndex: headings.indexOf(orig),
@@ -1013,6 +1018,7 @@ async function run() {
       tableText: table?.textContent ?? '',
       spanARowspan: table?.querySelector('td')?.getAttribute('rowspan') ?? null,
       wideBColspan: table?.querySelectorAll('td')[1]?.getAttribute('colspan') ?? null,
+      span63Text: span63Table?.textContent ?? '',
       proseText: document.querySelector('#prose')?.textContent ?? '',
     };
   })()`);
@@ -1035,6 +1041,10 @@ async function run() {
   }
   assert.equal(pastedAbove.spanARowspan, '2', `rowspan="3" on 2-row table must clamp to 2: ${JSON.stringify(pastedAbove)}`);
   assert.equal(pastedAbove.wideBColspan, '62', `colspan="64" before TailC must shrink to fit: ${JSON.stringify(pastedAbove)}`);
+  for (const cell of ['Span63', 'RowTwoA', 'RowTwoB']) {
+    assert.ok(pastedAbove.span63Text.includes(cell),
+      `63-col+2-row span fallback must preserve cell ${cell}: ${pastedAbove.span63Text}`);
+  }
   assert.ok(pastedAbove.proseText.includes('Before') && pastedAbove.proseText.includes('After'),
     `paragraph around rejected lone-surrogate mention must survive: ${pastedAbove.proseText}`);
   const publishedText = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.text())`);
@@ -1044,12 +1054,60 @@ async function run() {
   const sanitizedDrawings = publishedDocAfterPaste.doc.content.filter((node) => node.type === 'drawing');
   const oversizedNode = sanitizedDrawings.find((node) => node.attrs?.alt === 'Oversized Scene');
   const deepNode = sanitizedDrawings.find((node) => node.attrs?.alt === 'Deep Scene');
+  const dupKeyNode = sanitizedDrawings.find((node) => node.attrs?.alt === 'DupKey Surrogate');
   assert.ok(oversizedNode && oversizedNode.attrs.scene === undefined,
     `oversized pasted scene (>512 KiB) must be stripped: ${JSON.stringify(oversizedNode)}`);
   assert.ok(deepNode && deepNode.attrs.scene === undefined,
     `over-deep pasted scene (>32 nesting) must be stripped: ${JSON.stringify(deepNode)}`);
+  assert.ok(dupKeyNode && dupKeyNode.attrs.scene === undefined,
+    `duplicate-key lone-surrogate rawScene must be stripped: ${JSON.stringify(dupKeyNode)}`);
   await click('a[data-ox-edit-href]');
   await cdp.waitFor("document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2", 'reopen published Diagram page');
+  // Round 37 P2: pasting two individually valid tables that together exceed
+  // the 5,000-cell document budget must stay within budget and autosave cleanly.
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    const above = root.querySelector(':scope > p');
+    root.focus();
+    const range = document.createRange();
+    range.setStart(above.firstChild, 0);
+    range.setEnd(above.firstChild, 0);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+  })()`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    const row = '<tr>' + '<td>c</td>'.repeat(50) + '</tr>';
+    const bigTable = '<table><tbody>' + row.repeat(52) + '</tbody></table>';
+    for (let n = 0; n < 2; n += 1) {
+      const dt = new DataTransfer();
+      dt.setData('text/html', bigTable);
+      root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }
+  })()`);
+  await cdp.waitFor(status('Draft saved'), 'two 2,600-cell tables capped to doc budget and autosaved cleanly', 20000);
+  const cappedCellCount = await cdp.eval(`document.querySelectorAll('.tiptap td, .tiptap th').length`);
+  assert.ok(cappedCellCount > 0 && cappedCellCount <= 5000,
+    `document-wide table cell budget must cap total cells to <= 5000, got ${cappedCellCount}`);
+  await clickText('Cancel');
+  await cdp.waitFor(visible('#prose'), 'closed editor after oversized multi-table autosave');
+  const clearedDraft = await cdp.eval(`(async () => {
+    const token = document.querySelector('meta[name="csrf-token"]')?.content || '';
+    const state = await fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then((r) => r.json());
+    const res = await fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc-draft`)}, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': token, Accept: 'application/json' },
+      body: JSON.stringify({ expected_draft_generation: state.draft_generation }),
+    });
+    return res.status;
+  })()`);
+  assert.equal(clearedDraft, 200, `cleanup DELETE /doc-draft must succeed, got ${clearedDraft}`);
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor("document.querySelectorAll('.tiptap td, .tiptap th').length < 20 && document.querySelectorAll('.ox-edit-mermaid .ox-mermaid-output svg').length >= 2",
+    'reopened Diagram page after discarding multi-table draft cleanly');
   const pastedDrawings = pastedDoc.doc.content.filter((node) => node.type === 'drawing');
   assert.equal(pastedDrawings.length, 3, 'all three drawing nodes persisted after cut-and-paste');
   assert.equal(pastedDrawings[0].attrs.scene?.elements?.[0]?.id, 'clip-1');
