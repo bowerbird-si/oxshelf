@@ -572,6 +572,10 @@ impl From<DomainError> for Failure {
         match error {
             DomainError::NotFound => Self::Status(StatusCode::NOT_FOUND),
             DomainError::Forbidden => Self::Status(StatusCode::FORBIDDEN),
+            DomainError::RevisionConflict { .. }
+            | DomainError::DraftGenerationConflict { .. }
+            | DomainError::StaleDraftConflict { .. }
+            | DomainError::ConversionLossConfirmationRequired(_) => Self::Status(StatusCode::CONFLICT),
             DomainError::Invalid(message) => Self::Invalid(message),
             DomainError::Html(_) => Self::Invalid("Invalid HTML content"),
             _ => Self::Internal,

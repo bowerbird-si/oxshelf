@@ -2063,6 +2063,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
                 "type": "doc",
                 "content": [
                     {"type": "paragraph", "content": [{"type": "text", "text": "Same body"}]},
+                    {"type": "paragraph"},
                     {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "W", "scene": "scene-v1"}}
                 ]
             }),
@@ -2085,6 +2086,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
                 "type": "doc",
                 "content": [
                     {"type": "paragraph", "content": [{"type": "text", "text": "Same body"}]},
+                    {"type": "paragraph"},
                     {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "W", "scene": "scene-v2"}}
                 ]
             }),
@@ -2103,14 +2105,15 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         ws_form_html.contains("src=\"/docs/logo.png\""),
         "TinyMCE receives root-relative image URL before serializing it as absolute"
     );
-    // Round 11 Finding 1: TinyMCE serializes relative URLs against window.baseUrl("/")
-    // as absolute URLs and may reorder attributes, self-close void tags, and drop
-    // trailing newlines. Unchanged TinyMCE submits must preserve both a private
-    // scene draft and an already-published canonical scene, while a real URL edit
+    // Round 11 & 12 Findings: TinyMCE serializes relative URLs against
+    // window.baseUrl("/") as absolute URLs, pads empty paragraphs with &nbsp;,
+    // and may reorder attributes, self-close void tags, and drop trailing
+    // newlines. Unchanged TinyMCE submits must preserve both a private scene
+    // draft and an already-published canonical scene, while a real URL edit
     // must still invalidate the canonical document.
     let ws_origin = wiki.base.trim_end_matches("/docs");
     let ws_tinymce_html = format!(
-        "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"{ws_origin}/docs/logo.png\" /></div>",
+        "<p>Same body</p><p>&nbsp;</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"{ws_origin}/docs/logo.png\" /></div>",
     );
     let ws_pub_page = wiki
         .repo
@@ -2132,8 +2135,8 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(ws_legacy_res.status(), StatusCode::FOUND);
     let ws_after = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
     assert_eq!(
-        ws_after["doc"]["content"][1]["attrs"]["scene"], "scene-v2",
-        "unchanged TinyMCE absolute-URL publish must preserve the private draft's scene-v2"
+        ws_after["doc"]["content"][2]["attrs"]["scene"], "scene-v2",
+        "unchanged TinyMCE absolute-URL + empty-paragraph publish must preserve the private draft's scene-v2"
     );
     let ws_after_revs = wiki
         .repo
@@ -2164,7 +2167,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(ws_rename_res.status(), StatusCode::FOUND);
     let ws_renamed = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
     assert_eq!(
-        ws_renamed["doc"]["content"][1]["attrs"]["scene"], "scene-v2",
+        ws_renamed["doc"]["content"][2]["attrs"]["scene"], "scene-v2",
         "unchanged TinyMCE publish with no private draft must preserve published scene-v2"
     );
     // Changing the image URL in TinyMCE must invalidate the canonical scene.
@@ -2175,7 +2178,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .expect("renamed wysiwyg page")
         .page;
     let ws_changed_html = format!(
-        "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"{ws_origin}/docs/icon.png\" /></div>",
+        "<p>Same body</p><p>&nbsp;</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"{ws_origin}/docs/icon.png\" /></div>",
     );
     let ws_changed_res = wiki
         .client
@@ -2194,7 +2197,7 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(ws_changed_res.status(), StatusCode::FOUND);
     let ws_changed_doc = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
     assert!(
-        ws_changed_doc["doc"]["content"][1]["attrs"]
+        ws_changed_doc["doc"]["content"][2]["attrs"]
             .get("scene")
             .is_none(),
         "changing the image URL in TinyMCE must invalidate the stale canonical scene"
@@ -2256,6 +2259,43 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .await?
         .expect("stale guard page")
         .page;
+    // Submitting the stale private draft's HTML via the legacy form must return
+    // 409 Conflict and leave co-editor's newer published body intact.
+    let stale_submit_html = format!(
+        "<p>Stale Draft A</p><div class=\"ox-drawing drawio\"><img alt=\"Stale\" src=\"{ws_origin}/docs/logo.png\" /></div>",
+    );
+    let stale_submit_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, stale_live.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("name", "Stale Scene Guard"),
+            ("html", stale_submit_html.as_str()),
+        ])
+        .send()
+        .await?;
+    assert_eq!(
+        stale_submit_res.status(),
+        StatusCode::CONFLICT,
+        "submitting an unchanged stale private draft via legacy form must return 409 Conflict"
+    );
+    let after_stale_submit = wiki
+        .repo
+        .page(stale_page.entity.key.id)
+        .await?
+        .expect("page after rejected stale submit");
+    assert!(
+        after_stale_submit.html.contains("Newer Body B")
+            && !after_stale_submit.html.contains("Stale Draft A"),
+        "rejected stale legacy publish must leave co-editor's newer body untouched"
+    );
+
+    // Title-only legacy publish preserves co-editor's newer body AND does not
+    // delete admin's stale private scene draft.
     let title_only_res = wiki
         .client
         .put(format!(
@@ -2289,6 +2329,84 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(
         after_title_doc["doc"]["content"][0]["content"][0]["text"], "Newer Body B",
         "title-only legacy publish must keep co-editor's canonical document"
+    );
+    assert_eq!(
+        after_title_doc["has_private_draft"], true,
+        "title-only legacy publish must not delete the actor's stale private draft"
+    );
+    assert_eq!(after_title_doc["private_draft_stale"], true);
+    let stale_state = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, stale_page.entity.key.id)
+        .await?;
+    assert_eq!(
+        stale_state
+            .stale_draft
+            .expect("preserved stale private draft")
+            .doc
+            .as_json()["content"][1]["attrs"]["scene"],
+        "stale-scene-a",
+        "stale private scene must remain recoverable after title-only rename"
+    );
+
+    // Title-only legacy publish with a FRESH (non-stale) private scene draft
+    // must keep the published body untouched AND preserve the fresh private
+    // scene so reopening the editor loads it directly without staleness.
+    let fresh_rename_page = wiki
+        .page("Fresh Scene Rename", "wysiwyg", "<p>Published Base</p>", None)
+        .await?;
+    let fresh_doc_url = format!("/ajax/pages/{}/doc", fresh_rename_page.entity.key.id);
+    let fresh_draft_url = format!("/ajax/pages/{}/doc-draft", fresh_rename_page.entity.key.id);
+    let fresh_open = wiki
+        .editor(Method::GET, &fresh_doc_url, None, StatusCode::OK)
+        .await?;
+    wiki.editor(
+        Method::POST,
+        &fresh_draft_url,
+        Some(edit(
+            &fresh_open,
+            json!({
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Unsubmitted Private Body"}]},
+                    {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "Private", "scene": "fresh-only-scene"}}
+                ]
+            }),
+        )),
+        StatusCode::OK,
+    )
+    .await?;
+    let fresh_rename_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, fresh_rename_page.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("name", "Fresh Scene Renamed")])
+        .send()
+        .await?;
+    assert_eq!(fresh_rename_res.status(), StatusCode::FOUND);
+    let fresh_pub_after = wiki
+        .repo
+        .page(fresh_rename_page.entity.key.id)
+        .await?
+        .expect("renamed page");
+    assert_eq!(fresh_pub_after.entity.name, "Fresh Scene Renamed");
+    assert!(
+        fresh_pub_after.html.contains("Published Base")
+            && !fresh_pub_after.html.contains("Unsubmitted Private Body"),
+        "title-only rename must leave published body untouched"
+    );
+    let fresh_reopened = wiki
+        .editor(Method::GET, &fresh_doc_url, None, StatusCode::OK)
+        .await?;
+    assert_eq!(fresh_reopened["has_private_draft"], true);
+    assert_eq!(fresh_reopened["private_draft_stale"], false);
+    assert_eq!(
+        fresh_reopened["doc"]["content"][1]["attrs"]["scene"], "fresh-only-scene",
+        "reopening after a title-only rename must preserve the actor's unsubmitted private scene"
     );
 
     // Round 10 Finding 4: initial publish via publish_draft_under must honor
@@ -2418,6 +2536,31 @@ async fn chromium(strict: bool) -> Result {
             {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
+    let tinymce_live = wiki
+        .page("TinyMCE Scene Live", "wysiwyg", "<p>Init</p>", None)
+        .await?;
+    let tm_open = wiki
+        .repo
+        .load_page_doc_for_edit(&wiki.admin, tinymce_live.entity.key.id)
+        .await?;
+    wiki.repo
+        .publish_page_doc(
+            &wiki.admin,
+            tinymce_live.entity.key.id,
+            &PageDocPublishInput::new(
+                json!({
+                    "type": "doc",
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "TinyMCE Live"}]},
+                        {"type": "paragraph"},
+                        {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "Live Tiny", "scene": "tinymce-live-scene"}}
+                    ]
+                }),
+                tm_open.revision_count,
+                tm_open.draft_generation,
+            ),
+        )
+        .await?;
     let (reader, _) = wiki.account(false).await?;
     const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";
     wiki.sign_in(reader, READER).await?;
@@ -2426,7 +2569,10 @@ async fn chromium(strict: bool) -> Result {
         "normal":wiki.path(&normal), "id":normal.entity.key.id,
         "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
         "setext":wiki.path(&setext), "setext_id":setext.entity.key.id,
-        "diagram":wiki.path(&diagram), "diagram_id":diagram.entity.key.id, "authorization":wiki.token().await?,
+        "diagram":wiki.path(&diagram), "diagram_id":diagram.entity.key.id,
+        "tinymce_live_edit":format!("{}/edit", wiki.path(&tinymce_live)),
+        "tinymce_live_id":tinymce_live.entity.key.id,
+        "authorization":wiki.token().await?,
         "strict":strict,
     });
     use tokio::io::AsyncWriteExt as _;

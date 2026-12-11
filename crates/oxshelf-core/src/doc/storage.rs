@@ -799,6 +799,37 @@ impl Repository {
         .await?)
     }
 
+    pub(super) async fn rebase_private_draft_revision(
+        &self,
+        db: &mut DbConn,
+        draft: &PrivateDoc,
+        revision_count: u32,
+    ) -> DomainResult<()> {
+        let docs = self.table("oxshelf_revision_docs");
+        let updated = crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {docs} SET base_revision_count=? WHERE revision_id=?"
+        )))
+        .bind(revision_count)
+        .bind(draft.revision_id)
+        .execute(&mut *db)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            self.upsert_revision_doc(
+                db,
+                draft.revision_id,
+                draft.json.as_deref(),
+                draft.version,
+                draft.generation(),
+                Some(revision_count),
+                false,
+                draft.warnings_json.as_deref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn draft_high_water_on(&self, db: &mut DbConn, page: u64) -> DomainResult<u64> {
         let table = self.table("oxshelf_page_extensions");
         Ok(crate::db::query_scalar(AssertSqlSafe(format!(

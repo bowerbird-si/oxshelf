@@ -491,6 +491,32 @@ async function run() {
   await cdp.waitFor(visible('.tiptap'), 'E works once after returning');
   assert.equal(requests.filter(({ url }) => url.endsWith('/doc')).length, before + 1);
   await clickText('Cancel');
+  if (!fixture.strict) {
+    // Real TinyMCE serialization regression: open a canonical page containing
+    // both an empty paragraph and a drawing in the shipped TinyMCE editor,
+    // verify TinyMCE pads the empty paragraph and absolutizes the image URL,
+    // rename the title, save, and assert the drawing scene survives intact.
+    phase = 'tinymce live empty paragraph + drawing';
+    await navigate(fixture.tinymce_live_edit, 'Boolean(window.tinymce?.activeEditor?.initialized)');
+    const serialized = await cdp.eval('window.tinymce.activeEditor.getContent()');
+    assert.ok(serialized.includes('&nbsp;'), `expected TinyMCE to pad empty paragraph with &nbsp;, got: ${serialized}`);
+    assert.ok(serialized.includes(`${new URL(fixture.base).origin}/docs/logo.png`),
+      `expected TinyMCE to absolutize /docs/logo.png, got: ${serialized}`);
+    await cdp.eval(`(() => {
+      const name = document.querySelector('#name');
+      name.value = 'TinyMCE Scene Live Renamed';
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+      const save = document.querySelector('#save-button');
+      save.click();
+    })()`);
+    await cdp.waitFor(`${visible('#prose')} && document.title.includes('TinyMCE Scene Live Renamed')`,
+      'TinyMCE form save redirected back to reader view');
+    const afterTiny = await cdp.eval(
+      `fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.tinymce_live_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`,
+    );
+    assert.equal(afterTiny.doc.content[2]?.attrs?.scene, 'tinymce-live-scene',
+      'unchanged real TinyMCE publish preserved drawing scene alongside empty paragraph');
+  }
   assert.equal(violations.length, 0, [...diagnostics].join('\n'));
   assert.deepEqual(errors, [], 'browser console errors');
   assert.deepEqual(failed, [], 'failed requests (except the expected HTTP 409)');

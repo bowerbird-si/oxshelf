@@ -715,7 +715,7 @@ impl Repository {
                 &actor,
                 page,
                 &publish_input,
-                false,
+                VersionUpdate::Publish { clear_draft: true },
                 VersionSource::PreservedHtml {
                     html: &source_html,
                     text: &source_text,
@@ -1529,12 +1529,41 @@ impl Repository {
             ..input.clone()
         };
         let body_supplied = input.html.is_some() || input.markdown.is_some();
+        let private_draft = if (api.is_none() && generation.is_none()) || !body_supplied {
+            self.private_doc_on(&mut tx, actor, &page).await?
+        } else {
+            None
+        };
+        let private_stale = if let Some(draft) = private_draft.as_ref() {
+            draft.is_stale(&page, self.latest_version_on(&mut tx, page_id).await?)
+        } else {
+            false
+        };
+        if api.is_none()
+            && generation.is_none()
+            && body_supplied
+            && private_stale
+            && let Some(draft) = private_draft.as_ref()
+            && matches_stored_projection(
+                draft.html(),
+                draft.markdown(),
+                &input,
+                self.content,
+                self.app_base_url.as_ref(),
+            )
+        {
+            return Err(DomainError::RevisionConflict {
+                expected: draft.base_revision().unwrap_or(0),
+                actual: page.revision_count,
+                updated_at: page.entity.updated_at,
+            });
+        }
         let preserved_scene_doc = if api.is_none()
             && generation.is_none()
             && body_supplied
-            && let Some(draft) = self.private_doc_on(&mut tx, actor, &page).await?
-            && !draft.is_stale(&page, self.latest_version_on(&mut tx, page_id).await?)
-            && draft_preserves_scene(&draft, &input, self.content, self.app_base_url.as_ref())
+            && !private_stale
+            && let Some(draft) = private_draft.as_ref()
+            && draft_preserves_scene(draft, &input, self.content, self.app_base_url.as_ref())
         {
             draft.validated_doc()
         } else {
@@ -1576,8 +1605,24 @@ impl Repository {
             input.html = None;
         }
         let (page, activity) = self
-            .update_version(&mut tx, actor, page, &input, false, source)
+            .update_version(
+                &mut tx,
+                actor,
+                page,
+                &input,
+                VersionUpdate::Publish {
+                    clear_draft: body_supplied,
+                },
+                source,
+            )
             .await?;
+        if !body_supplied
+            && !private_stale
+            && let Some(draft) = private_draft.as_ref()
+        {
+            self.rebase_private_draft_revision(&mut tx, draft, page.revision_count)
+                .await?;
+        }
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
         self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
@@ -1597,9 +1642,14 @@ impl Repository {
         actor: &UserContext,
         mut page: Page,
         input: &PageInput<'_>,
-        restore: bool,
+        mode: VersionUpdate,
         source: VersionSource<'_>,
     ) -> DomainResult<(Page, ActivityEvent)> {
+        let restore = matches!(mode, VersionUpdate::Restore);
+        let clear_draft = matches!(
+            mode,
+            VersionUpdate::Restore | VersionUpdate::Publish { clear_draft: true }
+        );
         if page.draft && restore {
             return Err(DomainError::Invalid("page is not published"));
         }
@@ -1657,7 +1707,9 @@ impl Repository {
             .checked_add(1)
             .ok_or(DomainError::Invalid("revision limit exceeded"))?;
         self.write_page(db, actor, &page).await?;
-        self.clear_update_draft(db, actor.id(), id).await?;
+        if clear_draft {
+            self.clear_update_draft(db, actor.id(), id).await?;
+        }
         let content_written = restore || preserved_html || input.html.is_some() || input.markdown.is_some();
         let mut invalidated = false;
         let retained_doc;
@@ -2055,7 +2107,7 @@ impl Repository {
             .as_ref()
             .map_or(VersionSource::Input, VersionSource::RestoreDoc);
         let (mut out, restored) = self
-            .update_version(&mut tx, actor, current, &input, true, source)
+            .update_version(&mut tx, actor, current, &input, VersionUpdate::Restore, source)
             .await?;
         crate::sorting::BookSorter::new(self)
             .run_assigned_on(&mut tx, out.entity.book_id, &[out.entity.key])
@@ -2359,6 +2411,12 @@ pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -
     } else {
         Ok(html)
     }
+}
+
+#[derive(Clone, Copy)]
+enum VersionUpdate {
+    Publish { clear_draft: bool },
+    Restore,
 }
 
 enum VersionSource<'a> {

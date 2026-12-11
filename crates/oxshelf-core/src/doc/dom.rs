@@ -934,15 +934,36 @@ fn parse_bounded_fragment_inner(html: &str) -> (Result<DomArena, ()>, ParseBudge
     (result, stats)
 }
 
+fn bytes_without_cr_before_lf(s: &str) -> impl Iterator<Item = u8> + '_ {
+    let bytes = s.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, &b)| (!(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'))).then_some(b))
+}
+
+fn same_line_endings_no_alloc(a: &str, b: &str) -> bool {
+    a == b || bytes_without_cr_before_lf(a).eq(bytes_without_cr_before_lf(b))
+}
+
 fn normalize_html_url(raw: &str, app_base_url: Option<&url::Url>) -> String {
     let trimmed = raw.trim_ascii();
-    if trimmed.is_empty() {
-        return String::new();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return trimmed.to_owned();
     }
-    if let Some(base) = app_base_url
-        && let Ok(resolved) = base.join(trimmed)
-    {
-        return resolved.into();
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        if let Some(base) = app_base_url
+            && let Ok(resolved) = base.join(trimmed)
+        {
+            return resolved.into();
+        }
+        return trimmed.to_owned();
+    }
+    let bytes = trimmed.as_bytes();
+    let is_http = (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"));
+    if is_http && let Ok(parsed) = url::Url::parse(trimmed) {
+        return parsed.into();
     }
     trimmed.to_owned()
 }
@@ -1011,6 +1032,25 @@ fn is_block_tag(tag: &str) -> bool {
     )
 }
 
+fn is_tinymce_padded_empty_block(local: &str) -> bool {
+    matches!(
+        local,
+        "p" | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "th"
+            | "td"
+            | "div"
+            | "address"
+            | "caption"
+            | "li"
+            | "summary"
+    )
+}
+
 fn is_formatting_whitespace_container(arena: &DomArena, id: NodeId, local: &str) -> bool {
     if matches!(
         local,
@@ -1039,7 +1079,10 @@ fn is_formatting_whitespace_container(arena: &DomArena, id: NodeId, local: &str)
     let mut saw_element = false;
     for &child in arena.children(id) {
         match &arena.node(child).kind {
-            NodeKind::Text { text, .. } if text.trim_ascii().is_empty() => {}
+            NodeKind::Text {
+                text,
+                from_entity: false,
+            } if text.trim_ascii().is_empty() => {}
             NodeKind::Element { name, .. }
                 if is_block_tag(name.local.as_ref()) || (is_drawing && name.local == local_name!("img")) =>
             {
@@ -1053,99 +1096,146 @@ fn is_formatting_whitespace_container(arena: &DomArena, id: NodeId, local: &str)
 
 enum EqChild {
     Element(NodeId),
-    Text(String),
+    Text { text: String, from_entity: bool },
+}
+
+fn is_tinymce_empty_pad(children: &[EqChild]) -> bool {
+    matches!(
+        children,
+        [EqChild::Text {
+            text,
+            from_entity: false
+        }] if text == "\u{00A0}"
+    )
 }
 
 fn collect_eq_children(arena: &DomArena, id: NodeId, local: &str) -> Option<Vec<EqChild>> {
     let skip_ws = is_formatting_whitespace_container(arena, id, local);
     let mut out = Vec::new();
     let mut pending_text = String::new();
-    let flush_text = |pending: &mut String, out: &mut Vec<EqChild>| {
+    let mut pending_entity: Option<bool> = None;
+    let flush_text = |pending: &mut String, entity: &mut Option<bool>, out: &mut Vec<EqChild>| {
+        let Some(from_entity) = entity.take() else {
+            return;
+        };
         if pending.is_empty() {
             return;
         }
         let normalized = pending.replace("\r\n", "\n").replace('\r', "\n");
         pending.clear();
-        if skip_ws && normalized.trim_ascii().is_empty() {
+        if skip_ws && !from_entity && normalized.trim_ascii().is_empty() {
             return;
         }
-        out.push(EqChild::Text(normalized));
+        out.push(EqChild::Text {
+            text: normalized,
+            from_entity,
+        });
     };
     for &child in arena.children(id) {
         match &arena.node(child).kind {
-            NodeKind::Text { text, .. } => pending_text.push_str(text),
+            NodeKind::Text { text, from_entity } => {
+                if pending_entity.is_some_and(|prev| prev != *from_entity) {
+                    flush_text(&mut pending_text, &mut pending_entity, &mut out);
+                }
+                pending_entity = Some(*from_entity);
+                pending_text.push_str(text);
+            }
             NodeKind::Element { .. } => {
-                flush_text(&mut pending_text, &mut out);
+                flush_text(&mut pending_text, &mut pending_entity, &mut out);
                 out.push(EqChild::Element(child));
             }
             NodeKind::Comment | NodeKind::Other | NodeKind::Document => return None,
         }
     }
-    flush_text(&mut pending_text, &mut out);
+    flush_text(&mut pending_text, &mut pending_entity, &mut out);
     Some(out)
 }
 
-/// Checks whether two HTML fragments represent the same DOM structure after
-/// normalizing editor serialization differences (attribute ordering, void tag
-/// syntax, boolean attributes, inter-block formatting whitespace, and URLs
-/// resolved against the configured `APP_URL` document base).
-pub(crate) fn html_equivalent(a: &str, b: &str, app_base_url: Option<&url::Url>) -> bool {
-    if a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n") {
+/// Checks whether a submitted HTML fragment represents the same DOM structure
+/// as an expected stored/rendered projection after normalizing editor
+/// serialization differences (attribute ordering, void tag syntax, boolean
+/// attributes, TinyMCE empty-block `&nbsp;` padding, inter-block formatting
+/// whitespace, and root-relative/same-origin URLs against `APP_URL`).
+///
+/// Byte, node, arena, and nesting budgets are enforced before accepting any
+/// match, including identical inputs.
+pub(crate) fn html_equivalent(submitted: &str, expected: &str, app_base_url: Option<&url::Url>) -> bool {
+    if submitted.len() > MAX_BYTES || expected.len() > MAX_BYTES {
+        return false;
+    }
+    let (Ok(arena_sub), Ok(arena_exp)) = (
+        parse_bounded_fragment(submitted),
+        parse_bounded_fragment(expected),
+    ) else {
+        return false;
+    };
+    let (Some(root_sub), Some(root_exp)) = (arena_sub.root_element(), arena_exp.root_element()) else {
+        return arena_sub.root_element().is_none() && arena_exp.root_element().is_none();
+    };
+    if !arena_sub.fits(root_sub) || !arena_exp.fits(root_exp) {
+        return false;
+    }
+    if same_line_endings_no_alloc(submitted, expected) {
         return true;
     }
-    if a.len() > MAX_BYTES || b.len() > MAX_BYTES {
-        return false;
-    }
-    let (Ok(arena_a), Ok(arena_b)) = (parse_bounded_fragment(a), parse_bounded_fragment(b)) else {
-        return false;
-    };
-    let (Some(root_a), Some(root_b)) = (arena_a.root_element(), arena_b.root_element()) else {
-        return arena_a.root_element().is_none() && arena_b.root_element().is_none();
-    };
-    if !arena_a.fits(root_a) || !arena_b.fits(root_b) {
-        return false;
-    }
-    let mut stack = vec![(root_a, root_b)];
-    while let Some((id_a, id_b)) = stack.pop() {
+    let mut stack = vec![(root_sub, root_exp)];
+    while let Some((id_sub, id_exp)) = stack.pop() {
         let (
             NodeKind::Element {
-                name: name_a,
-                template_contents: tpl_a,
+                name: name_sub,
+                template_contents: tpl_sub,
                 ..
             },
             NodeKind::Element {
-                name: name_b,
-                template_contents: tpl_b,
+                name: name_exp,
+                template_contents: tpl_exp,
                 ..
             },
-        ) = (&arena_a.node(id_a).kind, &arena_b.node(id_b).kind)
+        ) = (&arena_sub.node(id_sub).kind, &arena_exp.node(id_exp).kind)
         else {
             return false;
         };
-        if name_a.ns != name_b.ns || name_a.local != name_b.local {
+        if name_sub.ns != name_exp.ns || name_sub.local != name_exp.local {
             return false;
         }
-        match (tpl_a, tpl_b) {
+        match (tpl_sub, tpl_exp) {
             (Some(ta), Some(tb)) => stack.push((*ta, *tb)),
             (None, None) => {}
             _ => return false,
         }
-        if canonical_attrs(&arena_a, id_a, app_base_url) != canonical_attrs(&arena_b, id_b, app_base_url) {
+        if canonical_attrs(&arena_sub, id_sub, app_base_url)
+            != canonical_attrs(&arena_exp, id_exp, app_base_url)
+        {
             return false;
         }
-        let (Some(children_a), Some(children_b)) = (
-            collect_eq_children(&arena_a, id_a, name_a.local.as_ref()),
-            collect_eq_children(&arena_b, id_b, name_b.local.as_ref()),
+        let (Some(children_sub), Some(children_exp)) = (
+            collect_eq_children(&arena_sub, id_sub, name_sub.local.as_ref()),
+            collect_eq_children(&arena_exp, id_exp, name_exp.local.as_ref()),
         ) else {
             return false;
         };
-        if children_a.len() != children_b.len() {
+        if children_exp.is_empty()
+            && is_tinymce_padded_empty_block(name_exp.local.as_ref())
+            && is_tinymce_empty_pad(&children_sub)
+        {
+            continue;
+        }
+        if children_sub.len() != children_exp.len() {
             return false;
         }
-        for (ca, cb) in children_a.into_iter().zip(children_b) {
-            match (ca, cb) {
-                (EqChild::Text(ta), EqChild::Text(tb)) if ta == tb => {}
-                (EqChild::Element(ea), EqChild::Element(eb)) => stack.push((ea, eb)),
+        for (cs, ce) in children_sub.into_iter().zip(children_exp) {
+            match (cs, ce) {
+                (
+                    EqChild::Text {
+                        text: ts,
+                        from_entity: es,
+                    },
+                    EqChild::Text {
+                        text: te,
+                        from_entity: ee,
+                    },
+                ) if ts == te && es == ee => {}
+                (EqChild::Element(es), EqChild::Element(ee)) => stack.push((es, ee)),
                 _ => return false,
             }
         }
@@ -1155,25 +1245,67 @@ pub(crate) fn html_equivalent(a: &str, b: &str, app_base_url: Option<&url::Url>)
 
 #[cfg(test)]
 mod equivalence_tests {
-    use super::html_equivalent;
+    use super::{MAX_BYTES, MAX_DEPTH, html_equivalent};
 
     #[test]
-    fn normalizes_tinymce_urls_attributes_and_interblock_whitespace() {
+    fn normalizes_tinymce_urls_attributes_empty_blocks_and_guards_edits_and_budgets() {
         let base = url::Url::parse("http://127.0.0.1:42000/").unwrap();
-        let stored = "<p>Same body</p>\n<div class=\"ox-drawing drawio\"><img src=\"/docs/logo.png\" alt=\"W\"></div>\n";
-        let tinymce = "<p>Same body</p><div class=\"ox-drawing  drawio\"><img alt=\"W\" src=\"http://127.0.0.1:42000/docs/logo.png\" /></div>";
+        let stored = "<p>Same body</p>\n<p></p>\n<div class=\"ox-drawing drawio\"><img src=\"/docs/logo.png\" alt=\"W\"></div>\n";
+        let tinymce = "<p>Same body</p><p>&nbsp;</p><div class=\"ox-drawing  drawio\"><img alt=\"W\" src=\"http://127.0.0.1:42000/docs/logo.png\" /></div>";
         assert!(html_equivalent(tinymce, stored, Some(&base)));
 
-        let changed_path = "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"http://127.0.0.1:42000/docs/icon.png\" /></div>";
+        // Deleting a real NBSP is an edit, not padding.
+        assert!(!html_equivalent("<p></p>", "<p>&nbsp;</p>", Some(&base)));
+
+        let changed_path = "<p>Same body</p><p>&nbsp;</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"http://127.0.0.1:42000/docs/icon.png\" /></div>";
         assert!(!html_equivalent(changed_path, stored, Some(&base)));
 
-        let foreign_origin = "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"https://other.example/docs/logo.png\" /></div>";
+        let foreign_origin = "<p>Same body</p><p>&nbsp;</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"https://other.example/docs/logo.png\" /></div>";
         assert!(!html_equivalent(foreign_origin, stored, Some(&base)));
 
         let subpath = url::Url::parse("https://wiki.example.test/kb/").unwrap();
         let sub_stored = "<p><a href=\"/kb/books/guide\" target=\"_blank\" rel=\"noopener noreferrer\">Guide</a></p><details open><summary>S</summary><p>B</p></details>";
         let sub_tinymce = "<p><a rel=\"noreferrer noopener\" target=\"_blank\" href=\"https://wiki.example.test/kb/books/guide\">Guide</a></p>\n<details open=\"open\">\n<summary>S</summary>\n<p>B</p>\n</details>";
         assert!(html_equivalent(sub_tinymce, sub_stored, Some(&subpath)));
+
+        // Fragment-only and query-only links target the current page, never the site root.
+        assert!(!html_equivalent(
+            "<p><a href=\"http://127.0.0.1:42000/#section\">Sec</a></p>",
+            "<p><a href=\"#section\">Sec</a></p>",
+            Some(&base)
+        ));
+        assert!(!html_equivalent(
+            "<p><a href=\"#section\">Sec</a></p>",
+            "<p><a href=\"http://127.0.0.1:42000/#section\">Sec</a></p>",
+            Some(&base)
+        ));
+        assert!(!html_equivalent(
+            "<p><a href=\"http://127.0.0.1:42000/?tab=2\">Tab</a></p>",
+            "<p><a href=\"?tab=2\">Tab</a></p>",
+            Some(&base)
+        ));
+
+        // Entity-escaped delimiters remain distinct from active wikilinks / includes.
+        assert!(!html_equivalent(
+            "<p>[[Guide]]</p>",
+            "<p>&#91;[Guide]]</p>",
+            Some(&base)
+        ));
+        assert!(!html_equivalent(
+            "<p>{{@42}}</p>",
+            "<p>&#x7b;{@42}}</p>",
+            Some(&base)
+        ));
+
+        // Byte and nesting budgets are enforced even on identical inputs.
+        let oversized = format!("<p>{}</p>", "a".repeat(MAX_BYTES));
+        assert!(!html_equivalent(&oversized, &oversized, Some(&base)));
+        let too_deep = format!(
+            "{}x{}",
+            "<div>".repeat(MAX_DEPTH + 4),
+            "</div>".repeat(MAX_DEPTH + 4)
+        );
+        assert!(!html_equivalent(&too_deep, &too_deep, Some(&base)));
 
         assert!(!html_equivalent(
             "<p><img src=\"http://127.0.0.1:42000/\"></p>",
