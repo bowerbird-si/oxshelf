@@ -2315,15 +2315,39 @@ async function run() {
       return prevFetch(...args);
     };
   })()`);
-  await confirmAction(() => clickText('Reload latest published'), true);
+  const clickAlertButton = async (label) => {
+    const clicked = await cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === ${JSON.stringify(label)} && b.checkVisibility());
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    assert.equal(clicked, true, `clicked visible alert button: ${label}`);
+  };
+  const recoveryStateVisible = (errorText) => `(() => {
+    const statusEl = document.querySelector('#ox-editor-topbar .ox-edit-status');
+    const alerts = [...document.querySelectorAll('.ox-edit-alerts [role="alert"]')];
+    const errEl = alerts.find(el => el.textContent.includes(${JSON.stringify(errorText)}));
+    const reloadBtn = [...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Reload latest published');
+    const discardBtn = [...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft');
+    const publishBtn = document.querySelector('#ox-editor-topbar button:last-child');
+    return Boolean(
+      statusEl?.textContent.trim() === 'Conflict' && statusEl.checkVisibility()
+      && errEl?.checkVisibility()
+      && reloadBtn?.checkVisibility()
+      && discardBtn?.checkVisibility()
+      && publishBtn?.checkVisibility() && publishBtn.disabled
+    );
+  })()`;
+  await confirmAction(() => clickAlertButton('Reload latest published'), true);
   await cdp.waitFor(
-    `${status('Conflict')} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Simulated reload outage') && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Reload latest published')) && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled`,
-    'failed Reload latest published keeps Conflict status, error banner, conflict controls, and disabled Publish',
+    recoveryStateVisible('Simulated reload outage'),
+    'failed Reload latest published keeps visible Conflict status, visible error banner, visible conflict controls, and visible disabled Publish',
   );
-  await confirmAction(() => clickText('Discard draft'), true);
+  await confirmAction(() => clickAlertButton('Discard draft'), true);
   await cdp.waitFor(
-    `${status('Conflict')} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Simulated discard outage') && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Reload latest published')) && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled`,
-    'failed Discard draft keeps Conflict status, error banner, conflict controls, and disabled Publish',
+    recoveryStateVisible('Simulated discard outage'),
+    'failed Discard draft keeps visible Conflict status, visible error banner, visible conflict controls, and visible disabled Publish',
   );
   await cdp.eval('window.__restoreFailRecovery(); delete window.__restoreFailRecovery; delete window.__failRecovery;');
   await confirmAction(() => clickText('Cancel'), true);
@@ -2355,6 +2379,21 @@ async function run() {
 
   await cdp.send('Network.deleteCookies', { name: fixture.cookie, url: fixture.base, path: '/docs' });
   await navigate('/login', "document.querySelector('link[href*=\"/dist/v2.css\"]') && document.querySelector('input[type=password]')");
+  phase = 'email confirmation form auto-submits once';
+  const confirmPostsBefore = requests.filter(({ url, method }) => url.endsWith('/register/confirm/accept') && method === 'POST').length;
+  await cdp.send('Page.navigate', { url: `${fixture.base}/register/confirm/demo-confirm-token` });
+  await cdp.waitFor(
+    `location.href === ${JSON.stringify(`${fixture.base}/register/confirm`)} && document.readyState === 'complete'`,
+    'email confirmation auto-submits and redirects to /register/confirm',
+  );
+  const confirmPosts = requests.filter(({ url, method }) => url.endsWith('/register/confirm/accept') && method === 'POST');
+  assert.equal(
+    confirmPosts.length,
+    confirmPostsBefore + 1,
+    'email confirmation form auto-submits its CSRF-protected POST exactly once',
+  );
+  assert.match(confirmPosts.at(-1).postData || '', /(?:^|&)_token=[^&]+/u, 'auto-submitted confirmation includes CSRF token');
+  assert.match(confirmPosts.at(-1).postData || '', /(?:^|&)token=demo-confirm-token(?:&|$)/u, 'auto-submitted confirmation includes confirmation token');
   const retired = /\/libs\/tinymce\/|\/dist\/(?:app\.js|styles\.css|wysiwyg\.js|markdown\.js|code\.js|legacy-modes\.js)(?:[?#]|$)/u;
   assert.deepEqual(requests.map(({ url }) => url).filter((url) => retired.test(url)), [], 'no retired assets requested');
   assert.equal(violations.length, 0, [...diagnostics].join('\n'));

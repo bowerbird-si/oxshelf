@@ -2110,4 +2110,24 @@
       setTimeout(() => { notification.hidden = true; }, 5000);
     }
   }
+
+  const submittedForms = new WeakSet();
+  function runAutoSubmit() {
+    for (const form of all(root, 'form[component="auto-submit"]')) {
+      if (!(form instanceof HTMLFormElement) || submittedForms.has(form) || form.closest('#prose')) continue;
+      if (form.method.toLowerCase() !== 'post' || !form.querySelector('input[name="_token"]')) continue;
+      const action = form.getAttribute('action');
+      if (action) {
+        try {
+          if (new URL(action, location.href).origin !== location.origin) continue;
+        } catch {
+          continue;
+        }
+      }
+      submittedForms.add(form);
+      form.submit();
+    }
+  }
+  runAutoSubmit();
+  document.addEventListener('livewire:navigated', runAutoSubmit);
 })();

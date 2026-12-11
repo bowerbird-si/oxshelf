@@ -5294,9 +5294,9 @@ async fn legacy_media_and_attachment_writes_preserve_page_update_and_chapter_vis
 
 #[tokio::test]
 async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_revocation() -> Result {
-    use oxshelf_core::media::{ImageService, MediaStorage};
+    use oxshelf_core::media::{GalleryFilter, ImageService, MediaStorage, PageImageKind};
 
-    let wiki = Wiki::new(false).await?;
+    let wiki = Wiki::new_with_options(false, &[("STORAGE_TYPE", "local_secure_restricted")]).await?;
     let (user_id, role) = wiki
         .account_with(
             "API Image Editor",
@@ -5360,6 +5360,15 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
         .await?;
 
     let png = std::fs::read(Path::new(ROOT).join("crates/oxshelf/public/logo.png"))?;
+    // Distinct valid 1x1 red PNG so any erroneous in-place overwrite changes stored bytes.
+    let alt_png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00,
+        0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01,
+        0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+        0x82,
+    ];
+    assert_ne!(png.as_slice(), alt_png);
     let page_id_str = page.entity.key.id.to_string();
 
     let send_api_multipart = |method: Method,
@@ -5394,7 +5403,7 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
             .send()
     };
 
-    // Before chapter revocation: create, update/replace, and delete succeed over the REST API.
+    // Before chapter revocation: create, list, detail, data, update/replace, and delete succeed.
     let created_keep_resp = send_api_multipart(
         Method::POST,
         "/api/image-gallery",
@@ -5434,6 +5443,35 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
     .await?;
     assert_eq!(updated_before.status(), StatusCode::OK);
 
+    let list_before: Value = wiki
+        .client
+        .get(format!("{}/api/image-gallery", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        list_before["data"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == keep_id))
+    );
+    let detail_before = wiki
+        .client
+        .get(format!("{}/api/image-gallery/{keep_id}", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(detail_before.status(), StatusCode::OK);
+    let data_before = wiki
+        .client
+        .get(format!("{}/api/image-gallery/{keep_id}/data", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(data_before.status(), StatusCode::OK);
+    assert!(!data_before.bytes().await?.is_empty());
+
     let deleted_before = wiki
         .client
         .delete(format!("{}/api/image-gallery/{del_id}", wiki.base))
@@ -5442,10 +5480,31 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
         .await?;
     assert_eq!(deleted_before.status(), StatusCode::NO_CONTENT);
 
-    // Snapshot surviving image record and stored bytes before revoking chapter visibility.
-    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", &wiki.base)])?;
+    // Snapshot surviving image record, page image IDs, and served bytes before revoking chapter visibility.
+    let config = OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("APP_URL", &wiki.base),
+        ("STORAGE_TYPE", "local_secure_restricted"),
+    ])?;
     let disks = MediaStorage::new(&config, wiki._tmp.path())?;
     let admin_images = ImageService::new(&wiki.repo, &disks);
+    let page_ids_before: Vec<u32> = admin_images
+        .list(
+            &wiki.admin,
+            PageImageKind::Gallery,
+            GalleryFilter {
+                page: 1,
+                uploaded_to: Some(page.entity.key.id),
+                filter_type: Some("page"),
+                search: None,
+            },
+        )
+        .await?
+        .0
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(page_ids_before, vec![keep_id]);
     let before_record = admin_images.details(&wiki.admin, keep_id).await?;
     let before_file = wiki
         .request(Method::GET, &before_record.path, None, Some(SESSION), false)
@@ -5457,6 +5516,34 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
     // Revoke chapter visibility while retaining explicit page view + update and image grants.
     wiki.hide(chapter.key, role).await?;
 
+    let list_after: Value = wiki
+        .client
+        .get(format!("{}/api/image-gallery", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        list_after["data"]
+            .as_array()
+            .is_some_and(|rows| !rows.iter().any(|row| row["id"] == keep_id))
+    );
+    let detail_after = wiki
+        .client
+        .get(format!("{}/api/image-gallery/{keep_id}", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(detail_after.status(), StatusCode::NOT_FOUND);
+    let data_after = wiki
+        .client
+        .get(format!("{}/api/image-gallery/{keep_id}/data", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(data_after.status(), StatusCode::NOT_FOUND);
+
     let create_after = send_api_multipart(
         Method::POST,
         "/api/image-gallery",
@@ -5465,7 +5552,7 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
             ("uploaded_to", &page_id_str),
             ("name", "CreateAfterRevoke"),
         ],
-        Some(("after.png", "image/png", &png)),
+        Some(("after.png", "image/png", alt_png)),
     )
     .await?;
     assert_eq!(create_after.status(), StatusCode::NOT_FOUND);
@@ -5474,7 +5561,7 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
         Method::PUT,
         &format!("/api/image-gallery/{keep_id}"),
         &[("name", "TamperedAfterRevoke")],
-        Some(("tampered.png", "image/png", &png)),
+        Some(("tampered.png", "image/png", alt_png)),
     )
     .await?;
     assert_eq!(update_after.status(), StatusCode::NOT_FOUND);
@@ -5487,7 +5574,24 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
         .await?;
     assert_eq!(delete_after.status(), StatusCode::NOT_FOUND);
 
-    // Confirm surviving record and file bytes remain intact.
+    // Confirm page image IDs, surviving record, and served file bytes remain intact.
+    let page_ids_after: Vec<u32> = admin_images
+        .list(
+            &wiki.admin,
+            PageImageKind::Gallery,
+            GalleryFilter {
+                page: 1,
+                uploaded_to: Some(page.entity.key.id),
+                filter_type: Some("page"),
+                search: None,
+            },
+        )
+        .await?
+        .0
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(page_ids_after, page_ids_before);
     let after_record = admin_images.details(&wiki.admin, keep_id).await?;
     assert_eq!(after_record.name, before_record.name);
     assert_eq!(after_record.path, before_record.path);
@@ -5498,5 +5602,326 @@ async fn api_image_mutations_enforce_chapter_visibility_and_preserve_records_on_
     assert_eq!(after_file.status(), StatusCode::OK);
     let after_bytes = after_file.bytes().await?;
     assert_eq!(after_bytes, before_bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_attachments_enforce_chapter_visibility_across_list_read_and_mutations() -> Result {
+    let wiki = Wiki::new(false).await?;
+    let (user_id, role) = wiki
+        .account_with(
+            "API Attachment Editor",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+                Permission::PageCreateAll,
+                Permission::PageUpdateAll,
+                Permission::AttachmentCreateAll,
+                Permission::AttachmentUpdateAll,
+                Permission::AttachmentDeleteAll,
+                Permission::AccessApi,
+            ],
+        )
+        .await?;
+    let token = ApiTokenRepo::new(&wiki.repo)
+        .create(&wiki.admin, user_id, "API attachment token", None)
+        .await?;
+    let auth = format!("Token {}:{}", token.token.token_id, token.secret);
+    let admin_auth = wiki.token().await?;
+
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "API Attachment Chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+    let visible_chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "Visible Draft Chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+    let chapter_page = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            Some(chapter.key.id),
+            &PageInput {
+                name: Some("Attachment chapter page"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Chapter attachments</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let visible_page = wiki
+        .page(
+            "Attachment visible page",
+            "wysiwyg",
+            "<p>Visible attachments</p>",
+            None,
+        )
+        .await?;
+    let actor_ctx = wiki.repo.user_context(user_id).await?;
+    let visible_draft = wiki
+        .repo
+        .create_draft_page(&actor_ctx, wiki.book.key.id, Some(visible_chapter.key.id))
+        .await?;
+
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &wiki.admin,
+            chapter_page.entity.key,
+            &[EntityPermissionRule {
+                role_id: role,
+                view: true,
+                create: false,
+                update: true,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    let send_att_multipart = |method: Method,
+                              path: &str,
+                              fields: &[(&str, &str)],
+                              file: Option<(&str, &str, &[u8])>| {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--oxshelf-att\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        if let Some((filename, content_type, bytes)) = file {
+            body.extend_from_slice(
+                format!(
+                    "--oxshelf-att\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--oxshelf-att--\r\n");
+        wiki.client
+            .request(method, format!("{}{path}", wiki.base))
+            .header("authorization", &auth)
+            .header("content-type", "multipart/form-data; boundary=oxshelf-att")
+            .body(body)
+            .send()
+    };
+
+    let chapter_page_id = chapter_page.entity.key.id.to_string();
+    let visible_page_id = visible_page.entity.key.id.to_string();
+    let visible_draft_id = visible_draft.entity.key.id.to_string();
+
+    // Visible-chapter owned draft attachment create/read still works.
+    let draft_att_resp = send_att_multipart(
+        Method::POST,
+        "/api/attachments",
+        &[
+            ("uploaded_to", &visible_draft_id),
+            ("name", "Draft visible link"),
+            ("link", "https://example.test/draft-visible"),
+        ],
+        None,
+    )
+    .await?;
+    assert_eq!(draft_att_resp.status(), StatusCode::OK);
+    let draft_att: Value = draft_att_resp.json().await?;
+    let draft_att_id = draft_att["id"].as_u64().ok_or("missing draft att id")? as u32;
+    assert_eq!(
+        wiki.client
+            .get(format!("{}/api/attachments/{draft_att_id}", wiki.base))
+            .header("authorization", &auth)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    // Before chapter revocation: create, list, and read on chapter page and visible page succeed.
+    let ch_att_resp = send_att_multipart(
+        Method::POST,
+        "/api/attachments",
+        &[("uploaded_to", &chapter_page_id), ("name", "Chapter secret file")],
+        Some(("secret.txt", "text/plain", b"chapter secret bytes")),
+    )
+    .await?;
+    assert_eq!(ch_att_resp.status(), StatusCode::OK);
+    let ch_att: Value = ch_att_resp.json().await?;
+    let ch_att_id = ch_att["id"].as_u64().ok_or("missing ch att id")? as u32;
+
+    let vis_att_resp = send_att_multipart(
+        Method::POST,
+        "/api/attachments",
+        &[
+            ("uploaded_to", &visible_page_id),
+            ("name", "Visible link"),
+            ("link", "https://example.test/visible"),
+        ],
+        None,
+    )
+    .await?;
+    assert_eq!(vis_att_resp.status(), StatusCode::OK);
+    let vis_att: Value = vis_att_resp.json().await?;
+    let vis_att_id = vis_att["id"].as_u64().ok_or("missing vis att id")? as u32;
+
+    let list_before: Value = wiki
+        .client
+        .get(format!("{}/api/attachments", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        list_before["data"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == ch_att_id)
+                && rows.iter().any(|row| row["id"] == vis_att_id))
+    );
+    let read_before = wiki
+        .client
+        .get(format!("{}/api/attachments/{ch_att_id}", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?;
+    assert_eq!(read_before.status(), StatusCode::OK);
+    let before_json: Value = read_before.json().await?;
+
+    // Revoke chapter visibility while retaining explicit page view + update and attachment grants.
+    wiki.hide(chapter.key, role).await?;
+
+    let list_after: Value = wiki
+        .client
+        .get(format!("{}/api/attachments", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(list_after["data"].as_array().is_some_and(|rows| {
+        !rows.iter().any(|row| row["id"] == ch_att_id) && rows.iter().any(|row| row["id"] == vis_att_id)
+    }));
+    assert_eq!(
+        wiki.client
+            .get(format!("{}/api/attachments/{ch_att_id}", wiki.base))
+            .header("authorization", &auth)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_att_multipart(
+            Method::POST,
+            "/api/attachments",
+            &[
+                ("uploaded_to", &chapter_page_id),
+                ("name", "Blocked create"),
+                ("link", "https://example.test/blocked"),
+            ],
+            None,
+        )
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Block update/replacement on revoked source page and reassignment out of revoked source page.
+    assert_eq!(
+        send_att_multipart(
+            Method::PUT,
+            &format!("/api/attachments/{ch_att_id}"),
+            &[("name", "Tampered chapter file")],
+            Some(("tampered.txt", "text/plain", b"overwritten")),
+        )
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_att_multipart(
+            Method::PUT,
+            &format!("/api/attachments/{ch_att_id}"),
+            &[("uploaded_to", &visible_page_id), ("name", "Exfiltrated")],
+            None,
+        )
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Block reassignment from visible source page INTO revoked destination chapter page.
+    assert_eq!(
+        send_att_multipart(
+            Method::PUT,
+            &format!("/api/attachments/{vis_att_id}"),
+            &[("uploaded_to", &chapter_page_id), ("name", "Moved into hidden")],
+            None,
+        )
+        .await?
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        wiki.client
+            .delete(format!("{}/api/attachments/{ch_att_id}", wiki.base))
+            .header("authorization", &auth)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Confirm both chapter attachment (metadata + file content) and visible attachment remain intact,
+    // and visible-chapter draft attachment remains accessible.
+    let admin_check: Value = wiki
+        .client
+        .get(format!("{}/api/attachments/{ch_att_id}", wiki.base))
+        .header("authorization", &admin_auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(admin_check["name"], before_json["name"]);
+    assert_eq!(admin_check["uploaded_to"], chapter_page.entity.key.id);
+    assert_eq!(admin_check["content"], before_json["content"]);
+
+    let vis_check: Value = wiki
+        .client
+        .get(format!("{}/api/attachments/{vis_att_id}", wiki.base))
+        .header("authorization", &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(vis_check["uploaded_to"], visible_page.entity.key.id);
+    assert_eq!(
+        wiki.client
+            .get(format!("{}/api/attachments/{draft_att_id}", wiki.base))
+            .header("authorization", &auth)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
     Ok(())
 }

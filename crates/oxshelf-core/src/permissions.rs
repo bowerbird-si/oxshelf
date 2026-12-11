@@ -919,6 +919,7 @@ impl<'a> PermissionApplicator<'a> {
     pub(crate) fn restrict_api_media_page_sql(&self, query: &mut QueryBuilder) {
         self.restrict_entity_sql(query);
         self.restrict_draft_owner_sql(query, "e.created_by");
+        self.restrict_page_chapter_sql(query);
     }
 
     fn restrict_draft_owner_sql(&self, query: &mut QueryBuilder, user_column: &'static str) {

@@ -102,7 +102,7 @@ pub(super) async fn attachment(req: &mut ApiRequest<'_>, id: Option<u32>) -> Api
 }
 
 pub(super) async fn image(req: &mut ApiRequest<'_>, id: Option<u32>) -> ApiResult<Response> {
-    let service = ImageService::new(&req.app.repo, &req.app.media_storage);
+    let service = ImageService::new(&req.app.repo, &req.app.media_storage).with_strict_hierarchy();
     if matches!(req.method, Method::GET | Method::HEAD | Method::DELETE) {
         let id = id.ok_or(DomainError::NotFound)?;
         if req.method == Method::DELETE {
@@ -217,7 +217,7 @@ fn image_data_error(error: DomainError) -> ApiError {
 }
 
 pub(super) async fn image_data(req: &ApiRequest<'_>, id: u32) -> ApiResult<Response> {
-    let service = ImageService::new(&req.app.repo, &req.app.media_storage);
+    let service = ImageService::new(&req.app.repo, &req.app.media_storage).with_strict_hierarchy();
     let served = service
         .api_gallery_data(&req.actor, id)
         .await
@@ -234,7 +234,7 @@ pub(super) async fn image_url(req: &ApiRequest<'_>) -> ApiResult<Response> {
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
         .ok_or_else(|| invalid("url", "The url format is invalid."))?;
-    let service = ImageService::new(&req.app.repo, &req.app.media_storage);
+    let service = ImageService::new(&req.app.repo, &req.app.media_storage).with_strict_hierarchy();
     let served = service
         .api_image_for_url(&req.actor, &url)
         .await
