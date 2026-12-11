@@ -933,3 +933,262 @@ fn parse_bounded_fragment_inner(html: &str) -> (Result<DomArena, ()>, ParseBudge
     };
     (result, stats)
 }
+
+fn normalize_html_url(raw: &str, app_base_url: Option<&url::Url>) -> String {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(base) = app_base_url
+        && let Ok(resolved) = base.join(trimmed)
+    {
+        return resolved.into();
+    }
+    trimmed.to_owned()
+}
+
+fn canonical_attrs<'a>(
+    arena: &'a DomArena,
+    id: NodeId,
+    app_base_url: Option<&url::Url>,
+) -> Vec<(bool, &'a str, String)> {
+    let mut attrs: Vec<(bool, &'a str, String)> = arena
+        .attrs(id)
+        .iter()
+        .map(|(k, has_ns, v)| {
+            let value = if *has_ns {
+                v.replace("\r\n", "\n")
+            } else if k == "src" || k == "href" {
+                normalize_html_url(v, app_base_url)
+            } else if matches!(k.as_str(), "open" | "checked" | "disabled")
+                && (v.is_empty() || v.eq_ignore_ascii_case(k))
+            {
+                String::new()
+            } else if k == "class" {
+                v.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+            } else if k == "rel" {
+                let mut tokens: Vec<_> = v.split_ascii_whitespace().collect();
+                tokens.sort_unstable();
+                tokens.dedup();
+                tokens.join(" ")
+            } else {
+                v.replace("\r\n", "\n")
+            };
+            (*has_ns, k.as_str(), value)
+        })
+        .collect();
+    attrs.sort_unstable();
+    attrs
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "hr"
+            | "details"
+            | "summary"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+fn is_formatting_whitespace_container(arena: &DomArena, id: NodeId, local: &str) -> bool {
+    if matches!(
+        local,
+        "html"
+            | "body"
+            | "ul"
+            | "ol"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "blockquote"
+            | "details"
+            | "figure"
+    ) {
+        return true;
+    }
+    if !matches!(local, "div" | "li" | "td" | "th") {
+        return false;
+    }
+    let is_drawing = local == "div"
+        && arena
+            .class(id)
+            .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "ox-drawing"));
+    let mut saw_element = false;
+    for &child in arena.children(id) {
+        match &arena.node(child).kind {
+            NodeKind::Text { text, .. } if text.trim_ascii().is_empty() => {}
+            NodeKind::Element { name, .. }
+                if is_block_tag(name.local.as_ref()) || (is_drawing && name.local == local_name!("img")) =>
+            {
+                saw_element = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_element
+}
+
+enum EqChild {
+    Element(NodeId),
+    Text(String),
+}
+
+fn collect_eq_children(arena: &DomArena, id: NodeId, local: &str) -> Option<Vec<EqChild>> {
+    let skip_ws = is_formatting_whitespace_container(arena, id, local);
+    let mut out = Vec::new();
+    let mut pending_text = String::new();
+    let flush_text = |pending: &mut String, out: &mut Vec<EqChild>| {
+        if pending.is_empty() {
+            return;
+        }
+        let normalized = pending.replace("\r\n", "\n").replace('\r', "\n");
+        pending.clear();
+        if skip_ws && normalized.trim_ascii().is_empty() {
+            return;
+        }
+        out.push(EqChild::Text(normalized));
+    };
+    for &child in arena.children(id) {
+        match &arena.node(child).kind {
+            NodeKind::Text { text, .. } => pending_text.push_str(text),
+            NodeKind::Element { .. } => {
+                flush_text(&mut pending_text, &mut out);
+                out.push(EqChild::Element(child));
+            }
+            NodeKind::Comment | NodeKind::Other | NodeKind::Document => return None,
+        }
+    }
+    flush_text(&mut pending_text, &mut out);
+    Some(out)
+}
+
+/// Checks whether two HTML fragments represent the same DOM structure after
+/// normalizing editor serialization differences (attribute ordering, void tag
+/// syntax, boolean attributes, inter-block formatting whitespace, and URLs
+/// resolved against the configured `APP_URL` document base).
+pub(crate) fn html_equivalent(a: &str, b: &str, app_base_url: Option<&url::Url>) -> bool {
+    if a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n") {
+        return true;
+    }
+    if a.len() > MAX_BYTES || b.len() > MAX_BYTES {
+        return false;
+    }
+    let (Ok(arena_a), Ok(arena_b)) = (parse_bounded_fragment(a), parse_bounded_fragment(b)) else {
+        return false;
+    };
+    let (Some(root_a), Some(root_b)) = (arena_a.root_element(), arena_b.root_element()) else {
+        return arena_a.root_element().is_none() && arena_b.root_element().is_none();
+    };
+    if !arena_a.fits(root_a) || !arena_b.fits(root_b) {
+        return false;
+    }
+    let mut stack = vec![(root_a, root_b)];
+    while let Some((id_a, id_b)) = stack.pop() {
+        let (
+            NodeKind::Element {
+                name: name_a,
+                template_contents: tpl_a,
+                ..
+            },
+            NodeKind::Element {
+                name: name_b,
+                template_contents: tpl_b,
+                ..
+            },
+        ) = (&arena_a.node(id_a).kind, &arena_b.node(id_b).kind)
+        else {
+            return false;
+        };
+        if name_a.ns != name_b.ns || name_a.local != name_b.local {
+            return false;
+        }
+        match (tpl_a, tpl_b) {
+            (Some(ta), Some(tb)) => stack.push((*ta, *tb)),
+            (None, None) => {}
+            _ => return false,
+        }
+        if canonical_attrs(&arena_a, id_a, app_base_url) != canonical_attrs(&arena_b, id_b, app_base_url) {
+            return false;
+        }
+        let (Some(children_a), Some(children_b)) = (
+            collect_eq_children(&arena_a, id_a, name_a.local.as_ref()),
+            collect_eq_children(&arena_b, id_b, name_b.local.as_ref()),
+        ) else {
+            return false;
+        };
+        if children_a.len() != children_b.len() {
+            return false;
+        }
+        for (ca, cb) in children_a.into_iter().zip(children_b) {
+            match (ca, cb) {
+                (EqChild::Text(ta), EqChild::Text(tb)) if ta == tb => {}
+                (EqChild::Element(ea), EqChild::Element(eb)) => stack.push((ea, eb)),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod equivalence_tests {
+    use super::html_equivalent;
+
+    #[test]
+    fn normalizes_tinymce_urls_attributes_and_interblock_whitespace() {
+        let base = url::Url::parse("http://127.0.0.1:42000/").unwrap();
+        let stored = "<p>Same body</p>\n<div class=\"ox-drawing drawio\"><img src=\"/docs/logo.png\" alt=\"W\"></div>\n";
+        let tinymce = "<p>Same body</p><div class=\"ox-drawing  drawio\"><img alt=\"W\" src=\"http://127.0.0.1:42000/docs/logo.png\" /></div>";
+        assert!(html_equivalent(tinymce, stored, Some(&base)));
+
+        let changed_path = "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"http://127.0.0.1:42000/docs/icon.png\" /></div>";
+        assert!(!html_equivalent(changed_path, stored, Some(&base)));
+
+        let foreign_origin = "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"https://other.example/docs/logo.png\" /></div>";
+        assert!(!html_equivalent(foreign_origin, stored, Some(&base)));
+
+        let subpath = url::Url::parse("https://wiki.example.test/kb/").unwrap();
+        let sub_stored = "<p><a href=\"/kb/books/guide\" target=\"_blank\" rel=\"noopener noreferrer\">Guide</a></p><details open><summary>S</summary><p>B</p></details>";
+        let sub_tinymce = "<p><a rel=\"noreferrer noopener\" target=\"_blank\" href=\"https://wiki.example.test/kb/books/guide\">Guide</a></p>\n<details open=\"open\">\n<summary>S</summary>\n<p>B</p>\n</details>";
+        assert!(html_equivalent(sub_tinymce, sub_stored, Some(&subpath)));
+
+        assert!(!html_equivalent(
+            "<p><img src=\"http://127.0.0.1:42000/\"></p>",
+            "<p><img src=\"\"></p>",
+            Some(&base)
+        ));
+        assert!(!html_equivalent(
+            "<p>Same body</p><!-- edit -->",
+            "<p>Same body</p>",
+            Some(&base)
+        ));
+        assert!(!html_equivalent(
+            "<li><strong>a</strong><strong>b</strong></li>",
+            "<li><strong>a</strong> <strong>b</strong></li>",
+            Some(&base)
+        ));
+    }
+}

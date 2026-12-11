@@ -2099,6 +2099,19 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .expect("wysiwyg private draft");
     let (ws_form_html, _) =
         oxshelf_core::editors::Editor::TinyMce.content(ws_draft_rev.html, ws_draft_rev.markdown, None)?;
+    assert!(
+        ws_form_html.contains("src=\"/docs/logo.png\""),
+        "TinyMCE receives root-relative image URL before serializing it as absolute"
+    );
+    // Round 11 Finding 1: TinyMCE serializes relative URLs against window.baseUrl("/")
+    // as absolute URLs and may reorder attributes, self-close void tags, and drop
+    // trailing newlines. Unchanged TinyMCE submits must preserve both a private
+    // scene draft and an already-published canonical scene, while a real URL edit
+    // must still invalidate the canonical document.
+    let ws_origin = wiki.base.trim_end_matches("/docs");
+    let ws_tinymce_html = format!(
+        "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"{ws_origin}/docs/logo.png\" /></div>",
+    );
     let ws_pub_page = wiki
         .repo
         .resolve_link(&wiki.admin, wysiwyg_scene.entity.key.id)
@@ -2113,14 +2126,14 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         ))
         .header("cookie", format!("{}={SESSION}", wiki.cookie))
         .header("x-csrf-token", CSRF)
-        .form(&[("name", "WYSIWYG Scene"), ("html", ws_form_html.as_str())])
+        .form(&[("name", "WYSIWYG Scene"), ("html", ws_tinymce_html.as_str())])
         .send()
         .await?;
     assert_eq!(ws_legacy_res.status(), StatusCode::FOUND);
     let ws_after = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
     assert_eq!(
         ws_after["doc"]["content"][1]["attrs"]["scene"], "scene-v2",
-        "unchanged legacy WYSIWYG form publish must preserve the private draft's scene-v2"
+        "unchanged TinyMCE absolute-URL publish must preserve the private draft's scene-v2"
     );
     let ws_after_revs = wiki
         .repo
@@ -2131,6 +2144,151 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         ws_after_revs,
         ws_before_revs + 1,
         "scene-only legacy publish must record a new version snapshot"
+    );
+    // Now with no private draft, an unchanged TinyMCE title-change submit must
+    // preserve the already-published canonical scene-v2.
+    let ws_rename_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, ws_pub_page.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("name", "WYSIWYG Scene Renamed"),
+            ("html", ws_tinymce_html.as_str()),
+        ])
+        .send()
+        .await?;
+    assert_eq!(ws_rename_res.status(), StatusCode::FOUND);
+    let ws_renamed = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        ws_renamed["doc"]["content"][1]["attrs"]["scene"], "scene-v2",
+        "unchanged TinyMCE publish with no private draft must preserve published scene-v2"
+    );
+    // Changing the image URL in TinyMCE must invalidate the canonical scene.
+    let ws_renamed_page = wiki
+        .repo
+        .resolve_link(&wiki.admin, wysiwyg_scene.entity.key.id)
+        .await?
+        .expect("renamed wysiwyg page")
+        .page;
+    let ws_changed_html = format!(
+        "<p>Same body</p><div class=\"ox-drawing drawio\"><img alt=\"W\" src=\"{ws_origin}/docs/icon.png\" /></div>",
+    );
+    let ws_changed_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, ws_renamed_page.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[
+            ("name", "WYSIWYG Scene Renamed"),
+            ("html", ws_changed_html.as_str()),
+        ])
+        .send()
+        .await?;
+    assert_eq!(ws_changed_res.status(), StatusCode::FOUND);
+    let ws_changed_doc = wiki.editor(Method::GET, &ws_doc, None, StatusCode::OK).await?;
+    assert!(
+        ws_changed_doc["doc"]["content"][1]["attrs"]
+            .get("scene")
+            .is_none(),
+        "changing the image URL in TinyMCE must invalidate the stale canonical scene"
+    );
+
+    // Round 11 Finding 2: a title-only legacy publish (or stale-body legacy
+    // publish) must never promote a stale private scene draft over another
+    // editor's newer published revision.
+    let (co_editor_id, _) = wiki.account(true).await?;
+    let co_editor = wiki.repo.user_context(co_editor_id).await?;
+    let stale_page = wiki
+        .page("Stale Scene Guard", "wysiwyg", "<p>Body v1</p>", None)
+        .await?;
+    let stale_doc_url = format!("/ajax/pages/{}/doc", stale_page.entity.key.id);
+    let stale_draft_url = format!("/ajax/pages/{}/doc-draft", stale_page.entity.key.id);
+    let stale_open = wiki
+        .editor(Method::GET, &stale_doc_url, None, StatusCode::OK)
+        .await?;
+    wiki.editor(
+        Method::POST,
+        &stale_draft_url,
+        Some(edit(
+            &stale_open,
+            json!({
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "Stale Draft A"}]},
+                    {"type": "drawing", "attrs": {"kind": "drawio", "src": "/docs/logo.png", "alt": "Stale", "scene": "stale-scene-a"}}
+                ]
+            }),
+        )),
+        StatusCode::OK,
+    )
+    .await?;
+    // Co-editor publishes revision 2 while admin's private scene draft sits on revision 1.
+    let newer_open = wiki
+        .repo
+        .load_page_doc_for_edit(&co_editor, stale_page.entity.key.id)
+        .await?;
+    wiki.repo
+        .publish_page_doc(
+            &co_editor,
+            stale_page.entity.key.id,
+            &PageDocPublishInput::new(
+                json!({
+                    "type": "doc",
+                    "content": [
+                        {"type": "paragraph", "content": [{"type": "text", "text": "Newer Body B"}]}
+                    ]
+                }),
+                newer_open.revision_count,
+                newer_open.draft_generation,
+            ),
+        )
+        .await?;
+    let stale_live = wiki
+        .repo
+        .resolve_link(&wiki.admin, stale_page.entity.key.id)
+        .await?
+        .expect("stale guard page")
+        .page;
+    let title_only_res = wiki
+        .client
+        .put(format!(
+            "{}/books/{}/page/{}",
+            wiki.base, wiki.book.slug, stale_live.entity.slug
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .form(&[("name", "Renamed After Co-Editor")])
+        .send()
+        .await?;
+    assert_eq!(title_only_res.status(), StatusCode::FOUND);
+    let after_title_only = wiki
+        .repo
+        .page(stale_page.entity.key.id)
+        .await?
+        .expect("updated stale guard page");
+    assert_eq!(after_title_only.entity.name, "Renamed After Co-Editor");
+    assert!(
+        after_title_only.html.contains("Newer Body B"),
+        "title-only legacy publish must preserve co-editor's newer published body, got: {}",
+        after_title_only.html
+    );
+    assert!(
+        !after_title_only.html.contains("Stale Draft A"),
+        "title-only legacy publish must not overwrite newer body with stale private draft"
+    );
+    let after_title_doc = wiki
+        .editor(Method::GET, &stale_doc_url, None, StatusCode::OK)
+        .await?;
+    assert_eq!(
+        after_title_doc["doc"]["content"][0]["content"][0]["text"], "Newer Body B",
+        "title-only legacy publish must keep co-editor's canonical document"
     );
 
     // Round 10 Finding 4: initial publish via publish_draft_under must honor
@@ -2249,7 +2407,13 @@ async fn chromium(strict: bool) -> Result {
             {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"String Scene","scene":"drawio-42"}},
             {"type":"drawing","attrs":{"kind":"excalidraw","src":"/docs/logo.png","alt":"Array Scene","scene":["step-a"]}},
             {"type":"image","attrs":{"src":"/docs/logo.png","alt":"Standalone Image","title":"Stand"}},
-            {"type":"paragraph","content":[{"type":"text","text":"Zero mention: "},{"type":"mention","attrs":{"userId":0,"label":""}}]},
+            {"type":"paragraph","content":[
+                {"type":"text","text":"Zero mention: "},
+                {"type":"mention","attrs":{"userId":0,"label":""}},
+                {"type":"image","attrs":{"src":"/docs/logo.png","alt":"123","title":"true"}},
+                {"type":"text","text":" "},
+                {"type":"text","text":"Manual","marks":[{"type":"link","attrs":{"href":"/books/editor-manual","title":"false"}}]}
+            ]},
             {"type":"codeBlock","attrs":{"language":"c#"},"content":[{"type":"text","text":"let code_value = 1;"}]},
             {"type":"codeBlock","attrs":{"language":"foo.bar"},"content":[{"type":"text","text":"dotted = true"}]}
         ]}), opened.revision_count, opened.draft_generation,

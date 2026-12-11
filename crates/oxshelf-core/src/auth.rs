@@ -313,7 +313,7 @@ fn restricted_registration(value: &serde_json::Value) -> bool {
 }
 
 impl Repository {
-    /// Applies `AUTH_METHOD`, `BCRYPT_ROUNDS`, and `APP_TIMEZONE` to domain authentication.
+    /// Applies `AUTH_METHOD`, `BCRYPT_ROUNDS`, `APP_TIMEZONE`, and `APP_URL` to domain operations.
     /// Without overrides, local registration is enabled by the standard auth
     /// method (subject to registration settings) and bcrypt uses cost 12.
     ///
@@ -326,6 +326,15 @@ impl Repository {
     pub fn with_auth_options(mut self, config: &OxShelfConfig) -> Self {
         self.auth = AuthPolicy::from_config(config);
         self.app_timezone = config.app_timezone().clone();
+        self.app_base_url = config.url(&[]).ok().map(|mut url| {
+            url.set_query(None);
+            url.set_fragment(None);
+            if !url.path().ends_with('/') {
+                let path = format!("{}/", url.path());
+                url.set_path(&path);
+            }
+            url
+        });
         self
     }
 

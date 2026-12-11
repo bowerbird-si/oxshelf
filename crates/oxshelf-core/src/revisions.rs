@@ -816,9 +816,9 @@ impl Repository {
             let markdown_supplied = input
                 .markdown
                 .is_some_and(|md| !md.is_empty() || input.html.is_none_or(str::is_empty));
-            let preserves_scene_draft = existing
-                .as_ref()
-                .is_some_and(|draft| draft_preserves_scene(draft, input, self.content));
+            let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
+                draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref())
+            });
             if !confirm_conversion_loss
                 && !preserves_scene_draft
                 && body_supplied
@@ -1137,9 +1137,9 @@ impl Repository {
             let markdown_supplied = input
                 .markdown
                 .is_some_and(|md| !md.is_empty() || input.html.is_none_or(str::is_empty));
-            let preserves_scene_draft = existing
-                .as_ref()
-                .is_some_and(|draft| draft_preserves_scene(draft, input, self.content));
+            let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
+                draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref())
+            });
             if !confirm_conversion_loss
                 && body_supplied
                 && !preserves_scene_draft
@@ -1309,7 +1309,7 @@ impl Repository {
         let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
         let chapter = page.entity.chapter_id.filter(|id| *id != 0);
         let preserved_scene_doc = if let Some(draft) = self.private_doc_on(db, actor, &page).await?
-            && draft_preserves_scene(&draft, input, self.content)
+            && draft_preserves_scene(&draft, input, self.content, self.app_base_url.as_ref())
         {
             draft.validated_doc()
         } else {
@@ -1528,10 +1528,13 @@ impl Repository {
             editor,
             ..input.clone()
         };
+        let body_supplied = input.html.is_some() || input.markdown.is_some();
         let preserved_scene_doc = if api.is_none()
             && generation.is_none()
+            && body_supplied
             && let Some(draft) = self.private_doc_on(&mut tx, actor, &page).await?
-            && draft_preserves_scene(&draft, &input, self.content)
+            && !draft.is_stale(&page, self.latest_version_on(&mut tx, page_id).await?)
+            && draft_preserves_scene(&draft, &input, self.content, self.app_base_url.as_ref())
         {
             draft.validated_doc()
         } else {
@@ -1559,7 +1562,13 @@ impl Repository {
         if matches!(source, VersionSource::Input)
             && api.is_none()
             && self.canonical_doc_on(&mut tx, &page).await?.is_some()
-            && matches_stored_projection(&page.html, &page.markdown, &input, self.content)
+            && matches_stored_projection(
+                &page.html,
+                &page.markdown,
+                &input,
+                self.content,
+                self.app_base_url.as_ref(),
+            )
         {
             // Publishing unchanged derived Markdown or WYSIWYG HTML over a canonical
             // block page (from v2 or legacy forms) must preserve the canonical document.
@@ -2375,6 +2384,7 @@ fn matches_stored_projection(
     stored_markdown: &str,
     input: &PageInput<'_>,
     content: ContentOptions,
+    app_base_url: Option<&url::Url>,
 ) -> bool {
     if input.html.is_none() && input.markdown.is_none() {
         return true;
@@ -2383,9 +2393,9 @@ fn matches_stored_projection(
         .markdown
         .is_some_and(|md| same_line_endings(md, stored_markdown))
         && (!stored_markdown.is_empty()
-            || input
-                .html
-                .is_none_or(|html| html.is_empty() || same_line_endings(html, stored_html)));
+            || input.html.is_none_or(|html| {
+                html.is_empty() || crate::doc::html_equivalent(html, stored_html, app_base_url)
+            }));
     if matches_markdown {
         return true;
     }
@@ -2398,33 +2408,33 @@ fn matches_stored_projection(
     let Some(submitted_html) = input.html else {
         return false;
     };
-    if same_line_endings(submitted_html, stored_html) {
+    if crate::doc::html_equivalent(submitted_html, stored_html, app_base_url) {
         return true;
     }
     if !stored_markdown.is_empty() {
         if let Ok(md_html) = crate::markdown::markdown_to_html(stored_markdown) {
-            if same_line_endings(submitted_html, &md_html) {
+            if crate::doc::html_equivalent(submitted_html, &md_html, app_base_url) {
                 return true;
             }
             if let Ok((_, purified)) = ContentOptions::default().prepare(&md_html)
-                && same_line_endings(submitted_html, &purified)
+                && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
             {
                 return true;
             }
             if let Ok((_, purified)) = content.prepare(&md_html)
-                && same_line_endings(submitted_html, &purified)
+                && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
             {
                 return true;
             }
         }
     } else {
         if let Ok((_, purified)) = ContentOptions::default().prepare(stored_html)
-            && same_line_endings(submitted_html, &purified)
+            && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
         {
             return true;
         }
         if let Ok((_, purified)) = content.prepare(stored_html)
-            && same_line_endings(submitted_html, &purified)
+            && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
         {
             return true;
         }
@@ -2436,8 +2446,10 @@ fn draft_preserves_scene(
     draft: &block_doc::PrivateDoc,
     input: &PageInput<'_>,
     content: ContentOptions,
+    app_base_url: Option<&url::Url>,
 ) -> bool {
-    draft.has_block_only_scene() && matches_stored_projection(draft.html(), draft.markdown(), input, content)
+    draft.has_block_only_scene()
+        && matches_stored_projection(draft.html(), draft.markdown(), input, content, app_base_url)
 }
 
 fn scene_loss_warnings(

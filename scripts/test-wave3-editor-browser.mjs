@@ -451,11 +451,13 @@ async function run() {
     }
     throw new Error(`Timed out waiting for draft_generation > ${beforePaste.draft_generation}`);
   })();
+  assert.deepEqual(
+    pastedDoc.doc,
+    beforePaste.doc,
+    'cut-and-paste restored the complete document identically',
+  );
   const pastedDrawings = pastedDoc.doc.content.filter((node) => node.type === 'drawing');
   assert.equal(pastedDrawings.length, 3, 'all three drawing nodes persisted after cut-and-paste');
-  assert.equal(pastedDrawings[0].attrs.kind, 'drawio');
-  assert.equal(pastedDrawings[0].attrs.src, '/docs/logo.png');
-  assert.equal(pastedDrawings[0].attrs.alt, 'Clip Diagram');
   assert.equal(pastedDrawings[0].attrs.scene?.elements?.[0]?.id, 'clip-1');
   assert.equal(pastedDrawings[1].attrs.scene, 'drawio-42');
   assert.deepEqual(pastedDrawings[2].attrs.scene, ['step-a']);
@@ -468,15 +470,13 @@ async function run() {
     && node.content?.some((child) => child.type === 'mention'));
   const pastedMention = mentionPara?.content?.find((child) => child.type === 'mention');
   assert.deepEqual(pastedMention?.attrs, { userId: 0, label: '' }, 'zero-ID empty-label mention survived cut-and-paste');
-  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'mermaid' && node.attrs.code.includes('Persisted')),
-    'mermaid node survived cut-and-paste');
-  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'callout' && node.attrs.kind === 'warning'),
-    'callout kind survived cut-and-paste');
-  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'details' && node.attrs.summary === 'Updated summary'),
-    'details summary survived cut-and-paste');
-  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'taskList'
-    && node.content?.[0]?.attrs?.checked === true),
-    'checked taskItem survived cut-and-paste');
+  const pastedInlineImg = mentionPara?.content?.find((child) => child.type === 'image');
+  assert.deepEqual(pastedInlineImg?.attrs, { src: '/docs/logo.png', alt: '123', title: 'true' },
+    'numeric/boolean-like inline image string attrs survived cut-and-paste without coercion');
+  const pastedLink = mentionPara?.content?.find((child) => child.marks?.some((m) => m.type === 'link'))
+    ?.marks?.find((m) => m.type === 'link');
+  assert.deepEqual(pastedLink?.attrs, { href: '/books/editor-manual', title: 'false' },
+    'boolean-like link title survived cut-and-paste without coercion');
   await cdp.eval(`window.wave3Navigations = 0;
     document.addEventListener('livewire:navigated', () => window.wave3Navigations++);`);
   phase = 'wire navigation';

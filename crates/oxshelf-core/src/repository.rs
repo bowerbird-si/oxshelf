@@ -59,6 +59,7 @@ pub struct Repository {
     pub(crate) prefix: TablePrefix,
     pub(crate) auth: crate::auth::AuthPolicy,
     pub(crate) app_timezone: jiff::tz::TimeZone,
+    pub(crate) app_base_url: Option<url::Url>,
     pub(crate) content: crate::entities::ContentOptions,
     pub(crate) setting_defaults: std::sync::Arc<std::collections::BTreeMap<&'static str, serde_json::Value>>,
 }
@@ -152,6 +153,7 @@ impl Repository {
             domain_hooks: Default::default(),
             auth: Default::default(),
             app_timezone: jiff::tz::TimeZone::UTC,
+            app_base_url: None,
             content: Default::default(),
             setting_defaults: Default::default(),
         }

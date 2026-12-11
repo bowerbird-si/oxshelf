@@ -2,7 +2,7 @@ import { Extension, Mark, Node, mergeAttributes, wrappingInputRule, textblockTyp
 import { undo, redo, history } from '@tiptap/pm/history';
 
 const attrs = (defaults) => Object.fromEntries(Object.entries(defaults).map(([name, value]) => [
-  name, { default: value, rendered: false },
+  name, { default: value, rendered: false, parseHTML: () => undefined },
 ]));
 const id = { id: null };
 const el = (tag, properties = {}, text) => {
