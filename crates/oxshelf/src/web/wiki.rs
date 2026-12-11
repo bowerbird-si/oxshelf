@@ -1618,17 +1618,16 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Response> 
     {
         warnings.push(message);
     }
-    if !page.draft
-        && !actor.is_guest()
+    if !actor.is_guest()
         && let Some(revision) = req.app.repo.user_draft(actor, page.entity.key.id).await?
     {
         name = revision.name;
         html = revision.html;
         markdown = revision.markdown;
         last_editor = revision.created_by;
-        is_draft_revision = true;
+        is_draft_revision = !page.draft;
         warnings.push("You are currently editing a saved draft.".into());
-        if page.entity.updated_at > revision.updated_at {
+        if !page.draft && page.entity.updated_at > revision.updated_at {
             warnings.push("This page has been updated since the draft was saved. It is recommended that you discard this draft.".into());
         }
     }

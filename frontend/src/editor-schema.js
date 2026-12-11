@@ -83,10 +83,26 @@ function view(make) {
   };
 }
 
-function container(name, defaults, makeControl) {
-  return node(name, block('block+'), `div[data-ox-${name}]`, getId, {
+function parseJsonAttr(element, attr) {
+  const raw = element.getAttribute(attr);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function container(name, defaults, makeControl, serialize = () => ({}), parse = () => ({})) {
+  return node(name, block('block+'), `div[data-ox-${name}]`, (e) => ({ ...getId(e), ...parse(e) }), {
     addAttributes: () => attrs(defaults),
-    renderHTML: () => ['div', { [`data-ox-${name}`]: '' }, 0],
+    parseHTML: () => [{ tag: `div[data-ox-${name}]`, priority: 60, getAttrs: (e) => ({ ...getId(e), ...parse(e) }) }],
+    renderHTML: ({ node: n }) => ['div', {
+      [`data-ox-${name}`]: '',
+      ...(n.attrs.id ? { id: n.attrs.id } : {}),
+      ...serialize(n.attrs),
+    }, 0],
     addNodeView: view((n, apply) => {
       const dom = el('div', { className: `ox-edit-${name}` });
       const header = el('div', { contentEditable: 'false' });
@@ -99,10 +115,19 @@ function container(name, defaults, makeControl) {
   });
 }
 
-function inlineAtom(name, defaults, text) {
+function inlineAtom(name, defaults, text, sanitize) {
+  const attr = `data-ox-${name}`;
   return node(name, { group: 'inline', inline: true, atom: true, selectable: true }, null, undefined, {
     addAttributes: () => attrs(defaults),
-    renderHTML: ({ node: n }) => ['span', { class: 'ox-edit-token' }, text(n.attrs)],
+    parseHTML: () => [{
+      tag: `span[${attr}]`,
+      priority: 60,
+      getAttrs: (e) => {
+        const parsed = parseJsonAttr(e, attr);
+        return parsed ? sanitize(parsed) : false;
+      },
+    }],
+    renderHTML: ({ node: n }) => ['span', { class: 'ox-edit-token', [attr]: JSON.stringify(n.attrs) }, text(n.attrs)],
     renderText: ({ node: n }) => text(n.attrs),
   });
 }
@@ -213,32 +238,85 @@ export function schemaExtensions(renderMermaid) {
     // ProseMirror requires a type to be either inline or block. Schema v1
     // represents both with "image"; use an internal name and map at the edge.
     image('blockImage', false),
-    inlineAtom('includeTag', { target: null }, ({ target }) => target || 'Include'),
-    inlineAtom('wikilink', { target: null, label: null }, ({ target, label }) => label || `[[${target}]]`),
-    inlineAtom('mention', { userId: null, label: null }, ({ label }) => `@${label}`),
-    container('callout', { ...id, kind: 'info' }, (header, apply) => {
-      const select = control('select', { className: 'select' }, 'Callout kind');
-      select.append(...['info', 'success', 'warning', 'danger'].map((kind) => el('option', { value: kind }, kind)));
-      select.addEventListener('change', () => apply({ kind: select.value }));
-      header.append(select);
-      return (a) => { select.value = a.kind; };
-    }),
-    container('details', { ...id, summary: '', open: false }, (header, apply) => {
-      const title = control('input', { className: 'input', placeholder: 'Details summary' }, 'Details summary');
-      const open = control('input', { type: 'checkbox' }, 'Expanded for readers');
-      title.addEventListener('input', () => apply({ summary: title.value }));
-      open.addEventListener('change', () => apply({ open: open.checked }));
-      const label = el('label', {}, ' Expanded for readers');
-      label.prepend(open);
-      header.append(title, label);
-      return (a) => {
-        if (title.value !== a.summary) title.value = a.summary;
-        open.checked = a.open;
-      };
-    }),
+    inlineAtom(
+      'includeTag',
+      { target: null },
+      ({ target }) => target || 'Include',
+      (p) => (typeof p.target === 'string' && p.target ? { target: p.target } : false),
+    ),
+    inlineAtom(
+      'wikilink',
+      { target: null, label: null },
+      ({ target, label }) => label || `[[${target}]]`,
+      (p) => (typeof p.target === 'string' && p.target
+        ? { target: p.target, label: typeof p.label === 'string' ? p.label : null }
+        : false),
+    ),
+    inlineAtom(
+      'mention',
+      { userId: null, label: null },
+      ({ label }) => `@${label}`,
+      (p) => (Number.isInteger(p.userId) && p.userId > 0 && typeof p.label === 'string' && p.label
+        ? { userId: p.userId, label: p.label }
+        : false),
+    ),
+    container(
+      'callout',
+      { ...id, kind: 'info' },
+      (header, apply) => {
+        const select = control('select', { className: 'select' }, 'Callout kind');
+        select.append(...['info', 'success', 'warning', 'danger'].map((kind) => el('option', { value: kind }, kind)));
+        select.addEventListener('change', () => apply({ kind: select.value }));
+        header.append(select);
+        return (a) => { select.value = a.kind; };
+      },
+      (a) => ({ 'data-kind': a.kind }),
+      (e) => ({
+        kind: ['info', 'success', 'warning', 'danger'].includes(e.dataset.kind) ? e.dataset.kind : 'info',
+      }),
+    ),
+    container(
+      'details',
+      { ...id, summary: '', open: false },
+      (header, apply) => {
+        const title = control('input', { className: 'input', placeholder: 'Details summary' }, 'Details summary');
+        const open = control('input', { type: 'checkbox' }, 'Expanded for readers');
+        title.addEventListener('input', () => apply({ summary: title.value }));
+        open.addEventListener('change', () => apply({ open: open.checked }));
+        const label = el('label', {}, ' Expanded for readers');
+        label.prepend(open);
+        header.append(title, label);
+        return (a) => {
+          if (title.value !== a.summary) title.value = a.summary;
+          open.checked = a.open;
+        };
+      },
+      (a) => ({ 'data-summary': a.summary ?? '', 'data-open': String(Boolean(a.open)) }),
+      (e) => ({ summary: e.dataset.summary ?? '', open: e.dataset.open === 'true' }),
+    ),
     node('drawing', { group: 'block', atom: true }, null, undefined, {
       addAttributes: () => attrs({ ...id, kind: 'excalidraw', src: null, alt: null, scene: null }),
-      renderHTML: ({ node: n }) => ['div', { class: 'ox-edit-drawing' }, n.attrs.alt || 'Drawing'],
+      parseHTML: () => [{
+        tag: 'div[data-ox-drawing]',
+        priority: 60,
+        getAttrs: (e) => {
+          const p = parseJsonAttr(e, 'data-ox-drawing');
+          if (!p) return false;
+          const scene = p.scene && typeof p.scene === 'object' && !Array.isArray(p.scene) ? p.scene : null;
+          return {
+            id: typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id'),
+            kind: p.kind === 'drawio' ? 'drawio' : 'excalidraw',
+            src: safeUrl(p.src),
+            alt: typeof p.alt === 'string' ? p.alt : null,
+            scene,
+          };
+        },
+      }],
+      renderHTML: ({ node: n }) => ['div', {
+        class: 'ox-edit-drawing',
+        'data-ox-drawing': JSON.stringify(n.attrs),
+        ...(n.attrs.id ? { id: n.attrs.id } : {}),
+      }, n.attrs.alt || 'Drawing'],
       addNodeView: view((n, apply) => {
         const dom = el('div', { className: 'ox-edit-drawing', contentEditable: 'false' });
         const label = el('strong');
@@ -261,7 +339,13 @@ export function schemaExtensions(renderMermaid) {
     }),
     node('mermaid', { group: 'block', atom: true, isolating: true }, null, undefined, {
       addAttributes: () => attrs({ code: '' }),
-      renderHTML: ({ node: n }) => ['pre', { class: 'ox-mermaid' }, ['code', {}, n.attrs.code]],
+      parseHTML: () => [{
+        tag: 'pre[data-ox-mermaid]',
+        priority: 60,
+        preserveWhitespace: 'full',
+        getAttrs: (e) => ({ code: e.textContent ?? '' }),
+      }],
+      renderHTML: ({ node: n }) => ['pre', { class: 'ox-mermaid', 'data-ox-mermaid': '' }, ['code', {}, n.attrs.code]],
       addNodeView: view((n, apply) => {
         const dom = el('div', { className: 'ox-edit-mermaid', contentEditable: 'false' });
         const input = control('textarea', { className: 'textarea', rows: 4 }, 'Mermaid source');

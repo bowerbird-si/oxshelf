@@ -540,7 +540,7 @@ impl Repository {
         validate_name(name)?;
         let title = name.trim();
         let mut tx = self.begin_domain().await?;
-        let (actor, mut page, private) = self
+        let (actor, page, private) = self
             .checked_doc_editor_on(&mut tx, actor, page_id, Some(expected_revision_count), generation)
             .await?;
         let html_backed_page = private.is_none()
@@ -548,24 +548,22 @@ impl Repository {
             && self.canonical_doc_on(&mut tx, &page).await?.is_none()
             && page.markdown.is_empty()
             && !page.html.is_empty();
+        if page.draft {
+            let parent = self
+                .lock_parent(
+                    &mut tx,
+                    page.entity.book_id.ok_or(DomainError::NotFound)?,
+                    page.entity.chapter_id.filter(|id| *id != 0),
+                )
+                .await?;
+            PermissionApplicator::new(self, &actor)
+                .require(&mut tx, &parent, Permission::PageCreate)
+                .await?;
+        }
         if let Some(draft) = private
             .as_ref()
             .filter(|draft| page.editor == "markdown" && draft.is_html_backed())
         {
-            if page.draft {
-                let parent = self
-                    .lock_parent(
-                        &mut tx,
-                        page.entity.book_id.ok_or(DomainError::NotFound)?,
-                        page.entity.chapter_id.filter(|id| *id != 0),
-                    )
-                    .await?;
-                PermissionApplicator::new(self, &actor)
-                    .require(&mut tx, &parent, Permission::PageCreate)
-                    .await?;
-                page.entity.name = title.into();
-                self.write_page(&mut tx, &actor, &page).await?;
-            }
             let revs = self.table("page_revisions");
             crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
@@ -590,50 +588,21 @@ impl Repository {
         if !html_backed_page {
             return Err(DomainError::Invalid("an HTML-backed draft or page is required"));
         }
-        let saved_generation = if page.draft {
-            let parent = self
-                .lock_parent(
-                    &mut tx,
-                    page.entity.book_id.ok_or(DomainError::NotFound)?,
-                    page.entity.chapter_id.filter(|id| *id != 0),
-                )
-                .await?;
-            PermissionApplicator::new(self, &actor)
-                .require(&mut tx, &parent, Permission::PageCreate)
-                .await?;
-            page.entity.name = title.into();
-            self.write_page(&mut tx, &actor, &page).await?;
-            let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-            let actor_high_water = self
-                .actor_draft_generation_on(&mut tx, page_id, actor.id())
-                .await?;
-            self.advance_draft_generation(
+        let mut draft_page = page.clone();
+        draft_page.entity.name = title.into();
+        let rev_id = self
+            .insert_revision(&mut tx, actor.id(), &draft_page, "update_draft", None)
+            .await?;
+        let (saved_generation, _) = self
+            .record_legacy_draft_generation(
                 &mut tx,
-                page_id,
-                actor.id(),
-                high_water,
-                actor_high_water,
-                high_water.max(actor_high_water),
+                &page,
+                (actor.id(), rev_id),
+                (Some(page.revision_count), false),
+                ("", None),
+                None,
             )
-            .await?
-        } else {
-            let mut draft_page = page.clone();
-            draft_page.entity.name = title.into();
-            let rev_id = self
-                .insert_revision(&mut tx, actor.id(), &draft_page, "update_draft", None)
-                .await?;
-            let (gen_val, _) = self
-                .record_legacy_draft_generation(
-                    &mut tx,
-                    &page,
-                    (actor.id(), rev_id),
-                    (Some(page.revision_count), false),
-                    ("", None),
-                    None,
-                )
-                .await?;
-            gen_val
-        };
+            .await?;
         tx.commit().await?;
         Ok(saved_generation)
     }
@@ -869,11 +838,16 @@ impl Repository {
                 } else {
                     draft.title()
                 };
-                if input.name.is_some() {
-                    page.html = published_snapshot.html.clone();
-                    page.text = published_snapshot.text.clone();
-                    page.markdown = published_snapshot.markdown.clone();
-                    self.write_page(&mut tx, actor, &page).await?;
+                let metadata_changed =
+                    page.editor != published_snapshot.editor || page.template != published_snapshot.template;
+                if (generation.is_none() && input.name.is_some()) || metadata_changed {
+                    let mut meta_page = published_snapshot.clone();
+                    if generation.is_none() && input.name.is_some() {
+                        meta_page.entity.name = page.entity.name.clone();
+                    }
+                    meta_page.editor = page.editor.clone();
+                    meta_page.template = page.template;
+                    self.write_page(&mut tx, actor, &meta_page).await?;
                 }
                 let revs = self.table("page_revisions");
                 crate::db::query(AssertSqlSafe(format!(
@@ -892,12 +866,18 @@ impl Repository {
                     draft.is_known_stale(),
                 )
                 .await?;
-                let draft = self.page_on(&mut tx, page_id).await?;
                 self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
                     .await?;
                 self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
                     .await?;
-                SavedDraft::Page(draft)
+                if generation.is_some() {
+                    SavedDraft::Update(
+                        self.revision_on(&mut tx, page_id, draft.revision_id(), "update_draft")
+                            .await?,
+                    )
+                } else {
+                    SavedDraft::Page(self.page_on(&mut tx, page_id).await?)
+                }
             } else if body_supplied {
                 let had_canonical = self
                     .canonical_doc_on(&mut tx, &published_snapshot)
@@ -922,66 +902,74 @@ impl Repository {
                     && published_snapshot.markdown.is_empty()
                     && !published_snapshot.html.is_empty();
                 let replaced_page_has_warnings = replaced_page_html && base_has_warnings;
-                if let Some(draft) = existing.as_ref().filter(|d| {
-                    d.has_block_only_scene()
-                        || d.has_warnings()
-                        || d.is_html_backed()
-                        || (d.has_doc() && base_has_warnings)
-                }) {
-                    // Keep the original unpublished page row intact so discarding
-                    // this pending draft recovers any unconfirmed legacy content.
-                    let title = if input.name.is_some() {
-                        page.entity.name.as_str()
+                let store_in_revision = generation.is_some()
+                    || replaced_page_has_warnings
+                    || existing.as_ref().is_some_and(|d| {
+                        d.has_block_only_scene()
+                            || d.has_warnings()
+                            || d.is_html_backed()
+                            || (d.has_doc() && base_has_warnings)
+                    });
+                if store_in_revision {
+                    // Keep the original unpublished page row's title and body intact
+                    // so discarding this pending draft recovers the untouched base.
+                    // Still persist explicit page-level metadata (editor, template, tags).
+                    if page.editor != published_snapshot.editor
+                        || page.template != published_snapshot.template
+                    {
+                        let mut meta_page = published_snapshot.clone();
+                        meta_page.editor = page.editor.clone();
+                        meta_page.template = page.template;
+                        self.write_page(&mut tx, actor, &meta_page).await?;
+                    }
+                    if !page.markdown.is_empty() {
+                        page.html.clear();
+                    }
+                    let rev_id = if let Some(draft) = existing.as_ref() {
+                        let title = if input.name.is_some() {
+                            page.entity.name.as_str()
+                        } else {
+                            draft.title()
+                        };
+                        let revs = self.table("page_revisions");
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {revs} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+                        )))
+                        .bind(title)
+                        .bind(&page.html)
+                        .bind(&page.text)
+                        .bind(&page.markdown)
+                        .bind(draft.revision_id())
+                        .execute(&mut *tx)
+                        .await?;
+                        draft.revision_id()
                     } else {
-                        draft.title()
+                        self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
+                            .await?
                     };
-                    if !page.markdown.is_empty() {
-                        page.html.clear();
-                    }
-                    let revs = self.table("page_revisions");
-                    crate::db::query(AssertSqlSafe(format!(
-                        "UPDATE {revs} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
-                    )))
-                    .bind(title)
-                    .bind(&page.html)
-                    .bind(&page.text)
-                    .bind(&page.markdown)
-                    .bind(draft.revision_id())
-                    .execute(&mut *tx)
-                    .await?;
-                    let replaced_html = (draft.is_html_backed() && markdown_supplied).then(|| draft.html());
-                    let _ = self
-                        .record_legacy_draft_generation(
-                            &mut tx,
-                            &published_snapshot,
-                            (actor.id(), draft.revision_id()),
-                            (draft.base_revision(), draft.is_known_stale()),
-                            (&page.markdown, replaced_html),
-                            preflight_base.as_ref(),
-                        )
-                        .await?;
-                    SavedDraft::Update(
-                        self.revision_on(&mut tx, page_id, draft.revision_id(), "update_draft")
-                            .await?,
-                    )
-                } else if replaced_page_has_warnings {
-                    // Store the pending Markdown edit only in update_draft so the
-                    // untouched HTML on the page row survives if the draft is discarded.
-                    if !page.markdown.is_empty() {
-                        page.html.clear();
-                    }
-                    let rev_id = self
-                        .insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
-                        .await?;
+                    let replaced_html = existing
+                        .as_ref()
+                        .filter(|draft| draft.is_html_backed() && markdown_supplied)
+                        .map(|draft| draft.html())
+                        .or_else(|| replaced_page_has_warnings.then_some(published_snapshot.html.as_str()));
+                    let base = existing
+                        .as_ref()
+                        .map_or((Some(published_snapshot.revision_count), false), |draft| {
+                            (draft.base_revision(), draft.is_known_stale())
+                        });
                     let _ = self
                         .record_legacy_draft_generation(
                             &mut tx,
                             &published_snapshot,
                             (actor.id(), rev_id),
-                            (Some(published_snapshot.revision_count), false),
-                            (&page.markdown, Some(published_snapshot.html.as_str())),
+                            base,
+                            (&page.markdown, replaced_html),
                             preflight_base.as_ref(),
                         )
+                        .await?;
+                    self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
+                        .await?;
+                    self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
                         .await?;
                     SavedDraft::Update(self.revision_on(&mut tx, page_id, rev_id, "update_draft").await?)
                 } else {
@@ -2103,8 +2091,22 @@ impl Repository {
             return Err(DomainError::Forbidden);
         }
         let mut tx = self.pool.begin_write().await?;
-        self.editable_page(&mut tx, actor, page, Permission::Update)
-            .await?;
+        let current = self.editable_page(&mut tx, actor, page, Permission::View).await?;
+        let access = PermissionApplicator::new(self, actor);
+        if current.draft {
+            let parent = self
+                .lock_parent(
+                    &mut tx,
+                    current.entity.book_id.ok_or(DomainError::NotFound)?,
+                    current.entity.chapter_id.filter(|id| *id != 0),
+                )
+                .await?;
+            access.require(&mut tx, &parent, Permission::PageCreate).await?;
+        } else {
+            access
+                .require(&mut tx, &current.entity, Permission::Update)
+                .await?;
+        }
         let table = self.table("page_revisions");
         Ok(crate::db::query_as(AssertSqlSafe(format!(
             "SELECT * FROM {table} WHERE page_id=? AND created_by=? AND type=? ORDER BY created_at{},id DESC LIMIT 1", self.kind().desc()

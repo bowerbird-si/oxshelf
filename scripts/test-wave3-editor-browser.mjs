@@ -416,6 +416,21 @@ async function run() {
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-task input[type=\"checkbox\"]')?.checked"), true);
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-callout select')?.value"), 'warning');
   assert.equal(await cdp.eval("document.querySelector('.ox-edit-details input[placeholder=\"Details summary\"]')?.value"), 'Updated summary');
+  // Cutting and pasting the document must preserve drawing scene/attrs, mermaid, callout, and details.
+  await cdp.eval("document.querySelector('.tiptap').focus()");
+  await keys('a', 'KeyA', 2);
+  await keys('x', 'KeyX', 2);
+  await keys('v', 'KeyV', 2);
+  await cdp.waitFor(status('Draft saved'), 'cut-and-paste autosave');
+  const pastedDoc = await cdp.eval(`fetch(${JSON.stringify(`${fixture.base}/ajax/pages/${fixture.diagram_id}/doc`)}, { cache: 'no-store' }).then(r => r.json())`);
+  const pastedDrawing = pastedDoc.doc.content.find((node) => node.type === 'drawing');
+  assert.ok(pastedDrawing, 'drawing node survived cut-and-paste');
+  assert.equal(pastedDrawing.attrs.kind, 'drawio');
+  assert.equal(pastedDrawing.attrs.src, '/docs/logo.png');
+  assert.equal(pastedDrawing.attrs.alt, 'Clip Diagram');
+  assert.equal(pastedDrawing.attrs.scene?.elements?.[0]?.id, 'clip-1');
+  assert.ok(pastedDoc.doc.content.some((node) => node.type === 'mermaid' && node.attrs.code.includes('Persisted')),
+    'mermaid node survived cut-and-paste');
   await cdp.eval(`window.wave3Navigations = 0;
     document.addEventListener('livewire:navigated', () => window.wave3Navigations++);`);
   phase = 'wire navigation';

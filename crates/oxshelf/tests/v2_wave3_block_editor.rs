@@ -1651,6 +1651,23 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         )
         .await?;
     assert_eq!(ur_md_save["draft_has_conversion_loss"], true);
+    // Round 8 Finding 1: opening the legacy draft edit form must show the pending
+    // update_draft Markdown body instead of reverting to the untouched page row.
+    let legacy_edit_res = wiki
+        .client
+        .get(format!(
+            "{}/books/{}/draft/{}",
+            wiki.base, wiki.book.slug, unpub_recover.entity.key.id
+        ))
+        .header("cookie", format!("{}={SESSION}", wiki.cookie))
+        .send()
+        .await?;
+    assert_eq!(legacy_edit_res.status(), StatusCode::OK);
+    let legacy_edit_html = legacy_edit_res.text().await?;
+    assert!(
+        legacy_edit_html.contains("# Pending Markdown Conversion"),
+        "legacy edit form for unpublished page must load pending update_draft body"
+    );
     let ur_discarded = wiki
         .editor(
             Method::DELETE,
@@ -1779,6 +1796,113 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         rh_after.html, raw_markup,
         "title-only publish must not re-purify or alter untouched stored HTML"
     );
+
+    // Round 8 Finding 2: an ordinary warning-free v2 Markdown autosave on an
+    // unpublished page stores its pending body in update_draft so Discard recovers
+    // the original base body.
+    let unpub_clean = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpub Clean Base"),
+                editor: Some("markdown"),
+                html: Some(""),
+                markdown: Some("# Original Clean Base"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let uc_doc = format!("/ajax/pages/{}/doc", unpub_clean.entity.key.id);
+    let uc_draft = format!("/ajax/pages/{}/doc-draft", unpub_clean.entity.key.id);
+    let uc_open = wiki.editor(Method::GET, &uc_doc, None, StatusCode::OK).await?;
+    let uc_saved = wiki
+        .editor(
+            Method::POST,
+            &uc_draft,
+            Some(json!({
+                "expected_revision_count": uc_open["revision_count"],
+                "expected_draft_generation": uc_open["draft_generation"],
+                "markdown": "# Edited Pending Body",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    let uc_discarded = wiki
+        .editor(
+            Method::DELETE,
+            &uc_draft,
+            Some(json!({"expected_draft_generation": uc_saved["draft_generation"]})),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(uc_discarded["discarded"], true);
+    assert_eq!(uc_discarded["page"]["raw_markdown"], "# Original Clean Base");
+
+    // Round 8 Finding 3: unpublished save_draft hitting the revision-preserving
+    // path must still persist supplied tags, editor, and template metadata.
+    let unpub_meta = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpub Meta"),
+                editor: Some("markdown"),
+                html: Some("<p><sub>Lossy Base Meta</sub></p>"),
+                markdown: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let meta_tags = vec![oxshelf_core::collaboration::Tag {
+        name: "Release".into(),
+        value: "v2".into(),
+    }];
+    wiki.repo
+        .save_draft(
+            &wiki.admin,
+            unpub_meta.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                markdown: Some("# Pending With Metadata"),
+                html: Some(""),
+                editor: Some("wysiwyg"),
+                template: Some(true),
+                tags: Some(meta_tags),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let meta_page = wiki
+        .repo
+        .resolve_link(&wiki.admin, unpub_meta.entity.key.id)
+        .await?
+        .expect("unpublished metadata page")
+        .page;
+    assert_eq!(meta_page.editor, "wysiwyg");
+    assert!(meta_page.template);
+    assert!(
+        meta_page.html.contains("<sub>Lossy Base Meta</sub>"),
+        "base HTML stays intact while metadata is persisted"
+    );
+    let saved_tags = oxshelf_core::collaboration::TagRepo::new(&wiki.repo)
+        .for_entity(
+            &wiki.admin,
+            oxshelf_core::models::EntityKey::new(
+                unpub_meta.entity.key.id,
+                oxshelf_core::models::EntityType::Page,
+            ),
+        )
+        .await?;
+    assert!(
+        saved_tags
+            .iter()
+            .any(|tag| tag.name == "Release" && tag.value == "v2"),
+        "tags must be persisted on unpublished revision-backed save_draft: {saved_tags:?}"
+    );
     Ok(())
 }
 
@@ -1857,6 +1981,7 @@ async fn chromium(strict: bool) -> Result {
             ]},
             {"type":"callout","attrs":{"kind":"info"},"content":[{"type":"paragraph","content":[{"type":"text","text":"Note body"}]}]},
             {"type":"details","attrs":{"summary":"Initial summary","open":false},"content":[{"type":"paragraph","content":[{"type":"text","text":"Detail body"}]}]},
+            {"type":"drawing","attrs":{"kind":"drawio","src":"/docs/logo.png","alt":"Clip Diagram","scene":{"elements":[{"id":"clip-1"}]}}},
             {"type":"codeBlock","attrs":{"language":"rust"},"content":[{"type":"text","text":"let code_value = 1;"}]}
         ]}), opened.revision_count, opened.draft_generation,
     )).await?;
@@ -1868,7 +1993,7 @@ async fn chromium(strict: bool) -> Result {
         "normal":wiki.path(&normal), "id":normal.entity.key.id,
         "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
         "setext":wiki.path(&setext), "setext_id":setext.entity.key.id,
-        "diagram":wiki.path(&diagram), "authorization":wiki.token().await?,
+        "diagram":wiki.path(&diagram), "diagram_id":diagram.entity.key.id, "authorization":wiki.token().await?,
         "strict":strict,
     });
     use tokio::io::AsyncWriteExt as _;
