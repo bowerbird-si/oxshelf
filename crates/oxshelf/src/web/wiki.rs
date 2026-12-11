@@ -2931,17 +2931,7 @@ async fn render_v2_page(
         "navigable": true,
     }));
 
-    let mut backlinks = Vec::new();
-    for (src, book_slug) in ReferenceStore::new(repo).incoming(actor, page.entity.key).await? {
-        let bslug = book_slug.unwrap_or_default();
-        backlinks.push(json!({
-            "id": src.key.id,
-            "kind": graph::kind_name(src.key.kind),
-            "name": src.name,
-            "book_name": bslug,
-            "url": req.app.location(&url(&src, &bslug, false)),
-        }));
-    }
+    let backlinks = v2_backlinks(req, page.entity.key).await?;
     let children = repo
         .sub_pages(actor, page.entity.key.id, false)
         .await?
@@ -3130,6 +3120,24 @@ async fn render_v2_recently_updated(
         })),
     };
     super::wire::v2::render_v2(req, "/pages/recently-updated", shell).await
+}
+
+pub(super) async fn v2_backlinks(req: &WebRequest<'_>, key: EntityKey) -> Result<Vec<Value>> {
+    let mut backlinks = Vec::new();
+    for (src, book_slug) in ReferenceStore::new(&req.app.repo)
+        .incoming(req.actor()?, key)
+        .await?
+    {
+        let bslug = book_slug.unwrap_or_default();
+        backlinks.push(json!({
+            "id": src.key.id,
+            "kind": graph::kind_name(src.key.kind),
+            "name": src.name,
+            "book_name": bslug,
+            "url": req.app.location(&url(&src, &bslug, false)),
+        }));
+    }
+    Ok(backlinks)
 }
 
 pub(super) async fn v2_prose(

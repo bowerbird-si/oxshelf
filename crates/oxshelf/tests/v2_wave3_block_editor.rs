@@ -2772,6 +2772,14 @@ async fn chromium(strict: bool) -> Result {
             Some("Setext Heading\r\n==============\r\n\r\nPlain body"),
         )
         .await?;
+    let _backlink_source = wiki
+        .page(
+            "Backlink Source",
+            "markdown",
+            "",
+            Some("Pending link to [[Setext Direct Publish]]."),
+        )
+        .await?;
     let diagram = wiki
         .page("Diagram Page", "wysiwyg", "<p>Diagram</p>", None)
         .await?;

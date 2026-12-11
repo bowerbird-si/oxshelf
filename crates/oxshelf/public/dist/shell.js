@@ -639,8 +639,33 @@
       || typeof result.updated_relative !== 'string' || typeof result.page_url !== 'string'
       || !result.page_url.trim()
       || !Array.isArray(result.headings)
-      || !result.headings.every((h) => h && typeof h.id === 'string' && typeof h.text === 'string')) {
+      || !result.headings.every((h) => h && typeof h.id === 'string' && typeof h.text === 'string')
+      || !Array.isArray(result.backlinks)) {
       throw new Error('Incomplete publish response.');
+    }
+    const backlinkKinds = new Set(['page', 'book', 'chapter', 'shelf']);
+    const validatedBacklinks = [];
+    for (const bl of result.backlinks) {
+      if (!bl || typeof bl !== 'object' || Array.isArray(bl)
+        || !Number.isSafeInteger(bl.id) || bl.id < 0
+        || typeof bl.kind !== 'string' || !backlinkKinds.has(bl.kind)
+        || typeof bl.name !== 'string'
+        || typeof bl.book_name !== 'string'
+        || typeof bl.url !== 'string' || !bl.url.trim()) {
+        throw new Error('Incomplete publish response.');
+      }
+      const blUrl = new URL(bl.url.trim(), location.href);
+      if ((blUrl.protocol !== 'http:' && blUrl.protocol !== 'https:')
+        || blUrl.origin !== location.origin
+        || blUrl.username
+        || blUrl.password
+        || !blUrl.pathname.startsWith('/')
+        || blUrl.pathname.startsWith('//')) {
+        throw new Error('Invalid publish backlink URL.');
+      }
+      validatedBacklinks.push({
+        id: bl.id, kind: bl.kind, name: bl.name, book_name: bl.book_name, url: blUrl.href,
+      });
     }
     const canonical = new URL(result.page_url.trim(), location.href);
     if ((canonical.protocol !== 'http:' && canonical.protocol !== 'https:')
@@ -727,22 +752,73 @@
       }
       if (isRail) container.hidden = !result.headings.length;
     }
+    const railBacklinks = $('[data-ox-rail-backlinks]');
+    const canNavBacklinks = railBacklinks?.dataset.oxCanNavigate === '1';
+    const buildBacklinksNode = () => {
+      if (!validatedBacklinks.length) {
+        const empty = document.createElement('p');
+        empty.className = 'ox-muted';
+        empty.textContent = 'No pages link here yet.';
+        return empty;
+      }
+      const list = document.createElement('ul');
+      list.className = 'ox-backlinks';
+      for (const bl of validatedBacklinks) {
+        const li = document.createElement('li');
+        const link = document.createElement('a');
+        link.href = bl.url;
+        link.dataset.oxPreviewKind = bl.kind;
+        link.dataset.oxPreviewId = String(bl.id);
+        if (canNavBacklinks) link.setAttribute('wire:navigate', '');
+        const titleEl = document.createElement('b');
+        titleEl.textContent = bl.name;
+        link.append(titleEl);
+        if (bl.book_name) {
+          const bookEl = document.createElement('span');
+          bookEl.textContent = bl.book_name;
+          link.append(bookEl);
+        }
+        li.append(link);
+        list.append(li);
+      }
+      return list;
+    };
+    const basePath = canonical.pathname.replace(/\/+$/u, '');
+    const refUrl = new URL(canonical.href);
+    refUrl.pathname = `${basePath}/references`;
+    refUrl.search = '';
+    refUrl.hash = '';
+    if (railBacklinks) {
+      const countEl = railBacklinks.querySelector('h2 .ox-count');
+      if (countEl) countEl.textContent = String(validatedBacklinks.length);
+      railBacklinks.querySelector('.ox-backlinks, .ox-muted')?.remove();
+      const anchorBefore = railBacklinks.querySelector('details.ox-local-graph, .ox-raillink');
+      if (anchorBefore) railBacklinks.insertBefore(buildBacklinksNode(), anchorBefore);
+      else railBacklinks.append(buildBacklinksNode());
+      const refLink = railBacklinks.querySelector('.ox-raillink');
+      if (refLink instanceof HTMLAnchorElement) {
+        refLink.href = refUrl.href;
+        const refCount = refLink.querySelector('[data-ox-ref-count]');
+        if (refCount) refCount.textContent = String(validatedBacklinks.length);
+        refLink.hidden = validatedBacklinks.length === 0;
+      }
+    }
+    const mobileBacklinksTab = $('#toc-tabs-tab-2');
+    if (mobileBacklinksTab) mobileBacklinksTab.textContent = `Backlinks · ${validatedBacklinks.length}`;
+    const mobileBacklinksPanel = $('#toc-tabs-panel-2');
+    if (mobileBacklinksPanel) {
+      mobileBacklinksPanel.querySelector('.ox-backlinks, .ox-muted')?.remove();
+      const graphEl = mobileBacklinksPanel.querySelector('details.ox-local-graph');
+      if (graphEl) mobileBacklinksPanel.insertBefore(buildBacklinksNode(), graphEl);
+      else mobileBacklinksPanel.append(buildBacklinksNode());
+    }
     if (canonical.origin === location.origin && canonical.pathname !== location.pathname) {
       history.replaceState(history.state, '', canonical);
-      const basePath = canonical.pathname.replace(/\/+$/u, '');
       const editUrl = new URL(canonical.href);
       editUrl.pathname = `${basePath}/edit`;
       editUrl.search = '';
       editUrl.hash = '';
       active.link.href = editUrl.href;
-      const refLink = $('.ox-raillink');
-      if (refLink instanceof HTMLAnchorElement && refLink.pathname.endsWith('/references')) {
-        const refUrl = new URL(canonical.href);
-        refUrl.pathname = `${basePath}/references`;
-        refUrl.search = '';
-        refUrl.hash = '';
-        refLink.href = refUrl.href;
-      }
     }
     document.title = document.title.startsWith(previousTitle)
       ? result.name + document.title.slice(previousTitle.length) : result.name;
@@ -1288,6 +1364,7 @@
   }, true);
 
   window.addEventListener('oxshelf:page-published', () => {
+    dismiss();
     cache.clear();
     for (const graph of document.querySelectorAll('details[data-ox-graph][open]')) {
       if (!graph.closest('#prose')) void loadGraph(graph);

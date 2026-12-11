@@ -391,6 +391,21 @@ async function run() {
     'Setext page initially credits Jane Van Placeholder in the byline',
   );
   // Open Local graph before editing so we also verify open graphs refresh on rename.
+  assert.equal(
+    await cdp.eval("document.querySelector('[data-ox-rail-backlinks] .ox-count')?.textContent"),
+    '0',
+    'Setext page starts with zero resolved backlinks',
+  );
+  assert.equal(
+    await cdp.eval("Boolean(document.querySelector('[data-ox-rail-backlinks] .ox-raillink')?.hidden)"),
+    true,
+    'references rail link starts hidden when backlink count is zero',
+  );
+  assert.equal(
+    await cdp.eval("document.querySelector('#toc-tabs-tab-2')?.textContent"),
+    'Backlinks · 0',
+    'mobile backlinks tab starts at zero',
+  );
   await click('details[data-ox-graph] summary');
   await cdp.waitFor(
     "Boolean(document.querySelector('details[data-ox-graph][open] [data-ox-graph-result] a'))",
@@ -425,6 +440,23 @@ async function run() {
   assert.ok(
     await cdp.eval("(() => { const who = document.querySelector('.ox-meta .ox-who'); return Boolean(who) && who.textContent.includes('Admin') && !who.textContent.includes('Jane Van Placeholder') && who.querySelector('.avatar span')?.textContent === 'A'; })()"),
     'inline publish updated author byline from Jane Van Placeholder to Admin',
+  );
+  // Round 27 P3: renaming to a title matched by a pending wikilink must refresh
+  // desktop rail Backlinks, mobile drawer Backlinks, and the references link.
+  assert.ok(
+    await cdp.eval(`(() => {
+      const rail = document.querySelector('[data-ox-rail-backlinks]');
+      const railRef = rail?.querySelector('.ox-raillink');
+      const mobilePanel = document.querySelector('#toc-tabs-panel-2');
+      return rail?.querySelector('.ox-count')?.textContent === '1'
+        && Boolean(rail?.querySelector('.ox-backlinks a')?.textContent.includes('Backlink Source'))
+        && railRef && !railRef.hidden
+        && railRef.textContent.includes('View all references (1)')
+        && (railRef.getAttribute('href') || '').endsWith(location.pathname + '/references')
+        && document.querySelector('#toc-tabs-tab-2')?.textContent === 'Backlinks · 1'
+        && Boolean(mobilePanel?.querySelector('.ox-backlinks a')?.textContent.includes('Backlink Source'));
+    })()`),
+    'inline rename refreshed desktop rail backlinks, references link, and mobile backlinks drawer',
   );
   await cdp.waitFor(
     `(() => {
@@ -727,7 +759,8 @@ async function run() {
       '{"draft_generation":999}',
       '{"draft_generation":1e400,"revision_count":-1}',
     ];
-    const validAuthor = {
+    const validMeta = {
+      backlinks: [],
       author_name: 'Admin',
       author_initials: 'A',
       author_hue: 'ox-avatar-hue-1',
@@ -741,7 +774,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.pathname,
         headings: [null],
-        ...validAuthor,
+        ...validMeta,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -749,7 +782,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: 'http://[::1',
         headings: [],
-        ...validAuthor,
+        ...validMeta,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -757,7 +790,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: '',
         headings: [],
-        ...validAuthor,
+        ...validMeta,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -765,7 +798,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: 'https://evil.example/books/x/page/y',
         headings: [],
-        ...validAuthor,
+        ...validMeta,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -773,7 +806,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.origin + '//evil.example/books/x/page/y',
         headings: [],
-        ...validAuthor,
+        ...validMeta,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -781,7 +814,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.protocol + '//user:pass@' + location.host + '/docs/books/x/page/y',
         headings: [],
-        ...validAuthor,
+        ...validMeta,
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -789,6 +822,7 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.pathname,
         headings: [],
+        backlinks: [],
       }),
       JSON.stringify({
         html: '<p>Corrupted</p>',
@@ -796,10 +830,22 @@ async function run() {
         updated_relative: 'just now',
         page_url: location.pathname,
         headings: [],
+        backlinks: [],
         author_name: 'Corrupted',
         author_initials: 'C',
         author_hue: 'ox-avatar-hue-0',
         author_avatar: 'javascript:alert(1)',
+      }),
+      JSON.stringify({
+        html: '<p>Corrupted</p>',
+        name: 'Corrupted',
+        updated_relative: 'just now',
+        page_url: location.pathname,
+        headings: [],
+        ...validMeta,
+        backlinks: [{
+          id: 1, kind: 'page', name: 'Evil', book_name: 'x', url: 'https://evil.example/p',
+        }],
       }),
     ];
     window.fetch = (...args) => {
@@ -841,6 +887,11 @@ async function run() {
     title: document.querySelector('#title')?.innerHTML ?? null,
     crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
     author: document.querySelector('.ox-meta .ox-who')?.outerHTML ?? null,
+    backlinks: [
+      document.querySelector('[data-ox-rail-backlinks]')?.innerHTML ?? null,
+      document.querySelector('#toc-tabs-tab-2')?.textContent ?? null,
+      document.querySelector('#toc-tabs-panel-2')?.innerHTML ?? null,
+    ],
     toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
   })`);
   const badPublishLabels = [
@@ -853,6 +904,7 @@ async function run() {
     'credential-bearing page_url publish',
     'missing author fields publish',
     'unsafe author_avatar publish',
+    'cross-origin backlink URL publish',
   ];
   for (const [index, label] of badPublishLabels.entries()) {
     const remaining = badPublishLabels.length - 1 - index;
@@ -873,6 +925,11 @@ async function run() {
       title: document.querySelector('#title')?.innerHTML ?? null,
       crumb: document.querySelector('#crumb-title')?.innerHTML ?? null,
       author: document.querySelector('.ox-meta .ox-who')?.outerHTML ?? null,
+      backlinks: [
+        document.querySelector('[data-ox-rail-backlinks]')?.innerHTML ?? null,
+        document.querySelector('#toc-tabs-tab-2')?.textContent ?? null,
+        document.querySelector('#toc-tabs-panel-2')?.innerHTML ?? null,
+      ],
       toc: [...document.querySelectorAll('[data-ox-editor-rail-toc], #toc-tabs-panel-1')].map((el) => el.innerHTML),
     })`);
     assert.deepEqual(readerAfter, readerSnapshot, `${label} must not mutate reader prose, title, breadcrumb, or TOC`);

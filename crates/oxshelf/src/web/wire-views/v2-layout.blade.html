@@ -363,7 +363,7 @@
                                 @endforeach
                             </ul>
                         </section>
-                    <section>
+                    <section data-ox-rail-backlinks @if(can_navigate) data-ox-can-navigate="1" @endif>
                         <h2>Backlinks<span class="ox-count">{{ screen.backlinks.len() }}</span></h2>
                         @if(screen.backlinks.len() == 0)
                             <p class="ox-muted">No pages link here yet.</p>
@@ -387,11 +387,9 @@
                                 <div data-ox-graph-result aria-live="polite"></div>
                             </details>
                         @endif
-                        @if(screen.reference_count > 0)
-                            <a href="{{ screen.references_url }}" class="ox-raillink">
-                                <x-lucide-waypoints />View all references ({{ screen.reference_count }})
-                            </a>
-                        @endif
+                        <a href="{{ screen.references_url }}" class="ox-raillink" @if(screen.reference_count == 0) hidden @endif>
+                            <x-lucide-waypoints />View all references (<span data-ox-ref-count>{{ screen.reference_count }}</span>)
+                        </a>
                     </section>
                 </aside>
             </div>

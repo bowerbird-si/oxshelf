@@ -87,6 +87,17 @@ function validSafeAvatarUrl(raw) {
   }
 }
 
+const validBacklinkKinds = new Set(['page', 'book', 'chapter', 'shelf']);
+
+function validBacklink(bl) {
+  return Boolean(bl) && typeof bl === 'object' && !Array.isArray(bl)
+    && validCounter(bl.id)
+    && typeof bl.kind === 'string' && validBacklinkKinds.has(bl.kind)
+    && typeof bl.name === 'string'
+    && typeof bl.book_name === 'string'
+    && validSameOriginPageUrl(bl.url);
+}
+
 function validPublishResponse(result) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   if (typeof result.html !== 'string'
@@ -94,12 +105,14 @@ function validPublishResponse(result) {
     || typeof result.updated_relative !== 'string'
     || !validSameOriginPageUrl(result.page_url)
     || !Array.isArray(result.headings)
+    || !Array.isArray(result.backlinks)
     || typeof result.author_name !== 'string'
     || typeof result.author_initials !== 'string'
     || typeof result.author_hue !== 'string'
     || !/^(?:ox-avatar-hue-[0-5])?$/u.test(result.author_hue)
     || !validSafeAvatarUrl(result.author_avatar)) return false;
-  return result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string');
+  return result.headings.every((h) => h && typeof h === 'object' && typeof h.id === 'string' && typeof h.text === 'string')
+    && result.backlinks.every(validBacklink);
 }
 
 function validIncludeTarget(input) {
