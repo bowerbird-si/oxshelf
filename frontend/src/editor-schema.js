@@ -733,6 +733,18 @@ function survivingNodeCost(pmNode, pos, selFrom, selTo, inCode = false, isRoot =
   return { cells, nodes, tags };
 }
 
+function destructiveTableOverflow(doc) {
+  let overflow = 0;
+  doc.descendants((pmNode) => {
+    if (pmNode.type.name === 'table' && pmNode.childCount > MAX_TABLE_ROWS) {
+      overflow += pmNode.childCount - MAX_TABLE_ROWS;
+    } else if (pmNode.type.name === 'tableRow' && pmNode.childCount > MAX_TABLE_COLS) {
+      overflow += pmNode.childCount - MAX_TABLE_COLS;
+    }
+  });
+  return overflow;
+}
+
 function coalesceRanges(ranges) {
   if (ranges.length <= 3) return ranges;
   const out = [ranges[0], ranges[1], ranges[2]];
@@ -1370,7 +1382,7 @@ function sanitizePastedNode(pmNode, parentName, budget) {
     if (pmNode.isLeaf || pmNode.type.validContent(nextContent)) {
       return pmNode.type.create(nextAttrs, nextContent, cleanMarks);
     }
-    return pmNode.type.createAndFill(nextAttrs, null, cleanMarks);
+    return null;
   }
   return pmNode;
 }
@@ -1812,7 +1824,10 @@ export function schemaExtensions(renderMermaid) {
                 return new Slice(sanitizedContent, openStart, openEnd);
               },
               handlePaste(view, event, slice) {
-                if (!slice || slice.size === 0) return false;
+                if (!slice || slice.size === 0) {
+                  event.preventDefault();
+                  return true;
+                }
                 const { from, to, $from } = view.state.selection;
                 const targetInCode = Boolean($from.parent.type.spec.code) && Boolean(slice.content.firstChild?.isInline);
                 const budgeted = budgetSlice(slice, view.state.doc, from, to, true, targetInCode);
@@ -1858,6 +1873,10 @@ export function schemaExtensions(renderMermaid) {
             },
             filterTransaction(tr, state) {
               if (!tr.docChanged || tr.getMeta(cleanupKey)) return true;
+              const afterOverflow = destructiveTableOverflow(tr.doc);
+              if (afterOverflow > 0 && afterOverflow > destructiveTableOverflow(state.doc)) {
+                return false;
+              }
               const after = docBudgetCost(tr.doc);
               if (after.cells <= MAX_TABLE_CELLS && after.nodes <= MAX_DOC_NODES && after.tags <= MAX_HTML_TAGS) {
                 return true;

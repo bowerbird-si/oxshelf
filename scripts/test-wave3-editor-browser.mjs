@@ -1096,21 +1096,31 @@ async function run() {
     document.dispatchEvent(new Event('selectionchange'));
     await new Promise((r) => setTimeout(r, 50));
     const expectedSel = window.getSelection().toString();
-    const dt = new DataTransfer();
-    dt.setData('text/html', '<p>' + '{{@'.repeat(4100) + '</p>');
-    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    const beforeBlockquotes = root.querySelectorAll('blockquote').length;
+    for (const html of [
+      '<p>' + '{{@'.repeat(4100) + '</p>',
+      '<blockquote><table><tbody><tr><td>' + '{{@'.repeat(4100) + '</td></tr></tbody></table></blockquote>',
+    ]) {
+      const dt = new DataTransfer();
+      dt.setData('text/html', html);
+      root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }
     await new Promise((r) => setTimeout(r, 50));
     return {
       beforeText,
       afterText: above.textContent,
       expectedSel,
       afterSel: window.getSelection().toString(),
+      beforeBlockquotes,
+      afterBlockquotes: root.querySelectorAll('blockquote').length,
     };
   })()`);
   assert.equal(rejectedPasteCheck.afterText, rejectedPasteCheck.beforeText,
     `rejected over-budget paste must not delete selected document content: ${JSON.stringify(rejectedPasteCheck)}`);
   assert.ok(rejectedPasteCheck.expectedSel.length > 0 && rejectedPasteCheck.afterSel === rejectedPasteCheck.expectedSel,
     `rejected over-budget paste must preserve selection: ${JSON.stringify(rejectedPasteCheck)}`);
+  assert.equal(rejectedPasteCheck.afterBlockquotes, rejectedPasteCheck.beforeBlockquotes,
+    `rejected wrapped table must not insert an empty blockquote over selection: ${JSON.stringify(rejectedPasteCheck)}`);
   // Plain-text paste of 3,000 '[' characters at a caret inside an existing code
   // block must inherit the code-block bracket exemption.
   await cdp.eval(`(async () => {
