@@ -1687,6 +1687,41 @@ async function run() {
   await clickText('Publish');
   await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + fixture.managed)} && ${visible('#prose img')}`, 'published route returns to reader');
 
+  phase = 'page metadata and template insertion';
+  await navigate(`${fixture.managed}/edit`, visible('.tiptap'));
+  await click('.ox-edit-settings summary');
+  await clickText('Add tag');
+  await fill('[aria-label="Tag name"]', 'Team');
+  await fill('[aria-label="Tag value"]', 'Docs');
+  await fill('.ox-edit-settings label:has(input:not([type=checkbox])) input', 'Documented the browser example');
+  await click('.ox-edit-settings input[type=checkbox]');
+  await cdp.eval(`(() => {
+    const picker = document.querySelector('[aria-label="Page template"]');
+    picker.value = ${JSON.stringify(String(fixture.template_id))};
+    picker.dispatchEvent(new Event('change', {bubbles:true}));
+  })()`);
+  await clickText('Insert template');
+  await cdp.waitFor("document.querySelector('.tiptap')?.textContent.includes('Inserted from template')", 'published template inserted');
+  await cdp.waitFor(status('Draft saved'), 'body autosaved without losing pending metadata');
+  await clickText('Publish');
+  await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + fixture.managed)} && document.querySelector('#prose')?.textContent.includes('Inserted from template')`, 'metadata publish');
+  await navigate(`${fixture.managed}/edit`, visible('.tiptap'));
+  await click('.ox-edit-settings summary');
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Tag name"]')?.value`), 'Team');
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Tag value"]')?.value`), 'Docs');
+  assert.equal(await cdp.eval(`document.querySelector('.ox-edit-settings input[type=checkbox]')?.checked`), true);
+  await navigate(`${fixture.managed}/revisions`, "document.querySelector('#main-content')?.textContent.includes('Documented the browser example')");
+  phase = 'subpath breadcrumb siblings';
+  const breadcrumb = '[option\\:dropdown-search\\:url*="entity_type=page"]';
+  await click(`${breadcrumb} button`);
+  await cdp.waitFor(`[...document.querySelectorAll(${JSON.stringify(breadcrumb + ' a.entity-list-item')})].some(a => a.checkVisibility() && a.textContent.includes('Breadcrumb sibling'))`, 'sibling dropdown initially populated');
+  await fill(`${breadcrumb} input`, 'Breadcrumb sibling');
+  const sibling = await cdp.eval(`[...document.querySelectorAll(${JSON.stringify(breadcrumb + ' a.entity-list-item')})].filter(a => a.checkVisibility()).map(a => a.href)`);
+  assert.deepEqual(sibling, [fixture.base + fixture.sibling]);
+  await click(`${breadcrumb} a.entity-list-item:not([hidden])`);
+  await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + fixture.sibling)} && document.querySelector('#prose')?.textContent.includes('Sibling destination')`, 'follow mounted sibling link');
+  await navigate(fixture.managed, visible('#prose'));
+
   phase = 'reactive discussion';
   await cdp.waitFor(`document.readyState === 'complete' && Boolean(document.querySelector('#comments')?.__livewire)`, 'discussion hydrated');
 
@@ -1703,20 +1738,25 @@ async function run() {
   await cdp.waitFor("document.querySelector('label[for=ox-comment-body]')?.textContent.includes('Reply to comment')", 'reply composer ready');
   await fill('#ox-comment-body', 'Phase three reply');
   await clickText('Save comment');
-  await cdp.waitFor("document.querySelector('#comment-2[data-indent=\"1\"]')?.textContent.includes('Phase three reply')", 'threaded reply rendered');
+  await cdp.waitFor("[...document.querySelectorAll('#comments button')].some(b => b.textContent.trim() === 'Show replies')", 'reply expansion offered');
+  await clickText('Show replies');
+  await cdp.waitFor("document.querySelector('#comment-2')?.textContent.includes('Phase three reply')", 'threaded reply rendered');
   await click('#comment-2 [wire\\:click^="begin_edit"]');
   await cdp.waitFor("document.querySelector('label[for=ox-comment-body]')?.textContent.includes('Edit comment')", 'edit composer ready');
   await fill('#ox-comment-body', '<p>Edited <strong>reply</strong></p>');
   await clickText('Save comment');
   await cdp.waitFor("document.querySelector('#comment-2 strong')?.textContent === 'reply'", 'purified HTML rendered after update');
-  await clickText('Archive thread');
-  await cdp.waitFor("document.querySelector('.ox-thread summary')?.textContent.includes('Archived thread')", 'archived thread');
-  await click('.ox-thread summary');
-  await clickText('Unarchive thread');
-  await cdp.waitFor("document.querySelector('.ox-thread summary')?.textContent.includes('Comment thread')", 'unarchived thread');
-  if (!await cdp.eval("document.querySelector('.ox-thread').open")) await click('.ox-thread summary');
   await confirmAction(() => click('#comment-2 [wire\\:click^="delete_comment"]'));
   await cdp.waitFor("!document.querySelector('#comment-2')", 'deleted reply');
+  await clickText('Back');
+  await cdp.waitFor(visible('#comment-1'), 'returned to thread listing');
+  await clickText('Archive thread');
+  await cdp.waitFor("!document.querySelector('#comment-1')", 'archived thread removed from active list');
+  await clickText('Archived threads');
+  await cdp.waitFor("document.querySelector('.ox-thread summary')?.textContent.includes('Archived thread')", 'archived thread');
+  if (!await cdp.eval("document.querySelector('.ox-thread').open")) await click('.ox-thread summary');
+  await clickText('Unarchive thread');
+  await cdp.waitFor("!document.querySelector('#comment-1')", 'unarchived thread removed from archive list');
   await cdp.send('Network.setCookie', {
     name: fixture.cookie, value: fixture.reader, url: fixture.base, path: '/docs',
   });
@@ -1758,6 +1798,14 @@ async function run() {
       await navigate(revision.slice(fixture.base.length) + '/changes', "document.querySelector('.page-revision') && document.querySelector('link[href*=\"/dist/v2.css\"]')");
     }
   }
+  phase = 'template toggle is not available to ordinary editors';
+  await cdp.send('Network.setCookie', {
+    name: fixture.cookie, value: fixture.editor, url: fixture.base, path: '/docs',
+  });
+  await navigate(`${fixture.managed}/edit`, visible('.tiptap'));
+  await click('.ox-edit-settings summary');
+  assert.equal(await cdp.eval(`document.querySelector('.ox-edit-settings input[type=checkbox]').checkVisibility()`), false);
+  assert.equal(await cdp.eval(`document.querySelector('[aria-label="Page template"]').checkVisibility()`), true);
   await cdp.send('Network.deleteCookies', { name: fixture.cookie, url: fixture.base, path: '/docs' });
   await navigate('/login', "document.querySelector('link[href*=\"/dist/v2.css\"]') && document.querySelector('input[type=password]')");
   const retired = /\/libs\/tinymce\/|\/dist\/(?:app\.js|styles\.css|wysiwyg\.js|markdown\.js|code\.js|legacy-modes\.js)(?:[?#]|$)/u;

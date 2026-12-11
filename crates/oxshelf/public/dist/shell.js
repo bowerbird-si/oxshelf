@@ -915,7 +915,7 @@
       link.hidden = title.hidden = prose.hidden = true;
       document.querySelector('.ox-article')?.setAttribute('data-ox-editing', '');
       active.editor = await mountEditor({
-        host, topbar, nonce: PAGE_NONCE, signal: active.controller.signal, initialMode: host.dataset.initialMode,
+        host, topbar, nonce: PAGE_NONCE, signal: active.controller.signal, initialMode: host.dataset.initialMode, editorVariant: host.dataset.editorVariant,
         csrf: $('meta[name="csrf-token"]')?.content ?? '',
         endpoint: new URL(`../ajax/pages/${host.dataset.pageId}/doc`, SHELL_URL).href,
         pickers: new URL('../ajax/editor', SHELL_URL).href,
@@ -1628,23 +1628,44 @@
   }
 
   const typeahead = new WeakMap();
-  function searchUsers(input) {
+  function dropdownSearch(input) {
     const box = input.closest('[components~=dropdown-search]');
     const output = ref(box, 'dropdown-search@listContainer');
     const path = box?.getAttribute('option:dropdown-search:url');
+    const localSelector = box?.getAttribute('option:dropdown-search:local-search-selector');
     if (!output || !path) return;
-    typeahead.get(input)?.abort();
+    const loading = ref(box, 'dropdown-search@loading');
+    const filter = () => {
+      const search = input.value.trim().toLocaleLowerCase();
+      for (const row of all(output, localSelector)) {
+        row.hidden = !row.textContent.toLocaleLowerCase().includes(search);
+      }
+    };
+    const previous = typeahead.get(input);
+    if (localSelector && previous?.loaded) { filter(); return; }
+    if (localSelector && previous) return; // Filter the latest input when the first load arrives.
+    previous?.controller.abort();
     const controller = new AbortController();
-    typeahead.set(input, controller);
+    const active = { controller, loaded: false };
+    typeahead.set(input, active);
     const url = local(path);
-    url.searchParams.set('search', input.value);
+    if (!localSelector) url.searchParams.set('search', input.value);
+    if (loading) loading.hidden = false;
     setTimeout(async () => {
       if (controller.signal.aborted) return;
       try {
         const body = await fragment(url, controller.signal);
-        output.replaceChildren(...all(body, 'a.dropdown-search-item'));
+        if (controller.signal.aborted) return;
+        output.replaceChildren(...all(body, localSelector || 'a.dropdown-search-item, a.entity-list-item'));
+        active.loaded = true;
+        if (localSelector) filter();
       } catch {
-        if (!controller.signal.aborted) output.textContent = 'Could not load matching users.';
+        if (!controller.signal.aborted) {
+          output.textContent = 'Could not load matching items.';
+          typeahead.delete(input);
+        }
+      } finally {
+        if (loading && !controller.signal.aborted) loading.hidden = true;
       }
     }, 140);
   }
@@ -1869,7 +1890,7 @@
 
   root.addEventListener('input', (event) => {
     const input = event.target;
-    if (input.matches(selector('dropdown-search@searchInput'))) searchUsers(input);
+    if (input.matches(selector('dropdown-search@searchInput'))) dropdownSearch(input);
     if (input.matches(selector('shelf-sort@book-search'))) {
       const list = ref(input.closest('[component=shelf-sort]'), 'shelf-sort@all-book-list');
       all(list, 'li[data-name]').forEach((row) => {

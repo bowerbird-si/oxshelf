@@ -140,6 +140,10 @@ impl<'a> TrashCan<'a> {
         let repo = self.0;
         let mut tx = repo.begin_domain().await?;
         let root = repo.lock_entity(&mut tx, key).await?;
+        let actor = &repo.user_context_on(&mut tx, actor.id()).await?;
+        if generation.is_some() && actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
         let access = PermissionApplicator::new(repo, actor);
         if key.kind == EntityType::Page {
             repo.require_draft_owner(&mut tx, actor, &root).await?;

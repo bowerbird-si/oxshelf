@@ -206,9 +206,10 @@ impl<'a> CommentRepo<'a> {
         (html, parent, reference): (&str, Option<i64>, &str),
         api: bool,
     ) -> DomainResult<Comment> {
-        require_member(actor)?;
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
+        let actor = &repo.user_context_on(tx.conn(), actor.id()).await?;
+        require_member(actor)?;
         let row = visible_on(repo, tx.conn(), actor, EntityKey::new(page, EntityType::Page)).await?;
         actor.require(Permission::CommentCreateAll)?;
         if repo.page_on(tx.conn(), page).await?.draft {
@@ -260,15 +261,48 @@ impl<'a> CommentRepo<'a> {
         id: u32,
         change: CommentChange<'_>,
     ) -> DomainResult<Vec<Comment>> {
-        require_member(actor)?;
+        self.change_inner(actor, id, change, None).await
+    }
+
+    /// Changes a discussion comment on the specified page without loading its thread.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::collaboration::CommentRepo<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::collaboration::CommentChange;
+    /// repo.change_for_page(actor, 7, 42, CommentChange::Archive(true)).await
+    /// # }
+    /// ```
+    pub async fn change_for_page(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        id: u32,
+        change: CommentChange<'_>,
+    ) -> DomainResult<()> {
+        self.change_inner(actor, id, change, Some(page)).await?;
+        Ok(())
+    }
+
+    async fn change_inner(
+        &self,
+        actor: &UserContext,
+        id: u32,
+        change: CommentChange<'_>,
+        expected_page: Option<u64>,
+    ) -> DomainResult<Vec<Comment>> {
         let repo = self.0;
         let mut tx = repo.begin_domain_transaction().await?;
+        let actor = &repo.user_context_on(tx.conn(), actor.id()).await?;
+        require_member(actor)?;
         let table = repo.table("comments");
         let (page, local, parent, author): (u64, u32, Option<u32>, Option<u32>) =
             crate::db::query_as(AssertSqlSafe(format!(
                 "SELECT commentable_id,local_id,parent_id,created_by FROM {table} WHERE id=? AND commentable_type='page'"
             )))
             .bind(id).fetch_optional(tx.conn()).await?.ok_or(DomainError::NotFound)?;
+        if expected_page.is_some_and(|expected| page != expected) {
+            return Err(DomainError::NotFound);
+        }
         self.require_published_on(tx.conn(), actor, page).await?;
         if !matches!(change, CommentChange::ApiUpdate { .. } | CommentChange::ApiDelete) {
             self.require_enabled(tx.conn()).await?;
@@ -314,7 +348,11 @@ impl<'a> CommentRepo<'a> {
                 .bind(id)
                 .execute(tx.conn())
                 .await?;
-                self.list_on(tx.conn(), page).await?
+                if expected_page.is_some() {
+                    vec![self.read_on(tx.conn(), u64::from(id)).await?]
+                } else {
+                    self.list_on(tx.conn(), page).await?
+                }
             }
             CommentChange::ApiUpdate { html, archived } if update => {
                 if let (Some(_), Some(archived)) = (parent, archived) {
@@ -420,6 +458,93 @@ impl<'a> CommentRepo<'a> {
         }
         tx.commit().await?;
         Ok(rows)
+    }
+
+    /// Finds one comment in an enabled, visible discussion.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::collaboration::CommentRepo<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let comment = repo.get_for_page(actor, 7, 42).await?;
+    /// assert_eq!(comment.commentable_id, 7);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_for_page(&self, actor: &UserContext, page: u64, id: u32) -> DomainResult<Comment> {
+        let mut db = self.0.pool.begin_snapshot().await?;
+        self.require_published_on(&mut db, actor, page).await?;
+        self.require_enabled(&mut db).await?;
+        let mut row: Comment =
+            crate::db::query_as(AssertSqlSafe(self.select("c.commentable_id=? AND c.id=?")))
+                .bind(page)
+                .bind(id)
+                .fetch_optional(&mut *db)
+                .await?
+                .ok_or(DomainError::NotFound)?;
+        row.safe_html = sanitize(&row.safe_html)?;
+        db.commit().await?;
+        Ok(row)
+    }
+
+    /// Returns at most 20 roots (active or archived), or immediate replies to
+    /// one parent local ID. Returns a lookahead flag for paging.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::collaboration::CommentRepo<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let (roots, more) = repo.discussion_page(actor, 7, None, false, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn discussion_page(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        parent: Option<u32>,
+        archived: bool,
+        offset: u64,
+    ) -> DomainResult<(Vec<(Comment, bool)>, bool)> {
+        const LIMIT: usize = 20;
+        let mut db = self.0.pool.begin_snapshot().await?;
+        self.require_published_on(&mut db, actor, page).await?;
+        self.require_enabled(&mut db).await?;
+        let table = self.0.table("comments");
+        // Imported or REST-deleted parents may be absent. Keep their replies
+        // reachable at root level. The same relation powers the reply buttons.
+        let mut query = QueryBuilder::new(self.select("c.commentable_id="));
+        query.push_bind(page);
+        if let Some(parent) = parent {
+            query.push(" AND c.parent_id=").push_bind(parent);
+        } else {
+            query.push(format!(
+                " AND (c.parent_id IS NULL OR NOT EXISTS (SELECT 1 FROM {table} parent                  WHERE parent.commentable_type='page' AND parent.commentable_id=c.commentable_id                  AND parent.local_id=c.parent_id)) AND c.archived="
+            )).push_bind(archived);
+        }
+        query
+            .push(" ORDER BY c.local_id,c.id LIMIT 21 OFFSET ")
+            .push_bind(offset);
+        let mut rows: Vec<Comment> = query.build_query_as().fetch_all(&mut *db).await?;
+        let more = rows.len() > LIMIT;
+        rows.truncate(LIMIT);
+        let mut with_replies = HashSet::new();
+        if !rows.is_empty() {
+            let mut query = QueryBuilder::new(format!(
+                "SELECT DISTINCT parent_id FROM {table} WHERE commentable_type='page' AND commentable_id="
+            ));
+            query.push_bind(page).push(" AND parent_id IN (");
+            let mut values = query.separated(", ");
+            for row in &rows {
+                values.push_bind(row.local_id);
+            }
+            values.push_unseparated(")");
+            with_replies.extend(query.build_query_scalar::<u32>().fetch_all(&mut *db).await?);
+        }
+        let mut result = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            row.safe_html = sanitize(&row.safe_html)?;
+            let has_replies = with_replies.contains(&row.local_id);
+            result.push((row, has_replies));
+        }
+        db.commit().await?;
+        Ok((result, more))
     }
 
     /// Loads a visible published comment and optionally its immediate replies.

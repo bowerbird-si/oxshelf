@@ -1,5 +1,7 @@
 //! Draft page workflow, autosaves, and published page revisions.
 
+use crate::doc::PageDocPublished;
+
 use crate::activity::ActivityEvent;
 use crate::db::{DbConn, QueryBuilder};
 use crate::{
@@ -544,7 +546,6 @@ impl Repository {
             .checked_doc_editor_on(&mut tx, actor, page_id, Some(expected_revision_count), generation)
             .await?;
         let html_backed_page = private.is_none()
-            && page.editor == "markdown"
             && self.canonical_doc_on(&mut tx, &page).await?.is_none()
             && page.markdown.is_empty()
             && !page.html.is_empty();
@@ -560,10 +561,7 @@ impl Repository {
                 .require(&mut tx, &parent, Permission::PageCreate)
                 .await?;
         }
-        if let Some(draft) = private
-            .as_ref()
-            .filter(|draft| page.editor == "markdown" && draft.is_html_backed())
-        {
+        if let Some(draft) = private.as_ref().filter(|draft| draft.is_html_backed()) {
             let revs = self.table("page_revisions");
             crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
@@ -612,7 +610,9 @@ impl Repository {
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
-    /// repo.publish_html_doc_draft(actor, 7, Some("Renamed"), 1, 2).await?;
+    /// use oxshelf_core::revisions::PageInput;
+    /// let input = PageInput { name: Some("Renamed"), expected_revision_count: Some(1), ..Default::default() };
+    /// repo.publish_html_doc_draft(actor, 7, &input, 2).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -620,40 +620,42 @@ impl Repository {
         &self,
         actor: &UserContext,
         page_id: u64,
-        name: Option<&str>,
-        expected_revision_count: u32,
+        input: &PageInput<'_>,
         generation: u64,
-    ) -> DomainResult<Page> {
+    ) -> DomainResult<PageDocPublished> {
+        let revision = input
+            .expected_revision_count
+            .ok_or(DomainError::Invalid("expected revision count is required"))?;
         let mut tx = self.begin_domain().await?;
         let (actor, page, private) = self
-            .checked_doc_editor_on(&mut tx, actor, page_id, Some(expected_revision_count), generation)
+            .checked_doc_editor_on(&mut tx, actor, page_id, Some(revision), generation)
             .await?;
         let html_backed_page = private.is_none()
-            && page.editor == "markdown"
             && self.canonical_doc_on(&mut tx, &page).await?.is_none()
             && page.markdown.is_empty()
             && !page.html.is_empty();
-        let (source_title, source_html, source_text, current_gen) = if let Some(draft) = private
-            .as_ref()
-            .filter(|draft| page.editor == "markdown" && draft.is_html_backed())
-        {
-            (
-                draft.title().to_owned(),
-                draft.html().to_owned(),
-                draft.text().to_owned(),
-                draft.generation(),
-            )
-        } else if html_backed_page {
-            (page.entity.name.clone(), page.html.clone(), page.text.clone(), 0)
-        } else {
-            return Err(DomainError::Invalid("an HTML-backed draft or page is required"));
-        };
+        let (source_title, source_html, source_text, current_gen) =
+            if let Some(draft) = private.as_ref().filter(|draft| draft.is_html_backed()) {
+                (
+                    draft.title().to_owned(),
+                    draft.html().to_owned(),
+                    draft.text().to_owned(),
+                    draft.generation(),
+                )
+            } else if html_backed_page {
+                (page.entity.name.clone(), page.html.clone(), page.text.clone(), 0)
+            } else {
+                return Err(DomainError::Invalid("an HTML-backed draft or page is required"));
+            };
+        Self::require_doc_template_change(&actor, &page, input.template)?;
+        Self::validate_doc_tags(input.tags.as_deref())?;
         let previous = page.entity.clone();
         // Do not re-run HTML purification on an untouched HTML body during a
         // title-only publish; copy the stored HTML and plain text verbatim.
         let publish_input = PageInput {
-            name: name.or(Some(source_title.as_str())),
-            expected_revision_count: Some(expected_revision_count),
+            name: input.name.or(Some(source_title.as_str())),
+            summary: input.summary,
+            template: input.template,
             ..Default::default()
         };
         if page.draft {
@@ -675,17 +677,20 @@ impl Repository {
             let actor_high_water = self
                 .actor_draft_generation_on(&mut tx, page_id, actor.id())
                 .await?;
-            self.advance_draft_generation(
-                &mut tx,
-                page_id,
-                actor.id(),
-                high_water,
-                actor_high_water,
-                high_water.max(actor_high_water),
-            )
-            .await?;
+            let draft_generation = self
+                .advance_draft_generation(
+                    &mut tx,
+                    page_id,
+                    actor.id(),
+                    high_water,
+                    actor_high_water,
+                    high_water.max(actor_high_water),
+                )
+                .await?;
             let (page, activity) = self
                 .publish_on(&mut tx, &actor, page, &publish_input, None)
+                .await?;
+            self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
                 .await?;
             self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
                 .await?;
@@ -694,33 +699,42 @@ impl Repository {
                 .await?;
             let page = self.page_on(&mut tx, page_id).await?;
             self.commit_with_activities(tx, [&activity]).await?;
-            return Ok(page);
+            return Ok(PageDocPublished {
+                page,
+                draft_generation,
+            });
         }
         let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
         let actor_high_water = self
             .actor_draft_generation_on(&mut tx, page_id, actor.id())
             .await?;
-        self.advance_draft_generation(
-            &mut tx,
-            page_id,
-            actor.id(),
-            high_water,
-            actor_high_water,
-            current_gen.max(actor_high_water),
-        )
-        .await?;
+        let draft_generation = self
+            .advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                current_gen.max(actor_high_water),
+            )
+            .await?;
         let (page, activity) = self
             .update_version(
                 &mut tx,
                 &actor,
                 page,
                 &publish_input,
-                VersionUpdate::Publish { clear_draft: true },
+                VersionUpdate::Publish {
+                    clear_draft: true,
+                    record_metadata: true,
+                },
                 VersionSource::PreservedHtml {
                     html: &source_html,
                     text: &source_text,
                 },
             )
+            .await?;
+        self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
             .await?;
         self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
             .await?;
@@ -729,7 +743,10 @@ impl Repository {
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
         self.commit_with_activities(tx, [&activity]).await?;
-        Ok(page)
+        Ok(PageDocPublished {
+            page,
+            draft_generation,
+        })
     }
 
     /// Saves a Markdown autosave only if both editor preconditions still hold.
@@ -1417,7 +1434,9 @@ impl Repository {
         input: &PageInput<'_>,
         api: Option<(Option<EntityKey>, Option<u32>)>,
     ) -> DomainResult<Page> {
-        self.update_page_checked(actor, page_id, input, api, None).await
+        self.update_page_checked(actor, page_id, input, api, None)
+            .await
+            .map(|result| result.page)
     }
 
     /// Publishes Markdown source with atomic revision and draft-generation preconditions.
@@ -1436,7 +1455,7 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
         generation: u64,
-    ) -> DomainResult<Page> {
+    ) -> DomainResult<PageDocPublished> {
         self.update_page_checked(actor, page_id, input, None, Some(generation))
             .await
     }
@@ -1448,7 +1467,7 @@ impl Repository {
         input: &PageInput<'_>,
         api: Option<(Option<EntityKey>, Option<u32>)>,
         generation: Option<u64>,
-    ) -> DomainResult<Page> {
+    ) -> DomainResult<PageDocPublished> {
         let mut movement = None;
         let mut tx = self.begin_domain().await?;
         let refreshed;
@@ -1471,6 +1490,10 @@ impl Repository {
                 .await?;
             (actor, page)
         };
+        if generation.is_some() {
+            Self::require_doc_template_change(actor, &page, input.template)?;
+            Self::validate_doc_tags(input.tags.as_deref())?;
+        }
         let previous = page.entity.clone();
         if page.draft && api.is_none() {
             if generation.is_none() {
@@ -1491,15 +1514,16 @@ impl Repository {
             let actor_high_water = self
                 .actor_draft_generation_on(&mut tx, page_id, actor.id())
                 .await?;
-            self.advance_draft_generation(
-                &mut tx,
-                page_id,
-                actor.id(),
-                high_water,
-                actor_high_water,
-                high_water.max(actor_high_water),
-            )
-            .await?;
+            let draft_generation = self
+                .advance_draft_generation(
+                    &mut tx,
+                    page_id,
+                    actor.id(),
+                    high_water,
+                    actor_high_water,
+                    high_water.max(actor_high_water),
+                )
+                .await?;
             let mut publish_input = input.clone();
             if publish_input.name.is_none()
                 && let Some(draft) = private.as_ref()
@@ -1518,7 +1542,10 @@ impl Repository {
                 .await?;
             let page = self.page_on(&mut tx, page_id).await?;
             self.commit_with_activities(tx, [&activity]).await?;
-            return Ok(page);
+            return Ok(PageDocPublished {
+                page,
+                draft_generation,
+            });
         }
         check_revision_count(input.expected_revision_count, &page)?;
         let mut editor = input.editor;
@@ -1631,6 +1658,27 @@ impl Repository {
             input.markdown = None;
             input.html = None;
         }
+        let draft_generation = if generation.is_some() {
+            let actor_high_water = self
+                .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                .await?;
+            if body_supplied && let Some(draft) = self.private_doc_on(&mut tx, actor, &page).await? {
+                let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+                self.advance_draft_generation(
+                    &mut tx,
+                    page_id,
+                    actor.id(),
+                    high_water,
+                    actor_high_water,
+                    draft.generation(),
+                )
+                .await?
+            } else {
+                actor_high_water
+            }
+        } else {
+            0
+        };
         let (page, activity) = self
             .update_version(
                 &mut tx,
@@ -1639,6 +1687,7 @@ impl Repository {
                 &input,
                 VersionUpdate::Publish {
                     clear_draft: body_supplied,
+                    record_metadata: generation.is_some(),
                 },
                 source,
             )
@@ -1666,7 +1715,24 @@ impl Repository {
         let page = self.page_on(&mut tx, page_id).await?;
         self.commit_with_activities(tx, movement.iter().chain([&activity]))
             .await?;
-        Ok(page)
+        Ok(PageDocPublished {
+            page,
+            draft_generation,
+        })
+    }
+
+    pub(crate) fn validate_doc_tags(tags: Option<&[crate::collaboration::Tag]>) -> DomainResult<()> {
+        if tags.is_some_and(|tags| tags.len() > 50) {
+            return Err(DomainError::Invalid("a page edit can save at most 50 tags"));
+        }
+        Ok(())
+    }
+
+    fn require_doc_template_change(actor: &UserContext, page: &Page, flag: Option<bool>) -> DomainResult<()> {
+        if flag.is_some_and(|flag| flag != page.template) {
+            actor.require(Permission::TemplatesManage)?;
+        }
+        Ok(())
     }
 
     async fn update_version(
@@ -1681,13 +1747,22 @@ impl Repository {
         let restore = matches!(mode, VersionUpdate::Restore);
         let clear_draft = matches!(
             mode,
-            VersionUpdate::Restore | VersionUpdate::Publish { clear_draft: true }
+            VersionUpdate::Restore
+                | VersionUpdate::Publish {
+                    clear_draft: true,
+                    ..
+                }
         );
         if page.draft && restore {
             return Err(DomainError::Invalid("page is not published"));
         }
         let id = page.entity.key.id;
-        let old = (page.entity.name.clone(), page.html.clone(), page.markdown.clone());
+        let old = (
+            page.entity.name.clone(),
+            page.html.clone(),
+            page.markdown.clone(),
+            page.template,
+        );
         let prev_canonical = match &source {
             VersionSource::RestoreDoc(_) | VersionSource::CanonicalDoc { .. } => {
                 self.canonical_doc_on(db, &page).await?
@@ -1714,6 +1789,7 @@ impl Repository {
                 Some(doc)
             }
             VersionSource::PreservedHtml { html, text } => {
+                self.apply_page_input(actor, &mut page, input)?;
                 page.html = html.into();
                 page.text = text.into();
                 page.markdown.clear();
@@ -1729,7 +1805,15 @@ impl Repository {
                 .as_ref()
                 .is_none_or(|prev| prev.as_json() != doc.as_json())
         });
+        let metadata_changed = matches!(
+            mode,
+            VersionUpdate::Publish {
+                record_metadata: true,
+                ..
+            }
+        ) && (old.3 != page.template || input.tags.is_some());
         let changed = restore
+            || metadata_changed
             || doc_changed
             || !summary.is_empty()
             || old.0 != page.entity.name
@@ -2448,7 +2532,10 @@ pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -
 
 #[derive(Clone, Copy)]
 enum VersionUpdate {
-    Publish { clear_draft: bool },
+    Publish {
+        clear_draft: bool,
+        record_metadata: bool,
+    },
     Restore,
 }
 

@@ -8,7 +8,10 @@ pub(super) mod nav_tree;
 mod page_comments;
 pub(super) mod page_menu;
 pub(super) mod page_status;
+mod upload_grants;
 pub(super) mod v2;
+
+pub(super) use upload_grants::authorize_ingress;
 
 use super::{
     Body, Bytes, Failure, IntoResponse, Method, Response, Result, StatusCode, WebApp, WebRequest, header,
@@ -42,6 +45,7 @@ pub(super) const SLICE_A: &str = "/_v2/shell";
 pub(super) const SLICE_B: &str = "/_v2/shell/other";
 pub(super) const MAX_BODY: usize = 1024 * 1024;
 const BINDING: &str = "_oxwire_bind";
+const EDITABLE_PAGES: &str = "_oxshelf_editable_pages";
 
 /// Pre-seeds Oxwire's session binding secret when a session is created or
 /// rotated so concurrent first mounts share one stable binding value.
@@ -160,7 +164,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             forward(req, Method::POST, UPLOAD, None, None, Body::from(body)).await
         }
         ["wire", "preview", filename] => {
-            req.member()?;
+            upload_grants::authorize_preview(req)?;
             forward(
                 req,
                 Method::GET,
@@ -452,6 +456,12 @@ pub(super) async fn forward(
     }
     let mut seed = serde_json::Map::new();
     seed.insert("_token".into(), json!(req.session.csrf));
+    if path == UPDATE {
+        seed.insert(
+            EDITABLE_PAGES.into(),
+            json!(std::mem::take(&mut req.wire_editable_pages)),
+        );
+    }
     if let Some(binding) = req.session.wire.get(BINDING).and_then(Value::as_str) {
         seed.insert(BINDING.into(), json!(binding));
     } else if is_mount && let Some(session_id) = req.session_id.as_deref() {
@@ -498,7 +508,18 @@ async fn mount_slice(req: &mut WebRequest<'_>, path: &str) -> Result<Response> {
 pub(super) async fn update(req: &mut WebRequest<'_>) -> Result<Response> {
     let _ = req.actor()?;
     let body = req.wire_body.take().ok_or(Failure::Internal)?;
-    forward(req, Method::POST, UPDATE, None, None, Body::from(body)).await
+    let (grants, editable_pages) = upload_grants::preflight(req, &body).await?;
+    req.wire_editable_pages = editable_pages;
+    let response = forward(req, Method::POST, UPDATE, None, None, Body::from(body)).await?;
+    if !grants || !response.status().is_success() {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, 16 * MAX_BODY)
+        .await
+        .map_err(|_| Failure::Internal)?;
+    upload_grants::persist(req, &body).await?;
+    Ok(Response::from_parts(parts, Body::from(body)))
 }
 
 pub(super) async fn asset(app: &Arc<WebApp>, method: Method, path: &str, query: &str) -> Response {

@@ -6,8 +6,10 @@ use axum::{
 };
 use oxshelf_core::{
     DomainError,
-    doc::{PageDocDraftInput, PageDocEditorState, PageDocPublishInput},
+    collaboration::{Tag, TagRepo},
+    doc::{PageDocDraftInput, PageDocEditorState, PageDocPublishInput, PageDocPublished},
     models::Entity,
+    permissions::Permission,
     revisions::PageInput,
 };
 use serde::Deserialize;
@@ -15,7 +17,9 @@ use serde_json::{Value, json};
 
 pub(super) fn allowed(segments: &[&str]) -> Option<&'static str> {
     match segments {
-        ["ajax", "pages", _, "doc"] | ["ajax", "editor", "wikilinks" | "mentions"] => Some("GET, HEAD"),
+        ["ajax", "pages", _, "doc"]
+        | ["ajax", "editor", "wikilinks" | "mentions"]
+        | ["ajax", "editor", "templates", _] => Some("GET, HEAD"),
         ["ajax", "pages", _, "doc-draft"] => Some("POST, DELETE"),
         ["ajax", "pages", _, "doc-publish"] => Some("POST"),
         _ => None,
@@ -30,6 +34,9 @@ struct Edit {
     name: Option<String>,
     doc: Option<Value>,
     markdown: Option<String>,
+    tags: Option<Vec<Tag>>,
+    template: Option<bool>,
+    summary: Option<String>,
     #[serde(default)]
     switch_to_markdown: bool,
     #[serde(default)]
@@ -64,6 +71,15 @@ fn updated(req: &WebRequest<'_>, entity: &Entity) -> String {
     wiki::v2_relative_time(entity, &jiff::ZonedDateTime::now(), &req.ctx.locale)
 }
 
+fn preserves_html_source(req: &WebRequest<'_>, page: &PageDocEditorState) -> bool {
+    page.html_source
+        || (page.raw_html.is_some()
+            && matches!(
+                wiki::editor(req, &page.editor, None).1,
+                Some("markdown-clean" | "markdown-stable")
+            ))
+}
+
 async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Result<Value> {
     let link = req
         .app
@@ -77,13 +93,39 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
     } else {
         format!("{path}/edit")
     };
-    let markdown = if page.editor == "markdown" || !page.raw_markdown.is_empty() {
+    let (_, variant) = wiki::editor(req, &page.editor, None);
+    let markdown = if let (Some(variant @ ("markdown-clean" | "markdown-stable")), Some(html)) =
+        (variant, page.raw_html.as_deref())
+    {
+        if variant == "markdown-stable" {
+            html.to_owned()
+        } else {
+            oxshelf_core::markdown::html_to_markdown(html)?
+        }
+    } else if page.editor == "markdown" || !page.raw_markdown.is_empty() {
         page.raw_markdown.clone()
     } else {
         oxshelf_core::doc::render_markdown(&page.doc)?
     };
+    let actor = req.member()?;
+    let tags = TagRepo::new(&req.app.repo)
+        .for_entity(actor, link.page.entity.key)
+        .await?;
+    let templates: Vec<_> = req
+        .app
+        .repo
+        .editor_templates(actor)
+        .await?
+        .into_iter()
+        .map(|row| json!({"id": row.key.id, "name": row.name}))
+        .collect();
     Ok(json!({
         "page_id": id,
+        "editor_variant": variant,
+        "tags": tags,
+        "template": link.page.template,
+        "can_manage_templates": actor.has(Permission::TemplatesManage),
+        "templates": templates,
         "name": page.title,
         "editor": page.editor,
         "doc": page.doc.as_json(),
@@ -100,7 +142,7 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
         "draft_has_conversion_loss": page.draft_has_conversion_loss,
         "markdown_has_scene_loss": page.markdown_has_scene_loss,
         "draft_has_block_only_scene": page.draft_has_block_only_scene,
-        "html_draft": page.html_source,
+        "html_draft": preserves_html_source(req, page),
         "page_url": req.app.location(&path),
         "edit_url": req.app.location(&edit_path),
         "updated_relative": updated(req, &link.page.entity)
@@ -149,6 +191,9 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
     let actor = req.member()?;
     let current = repo.load_page_doc_for_edit(actor, id).await?;
     let edit: Edit = body(req)?;
+    if !publish && (edit.tags.is_some() || edit.template.is_some() || edit.summary.is_some()) {
+        return Err(Failure::Invalid("Page metadata is only saved on publish"));
+    }
     let revision = edit.expected_revision_count;
     let generation = edit.expected_draft_generation;
     if edit.doc.is_some() && edit.markdown.is_some() {
@@ -190,7 +235,7 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             )
             .await;
         }
-        if !current.html_source {
+        if current.raw_html.is_none() {
             return Err(Failure::Invalid("Supply exactly one of doc or markdown"));
         }
         if publish {
@@ -208,8 +253,15 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                     }),
                 ));
             }
-            repo.publish_html_doc_draft(actor, id, edit.name.as_deref(), revision, generation)
-                .await
+            let input = PageInput {
+                name: edit.name.as_deref(),
+                expected_revision_count: Some(revision),
+                tags: edit.tags,
+                template: edit.template,
+                summary: edit.summary.as_deref(),
+                ..Default::default()
+            };
+            repo.publish_html_doc_draft(actor, id, &input, generation).await
         } else {
             let name = edit
                 .name
@@ -229,7 +281,7 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                         "draft_has_conversion_loss": saved.draft_has_conversion_loss,
                         "markdown_has_scene_loss": saved.markdown_has_scene_loss,
                         "draft_has_block_only_scene": saved.draft_has_block_only_scene,
-                        "html_draft": saved.html_source
+                        "html_draft": preserves_html_source(req, &saved)
                     }))
                     .into_response())
                 }
@@ -293,9 +345,10 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             }
             let mut input = PageDocPublishInput::new(doc, revision, generation);
             input.name = edit.name;
-            repo.publish_page_doc(actor, id, &input)
-                .await
-                .map(|result| result.page)
+            input.tags = edit.tags;
+            input.template = edit.template;
+            input.summary = edit.summary;
+            repo.publish_page_doc(actor, id, &input).await
         } else {
             let revision = i32::try_from(revision).map_err(|_| Failure::Invalid("Invalid revision count"))?;
             let mut input = PageDocDraftInput::new(doc, revision, generation);
@@ -311,7 +364,7 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                         "draft_has_conversion_loss": state.draft_has_conversion_loss,
                         "markdown_has_scene_loss": state.markdown_has_scene_loss,
                         "draft_has_block_only_scene": state.draft_has_block_only_scene,
-                        "html_draft": state.html_source
+                        "html_draft": preserves_html_source(req, &state)
                     }))
                     .into_response())
                 }
@@ -325,7 +378,9 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             editor: edit.switch_to_markdown.then_some("markdown"),
             html: Some(""),
             expected_revision_count: Some(revision),
-            ..Default::default()
+            tags: edit.tags,
+            template: edit.template,
+            summary: edit.summary.as_deref(),
         };
         if publish {
             if let Some(stale) = &current.stale_draft {
@@ -399,7 +454,7 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                         "draft_has_conversion_loss": saved.draft_has_conversion_loss,
                         "markdown_has_scene_loss": saved.markdown_has_scene_loss,
                         "draft_has_block_only_scene": saved.draft_has_block_only_scene,
-                        "html_draft": saved.html_source
+                        "html_draft": preserves_html_source(req, &saved)
                     }))
                     .into_response())
                 }
@@ -407,7 +462,10 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             };
         }
     };
-    let page = match published {
+    let PageDocPublished {
+        page,
+        draft_generation,
+    } = match published {
         Ok(page) => page,
         Err(error) => return conflict(req, id, error).await,
     };
@@ -417,10 +475,9 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
     let (author_name, author_initials, author_hue, author_avatar) =
         wiki::v2_author_info(req, &page.entity).await?;
     let backlinks = wiki::v2_backlinks(req, page.entity.key).await?;
-    let saved = repo.load_page_doc_for_edit(actor, id).await?;
     Ok(Json(json!({
         "html": html, "name": page.entity.name, "headings": headings, "backlinks": backlinks,
-        "revision_count": page.revision_count, "draft_generation": saved.draft_generation,
+        "revision_count": page.revision_count, "draft_generation": draft_generation,
         "updated_relative": updated(req, &page.entity), "page_url": req.app.location(&url), "draft": false,
         "author_name": author_name, "author_initials": author_initials,
         "author_hue": author_hue, "author_avatar": author_avatar
@@ -467,6 +524,13 @@ pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<
                 }
                 _ => edit(req, id, *action == "doc-publish").await,
             }
+        }
+        ["ajax", "editor", "templates", id] => {
+            let doc = repo.editor_template_doc(actor, wiki::number(id)?).await?;
+            Ok(
+                Json(json!({"doc": doc.as_json(), "markdown": oxshelf_core::doc::render_markdown(&doc)?}))
+                    .into_response(),
+            )
         }
         ["ajax", "editor", kind] => {
             let query = req.query.text("q").trim();

@@ -16,6 +16,7 @@ async fn guard(cx: &mut GuardCx) -> oxwire::Result<()> {
     cx.request()
         .extension::<WireHost>()
         .and_then(|host| host.actor.as_ref())
+        .filter(|actor| !actor.is_guest())
         .map(|_| ())
         .ok_or_else(|| laravel::abort(403))
 }
@@ -35,6 +36,10 @@ struct MediaManager {
     editing_image: Option<u32>,
     #[locked]
     editing_attachment: Option<u32>,
+    #[locked]
+    editing_external: bool,
+    #[locked]
+    attachment_offset: u64,
     #[upload]
     image_upload: Option<TemporaryUpload>,
     #[upload]
@@ -75,12 +80,9 @@ impl MediaManager {
     async fn attachment(&self, host: &WireHost, id: u32) -> oxwire::Result<Attachment> {
         let actor = self.editable(host).await?;
         attachments(host)
-            .list(actor, self.page_id)
+            .get_for_page(actor, self.page_id, id)
             .await
-            .map_err(domain_error)?
-            .into_iter()
-            .find(|row| row.id == id)
-            .ok_or_else(|| laravel::abort(404))
+            .map_err(domain_error)
     }
 
     async fn image(&self, host: &WireHost, id: u32) -> oxwire::Result<ImageRecord> {
@@ -94,8 +96,26 @@ impl MediaManager {
 
     fn clear_attachment_form(&mut self) {
         self.editing_attachment = None;
+        self.editing_external = false;
         self.attachment_name.clear();
         self.attachment_url.clear();
+    }
+}
+
+impl oxwire::Hooks for MediaManager {
+    fn hydrate(&mut self, cx: &mut Cx) -> oxwire::Result<()> {
+        // Hooks are synchronous. The host checks these exact page IDs against
+        // the database before forwarding the envelope. OxWire has now
+        // authenticated the snapshot and restored its locked page_id.
+        if cx
+            .session()
+            .and_then(|session| session.get::<Vec<u64>>(super::EDITABLE_PAGES))
+            .is_some_and(|pages| pages.contains(&self.page_id))
+        {
+            Ok(())
+        } else {
+            Err(laravel::abort(403))
+        }
     }
 }
 
@@ -108,6 +128,7 @@ impl MediaManager {
             .as_ref()
             .and_then(|shell| shell.page_id)
             .ok_or_else(|| laravel::abort(404))?;
+        self.editable(&host).await?;
         self.filter = "all".into();
         self.gallery_page = 1;
         Ok(())
@@ -119,6 +140,15 @@ impl MediaManager {
         self.attachment_tab = attachment;
         self.gallery_loaded |= !attachment;
         Ok(())
+    }
+
+    pub fn page_attachments(&mut self, next: bool) {
+        self.attachment_offset = if next {
+            self.attachment_offset.saturating_add(25).min(i64::MAX as u64)
+        } else {
+            self.attachment_offset.saturating_sub(25)
+        };
+        self.clear_attachment_form();
     }
 
     pub fn filter_gallery(&mut self) {
@@ -242,11 +272,11 @@ impl MediaManager {
 
     pub async fn edit_attachment(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
-        self.attachment(&host, id).await?;
-        let row = attachments(&host)
-            .editable(actor(&host)?, id)
-            .await
-            .map_err(domain_error)?;
+        let row = self.attachment(&host, id).await?;
+        if !attachments(&host).can_update(actor(&host)?, &row) {
+            return Err(laravel::abort(403));
+        }
+        self.editing_external = row.external;
         self.attachment_url = row.external_url().unwrap_or_default();
         self.attachment_name = row.name;
         self.editing_attachment = Some(id);
@@ -260,8 +290,9 @@ impl MediaManager {
         if let Some(id) = self.editing_attachment {
             let row = self.attachment(&host, id).await?;
             service
-                .update(
+                .update_for_page(
                     actor,
+                    self.page_id,
                     id,
                     &self.attachment_name,
                     row.external.then_some(self.attachment_url.as_str()),
@@ -284,9 +315,9 @@ impl MediaManager {
 
     pub async fn delete_attachment(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
-        let row = self.attachment(&host, id).await?;
+        let actor = self.editable(&host).await?;
         attachments(&host)
-            .delete(actor(&host)?, row.id)
+            .delete_for_page(actor, self.page_id, id)
             .await
             .map_err(domain_error)?;
         self.clear_attachment_form();
@@ -295,14 +326,13 @@ impl MediaManager {
 
     async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
         let host: WireHost = cx.extract().await?;
-        let actor = actor(&host)?;
+        let actor = self.editable(&host).await?;
         let service = attachments(&host);
-        let rows = service.list(actor, self.page_id).await.map_err(domain_error)?;
-        let can_edit = !actor.is_guest()
-            && service
-                .can_edit_page(actor, self.page_id)
-                .await
-                .map_err(domain_error)?;
+        let (rows, more_attachments) = service
+            .list_page(actor, self.page_id, 25, self.attachment_offset)
+            .await
+            .map_err(domain_error)?;
+        let can_edit = true;
         let attachments: Vec<_> = rows
             .iter()
             .filter_map(|row| {
@@ -367,12 +397,10 @@ impl MediaManager {
             "image_ready":self.image_upload.is_some(), "attachment_ready":self.attachment_upload.is_some(),
             "preview_url":preview.unwrap_or_default(),
             "on_attachments":self.attachment_tab, "has_more":more, "has_previous":self.gallery_page > 1,
-            "renaming":self.editing_image.is_some(), "editing_link":rows_external(&attachments, self.editing_attachment),
-            "editing_file":self.editing_attachment.is_some() && !rows_external(&attachments, self.editing_attachment),
+            "more_attachments":more_attachments, "previous_attachments":self.attachment_offset > 0,
+            "renaming":self.editing_image.is_some(),
+            "editing_link":self.editing_attachment.is_some() && self.editing_external,
+            "editing_file":self.editing_attachment.is_some() && !self.editing_external,
         }))
     }
-}
-
-fn rows_external(rows: &[Value], id: Option<u32>) -> bool {
-    id.is_some_and(|id| rows.iter().any(|row| row["id"] == id && row["external"] == true))
 }

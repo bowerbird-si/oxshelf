@@ -81,6 +81,23 @@ impl Repository {
         Ok(q.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Lists the first 25 published templates visible through the page's full hierarchy.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let options = repo.editor_templates(actor).await?;
+    /// assert!(options.len() <= 25);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn editor_templates(&self, actor: &UserContext) -> DomainResult<Vec<Entity>> {
+        let mut query = QueryBuilder::new("SELECT e.*");
+        self.graph_visible_from(&mut query, actor);
+        PermissionApplicator::new(self, actor).restrict_page_chapter_sql(&mut query);
+        query.push(" AND e.type='page' AND p.template=TRUE ORDER BY e.name,e.id LIMIT 25");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
     /// Projects stored container defaults whose published pages are visible.
     ///
     /// ```no_run

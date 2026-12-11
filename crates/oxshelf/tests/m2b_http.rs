@@ -420,8 +420,11 @@ async fn mounted_comments_return_the_expected_fragments_and_no_script() -> Resul
         let full = browser
             .get(ADMIN, "/books/discussions/page/discussions", StatusCode::OK)
             .await?;
-        assert!(full.contains("Edited root"));
-        assert_deep_replies(&full)?;
+        // The legacy archive action still returns the complete nested
+        // fragment. V2 loads archived roots and replies only on demand.
+        assert!(full.contains("Archived threads"));
+        assert!(!full.contains("Edited root"));
+        assert!(!full.contains("Reply depth 25"));
         let restored = browser
             .json(
                 ADMIN,

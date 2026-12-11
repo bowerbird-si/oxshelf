@@ -1567,11 +1567,21 @@ fn editor_shell(book: &Entity, chapter: Option<u64>) -> super::wire::v2::V2Shell
     }
 }
 
-fn editor<'a>(req: &'a WebRequest<'_>, stored: &str, fallback: Option<&'a str>) -> (Editor, Option<&'a str>) {
+pub(super) fn editor<'a>(
+    req: &'a WebRequest<'_>,
+    stored: &str,
+    fallback: Option<&'a str>,
+) -> (Editor, Option<&'a str>) {
     let requested = req
         .query
         .get("editor")
         .or(fallback)
+        .filter(|value| {
+            matches!(
+                *value,
+                "markdown" | "markdown-clean" | "markdown-stable" | "wysiwyg" | "wysiwyg2024"
+            )
+        })
         .filter(|_| req.actor().is_ok_and(|actor| actor.has(Permission::EditorChange)));
     let setting = req
         .ctx
@@ -1742,6 +1752,7 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page, book: &Entity) -> Re
     shell.active_page_id = (!page.draft).then_some(id);
     shell.screen = super::wire::v2::V2Screen::Editor(json!({
         "id": id, "name": state.title, "draft": page.draft, "mode": initial_mode,
+        "editor_variant": requested.as_deref().unwrap_or_default(),
         "cancel_url": req.app.location(&cancel),
     }));
     req.session.page_editor = requested.map(|value| (id, value));
@@ -1932,9 +1943,11 @@ async fn published(
             let book_view = entity_view(book, "", false);
             let mut data = rendered_page_data(req, &page).await?;
             let layout = super::m4c_themes::resolved_layout(req, "pages-show");
-            if layout.iter().any(|(position, ids)| {
-                *position != "unused" && ids.iter().any(|id| id == "builtin_pages-show-attachments")
-            }) {
+            if !req.app.uses_v2_shell()
+                && layout.iter().any(|(position, ids)| {
+                    *position != "unused" && ids.iter().any(|id| id == "builtin_pages-show-attachments")
+                })
+            {
                 let service = AttachmentService::new(repo, &req.app.media_storage);
                 let attachments = service.list(req.actor()?, row.key.id).await?;
                 data["attachments"] = json!(attachments.iter().map(|attachment| {
@@ -1942,13 +1955,13 @@ async fn published(
                     json!({"id":attachment.id,"name":attachment.name,"external":attachment.external,"url":url})
                 }).collect::<Vec<_>>());
             }
-            let comment_tree = super::m2::collaboration::page_comments(req, row.key.id).await?;
             if req.method == Method::GET {
                 SearchRunner::new(repo, req.actor()?).record_view(row.key).await?;
             }
             if req.app.uses_v2_shell() {
-                return render_v2_page(req, &location, &page, book, false, data, comment_tree).await;
+                return render_v2_page(req, &location, &page, book, false, data).await;
             }
+            let comment_tree = super::m2::collaboration::page_comments(req, row.key.id).await?;
             let mut view = json!({"page":data, "book":book_view, "page_title":row.name,
                 "comment_tree":comment_tree,
                 "watch_options":data["watch_options"],
@@ -2559,8 +2572,7 @@ async fn home_v2(req: &mut WebRequest<'_>) -> Result<Response> {
                 .ok_or_else(missing)?
                 .entity;
             let data = rendered_page_data(req, &page).await?;
-            let comment_tree = super::m2::collaboration::page_comments(req, page.entity.key.id).await?;
-            render_v2_page(req, "/", &page, &book, true, data, comment_tree).await
+            render_v2_page(req, "/", &page, &book, true, data).await
         }
         _ => {
             let actor = req.actor()?;
@@ -2962,7 +2974,6 @@ async fn render_v2_page(
     book: &Entity,
     is_home: bool,
     data: Value,
-    comment_tree: Value,
 ) -> Result<Response> {
     let repo = &req.app.repo;
     let actor = req.actor()?;
@@ -3063,18 +3074,47 @@ async fn render_v2_page(
     }
     let (html, headings, toc_id_prefix) = v2_prose_with_drawer_prefix(req, page, &data).await?;
 
-    let comments_enabled = comment_tree["enabled"].as_bool().unwrap_or(false);
-    // Keep discussions and attachments off a directly shared page under a hidden chapter.
-    let can_read_media = match AttachmentService::new(repo, &req.app.media_storage)
-        .for_page_manager()
-        .can_edit_page(actor, page.entity.key.id)
-        .await
-    {
-        Ok(_) => true,
-        Err(oxshelf_core::DomainError::NotFound) => false,
-        Err(error) => return Err(error.into()),
+    let attachment_service = AttachmentService::new(repo, &req.app.media_storage).for_page_manager();
+    let page_id = page.entity.key.id;
+    let can_manage_media = if actor.is_guest() {
+        false
+    } else {
+        match attachment_service.can_edit_page(actor, page_id).await {
+            Ok(can_edit) => can_edit,
+            Err(oxshelf_core::DomainError::NotFound) => false,
+            Err(error) => return Err(error.into()),
+        }
     };
-
+    let (attachments, can_read_media) = if can_manage_media {
+        (Vec::new(), true)
+    } else {
+        match attachment_service.list_page(actor, page_id, 25, 0).await {
+            Ok((rows, _)) => (rows, true),
+            Err(oxshelf_core::DomainError::NotFound) => (Vec::new(), false),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let attachments: Vec<_> = attachments
+        .iter()
+        .filter_map(|row| {
+            let url = if row.external {
+                row.external_url()?
+            } else {
+                req.app.location(&format!("/attachments/{}", row.id))
+            };
+            Some(json!({"name":row.name, "url":url}))
+        })
+        .collect();
+    let disabled = SettingsRepo::new(repo).get("app-disable-comments").await?;
+    let comments_enabled = can_read_media
+        && match disabled {
+            Value::Bool(value) => !value,
+            Value::String(value) => matches!(value.as_str(), "" | "0"),
+            Value::Number(value) => value.as_f64() == Some(0.0),
+            Value::Array(value) => value.is_empty(),
+            Value::Object(value) => value.is_empty(),
+            Value::Null => true,
+        };
     let page_base_path = url(&page.entity, &book.slug, false);
     let reference_count = backlinks.len();
     let references_url = req.app.location(&format!("{page_base_path}/references"));
@@ -3116,8 +3156,8 @@ async fn render_v2_page(
             "backlinks": backlinks,
             "reference_count": reference_count,
             "references_url": references_url,
-            "can_read_media": can_read_media,
-            "can_manage_media": can_read_media && can_edit && !actor.is_guest(),
+            "attachments": attachments,
+            "can_manage_media": can_manage_media,
             "comments_enabled": comments_enabled,
         })),
     };

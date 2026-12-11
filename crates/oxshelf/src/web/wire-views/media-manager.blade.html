@@ -9,6 +9,9 @@
                     </li>
                 @endforeach
             </ul>
+            @if(more_attachments)
+                <button class="btn" type="button" data-ox-media-open="attachments">See all attachments</button>
+            @endif
         </section>
     @endif
     @if(can_edit)
@@ -64,6 +67,14 @@
                             </li>
                         @endforeach
                     </ul>
+                    <div class="ox-action-row">
+                        @if(previous_attachments)
+                            <button class="btn" type="button" data-variant="outline" wire:click="page_attachments(false)">Previous attachments</button>
+                        @endif
+                        @if(more_attachments)
+                            <button class="btn" type="button" data-variant="outline" wire:click="page_attachments(true)">Next attachments</button>
+                        @endif
+                    </div>
                 </section>
             @else
                 <section wire:key="image-tab" class="ox-action-form" aria-label="Manage images">

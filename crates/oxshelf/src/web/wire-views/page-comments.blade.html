@@ -1,6 +1,24 @@
 <section id="comments" class="ox-comments" aria-labelledby="discussion-heading">
     <h2 id="discussion-heading">Discussion</h2>
+    <div class="ox-action-row">
+        @if(reply_view)
+            <button type="button" class="btn" data-variant="outline" wire:click="back_to_comments">Back</button>
+            <span>Replies to comment #{{ parent_local_id }}</span>
+        @elseif(archived)
+            <button type="button" class="btn" data-variant="outline" wire:click="show_archived(false)">Active threads</button>
+        @else
+            <button type="button" class="btn" data-variant="outline" wire:click="show_archived(true)">Archived threads</button>
+        @endif
+    </div>
     {!! thread_markup !!}
+    <div class="ox-action-row">
+        @if(previous)
+            <button type="button" class="btn" data-variant="outline" wire:click="page_comments(false)">Previous</button>
+        @endif
+        @if(more)
+            <button type="button" class="btn" data-variant="outline" wire:click="page_comments(true)">@if(reply_view) More replies @else More comments @endif</button>
+        @endif
+    </div>
     @if(can_create || editing_comment)
         <form class="ox-action-form" wire:submit="save">
             <label for="ox-comment-body">

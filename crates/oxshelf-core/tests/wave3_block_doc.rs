@@ -2982,8 +2982,231 @@ async fn transfer(f: &Fixture, source: &Namespace, kind: DbKind, legacy: bool) -
     cleaned
 }
 
+async fn media_and_discussion_reauthorization(f: &Fixture) -> Result {
+    use oxshelf_core::{
+        attachments::{AttachmentDownload, AttachmentService, AttachmentUpload},
+        collaboration::{CommentChange, CommentRepo},
+        config::OxShelfConfig,
+        media::{ImageService, MediaStorage, PageImageKind},
+    };
+    use std::io::{Seek, Write};
+
+    fn upload() -> Result<AttachmentUpload> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"private attachment")?;
+        file.rewind()?;
+        Ok(AttachmentUpload {
+            name: "fixture.txt".into(),
+            file: tokio::fs::File::from_std(file),
+            len: 18,
+        })
+    }
+
+    fn files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut output = Vec::new();
+        for entry in std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                output.extend(files(&path));
+            } else {
+                output.push(path);
+            }
+        }
+        output.sort();
+        output
+    }
+
+    let book = f.book().await?;
+    let first = f.page(book).await?;
+    let second = f.page(book).await?;
+    let full = [
+        Permission::BookViewAll,
+        Permission::PageViewAll,
+        Permission::PageCreateAll,
+        Permission::PageUpdateAll,
+        Permission::PageDeleteAll,
+        Permission::CommentCreateAll,
+        Permission::CommentUpdateAll,
+        Permission::CommentDeleteAll,
+        Permission::AttachmentCreateAll,
+        Permission::AttachmentUpdateAll,
+        Permission::AttachmentDeleteAll,
+        Permission::ImageCreateAll,
+        Permission::ImageUpdateAll,
+        Permission::ImageDeleteAll,
+    ];
+    let role_input = RoleInput {
+        name: "Revision editor",
+        permissions: &full,
+        ..Default::default()
+    };
+    let role = f.repo.create_role(&f.admin, &role_input).await?;
+    let user = f
+        .repo
+        .create_user(
+            &f.admin,
+            &UserInput {
+                name: "Fixture Editor",
+                email: "editor@example.test",
+                password: Some("fixture-only password"),
+                role_ids: &[role.id],
+            },
+        )
+        .await?;
+    let stale = f.repo.user_context(user.id).await?;
+    let dir = tempfile::tempdir()?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("STORAGE_TYPE", "local_secure")])?;
+    let disks = MediaStorage::new(&config, dir.path())?;
+    let attachments = AttachmentService::new(&f.repo, &disks).for_page_manager();
+    let comments = CommentRepo::new(&f.repo);
+    let images = ImageService::new(&f.repo, &disks).for_page_manager();
+
+    let comment = comments
+        .create(&stale, first, "<p>Original comment</p>", None, "")
+        .await?;
+    let attached = attachments.upload(&stale, first, upload()?).await?;
+    let draft = f.repo.create_draft_page(&stale, book, None).await?;
+    let png = laravel_rust_image::Image::create(32, 32)?.to_png()?.into_bytes();
+    let image = images
+        .create(&stale, PageImageKind::Gallery, first, "original.png", png)
+        .await?;
+    let before_files = files(dir.path());
+    assert!(!before_files.is_empty());
+
+    // Establish a real move after selection, then deny PageUpdate on the destination
+    // while leaving both its visibility and the attachment delete grant intact.
+    assert_eq!(
+        attachments.get_for_page(&stale, first, attached.id).await?.id,
+        attached.id
+    );
+    attachments
+        .api_update(&f.admin, attached.id, Some(second), None, None, None)
+        .await?;
+    PermissionsUpdater::new(&f.repo)
+        .update_entity_permissions(
+            &f.admin,
+            EntityKey::new(second, EntityType::Page),
+            &[EntityPermissionRule {
+                role_id: role.id,
+                view: true,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+    assert!(matches!(
+        attachments.delete_for_page(&stale, first, attached.id).await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        attachments
+            .update_for_page(&stale, first, attached.id, "moved", None)
+            .await,
+        Err(DomainError::NotFound)
+    ));
+    assert!(matches!(
+        attachments.delete_for_page(&stale, second, attached.id).await,
+        Err(DomainError::Forbidden)
+    ));
+    let AttachmentDownload::File { mut object, .. } = attachments.download(&stale, attached.id).await? else {
+        return Err("moved file missing".into());
+    };
+    let bytes = object.prefix(18).await?;
+    assert_eq!(bytes, b"private attachment");
+    attachments
+        .api_update(&f.admin, attached.id, Some(first), None, None, None)
+        .await?;
+
+    let read = [
+        Permission::BookViewAll,
+        Permission::PageViewAll,
+        Permission::PageCreateAll,
+        Permission::PageUpdateAll,
+    ];
+    f.repo
+        .update_role(
+            &f.admin,
+            role.id,
+            &RoleInput {
+                permissions: &read,
+                ..role_input
+            },
+        )
+        .await?;
+    for result in [
+        comments
+            .create(&stale, first, "<p>Rejected</p>", None, "")
+            .await
+            .map(|_| ()),
+        comments
+            .change(&stale, comment.id, CommentChange::Edit("Rejected"))
+            .await
+            .map(|_| ()),
+        comments
+            .change_for_page(&stale, first, comment.id, CommentChange::Archive(true))
+            .await,
+        comments
+            .change(&stale, comment.id, CommentChange::Delete)
+            .await
+            .map(|_| ()),
+        attachments.upload(&stale, first, upload()?).await.map(|_| ()),
+        attachments
+            .link(&stale, first, "Rejected", "https://example.test/")
+            .await
+            .map(|_| ()),
+        attachments
+            .api_create(&stale, first, "Rejected", None, Some(upload()?))
+            .await
+            .map(|_| ()),
+        attachments
+            .update_for_page(&stale, first, attached.id, "Rejected", None)
+            .await
+            .map(|_| ()),
+        attachments
+            .replace(&stale, attached.id, upload()?)
+            .await
+            .map(|_| ()),
+        attachments
+            .api_update(&stale, attached.id, None, Some("Rejected"), None, Some(upload()?))
+            .await
+            .map(|_| ()),
+        attachments.sort(&stale, first, &[attached.id]).await,
+        attachments.delete(&stale, attached.id).await,
+        attachments.api_delete(&stale, attached.id).await,
+        TrashCan::new(&f.repo)
+            .discard_unpublished(&stale, draft.entity.key.id, 0)
+            .await
+            .map(|_| ()),
+        images.rename(&stale, image.id, "Rejected").await.map(|_| ()),
+        images.delete(&stale, image.id).await,
+    ] {
+        assert!(matches!(&result, Err(DomainError::Forbidden)), "{result:?}");
+    }
+    assert_eq!(files(dir.path()), before_files);
+    assert_eq!(f.count("attachments").await?, 1);
+    assert_eq!(f.count("comments").await?, 1);
+    assert_eq!(f.count("images").await?, 1);
+    assert_eq!(f.count("deletions").await?, 0);
+    let unchanged = comments.get_for_page(&stale, first, comment.id).await?;
+    assert_eq!(unchanged.safe_html, comment.safe_html);
+    assert!(!unchanged.archived);
+    assert_eq!(
+        attachments.get_for_page(&stale, first, attached.id).await?.name,
+        "fixture.txt"
+    );
+    assert_eq!(images.details(&stale, image.id).await?.name, image.name);
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Case {
+    RevokedMutations,
     Workflow,
     Visibility,
     DraftConflicts,
@@ -2999,6 +3222,7 @@ async fn run(kind: DbKind, case: Case) -> Result {
     let result = AssertUnwindSafe(async {
         let fixture = Fixture::new(pool.clone()).await?;
         match case {
+            Case::RevokedMutations => media_and_discussion_reauthorization(&fixture).await,
             Case::Workflow => workflow(&fixture).await,
             Case::Visibility => editor_visibility(&fixture).await,
             Case::DraftConflicts => stale_and_replaced_drafts(&fixture).await,
@@ -3020,6 +3244,12 @@ macro_rules! matrix {
     ($(#[$attr:meta])* $module:ident, $kind:ident => $target:ident) => {
         mod $module {
             use super::*;
+
+            $(#[$attr])*
+            #[tokio::test]
+            async fn reload_mutation_permissions_and_scope_moved_attachments() -> Result {
+                run(DbKind::$kind,Case::RevokedMutations).await
+            }
 
             $(#[$attr])*
             #[tokio::test]

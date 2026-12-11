@@ -150,13 +150,17 @@ impl Wiki {
             permissions.extend([Permission::PageUpdateAll, Permission::AccessApi]);
         }
         let label = if edit { "Editor" } else { "Reader" };
+        self.account_with(label, &permissions).await
+    }
+
+    async fn account_with(&self, label: &str, permissions: &[Permission]) -> Result<(u32, u32)> {
         let role = self
             .repo
             .create_role(
                 &self.admin,
                 &RoleInput {
                     name: label,
-                    permissions: &permissions,
+                    permissions,
                     ..Default::default()
                 },
             )
@@ -167,7 +171,7 @@ impl Wiki {
                 &self.admin,
                 &UserInput {
                     name: "Jane Van Placeholder",
-                    email: &format!("{label}@example.test"),
+                    email: &format!("{}@example.test", label.replace(' ', "-")),
                     password: Some("fixture-only password"),
                     role_ids: &[role.id],
                 },
@@ -2987,6 +2991,9 @@ async fn chromium(strict: bool) -> Result {
     let (reader, _) = wiki.account(false).await?;
     const READER: &str = "ffffffffffffffffffffffffffffffffffffffff";
     wiki.sign_in(reader, READER).await?;
+    let (editor, _) = wiki.account(true).await?;
+    const EDITOR: &str = "7777777777777777777777777777777777777777";
+    wiki.sign_in(editor, EDITOR).await?;
     let entities_tbl = TablePrefix::new("wave3_")?.quoted_table(DbKind::Sqlite, "entities");
     wiki.pool
         .acquire()
@@ -2999,8 +3006,30 @@ async fn chromium(strict: bool) -> Result {
             .bind(setext.entity.key.id as i64),
         )
         .await?;
+    let sibling = wiki
+        .page(
+            "Breadcrumb sibling",
+            "wysiwyg",
+            "<p>Sibling destination</p>",
+            None,
+        )
+        .await?;
+    let template = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &PageInput {
+                name: Some("Browser template"),
+                html: Some("<p>Inserted from template</p>"),
+                template: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
     let fixtures = json!({
-        "base":wiki.base, "cookie":wiki.cookie, "session":SESSION, "reader":READER,
+        "base":wiki.base, "cookie":wiki.cookie, "session":SESSION, "reader":READER, "editor":EDITOR,
         "normal":wiki.path(&normal), "id":normal.entity.key.id,
         "tiny":wiki.path(&tiny), "lexical":wiki.path(&lexical), "markdown":wiki.path(&markdown),
         "setext":wiki.path(&setext), "setext_id":setext.entity.key.id,
@@ -3008,6 +3037,7 @@ async fn chromium(strict: bool) -> Result {
         "long_page":wiki.path(&long_page), "long_page_id":long_page.entity.key.id, "long_page_bytes":expected_long_len,
         "empty_page":wiki.path(&empty_page), "empty_page_id":empty_page.entity.key.id,
         "managed":wiki.path(&managed), "managed_id":managed.entity.key.id,
+        "sibling":wiki.path(&sibling), "template_id":template.entity.key.id,
         "create":format!("/books/{}/create-page", wiki.book.slug),
         "book":format!("/books/{}", wiki.book.slug),
         "authorization":wiki.token().await?,
@@ -3119,6 +3149,619 @@ async fn palette_refresh_uses_purified_heading_ids() -> Result {
     assert!(
         !palette_html.contains("ox-heading-2"),
         "refreshed palette must not reserve stripped script IDs"
+    );
+    Ok(())
+}
+
+fn component_snapshot(html: &str, selector: &str) -> Result<String> {
+    dom_query::Document::fragment(html)
+        .select(selector)
+        .attr("wire:snapshot")
+        .map(|value| value.to_string())
+        .ok_or_else(|| format!("No snapshot for {selector}").into())
+}
+
+async fn wire_call(
+    wiki: &Wiki,
+    session: &str,
+    snapshot: &str,
+    method: &str,
+    params: Value,
+    updates: Value,
+) -> Result<reqwest::Response> {
+    Ok(wiki.client.post(format!("{}/wire/update", wiki.base))
+        .header("cookie", format!("{}={session}", wiki.cookie))
+        .header("x-csrf-token", CSRF)
+        .header("x-livewire", "1")
+        .json(&json!({
+            "_token":CSRF, "components":[{"snapshot":snapshot, "updates":updates, "calls":[{"method":method, "params":params}]}]
+        })).send().await?)
+}
+
+async fn status(response: reqwest::Response, expected: StatusCode) -> Result<String> {
+    let code = response.status();
+    let text = response.text().await?;
+    assert_eq!(code, expected, "{text}");
+    Ok(text)
+}
+
+async fn wire_result(
+    wiki: &Wiki,
+    snapshot: &mut String,
+    method: &str,
+    params: Value,
+    updates: Value,
+) -> Result<String> {
+    let value: Value = serde_json::from_str(
+        &status(
+            wire_call(wiki, SESSION, snapshot, method, params, updates).await?,
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    let component = &value["components"][0];
+    *snapshot = component["snapshot"]
+        .as_str()
+        .ok_or("missing updated snapshot")?
+        .into();
+    Ok(component["effects"]["html"].as_str().unwrap_or_default().into())
+}
+
+#[tokio::test]
+async fn wire_upload_grants_bind_page_member_and_field_at_ingress() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let (reader, _) = wiki.account(false).await?;
+    let base = [
+        Permission::BookViewAll,
+        Permission::PageViewAll,
+        Permission::PageUpdateAll,
+    ];
+    let image = [base.as_slice(), &[Permission::ImageCreateAll]].concat();
+    let both = [image.as_slice(), &[Permission::AttachmentCreateAll]].concat();
+    let (uploader, role) = wiki.account_with("Uploader", &image).await?;
+    const READ: &str = "1111111111111111111111111111111111111111";
+    const WRITE: &str = "2222222222222222222222222222222222222222";
+    wiki.sign_in(reader, READ).await?;
+    wiki.sign_in(uploader, WRITE).await?;
+    let page = wiki.page("Uploads", "wysiwyg", "<p>Body</p>", None).await?;
+    let path = wiki.path(&page);
+    let read = wiki
+        .request(Method::GET, &path, None, Some(READ), false)
+        .await?
+        .text()
+        .await?;
+    assert!(!read.contains("data-ox-media-manager"));
+    let mounted = wiki
+        .request(Method::GET, &path, None, Some(WRITE), false)
+        .await?
+        .text()
+        .await?;
+    let snapshot = component_snapshot(&mounted, "[data-ox-media-manager]")?;
+    let start = |session, field| {
+        wire_call(
+            &wiki,
+            session,
+            &snapshot,
+            "_startUpload",
+            json!([field,[{"name":"fixture.png","size":3,"type":"image/png"}],false]),
+            json!({}),
+        )
+    };
+    status(start(READ, "image_upload").await?, StatusCode::FORBIDDEN).await?;
+    status(start(WRITE, "attachment_upload").await?, StatusCode::FORBIDDEN).await?;
+    let forged = snapshot.replace("\"page_id\":", "\"not_a_page_id\":");
+    assert_ne!(snapshot, forged);
+    status(
+        wire_call(
+            &wiki,
+            WRITE,
+            &forged,
+            "_startUpload",
+            json!([
+                "image_upload", [{"name":"fixture.png","size":3,"type":"image/png"}], false
+            ]),
+            json!({}),
+        )
+        .await?,
+        StatusCode::from_u16(419)?,
+    )
+    .await?;
+    let ticket = |body: String| -> Result<url::Url> {
+        let reply: Value = serde_json::from_str(&body)?;
+        let dispatch = &reply["components"][0]["effects"]["dispatches"][0];
+        assert_eq!(dispatch["name"], "upload:generatedSignedUrl");
+        Ok(url::Url::parse(
+            dispatch["params"]["url"].as_str().ok_or("missing signed URL")?,
+        )?)
+    };
+    let upload = |session: &str, url: url::Url| {
+        wiki.client.post(url)
+            .header("cookie", format!("{}={session}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .header("content-type", "multipart/form-data; boundary=fixture")
+            .body("--fixture\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"fixture.png\"\r\nContent-Type: image/png\r\n\r\nabc\r\n--fixture--\r\n")
+            .send()
+    };
+    let image_ticket = ticket(status(start(WRITE, "image_upload").await?, StatusCode::OK).await?)?;
+    status(upload(READ, image_ticket.clone()).await?, StatusCode::FORBIDDEN).await?;
+    let mut wrong_field = image_ticket.clone();
+    let params: Vec<_> = wrong_field
+        .query_pairs()
+        .map(|(key, value)| {
+            let value = if key == "field" {
+                "attachment_upload".into()
+            } else {
+                value.into_owned()
+            };
+            (key.into_owned(), value)
+        })
+        .collect();
+    wrong_field.query_pairs_mut().clear().extend_pairs(params);
+    status(upload(WRITE, wrong_field.clone()).await?, StatusCode::FORBIDDEN).await?;
+    status(upload(WRITE, image_ticket.clone()).await?, StatusCode::OK).await?;
+    let directory = wiki._tmp.path().join("storage/framework/oxwire-tmp");
+    let file_count = || -> usize {
+        fn files(path: &Path) -> usize {
+            std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .filter_map(std::result::Result::ok)
+                .filter(|e| e.file_name() != ".grants")
+                .map(|e| if e.path().is_dir() { files(&e.path()) } else { 1 })
+                .sum()
+        }
+        files(&directory)
+    };
+    let stored = file_count();
+    assert!(stored > 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for grant in std::fs::read_dir(directory.join(".grants"))? {
+            assert_eq!(grant?.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+    }
+    let change = async |permissions: &[Permission]| {
+        wiki.repo
+            .update_role(
+                &wiki.admin,
+                role,
+                &RoleInput {
+                    name: "Uploader",
+                    permissions,
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    change(&both).await?;
+    status(upload(WRITE, wrong_field).await?, StatusCode::FORBIDDEN).await?;
+    let attachment_ticket = ticket(status(start(WRITE, "attachment_upload").await?, StatusCode::OK).await?)?;
+    change(&base).await?;
+    status(upload(WRITE, image_ticket).await?, StatusCode::FORBIDDEN).await?;
+    status(
+        upload(WRITE, attachment_ticket.clone()).await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    change(&both).await?;
+    let no_edit = [
+        Permission::BookViewAll,
+        Permission::PageViewAll,
+        Permission::AttachmentCreateAll,
+    ];
+    change(&no_edit).await?;
+    status(
+        upload(WRITE, attachment_ticket.clone()).await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    change(&both).await?;
+    wiki.hide(page.entity.key, role).await?;
+    status(upload(WRITE, attachment_ticket).await?, StatusCode::FORBIDDEN).await?;
+    assert_eq!(file_count(), stored, "denied uploads must not write new files");
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_only_author_publishes_all_sources_with_committed_tokens() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let (author, _) = wiki
+        .account_with(
+            "Create only",
+            &[
+                Permission::BookViewAll,
+                Permission::PageViewAll,
+                Permission::PageCreateAll,
+            ],
+        )
+        .await?;
+    let actor = wiki.repo.user_context(author).await?;
+    assert!(!actor.has(Permission::PageUpdateAll));
+    const AUTHOR: &str = "3333333333333333333333333333333333333333";
+    wiki.sign_in(author, AUTHOR).await?;
+    for (editor, key, content) in [
+        ("wysiwyg", "doc", document("Blocks first version")),
+        ("markdown", "markdown", json!("# Markdown first version")),
+        ("wysiwyg", "html", Value::Null),
+    ] {
+        oxshelf_core::settings::SettingsRepo::new(&wiki.repo)
+            .set("app-editor", &json!(editor))
+            .await?;
+        let draft = wiki
+            .repo
+            .create_draft_page_with_input(
+                &actor,
+                wiki.book.key.id,
+                None,
+                &PageInput {
+                    name: Some("Author draft"),
+                    editor: Some(editor),
+                    html: Some(if key == "html" {
+                        "<p>HTML first version</p>"
+                    } else {
+                        ""
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let path = route(&draft);
+        let opened: Value = wiki
+            .request(Method::GET, &path, None, Some(AUTHOR), false)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut body = json!({
+            "name":format!("Publish {key}"),
+            "expected_revision_count": opened["revision_count"],
+            "expected_draft_generation": opened["draft_generation"],
+        });
+        if key != "html" {
+            body[key] = content;
+        }
+        let result: Value = serde_json::from_str(
+            &status(
+                wiki.request(
+                    Method::POST,
+                    &format!("{path}-publish"),
+                    Some(body),
+                    Some(AUTHOR),
+                    true,
+                )
+                .await?,
+                StatusCode::OK,
+            )
+            .await?,
+        )?;
+        assert_eq!(result["draft"], false);
+        assert!(
+            result["page_url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("/docs/books/"))
+        );
+        assert_eq!(result["revision_count"], 1);
+        assert!(result["draft_generation"].as_u64() > opened["draft_generation"].as_u64());
+        assert_eq!(
+            wiki.repo
+                .list_revisions(&wiki.admin, draft.entity.key.id)
+                .await?
+                .len(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_editor_variants_and_metadata_use_authorized_source_and_publish_path() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let page = wiki
+        .page(
+            "HTML source",
+            "wysiwyg",
+            "<h2>Legacy source</h2><p><strong>Bold</strong></p>",
+            None,
+        )
+        .await?;
+    let (editor, _) = wiki
+        .account_with(
+            "Metadata editor",
+            &[
+                Permission::BookViewAll,
+                Permission::PageViewAll,
+                Permission::PageUpdateAll,
+            ],
+        )
+        .await?;
+    const EDITOR: &str = "4444444444444444444444444444444444444444";
+    wiki.sign_in(editor, EDITOR).await?;
+    let path = route(&page);
+    let check = |variant: &str| format!("{path}?editor=markdown-{variant}");
+    for private in [false, true] {
+        let html = if private {
+            wiki.repo
+                .save_draft(
+                    &wiki.admin,
+                    page.entity.key.id,
+                    &PageInput {
+                        html: Some("<h2>Private source</h2><p><em>Italic</em></p>"),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            wiki.repo
+                .load_page_doc_for_edit(&wiki.admin, page.entity.key.id)
+                .await?
+                .raw_html
+                .ok_or("private HTML source")?
+        } else {
+            page.html.clone()
+        };
+        let stable = wiki
+            .editor(Method::GET, &check("stable"), None, StatusCode::OK)
+            .await?;
+        let clean = wiki
+            .editor(Method::GET, &check("clean"), None, StatusCode::OK)
+            .await?;
+        assert_eq!(stable["raw_markdown"], html);
+        assert_eq!(
+            clean["raw_markdown"],
+            oxshelf_core::markdown::html_to_markdown(&html)?
+        );
+        assert_ne!(stable["raw_markdown"], clean["raw_markdown"]);
+        assert_eq!(stable["html_draft"], true);
+    }
+    let edit_path = format!("{}/edit?editor=markdown-stable", wiki.path(&page));
+    let shell = wiki
+        .request(Method::GET, &edit_path, None, Some(SESSION), false)
+        .await?
+        .text()
+        .await?;
+    assert!(shell.contains("data-editor-variant=\"markdown-stable\""));
+    let unauthorized: Value = wiki
+        .request(Method::GET, &check("stable"), None, Some(EDITOR), false)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(unauthorized["editor_variant"], Value::Null);
+    assert_ne!(unauthorized["raw_markdown"], page.html);
+    let mut denied = edit(&unauthorized, document("Should not publish"));
+    denied["template"] = json!(true);
+    status(
+        wiki.request(
+            Method::POST,
+            &format!("{path}-publish"),
+            Some(denied),
+            Some(EDITOR),
+            true,
+        )
+        .await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    for source in ["html", "doc", "markdown"] {
+        let state = wiki.editor(Method::GET, &path, None, StatusCode::OK).await?;
+        let template = state["template"] == false;
+        let mut body = json!({
+            "expected_revision_count":state["revision_count"], "expected_draft_generation":state["draft_generation"],
+            "summary":format!("Change from {source}"), "template": template, "tags":[{"name":"Source","value":source}],
+        });
+        if source == "doc" {
+            body["doc"] = document("Published block body");
+        }
+        if source == "markdown" {
+            body["markdown"] = json!("# Markdown body");
+            body["switch_to_markdown"] = json!(true);
+        }
+        wiki.editor(
+            Method::POST,
+            &format!("{path}-publish"),
+            Some(body),
+            StatusCode::OK,
+        )
+        .await?;
+        let next = wiki.editor(Method::GET, &path, None, StatusCode::OK).await?;
+        assert_eq!(next["template"], template);
+        assert_eq!(next["tags"], json!([{"name":"Source","value":source}]));
+        let revisions = wiki.repo.list_revisions(&wiki.admin, page.entity.key.id).await?;
+        assert_eq!(
+            revisions[0].summary.as_deref(),
+            Some(format!("Change from {source}").as_str())
+        );
+        if template {
+            assert!(
+                next["templates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["id"] == page.entity.key.id)
+            );
+            wiki.editor(
+                Method::GET,
+                &format!("/ajax/editor/templates/{}", page.entity.key.id),
+                None,
+                StatusCode::OK,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reactive_large_discussions_and_attachments_remain_bounded_and_actionable() -> Result {
+    use oxshelf_core::{attachments::AttachmentService, collaboration::CommentRepo, media::MediaStorage};
+    let wiki = Wiki::new(true).await?;
+    let page = wiki
+        .page("Long lists", "wysiwyg", "<p>Published</p>", None)
+        .await?;
+    let id = page.entity.key.id;
+    let comments = CommentRepo::new(&wiki.repo);
+    let disks = MediaStorage::new(
+        &OxShelfConfig::from_pairs([("APP_ENV", "testing")])?,
+        wiki._tmp.path(),
+    )?;
+    let attachments = AttachmentService::new(&wiki.repo, &disks).for_page_manager();
+    let mut root = None;
+    let mut attachment = None;
+    for n in 1..=62 {
+        root = Some(
+            comments
+                .create(
+                    &wiki.admin,
+                    id,
+                    &format!("<p>Discussion root {n:03}</p>"),
+                    None,
+                    "",
+                )
+                .await?,
+        );
+        attachment = Some(
+            attachments
+                .link(
+                    &wiki.admin,
+                    id,
+                    &format!("Attachment row {n:03}"),
+                    "https://example.test/guide",
+                )
+                .await?,
+        );
+    }
+    let root = root.ok_or("last root")?;
+    let attachment = attachment.ok_or("last attachment")?;
+    let mut nested_parent = None;
+    for n in 1..=22 {
+        let reply = comments
+            .create(
+                &wiki.admin,
+                id,
+                &format!("<p>Reply row {n:03}</p>"),
+                Some(i64::from(root.local_id)),
+                "",
+            )
+            .await?;
+        if n == 22 {
+            nested_parent = Some(reply.id);
+            comments
+                .create(
+                    &wiki.admin,
+                    id,
+                    "<p>Nested reply</p>",
+                    Some(i64::from(reply.local_id)),
+                    "",
+                )
+                .await?;
+        }
+    }
+    let html = status(
+        wiki.request(Method::GET, &wiki.path(&page), None, Some(SESSION), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(html.contains("Discussion root 020") && !html.contains("Discussion root 021"));
+    assert!(html.contains("Attachment row 025") && !html.contains("Attachment row 026"));
+    let mut discussion = component_snapshot(&html, "#comments")?;
+    for _ in 0..2 {
+        wire_result(&wiki, &mut discussion, "page_comments", json!([true]), json!({})).await?;
+    }
+    let last = wire_result(&wiki, &mut discussion, "page_comments", json!([true]), json!({})).await?;
+    assert!(last.contains("Discussion root 062") && !last.contains("Discussion root 001"));
+    wire_result(
+        &wiki,
+        &mut discussion,
+        "show_replies",
+        json!([root.id]),
+        json!({}),
+    )
+    .await?;
+    let last = wire_result(&wiki, &mut discussion, "page_comments", json!([true]), json!({})).await?;
+    assert!(last.contains("Reply row 022") && !last.contains("Reply row 001"));
+    let nested = wire_result(
+        &wiki,
+        &mut discussion,
+        "show_replies",
+        json!([nested_parent.ok_or("nested parent")?]),
+        json!({}),
+    )
+    .await?;
+    assert!(nested.contains("Nested reply"));
+    wire_result(&wiki, &mut discussion, "back_to_comments", json!([]), json!({})).await?;
+    wire_result(&wiki, &mut discussion, "back_to_comments", json!([]), json!({})).await?;
+    wire_result(&wiki, &mut discussion, "begin_edit", json!([root.id]), json!({})).await?;
+    wire_result(
+        &wiki,
+        &mut discussion,
+        "save",
+        json!([]),
+        json!({"body":"Last edit"}),
+    )
+    .await?;
+    wire_result(
+        &wiki,
+        &mut discussion,
+        "archive",
+        json!([root.id, true]),
+        json!({}),
+    )
+    .await?;
+    assert!(comments.get_for_page(&wiki.admin, id, root.id).await?.archived);
+    let archived = wire_result(&wiki, &mut discussion, "show_archived", json!([true]), json!({})).await?;
+    assert!(archived.contains("Last edit"));
+    wire_result(
+        &wiki,
+        &mut discussion,
+        "delete_comment",
+        json!([root.id]),
+        json!({}),
+    )
+    .await?;
+    assert!(comments.get_for_page(&wiki.admin, id, root.id).await.is_err());
+
+    let mut manager = component_snapshot(&html, "[data-ox-media-manager]")?;
+    wire_result(&wiki, &mut manager, "show_tab", json!([true]), json!({})).await?;
+    wire_result(&wiki, &mut manager, "page_attachments", json!([true]), json!({})).await?;
+    let last = wire_result(&wiki, &mut manager, "page_attachments", json!([true]), json!({})).await?;
+    assert!(last.contains("Attachment row 062") && !last.contains("Attachment row 001"));
+    wire_result(
+        &wiki,
+        &mut manager,
+        "edit_attachment",
+        json!([attachment.id]),
+        json!({}),
+    )
+    .await?;
+    wire_result(
+        &wiki,
+        &mut manager,
+        "save_link",
+        json!([]),
+        json!({"attachment_name":"Last attachment edit"}),
+    )
+    .await?;
+    assert_eq!(
+        attachments
+            .get_for_page(&wiki.admin, id, attachment.id)
+            .await?
+            .name,
+        "Last attachment edit"
+    );
+    wire_result(
+        &wiki,
+        &mut manager,
+        "delete_attachment",
+        json!([attachment.id]),
+        json!({}),
+    )
+    .await?;
+    assert!(
+        attachments
+            .get_for_page(&wiki.admin, id, attachment.id)
+            .await
+            .is_err()
     );
     Ok(())
 }

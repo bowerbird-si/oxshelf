@@ -37,5 +37,8 @@
                 </div></div>
                 @endif
             @endforeach
+            @if(thread.has_replies)
+                <button type="button" class="btn" data-size="sm" data-variant="outline" wire:click="show_replies({{ thread.id }})">Show replies</button>
+            @endif
         </details>
     @endforeach

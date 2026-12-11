@@ -128,7 +128,7 @@ function validIncludeTarget(input) {
 }
 
 export async function mountEditor(options) {
-  const { host, topbar, endpoint, pickers, csrf, nonce, signal, initialMode, onDiscardPage, onFinish, onPublish } = options;
+  const { host, topbar, endpoint, pickers, csrf, nonce, signal, initialMode, editorVariant, onDiscardPage, onFinish, onPublish } = options;
   async function request(url, method = 'GET', body) {
     const response = await fetch(url, {
       method, signal, cache: 'no-store',
@@ -160,7 +160,13 @@ export async function mountEditor(options) {
     return data;
   }
 
-  let state = await request(endpoint);
+  function withVariant(path) {
+    const url = new URL(path);
+    if (editorVariant) url.searchParams.set('editor', editorVariant);
+    return url.href;
+  }
+  const stateUrl = withVariant(endpoint);
+  let state = await request(stateUrl);
   signal.throwIfAborted();
   if (!validPageState(state)) throw new Error('Invalid editor page state.');
   const draftUrl = `${endpoint}-draft`;
@@ -206,8 +212,102 @@ export async function mountEditor(options) {
   const attachments = button('Attachments', () => {});
   attachments.dataset.oxMediaOpen = 'attachments';
   media.hidden = attachments.hidden = !document.querySelector('#ox-media-dialog');
+  const settings = element('details', { className: 'ox-edit-settings' });
+  settings.append(element('summary', {}, 'Page settings'));
+  const details = element('div', { className: 'ox-edit-settings-fields' });
+  const tagList = element('div', { className: 'ox-edit-tags' });
+  const summary = element('input', { className: 'input', maxLength: 191 });
+  const template = element('input', { type: 'checkbox', className: 'input' });
+  const addTag = button('Add tag', () => appendTag({ name: '', value: '' }).focus(), 'outline');
+  const templateLabel = element('label', {}, 'Page is a template');
+  templateLabel.prepend(template);
+  const templatePicker = element('select', { className: 'select' });
+  templatePicker.setAttribute('aria-label', 'Page template');
+  const insertTemplate = button('Insert template', () => void insertSelectedTemplate(), 'outline');
+  const templateControls = element('div', { className: 'ox-action-row' });
+  const metadataStatus = element('output');
+  metadataStatus.setAttribute('aria-live', 'polite');
+  templateControls.append(templatePicker, insertTemplate);
+  const summaryLabel = element('label', {}, 'Revision summary');
+  summaryLabel.append(summary);
+  details.append(element('strong', {}, 'Tags'), tagList, addTag, summaryLabel, templateLabel, templateControls, metadataStatus);
+  settings.append(details);
+
+  function tagValues() {
+    return Array.from(tagList.children, (row) => {
+      const [name, value] = row.querySelectorAll('input');
+      return { name: name.value.trim(), value: value.value.trim() };
+    }).filter(({ name }) => name);
+  }
+
+  function metadata() {
+    const tags = tagValues();
+    const original = state.tags ?? [];
+    const tagsChanged = JSON.stringify(tags) !== JSON.stringify(original.map(({ name, value }) => ({ name, value })));
+    return {
+      ...(tagsChanged && { tags }),
+      ...(state.can_manage_templates && template.checked !== state.template && { template: template.checked }),
+      ...(summary.value.trim() && { summary: summary.value.trim() }),
+    };
+  }
+
+  function updateMetadataStatus() {
+    addTag.disabled = tagList.childElementCount >= 50;
+    metadataStatus.textContent = Object.keys(metadata()).length ? 'Page settings will be saved on publish.' : '';
+  }
+
+  function appendTag(tag) {
+    const row = element('div', { className: 'ox-edit-tag' });
+    const name = element('input', { className: 'input', value: tag.name, placeholder: 'Name', maxLength: 191 });
+    const value = element('input', { className: 'input', value: tag.value, placeholder: 'Value (optional)', maxLength: 191 });
+    name.setAttribute('aria-label', 'Tag name');
+    value.setAttribute('aria-label', 'Tag value');
+    row.append(name, value, button('Remove tag', () => { row.remove(); updateMetadataStatus(); }, 'ghost'));
+    tagList.append(row);
+    updateMetadataStatus();
+    return name;
+  }
+
+  function resetMetadata() {
+    tagList.replaceChildren();
+    for (const tag of state.tags ?? []) appendTag(tag);
+    summary.value = '';
+    template.checked = Boolean(state.template);
+    templateLabel.hidden = !state.can_manage_templates;
+    templatePicker.replaceChildren(element('option', { value: '' }, 'Choose a template'));
+    for (const item of state.templates ?? []) {
+      templatePicker.append(element('option', { value: String(item.id) }, item.name));
+    }
+    templateControls.hidden = templatePicker.options.length < 2;
+    insertTemplate.disabled = !templatePicker.value;
+    updateMetadataStatus();
+  }
+
+  async function insertSelectedTemplate() {
+    const id = templatePicker.value;
+    if (!id || busy || conflict) return;
+    insertTemplate.disabled = true;
+    try {
+      const result = await request(`${pickers}/templates/${encodeURIComponent(id)}`);
+      if (busy || conflict || signal.aborted) return;
+      if (mode === 'blocks' && result.doc?.content?.length) {
+        blocks.chain().focus().insertContent(toEditor(result.doc).content, { errorOnInvalidContent: true }).run();
+      } else if (mode === 'markdown' && typeof result.markdown === 'string') {
+        source.dispatch(source.state.replaceSelection(result.markdown));
+        source.focus();
+      }
+    } catch (error) {
+      if (!signal.aborted) metadataStatus.textContent = error.message;
+    } finally {
+      insertTemplate.disabled = !templatePicker.value;
+    }
+  }
+
+  details.addEventListener('input', updateMetadataStatus);
+  templatePicker.addEventListener('change', () => { insertTemplate.disabled = !templatePicker.value; });
+  resetMetadata();
   editing.append(handle, editorPane, format, commands);
-  region.append(alerts, title, editing);
+  region.append(alerts, title, settings, editing);
   host.replaceChildren(region);
   topbar.replaceChildren(status, toggle, media, attachments, discardButton, cancel, publish);
 
@@ -344,6 +444,7 @@ export async function mountEditor(options) {
 
   function publishPayload() {
     return {
+      ...metadata(),
       name: title.value,
       expected_revision_count: state.revision_count,
       expected_draft_generation: state.draft_generation,
@@ -370,7 +471,7 @@ export async function mountEditor(options) {
     setStatus('Saving…');
     flight = (async () => {
       try {
-        const result = await request(draftUrl, 'POST', data);
+        const result = await request(withVariant(draftUrl), 'POST', data);
         signal.throwIfAborted();
         if (!validCounter(result.draft_generation) || !validCounter(result.revision_count)) {
           throw new Error('Incomplete autosave acknowledgement.');
@@ -429,14 +530,14 @@ export async function mountEditor(options) {
   async function discard() {
     if (busy || !window.confirm('Discard your draft and any unsaved changes?')) return;
     busy = true;
-    editing.inert = title.inert = true;
+    editing.inert = title.inert = settings.inert = true;
     setStatus('Saving…');
     try {
       if (flight) await flight;
       // Use the generation last observed by the user or server conflict. A
       // newer draft written after that observation must not be deleted.
       const expected = discardGeneration ?? state.draft_generation;
-      const result = await request(draftUrl, 'DELETE', {
+      const result = await request(withVariant(draftUrl), 'DELETE', {
         expected_draft_generation: expected,
         ...(state.draft && { unpublished: true }),
       });
@@ -460,11 +561,12 @@ export async function mountEditor(options) {
       discardGeneration = undefined;
       version = saved = 0;
       title.value = state.name;
+      resetMetadata();
       setStatus('No private draft');
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
     } finally {
-      editing.inert = title.inert = busy = false;
+      editing.inert = title.inert = settings.inert = busy = false;
       if (!signal.aborted) {
         if (failed) refreshControls();
         else redrawAlerts();
@@ -508,10 +610,10 @@ export async function mountEditor(options) {
         const pendingTitle = title.value !== state.name ? title.value : null;
         modal.close();
         busy = true;
-        editing.inert = title.inert = true;
+        editing.inert = title.inert = settings.inert = true;
         redrawAlerts();
         try {
-          const next = await request(endpoint);
+          const next = await request(stateUrl);
           signal.throwIfAborted();
           if (!validPageState(next)) throw new Error('Invalid editor page state.');
           renderEditor(next, 'blocks');
@@ -532,7 +634,7 @@ export async function mountEditor(options) {
         } catch (error) {
           if (!signal.aborted) captureConflict(error);
         } finally {
-          editing.inert = title.inert = busy = false;
+          editing.inert = title.inert = settings.inert = busy = false;
           if (!signal.aborted) {
             if (failed) refreshControls();
             else redrawAlerts();
@@ -585,7 +687,7 @@ export async function mountEditor(options) {
       }
     }
     busy = true;
-    editing.inert = title.inert = true;
+    editing.inert = title.inert = settings.inert = true;
     redrawAlerts();
     clearTimeout(timer);
     try {
@@ -614,7 +716,7 @@ export async function mountEditor(options) {
         captureConflict(error);
       }
     } finally {
-      editing.inert = title.inert = busy = false;
+      editing.inert = title.inert = settings.inert = busy = false;
       if (!signal.aborted) {
         if (failed) refreshControls();
         else redrawAlerts();
@@ -625,13 +727,13 @@ export async function mountEditor(options) {
   async function switchMode() {
     if (busy || conflict) return;
     busy = true;
-    editing.inert = title.inert = true;
+    editing.inert = title.inert = settings.inert = true;
     redrawAlerts();
     try {
       failed = false;
       await save(true);
       if (conflict || failed || signal.aborted) return;
-      const next = await request(endpoint);
+      const next = await request(stateUrl);
       signal.throwIfAborted();
       if (!validPageState(next)) throw new Error('Invalid editor page state.');
       const nextMode = sourceEnabled(next) && mode === 'blocks' ? 'markdown' : 'blocks';
@@ -643,7 +745,7 @@ export async function mountEditor(options) {
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
     } finally {
-      editing.inert = title.inert = busy = false;
+      editing.inert = title.inert = settings.inert = busy = false;
       if (!signal.aborted) {
         if (failed) refreshControls();
         else redrawAlerts();
@@ -921,5 +1023,5 @@ export async function mountEditor(options) {
     }
   }, { signal });
   signal.addEventListener('abort', destroy, { once: true });
-  return { dirty: () => busy || Boolean(flight) || version !== saved, publish: submit };
+  return { dirty: () => busy || Boolean(flight) || version !== saved || Object.keys(metadata()).length > 0, publish: submit };
 }

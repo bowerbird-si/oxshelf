@@ -3,7 +3,7 @@
 use super::{WireHost, domain_error, v2::escape_html};
 use oxshelf_core::{
     auth::UserContext,
-    collaboration::{Comment, CommentChange, CommentRepo, CommentTree},
+    collaboration::{Comment, CommentChange, CommentRepo},
     permissions::Permission,
 };
 use oxwire::{ComponentViewData, Cx, GuardCx};
@@ -27,7 +27,21 @@ struct PageComments {
     reply_to: Option<u32>,
     #[locked]
     editing: Option<u32>,
+    #[locked]
+    offset: u64,
+    #[locked]
+    archived: bool,
+    #[locked]
+    parent_local_id: Option<u32>,
+    #[locked]
+    parent_stack: Vec<DiscussionPosition>,
     body: String,
+}
+
+#[derive(Default, Deserialize, Serialize, oxwire::Wire)]
+struct DiscussionPosition {
+    parent: Option<u32>,
+    offset: u64,
 }
 
 fn actor(host: &WireHost) -> oxwire::Result<&UserContext> {
@@ -47,20 +61,11 @@ fn can_delete(actor: &UserContext, row: &Comment) -> bool {
 }
 
 impl PageComments {
-    async fn rows(&self, host: &WireHost) -> oxwire::Result<Vec<Comment>> {
-        CommentRepo::new(&host.app.repo)
-            .list(actor(host)?, self.page_id)
-            .await
-            .map_err(domain_error)?
-            .ok_or_else(|| laravel::abort(404))
-    }
-
     async fn target(&self, host: &WireHost, id: u32) -> oxwire::Result<Comment> {
-        self.rows(host)
-            .await?
-            .into_iter()
-            .find(|row| row.id == id)
-            .ok_or_else(|| laravel::abort(404))
+        CommentRepo::new(&host.app.repo)
+            .get_for_page(actor(host)?, self.page_id, id)
+            .await
+            .map_err(domain_error)
     }
 
     fn reset(&mut self) {
@@ -80,6 +85,47 @@ impl PageComments {
             .and_then(|shell| shell.page_id)
             .ok_or_else(|| laravel::abort(404))?;
         Ok(())
+    }
+
+    pub fn page_comments(&mut self, next: bool) {
+        self.offset = if next {
+            self.offset.saturating_add(20).min(i64::MAX as u64)
+        } else {
+            self.offset.saturating_sub(20)
+        };
+        self.reset();
+    }
+
+    pub fn show_archived(&mut self, archived: bool) {
+        self.archived = archived;
+        self.offset = 0;
+        self.parent_local_id = None;
+        self.parent_stack.clear();
+        self.reset();
+    }
+
+    pub async fn show_replies(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
+        let host: WireHost = cx.extract().await?;
+        let parent = self.target(&host, id).await?;
+        if self.parent_stack.len() >= 128 {
+            // Keep the signed component state bounded for imported deep trees.
+            self.parent_stack.remove(0);
+        }
+        self.parent_stack.push(DiscussionPosition {
+            parent: self.parent_local_id,
+            offset: self.offset,
+        });
+        self.parent_local_id = Some(parent.local_id);
+        self.offset = 0;
+        self.reset();
+        Ok(())
+    }
+
+    pub fn back_to_comments(&mut self) {
+        let position = self.parent_stack.pop().unwrap_or_default();
+        self.parent_local_id = position.parent;
+        self.offset = position.offset;
+        self.reset();
     }
 
     pub async fn reply(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
@@ -120,7 +166,7 @@ impl PageComments {
         }
         if let Some(id) = self.editing {
             let row = self.target(&host, id).await?;
-            repo.change(actor, row.id, CommentChange::Edit(&self.body))
+            repo.change_for_page(actor, self.page_id, row.id, CommentChange::Edit(&self.body))
                 .await
                 .map_err(domain_error)?;
         } else {
@@ -141,7 +187,12 @@ impl PageComments {
         let host: WireHost = cx.extract().await?;
         let row = self.target(&host, id).await?;
         CommentRepo::new(&host.app.repo)
-            .change(actor(&host)?, row.id, CommentChange::Archive(archived))
+            .change_for_page(
+                actor(&host)?,
+                self.page_id,
+                row.id,
+                CommentChange::Archive(archived),
+            )
             .await
             .map_err(domain_error)?;
         self.reset();
@@ -152,7 +203,7 @@ impl PageComments {
         let host: WireHost = cx.extract().await?;
         let row = self.target(&host, id).await?;
         CommentRepo::new(&host.app.repo)
-            .change(actor(&host)?, row.id, CommentChange::Delete)
+            .change_for_page(actor(&host)?, self.page_id, row.id, CommentChange::Delete)
             .await
             .map_err(domain_error)?;
         self.reset();
@@ -162,30 +213,32 @@ impl PageComments {
     async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<ComponentViewData> {
         let host: WireHost = cx.extract().await?;
         let actor = actor(&host)?;
-        let rows = self.rows(&host).await?;
+        let comments = CommentRepo::new(&host.app.repo);
+        let (rows, more) = comments
+            .discussion_page(
+                actor,
+                self.page_id,
+                self.parent_local_id,
+                self.archived,
+                self.offset,
+            )
+            .await
+            .map_err(domain_error)?;
         let can_create = !actor.is_guest() && actor.has(Permission::CommentCreateAll);
-        let mut threads = Vec::new();
-        for root in &CommentTree::new(&rows).roots {
-            let mut nodes = Vec::new();
-            let mut pending = vec![Some((root, 0usize))];
-            while let Some(node) = pending.pop() {
-                let Some((branch, depth)) = node else {
-                    nodes.push(json!({"open":false}));
-                    continue;
-                };
-                let row = branch.comment;
-                nodes.push(json!({
-                    "open":true, "id":row.id, "local_id":row.local_id,
-                    "author":row.author_name.as_deref().unwrap_or("Deleted user"),
-                    "html":row.safe_html, "root":depth == 0 && row.parent_id.is_none(),
-                    "indent":depth.min(4), "can_edit":can_edit(actor, row),
-                    "can_delete":can_delete(actor, row),
-                }));
-                pending.push(None);
-                pending.extend(branch.children.iter().rev().map(|child| Some((child, depth + 1))));
-            }
-            threads.push(json!({"id":root.comment.id, "archived":root.comment.archived, "nodes":nodes}));
-        }
+        let threads: Vec<_> = rows
+            .iter()
+            .map(|(row, has_replies)| {
+                json!({
+                    "id":row.id, "archived":self.archived, "has_replies":has_replies,
+                    "nodes":[{
+                        "open":true, "id":row.id, "local_id":row.local_id,
+                        "author":row.author_name.as_deref().unwrap_or("Deleted user"),
+                        "html":row.safe_html, "root":row.parent_id.is_none(),
+                        "indent":0, "can_edit":can_edit(actor, row), "can_delete":can_delete(actor, row),
+                    }, {"open":false}],
+                })
+            })
+            .collect();
         let markup = host
             .app
             .views
@@ -195,13 +248,18 @@ impl PageComments {
                 &host.view,
             )
             .map_err(|error| laravel::Error::new(500, error))?;
-        let replying_to = self
-            .reply_to
-            .and_then(|id| rows.iter().find(|row| row.id == id))
-            .map(|row| row.local_id)
-            .unwrap_or_default();
+        let replying_to = if let Some(id) = self.reply_to {
+            self.target(&host, id).await?.local_id
+        } else {
+            0
+        };
         Ok(ComponentViewData::default()
             .with("can_create", can_create)
+            .with("archived", self.archived)
+            .with("parent_local_id", self.parent_local_id.unwrap_or_default())
+            .with("reply_view", self.parent_local_id.is_some())
+            .with("previous", self.offset > 0)
+            .with("more", more)
             .with("editing_comment", self.editing.is_some())
             .with("replying_to", replying_to)
             .with_html("thread_markup", laravel::view::Html::raw(markup)))

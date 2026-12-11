@@ -613,6 +613,7 @@ struct WebRequest<'a> {
     // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
     wire_body: Option<Bytes>,
+    wire_editable_pages: Vec<u64>,
     editor_body: Option<Bytes>,
     files: Vec<UploadedFile>,
     _upload_permit: Option<UploadPermit>,
@@ -1436,6 +1437,7 @@ async fn dynamic(
         form: parsed.form,
         json_body: parsed.json_body,
         wire_body,
+        wire_editable_pages: Vec::new(),
         editor_body,
         files: parsed.files,
         _upload_permit: parsed.upload_permit,
@@ -1447,7 +1449,7 @@ async fn dynamic(
     let result = match req.load_context().await {
         Ok(()) if raw_upload.is_some() => {
             async {
-                req.member()?;
+                wire::authorize_ingress(&req).await?;
                 req._upload_permit = Some(app.upload_limiter.acquire()?);
                 let max = app.config.file_upload_limit_bytes().saturating_add(1024 * 1024);
                 let max = usize::try_from(max).map_err(|_| Failure::Internal)?;

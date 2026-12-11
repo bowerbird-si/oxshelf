@@ -109,6 +109,20 @@ pub struct PageDocPublishInput {
     /// input.summary = Some("First version".into());
     /// ```
     pub summary: Option<String>,
+    /// Replacement page labels. An empty list clears existing labels.
+    ///
+    /// ```
+    /// let mut input = oxshelf_core::doc::PageDocPublishInput::new(serde_json::json!({"type":"doc"}), 0, 0);
+    /// input.tags = Some(vec![]);
+    /// ```
+    pub tags: Option<Vec<crate::collaboration::Tag>>,
+    /// New template flag, requiring template management permission when changed.
+    ///
+    /// ```
+    /// let mut input = oxshelf_core::doc::PageDocPublishInput::new(serde_json::json!({"type":"doc"}), 0, 0);
+    /// input.template = Some(true);
+    /// ```
+    pub template: Option<bool>,
 }
 
 impl PageDocPublishInput {
@@ -125,6 +139,8 @@ impl PageDocPublishInput {
             expected_draft_generation,
             name: None,
             summary: None,
+            tags: None,
+            template: None,
         }
     }
 }
@@ -332,6 +348,14 @@ pub struct PageDocEditorState {
     /// # }
     /// ```
     pub html_source: bool,
+    /// Exact HTML for the active legacy source, when there is no native Markdown or block source.
+    ///
+    /// ```
+    /// # fn example(state: &oxshelf_core::doc::PageDocEditorState) {
+    /// let html = state.raw_html.as_deref();
+    /// # }
+    /// ```
+    pub raw_html: Option<String>,
 }
 
 /// Successful private autosave.
@@ -386,6 +410,14 @@ pub struct PageDocPublished {
     /// # }
     /// ```
     pub page: Page,
+    /// The publishing actor's committed draft generation.
+    ///
+    /// ```
+    /// # fn example(result: &oxshelf_core::doc::PageDocPublished) {
+    /// let generation: u64 = result.draft_generation;
+    /// # }
+    /// ```
+    pub draft_generation: u64,
 }
 
 struct Projection {
@@ -670,9 +702,22 @@ impl Repository {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
         }
+        let page = self.block_editor_page_on(db, &actor, page_id).await?;
+        Ok((actor, page))
+    }
+
+    pub(crate) async fn block_editor_page_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        page_id: u64,
+    ) -> DomainResult<Page> {
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
         let mut query = QueryBuilder::new("SELECT e.id");
-        self.graph_from(&mut query, &actor, true);
-        let access = PermissionApplicator::new(self, &actor);
+        self.graph_from(&mut query, actor, true);
+        let access = PermissionApplicator::new(self, actor);
         access.restrict_page_chapter_sql(&mut query);
         query.push(" AND e.type='page' AND e.id=").push_bind(page_id);
         query
@@ -690,14 +735,14 @@ impl Repository {
                 ),
             };
             let parent = self
-                .graph_entity_on(db, &actor, parent)
+                .graph_entity_on(db, actor, parent)
                 .await?
                 .ok_or(DomainError::NotFound)?;
             access.require(db, &parent, Permission::PageCreate).await?;
         } else {
             access.require(db, &page.entity, Permission::Update).await?;
         }
-        Ok((actor, page))
+        Ok(page)
     }
 
     pub(super) async fn checked_doc_editor_on(
@@ -1250,14 +1295,12 @@ impl Repository {
             || legacy_projection(&page.html, &page.markdown),
             lossless_projection,
         );
-        let html_backed_page = page.editor == "markdown"
-            && !canonical_blocks
-            && page.markdown.is_empty()
-            && !page.html.is_empty();
+        let html_backed_page = !canonical_blocks && page.markdown.is_empty() && !page.html.is_empty();
+        let markdown_editor = page.editor == "markdown";
         match private {
             Some(draft) if draft.is_stale(&page, latest_version) => {
                 let stale = draft.project();
-                let raw_markdown = if html_backed_page {
+                let raw_markdown = if markdown_editor && html_backed_page {
                     crate::doc::render_markdown(&base.doc)?
                 } else {
                     page.markdown
@@ -1280,18 +1323,18 @@ impl Repository {
                     }),
                     editor: page.editor,
                     raw_markdown,
-                    block_source: canonical_blocks || html_backed_page,
-                    draft_has_conversion_loss: html_backed_page && !base.lossless,
+                    block_source: canonical_blocks || (markdown_editor && html_backed_page),
+                    draft_has_conversion_loss: markdown_editor && html_backed_page && !base.lossless,
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene,
                     draft_has_block_only_scene: false,
-                    html_source: html_backed_page,
+                    html_source: markdown_editor && html_backed_page,
+                    raw_html: html_backed_page.then_some(page.html),
                 })
             }
             Some(draft) => {
                 let preserves_canonical = preserves_canonical_doc(&draft, &page, canonical_blocks);
-                let html_backed_draft =
-                    page.editor == "markdown" && !preserves_canonical && draft.is_html_backed();
+                let html_backed_draft = !preserves_canonical && draft.is_html_backed();
                 let mut active = if preserves_canonical {
                     lossless_projection(base.doc)
                 } else {
@@ -1307,14 +1350,14 @@ impl Repository {
                 }
                 let draft_has_conversion_loss = !draft_warnings.is_empty()
                     || (draft.json.is_some() && !base.lossless)
-                    || (html_backed_draft && !active.lossless);
+                    || (markdown_editor && html_backed_draft && !active.lossless);
                 let draft_has_block_only_scene = draft.json.is_some() && active.doc.has_block_only_scene();
                 active.warnings.extend(draft_warnings);
                 active.warnings.append(&mut base.warnings);
                 active.warnings.sort_unstable();
                 active.warnings.dedup();
                 active.lossless = active.warnings.is_empty();
-                let raw_markdown = if html_backed_draft {
+                let raw_markdown = if markdown_editor && html_backed_draft {
                     crate::doc::render_markdown(&active.doc)?
                 } else {
                     draft.markdown
@@ -1330,16 +1373,17 @@ impl Repository {
                     stale_draft: None,
                     editor: page.editor,
                     raw_markdown,
-                    block_source: draft.json.is_some() || html_backed_draft,
+                    block_source: draft.json.is_some() || (markdown_editor && html_backed_draft),
                     draft_has_conversion_loss,
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene || draft_has_block_only_scene,
                     draft_has_block_only_scene,
-                    html_source: html_backed_draft,
+                    html_source: markdown_editor && html_backed_draft,
+                    raw_html: html_backed_draft.then_some(draft.html),
                 })
             }
             None => {
-                let raw_markdown = if html_backed_page {
+                let raw_markdown = if markdown_editor && html_backed_page {
                     crate::doc::render_markdown(&base.doc)?
                 } else {
                     page.markdown
@@ -1355,15 +1399,39 @@ impl Repository {
                     stale_draft: None,
                     editor: page.editor,
                     raw_markdown,
-                    block_source: canonical_blocks || html_backed_page,
-                    draft_has_conversion_loss: html_backed_page && !base.lossless,
+                    block_source: canonical_blocks || (markdown_editor && html_backed_page),
+                    draft_has_conversion_loss: markdown_editor && html_backed_page && !base.lossless,
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene,
                     draft_has_block_only_scene: false,
-                    html_source: html_backed_page,
+                    html_source: markdown_editor && html_backed_page,
+                    raw_html: html_backed_page.then_some(page.html),
                 })
             }
         }
+    }
+
+    /// Reads the public content of a visible, published template without requiring edit permission.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let content = repo.editor_template_doc(actor, 7).await?;
+    /// assert_eq!(content.as_json()["type"], "doc");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn editor_template_doc(&self, actor: &UserContext, id: u64) -> DomainResult<Doc> {
+        let mut db = self.pool.begin_snapshot().await?;
+        if !self.published_page_visible_on(&mut db, actor, id).await? {
+            return Err(DomainError::NotFound);
+        }
+        let page = self.page_on(&mut db, id).await?;
+        if !page.template {
+            return Err(DomainError::NotFound);
+        }
+        let canonical = self.canonical_doc_on(&mut db, &page).await?;
+        db.commit().await?;
+        Ok(canonical.unwrap_or_else(|| legacy_projection(&page.html, &page.markdown).doc))
     }
 
     /// Checks whether a viewer-visible page's projection comes from canonical blocks.
@@ -1662,27 +1730,43 @@ impl Repository {
             && base.revision_count == page.revision_count
             && base.html == page.html
             && base.markdown == page.markdown;
+        Self::validate_doc_tags(input.tags.as_deref())?;
+        let template_changed = input.template.is_some_and(|flag| flag != page.template);
+        if template_changed {
+            actor.require(Permission::TemplatesManage)?;
+        }
+        let draft_generation = if page.draft || private.is_some() {
+            self.advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                current,
+            )
+            .await?
+        } else {
+            actor_high_water
+        };
         let summary = input.summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let title_unchanged = input
             .name
             .as_deref()
             .is_none_or(|name| name.trim() == page.entity.name);
-        if !page.draft && unchanged_content && title_unchanged && summary.is_none() {
+        if !page.draft
+            && unchanged_content
+            && title_unchanged
+            && summary.is_none()
+            && !template_changed
+            && input.tags.is_none()
+        {
             // No-op edits preserve even legacy markup that conversion cannot represent.
-            if private.is_some() {
-                self.advance_draft_generation(
-                    &mut tx,
-                    page_id,
-                    actor.id(),
-                    high_water,
-                    actor_high_water,
-                    current,
-                )
-                .await?;
-            }
             self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
             tx.commit().await?;
-            return Ok(PageDocPublished { page });
+            return Ok(PageDocPublished {
+                page,
+                draft_generation,
+            });
         }
         let previous = page.entity.clone();
         let initial = page.draft;
@@ -1716,6 +1800,9 @@ impl Repository {
         if attach {
             projection.apply(&mut page);
         }
+        if let Some(template) = input.template {
+            page.template = template;
+        }
         page.draft = false;
         page.revision_count = page
             .revision_count
@@ -1727,17 +1814,8 @@ impl Repository {
                 .rebuild(&mut tx, Some(key(page_id)), None)
                 .await?;
         }
-        if private.is_some() {
-            self.advance_draft_generation(
-                &mut tx,
-                page_id,
-                actor.id(),
-                high_water,
-                actor_high_water,
-                current,
-            )
+        self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
             .await?;
-        }
         self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
         let revision = self
             .insert_revision_row(
@@ -1784,7 +1862,10 @@ impl Repository {
             .await?;
         let page = self.page_on(&mut tx, page_id).await?;
         self.commit_with_activities(tx, [&activity]).await?;
-        Ok(PageDocPublished { page })
+        Ok(PageDocPublished {
+            page,
+            draft_generation,
+        })
     }
 }
 

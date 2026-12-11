@@ -271,7 +271,7 @@
                 <article class="ox-article">
                     <header class="ox-head"><h1 id="title" class="ox-title">{{ screen.name }}</h1></header>
                     <div id="prose"></div>
-                    <div id="ox-editor-host" data-page-id="{{ screen.id }}" data-initial-mode="{{ screen.mode }}" data-auto-open hidden wire:ignore></div>
+                    <div id="ox-editor-host" data-page-id="{{ screen.id }}" data-initial-mode="{{ screen.mode }}" data-editor-variant="{{ screen.editor_variant }}" data-auto-open hidden wire:ignore></div>
                     <oxwire:ox-media-manager />
                 </article>
             </div>
@@ -360,7 +360,18 @@
                         </section>
                     @endif
 
-                    @if(screen.can_read_media)
+                    @if(!screen.can_manage_media && screen.attachments.len() > 0)
+                        <section class="ox-section" aria-label="Attachments">
+                            <div class="ox-section-head"><h2>Attachments</h2></div>
+                            <ul class="ox-panel-list">
+                                @foreach(attachment in screen.attachments)
+                                    <li><a href="{{ attachment.url }}" rel="noopener"><x-lucide-download /><b>{{ attachment.name }}</b></a></li>
+                                @endforeach
+                            </ul>
+                        </section>
+                    @endif
+
+                    @if(screen.can_manage_media)
                         <oxwire:ox-media-manager />
                     @endif
 

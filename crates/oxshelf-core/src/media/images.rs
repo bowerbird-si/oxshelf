@@ -342,6 +342,12 @@ impl<'a> ImageService<'a> {
     }
 
     async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
+        if update && self.strict_hierarchy {
+            let mut db = self.repo.pool.begin_snapshot().await?;
+            let page = self.repo.block_editor_page_on(&mut db, actor, id).await?;
+            db.commit().await?;
+            return Ok(page.entity);
+        }
         let page = self
             .repo
             .visible_media_page(actor, id, self.strict_hierarchy)
@@ -494,6 +500,9 @@ impl<'a> ImageService<'a> {
         let result = async {
             let mut tx = self.repo.begin_domain().await?;
             let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+            if actor.is_guest() && self.strict_hierarchy {
+                return Err(DomainError::Forbidden);
+            }
             actor.require(Permission::ImageCreateAll)?;
             self.check_page_on(&mut tx, &actor, page, true).await?;
             self.create_files(&mut tx, &path, processed, &mut created).await?;
@@ -580,6 +589,10 @@ impl<'a> ImageService<'a> {
         self.repo
             .lock_entity(db, EntityKey::new(page, EntityType::Page))
             .await?;
+        if update && self.strict_hierarchy {
+            self.repo.block_editor_page_on(db, actor, page).await?;
+            return Ok(());
+        }
         let target = self.repo.visible_media_page_on(db, actor, page).await?;
         if let Some(chapter) = target.chapter_id.filter(|id| *id != 0)
             && !self
@@ -770,6 +783,9 @@ impl<'a> ImageService<'a> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
         let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
         let row = self.visible_on(&mut tx, &actor, id).await?;
         if !self.can_update(&actor, &row) {
             return Err(DomainError::Forbidden);
@@ -964,6 +980,9 @@ impl<'a> ImageService<'a> {
         let _mutation = self.disks.image_mutation.lock().await;
         let mut tx = self.repo.begin_domain().await?;
         let actor = self.repo.user_context_on(&mut tx, actor.id()).await?;
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
         let row = self.visible_on(&mut tx, &actor, id).await?;
         if !self.can_delete(&actor, &row) {
             return Err(DomainError::Forbidden);

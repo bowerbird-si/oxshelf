@@ -155,17 +155,9 @@ impl<'a> AttachmentService<'a> {
     }
 
     async fn page(&self, actor: &UserContext, id: u64, update: bool) -> DomainResult<Entity> {
-        let page = self
-            .repo
-            .visible_media_page(actor, id, self.strict_hierarchy)
-            .await?;
-        if update
-            && !PermissionApplicator::new(self.repo, actor)
-                .check_ownable_user_access(&page, Permission::Update)
-                .await?
-        {
-            return Err(DomainError::Forbidden);
-        }
+        let mut db = self.repo.pool.begin_snapshot().await?;
+        let page = self.page_on(&mut db, actor, id, update).await?;
+        db.commit().await?;
         Ok(page)
     }
 
@@ -202,6 +194,60 @@ impl<'a> AttachmentService<'a> {
     pub async fn list(&self, actor: &UserContext, page: u64) -> DomainResult<Vec<Attachment>> {
         self.page(actor, page, false).await?;
         self.for_authorized_page(page).await
+    }
+
+    /// Finds one attachment on the specified visible page.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::attachments::AttachmentService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let row = service.get_for_page(actor, 7, 42).await?;
+    /// assert_eq!(row.uploaded_to, 7);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_for_page(&self, actor: &UserContext, page: u64, id: u32) -> DomainResult<Attachment> {
+        let mut db = self.repo.pool.begin_snapshot().await?;
+        self.page_on(&mut db, actor, page, false).await?;
+        let row = self.row(&mut db, id, false).await?;
+        if row.uploaded_to != page {
+            return Err(DomainError::NotFound);
+        }
+        db.commit().await?;
+        Ok(row)
+    }
+
+    /// Lists at most 50 attachments in display order, with a lookahead flag.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::attachments::AttachmentService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let (rows, more) = service.list_page(actor, 7, 25, 0).await?;
+    /// assert!(rows.len() <= 25);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_page(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        limit: u32,
+        offset: u64,
+    ) -> DomainResult<(Vec<Attachment>, bool)> {
+        let mut db = self.repo.pool.begin_snapshot().await?;
+        self.page_on(&mut db, actor, page, false).await?;
+        let table = self.repo.table("attachments");
+        let limit = limit.clamp(1, 50);
+        let mut rows: Vec<Attachment> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {table} WHERE uploaded_to=? ORDER BY \"order\",id LIMIT ? OFFSET ?"
+        )))
+        .bind(page)
+        .bind(limit + 1)
+        .bind(offset)
+        .fetch_all(&mut *db)
+        .await?;
+        db.commit().await?;
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        Ok((rows, more))
     }
 
     // The export tree has already checked the page, including its draft owner.
@@ -316,6 +362,8 @@ impl<'a> AttachmentService<'a> {
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
             .await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
+        actor.require(Permission::AttachmentCreateAll)?;
         let table = self.repo.table("attachments");
         let order = crate::db::query_scalar::<Option<i32>>(AssertSqlSafe(format!(
             "SELECT MAX(\"order\") FROM {table} WHERE uploaded_to=?"
@@ -352,6 +400,7 @@ impl<'a> AttachmentService<'a> {
     ) -> DomainResult<Attachment> {
         let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
         self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
@@ -381,11 +430,51 @@ impl<'a> AttachmentService<'a> {
         name: &str,
         link: Option<&str>,
     ) -> DomainResult<Attachment> {
+        self.update_scoped(actor, None, id, name, link).await
+    }
+
+    /// Updates metadata only if the attachment still belongs to the expected editable page.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::attachments::AttachmentService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// service.update_for_page(actor, 7, 42, "New name", None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_for_page(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        id: u32,
+        name: &str,
+        link: Option<&str>,
+    ) -> DomainResult<Attachment> {
+        self.update_scoped(actor, Some(page), id, name, link).await
+    }
+
+    async fn update_scoped(
+        &self,
+        actor: &UserContext,
+        expected_page: Option<u64>,
+        id: u32,
+        name: &str,
+        link: Option<&str>,
+    ) -> DomainResult<Attachment> {
         let name = name_field(name)?;
         let link = link.map(safe_link).transpose()?;
         let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
-        self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
+        if expected_page.is_some_and(|page| page != row.uploaded_to) {
+            return Err(DomainError::NotFound);
+        }
+        if expected_page.is_some() {
+            self.repo
+                .block_editor_page_on(&mut tx, actor, row.uploaded_to)
+                .await?;
+        } else {
+            self.page_on(&mut tx, actor, row.uploaded_to, true).await?;
+        }
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
         }
@@ -447,9 +536,11 @@ impl<'a> AttachmentService<'a> {
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
             .await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
         self.page_on(&mut tx, actor, page, true).await?;
         for (position, id) in order.iter().copied().enumerate() {
             let row = self.row(&mut tx, id, true).await?;
+            let actor = &self.member_on(&mut tx, actor).await?;
             if row.uploaded_to != page {
                 return Err(DomainError::NotFound);
             }
@@ -470,9 +561,39 @@ impl<'a> AttachmentService<'a> {
 
     /// Deletes an attachment visible to the actor, checking delete-own/all separately.
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
+        self.delete_scoped(actor, None, id).await
+    }
+
+    /// Deletes the attachment only if it still belongs to the expected editable page.
+    ///
+    /// ```no_run
+    /// # async fn example(service: &oxshelf_core::attachments::AttachmentService<'_>, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// service.delete_for_page(actor, 7, 42).await
+    /// # }
+    /// ```
+    pub async fn delete_for_page(&self, actor: &UserContext, page: u64, id: u32) -> DomainResult<()> {
+        self.delete_scoped(actor, Some(page), id).await
+    }
+
+    async fn delete_scoped(
+        &self,
+        actor: &UserContext,
+        expected_page: Option<u64>,
+        id: u32,
+    ) -> DomainResult<()> {
         let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
-        self.page_on(&mut tx, actor, row.uploaded_to, false).await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
+        if expected_page.is_some_and(|page| page != row.uploaded_to) {
+            return Err(DomainError::NotFound);
+        }
+        if expected_page.is_some() {
+            self.repo
+                .block_editor_page_on(&mut tx, actor, row.uploaded_to)
+                .await?;
+        } else {
+            self.page_on(&mut tx, actor, row.uploaded_to, false).await?;
+        }
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
         }
@@ -500,6 +621,7 @@ impl<'a> AttachmentService<'a> {
     pub async fn api_delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
         self.api_page_on(&mut tx, actor, row.uploaded_to, false).await?;
         if !self.can_delete(actor, &row) {
             return Err(DomainError::Forbidden);
@@ -584,6 +706,7 @@ impl<'a> AttachmentService<'a> {
         let link = link.map(str::trim);
         let mut tx = self.repo.begin_domain().await?;
         let row = self.row(&mut tx, id, true).await?;
+        let actor = &self.member_on(&mut tx, actor).await?;
         self.api_page_on(&mut tx, actor, row.uploaded_to, true).await?;
         if !self.can_update(actor, &row) {
             return Err(DomainError::Forbidden);
@@ -637,16 +760,34 @@ impl<'a> AttachmentService<'a> {
         }
     }
 
-    async fn page_on(&self, db: &mut DbConn, actor: &UserContext, id: u64, update: bool) -> DomainResult<()> {
+    async fn member_on(&self, db: &mut DbConn, actor: &UserContext) -> DomainResult<UserContext> {
+        let actor = self.repo.user_context_on(db, actor.id()).await?;
+        if actor.is_guest() {
+            return Err(DomainError::Forbidden);
+        }
+        Ok(actor)
+    }
+
+    async fn page_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        id: u64,
+        update: bool,
+    ) -> DomainResult<Entity> {
+        if self.strict_hierarchy && update {
+            return Ok(self.repo.block_editor_page_on(db, actor, id).await?.entity);
+        }
         let page = self
             .repo
             .visible_media_page_scoped_on(db, actor, id, self.strict_hierarchy)
             .await?;
-        let access = PermissionApplicator::new(self.repo, actor);
         if update {
-            access.require(db, &page, Permission::Update).await?;
+            PermissionApplicator::new(self.repo, actor)
+                .require(db, &page, Permission::Update)
+                .await?;
         }
-        Ok(())
+        Ok(page)
     }
 
     async fn api_page_on(
