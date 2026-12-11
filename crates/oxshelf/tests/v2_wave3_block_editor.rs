@@ -941,7 +941,9 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         ds_title_publish_blocked["code"],
         "conversion_loss_confirmation_required"
     );
-    let ds_md_body = wiki
+    // Body-changing Markdown autosave without confirmation must fail with 409
+    // and leave the private-only drawing.scene intact and recoverable on reopen.
+    let ds_md_body_blocked = wiki
         .editor(
             Method::POST,
             &ds_draft,
@@ -950,10 +952,50 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
                 "expected_draft_generation": ds_after_title["draft_generation"],
                 "markdown": "Overwrote draft scene in Markdown",
             })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(
+        ds_md_body_blocked["code"],
+        "conversion_loss_confirmation_required"
+    );
+    assert!(
+        ds_md_body_blocked["warnings"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+    );
+    let ds_still_intact = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
+    assert_eq!(ds_still_intact["draft_has_block_only_scene"], true);
+    assert_eq!(
+        ds_still_intact["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "draft-1"
+    );
+
+    // After explicit confirmation, the body-changing Markdown autosave succeeds
+    // and returns refreshed conversion_warnings + lossless=false for the UI dialog.
+    let ds_md_body = wiki
+        .editor(
+            Method::POST,
+            &ds_draft,
+            Some(json!({
+                "expected_revision_count": ds_still_intact["revision_count"],
+                "expected_draft_generation": ds_still_intact["draft_generation"],
+                "markdown": "Overwrote draft scene in Markdown",
+                "confirm_conversion_loss": true,
+            })),
             StatusCode::OK,
         )
         .await?;
     assert_eq!(ds_md_body["draft_has_conversion_loss"], true);
+    assert_eq!(ds_md_body["lossless"], false);
+    assert!(
+        ds_md_body["conversion_warnings"]
+            .as_array()
+            .is_some_and(|list| list
+                .iter()
+                .any(|w| { w.as_str().is_some_and(|s| s.contains("drawing scene")) })),
+        "autosave response must include refreshed conversion_warnings"
+    );
     let ds_after_body = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
     assert_eq!(ds_after_body["draft_has_conversion_loss"], true);
     let ds_body_publish_blocked = wiki
@@ -971,6 +1013,154 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
     assert_eq!(
         ds_body_publish_blocked["code"],
         "conversion_loss_confirmation_required"
+    );
+
+    // Finding 2 regression: unpublished Markdown draft pages support title-only
+    // scene preservation, unconfirmed body-change blocking, and confirmed publish.
+    let unpub = wiki
+        .repo
+        .create_draft_page_with_input(
+            &wiki.admin,
+            wiki.book.key.id,
+            None,
+            &oxshelf_core::revisions::PageInput {
+                name: Some("Unpublished MD"),
+                editor: Some("markdown"),
+                markdown: Some("# Initial Draft"),
+                html: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let up_doc = format!("/ajax/pages/{}/doc", unpub.entity.key.id);
+    let up_draft = format!("/ajax/pages/{}/doc-draft", unpub.entity.key.id);
+    let up_publish = format!("/ajax/pages/{}/doc-publish", unpub.entity.key.id);
+    let up_open = wiki.editor(Method::GET, &up_doc, None, StatusCode::OK).await?;
+    let up_block_doc = json!({
+        "type": "doc",
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Unpublished scene"}]},
+            {"type": "drawing", "attrs": {"kind": "excalidraw", "alt": "Unpub", "scene": {"elements": [{"id": "unpub-1"}]}}}
+        ]
+    });
+    let up_saved = wiki
+        .editor(
+            Method::POST,
+            &up_draft,
+            Some(edit(&up_open, up_block_doc)),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(up_saved["draft_has_block_only_scene"], true);
+    let up_reopen = wiki.editor(Method::GET, &up_doc, None, StatusCode::OK).await?;
+    let up_derived_md = up_reopen["raw_markdown"]
+        .as_str()
+        .expect("unpublished derived markdown")
+        .to_owned();
+    let up_title_save = wiki
+        .editor(
+            Method::POST,
+            &up_draft,
+            Some(json!({
+                "expected_revision_count": up_reopen["revision_count"],
+                "expected_draft_generation": up_reopen["draft_generation"],
+                "name": "Unpublished MD Renamed",
+                "markdown": up_derived_md,
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(up_title_save["draft_has_block_only_scene"], true);
+    let up_body_blocked = wiki
+        .editor(
+            Method::POST,
+            &up_draft,
+            Some(json!({
+                "expected_revision_count": up_reopen["revision_count"],
+                "expected_draft_generation": up_title_save["draft_generation"],
+                "markdown": "# Changed Unpublished Body",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(up_body_blocked["code"], "conversion_loss_confirmation_required");
+    let up_still_has_scene = wiki.editor(Method::GET, &up_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        up_still_has_scene["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "unpub-1"
+    );
+    let up_publish_blocked = wiki
+        .editor(
+            Method::POST,
+            &up_publish,
+            Some(json!({
+                "expected_revision_count": up_still_has_scene["revision_count"],
+                "expected_draft_generation": up_still_has_scene["draft_generation"],
+                "name": "Unpublished MD Final",
+                "markdown": "# Published Markdown Draft",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(
+        up_publish_blocked["code"],
+        "conversion_loss_confirmation_required"
+    );
+    assert!(
+        up_publish_blocked["warnings"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+    );
+    let up_published = wiki
+        .editor(
+            Method::POST,
+            &up_publish,
+            Some(json!({
+                "expected_revision_count": up_still_has_scene["revision_count"],
+                "expected_draft_generation": up_still_has_scene["draft_generation"],
+                "name": "Unpublished MD Final",
+                "markdown": "# Published Markdown Draft",
+                "confirm_conversion_loss": true,
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(up_published["draft"], false);
+    assert_eq!(up_published["revision_count"], 1);
+    assert_eq!(up_published["name"], "Unpublished MD Final");
+
+    // Finding 3 regression: on a canonical Markdown page with empty Markdown
+    // projection, a legacy HTML autosave with changed HTML must not be hidden
+    // behind the canonical empty block doc on reopen.
+    let empty_canonical = wiki.page("Empty Canonical", "markdown", "", Some("")).await?;
+    let ec_doc = format!("/ajax/pages/{}/doc", empty_canonical.entity.key.id);
+    let ec_publish = format!("/ajax/pages/{}/doc-publish", empty_canonical.entity.key.id);
+    let ec_open = wiki.editor(Method::GET, &ec_doc, None, StatusCode::OK).await?;
+    wiki.editor(
+        Method::POST,
+        &ec_publish,
+        Some(edit(
+            &ec_open,
+            json!({"type": "doc", "content": [{"type": "paragraph"}]}),
+        )),
+        StatusCode::OK,
+    )
+    .await?;
+    wiki.repo
+        .save_draft(
+            &wiki.admin,
+            empty_canonical.entity.key.id,
+            &oxshelf_core::revisions::PageInput {
+                html: Some("<p>Legacy HTML Draft Body</p>"),
+                markdown: Some(""),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ec_reopen = wiki.editor(Method::GET, &ec_doc, None, StatusCode::OK).await?;
+    assert_eq!(
+        ec_reopen["doc"]["content"][0]["content"][0]["text"], "Legacy HTML Draft Body",
+        "reopen must expose the edited legacy HTML draft instead of substituting the empty canonical doc"
     );
     Ok(())
 }

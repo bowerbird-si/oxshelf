@@ -77,6 +77,16 @@ pub enum DomainError {
         /// Generation token required to discard the stale private draft.
         draft_generation: u64,
     },
+    /// Publishing or saving this edit would discard block-only data or legacy markup without confirmation.
+    ///
+    /// ```
+    /// let err = oxshelf_core::DomainError::ConversionLossConfirmationRequired(vec![
+    ///     "Publishing Markdown source will discard embedded drawing scene data.".into(),
+    /// ]);
+    /// assert_eq!(err.to_string(), "conversion loss confirmation required");
+    /// ```
+    #[error("conversion loss confirmation required")]
+    ConversionLossConfirmationRequired(Vec<String>),
     /// Rejected or unprocessable HTML.
     #[error("HTML purification failed")]
     Html(#[from] laravel_rust_purifier::PurifierError),

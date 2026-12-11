@@ -197,7 +197,7 @@ export async function mountEditor(options) {
     };
   }
 
-  async function save(force = false) {
+  async function save(force = false, confirmLoss = false) {
     clearTimeout(timer);
     if (flight) {
       await flight;
@@ -206,7 +206,7 @@ export async function mountEditor(options) {
     }
     if (signal.aborted || conflict || version === saved || (busy && !force)) return;
     const sending = version;
-    const data = draftPayload();
+    const data = confirmLoss ? { ...draftPayload(), confirm_conversion_loss: true } : draftPayload();
     setStatus('Saving…');
     flight = (async () => {
       try {
@@ -215,6 +215,12 @@ export async function mountEditor(options) {
         state.draft_generation = result.draft_generation;
         state.revision_count = result.revision_count;
         state.has_private_draft = true;
+        if (Array.isArray(result.conversion_warnings)) {
+          state.conversion_warnings = result.conversion_warnings;
+        }
+        if (typeof result.lossless === 'boolean') {
+          state.lossless = result.lossless;
+        }
         if (typeof result.draft_has_conversion_loss === 'boolean') {
           state.draft_has_conversion_loss = result.draft_has_conversion_loss;
         }
@@ -226,8 +232,19 @@ export async function mountEditor(options) {
         }
         saved = sending;
         setStatus(saved === version ? 'Draft saved' : 'Unsaved');
+        redrawAlerts();
       } catch (error) {
-        if (!signal.aborted) captureConflict(error);
+        if (signal.aborted) return;
+        if (error.data?.code === 'conversion_loss_confirmation_required') {
+          failed = true;
+          if (Array.isArray(error.data.warnings)) {
+            state.conversion_warnings = error.data.warnings;
+          }
+          setStatus('Confirmation required');
+          confirmDraftLoss(error.data.warnings ?? state.conversion_warnings);
+        } else {
+          captureConflict(error);
+        }
       }
     })();
     await flight;
@@ -292,6 +309,36 @@ export async function mountEditor(options) {
     modal.showModal();
   }
 
+  function confirmDraftLoss(warnings = state.conversion_warnings) {
+    if (dialog?.open) return;
+    modal('Discard embedded drawing scene?', (layout, modal) => {
+      layout.append(element('p', {}, 'Saving Markdown source will overwrite your private block draft and discard its drawing scene:'));
+      warningList(layout, warnings);
+      const actions = element('div', { className: 'ox-edit-dialog-actions' });
+      actions.append(button('Keep drawing', async () => {
+        modal.close();
+        try {
+          state = await request(endpoint);
+          signal.throwIfAborted();
+          failed = false;
+          version = saved = 0;
+          mode = 'blocks';
+          title.value = state.name;
+          renderEditor();
+          setStatus(state.has_private_draft ? 'Draft saved' : 'No private draft');
+          redrawAlerts();
+        } catch (error) {
+          if (!signal.aborted) captureConflict(error);
+        }
+      }), button('Discard scene & save Markdown', () => {
+        modal.close();
+        failed = false;
+        void save(true, true);
+      }, 'default'));
+      layout.append(actions);
+    });
+  }
+
   function confirmConversion(warnings = state.conversion_warnings) {
     if (dialog?.open) return;
     modal('Publish with conversion losses?', (layout, modal) => {
@@ -318,8 +365,10 @@ export async function mountEditor(options) {
       if (markdownDiscardsScene && !list.includes('Publishing Markdown source will discard embedded drawing scene data.')) {
         list.push('Publishing Markdown source will discard embedded drawing scene data.');
       }
-      confirmConversion(list);
-      return;
+      if (list.length > 0) {
+        confirmConversion(list);
+        return;
+      }
     }
     busy = true;
     editing.inert = title.inert = true;

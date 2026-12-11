@@ -97,6 +97,15 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
 }
 
 async fn conflict(req: &WebRequest<'_>, id: u64, error: DomainError) -> Result<Response> {
+    if let DomainError::ConversionLossConfirmationRequired(warnings) = error {
+        return Ok(response(
+            StatusCode::CONFLICT,
+            json!({
+                "code": "conversion_loss_confirmation_required",
+                "warnings": warnings
+            }),
+        ));
+    }
     let (code, revision, generation) = match error {
         DomainError::RevisionConflict { actual, .. } => ("revision_conflict", Some(actual), None),
         DomainError::DraftGenerationConflict { actual, .. } => {
@@ -199,12 +208,19 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             let mut input = PageDocDraftInput::new(doc, revision, generation);
             input.name = edit.name;
             return match repo.save_page_doc_draft(actor, id, &input).await {
-                Ok(saved) => Ok(Json(json!({
-                    "revision_count": saved.revision_count,
-                    "draft_generation": saved.draft_generation,
-                    "draft_has_conversion_loss": saved.draft_has_conversion_loss
-                }))
-                .into_response()),
+                Ok(saved) => {
+                    let state = repo.load_page_doc_for_edit(actor, id).await?;
+                    Ok(Json(json!({
+                        "revision_count": saved.revision_count,
+                        "draft_generation": saved.draft_generation,
+                        "conversion_warnings": warnings(&state),
+                        "lossless": state.lossless,
+                        "draft_has_conversion_loss": state.draft_has_conversion_loss,
+                        "markdown_has_scene_loss": state.markdown_has_scene_loss,
+                        "draft_has_block_only_scene": state.draft_has_block_only_scene
+                    }))
+                    .into_response())
+                }
                 Err(error) => conflict(req, id, error).await,
             };
         }
@@ -270,12 +286,17 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             }
             repo.publish_markdown_doc(actor, id, &input, generation).await
         } else {
-            return match repo.save_markdown_doc_draft(actor, id, &input, generation).await {
+            return match repo
+                .save_markdown_doc_draft(actor, id, &input, generation, edit.confirm_conversion_loss)
+                .await
+            {
                 Ok(saved_generation) => {
                     let saved = repo.load_page_doc_for_edit(actor, id).await?;
                     Ok(Json(json!({
                         "revision_count": revision,
                         "draft_generation": saved_generation,
+                        "conversion_warnings": warnings(&saved),
+                        "lossless": saved.lossless,
                         "draft_has_conversion_loss": saved.draft_has_conversion_loss,
                         "markdown_has_scene_loss": saved.markdown_has_scene_loss,
                         "draft_has_block_only_scene": saved.draft_has_block_only_scene

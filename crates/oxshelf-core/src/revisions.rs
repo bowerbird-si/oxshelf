@@ -515,18 +515,21 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<SavedDraft> {
-        self.save_draft_with_generation(actor, page_id, input, None)
+        self.save_draft_with_generation(actor, page_id, input, None, true)
             .await
             .map(|(saved, _)| saved)
     }
 
     /// Saves a Markdown autosave only if both editor preconditions still hold.
     ///
+    /// When `confirm_conversion_loss` is `false`, a body-changing Markdown save
+    /// refuses to overwrite a private block draft that contains a drawing scene.
+    ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
     /// use oxshelf_core::revisions::PageInput;
     /// let input = PageInput { markdown: Some("# Notes"), expected_revision_count: Some(1), ..Default::default() };
-    /// repo.save_markdown_doc_draft(actor, 7, &input, 0).await?;
+    /// repo.save_markdown_doc_draft(actor, 7, &input, 0, false).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -536,8 +539,9 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
         generation: u64,
+        confirm_conversion_loss: bool,
     ) -> DomainResult<u64> {
-        self.save_draft_with_generation(actor, page_id, input, Some(generation))
+        self.save_draft_with_generation(actor, page_id, input, Some(generation), confirm_conversion_loss)
             .await
             .map(|(_, generation)| generation)
     }
@@ -548,6 +552,7 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
         generation: Option<u64>,
+        confirm_conversion_loss: bool,
     ) -> DomainResult<(SavedDraft, u64)> {
         if actor.is_guest() {
             return Err(DomainError::Forbidden);
@@ -602,6 +607,18 @@ impl Repository {
             let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
                 draft.has_block_only_scene() && input.markdown == Some(draft.markdown())
             });
+            if generation.is_some()
+                && !confirm_conversion_loss
+                && !preserves_scene_draft
+                && (input.html.is_some() || input.markdown.is_some())
+                && existing
+                    .as_ref()
+                    .is_some_and(|draft| draft.has_block_only_scene())
+            {
+                return Err(DomainError::ConversionLossConfirmationRequired(vec![
+                    block_doc::SCENE_LOSS_WARNING.into(),
+                ]));
+            }
             if let Some(draft) = existing.as_ref().filter(|_| preserves_scene_draft) {
                 page.html = published_snapshot.html.clone();
                 page.text = published_snapshot.text.clone();
@@ -743,6 +760,18 @@ impl Repository {
                 && existing.as_ref().is_some_and(|draft| {
                     draft.has_block_only_scene() && input.markdown == Some(draft.markdown())
                 });
+            if generation.is_some()
+                && !confirm_conversion_loss
+                && body_supplied
+                && !preserves_scene_draft
+                && existing
+                    .as_ref()
+                    .is_some_and(|draft| draft.has_block_only_scene())
+            {
+                return Err(DomainError::ConversionLossConfirmationRequired(vec![
+                    block_doc::SCENE_LOSS_WARNING.into(),
+                ]));
+            }
             let id = if let (Some(id), Some(draft)) = (id, existing.as_ref())
                 && (!body_supplied || preserves_scene_draft)
             {
@@ -987,7 +1016,52 @@ impl Repository {
         };
         let previous = page.entity.clone();
         if page.draft && api.is_none() {
-            return Err(DomainError::Invalid("page is not published"));
+            if generation.is_none() {
+                return Err(DomainError::Invalid("page is not published"));
+            }
+            let book = page.entity.book_id.ok_or(DomainError::NotFound)?;
+            let chapter = page.entity.chapter_id.filter(|id| *id != 0);
+            let parent = self.lock_parent(&mut tx, book, chapter).await?;
+            PermissionApplicator::new(self, actor)
+                .require(&mut tx, &parent, Permission::PageCreate)
+                .await?;
+            if let Some(parent_id) = self.page_parent_on(&mut tx, page_id).await? {
+                self.validate_sub_page_parent_on(&mut tx, actor, book, chapter, parent_id)
+                    .await?;
+            }
+            let private = self.private_doc_on(&mut tx, actor, &page).await?;
+            let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+            let actor_high_water = self
+                .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                .await?;
+            self.advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                high_water.max(actor_high_water),
+            )
+            .await?;
+            let mut publish_input = input.clone();
+            if publish_input.name.is_none()
+                && let Some(draft) = private.as_ref()
+            {
+                publish_input.name = Some(draft.title());
+            }
+            let (page, activity) = self
+                .publish_on(&mut tx, actor, page, &publish_input, None)
+                .await?;
+            self.emit_entity_event(&mut tx, EntityEvent::Published(key(page_id)))
+                .await?;
+            self.save_entity_tags(&mut tx, key(page_id), input.tags.as_deref())
+                .await?;
+            crate::sorting::BookSorter::new(self)
+                .run_assigned_on(&mut tx, page.entity.book_id, &[page.entity.key])
+                .await?;
+            let page = self.page_on(&mut tx, page_id).await?;
+            self.commit_with_activities(tx, [&activity]).await?;
+            return Ok(page);
         }
         check_revision_count(input.expected_revision_count, &page)?;
         let mut editor = input.editor;

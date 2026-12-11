@@ -409,7 +409,16 @@ impl Projection {
     }
 }
 
-const SCENE_LOSS_WARNING: &str = "Publishing Markdown source will discard embedded drawing scene data.";
+pub(crate) const SCENE_LOSS_WARNING: &str =
+    "Publishing Markdown source will discard embedded drawing scene data.";
+
+fn preserves_canonical_doc(draft: &PrivateDoc, page: &Page, canonical_blocks: bool) -> bool {
+    draft.json.is_none()
+        && canonical_blocks
+        && page.editor == "markdown"
+        && draft.markdown == page.markdown
+        && ((!page.markdown.is_empty() && draft.html.is_empty()) || draft.html == page.html)
+}
 
 pub(super) struct PrivateDoc {
     revision_id: u32,
@@ -635,9 +644,19 @@ impl Repository {
     ) -> DomainResult<(UserContext, Page)> {
         let (actor, page) = self.block_editor_on(db, actor, id).await?;
         let private = self.private_doc_on(db, &actor, &page).await?;
+        let latest_version = if private.is_some() && !page.draft {
+            self.latest_version_on(db, id).await?
+        } else {
+            None
+        };
+        let high_water = if page.draft {
+            self.draft_high_water_on(db, id).await?
+        } else {
+            0
+        };
         let actor_high_water = self.actor_draft_generation_on(db, id, actor.id()).await?;
         if let Some(draft) = &private
-            && draft.is_stale(&page, self.latest_version_on(db, id).await?)
+            && draft.is_stale(&page, latest_version)
         {
             return Err(DomainError::StaleDraftConflict {
                 base_revision: draft.base_revision,
@@ -649,12 +668,10 @@ impl Repository {
         check_revision_count(Some(revision), &page)?;
         check_generation(
             generation,
-            effective_generation(&page, private.as_ref(), 0, actor_high_water),
+            effective_generation(&page, private.as_ref(), high_water, actor_high_water),
         )?;
-        if page.draft || page.editor != "markdown" {
-            return Err(DomainError::Invalid(
-                "source mode requires a published Markdown page",
-            ));
+        if page.editor != "markdown" {
+            return Err(DomainError::Invalid("source mode requires a Markdown page"));
         }
         Ok((actor, page))
     }
@@ -1115,8 +1132,7 @@ impl Repository {
                 })
             }
             Some(draft) => {
-                let preserves_canonical =
-                    draft.json.is_none() && canonical_blocks && draft.markdown == page.markdown;
+                let preserves_canonical = preserves_canonical_doc(&draft, &page, canonical_blocks);
                 let mut active = if preserves_canonical {
                     lossless_projection(base.doc)
                 } else {
@@ -1314,7 +1330,7 @@ impl Repository {
             combined_warnings.extend(base_warnings);
         } else if private
             .as_ref()
-            .is_some_and(|draft| draft.json.is_none() && draft.markdown != page.markdown)
+            .is_some_and(|draft| draft.json.is_none() && !preserves_canonical_doc(draft, &page, true))
             && canonical.as_ref().is_some_and(Doc::has_block_only_scene)
         {
             combined_warnings.push(ConversionWarning::from_message(SCENE_LOSS_WARNING.into()));
