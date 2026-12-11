@@ -257,8 +257,9 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
                 && (current.draft_has_block_only_scene || submitted_md != current.published_markdown);
             if !edit.confirm_conversion_loss && (current.draft_has_conversion_loss || discards_scene) {
                 let mut list: Vec<String> = warnings(&current).into_iter().map(str::to_owned).collect();
-                if discards_scene {
-                    list.push("Publishing Markdown source will discard embedded drawing scene data.".into());
+                let scene_warning = "Publishing Markdown source will discard embedded drawing scene data.";
+                if discards_scene && !list.iter().any(|w| w == scene_warning) {
+                    list.push(scene_warning.into());
                 }
                 return Ok(response(
                     StatusCode::CONFLICT,
@@ -270,12 +271,17 @@ async fn edit(req: &WebRequest<'_>, id: u64, publish: bool) -> Result<Response> 
             repo.publish_markdown_doc(actor, id, &input, generation).await
         } else {
             return match repo.save_markdown_doc_draft(actor, id, &input, generation).await {
-                Ok(saved_generation) => Ok(Json(json!({
-                    "revision_count": revision,
-                    "draft_generation": saved_generation,
-                    "draft_has_conversion_loss": current.draft_has_conversion_loss
-                }))
-                .into_response()),
+                Ok(saved_generation) => {
+                    let saved = repo.load_page_doc_for_edit(actor, id).await?;
+                    Ok(Json(json!({
+                        "revision_count": revision,
+                        "draft_generation": saved_generation,
+                        "draft_has_conversion_loss": saved.draft_has_conversion_loss,
+                        "markdown_has_scene_loss": saved.markdown_has_scene_loss,
+                        "draft_has_block_only_scene": saved.draft_has_block_only_scene
+                    }))
+                    .into_response())
+                }
                 Err(error) => conflict(req, id, error).await,
             };
         }

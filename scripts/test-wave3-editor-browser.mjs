@@ -327,21 +327,29 @@ async function run() {
   await cdp.waitFor(visible('#prose'), 'Markdown publish after confirmation');
   assert.equal(await cdp.eval("document.querySelector('#prose strong')?.textContent"), 'body');
 
-  // Warning-free Setext Markdown must also survive a title-only edit in Blocks.
+  // Warning-free Setext Markdown draft must survive a title-only edit AND
+  // direct Publish in Blocks mode without being rewritten to ATX headings.
   await navigate(fixture.setext, "document.querySelector('#prose') !== null");
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'Setext CodeMirror mode');
+  await cdp.eval(`${markdownContent}.focus()`);
+  await keys('a', 'KeyA', 2);
+  await cdp.send('Input.insertText', { text: 'Setext Draft\n============\n\nDraft body' });
+  await cdp.waitFor(status('Draft saved'), 'Setext draft autosave');
   await clickText('Switch to Blocks');
   await cdp.waitFor(visible('.tiptap'), 'Setext Blocks mode');
   await cdp.eval(`(() => {
     const input = document.querySelector('.ox-edit-title');
-    input.value = 'Setext Renamed';
+    input.value = 'Setext Direct Publish';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await clickText('Switch to Markdown');
-  await cdp.waitFor(markdownVisible, 'Setext CodeMirror restored');
-  assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('==============')`),
-    'title-only block switch preserved Setext underline heading');
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'Setext direct publish from Blocks');
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'reopen published Setext page in CodeMirror');
+  assert.ok(await cdp.eval(`${markdownContent}?.textContent.includes('Setext Draft') && ${markdownContent}?.textContent.includes('============')`),
+    'direct Blocks publish preserved Setext underline heading verbatim');
+  assert.equal(await cdp.eval("document.querySelector('.ox-edit-title')?.value"), 'Setext Direct Publish');
   await clickText('Cancel');
 
   phase = 'diagram';

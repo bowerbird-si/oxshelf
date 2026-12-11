@@ -783,6 +783,66 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         still_scene["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
         "box-1"
     );
+    // Title-only Markdown autosave over a published canonical scene page must
+    // preserve the canonical scene when switching back to Blocks, while a body
+    // edit in Markdown must carry the scene-loss gate into Blocks publish too.
+    let scene_draft_route = format!("{scene_doc_route}-draft");
+    let title_only_md_draft = wiki
+        .editor(
+            Method::POST,
+            &scene_draft_route,
+            Some(json!({
+                "expected_revision_count": still_scene["revision_count"],
+                "expected_draft_generation": still_scene["draft_generation"],
+                "name": "Scene Draft Title Only",
+                "markdown": unchanged_md,
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    let reopen_title_only = wiki
+        .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
+        .await?;
+    assert_eq!(reopen_title_only["lossless"], true);
+    assert_eq!(
+        reopen_title_only["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "box-1"
+    );
+    let body_edit_md_draft = wiki
+        .editor(
+            Method::POST,
+            &scene_draft_route,
+            Some(json!({
+                "expected_revision_count": reopen_title_only["revision_count"],
+                "expected_draft_generation": title_only_md_draft["draft_generation"],
+                "markdown": "Edited markdown over published scene",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(body_edit_md_draft["draft_has_conversion_loss"], true);
+    let reopen_edited_md = wiki
+        .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
+        .await?;
+    assert_eq!(reopen_edited_md["lossless"], false);
+    let blocks_blocked = wiki
+        .editor(
+            Method::POST,
+            &scene_publish,
+            Some(edit(&reopen_edited_md, reopen_edited_md["doc"].clone())),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(blocks_blocked["code"], "conversion_loss_confirmation_required");
+    let discarded_scene_md = wiki
+        .editor(
+            Method::DELETE,
+            &scene_draft_route,
+            Some(json!({"expected_draft_generation": reopen_edited_md["draft_generation"]})),
+            StatusCode::OK,
+        )
+        .await?;
+    let still_scene = discarded_scene_md["page"].clone();
     let scene_blocked = wiki
         .editor(
             Method::POST,
@@ -812,6 +872,106 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .editor(Method::GET, &scene_doc_route, None, StatusCode::OK)
         .await?;
     assert_eq!(after_discard_scene["markdown_has_scene_loss"], false);
+
+    // A scene held ONLY in a private block draft over a lossless Markdown base
+    // must survive title-only Markdown autosaves and enforce confirmation across
+    // reopen and Markdown body edits.
+    let draft_scene_page = wiki
+        .page("Draft Only Scene", "markdown", "", Some("# Lossless Base"))
+        .await?;
+    let ds_doc = route(&draft_scene_page);
+    let ds_draft = format!("{ds_doc}-draft");
+    let ds_publish = format!("{ds_doc}-publish");
+    let ds_open = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
+    assert_eq!(ds_open["lossless"], true);
+    let ds_block_doc = json!({
+        "type": "doc",
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "Draft scene intro"}]},
+            {"type": "drawing", "attrs": {"kind": "excalidraw", "alt": "Draft", "scene": {"elements": [{"id": "draft-1"}]}}}
+        ]
+    });
+    let ds_saved = wiki
+        .editor(
+            Method::POST,
+            &ds_draft,
+            Some(edit(&ds_open, ds_block_doc)),
+            StatusCode::OK,
+        )
+        .await?;
+    let ds_reopen = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
+    assert_eq!(ds_reopen["draft_has_block_only_scene"], true);
+    let ds_derived_md = ds_reopen["raw_markdown"]
+        .as_str()
+        .expect("draft derived markdown")
+        .to_owned();
+    let ds_md_title = wiki
+        .editor(
+            Method::POST,
+            &ds_draft,
+            Some(json!({
+                "expected_revision_count": ds_reopen["revision_count"],
+                "expected_draft_generation": ds_saved["draft_generation"],
+                "name": "Draft Only Scene Renamed",
+                "markdown": ds_derived_md,
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ds_md_title["draft_has_block_only_scene"], true);
+    let ds_after_title = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
+    assert_eq!(ds_after_title["draft_has_block_only_scene"], true);
+    assert_eq!(
+        ds_after_title["doc"]["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "draft-1"
+    );
+    let ds_title_publish_blocked = wiki
+        .editor(
+            Method::POST,
+            &ds_publish,
+            Some(json!({
+                "expected_revision_count": ds_after_title["revision_count"],
+                "expected_draft_generation": ds_after_title["draft_generation"],
+                "markdown": ds_derived_md,
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(
+        ds_title_publish_blocked["code"],
+        "conversion_loss_confirmation_required"
+    );
+    let ds_md_body = wiki
+        .editor(
+            Method::POST,
+            &ds_draft,
+            Some(json!({
+                "expected_revision_count": ds_after_title["revision_count"],
+                "expected_draft_generation": ds_after_title["draft_generation"],
+                "markdown": "Overwrote draft scene in Markdown",
+            })),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(ds_md_body["draft_has_conversion_loss"], true);
+    let ds_after_body = wiki.editor(Method::GET, &ds_doc, None, StatusCode::OK).await?;
+    assert_eq!(ds_after_body["draft_has_conversion_loss"], true);
+    let ds_body_publish_blocked = wiki
+        .editor(
+            Method::POST,
+            &ds_publish,
+            Some(json!({
+                "expected_revision_count": ds_after_body["revision_count"],
+                "expected_draft_generation": ds_after_body["draft_generation"],
+                "markdown": "Overwrote draft scene in Markdown",
+            })),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+    assert_eq!(
+        ds_body_publish_blocked["code"],
+        "conversion_loss_confirmation_required"
+    );
     Ok(())
 }
 

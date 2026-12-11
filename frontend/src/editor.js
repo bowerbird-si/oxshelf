@@ -159,21 +159,24 @@ export async function mountEditor(options) {
     }
   }
 
-  function draftPayload() {
+  function preserveSourceMarkdown() {
     // On a Markdown-sourced page, a title-only edit in Blocks mode must not
     // overwrite the private draft's Markdown (including warning-free Setext
     // headings or lossy HTML) with derived block output.
-    const preserveSourceMarkdown = mode === 'blocks'
+    return mode === 'blocks'
       && state.editor === 'markdown'
       && state.draft_mode === 'markdown'
       && !state.draft_has_conversion_loss
       && !blockBodyDirty
       && state.raw_markdown != null;
+  }
+
+  function draftPayload() {
     return {
       name: title.value,
       expected_revision_count: state.revision_count,
       expected_draft_generation: state.draft_generation,
-      ...(preserveSourceMarkdown
+      ...(preserveSourceMarkdown()
         ? { markdown: state.raw_markdown }
         : mode === 'blocks'
           ? { doc: toWire(blocks.getJSON()) }
@@ -186,7 +189,11 @@ export async function mountEditor(options) {
       name: title.value,
       expected_revision_count: state.revision_count,
       expected_draft_generation: state.draft_generation,
-      ...(mode === 'blocks' ? { doc: toWire(blocks.getJSON()) } : { markdown: source.state.doc.toString() }),
+      ...(preserveSourceMarkdown() && state.lossless
+        ? { markdown: state.raw_markdown }
+        : mode === 'blocks'
+          ? { doc: toWire(blocks.getJSON()) }
+          : { markdown: source.state.doc.toString() }),
     };
   }
 
@@ -210,6 +217,12 @@ export async function mountEditor(options) {
         state.has_private_draft = true;
         if (typeof result.draft_has_conversion_loss === 'boolean') {
           state.draft_has_conversion_loss = result.draft_has_conversion_loss;
+        }
+        if (typeof result.markdown_has_scene_loss === 'boolean') {
+          state.markdown_has_scene_loss = result.markdown_has_scene_loss;
+        }
+        if (typeof result.draft_has_block_only_scene === 'boolean') {
+          state.draft_has_block_only_scene = result.draft_has_block_only_scene;
         }
         saved = sending;
         setStatus(saved === version ? 'Draft saved' : 'Unsaved');

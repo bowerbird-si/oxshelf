@@ -594,33 +594,107 @@ impl Repository {
         let published_snapshot = page.clone();
         self.apply_page_input(actor, &mut page, input)?;
         let saved = if page.draft {
-            self.write_page(&mut tx, actor, &page).await?;
-            let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
-            let actor_high_water = self
-                .actor_draft_generation_on(&mut tx, page_id, actor.id())
-                .await?;
-            self.advance_draft_generation(
-                &mut tx,
-                page_id,
-                actor.id(),
-                high_water,
-                actor_high_water,
-                high_water,
-            )
-            .await?;
-            if input.html.is_some() || input.markdown.is_some() {
-                block_doc::invalidate_page_doc(&mut tx, &self.prefix, page_id).await?;
-                self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
-            } else if input.name.is_some() {
+            let existing = if generation.is_some() {
+                self.private_doc_on(&mut tx, actor, &published_snapshot).await?
+            } else {
+                None
+            };
+            let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
+                draft.has_block_only_scene() && input.markdown == Some(draft.markdown())
+            });
+            if let Some(draft) = existing.as_ref().filter(|_| preserves_scene_draft) {
+                page.html = published_snapshot.html.clone();
+                page.text = published_snapshot.text.clone();
+                page.markdown = published_snapshot.markdown.clone();
+                self.write_page(&mut tx, actor, &page).await?;
                 let revs = self.table("page_revisions");
                 crate::db::query(AssertSqlSafe(format!(
-                    "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE page_id=? AND created_by=? AND type='update_draft'"
+                    "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
                 )))
                 .bind(&page.entity.name)
-                .bind(page_id)
-                .bind(actor.id())
+                .bind(draft.revision_id())
                 .execute(&mut *tx)
                 .await?;
+                self.record_draft_metadata_generation(
+                    &mut tx,
+                    page_id,
+                    actor.id(),
+                    draft,
+                    draft.base_revision(),
+                    draft.is_known_stale(),
+                )
+                .await?;
+            } else {
+                self.write_page(&mut tx, actor, &page).await?;
+                if input.html.is_some() || input.markdown.is_some() {
+                    block_doc::invalidate_page_doc(&mut tx, &self.prefix, page_id).await?;
+                    if let Some(draft) = existing
+                        .as_ref()
+                        .filter(|d| d.has_block_only_scene() || d.has_warnings())
+                    {
+                        let revs = self.table("page_revisions");
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {revs} SET name=?,html=?,text=?,markdown=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+                        )))
+                        .bind(&page.entity.name)
+                        .bind(&page.html)
+                        .bind(&page.text)
+                        .bind(&page.markdown)
+                        .bind(draft.revision_id())
+                        .execute(&mut *tx)
+                        .await?;
+                        let _ = self
+                            .record_legacy_draft_generation(
+                                &mut tx,
+                                &published_snapshot,
+                                (actor.id(), draft.revision_id()),
+                                (draft.base_revision(), draft.is_known_stale()),
+                                &page.markdown,
+                                preflight_base.as_ref(),
+                            )
+                            .await?;
+                    } else {
+                        let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+                        let actor_high_water = self
+                            .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                            .await?;
+                        self.advance_draft_generation(
+                            &mut tx,
+                            page_id,
+                            actor.id(),
+                            high_water,
+                            actor_high_water,
+                            high_water,
+                        )
+                        .await?;
+                        self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
+                    }
+                } else {
+                    let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+                    let actor_high_water = self
+                        .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                        .await?;
+                    self.advance_draft_generation(
+                        &mut tx,
+                        page_id,
+                        actor.id(),
+                        high_water,
+                        actor_high_water,
+                        high_water,
+                    )
+                    .await?;
+                    if input.name.is_some() {
+                        let revs = self.table("page_revisions");
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {revs} SET name=?,updated_at=CURRENT_TIMESTAMP WHERE page_id=? AND created_by=? AND type='update_draft'"
+                        )))
+                        .bind(&page.entity.name)
+                        .bind(page_id)
+                        .bind(actor.id())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
             }
             let draft = self.page_on(&mut tx, page_id).await?;
             self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
@@ -665,8 +739,12 @@ impl Repository {
                 None => (Some(page.revision_count), false),
             };
             let body_supplied = input.html.is_some() || input.markdown.is_some();
+            let preserves_scene_draft = generation.is_some()
+                && existing.as_ref().is_some_and(|draft| {
+                    draft.has_block_only_scene() && input.markdown == Some(draft.markdown())
+                });
             let id = if let (Some(id), Some(draft)) = (id, existing.as_ref())
-                && !body_supplied
+                && (!body_supplied || preserves_scene_draft)
             {
                 let title = if input.name.is_some() {
                     page.entity.name.as_str()
@@ -714,15 +792,16 @@ impl Repository {
                     self.insert_revision(&mut tx, actor.id(), &page, "update_draft", None)
                         .await?
                 };
-                self.record_legacy_draft_generation(
-                    &mut tx,
-                    &published_snapshot,
-                    actor.id(),
-                    id,
-                    (base_revision, known_stale),
-                    preflight_base.as_ref(),
-                )
-                .await?;
+                let _ = self
+                    .record_legacy_draft_generation(
+                        &mut tx,
+                        &published_snapshot,
+                        (actor.id(), id),
+                        (base_revision, known_stale),
+                        &page.markdown,
+                        preflight_base.as_ref(),
+                    )
+                    .await?;
                 id
             };
             SavedDraft::Update(self.revision_on(&mut tx, page_id, id, "update_draft").await?)
