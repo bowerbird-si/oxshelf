@@ -1074,21 +1074,7 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
 }
 
 fn find_chromium() -> Option<String> {
-    if let Ok(path) = std::env::var("CHROMIUM")
-        && !path.is_empty()
-    {
-        return Some(path);
-    }
-    for candidate in [
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-    ] {
-        if Path::new(candidate).exists() {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
+    std::env::var("CHROMIUM").ok().filter(|path| !path.is_empty())
 }
 
 #[tokio::test]

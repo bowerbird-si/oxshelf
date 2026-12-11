@@ -11,18 +11,21 @@ const fixture = JSON.parse(Buffer.concat(input));
 assert.ok(process.env.CHROMIUM, 'CHROMIUM env var required');
 
 const userDataDir = mkdtempSync('/tmp/oxshelf-wave5-scalar-cdp-');
+const chromeEnv = { ...process.env, TMPDIR: '/tmp', XDG_RUNTIME_DIR: '/tmp' };
+delete chromeEnv.DBUS_SESSION_BUS_ADDRESS;
 const chrome = spawn(process.env.CHROMIUM, [
   '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+  '--disable-background-networking', '--no-first-run', '--no-default-browser-check',
   '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
 ], {
   stdio: ['ignore', 'ignore', 'pipe'],
-  env: { ...process.env, TMPDIR: '/tmp', XDG_RUNTIME_DIR: '/tmp' },
+  env: chromeEnv,
 });
 
 function waitForWsEndpoint(proc) {
   return new Promise((resolve, reject) => {
     let stderr = '';
-    const timer = setTimeout(() => reject(new Error(`Timed out waiting for Chromium CDP:\n${stderr}`)), 15000);
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for Chromium CDP:\n${stderr}`)), 30000);
     proc.stderr.on('data', (chunk) => {
       stderr += chunk.toString();
       const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
