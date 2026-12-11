@@ -1641,12 +1641,12 @@ async function run() {
   await navigate(`${fixture.managed}/edit?editor=wysiwyg2024`, visible('.tiptap'));
   const requestStart = requests.length;
   await click('[data-ox-media-open="images"]');
-  await cdp.waitFor(visible('#ox-image-upload'), 'images dialog visible');
+  await cdp.waitFor(visible('[data-ox-field="image-upload"]'), 'images dialog visible');
   await cdp.eval(`(async () => {
     const png = await fetch(${JSON.stringify(fixture.base + '/logo.png')}).then(r => r.blob());
     const files = new DataTransfer();
     files.items.add(new File([png], 'integration.png', { type: 'image/png' }));
-    const input = document.querySelector('#ox-image-upload');
+    const input = document.querySelector('[data-ox-field="image-upload"]');
     input.files = files.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
@@ -1676,11 +1676,11 @@ async function run() {
   await click('[data-ox-insert-image]');
   await cdp.waitFor(visible('.tiptap img'), 'media inserted into the block editor');
   await click('[data-ox-media-open="attachments"]');
-  await cdp.waitFor(visible('#ox-attachment-upload'), 'attachments tab');
+  await cdp.waitFor(visible('[data-ox-field="attachment-upload"]'), 'attachments tab');
   await cdp.eval(`(() => {
     const files = new DataTransfer();
     files.items.add(new File(['Reactive attachment'], 'integration.txt', { type: 'text/plain' }));
-    const input = document.querySelector('#ox-attachment-upload');
+    const input = document.querySelector('[data-ox-field="attachment-upload"]');
     input.files = files.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
@@ -1694,22 +1694,51 @@ async function run() {
   await clickText('Publish');
   await cdp.waitFor(`location.href === ${JSON.stringify(fixture.base + fixture.managed)} && ${visible('#prose img')}`, 'published route returns to reader');
 
-  phase = 'prose heading colliding with ox-media-dialog does not disable media manager';
-  assert.equal(await cdp.eval("document.getElementById('ox-media-dialog')?.tagName"), 'H2');
-  assert.equal(await cdp.eval("document.getElementById('ox-media-title')?.tagName"), 'H2');
+  phase = 'prose headings colliding with media and comment IDs do not break dialog or labels';
+  for (const headingId of [
+    'ox-media-dialog', 'ox-media-title', 'ox-image-upload', 'ox-attachment-upload',
+    'ox-attachment-name', 'ox-attachment-url', 'ox-media-search', 'ox-media-filter',
+    'ox-image-name', 'ox-comment-body', 'discussion-heading',
+  ]) {
+    assert.equal(await cdp.eval(`document.getElementById(${JSON.stringify(headingId)})?.tagName`), 'H2', headingId);
+  }
   assert.equal(await cdp.eval(`document.querySelector(${JSON.stringify(mediaDialogSelector)})?.getAttribute('aria-label')`), 'Media and attachments');
+  assert.equal(await cdp.eval("document.querySelector('#comments')?.getAttribute('aria-label')"), 'Discussion');
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(visible('.tiptap'), 'inline editor opens with colliding prose headings');
-  assert.equal(await cdp.eval("document.querySelector('[data-ox-media-open=\"images\"]')?.checkVisibility()"), true);
-  assert.equal(await cdp.eval("document.querySelector('[data-ox-media-open=\"attachments\"]')?.checkVisibility()"), true);
-  await click('[data-ox-media-open="attachments"]');
-  await cdp.waitFor(`${visible('#ox-attachment-upload')} && Boolean(document.querySelector(${JSON.stringify(mediaDialogSelector)})?.open)`, 'attachments tab opens despite colliding heading ID');
+  assert.equal(await cdp.eval("document.querySelector('#ox-editor-topbar [data-ox-media-open=\"images\"]')?.checkVisibility()"), true);
+  assert.equal(await cdp.eval("document.querySelector('#ox-editor-topbar [data-ox-media-open=\"attachments\"]')?.checkVisibility()"), true);
+  await click('#ox-editor-topbar [data-ox-media-open="attachments"]');
+  await cdp.waitFor(`${visible('[data-ox-field="attachment-upload"]')} && Boolean(document.querySelector(${JSON.stringify(mediaDialogSelector)})?.open)`, 'attachments tab opens from editor topbar despite colliding heading ID');
+  for (const field of ['attachment-upload', 'attachment-name', 'attachment-url']) {
+    assert.equal(await cdp.eval(`(() => {
+      const input = document.querySelector(${JSON.stringify(`${mediaDialogSelector} [data-ox-field="${field}"]`)});
+      const label = input?.closest('label');
+      return Boolean(input && label && label.control === input);
+    })()`), true, `attachment label.control for ${field}`);
+  }
   await click(`${mediaDialogSelector} button[aria-label="Close media manager"]`);
   await cdp.waitFor(`!document.querySelector(${JSON.stringify(mediaDialogSelector)})?.open`, 'media dialog closes');
   const imagesBeforeInsert = await cdp.eval("document.querySelectorAll('.tiptap img').length");
   await replaceSelection('.tiptap p', 'Insert target paragraph');
-  await click('[data-ox-media-open="images"]');
-  await cdp.waitFor(`${visible('[data-ox-insert-image]')} && Boolean(document.querySelector(${JSON.stringify(mediaDialogSelector)})?.open)`, 'images tab opens despite colliding heading ID');
+  await click('#ox-editor-topbar [data-ox-media-open="images"]');
+  await cdp.waitFor(`${visible('[data-ox-insert-image]')} && Boolean(document.querySelector(${JSON.stringify(mediaDialogSelector)})?.open)`, 'images tab opens from editor topbar despite colliding heading ID');
+  for (const field of ['image-upload', 'media-search', 'media-filter']) {
+    assert.equal(await cdp.eval(`(() => {
+      const input = document.querySelector(${JSON.stringify(`${mediaDialogSelector} [data-ox-field="${field}"]`)});
+      const label = input?.closest('label');
+      return Boolean(input && label && label.control === input);
+    })()`), true, `media label.control for ${field}`);
+  }
+  await click(`${mediaDialogSelector} [wire\\:click^="edit_image"]`);
+  await cdp.waitFor(visible(`${mediaDialogSelector} [data-ox-field="image-name"]`), 'rename image form visible');
+  assert.equal(await cdp.eval(`(() => {
+    const input = document.querySelector(${JSON.stringify(`${mediaDialogSelector} [data-ox-field="image-name"]`)});
+    const label = input?.closest('label');
+    return Boolean(input && label && label.control === input);
+  })()`), true, 'media label.control for image-name');
+  await click(`${mediaDialogSelector} [wire\\:click="cancel_image_edit"]`);
+  await cdp.waitFor(`!document.querySelector(${JSON.stringify(`${mediaDialogSelector} [data-ox-field="image-name"]`)})`, 'rename image form closed');
   await click('[data-ox-insert-image]');
   try {
     await cdp.waitFor(`document.querySelectorAll('.tiptap img').length === ${imagesBeforeInsert + 1} && !document.querySelector(${JSON.stringify(mediaDialogSelector)})?.open`, 'image inserts into editor despite colliding heading ID');
@@ -1767,8 +1796,13 @@ async function run() {
 
   phase = 'reactive discussion';
   await cdp.waitFor(`document.readyState === 'complete' && Boolean(document.querySelector('#comments')?.__livewire)`, 'discussion hydrated');
+  assert.equal(await cdp.eval(`(() => {
+    const field = document.querySelector('#comments [data-ox-field="comment-body"]');
+    const label = document.querySelector('#comments [data-ox-comment-label]');
+    return Boolean(field && label && label.control === field);
+  })()`), true, 'comment label.control resolves to textarea despite colliding ox-comment-body heading');
 
-  await fill('#ox-comment-body', 'Phase three root');
+  await fill('[data-ox-field="comment-body"]', 'Phase three root');
   await clickText('Save comment');
   try {
     await cdp.waitFor("document.querySelector('#comment-1')?.textContent.includes('Phase three root')", 'added root comment');
@@ -1778,15 +1812,15 @@ async function run() {
   }
 
   await click('#comment-1 [wire\\:click^="reply"]');
-  await cdp.waitFor("document.querySelector('label[for=ox-comment-body]')?.textContent.includes('Reply to comment')", 'reply composer ready');
-  await fill('#ox-comment-body', 'Phase three reply');
+  await cdp.waitFor("document.querySelector('[data-ox-comment-label]')?.textContent.includes('Reply to comment')", 'reply composer ready');
+  await fill('[data-ox-field="comment-body"]', 'Phase three reply');
   await clickText('Save comment');
   await cdp.waitFor("[...document.querySelectorAll('#comments button')].some(b => b.textContent.trim() === 'Show replies')", 'reply expansion offered');
   await clickText('Show replies');
   await cdp.waitFor("document.querySelector('#comment-2')?.textContent.includes('Phase three reply')", 'threaded reply rendered');
   await click('#comment-2 [wire\\:click^="begin_edit"]');
-  await cdp.waitFor("document.querySelector('label[for=ox-comment-body]')?.textContent.includes('Edit comment')", 'edit composer ready');
-  await fill('#ox-comment-body', '<p>Edited <strong>reply</strong></p>');
+  await cdp.waitFor("document.querySelector('[data-ox-comment-label]')?.textContent.includes('Edit comment')", 'edit composer ready');
+  await fill('[data-ox-field="comment-body"]', '<p>Edited <strong>reply</strong></p>');
   await clickText('Save comment');
   await cdp.waitFor("document.querySelector('#comment-2 strong')?.textContent === 'reply'", 'purified HTML rendered after update');
   await confirmAction(() => click('#comment-2 [wire\\:click^="delete_comment"]'));
@@ -1803,7 +1837,7 @@ async function run() {
   await cdp.send('Network.setCookie', {
     name: fixture.cookie, value: fixture.reader, url: fixture.base, path: '/docs',
   });
-  await navigate(fixture.managed, `document.querySelector('#comment-1') && !document.querySelector('#ox-comment-body, [data-ox-media-manager]')`);
+  await navigate(fixture.managed, `document.querySelector('#comment-1') && !document.querySelector('[data-ox-field="comment-body"], [data-ox-media-manager]')`);
   await cdp.send('Network.setCookie', {
     name: fixture.cookie, value: fixture.session, url: fixture.base, path: '/docs',
   });
@@ -2156,6 +2190,76 @@ async function run() {
   await cdp.eval('window.__restoreDiscardFetch(); delete window.__restoreDiscardFetch; delete window.__discardMutations;');
   await confirmAction(() => clickText('Discard draft'));
   await cdp.waitFor(status('No private draft'), 'clean discard restores No private draft');
+
+  phase = 'mode switch and Keep drawing report Conflict precedence on stale reload';
+  await cdp.eval(`(() => {
+    const prevFetch = window.fetch;
+    window.__staleSwitchArmed = true;
+    window.__restoreStaleSwitch = () => { window.fetch = prevFetch; };
+    window.fetch = async (...args) => {
+      const response = await prevFetch(...args);
+      const url = typeof args[0] === 'string' ? args[0] : args[0]?.href || args[0]?.url || '';
+      const method = (args[1]?.method || 'GET').toUpperCase();
+      if (url.endsWith('/doc') && method === 'GET' && response.ok && window.__staleSwitchArmed) {
+        window.__staleSwitchArmed = false;
+        const data = await response.json();
+        return new Response(JSON.stringify({
+          ...data,
+          has_private_draft: true,
+          private_draft_stale: true,
+        }), { status: response.status, headers: response.headers });
+      }
+      return response;
+    };
+  })()`);
+  await clickText('Switch to Blocks');
+  await cdp.waitFor(
+    `${status('Conflict')} && document.querySelector('.ox-edit-alerts')?.textContent.includes('The published page changed since this draft was saved.') && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled`,
+    'mode switch stale reload sets Conflict status and disables Publish',
+  );
+  await cdp.eval('window.__restoreStaleSwitch(); delete window.__restoreStaleSwitch; delete window.__staleSwitchArmed;');
+  await clickText('Cancel');
+  await cdp.waitFor(visible('#prose'), 'return to prose after stale mode switch');
+
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(markdownVisible, 'reopen Markdown for stale Keep drawing check');
+  intentionalConflict.add(`${sharedUrl}-draft`);
+  await cdp.eval(`(() => {
+    const prevFetch = window.fetch;
+    window.__keepDrawingStage = 'draft';
+    window.__restoreKeepDrawing = () => { window.fetch = prevFetch; };
+    window.fetch = async (...args) => {
+      const url = typeof args[0] === 'string' ? args[0] : args[0]?.href || args[0]?.url || '';
+      const method = (args[1]?.method || 'GET').toUpperCase();
+      if (url.includes('/doc-draft') && method === 'POST' && window.__keepDrawingStage === 'draft') {
+        window.__keepDrawingStage = 'reload';
+        return new Response(JSON.stringify({
+          code: 'conversion_loss_confirmation_required',
+          warnings: ['Saving Markdown source will discard embedded drawing scene data.'],
+        }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+      }
+      const response = await prevFetch(...args);
+      if (url.endsWith('/doc') && method === 'GET' && response.ok && window.__keepDrawingStage === 'reload') {
+        window.__keepDrawingStage = 'done';
+        const data = await response.json();
+        return new Response(JSON.stringify({
+          ...data,
+          has_private_draft: true,
+          private_draft_stale: true,
+        }), { status: response.status, headers: response.headers });
+      }
+      return response;
+    };
+  })()`);
+  await fill('.ox-edit-title', 'Pending title before Keep drawing');
+  await cdp.waitFor("Boolean([...document.querySelectorAll('.ox-edit-dialog button')].find(b => b.textContent.trim() === 'Keep drawing'))", 'Keep drawing dialog opened');
+  await clickText('Keep drawing');
+  await cdp.waitFor(
+    `${status('Conflict')} && document.querySelector('.ox-edit-alerts')?.textContent.includes('Discard the stale private draft to continue editing.') && Boolean([...document.querySelectorAll('.ox-edit-alerts button')].find(b => b.textContent.trim() === 'Discard draft')) && document.querySelector('#ox-editor-topbar button:last-child').disabled`,
+    'Keep drawing stale reload sets Conflict status even with pending title and disables Publish',
+  );
+  await cdp.eval('window.__restoreKeepDrawing(); delete window.__restoreKeepDrawing; delete window.__keepDrawingStage;');
+  intentionalConflict.delete(`${sharedUrl}-draft`);
   await clickText('Cancel');
   await cdp.waitFor(visible('#prose'), 'return to prose view');
 

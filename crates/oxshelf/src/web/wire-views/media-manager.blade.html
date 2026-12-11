@@ -28,8 +28,10 @@
                 <section wire:key="attachment-tab" class="ox-action-form" aria-label="Manage attachments">
                     @if(can_upload_attachment)
                         <form class="ox-action-form" wire:submit="save_attachment">
-                            <label for="ox-attachment-upload">Choose an attachment</label>
-                            <input type="file" id="ox-attachment-upload" class="input" wire:model="attachment_upload">
+                            <label>
+                                <span>Choose an attachment</span>
+                                <input type="file" data-ox-field="attachment-upload" class="input" wire:model="attachment_upload">
+                            </label>
                             @error('attachment_upload') <p role="alert">{{ message }}</p> @enderror
                             @if(attachment_ready)
                                 <button class="btn" type="submit" wire:loading.attr="disabled" wire:target="save_attachment">Save attachment</button>
@@ -38,11 +40,15 @@
                     @endif
                     @if(can_upload_attachment || editing_link || editing_file)
                         <form class="ox-action-form" wire:submit="save_link">
-                            <label for="ox-attachment-name">Attachment name</label>
-                            <input id="ox-attachment-name" class="input" maxlength="255" wire:model="attachment_name" required>
+                            <label>
+                                <span>Attachment name</span>
+                                <input data-ox-field="attachment-name" class="input" maxlength="255" wire:model="attachment_name" required>
+                            </label>
                             @if(!editing_file)
-                                <label for="ox-attachment-url">Link URL</label>
-                                <input id="ox-attachment-url" type="url" class="input" maxlength="2000" wire:model="attachment_url" required>
+                                <label>
+                                    <span>Link URL</span>
+                                    <input data-ox-field="attachment-url" type="url" class="input" maxlength="2000" wire:model="attachment_url" required>
+                                </label>
                             @endif
                             <div class="ox-action-row">
                                 <button class="btn" type="submit">@if(editing_link || editing_file) Update attachment @else Add link @endif</button>
@@ -80,8 +86,10 @@
                 <section wire:key="image-tab" class="ox-action-form" aria-label="Manage images">
                     @if(can_upload_image)
                         <form class="ox-action-form" wire:submit="save_image">
-                            <label for="ox-image-upload">Choose an image</label>
-                            <input type="file" id="ox-image-upload" class="input" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" wire:model="image_upload">
+                            <label>
+                                <span>Choose an image</span>
+                                <input type="file" data-ox-field="image-upload" class="input" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" wire:model="image_upload">
+                            </label>
                             @error('image_upload') <p role="alert">{{ message }}</p> @enderror
                             @if(preview_url != '')
                                 <img class="ox-media-preview" src="{{ preview_url }}" alt="Temporary image preview">
@@ -92,20 +100,26 @@
                         </form>
                     @endif
                     <form class="ox-action-row" wire:submit="filter_gallery">
-                        <label for="ox-media-search">Search images</label>
-                        <input id="ox-media-search" class="input" type="search" maxlength="255" wire:model="search">
-                        <label for="ox-media-filter" class="sr-only">Image scope</label>
-                        <select id="ox-media-filter" class="select" wire:model="filter">
-                            <option value="all">All images</option>
-                            <option value="page">This page</option>
-                            <option value="user">My images</option>
-                        </select>
+                        <label>
+                            <span>Search images</span>
+                            <input data-ox-field="media-search" class="input" type="search" maxlength="255" wire:model="search">
+                        </label>
+                        <label>
+                            <span class="sr-only">Image scope</span>
+                            <select data-ox-field="media-filter" class="select" wire:model="filter">
+                                <option value="all">All images</option>
+                                <option value="page">This page</option>
+                                <option value="user">My images</option>
+                            </select>
+                        </label>
                         <button class="btn" type="submit" data-variant="outline">Search</button>
                     </form>
                     @if(renaming)
                         <form class="ox-action-row" wire:submit="rename_image">
-                            <label for="ox-image-name">Image name</label>
-                            <input id="ox-image-name" class="input" maxlength="255" wire:model="image_name" required>
+                            <label>
+                                <span>Image name</span>
+                                <input data-ox-field="image-name" class="input" maxlength="255" wire:model="image_name" required>
+                            </label>
                             <button class="btn" type="submit">Rename image</button>
                             <button class="btn" type="button" data-variant="outline" wire:click="cancel_image_edit">Cancel</button>
                         </form>

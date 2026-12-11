@@ -292,10 +292,20 @@ impl<'a> ImageService<'a> {
                     let actor = actor.ok_or(DomainError::Forbidden)?;
                     let id = image.uploaded_to.ok_or(DomainError::NotFound)?;
                     if entity == EntityType::Page {
-                        self.repo
+                        let page = self
+                            .repo
                             .visible_page(actor, id)
                             .await?
                             .ok_or(DomainError::NotFound)?;
+                        if let Some(chapter) = page.entity.chapter_id.filter(|id| *id != 0)
+                            && !self
+                                .repo
+                                .visible_graph_entity(actor, EntityKey::new(chapter, EntityType::Chapter))
+                                .await?
+                                .is_some_and(|chapter| chapter.book_id == page.entity.book_id)
+                        {
+                            return Err(DomainError::NotFound);
+                        }
                     } else {
                         self.repo
                             .visible_entity(actor, EntityKey::new(id, entity))

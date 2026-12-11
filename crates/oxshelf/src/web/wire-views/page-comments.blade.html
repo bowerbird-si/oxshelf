@@ -1,5 +1,5 @@
-<section id="comments" class="ox-comments" aria-labelledby="discussion-heading">
-    <h2 id="discussion-heading">Discussion</h2>
+<section id="comments" class="ox-comments" aria-label="Discussion">
+    <h2>Discussion</h2>
     <div class="ox-action-row">
         @if(reply_view)
             <button type="button" class="btn" data-variant="outline" wire:click="back_to_comments">Back</button>
@@ -21,10 +21,10 @@
     </div>
     @if(can_create || editing_comment)
         <form class="ox-action-form" wire:submit="save">
-            <label for="ox-comment-body">
-                @if(editing_comment) Edit comment (HTML) @elseif(replying_to > 0) Reply to comment #{{ replying_to }} @else Add comment @endif
+            <label data-ox-comment-label>
+                <span>@if(editing_comment) Edit comment (HTML) @elseif(replying_to > 0) Reply to comment #{{ replying_to }} @else Add comment @endif</span>
+                <textarea data-ox-field="comment-body" class="textarea" wire:model="body" maxlength="16000" rows="3" required></textarea>
             </label>
-            <textarea id="ox-comment-body" class="textarea" wire:model="body" maxlength="16000" rows="3" required></textarea>
             @error('body') <p role="alert">{{ message }}</p> @enderror
             <div class="ox-action-row">
                 <button type="submit" class="btn">Save comment</button>

@@ -787,7 +787,11 @@ export async function mountEditor(options) {
           conflict = state.private_draft_stale ? 'Discard the stale private draft to continue editing.' : undefined;
           discardGeneration = conflict ? state.draft_generation : undefined;
           failed = false;
-          if (pendingTitle !== null && pendingTitle !== state.name) {
+          if (conflict) {
+            title.value = pendingTitle !== null && pendingTitle !== state.name ? pendingTitle : state.name;
+            version = saved = 0;
+            setStatus('Conflict');
+          } else if (pendingTitle !== null && pendingTitle !== state.name) {
             title.value = pendingTitle;
             version += 1;
             setStatus('Unsaved');
@@ -912,8 +916,10 @@ export async function mountEditor(options) {
       if (state.private_draft_stale) {
         conflict = 'The published page changed since this draft was saved.';
         discardGeneration = state.draft_generation;
+        setStatus('Conflict');
       } else {
         discardGeneration = undefined;
+        setStatus(state.has_private_draft ? 'Draft saved' : 'No private draft');
       }
     } catch (error) {
       if (!signal.aborted) captureConflict(error);

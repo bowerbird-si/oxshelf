@@ -25,7 +25,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Option<
 }
 
 async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
-    let service = AttachmentService::new(&req.app.repo, &req.app.media_storage);
+    let service = AttachmentService::new(&req.app.repo, &req.app.media_storage).for_page_manager();
     match (path, &req.method) {
         (["upload"], &Method::POST) => {
             let page = page_id(req.form.text("uploaded_to"))?;
@@ -69,7 +69,6 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             render_edit(req, row)
         }
         (["get", "page", id], &Method::GET) => {
-            let service = service.for_page_manager();
             let rows = service.list(req.actor()?, page_id(id)?).await?;
             let actor = req.actor()?;
             let updates_allowed = service.can_edit_page(actor, page_id(id)?).await?;
@@ -116,9 +115,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             service.delete(req.member()?, record_id(id)?).await?;
             Ok(Json(json!({"message": "Attachment deleted"})).into_response())
         }
-        ([id], &Method::GET | &Method::HEAD) => {
-            download(req, &service.for_page_manager(), record_id(id)?).await
-        }
+        ([id], &Method::GET | &Method::HEAD) => download(req, &service, record_id(id)?).await,
         ([_] | ["edit" | "upload", _] | ["sort" | "get", "page", _], _) => Err(method_not_allowed()),
         _ => Err(missing()),
     }

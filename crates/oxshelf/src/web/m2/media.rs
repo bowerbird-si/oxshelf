@@ -28,7 +28,7 @@ async fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
     if !matches!(req.method, Method::GET | Method::HEAD) {
         return Err(method_not_allowed());
     }
-    let service = ImageService::new(&req.app.repo, &req.app.media_storage);
+    let service = ImageService::new(&req.app.repo, &req.app.media_storage).for_page_manager();
     let path = format!("uploads/images/{}", path.join("/"));
     let image = service.serve(req.actor.as_ref(), &path).await?;
     let len = image.object.metadata().len;
@@ -46,7 +46,7 @@ async fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
 
 async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     let app = req.app;
-    let service = ImageService::new(&app.repo, &app.media_storage);
+    let service = ImageService::new(&app.repo, &app.media_storage).for_page_manager();
     match (path, &req.method) {
         ([kind @ ("gallery" | "drawio")], &Method::GET) => {
             let (images, has_more) = service

@@ -50,6 +50,10 @@ impl Drop for Wiki {
 
 impl Wiki {
     async fn new(strict: bool) -> Result<Self> {
+        Self::new_with_options(strict, &[]).await
+    }
+
+    async fn new_with_options(strict: bool, extra: &[(&str, &str)]) -> Result<Self> {
         let tmp = tempfile::tempdir()?;
         let pool = DbPool::connect(
             DbKind::Sqlite,
@@ -82,6 +86,7 @@ impl Wiki {
         if strict {
             options.push(("ALLOWED_STYLE_SOURCES", ""));
         }
+        options.extend_from_slice(extra);
         let config = OxShelfConfig::from_pairs(options)?;
         let root = Path::new(ROOT);
         let mut services = Services::load(&config, root).map_err(|error| error.to_string())?;
@@ -3061,7 +3066,18 @@ async fn chromium(strict: bool) -> Result {
         .page(
             "Managed Page",
             "wysiwyg",
-            "<h2 id=\"ox-media-dialog\">Media heading</h2><h2 id=\"ox-media-title\">Title heading</h2><p>Manage this page</p>",
+            "<h2 id=\"ox-media-dialog\">Media heading</h2>\
+             <h2 id=\"ox-media-title\">Title heading</h2>\
+             <h2 id=\"ox-image-upload\">Image upload heading</h2>\
+             <h2 id=\"ox-attachment-upload\">Attachment upload heading</h2>\
+             <h2 id=\"ox-attachment-name\">Attachment name heading</h2>\
+             <h2 id=\"ox-attachment-url\">Attachment url heading</h2>\
+             <h2 id=\"ox-media-search\">Media search heading</h2>\
+             <h2 id=\"ox-media-filter\">Media filter heading</h2>\
+             <h2 id=\"ox-image-name\">Image name heading</h2>\
+             <h2 id=\"ox-comment-body\">Comment body heading</h2>\
+             <h2 id=\"discussion-heading\">Discussion heading</h2>\
+             <p>Manage this page</p>",
             None,
         )
         .await?;
@@ -4627,5 +4643,218 @@ async fn publish_summary_counts_unicode_characters_without_touching_draft_on_rej
     .await?;
     let versions = wiki.repo.list_revisions(&wiki.admin, id).await?;
     assert_eq!(versions[0].summary.as_deref(), Some(summary.as_str()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restricted_images_and_legacy_attachment_edit_require_chapter_visibility() -> Result {
+    use oxshelf_core::{
+        attachments::AttachmentService,
+        media::{ImageService, MediaStorage, PageImageKind},
+    };
+    let wiki = Wiki::new_with_options(true, &[("STORAGE_TYPE", "local_secure_restricted")]).await?;
+    let (editor_id, role) = wiki
+        .account_with(
+            "Chapter editor",
+            &[
+                Permission::BookViewAll,
+                Permission::ChapterViewAll,
+                Permission::PageViewAll,
+                Permission::PageUpdateAll,
+                Permission::AttachmentUpdateAll,
+            ],
+        )
+        .await?;
+    const EDIT: &str = "abababababababababababababababababababab";
+    wiki.sign_in(editor_id, EDIT).await?;
+    let chapter = wiki
+        .repo
+        .create_chapter(
+            &wiki.admin,
+            wiki.book.key.id,
+            &ContainerInput {
+                name: "Restricted chapter",
+                ..Default::default()
+            },
+        )
+        .await?
+        .entity;
+    let page = wiki
+        .repo
+        .create_page(
+            &wiki.admin,
+            wiki.book.key.id,
+            Some(chapter.key.id),
+            &PageInput {
+                name: Some("Restricted chapter page"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Guarded</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    PermissionsUpdater::new(&wiki.repo)
+        .update_entity_permissions(
+            &wiki.admin,
+            page.entity.key,
+            &[EntityPermissionRule {
+                role_id: role,
+                view: true,
+                create: false,
+                update: true,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+    let config = OxShelfConfig::from_pairs([
+        ("APP_ENV", "testing"),
+        ("APP_URL", &wiki.base),
+        ("STORAGE_TYPE", "local_secure_restricted"),
+    ])?;
+    let disks = MediaStorage::new(&config, wiki._tmp.path())?;
+    let images = ImageService::new(&wiki.repo, &disks).for_page_manager();
+    let png = std::fs::read(Path::new(ROOT).join("crates/oxshelf/public/logo.png"))?;
+    let gallery = images
+        .create(
+            &wiki.admin,
+            PageImageKind::Gallery,
+            page.entity.key.id,
+            "ChapterSecretGallery.png",
+            png.clone(),
+        )
+        .await?;
+    let drawing = images
+        .create(
+            &wiki.admin,
+            PageImageKind::Drawio,
+            page.entity.key.id,
+            "ChapterSecretDrawing.png",
+            png,
+        )
+        .await?;
+    let gallery_json = serde_json::to_value(&gallery)?;
+    let drawing_json = serde_json::to_value(&drawing)?;
+    let gallery_thumb = gallery_json["thumbs"]["gallery"]
+        .as_str()
+        .ok_or("missing gallery thumb")?
+        .strip_prefix(&wiki.base)
+        .ok_or("gallery thumb prefix")?
+        .to_owned();
+    let drawing_thumb = drawing_json["thumbs"]["gallery"]
+        .as_str()
+        .ok_or("missing drawing thumb")?
+        .strip_prefix(&wiki.base)
+        .ok_or("drawing thumb prefix")?
+        .to_owned();
+    let attachments = AttachmentService::new(&wiki.repo, &disks).for_page_manager();
+    let link = attachments
+        .link(
+            &wiki.admin,
+            page.entity.key.id,
+            "Chapter secret link",
+            "https://secret.example.test/chapter-doc",
+        )
+        .await?;
+
+    let gallery_orig = gallery.path.clone();
+    let drawing_orig = drawing.path.clone();
+    let gallery_page_list = format!(
+        "/images/gallery?uploaded_to={}&filter_type=page",
+        page.entity.key.id
+    );
+    let gallery_details = format!("/images/edit/{}", gallery.id);
+    let drawing_bytes = format!("/images/drawio/base64/{}", drawing.id);
+    let attachment_edit = format!("/attachments/edit/{}", link.id);
+
+    // Before chapter revocation, all file reads, gallery/drawing reads, and legacy edit form succeed.
+    for path in [&gallery_orig, &gallery_thumb, &drawing_orig, &drawing_thumb] {
+        for method in [Method::GET, Method::HEAD] {
+            let resp = wiki.request(method, path, None, Some(EDIT), false).await?;
+            assert_eq!(resp.status(), StatusCode::OK, "before revoke {path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
+    }
+    let list_before = status(
+        wiki.request(Method::GET, "/images/gallery", None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(list_before.contains("ChapterSecretGallery.png"));
+    let page_list_before = status(
+        wiki.request(Method::GET, &gallery_page_list, None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(page_list_before.contains("ChapterSecretGallery.png"));
+    let details_before = status(
+        wiki.request(Method::GET, &gallery_details, None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(details_before.contains("ChapterSecretGallery.png"));
+    status(
+        wiki.request(Method::GET, &drawing_bytes, None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let edit_form_before = status(
+        wiki.request(Method::GET, &attachment_edit, None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(
+        edit_form_before.contains("Chapter secret link")
+            && edit_form_before.contains("https://secret.example.test/chapter-doc")
+    );
+
+    // Revoke chapter visibility while retaining explicit PageView + PageUpdate grants on the page.
+    wiki.hide(chapter.key, role).await?;
+
+    for path in [&gallery_orig, &gallery_thumb, &drawing_orig, &drawing_thumb] {
+        for method in [Method::GET, Method::HEAD] {
+            status(
+                wiki.request(method, path, None, Some(EDIT), false).await?,
+                StatusCode::NOT_FOUND,
+            )
+            .await?;
+        }
+    }
+    for path in [
+        &gallery_page_list,
+        &gallery_details,
+        &drawing_bytes,
+        &attachment_edit,
+    ] {
+        status(
+            wiki.request(Method::GET, path, None, Some(EDIT), false).await?,
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+    }
+    let list_after = status(
+        wiki.request(Method::GET, "/images/gallery", None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(!list_after.contains("ChapterSecretGallery.png"));
+    let drawio_list_after = status(
+        wiki.request(Method::GET, "/images/drawio", None, Some(EDIT), false)
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(!drawio_list_after.contains("ChapterSecretDrawing.png"));
     Ok(())
 }
