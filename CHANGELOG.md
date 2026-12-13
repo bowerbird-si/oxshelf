@@ -6,6 +6,12 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+### Changed
+
+- **Migration guide wording:** Simplified the `mfa_values` PHP column in `docs/migrating-from-php.md` to describe Laravel AES-256-CBC encrypted values neutrally.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added
