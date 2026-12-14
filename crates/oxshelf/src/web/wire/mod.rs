@@ -231,7 +231,14 @@ async fn slice_host_b(request: laravel::http::Request) -> oxwire::Result<oxwire:
     slice_host(request, "b", "Secondary Shell", SLICE_A, "Workspace Shell").await
 }
 
-async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
+fn build_application(app: &WebApp) -> oxwire::Result<Application> {
+    build_application_with(app, None)
+}
+
+fn build_application_with(
+    app: &WebApp,
+    wire_views_dir: Option<std::path::PathBuf>,
+) -> oxwire::Result<Application> {
     let url = app.config.url(&[])?;
     // Multi-worker deployments must set the same APP_KEY so snapshot HMAC keys
     // match across workers. The random fallback in WebApp::new is for a single worker only.
@@ -278,33 +285,45 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
     }
     let limit_kib = usize::try_from(app.config.file_upload_limit_bytes().div_ceil(1024))
         .map_err(|_| laravel::abort(500))?;
-    let app = Application::configure()
+    let test_base = wire_views_dir.is_some().then(|| app.root.clone());
+    Application::configure()
         .replace_env(Env::from_iter([
             ("APP_ENV", "production"),
             ("SESSION_DRIVER", "cookie"),
         ]))
-        .with_providers(|providers| {
-            providers.add(oxblade_laravel::BladeServiceProvider::new(|_| {
-                oxblade_laravel::BladeEngine::new()
-            }));
-            providers.add(
-                IconsServiceProvider::new().set(
-                    IconSet::from_static(
-                        oxblade_lucide::NAME,
-                        oxblade_lucide::PREFIX,
-                        oxblade_lucide::ICONS,
-                    )
-                    .class("lucide"),
-                ),
-            );
-            providers.add(BasecoatServiceProvider);
-            providers.add(
-                OxwireServiceProvider::default()
-                    .replay_extension::<WireHost>()
-                    .update_middleware(ApplyHostNonce),
-            );
+        .with_providers({
+            let wire_views_dir = wire_views_dir.clone();
+            move |providers| {
+                let wire_views_dir = wire_views_dir.clone();
+                providers.add(oxblade_laravel::BladeServiceProvider::new(move |_| {
+                    let engine = oxblade_laravel::BladeEngine::new();
+                    match wire_views_dir.as_ref() {
+                        Some(dir) => engine.namespace("oxshelf-wire", dir),
+                        None => engine,
+                    }
+                }));
+                providers.add(
+                    IconsServiceProvider::new().set(
+                        IconSet::from_static(
+                            oxblade_lucide::NAME,
+                            oxblade_lucide::PREFIX,
+                            oxblade_lucide::ICONS,
+                        )
+                        .class("lucide"),
+                    ),
+                );
+                providers.add(BasecoatServiceProvider);
+                providers.add(
+                    OxwireServiceProvider::default()
+                        .replay_extension::<WireHost>()
+                        .update_middleware(ApplyHostNonce),
+                );
+            }
         })
         .with_config(move |config, _| {
+            if let Some(base) = test_base {
+                config.app.base_path = base;
+            }
             config.app.url = url.to_string();
             config.app.key = Some(key);
             config.set(BasecoatConfig::default().asset_base_url(basecoat_base));
@@ -366,8 +385,12 @@ async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
                 }
             });
         })
-        .try_create()?;
-    OxwireServiceProvider::router(app).await
+        .try_create()
+        .map_err(Into::into)
+}
+
+async fn router(app: &WebApp) -> oxwire::Result<axum::Router> {
+    OxwireServiceProvider::router(build_application(app)?).await
 }
 
 async fn serve_on_runtime(app: Arc<WebApp>, request: Request) -> Result<Response> {
@@ -549,4 +572,48 @@ struct UpdateToken {
 
 pub(super) fn token(body: &Bytes) -> Option<String> {
     serde_json::from_slice::<UpdateToken>(body).ok()?._token
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use laravel::testing::MakesConsoleRequests as _;
+    use oxshelf_core::{config::OxShelfConfig, repository::Repository};
+
+    #[tokio::test]
+    async fn oxwire_blade_check_passes_for_all_registered_wire_views()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("wire-blade-check.sqlite");
+        let db_str = db_path.to_str().ok_or("non-utf8 tempdir path")?;
+        let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("APP_URL", "https://example.test"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_CONNECTION", "sqlite"),
+            ("DB_DATABASE", db_str),
+            ("MAIL_DRIVER", "array"),
+            ("CACHE_DRIVER", "array"),
+        ])?;
+        let (repo, _) = Repository::boot(&config).await?;
+        let services = Services::load(&config, tmp.path())?;
+        let web_app = WebApp::new(config, repo, services, tmp.path())?;
+        let wire_views_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/wire-views");
+        let app =
+            build_application_with(&web_app, Some(wire_views_dir)).map_err(|error| format!("{error}"))?;
+        let result = app.command("blade:check").await;
+        let stdout = result.output();
+        let stderr = result.error_output();
+        assert!(
+            stdout.contains("0 errors, 0 warnings") && stdout.contains("Checked "),
+            "unexpected blade:check summary:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("oxwire-dynamic-binding"),
+            "expected oxwire template_check hook to inspect oxshelf-wire views:\nstdout:\n{stdout}"
+        );
+        result.assert_successful();
+        Ok(())
+    }
 }
