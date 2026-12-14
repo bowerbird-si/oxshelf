@@ -148,7 +148,6 @@ impl MediaManager {
         } else {
             self.attachment_offset.saturating_sub(25)
         };
-        self.clear_attachment_form();
     }
 
     pub fn filter_gallery(&mut self) {
@@ -316,38 +315,74 @@ impl MediaManager {
     pub async fn delete_attachment(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
         let actor = self.editable(&host).await?;
-        attachments(&host)
+        let service = attachments(&host);
+        service
             .delete_for_page(actor, self.page_id, id)
             .await
             .map_err(domain_error)?;
-        self.clear_attachment_form();
+        if self.editing_attachment == Some(id) {
+            self.clear_attachment_form();
+        }
+        // Clamp management offset back onto a populated page if the last item on this page was deleted.
+        while self.attachment_offset > 0 {
+            let (rows, _) = service
+                .list_page(actor, self.page_id, 25, self.attachment_offset)
+                .await
+                .map_err(domain_error)?;
+            if !rows.is_empty() {
+                break;
+            }
+            self.attachment_offset = self.attachment_offset.saturating_sub(25);
+        }
         Ok(())
     }
 
-    async fn with(&self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
+    async fn with(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<Value> {
         let host: WireHost = cx.extract().await?;
         let actor = self.editable(&host).await?;
         let service = attachments(&host);
-        let (rows, more_attachments) = service
-            .list_page(actor, self.page_id, 25, self.attachment_offset)
+        let format_rows = |rows: &[Attachment]| -> Vec<Value> {
+            rows.iter()
+                .filter_map(|row| {
+                    let url = if row.external {
+                        row.external_url()?
+                    } else {
+                        host.app.location(&format!("/attachments/{}", row.id))
+                    };
+                    Some(json!({
+                        "id":row.id, "url":url, "name":row.name, "external":row.external,
+                        "can_update":service.can_update(actor, row),
+                        "can_delete":service.can_delete(actor, row),
+                    }))
+                })
+                .collect()
+        };
+        // Reader summary always shows the first 25 attachments independently of dialog pagination.
+        let (summary_rows, summary_more) = service
+            .list_page(actor, self.page_id, 25, 0)
             .await
             .map_err(domain_error)?;
+        let summary_attachments = format_rows(&summary_rows);
+
+        let (mut rows, mut more_attachments) = if self.attachment_offset == 0 {
+            (summary_rows, summary_more)
+        } else {
+            service
+                .list_page(actor, self.page_id, 25, self.attachment_offset)
+                .await
+                .map_err(domain_error)?
+        };
+        while self.attachment_offset > 0 && rows.is_empty() {
+            self.attachment_offset = self.attachment_offset.saturating_sub(25);
+            let page = service
+                .list_page(actor, self.page_id, 25, self.attachment_offset)
+                .await
+                .map_err(domain_error)?;
+            rows = page.0;
+            more_attachments = page.1;
+        }
         let can_edit = true;
-        let attachments: Vec<_> = rows
-            .iter()
-            .filter_map(|row| {
-                let url = if row.external {
-                    row.external_url()?
-                } else {
-                    host.app.location(&format!("/attachments/{}", row.id))
-                };
-                Some(json!({
-                    "id":row.id, "url":url, "name":row.name, "external":row.external,
-                    "can_update":can_edit && service.can_update(actor, row),
-                    "can_delete":can_edit && service.can_delete(actor, row),
-                }))
-            })
-            .collect();
+        let attachments = format_rows(&rows);
 
         let gallery = images(&host);
         let (rows, more) = if can_edit && self.gallery_loaded && !self.attachment_tab {
@@ -392,6 +427,8 @@ impl MediaManager {
             .and_then(|file| oxwire::temporary_url(file).ok());
         Ok(json!({
             "can_edit":can_edit, "images":images, "attachments":attachments,
+            "summary_attachments":summary_attachments,
+            "summary_more_attachments":summary_more,
             "can_upload_image":can_edit && actor.has(Permission::ImageCreateAll),
             "can_upload_attachment":can_edit && actor.has(Permission::AttachmentCreateAll),
             "image_ready":self.image_upload.is_some(), "attachment_ready":self.attachment_upload.is_some(),

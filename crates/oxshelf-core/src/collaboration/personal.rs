@@ -203,12 +203,72 @@ impl<'a> Watches<'a> {
             "SELECT level FROM {table} WHERE user_id=? AND watchable_id=? AND watchable_type=? ORDER BY id DESC LIMIT 1"
         )))
         .bind(actor.id()).bind(key.id).bind(key.kind.as_str()).fetch_optional(&self.0.pool).await?;
-        Ok(match value {
-            Some(0) => WatchLevel::Ignore,
-            Some(1) => WatchLevel::New,
-            Some(2) => WatchLevel::Updates,
-            Some(3) => WatchLevel::Comments,
-            _ => WatchLevel::Default,
-        })
+        Ok(decode_watch_level(value))
+    }
+
+    /// Returns a member's inherited watch level from parent book/chapter containers
+    /// (resolved in book then chapter order), ignoring any direct watch on `entity`.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, entity: &oxshelf_core::models::Entity) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::collaboration::Watches;
+    /// let inherited = Watches::new(repo).inherited_level(actor, entity).await?;
+    /// let _ = inherited;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn inherited_level(&self, actor: &UserContext, entity: &Entity) -> DomainResult<WatchLevel> {
+        let mut effective = WatchLevel::Default;
+        for parent in [
+            entity
+                .book_id
+                .filter(|id| *id != 0)
+                .map(|id| EntityKey::new(id, EntityType::Book)),
+            entity
+                .chapter_id
+                .filter(|id| *id != 0)
+                .map(|id| EntityKey::new(id, EntityType::Chapter)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if parent == entity.key {
+                continue;
+            }
+            let level = self.level(actor, parent).await?;
+            if level != WatchLevel::Default {
+                effective = level;
+            }
+        }
+        Ok(effective)
+    }
+
+    /// Returns a member's effective watch level for `entity`, resolving book, chapter,
+    /// and direct entity watch rules in the same order as notification delivery.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext, entity: &oxshelf_core::models::Entity) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::collaboration::Watches;
+    /// let effective = Watches::new(repo).effective_level(actor, entity).await?;
+    /// let _ = effective;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn effective_level(&self, actor: &UserContext, entity: &Entity) -> DomainResult<WatchLevel> {
+        let direct = self.level(actor, entity.key).await?;
+        if direct != WatchLevel::Default {
+            return Ok(direct);
+        }
+        self.inherited_level(actor, entity).await
+    }
+}
+
+fn decode_watch_level(value: Option<u8>) -> WatchLevel {
+    match value {
+        Some(0) => WatchLevel::Ignore,
+        Some(1) => WatchLevel::New,
+        Some(2) => WatchLevel::Updates,
+        Some(3) => WatchLevel::Comments,
+        _ => WatchLevel::Default,
     }
 }

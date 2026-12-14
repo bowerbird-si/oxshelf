@@ -99,8 +99,8 @@ pub(super) fn spec(config: &OxShelfConfig, app_name: &str) -> Value {
         }),
     );
 
-    let default_count = config.api_default_item_count();
-    let max_count = config.api_max_item_count();
+    let max_count = config.api_max_item_count().max(1);
+    let default_count = config.api_default_item_count().clamp(1, max_count);
     let rate_limit = config.api_requests_per_min();
 
     json!({
@@ -199,6 +199,14 @@ pub(super) fn spec(config: &OxShelfConfig, app_name: &str) -> Value {
                                 }
                             }
                         }
+                    }
+                },
+                "StatusErrorEnvelope": {
+                    "type": "object",
+                    "required": ["message", "status"],
+                    "properties": {
+                        "message": { "type": "string" },
+                        "status": { "type": "string", "const": "error" }
                     }
                 },
                 "PaginatedList": {
@@ -369,9 +377,27 @@ fn build_operation(
     }
 
     if matches!(raw_method, "POST" | "PUT")
-        && let Some(request_body) = build_request_body(path, endpoint)
+        && let Some(request_body) = build_request_body(path, raw_method, endpoint)
     {
         op["requestBody"] = request_body;
+    } else if raw_method == "DELETE" && path == "/api/users/{id}" {
+        op["requestBody"] = json!({
+            "required": false,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "migrate_ownership_id": {
+                                "type": ["integer", "null"],
+                                "minimum": 1,
+                                "description": "Optional user ID to receive ownership of entities belonging to the deleted user."
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     op["responses"] = build_responses(path, raw_method, is_list, endpoint, config);
@@ -418,7 +444,7 @@ fn is_listing_endpoint(path: &str, method: &str, method_kebab: &str) -> bool {
             ))
 }
 
-fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
+fn build_request_body(path: &str, raw_method: &str, endpoint: &Value) -> Option<Value> {
     let params = endpoint.get("body_params")?.as_object()?;
     if params.is_empty() {
         return None;
@@ -426,6 +452,8 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
     let mut properties = Map::new();
     let mut required = Vec::new();
     let mut has_binary = false;
+    let mut binary_fields = std::collections::BTreeSet::new();
+    let mut alternatives = std::collections::BTreeSet::<(String, String)>::new();
 
     // Process top-level fields first so nested wildcard/object rules refine any declared container.
     let mut entries: Vec<(&String, &Value)> = params.iter().collect();
@@ -444,6 +472,23 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
         let segments: Vec<&str> = name.split('.').collect();
         match segments.as_slice() {
             [field] => {
+                if is_binary {
+                    binary_fields.insert((*field).to_owned());
+                }
+                for rule in &rules {
+                    let lower = rule.to_ascii_lowercase();
+                    if let Some(other) = lower.strip_prefix("required_without:") {
+                        let other = other.trim();
+                        if !other.is_empty() {
+                            let (a, b) = if *field <= other {
+                                ((*field).to_owned(), other.to_owned())
+                            } else {
+                                (other.to_owned(), (*field).to_owned())
+                            };
+                            alternatives.insert((a, b));
+                        }
+                    }
+                }
                 if is_required {
                     push_unique_required(&mut required, field);
                 }
@@ -514,7 +559,21 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
         "properties": properties,
     });
     if !required.is_empty() {
-        schema["required"] = Value::Array(required);
+        schema["required"] = Value::Array(required.clone());
+    }
+    if !alternatives.is_empty() {
+        let all_of: Vec<Value> = alternatives
+            .iter()
+            .map(|(a, b)| {
+                json!({
+                    "anyOf": [
+                        { "required": [a] },
+                        { "required": [b] }
+                    ]
+                })
+            })
+            .collect();
+        schema["allOf"] = Value::Array(all_of);
     }
 
     let example = endpoint
@@ -525,10 +584,45 @@ fn build_request_body(path: &str, endpoint: &Value) -> Option<Value> {
     let mut content = Map::new();
     if has_binary {
         content.insert("multipart/form-data".into(), json!({ "schema": schema }));
-        // BookStack accepts JSON alongside multipart on books, shelves, attachments, and image-gallery;
-        // ZIP import upload (`POST /api/imports`) requires multipart/form-data.
-        if path != "/api/imports" {
-            let mut json_media = json!({ "schema": schema });
+        // ZIP import upload (`POST /api/imports`) and gallery image creation (`POST /api/image-gallery`)
+        // require a multipart file upload and reject application/json payloads.
+        let multipart_only = path == "/api/imports"
+            || (path == "/api/image-gallery" && raw_method == "POST");
+        if !multipart_only {
+            let mut json_properties = schema["properties"].as_object().cloned().unwrap_or_default();
+            for field in &binary_fields {
+                json_properties.remove(field);
+            }
+            let mut json_required: Vec<Value> = required
+                .iter()
+                .filter(|v| v.as_str().is_none_or(|name| !binary_fields.contains(name)))
+                .cloned()
+                .collect();
+            let mut json_all_of = Vec::new();
+            for (a, b) in &alternatives {
+                match (binary_fields.contains(a), binary_fields.contains(b)) {
+                    (true, true) => {}
+                    (true, false) => push_unique_required(&mut json_required, b),
+                    (false, true) => push_unique_required(&mut json_required, a),
+                    (false, false) => json_all_of.push(json!({
+                        "anyOf": [
+                            { "required": [a] },
+                            { "required": [b] }
+                        ]
+                    })),
+                }
+            }
+            let mut json_schema = json!({
+                "type": "object",
+                "properties": json_properties,
+            });
+            if !json_required.is_empty() {
+                json_schema["required"] = Value::Array(json_required);
+            }
+            if !json_all_of.is_empty() {
+                json_schema["allOf"] = Value::Array(json_all_of);
+            }
+            let mut json_media = json!({ "schema": json_schema });
             if let Some(example) = example {
                 json_media["example"] = example;
             }
@@ -690,6 +784,16 @@ fn schema_from_rules(rules: &[String]) -> (Value, bool, bool) {
             } else if ty == "string" && !is_binary {
                 schema.insert("maxLength".into(), json!(max));
             }
+        } else if lower.starts_with("in:") {
+            let allowed: Vec<Value> = rule[3..]
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| Value::String(v.to_owned()))
+                .collect();
+            if !allowed.is_empty() {
+                schema.insert("enum".into(), Value::Array(allowed));
+            }
         }
     }
 
@@ -742,6 +846,45 @@ fn build_responses(
                 }
             }),
         );
+        if ext == "zip" {
+            responses.insert(
+                "206".into(),
+                json!({
+                    "description": "Partial ZIP archive byte range.",
+                    "headers": {
+                        "Content-Range": {
+                            "description": "Served byte range and total archive length.",
+                            "schema": { "type": "string" }
+                        },
+                        "Accept-Ranges": {
+                            "description": "Indicates byte range support.",
+                            "schema": { "type": "string" }
+                        },
+                        "ETag": {
+                            "description": "Strong SHA-256 validator for the archive.",
+                            "schema": { "type": "string" }
+                        }
+                    },
+                    "content": {
+                        "application/octet-stream": {
+                            "schema": { "type": "string", "format": "binary" }
+                        }
+                    }
+                }),
+            );
+            responses.insert(
+                "416".into(),
+                json!({
+                    "description": "Requested byte range is not satisfiable for the ZIP archive.",
+                    "headers": {
+                        "Content-Range": {
+                            "description": "Total archive length in the form `bytes */<len>`.",
+                            "schema": { "type": "string" }
+                        }
+                    }
+                }),
+            );
+        }
     } else if path == "/api/image-gallery/{id}/data" || path == "/api/image-gallery/url/data" {
         responses.insert(
             "200".into(),
@@ -819,25 +962,73 @@ fn build_responses(
             json!({ "$ref": "#/components/responses/RateLimitError" }),
         );
     }
-    responses.insert(
-        "403".into(),
-        json!({ "$ref": "#/components/responses/ForbiddenError" }),
-    );
+    if export_format_info(path).is_some() {
+        responses.insert(
+            "403".into(),
+            json!({
+                "description": "Caller lacks export permission or attempted a disallowed export.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/ErrorEnvelope" },
+                                { "$ref": "#/components/schemas/StatusErrorEnvelope" }
+                            ]
+                        }
+                    }
+                }
+            }),
+        );
+    } else {
+        responses.insert(
+            "403".into(),
+            json!({ "$ref": "#/components/responses/ForbiddenError" }),
+        );
+    }
     if path.contains('{') {
         responses.insert(
             "404".into(),
             json!({ "$ref": "#/components/responses/NotFoundError" }),
         );
     }
-    if matches!(raw_method, "POST" | "PUT")
-        || matches!(
-            path,
-            "/api/search" | "/api/tags/values-for-name" | "/api/image-gallery/url/data"
-        )
+    if raw_method == "POST" && path == "/api/imports" {
+        responses.insert(
+            "422".into(),
+            json!({
+                "description": "Missing file or ZIP archive validation errors.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/ErrorEnvelope" },
+                                { "$ref": "#/components/schemas/StatusErrorEnvelope" }
+                            ]
+                        }
+                    }
+                }
+            }),
+        );
+    } else if matches!(raw_method, "POST" | "PUT")
+        || path == "/api/search"
+        || path.starts_with("/api/search/")
+        || matches!(path, "/api/tags/values-for-name" | "/api/image-gallery/url/data")
     {
         responses.insert(
             "422".into(),
             json!({ "$ref": "#/components/responses/ValidationError" }),
+        );
+    }
+    if raw_method == "POST" && path == "/api/imports/{id}" {
+        responses.insert(
+            "500".into(),
+            json!({
+                "description": "ZIP import execution failed.",
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/StatusErrorEnvelope" }
+                    }
+                }
+            }),
         );
     }
 

@@ -112,13 +112,13 @@ impl NavTree {
     pub async fn toggle_page(&mut self, page_id: u64, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
         let host: WireHost = cx.extract().await?;
         let actor = host.actor.as_ref().ok_or_else(|| laravel::abort(403))?;
-        let children = host
+        let expandable = host
             .app
             .repo
-            .sub_pages(actor, page_id, false)
+            .has_visible_nav_sub_pages(actor, page_id)
             .await
             .map_err(|err| framework_error(err.into()))?;
-        if children.is_some_and(|rows| !rows.is_empty()) {
+        if expandable {
             toggle_id(&mut self.expanded_pages, page_id);
         }
         Ok(())
@@ -133,7 +133,7 @@ impl NavTree {
             candidate_pages.push(self.active_page_id);
         }
         let visible = repo
-            .visible_graph_page_ids(actor, &candidate_pages)
+            .visible_nav_page_ids(actor, &candidate_pages)
             .await
             .map_err(|err| framework_error(err.into()))?;
         self.expanded_pages.retain(|id| visible.contains(id));

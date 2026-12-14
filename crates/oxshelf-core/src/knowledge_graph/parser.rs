@@ -73,25 +73,51 @@ fn part(s: &str) -> Option<&str> {
     .then_some(s)
 }
 
+fn decode_html_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('&') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let safe = raw.replace('<', "&lt;").replace('>', "&gt;");
+    let decoded = dom_query::Document::fragment(format!("<p>{safe}</p>"))
+        .select("p")
+        .text()
+        .to_string();
+    std::borrow::Cow::Owned(decoded)
+}
+
 fn target(s: &str) -> Option<WikiLink> {
-    let (raw, alias) = match s.split_once('|') {
-        Some((raw, alias)) => (part(raw)?, Some(part(alias)?)),
-        None => (part(s)?, None),
+    target_with_decode(s, false)
+}
+
+fn target_with_decode(s: &str, decode_html: bool) -> Option<WikiLink> {
+    let decoded = if decode_html {
+        decode_html_text(s)
+    } else {
+        std::borrow::Cow::Borrowed(s)
     };
+    let s = decoded.as_ref();
+    let (raw, alias) = match s.split_once('|') {
+        Some((raw, alias)) => (raw, Some(part(alias)?.to_owned())),
+        None => (s, None),
+    };
+    let raw = part(raw)?.to_owned();
     let (path, heading) = match raw.split_once('#') {
-        Some((path, heading)) => (path, Some(part(heading)?)),
-        None => (raw, None),
+        Some((path, heading)) => (path, Some(part(heading)?.to_owned())),
+        None => (raw.as_str(), None),
     };
     let (book, page) = match path.split_once('/') {
-        Some((book, page)) => (Some(part(book)?), part(page)?),
-        None => (None, part(path)?),
+        Some((book, page)) => (Some(part(book)?.to_owned()), part(page)?.to_owned()),
+        None => (None, part(path)?.to_owned()),
     };
+    if raw.len() + alias.as_ref().map_or(0, |a| a.len() + 1) > MAX_TARGET {
+        return None;
+    }
     Some(WikiLink {
-        raw: raw.into(),
-        book: book.map(str::to_owned),
-        page: page.into(),
-        heading: heading.map(str::to_owned),
-        alias: alias.map(str::to_owned),
+        raw,
+        book,
+        page,
+        heading,
+        alias,
     })
 }
 
@@ -390,9 +416,11 @@ fn scan_prose(
             continue;
         }
         if !escaped && tail.starts_with("]]") {
+            let decode_html = html.is_some();
+            let raw_cap = if decode_html { MAX_TARGET * 6 } else { MAX_TARGET };
             if let Some(start) = opener.take()
-                && i - start <= MAX_TARGET
-                && let Some(link) = target(&line[start..i])
+                && i - start <= raw_cap
+                && let Some(link) = target_with_decode(&line[start..i], decode_html)
             {
                 links.push((offset + start - 2..offset + i + 2, link));
             }

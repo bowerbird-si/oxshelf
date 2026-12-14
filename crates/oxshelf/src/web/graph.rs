@@ -190,18 +190,88 @@ fn escaped(value: &str) -> String {
 
 type WikiResolution = (WikiLinkState, Option<Entity>);
 
+type HeadingList = Vec<(String, String)>;
+
+async fn resolve_heading_fragment(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    target_page_id: u64,
+    raw_heading: &str,
+    cache: &mut HashMap<u64, HeadingList>,
+    resolve_anchors: bool,
+) -> Result<String> {
+    let wanted = Document::fragment(raw_heading).text().trim().to_owned();
+    if wanted.is_empty() {
+        return Ok(String::new());
+    }
+    if resolve_anchors {
+        if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(target_page_id) {
+            let mut list = Vec::new();
+            if let Some(target_page) = app.repo.visible_page(actor, target_page_id).await? {
+                let headings = Box::pin(wiki::v2_page_headings_for_anchor_resolution(
+                    app,
+                    actor,
+                    &target_page,
+                ))
+                .await?;
+                for h in headings {
+                    if let (Some(id), Some(text)) = (
+                        h.get("id").and_then(Value::as_str),
+                        h.get("text").and_then(Value::as_str),
+                    ) {
+                        list.push((id.to_owned(), text.trim().to_owned()));
+                    }
+                }
+            }
+            slot.insert(list);
+        }
+        if let Some(headings) = cache.get(&target_page_id) {
+            // 1. Exact match on an explicit rendered heading ID.
+            if let Some((id, _)) = headings.iter().find(|(id, _)| id == &wanted) {
+                return Ok(wiki::part(id));
+            }
+            // 2. Exact match on rendered heading text (deterministic first match in doc order).
+            if let Some((id, _)) = headings.iter().find(|(_, text)| text == &wanted) {
+                return Ok(wiki::part(id));
+            }
+            // 3. Case-insensitive match on rendered heading text.
+            let wanted_lower = wanted.to_lowercase();
+            if let Some((id, _)) = headings
+                .iter()
+                .find(|(_, text)| text.to_lowercase() == wanted_lower)
+            {
+                return Ok(wiki::part(id));
+            }
+        }
+    }
+    Ok(wiki::part(&wanted))
+}
+
 async fn wiki_markup(
     app: &WebApp,
     actor: &oxshelf_core::auth::UserContext,
     link: &WikiLink,
     resolved: Option<&WikiResolution>,
+    heading_cache: &mut HashMap<u64, HeadingList>,
+    resolve_anchors: bool,
 ) -> Result<String> {
     if let Some((_, Some(entity))) = resolved
         && let Some(mut url) = entity_location_for_actor(app, actor, entity).await?
     {
         if let Some(heading) = link.heading() {
-            url.push('#');
-            url.push_str(&wiki::part(Document::fragment(heading).text().as_ref()));
+            let fragment = resolve_heading_fragment(
+                app,
+                actor,
+                entity.key.id,
+                heading,
+                heading_cache,
+                resolve_anchors,
+            )
+            .await?;
+            if !fragment.is_empty() {
+                url.push('#');
+                url.push_str(&fragment);
+            }
         }
         let label = link
             .alias()
@@ -234,11 +304,12 @@ async fn wiki_markup(
 /// Resolve authored prose before rendering Markdown, so CommonMark's removal
 /// of backslashes cannot make an escaped occurrence match the index. Markers
 /// are restored only as text or as escaped markup in eligible DOM text nodes.
-pub(super) async fn page_prose_for_actor(
+pub(super) async fn page_prose_for_actor_with_anchors(
     app: &WebApp,
     actor: &oxshelf_core::auth::UserContext,
     page: &oxshelf_core::models::Page,
     html: &str,
+    resolve_anchors: bool,
 ) -> Result<String> {
     let markdown =
         !page.markdown.is_empty() && !app.repo.has_canonical_page_doc(actor, page.entity.key.id).await?;
@@ -249,6 +320,7 @@ pub(super) async fn page_prose_for_actor(
     let mut rendered = html.to_owned();
     if !spans.is_empty() {
         let mut indexed = app.repo.visible_wikilinks(actor, page.entity.key.id).await?;
+        let mut heading_cache = HashMap::new();
         let mut marked = String::new();
         let mut last = 0;
         for (range, link) in spans {
@@ -256,7 +328,15 @@ pub(super) async fn page_prose_for_actor(
             marked.push_str(&source[last..range.start]);
             marked.push_str(&placeholder);
             let resolved = indexed.get_mut(link.raw_target()).and_then(VecDeque::pop_front);
-            let markup = wiki_markup(app, actor, &link, resolved.as_ref()).await?;
+            let markup = wiki_markup(
+                app,
+                actor,
+                &link,
+                resolved.as_ref(),
+                &mut heading_cache,
+                resolve_anchors,
+            )
+            .await?;
             markings.push((placeholder, &source[range.clone()], markup));
             last = range.end;
         }

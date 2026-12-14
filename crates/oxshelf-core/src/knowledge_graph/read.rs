@@ -331,6 +331,81 @@ impl Repository {
         Ok(visible)
     }
 
+    /// Revalidates a bounded set of navigation-tree page IDs (including the actor's own drafts).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let visible = repo.visible_nav_page_ids(viewer, &[7, 11]).await?;
+    /// let _ = visible;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn visible_nav_page_ids(
+        &self,
+        viewer: &UserContext,
+        ids: &[u64],
+    ) -> DomainResult<HashSet<u64>> {
+        let mut visible = HashSet::new();
+        for ids in ids.chunks(64) {
+            let mut q = QueryBuilder::new("SELECT e.id");
+            self.graph_from(&mut q, viewer, true);
+            q.push(" AND e.type='page' AND e.id IN (");
+            let mut values = q.separated(",");
+            for id in ids {
+                values.push_bind(*id);
+            }
+            values.push_unseparated(")");
+            visible.extend(q.build_query_scalar::<u64>().fetch_all(&self.pool).await?);
+        }
+        Ok(visible)
+    }
+
+    /// Returns whether `parent` has at least one direct sub-page visible in the navigation tree
+    /// (matching the same owner-visible draft predicate used to render book trees).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, viewer: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let expandable = repo.has_visible_nav_sub_pages(viewer, 7).await?;
+    /// let _ = expandable;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn has_visible_nav_sub_pages(
+        &self,
+        viewer: &UserContext,
+        parent: u64,
+    ) -> DomainResult<bool> {
+        let mut db = self.pool.begin_snapshot().await?;
+        let mut parent_q = QueryBuilder::new("SELECT e.id");
+        self.graph_from(&mut parent_q, viewer, true);
+        parent_q.push(" AND e.type='page' AND e.id=").push_bind(parent);
+        if parent_q
+            .build_query_scalar::<u64>()
+            .fetch_optional(&mut *db)
+            .await?
+            .is_none()
+        {
+            db.commit().await?;
+            return Ok(false);
+        }
+        let table = self.table("oxshelf_page_ancestors");
+        let mut child_q = QueryBuilder::new("SELECT e.id");
+        self.graph_from(&mut child_q, viewer, true);
+        child_q
+            .push(format!(
+                " AND e.type='page' AND e.id IN (SELECT descendant_page_id FROM {table} WHERE ancestor_page_id="
+            ))
+            .push_bind(parent)
+            .push(" AND depth=1) LIMIT 1");
+        let found = child_q
+            .build_query_scalar::<u64>()
+            .fetch_optional(&mut *db)
+            .await?
+            .is_some();
+        db.commit().await?;
+        Ok(found)
+    }
+
     pub(crate) async fn graph_export_page(
         &self,
         viewer: &UserContext,

@@ -92,15 +92,28 @@ impl PageMenu {
             .ok_or_else(|| laravel::abort(404))?;
         let page = link.page;
         let watches = Watches::new(repo);
-        let current = watches
-            .level(actor, page.entity.key)
+        let effective = watches
+            .effective_level(actor, &page.entity)
             .await
             .map_err(|err| framework_error(err.into()))?;
-        let next = if matches!(
-            current,
+        let inherited = watches
+            .inherited_level(actor, &page.entity)
+            .await
+            .map_err(|err| framework_error(err.into()))?;
+        let currently_watching = matches!(
+            effective,
             WatchLevel::Updates | WatchLevel::Comments | WatchLevel::New
-        ) {
-            WatchLevel::Default
+        );
+        let inherited_watching = matches!(
+            inherited,
+            WatchLevel::Updates | WatchLevel::Comments | WatchLevel::New
+        );
+        let next = if currently_watching {
+            if inherited_watching {
+                WatchLevel::Ignore
+            } else {
+                WatchLevel::Default
+            }
         } else {
             WatchLevel::Updates
         };
@@ -162,7 +175,7 @@ impl PageMenu {
         let is_watching = if can_watch {
             matches!(
                 Watches::new(repo)
-                    .level(actor, page.entity.key)
+                    .effective_level(actor, &page.entity)
                     .await
                     .map_err(|err| framework_error(err.into()))?,
                 WatchLevel::New | WatchLevel::Updates | WatchLevel::Comments

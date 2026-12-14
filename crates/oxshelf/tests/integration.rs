@@ -8,6 +8,8 @@
 #[path = "../../oxshelf-core/tests/common/mod.rs"]
 mod common;
 
+#[path = "astra_audit_http.rs"]
+mod astra_audit_http;
 #[path = "m2_base_http.rs"]
 mod m2_base_http;
 #[path = "m2a_http.rs"]

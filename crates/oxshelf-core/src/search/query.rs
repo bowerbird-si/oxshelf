@@ -1035,11 +1035,17 @@ impl<'a> SearchRunner<'a> {
             return Ok(None);
         };
 
+        let pgv_schema = pgvector_mirror_ready(&self.repo.pool, &self.repo.prefix).await?;
+        // Execute lexical selection, vector scoring, and hydration from a single repeatable-read
+        // snapshot after the outbound provider call finishes so search never mixes two revisions.
+        let mut snap = self.repo.pool.begin_snapshot().await?;
         let lexical_keys = self
-            .lexical_ranked_keys(options, scope, terms, weighted, now)
+            .lexical_ranked_keys(&mut snap, options, scope, terms, weighted, now)
             .await?;
         let vector_hits = self
             .vector_ranked_pages(
+                &mut snap,
+                pgv_schema.as_deref(),
                 options,
                 scope,
                 now,
@@ -1062,13 +1068,15 @@ impl<'a> SearchRunner<'a> {
             None => &fused[..],
         };
         if slice.is_empty() {
+            snap.commit().await?;
             return Ok(Some(SearchPage {
                 total: if preview == Preview::Metadata { 0 } else { total },
                 results: Vec::new(),
             }));
         }
 
-        let hydrated = self.hydrate_results(slice, options, preview).await?;
+        let hydrated = self.hydrate_results(&mut snap, slice, options, preview).await?;
+        snap.commit().await?;
 
         Ok(Some(SearchPage {
             total: if preview == Preview::Metadata {
@@ -1082,6 +1090,7 @@ impl<'a> SearchRunner<'a> {
 
     async fn lexical_ranked_keys(
         &self,
+        db: &mut crate::db::DbConn,
         options: &SearchOptions,
         scope: SearchScope,
         terms: &[String],
@@ -1113,13 +1122,15 @@ impl<'a> SearchRunner<'a> {
         q.push("e.updated_at")
             .push(kind.desc())
             .push(",e.id ASC,e.type ASC");
-        let rows: Vec<EntityKey> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+        let rows: Vec<EntityKey> = q.build_query_as().fetch_all(&mut *db).await?;
         Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn vector_ranked_pages(
         &self,
+        db: &mut crate::db::DbConn,
+        pgv_schema: Option<&str>,
         options: &SearchOptions,
         scope: SearchScope,
         now: time::PrimitiveDateTime,
@@ -1130,19 +1141,20 @@ impl<'a> SearchRunner<'a> {
         min_similarity: f64,
     ) -> DomainResult<Vec<VectorHit>> {
         let embeddings = self.repo.table("oxshelf_page_embeddings");
-        let pgv_schema = pgvector_mirror_ready(&self.repo.pool, &self.repo.prefix).await?;
 
         let mut best_by_page: HashMap<u64, VectorHit> = HashMap::new();
         if let Some(ext_schema) = pgv_schema
             && let Some(literal) = pgvector_literal(query_vec)
         {
             let pgv = self.repo.table("oxshelf_page_embeddings_pgv");
+            // Materialize dimension-compatible vectors before distance evaluation and guard `<=>`
+            // with `vector_dims` so mixed-dimension online reindexing can never trigger a
+            // pgvector dimension-mismatch error under any PostgreSQL join plan.
             let mut q = QueryBuilder::new(format!(
-                "SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, c.chunk_excerpt, \
-                 (1.0 - (v.embedding OPERATOR({ext_schema}.<=>) CAST("
-            ));
-            q.push_bind(literal.as_str()).push(format!(
-                " AS {ext_schema}.vector))) AS similarity FROM (SELECT e.id AS page_id, p.revision_count"
+                "WITH compatible AS MATERIALIZED ( \
+                 SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, \
+                  c.chunk_excerpt, v.embedding \
+                 FROM (SELECT e.id AS page_id, p.revision_count"
             ));
             self.append_eligible_filter(&mut q, options, scope, false, now);
             q.push(format!(
@@ -1156,15 +1168,30 @@ impl<'a> SearchRunner<'a> {
             .push_bind(dims as u32)
             .push(format!(
                 " JOIN {pgv} v ON v.page_id=c.page_id AND v.chunk_index=c.chunk_index \
-                  WHERE (1.0 - (v.embedding OPERATOR({ext_schema}.<=>) CAST("
+                  WHERE {ext_schema}.vector_dims(v.embedding)="
+            ))
+            .push_bind(dims as i32)
+            .push(format!(
+                ") SELECT page_id, chunk_index, heading_id, heading_text, chunk_excerpt, similarity \
+                 FROM ( \
+                   SELECT page_id, chunk_index, heading_id, heading_text, chunk_excerpt, \
+                    CASE WHEN {ext_schema}.vector_dims(embedding)="
+            ))
+            .push_bind(dims as i32)
+            .push(format!(
+                " THEN (1.0 - (embedding OPERATOR({ext_schema}.<=>) CAST("
             ))
             .push_bind(literal.as_str())
-            .push(format!(" AS {ext_schema}.vector))) >= "))
+            .push(format!(
+                " AS {ext_schema}.vector))) ELSE NULL END AS similarity \
+                   FROM compatible \
+                 ) scored WHERE similarity >= "
+            ))
             .push_bind(min_similarity)
-            .push(" ORDER BY eligible.page_id ASC, c.chunk_index ASC");
+            .push(" ORDER BY page_id ASC, chunk_index ASC");
 
             let rows: Vec<(u64, u32, String, String, String, f64)> =
-                q.build_query_as().fetch_all(&self.repo.pool).await?;
+                q.build_query_as().fetch_all(&mut *db).await?;
             for (page_id, chunk_index, heading_id, heading_text, chunk_excerpt, similarity) in rows {
                 if !similarity.is_finite() {
                     continue;
@@ -1186,9 +1213,8 @@ impl<'a> SearchRunner<'a> {
                 );
             }
         } else {
-            // Paginate strictly on page_id boundaries so one page's chunks are always loaded
-            // together in a single snapshot (never mixing old and new chunks across batches)
-            // while bounding peak per-request vector memory.
+            // Paginate strictly on page_id boundaries inside the shared snapshot so one page's
+            // chunks are always loaded together while bounding peak per-request vector memory.
             const PORTABLE_PAGE_BATCH: u64 = 16;
             type PortableChunkRow = (u64, u32, u32, String, String, String, Vec<u8>, f64);
 
@@ -1216,7 +1242,7 @@ impl<'a> SearchRunner<'a> {
                     .push(") ORDER BY eligible.page_id ASC LIMIT ")
                     .push_bind(PORTABLE_PAGE_BATCH);
 
-                let batch_pages: Vec<(u64, u32)> = page_q.build_query_as().fetch_all(&self.repo.pool).await?;
+                let batch_pages: Vec<(u64, u32)> = page_q.build_query_as().fetch_all(&mut *db).await?;
                 let batch_len = batch_pages.len() as u64;
                 if batch_len == 0 {
                     break;
@@ -1242,7 +1268,7 @@ impl<'a> SearchRunner<'a> {
                 }
                 chunk_q.push(") ORDER BY c.page_id ASC, c.chunk_index ASC");
 
-                let rows: Vec<PortableChunkRow> = chunk_q.build_query_as().fetch_all(&self.repo.pool).await?;
+                let rows: Vec<PortableChunkRow> = chunk_q.build_query_as().fetch_all(&mut *db).await?;
                 for (
                     page_id,
                     content_revision,
@@ -1296,6 +1322,7 @@ impl<'a> SearchRunner<'a> {
 
     async fn hydrate_results(
         &self,
+        db: &mut crate::db::DbConn,
         slice: &[FusedHit],
         options: &SearchOptions,
         preview: Preview,
@@ -1332,7 +1359,7 @@ impl<'a> SearchRunner<'a> {
                 .push_unseparated(")");
         }
         q.push(")");
-        let rows: Vec<SearchResult> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+        let rows: Vec<SearchResult> = q.build_query_as().fetch_all(&mut *db).await?;
         let mut by_key: HashMap<EntityKey, SearchResult> =
             rows.into_iter().map(|row| (row.entity.key, row)).collect();
         let formatter = (preview != Preview::Metadata).then(|| SearchResultsFormatter::new(options));

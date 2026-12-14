@@ -73,9 +73,9 @@
                                             <button
                                                 type="button"
                                                 role="menuitemcheckbox"
-                                                wire:key="tf-{{ tf.label }}"
+                                                wire:key="tf-{{ tf.key }}"
                                                 aria-checked="{{ if tf.checked { 'true' } else { 'false' } }}"
-                                                data-ox-lib-tag="{{ tf.label }}"
+                                                data-ox-lib-tag="{{ tf.key }}"
                                             >
                                                 <span>{{ tf.label }}</span>
                                                 <span class="ox-muted ox-num">{{ tf.count }}</span>

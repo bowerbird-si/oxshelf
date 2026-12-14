@@ -1,15 +1,15 @@
 <div data-ox-media-manager>
-    @if(attachments.len() > 0)
+    @if(summary_attachments.len() > 0)
         <section class="ox-section" aria-label="Attachments">
             <div class="ox-section-head"><h2>Attachments</h2></div>
             <ul class="ox-panel-list">
-                @foreach(att in attachments)
+                @foreach(att in summary_attachments)
                     <li wire:key="page-attachment-{{ att.id }}">
                         <a href="{{ att.url }}" rel="noopener"><x-lucide-download /><b>{{ att.name }}</b></a>
                     </li>
                 @endforeach
             </ul>
-            @if(more_attachments)
+            @if(summary_more_attachments)
                 <button class="btn" type="button" data-ox-media-open="attachments">See all attachments</button>
             @endif
         </section>

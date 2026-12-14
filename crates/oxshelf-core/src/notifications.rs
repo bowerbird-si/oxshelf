@@ -392,6 +392,32 @@ impl<'a> NotificationManager<'a> {
         translate: &(dyn Fn(&str, &str) -> String + Sync),
         mail: &dyn MailTransport,
     ) -> DomainResult<DigestFlushSummary> {
+        let (summary, prune_error) = self
+            .flush_digests_with_report(cadence, translate, mail)
+            .await?;
+        if let Some(err) = prune_error {
+            log::warn!("watch digest retention cleanup failed after delivery: {err}");
+        }
+        Ok(summary)
+    }
+
+    /// Flushes pending watch digests for `cadence` and reports any retention pruning error
+    /// separately from delivery results so acknowledged deliveries are never lost.
+    ///
+    /// ```no_run
+    /// # async fn example(manager: &oxshelf_core::notifications::NotificationManager<'_>, mail: &dyn oxshelf_mail::MailTransport) -> oxshelf_core::DomainResult<()> {
+    /// use oxshelf_core::notifications::DigestCadence;
+    /// let (summary, prune_error) = manager.flush_digests_with_report(DigestCadence::Hourly, &|_locale, key| key.to_owned(), mail).await?;
+    /// let _ = (summary, prune_error);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn flush_digests_with_report(
+        &self,
+        cadence: DigestCadence,
+        translate: &(dyn Fn(&str, &str) -> String + Sync),
+        mail: &dyn MailTransport,
+    ) -> DomainResult<(DigestFlushSummary, Option<String>)> {
         const DIGEST_CLAIM_LEASE_SECS: i64 = 300;
         if cadence == DigestCadence::Immediate {
             return Err(DomainError::Invalid("Digest cadence must be hourly or daily"));
@@ -403,69 +429,103 @@ impl<'a> NotificationManager<'a> {
             ..DigestFlushSummary::default()
         };
 
-        // Paginate across the full invocation's recipient set via keyset pagination so a
-        // recurring backlog or delivery failure among lower user IDs cannot starve later users.
-        let mut last_recipient_id = 0u32;
-        loop {
-            let recipients: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
-                "SELECT DISTINCT recipient_user_id FROM {table} WHERE cadence=? AND sent_at IS NULL AND (claimed_at IS NULL OR claimed_at<=?) AND recipient_user_id>? ORDER BY recipient_user_id LIMIT 250"
-            )))
-            .bind(cadence.as_str())
-            .bind(claim_cutoff)
-            .bind(last_recipient_id)
-            .fetch_all(&self.repo.pool)
-            .await?;
-            if recipients.is_empty() {
-                break;
-            }
-            for &recipient_user_id in &recipients {
-                last_recipient_id = recipient_user_id;
-                self.flush_recipient_digest(
-                    recipient_user_id,
-                    cadence,
-                    claim_cutoff,
-                    translate,
-                    mail,
-                    &mut summary,
-                )
+        // Capture a single invocation high-water mark so per-recipient inner pagination drains
+        // arbitrarily large backlogs (> 500 events) cleanly while bounding the run against
+        // concurrent arrivals.
+        let max_event_id: Option<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT MAX(id) FROM {table} WHERE cadence=? AND sent_at IS NULL AND (claimed_at IS NULL OR claimed_at<=?)"
+        )))
+        .bind(cadence.as_str())
+        .bind(claim_cutoff)
+        .fetch_one(&self.repo.pool)
+        .await?;
+
+        if let Some(max_event_id) = max_event_id {
+            // Paginate across the full invocation's recipient set via keyset pagination so a
+            // recurring backlog or delivery failure among lower user IDs cannot starve later users.
+            let mut last_recipient_id = 0u32;
+            loop {
+                let recipients: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
+                    "SELECT DISTINCT recipient_user_id FROM {table} WHERE cadence=? AND sent_at IS NULL AND (claimed_at IS NULL OR claimed_at<=?) AND id<=? AND recipient_user_id>? ORDER BY recipient_user_id LIMIT 250"
+                )))
+                .bind(cadence.as_str())
+                .bind(claim_cutoff)
+                .bind(max_event_id)
+                .bind(last_recipient_id)
+                .fetch_all(&self.repo.pool)
                 .await?;
-            }
-            if recipients.len() < 250 {
-                break;
+                if recipients.is_empty() {
+                    break;
+                }
+                for &recipient_user_id in &recipients {
+                    last_recipient_id = recipient_user_id;
+                    self.flush_recipient_digest(
+                        recipient_user_id,
+                        cadence,
+                        claim_cutoff,
+                        max_event_id,
+                        translate,
+                        mail,
+                        &mut summary,
+                    )
+                    .await?;
+                }
+                if recipients.len() < 250 {
+                    break;
+                }
             }
         }
 
         // Prune already-sent digest rows older than 30 days to keep table growth bounded.
+        // Surface any pruning error separately so acknowledged deliveries stay intact.
         let cutoff = OffsetDateTime::now_utc() - TimeDuration::days(30);
-        let _ = crate::db::query(AssertSqlSafe(format!(
+        let prune_error = crate::db::query(AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE sent_at IS NOT NULL AND sent_at<?"
         )))
         .bind(cutoff)
         .execute(&self.repo.pool)
-        .await;
+        .await
+        .err()
+        .map(|err| err.to_string());
 
-        Ok(summary)
+        Ok((summary, prune_error))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn flush_recipient_digest(
         &self,
         recipient_user_id: u32,
         cadence: DigestCadence,
         claim_cutoff: OffsetDateTime,
+        max_event_id: u64,
         translate: &(dyn Fn(&str, &str) -> String + Sync),
         mail: &dyn MailTransport,
         summary: &mut DigestFlushSummary,
     ) -> DomainResult<()> {
         let table = self.repo.table("oxshelf_watch_digest_events");
         let mut tx = self.repo.begin_domain().await?;
-        let rows: Vec<PendingDigestRow> = crate::db::query_as(AssertSqlSafe(format!(
-            "SELECT id,initiator_user_id,kind,page_id,comment_id FROM {table} WHERE recipient_user_id=? AND cadence=? AND sent_at IS NULL AND (claimed_at IS NULL OR claimed_at<=?) ORDER BY created_at ASC,id ASC LIMIT 500 FOR UPDATE"
-        )))
-        .bind(recipient_user_id)
-        .bind(cadence.as_str())
-        .bind(claim_cutoff)
-        .fetch_all(&mut *tx)
-        .await?;
+        let mut rows: Vec<PendingDigestRow> = Vec::new();
+        let mut last_event_id = 0u64;
+        loop {
+            let batch: Vec<PendingDigestRow> = crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT id,initiator_user_id,kind,page_id,comment_id FROM {table} WHERE recipient_user_id=? AND cadence=? AND sent_at IS NULL AND (claimed_at IS NULL OR claimed_at<=?) AND id>? AND id<=? ORDER BY id ASC LIMIT 500 FOR UPDATE"
+            )))
+            .bind(recipient_user_id)
+            .bind(cadence.as_str())
+            .bind(claim_cutoff)
+            .bind(last_event_id)
+            .bind(max_event_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let batch_len = batch.len();
+            if let Some(last) = batch.last() {
+                last_event_id = last.id;
+            }
+            rows.extend(batch);
+            if batch_len < 500 {
+                break;
+            }
+        }
         if rows.is_empty() {
             tx.commit().await?;
             return Ok(());

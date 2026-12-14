@@ -542,6 +542,17 @@ fn collect_sections(
     current_body: &mut String,
 ) {
     let Some(name) = node.node_name() else {
+        if node.is_text() {
+            let raw = node.text();
+            let cleaned = blank_include_tags(&raw);
+            let text = normalize_ws(&cleaned, usize::MAX);
+            if !text.is_empty() {
+                if !current_body.is_empty() {
+                    current_body.push('\n');
+                }
+                current_body.push_str(&text);
+            }
+        }
         return;
     };
     let tag = name.to_ascii_lowercase();
@@ -885,9 +896,28 @@ pub(crate) async fn sync_pgvector_from_portable_on(
     };
     let portable = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings");
     let pgv = prefix.quoted_table(DbKind::Postgres, "oxshelf_page_embeddings_pgv");
-    crate::db::query(AssertSqlSafe(format!("DELETE FROM {pgv}")))
+
+    // Incremental mirror synchronization: avoid rewriting the mirror on ordinary restarts when
+    // every portable row is already present and no orphan pgvector rows exist.
+    let has_orphans: Option<i32> = crate::db::query_scalar(AssertSqlSafe(format!(
+        "SELECT 1 FROM {pgv} v
+         WHERE NOT EXISTS (
+             SELECT 1 FROM {portable} p WHERE p.page_id=v.page_id AND p.chunk_index=v.chunk_index
+         ) LIMIT 1"
+    )))
+    .fetch_optional(&mut *db)
+    .await?;
+    if has_orphans.is_some() {
+        crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {pgv} v
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM {portable} p WHERE p.page_id=v.page_id AND p.chunk_index=v.chunk_index
+             )"
+        )))
         .execute(&mut *db)
         .await?;
+    }
+
     let mut synced = 0usize;
     let mut after_page = 0_u64;
     let mut after_chunk = 0_u32;
@@ -895,9 +925,12 @@ pub(crate) async fn sync_pgvector_from_portable_on(
     loop {
         let rows: Vec<(u64, u32, u32, Vec<u8>)> = if has_cursor {
             crate::db::query_as(AssertSqlSafe(format!(
-                "SELECT page_id, chunk_index, dimensions, vector_f32 FROM {portable}
-                 WHERE page_id > ? OR (page_id = ? AND chunk_index > ?)
-                 ORDER BY page_id ASC, chunk_index ASC LIMIT 512"
+                "SELECT p.page_id, p.chunk_index, p.dimensions, p.vector_f32
+                 FROM {portable} p
+                 LEFT JOIN {pgv} v ON v.page_id=p.page_id AND v.chunk_index=p.chunk_index
+                 WHERE (v.page_id IS NULL OR {ext_schema}.vector_dims(v.embedding) <> p.dimensions)
+                   AND (p.page_id > ? OR (p.page_id = ? AND p.chunk_index > ?))
+                 ORDER BY p.page_id ASC, p.chunk_index ASC LIMIT 512"
             )))
             .bind(after_page)
             .bind(after_page)
@@ -906,8 +939,11 @@ pub(crate) async fn sync_pgvector_from_portable_on(
             .await?
         } else {
             crate::db::query_as(AssertSqlSafe(format!(
-                "SELECT page_id, chunk_index, dimensions, vector_f32 FROM {portable}
-                 ORDER BY page_id ASC, chunk_index ASC LIMIT 512"
+                "SELECT p.page_id, p.chunk_index, p.dimensions, p.vector_f32
+                 FROM {portable} p
+                 LEFT JOIN {pgv} v ON v.page_id=p.page_id AND v.chunk_index=p.chunk_index
+                 WHERE v.page_id IS NULL OR {ext_schema}.vector_dims(v.embedding) <> p.dimensions
+                 ORDER BY p.page_id ASC, p.chunk_index ASC LIMIT 512"
             )))
             .fetch_all(&mut *db)
             .await?
@@ -927,7 +963,9 @@ pub(crate) async fn sync_pgvector_from_portable_on(
                 continue;
             };
             crate::db::query(AssertSqlSafe(format!(
-                "INSERT INTO {pgv} (page_id, chunk_index, embedding) VALUES (?, ?, CAST(? AS {ext_schema}.vector))"
+                "INSERT INTO {pgv} (page_id, chunk_index, embedding)
+                 VALUES (?, ?, CAST(? AS {ext_schema}.vector))
+                 ON CONFLICT (page_id, chunk_index) DO UPDATE SET embedding=excluded.embedding"
             )))
             .bind(page_id)
             .bind(chunk_index)
@@ -979,6 +1017,36 @@ impl EmbeddingIndex {
                 .bind(page_id)
                 .execute(&mut *db)
                 .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn delete_mismatched_hash_on(
+        db: &mut DbConn,
+        prefix: &TablePrefix,
+        page_id: u64,
+        expected_hash: &str,
+    ) -> DomainResult<()> {
+        let table = prefix.quoted_table(db.kind(), "oxshelf_page_embeddings");
+        let deleted = crate::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE page_id=? AND content_hash<>?"
+        )))
+        .bind(page_id)
+        .bind(expected_hash)
+        .execute(&mut *db)
+        .await?;
+        if deleted.rows_affected() > 0 && has_pgvector_table_on(db, prefix).await? {
+            let pgv = prefix.quoted_table(db.kind(), "oxshelf_page_embeddings_pgv");
+            crate::db::query(AssertSqlSafe(format!(
+                "DELETE FROM {pgv} v
+                 WHERE v.page_id=?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM {table} p WHERE p.page_id=v.page_id AND p.chunk_index=v.chunk_index
+                   )"
+            )))
+            .bind(page_id)
+            .execute(&mut *db)
+            .await?;
         }
         Ok(())
     }
@@ -1159,6 +1227,7 @@ impl EmbeddingIndex {
         let mut cursor = 0_u64;
         let model = provider.model();
         let configured_dims = provider.configured_dimensions().map(|d| d as u32);
+        let mut effective_dims = configured_dims;
 
         loop {
             let ids: Vec<u64> = crate::db::query_scalar(AssertSqlSafe(format!(
@@ -1194,12 +1263,20 @@ impl EmbeddingIndex {
                     if let Some((rev, stored_model, stored_dims, stored_hash, count)) = existing
                         && rev == snapshot.revision_count
                         && stored_model == model
-                        && configured_dims.is_none_or(|d| d == stored_dims)
                         && stored_hash == content_hash
                         && count == chunks.len() as i64
                     {
-                        summary.pages_skipped += 1;
-                        continue;
+                        // When EMBEDDINGS_DIMENSIONS is unset (native dimensions), probe the
+                        // provider once so an explicit-to-native dimension change is never skipped.
+                        if effective_dims.is_none() {
+                            let probe = provider.embed_batch(&["dimension probe".to_owned()]).await?;
+                            let dims = validate_batch_vectors(&probe, 1, None)?;
+                            effective_dims = Some(dims as u32);
+                        }
+                        if effective_dims == Some(stored_dims) {
+                            summary.pages_skipped += 1;
+                            continue;
+                        }
                     }
                 }
                 match Self::embed_loaded_page(
@@ -1401,10 +1478,14 @@ impl DomainHook for EmbeddingIndexHook {
             let Some(snapshot) = load_published_page_on(db, prefix, key.id).await? else {
                 return EmbeddingIndex::delete_page_on(db, prefix, key.id).await;
             };
+            let content_hash = page_content_hash(&snapshot.name, &snapshot.html, &snapshot.tags);
+            // Invalidate obsolete vectors atomically whenever content or tags change the
+            // embedding hash (even if page.revision_count did not advance, such as tag-only edits,
+            // or if the provider later fails through all retries).
+            EmbeddingIndex::delete_mismatched_hash_on(db, prefix, key.id, &content_hash).await?;
             if !enabled {
                 return Ok(());
             }
-            let content_hash = page_content_hash(&snapshot.name, &snapshot.html, &snapshot.tags);
             JobQueue::enqueue_embed_page_on_prefix(db, prefix, key.id, snapshot.revision_count, content_hash)
                 .await?;
             Ok(())

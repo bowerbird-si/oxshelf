@@ -87,7 +87,7 @@ impl oxwire::Hooks for Library {
                 self.page.clear();
             }
             ["tag"] => {
-                self.tag = self.tag.chars().take(120).collect();
+                self.tag = self.tag.chars().take(1024).collect();
                 self.page.clear();
             }
             ["owner"] => {
@@ -143,6 +143,7 @@ impl Library {
         if status(&self.status).is_none() {
             self.status.clear();
         }
+        self.tag = self.tag.chars().take(1024).collect();
         self.can_navigate = host.app.uses_v2_shell() && host.app.scripts_filtered();
         if self.sort.is_empty()
             && let Some(pref_sort) = host.view.preferences.get("books_sort").and_then(Value::as_str)
@@ -221,7 +222,7 @@ impl Library {
     }
 
     pub fn toggle_tag(&mut self, tag: String) {
-        let clean: String = tag.chars().take(120).collect();
+        let clean: String = tag.chars().take(1024).collect();
         if self.tag.eq_ignore_ascii_case(&clean) {
             self.tag.clear();
         } else {
@@ -607,10 +608,11 @@ impl Library {
                 "key":value.as_str(), "label":status_label(value), "selected":self.status == value.as_str(),
             })
         }));
+        let active_tag_label = tag_display_label(&self.tag);
         let mut view = json!({
             "active_tab": active_tab,
             "q": self.q,
-            "active_tag": self.tag,
+            "active_tag": active_tag_label,
             "active_status_label": status(&self.status).map(status_label).unwrap_or_default(),
             "status_facets": status_facets,
             "active_owner": self.owner,
@@ -791,7 +793,7 @@ impl Library {
             .map_err(|err| framework_error(err.into()))?;
 
         let mut books = Vec::with_capacity(book_rows.len());
-        let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut tag_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
         let mut owner_map: BTreeMap<u32, (String, usize)> = BTreeMap::new();
         let mut total_pages = 0usize;
 
@@ -802,13 +804,13 @@ impl Library {
 
             let entity_tags = tags_by_book.remove(&bid).unwrap_or_default();
             let mut tag_labels = Vec::new();
+            let mut tag_pairs = Vec::new();
             for t in entity_tags {
-                let label = if t.value.is_empty() {
-                    t.name
-                } else {
-                    format!("{}: {}", t.name, t.value)
-                };
-                *tag_counts.entry(label.clone()).or_insert(0) += 1;
+                let label = format_tag_label(&t.name, &t.value);
+                *tag_counts
+                    .entry((t.name.clone(), t.value.clone()))
+                    .or_insert(0) += 1;
+                tag_pairs.push((t.name, t.value));
                 tag_labels.push(label);
             }
 
@@ -866,6 +868,7 @@ impl Library {
                 shelf_name,
                 hue: hue_class(if shelf_id != 0 { shelf_id } else { bid }),
                 tags: tag_labels,
+                tag_pairs,
                 page_count,
                 owner_id,
                 owner_name: owner_name.clone(),
@@ -930,14 +933,21 @@ impl Library {
             });
         }
 
+        let active_tag_filter = parse_tag_filter(&self.tag);
         let tag_facets: Vec<Value> = tag_counts
             .into_iter()
             .take(24)
-            .map(|(label, count)| {
+            .map(|((name, value), count)| {
+                let label = format_tag_label(&name, &value);
+                let key = encode_tag_key(&name, &value);
+                let checked = active_tag_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.matches(&name, &value));
                 json!({
+                    "key": key,
                     "label": label,
                     "count": count,
-                    "checked": self.tag.eq_ignore_ascii_case(&label),
+                    "checked": checked,
                 })
             })
             .collect();
@@ -962,7 +972,7 @@ impl Library {
             tag_facets,
             owner_facets,
             query: self.q.trim().to_lowercase(),
-            active_tag: self.tag.to_lowercase(),
+            active_tag: active_tag_filter,
             active_owner: self.owner.parse::<u32>().ok(),
             active_status: status(&self.status),
             sort: self.effective_sort(),
@@ -1012,6 +1022,7 @@ struct BookRow {
     shelf_name: String,
     hue: &'static str,
     tags: Vec<String>,
+    tag_pairs: Vec<(String, String)>,
     page_count: usize,
     owner_id: u32,
     owner_name: String,
@@ -1045,7 +1056,7 @@ struct LibrarySnapshot {
     tag_facets: Vec<Value>,
     owner_facets: Vec<Value>,
     query: String,
-    active_tag: String,
+    active_tag: Option<TagFilter>,
     active_owner: Option<u32>,
     active_status: Option<WorkflowStatus>,
     sort: &'static str,
@@ -1077,7 +1088,11 @@ impl LibrarySnapshot {
                         return false;
                     }
                 }
-                if !self.active_tag.is_empty() && !b.tags.iter().any(|t| t.to_lowercase() == self.active_tag)
+                if let Some(filter) = &self.active_tag
+                    && !b
+                        .tag_pairs
+                        .iter()
+                        .any(|(name, value)| filter.matches(name, value))
                 {
                     return false;
                 }
@@ -1245,4 +1260,66 @@ fn build_groups(
         }));
     }
     groups
+}
+
+enum TagFilter {
+    Structured(String, String),
+    Label(String),
+}
+
+impl TagFilter {
+    fn matches(&self, name: &str, value: &str) -> bool {
+        match self {
+            Self::Structured(target_name, target_value) => {
+                name.to_lowercase() == *target_name && value.to_lowercase() == *target_value
+            }
+            Self::Label(target) => format_tag_label(name, value).to_lowercase() == *target,
+        }
+    }
+}
+
+fn format_tag_label(name: &str, value: &str) -> String {
+    if value.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}: {value}")
+    }
+}
+
+fn encode_tag_key(name: &str, value: &str) -> String {
+    if !name.contains(": ") && !name.starts_with('[') {
+        format_tag_label(name, value)
+    } else {
+        serde_json::to_string(&[name, value]).unwrap_or_else(|_| format_tag_label(name, value))
+    }
+}
+
+fn parse_tag_filter(raw: &str) -> Option<TagFilter> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('[')
+        && let Ok([name, value]) = serde_json::from_str::<[String; 2]>(raw)
+    {
+        return Some(TagFilter::Structured(
+            name.to_lowercase(),
+            value.to_lowercase(),
+        ));
+    }
+    if let Some((name, value)) = raw.split_once(": ") {
+        return Some(TagFilter::Structured(
+            name.to_lowercase(),
+            value.to_lowercase(),
+        ));
+    }
+    Some(TagFilter::Label(raw.to_lowercase()))
+}
+
+fn tag_display_label(raw: &str) -> String {
+    if raw.starts_with('[')
+        && let Ok([name, value]) = serde_json::from_str::<[String; 2]>(raw)
+    {
+        return format_tag_label(&name, &value);
+    }
+    raw.to_owned()
 }

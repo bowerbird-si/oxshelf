@@ -273,15 +273,20 @@ impl<'a> DuplicateDetector<'a> {
         let embeddings = self.repo.table("oxshelf_page_embeddings");
         let pgv = self.repo.table("oxshelf_page_embeddings_pgv");
         let mut q = QueryBuilder::new(format!(
-            "WITH centroids AS ( \
-                SELECT c.page_id, c.dimensions, {ext_schema}.avg(v.embedding) AS centroid \
+            "WITH compatible AS MATERIALIZED ( \
+                SELECT c.page_id, c.dimensions, v.embedding \
                 FROM {embeddings} c \
                 JOIN {pgv} v ON v.page_id=c.page_id AND v.chunk_index=c.chunk_index \
                 WHERE c.model="
         ));
         q.push_bind(model);
         if let Some(dims) = configured_dims {
-            q.push(" AND c.dimensions=").push_bind(dims as u32);
+            q.push(" AND c.dimensions=")
+                .push_bind(dims as u32)
+                .push(format!(" AND {ext_schema}.vector_dims(v.embedding)="))
+                .push_bind(dims as i32);
+        } else {
+            q.push(format!(" AND {ext_schema}.vector_dims(v.embedding)=c.dimensions"));
         }
         q.push(" AND (c.page_id, c.content_revision) IN (");
         let mut sep = q.separated(",");
@@ -293,12 +298,20 @@ impl<'a> DuplicateDetector<'a> {
                 .push_unseparated(")");
         }
         q.push(format!(
-            ") GROUP BY c.page_id, c.dimensions HAVING {ext_schema}.vector_norm({ext_schema}.avg(v.embedding)) > 0 \
+            ") ), centroids AS MATERIALIZED ( \
+                SELECT page_id, dimensions, {ext_schema}.avg(embedding) AS centroid \
+                FROM compatible \
+                GROUP BY page_id, dimensions \
+                HAVING {ext_schema}.vector_norm({ext_schema}.avg(embedding)) > 0 \
             ) \
-            SELECT a.page_id, b.page_id, (1.0 - (a.centroid OPERATOR({ext_schema}.<=>) b.centroid)) AS similarity \
-            FROM centroids a \
-            JOIN centroids b ON a.page_id < b.page_id AND a.dimensions = b.dimensions \
-            WHERE (1.0 - (a.centroid OPERATOR({ext_schema}.<=>) b.centroid)) >= "
+            SELECT page_a, page_b, similarity FROM ( \
+                SELECT a.page_id AS page_a, b.page_id AS page_b, \
+                 CASE WHEN {ext_schema}.vector_dims(a.centroid) = {ext_schema}.vector_dims(b.centroid) \
+                  THEN (1.0 - (a.centroid OPERATOR({ext_schema}.<=>) b.centroid)) \
+                  ELSE NULL END AS similarity \
+                FROM centroids a \
+                JOIN centroids b ON a.page_id < b.page_id AND a.dimensions = b.dimensions \
+            ) scored WHERE similarity >= "
         ))
         .push_bind(threshold);
 
@@ -317,62 +330,67 @@ impl<'a> DuplicateDetector<'a> {
         configured_dims: Option<usize>,
         threshold: f64,
     ) -> DomainResult<Vec<(u64, u64, f64)>> {
-        let rev_by_page: HashMap<u64, u32> = eligible_pages.iter().copied().collect();
+        const PORTABLE_PAGE_BATCH: usize = 16;
         let embeddings = self.repo.table("oxshelf_page_embeddings");
-        let mut q = QueryBuilder::new(format!(
-            "SELECT c.page_id, c.content_revision, c.dimensions, c.vector_f32 \
-             FROM {embeddings} c \
-             WHERE c.model="
-        ));
-        q.push_bind(model);
-        if let Some(dims) = configured_dims {
-            q.push(" AND c.dimensions=").push_bind(dims as u32);
-        }
-        q.push(" AND c.page_id IN (");
-        let mut sep = q.separated(",");
-        for &(page_id, _) in eligible_pages {
-            sep.push_bind(page_id);
-        }
-        q.push(") ORDER BY c.page_id ASC, c.chunk_index ASC");
+        let mut centroids: Vec<(u64, usize, Vec<f64>)> = Vec::with_capacity(eligible_pages.len());
 
-        let rows: Vec<(u64, u32, u32, Vec<u8>)> = q.build_query_as().fetch_all(&self.repo.pool).await?;
-        let mut accum: HashMap<(u64, usize), (Vec<f64>, usize)> = HashMap::new();
-        for (page_id, content_revision, dims, raw) in rows {
-            if rev_by_page.get(&page_id) != Some(&content_revision) {
-                continue;
+        // Stream page-aligned batches and normalize each page's centroid immediately so peak
+        // memory stays bounded even at 1,000 pages x 64 chunks x 4,096 dimensions.
+        for batch in eligible_pages.chunks(PORTABLE_PAGE_BATCH) {
+            let rev_by_page: HashMap<u64, u32> = batch.iter().copied().collect();
+            let mut q = QueryBuilder::new(format!(
+                "SELECT c.page_id, c.content_revision, c.dimensions, c.vector_f32 \
+                 FROM {embeddings} c \
+                 WHERE c.model="
+            ));
+            q.push_bind(model);
+            if let Some(dims) = configured_dims {
+                q.push(" AND c.dimensions=").push_bind(dims as u32);
             }
-            let dims = dims as usize;
-            let Some(vec) = decode_f32_le(&raw, dims) else {
-                continue;
-            };
-            let entry = accum
-                .entry((page_id, dims))
-                .or_insert_with(|| (vec![0.0_f64; dims], 0));
-            for (sum, &v) in entry.0.iter_mut().zip(vec.iter()) {
-                *sum += f64::from(v);
+            q.push(" AND c.page_id IN (");
+            let mut sep = q.separated(",");
+            for &(page_id, _) in batch {
+                sep.push_bind(page_id);
             }
-            entry.1 += 1;
-        }
+            q.push(") ORDER BY c.page_id ASC, c.chunk_index ASC");
 
-        let mut centroids: Vec<(u64, usize, Vec<f64>)> = Vec::with_capacity(accum.len());
-        for ((page_id, dims), (mut sum, count)) in accum {
-            if count == 0 {
-                continue;
+            let rows: Vec<(u64, u32, u32, Vec<u8>)> = q.build_query_as().fetch_all(&self.repo.pool).await?;
+            let mut accum: HashMap<(u64, usize), (Vec<f64>, usize)> = HashMap::new();
+            for (page_id, content_revision, dims, raw) in rows {
+                if rev_by_page.get(&page_id) != Some(&content_revision) {
+                    continue;
+                }
+                let dims = dims as usize;
+                let Some(vec) = decode_f32_le(&raw, dims) else {
+                    continue;
+                };
+                let entry = accum
+                    .entry((page_id, dims))
+                    .or_insert_with(|| (vec![0.0_f64; dims], 0));
+                for (sum, &v) in entry.0.iter_mut().zip(vec.iter()) {
+                    *sum += f64::from(v);
+                }
+                entry.1 += 1;
             }
-            let inv = 1.0 / count as f64;
-            let mut sq = 0.0_f64;
-            for v in &mut sum {
-                *v *= inv;
-                sq += *v * *v;
+            for ((page_id, dims), (mut sum, count)) in accum {
+                if count == 0 {
+                    continue;
+                }
+                let inv = 1.0 / count as f64;
+                let mut sq = 0.0_f64;
+                for v in &mut sum {
+                    *v *= inv;
+                    sq += *v * *v;
+                }
+                let norm = sq.sqrt();
+                if !norm.is_finite() || norm <= 0.0 {
+                    continue;
+                }
+                for v in &mut sum {
+                    *v /= norm;
+                }
+                centroids.push((page_id, dims, sum));
             }
-            let norm = sq.sqrt();
-            if !norm.is_finite() || norm <= 0.0 {
-                continue;
-            }
-            for v in &mut sum {
-                *v /= norm;
-            }
-            centroids.push((page_id, dims, sum));
         }
         centroids.sort_by_key(|(page_id, dims, _)| (*page_id, *dims));
 

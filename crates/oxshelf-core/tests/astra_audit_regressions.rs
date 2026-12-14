@@ -8,33 +8,46 @@ use multi_engine::{Namespace, close};
 use oxshelf_core::{
     DomainError,
     attachments::{AttachmentService, AttachmentUpload},
-    collaboration::Tag,
+    collaboration::{Tag, TagRepo, WatchLevel, Watches},
     config::OxShelfConfig,
     db::{
         DbKind, DbPool, Sql,
         cutover::{Mode, cutover},
-        query_scalar,
+        query, query_scalar,
     },
     doc::{PageDocDraftInput, PageDocPublishInput},
-    entities::{ContainerInput, FieldUpdate},
+    entities::{ContainerInput, CopyInput, FieldUpdate},
     exports::{ExportFormat, ExportFormatter, ImportRepo},
     jobs::{JobQueue, JobWorker},
+    knowledge_graph::wikilink_spans,
     media::MediaStorage,
-    models::EntityType,
-    references::{CrossLinkParser, ReferenceUpdater},
+    models::{EntityKey, EntityType},
+    notifications::{DigestCadence, NotificationManager},
+    permissions::Permission,
+    references::{CrossLinkParser, ReferenceStore, ReferenceUpdater},
     repository::Repository,
     revisions::PageInput,
+    roles::RoleInput,
     schema::{self, TablePrefix},
-    search::{EmbeddingIndexHook, SearchIndex},
+    search::{
+        DuplicateDetector, DuplicateOptions, EmbedFuture, EmbeddingError, EmbeddingIndex,
+        EmbeddingIndexHook, EmbeddingProvider, SearchIndex, SearchOptions, SearchRunner,
+        SearchScope, chunk_page_html,
+    },
+    settings::SettingsRepo,
     ssr::SsrUrlValidator,
     trash::TrashCan,
+    users::UserInput,
     webhooks::{WebhookInput, WebhookRepo},
 };
-use oxshelf_mail::LogTransport;
+use oxshelf_mail::{ArrayTransport, EmailMessage, LogTransport, MailConfig, MailError, MailTransport, SendFuture};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use std::io::{Read, Seek, Write};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -900,6 +913,842 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
         let stored_event = parsed["event"].as_str().unwrap_or_default();
         assert_eq!(stored_event.chars().count(), 100);
     }
+
+    close(&pool).await;
+    ns.clean().await?;
+    Ok(())
+}
+
+struct FlexibleProvider {
+    model: String,
+    dims: usize,
+    configured_dims: Option<usize>,
+    fail: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl FlexibleProvider {
+    fn new(model: &str, dims: usize, configured_dims: Option<usize>) -> Self {
+        Self {
+            model: model.into(),
+            dims,
+            configured_dims,
+            fail: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn vector_for(&self, text: &str) -> Vec<f32> {
+        let lower = text.to_ascii_lowercase();
+        let mut v = vec![0.0f32; self.dims];
+        if lower.contains("cluster_alpha") || lower.contains("tag_alpha") || lower.contains("target-renamed") {
+            v[0] = 1.0;
+        } else if lower.contains("cluster_beta") || lower.contains("tag_beta") || lower.contains("target-moved") {
+            v[1 % self.dims] = 1.0;
+        } else if lower.contains("copy_sentinel") {
+            v[2 % self.dims] = 1.0;
+        } else {
+            // Distinct deterministic direction per page so non-duplicates never cluster.
+            let mut h: u64 = 1469598103934665603;
+            for b in lower.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(1099511628211);
+            }
+            for (i, slot) in v.iter_mut().enumerate() {
+                let bits = h.rotate_left((i * 13) as u32) & 0xffff;
+                *slot = (bits as f32 / 65535.0) - 0.5;
+            }
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 0.0 {
+                for x in &mut v {
+                    *x /= norm;
+                }
+            } else {
+                v[self.dims - 1] = 1.0;
+            }
+        }
+        v
+    }
+}
+
+impl EmbeddingProvider for FlexibleProvider {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn configured_dimensions(&self) -> Option<usize> {
+        self.configured_dims
+    }
+
+    fn min_similarity(&self) -> f64 {
+        0.25
+    }
+
+    fn embed_batch<'a>(&'a self, inputs: &'a [String]) -> EmbedFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(EmbeddingError::InvalidResponse("simulated outage"));
+            }
+            Ok(inputs.iter().map(|t| self.vector_for(t)).collect())
+        })
+    }
+}
+
+struct FailingMailTransport;
+
+impl MailTransport for FailingMailTransport {
+    fn send(&self, _message: EmailMessage) -> SendFuture<'_> {
+        Box::pin(async { Err(MailError::Delivery) })
+    }
+}
+
+/// A2-15, A2-17, A2-18: HTML entity decoding in wikilink spans (preserving exact byte ranges),
+/// inherited/effective watch levels with Ignore override, and draft-only subpage navigation helpers.
+#[tokio::test]
+async fn wikilink_html_entities_watches_and_nav_draft_subpages() -> Result {
+    // A2-15: HTML character references decode per component while preserving source byte spans.
+    let html = "<p>See [[R&amp;D]] and [[Core &amp; Ops/R&#38;D#Goals &amp; Plans|Read &quot;R&#x26;D&quot;]]</p>";
+    let spans = wikilink_spans(html, false);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(&html[spans[0].0.clone()], "[[R&amp;D]]");
+    assert_eq!(spans[0].1.page_name(), "R&D");
+    assert_eq!(spans[0].1.book(), None);
+    assert_eq!(spans[0].1.heading(), None);
+    assert_eq!(spans[0].1.alias(), None);
+    assert_eq!(
+        &html[spans[1].0.clone()],
+        "[[Core &amp; Ops/R&#38;D#Goals &amp; Plans|Read &quot;R&#x26;D&quot;]]"
+    );
+    assert_eq!(spans[1].1.book(), Some("Core & Ops"));
+    assert_eq!(spans[1].1.page_name(), "R&D");
+    assert_eq!(spans[1].1.heading(), Some("Goals & Plans"));
+    assert_eq!(spans[1].1.alias(), Some("Read \"R&D\""));
+
+    let (ns, pool, _prefix, repo) = sqlite_fixture("a2kg_").await?;
+    let admin = repo.user_context(1).await?;
+
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Core & Ops",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let rd = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("R&D"),
+                html: Some("<p>Research page</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let linker = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Linker"),
+                html: Some("<p>Link [[R&amp;D]] and [[Core &amp; Ops/R&#x26;D]]</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let backlinks = ReferenceStore::new(&repo)
+        .incoming(&admin, rd.entity.key)
+        .await?;
+    assert_eq!(backlinks.len(), 1, "HTML entity wikilink must resolve to R&D page");
+    assert_eq!(backlinks[0].0.key, linker.entity.key);
+
+    // A2-17: Inherited watch levels (book -> chapter -> page) and explicit Ignore override.
+    let chapter = repo
+        .create_chapter(
+            &admin,
+            book.entity.key.id,
+            &ContainerInput {
+                name: "Watch Chapter",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let watched_page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            Some(chapter.entity.key.id),
+            &PageInput {
+                name: Some("Inherited Watch Page"),
+                html: Some("<p>Body</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let watches = Watches::new(&repo);
+    watches
+        .set(&admin, book.entity.key, WatchLevel::Updates)
+        .await?;
+    assert_eq!(
+        watches.inherited_level(&admin, &watched_page.entity).await?,
+        WatchLevel::Updates
+    );
+    assert_eq!(
+        watches.effective_level(&admin, &watched_page.entity).await?,
+        WatchLevel::Updates
+    );
+    watches
+        .set(&admin, chapter.entity.key, WatchLevel::Comments)
+        .await?;
+    assert_eq!(
+        watches.inherited_level(&admin, &watched_page.entity).await?,
+        WatchLevel::Comments
+    );
+    assert_eq!(
+        watches.effective_level(&admin, &watched_page.entity).await?,
+        WatchLevel::Comments
+    );
+    watches
+        .set(&admin, watched_page.entity.key, WatchLevel::Ignore)
+        .await?;
+    assert_eq!(
+        watches.inherited_level(&admin, &watched_page.entity).await?,
+        WatchLevel::Comments
+    );
+    assert_eq!(
+        watches.effective_level(&admin, &watched_page.entity).await?,
+        WatchLevel::Ignore
+    );
+
+    // A2-18: Parent with ONLY a private draft subpage reports expandable for its owner only.
+    let other_role = repo
+        .create_role(
+            &admin,
+            &RoleInput {
+                name: "Viewer",
+                description: "Read-only",
+                mfa_enforced: false,
+                external_auth_id: "",
+                permissions: &[
+                    Permission::BookViewAll,
+                    Permission::ChapterViewAll,
+                    Permission::PageViewAll,
+                ],
+            },
+        )
+        .await?;
+    let other_user = repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name: "Reader",
+                email: "reader@example.test",
+                password: None,
+                role_ids: &[other_role.id],
+            },
+        )
+        .await?;
+    let other = repo.user_context(other_user.id).await?;
+
+    let parent_page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Parent With Draft Only"),
+                html: Some("<p>Parent</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let draft_child = repo
+        .create_sub_page(
+            &admin,
+            (book.entity.key.id, None),
+            parent_page.entity.key.id,
+            &PageInput::default(),
+            true,
+        )
+        .await?;
+    assert!(
+        repo.has_visible_nav_sub_pages(&admin, parent_page.entity.key.id)
+            .await?,
+        "owner must see parent as having visible nav subpages"
+    );
+    let owner_ids = repo
+        .visible_nav_page_ids(&admin, &[parent_page.entity.key.id, draft_child.entity.key.id])
+        .await?;
+    assert!(owner_ids.contains(&draft_child.entity.key.id));
+
+    assert!(
+        !repo
+            .has_visible_nav_sub_pages(&other, parent_page.entity.key.id)
+            .await?,
+        "other user must NOT see another author's private draft subpage branch"
+    );
+    let other_ids = repo
+        .visible_nav_page_ids(&other, &[draft_child.entity.key.id])
+        .await?;
+    assert!(other_ids.is_empty());
+
+    close(&pool).await;
+    ns.clean().await?;
+    Ok(())
+}
+
+/// A3-2, A3-3, A3-5, A3-6, A3-11, A3-14:
+/// Direct text chunking, ReferenceUpdater rewrite/copy embedding refresh, native-dim probe on
+/// non-forced reindex, transactional vector invalidation on tag-only edits through provider failure,
+/// hybrid snapshot search, and streaming portable duplicate detection across >16 pages.
+#[tokio::test]
+async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates() -> Result {
+    // A3-14: Direct text nodes before headings and inside containers must not be dropped.
+    let chunks = chunk_page_html(
+        "Direct Text",
+        "Loose intro before heading<h2>Section Two</h2><section>Direct container text<p>Inner paragraph</p></section>",
+        &[],
+    );
+    let combined = chunks
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains("Loose intro before heading"),
+        "direct text before heading missing: {combined}"
+    );
+    assert!(
+        combined.contains("Direct container text"),
+        "direct text inside container missing: {combined}"
+    );
+    assert!(
+        combined.contains("Inner paragraph"),
+        "paragraph text missing: {combined}"
+    );
+
+    let ns = Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 4).await?;
+    let prefix = TablePrefix::new("a3emb_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let emb_enabled = Arc::new(AtomicBool::new(true));
+    let repo = Repository::new(pool.clone(), prefix.clone())
+        .with_domain_hook(SearchIndex)
+        .with_domain_hook(ReferenceUpdater::default().with_embeddings_enabled(Arc::clone(&emb_enabled)))
+        .with_domain_hook(EmbeddingIndexHook::shared(Arc::clone(&emb_enabled)));
+    let admin = repo.user_context(1).await?;
+
+    let book1 = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Embed Book One",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let book2 = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Embed Book Two",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let target = repo
+        .create_page(
+            &admin,
+            book1.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Target Original"),
+                html: Some("<p>Target body</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let target_url = format!("/books/{}/page/{}", book1.entity.slug, target.entity.slug);
+    let referrer = repo
+        .create_page(
+            &admin,
+            book1.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Referrer"),
+                html: Some(&format!("<p>See <a href=\"{target_url}\">target</a></p>")),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let provider4 = Arc::new(FlexibleProvider::new("flex-v1", 4, Some(4)));
+    let validator = SsrUrlValidator::new("", false);
+    let worker = JobWorker::new(&repo, &validator, &LogTransport).with_embeddings(Some(provider4.as_ref()));
+    while worker.run_next().await? {}
+
+    let emb_table = prefix.quoted_table(pool.kind(), "oxshelf_page_embeddings");
+    let rev_before: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT content_revision FROM {emb_table} WHERE page_id=? LIMIT 1"
+    )))
+    .bind(referrer.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+
+    // A3-2a: Rename target so ReferenceUpdater rewrites referrer's link -> must queue & refresh embeddings
+    // so emb.content_revision stays aligned with page.revision_count (otherwise hybrid search drops referrer!).
+    repo.update_page(
+        &admin,
+        target.entity.key.id,
+        &PageInput {
+            name: Some("Target Renamed"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut ran_after_rename = 0usize;
+    while worker.run_next().await? {
+        ran_after_rename += 1;
+    }
+    assert!(ran_after_rename >= 2, "rename must refresh target and referrer");
+    let referrer_after_rename = repo
+        .visible_page(&admin, referrer.entity.key.id)
+        .await?
+        .ok_or("missing referrer after rename")?;
+    let rev_after_rename: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT content_revision FROM {emb_table} WHERE page_id=? LIMIT 1"
+    )))
+    .bind(referrer.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        rev_after_rename > rev_before,
+        "referrer embedding content_revision must advance after rename rewrite"
+    );
+    assert_eq!(
+        rev_after_rename,
+        i64::from(referrer_after_rename.revision_count),
+        "referrer embedding content_revision must match current page revision_count"
+    );
+
+    // A3-2b: Move target to book2 -> must refresh referrer again.
+    repo.move_page(&admin, target.entity.key.id, book2.entity.key.id, None)
+        .await?;
+    while worker.run_next().await? {}
+    let referrer_after_move = repo
+        .visible_page(&admin, referrer.entity.key.id)
+        .await?
+        .ok_or("missing referrer after move")?;
+    let rev_after_move: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT content_revision FROM {emb_table} WHERE page_id=? LIMIT 1"
+    )))
+    .bind(referrer.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        rev_after_move > rev_after_rename,
+        "referrer embedding content_revision must advance after move rewrite"
+    );
+    assert_eq!(
+        rev_after_move,
+        i64::from(referrer_after_move.revision_count),
+        "referrer embedding content_revision must match moved-rewrite revision_count"
+    );
+
+    // A3-2c: Copy book1 -> copied referrer must get fresh embeddings matching its rewritten revision_count!
+    let copy_updater = ReferenceUpdater::default().with_embeddings_enabled(Arc::clone(&emb_enabled));
+    let copied_book = repo
+        .copy_entity(
+            &admin,
+            book1.entity.key,
+            &CopyInput {
+                name: "Copied Book One",
+                book_id: None,
+                chapter_id: None,
+            },
+            &copy_updater,
+        )
+        .await?;
+    while worker.run_next().await? {}
+    let copied_pages: Vec<u64> = repo
+        .visible_book_tree_meta(&admin, copied_book.key.id)
+        .await?
+        .into_iter()
+        .filter(|e| e.entity.key.kind == EntityType::Page)
+        .map(|e| e.entity.key.id)
+        .collect();
+    assert!(!copied_pages.is_empty());
+    for pid in &copied_pages {
+        let copied_page = repo
+            .visible_page(&admin, *pid)
+            .await?
+            .ok_or("missing copied page")?;
+        let emb_rev: i64 = query_scalar(AssertSqlSafe(format!(
+            "SELECT content_revision FROM {emb_table} WHERE page_id=? LIMIT 1"
+        )))
+        .bind(*pid)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            emb_rev,
+            i64::from(copied_page.revision_count),
+            "copied page {pid} embedding content_revision must match current revision_count"
+        );
+    }
+
+    // A3-5: Tag-only edit must immediately invalidate obsolete vectors even if provider fails,
+    // and re-embed cleanly once the provider recovers.
+    let tagged_page = repo
+        .create_page(
+            &admin,
+            book1.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Tag Sensitivity Page"),
+                html: Some("<p>Neutral body</p>"),
+                tags: Some(vec![Tag {
+                    name: "topic".into(),
+                    value: "tag_alpha".into(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    while worker.run_next().await? {}
+    let initial_tag_rows: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {emb_table} WHERE page_id=?"
+    )))
+    .bind(tagged_page.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(initial_tag_rows > 0);
+
+    provider4.fail.store(true, Ordering::SeqCst);
+    TagRepo::new(&repo)
+        .replace(
+            &admin,
+            tagged_page.entity.key,
+            &[Tag {
+                name: "topic".into(),
+                value: "tag_beta".into(),
+            }],
+        )
+        .await?;
+    let rows_during_outage: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {emb_table} WHERE page_id=?"
+    )))
+    .bind(tagged_page.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        rows_during_outage, 0,
+        "tag-only edit must transactionally purge stale vectors before worker succeeds"
+    );
+
+    provider4.fail.store(false, Ordering::SeqCst);
+    while worker.run_next().await? {}
+    let rows_after_recovery: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {emb_table} WHERE page_id=?"
+    )))
+    .bind(tagged_page.entity.key.id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(rows_after_recovery > 0, "page must re-embed after provider recovers");
+
+    // A3-3: Switching from explicit 4 dims to native-dim (None -> 8 dims) with force=false
+    // must detect the dimension mismatch via a single probe and re-embed every published page!
+    let provider8 = Arc::new(FlexibleProvider::new("flex-v1", 8, None));
+    let summary = EmbeddingIndex::reindex_all(&repo, provider8.as_ref(), 10, false, |_| Ok(())).await?;
+    assert!(
+        summary.pages_embedded >= 4 && summary.pages_skipped == 0,
+        "native-dim non-forced reindex must re-embed mismatched 4-dim rows: {summary:?}"
+    );
+    let distinct_dims: Vec<i64> = query_scalar(AssertSqlSafe(format!(
+        "SELECT DISTINCT dimensions FROM {emb_table}"
+    )))
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(distinct_dims, vec![8]);
+
+    // A3-6 + A3-11: Create 20 pages (>16 streaming batch size!) with two cross-batch duplicate
+    // pairs, embed all with provider8, verify portable duplicate detection and hybrid search.
+    let dup_book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Streaming Duplicates Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let mut dup_ids = Vec::new();
+    for i in 0..20usize {
+        let body = match i {
+            0 | 18 => "<p>cluster_alpha shared architecture document</p>".to_owned(),
+            1 | 19 => "<p>cluster_beta shared incident runbook</p>".to_owned(),
+            _ => format!("<p>unique_page_content_number_{i}_salt_{}</p>", i * 7919),
+        };
+        let p = repo
+            .create_page(
+                &admin,
+                dup_book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some(&format!("Stream Page {i:02}")),
+                    html: Some(&body),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        dup_ids.push(p.entity.key.id);
+    }
+    let worker8 = JobWorker::new(&repo, &validator, &LogTransport).with_embeddings(Some(provider8.as_ref()));
+    while worker8.run_next().await? {}
+
+    let detector = DuplicateDetector::new(&repo, &admin);
+    let dup_report = detector
+        .find(
+            "flex-v1",
+            None,
+            DuplicateOptions {
+                threshold: 0.95,
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let has_alpha = dup_report
+        .pairs
+        .iter()
+        .any(|p| (p.left.id == dup_ids[0] && p.right.id == dup_ids[18]) || (p.left.id == dup_ids[18] && p.right.id == dup_ids[0]));
+    let has_beta = dup_report
+        .pairs
+        .iter()
+        .any(|p| (p.left.id == dup_ids[1] && p.right.id == dup_ids[19]) || (p.left.id == dup_ids[19] && p.right.id == dup_ids[1]));
+    assert!(has_alpha, "cross-batch pair (0, 18) must be detected: {:?}", dup_report.pairs);
+    assert!(has_beta, "cross-batch pair (1, 19) must be detected: {:?}", dup_report.pairs);
+
+    // Hybrid search executes cleanly under a single read snapshot.
+    let runner = SearchRunner::new(&repo, &admin).with_embeddings(Some(provider8.as_ref()));
+    let hybrid = runner
+        .run(
+            &SearchOptions::parse("cluster_alpha", true),
+            SearchScope::All,
+            1,
+            10,
+        )
+        .await?;
+    assert!(
+        hybrid.results.iter().any(|r| r.entity.key == EntityKey::new(dup_ids[0], EntityType::Page)),
+        "hybrid search must return embedded alpha page"
+    );
+
+    close(&pool).await;
+    ns.clean().await?;
+    Ok(())
+}
+
+/// A3-7 and A3-17: Watch digest flush drains >500 pending events per recipient in one invocation,
+/// deduplicates across the 500-row batch boundary, releases claims cleanly on mail failure without
+/// looping, and surfaces 30-day pruning failures separately while preserving sent acknowledgments.
+#[tokio::test]
+async fn watch_digests_drain_over_500_dedup_retry_and_surface_prune_failure() -> Result {
+    let (ns, pool, prefix, repo) = sqlite_fixture("a3dig_").await?;
+    let admin = repo.user_context(1).await?;
+
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Digest Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page_a = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Digest Page Alpha"),
+                html: Some("<p>Alpha</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page_b = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Digest Page Beta"),
+                html: Some("<p>Beta</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let role = repo
+        .create_role(
+            &admin,
+            &RoleInput {
+                name: "Digest Reader",
+                description: "Watches book",
+                mfa_enforced: false,
+                external_auth_id: "",
+                permissions: &[
+                    Permission::BookViewAll,
+                    Permission::PageViewAll,
+                    Permission::ReceiveNotifications,
+                ],
+            },
+        )
+        .await?;
+    let user = repo
+        .create_user(
+            &admin,
+            &UserInput {
+                name: "Digest User",
+                email: "digest@example.test",
+                password: None,
+                role_ids: &[role.id],
+            },
+        )
+        .await?;
+    let watcher = repo.user_context(user.id).await?;
+    Watches::new(&repo)
+        .set(&watcher, book.entity.key, WatchLevel::Updates)
+        .await?;
+    SettingsRepo::new(&repo)
+        .set_user(user.id, "watch-digest-cadence", "daily")
+        .await?;
+
+    // Insert 505 pending events for one recipient spanning the 500-row batch boundary:
+    // rows 1..=504 are all Page Alpha updates (should dedup into 1 item), row 505 is Page Beta.
+    let table = prefix.quoted_table(pool.kind(), "oxshelf_watch_digest_events");
+    {
+        let mut tx = repo.begin_domain_transaction().await?;
+        for i in 0..505usize {
+            let pid = if i == 504 {
+                page_b.entity.key.id
+            } else {
+                page_a.entity.key.id
+            };
+            query(AssertSqlSafe(format!(
+                "INSERT INTO {table} (recipient_user_id,initiator_user_id,cadence,kind,page_id) VALUES (?,?,?,?,?)"
+            )))
+            .bind(user.id)
+            .bind(1u32)
+            .bind("daily")
+            .bind("page_update")
+            .bind(pid)
+            .execute(tx.conn())
+            .await?;
+        }
+        tx.commit().await?;
+    }
+
+    let config = OxShelfConfig::from_pairs([
+        ("APP_ENV", "local"),
+        ("APP_URL", "http://localhost:8080"),
+        ("MAIL_DRIVER", "array"),
+        ("MAIL_FROM", "noreply@example.test"),
+    ])?;
+    let mail_cfg = MailConfig::from_env(|k| config.get(k))?;
+    let manager = NotificationManager::new(&repo, &config, &mail_cfg);
+    let tr = |_lang: &str, key: &str| key.to_owned();
+
+    // 1) Failing transport: must terminate cleanly, report 1 failure, and release all 505 claims.
+    let (fail_summary, fail_prune) = manager
+        .flush_digests_with_report(DigestCadence::Daily, &tr, &FailingMailTransport)
+        .await?;
+    assert_eq!(fail_summary.emails_sent, 0);
+    assert_eq!(fail_summary.delivery_failures, 1);
+    assert!(fail_prune.is_none());
+    let still_unclaimed: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE sent_at IS NULL AND claimed_at IS NULL"
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(still_unclaimed, 505);
+
+    // 2) Working transport: drains all 505 in ONE flush, dedups across the 500 boundary into 2 items & 1 email!
+    let array_mail = ArrayTransport::default();
+    let (ok_summary, ok_prune) = manager
+        .flush_digests_with_report(DigestCadence::Daily, &tr, &array_mail)
+        .await?;
+    assert_eq!(ok_summary.emails_sent, 1);
+    assert_eq!(ok_summary.items_sent, 2);
+    assert_eq!(ok_summary.delivery_failures, 0);
+    assert!(ok_prune.is_none());
+    let sent = array_mail.take()?;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].text_body.contains("Digest Page Alpha"));
+    assert!(sent[0].text_body.contains("Digest Page Beta"));
+    let remaining_unsent: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE sent_at IS NULL"
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(remaining_unsent, 0);
+
+    // 3) A3-17: Simulate a 30-day retention pruning failure via SQLite BEFORE DELETE trigger;
+    // delivery of a fresh event must still commit sent_at AND surface prune_error separately!
+    query(AssertSqlSafe(format!(
+        "INSERT INTO {table} (recipient_user_id,initiator_user_id,cadence,kind,page_id,sent_at) VALUES (?,?,?,?,?,'2020-01-01 00:00:00')"
+    )))
+    .bind(user.id)
+    .bind(1u32)
+    .bind("daily")
+    .bind("page_update")
+    .bind(page_a.entity.key.id)
+    .execute(&pool)
+    .await?;
+    query(AssertSqlSafe(format!(
+        "INSERT INTO {table} (recipient_user_id,initiator_user_id,cadence,kind,page_id) VALUES (?,?,?,?,?)"
+    )))
+    .bind(user.id)
+    .bind(1u32)
+    .bind("daily")
+    .bind("page_update")
+    .bind(page_b.entity.key.id)
+    .execute(&pool)
+    .await?;
+    let trigger_name = format!("{}block_digest_delete", prefix.as_str());
+    query(AssertSqlSafe(format!(
+        "CREATE TRIGGER {trigger_name} BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'simulated prune failure'); END"
+    )))
+    .execute(&pool)
+    .await?;
+
+    let (prune_summary, prune_err) = manager
+        .flush_digests_with_report(DigestCadence::Daily, &tr, &array_mail)
+        .await?;
+    assert_eq!(prune_summary.emails_sent, 1);
+    assert_eq!(prune_summary.delivery_failures, 0);
+    assert!(
+        prune_err
+            .as_deref()
+            .is_some_and(|e| e.contains("simulated prune failure")),
+        "expected prune failure to be surfaced: {prune_err:?}"
+    );
+    let unsent_after_prune_err: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {table} WHERE sent_at IS NULL"
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        unsent_after_prune_err, 0,
+        "delivered digest must remain acknowledged even when retention pruning fails"
+    );
 
     close(&pool).await;
     ns.clean().await?;

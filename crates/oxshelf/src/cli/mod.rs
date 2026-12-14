@@ -696,14 +696,21 @@ async fn run_console(
                 catalogs.translate(&format!("notifications.{key}"), &[], Some(lang))
             };
             let manager = NotificationManager::new(&ctx.repo, config, &mail_cfg);
-            let summary = manager
-                .flush_digests(cadence, &translate, transport.as_ref())
+            let (summary, prune_error) = manager
+                .flush_digests_with_report(cadence, &translate, transport.as_ref())
                 .await?;
             if args.has("json") {
+                let mut payload =
+                    serde_json::to_value(&summary).map_err(|_| invalid("json encode failed"))?;
+                if let Some(ref err) = prune_error
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("prune_error".into(), serde_json::Value::String(err.clone()));
+                }
                 writeln!(
                     console.out,
                     "{}",
-                    serde_json::to_string(&summary).map_err(|_| invalid("json encode failed"))?
+                    serde_json::to_string(&payload).map_err(|_| invalid("json encode failed"))?
                 )?;
             } else {
                 writeln!(
@@ -715,6 +722,15 @@ async fn run_console(
                     summary.items_dropped,
                     summary.delivery_failures,
                 )?;
+            }
+            if let Some(ref err) = prune_error {
+                writeln!(
+                    console.err,
+                    "Watch digest retention cleanup failed (deliveries remain acknowledged): {err}"
+                )?;
+            }
+            if summary.delivery_failures > 0 || prune_error.is_some() {
+                return Ok(1);
             }
         }
         "oxshelf:migrate-from-bookstack" => return upgrade::run(&ctx, &args, &mut console).await,

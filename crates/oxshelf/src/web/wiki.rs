@@ -3362,12 +3362,30 @@ pub(super) async fn v2_page_headings_for_actor(
     actor: &oxshelf_core::auth::UserContext,
     page: &Page,
 ) -> Result<Vec<Value>> {
+    v2_page_headings_for_actor_inner(app, actor, page, true).await
+}
+
+pub(super) async fn v2_page_headings_for_anchor_resolution(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    page: &Page,
+) -> Result<Vec<Value>> {
+    v2_page_headings_for_actor_inner(app, actor, page, false).await
+}
+
+async fn v2_page_headings_for_actor_inner(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    page: &Page,
+    resolve_heading_anchors: bool,
+) -> Result<Vec<Value>> {
     let rendered = if page.html.contains("{{@") {
         PageIncludeParser::new(&app.repo, actor).render(page).await?
     } else {
         ContentOptions::default().prepare(&page.html)?.1
     };
-    let (_, headings, _) = v2_prose_for_actor(app, actor, page, &rendered).await?;
+    let (_, headings, _) =
+        v2_prose_for_actor_inner(app, actor, page, &rendered, resolve_heading_anchors).await?;
     Ok(headings)
 }
 
@@ -3396,18 +3414,48 @@ async fn v2_prose_for_actor(
     page: &Page,
     raw_html: &str,
 ) -> Result<(String, Vec<Value>, String)> {
-    let html = graph::page_prose_for_actor(app, actor, page, raw_html).await?;
+    v2_prose_for_actor_inner(app, actor, page, raw_html, true).await
+}
+
+async fn v2_prose_for_actor_inner(
+    app: &WebApp,
+    actor: &oxshelf_core::auth::UserContext,
+    page: &Page,
+    raw_html: &str,
+    resolve_heading_anchors: bool,
+) -> Result<(String, Vec<Value>, String)> {
+    let html = graph::page_prose_for_actor_with_anchors(
+        app,
+        actor,
+        page,
+        raw_html,
+        resolve_heading_anchors,
+    )
+    .await?;
     let doc = dom_query::Document::fragment(html.as_str());
-    let mut ids = doc
-        .select("[id]")
-        .nodes()
-        .iter()
-        .filter_map(|node| node.attr("id").map(|id| id.to_string()))
-        .collect::<std::collections::HashSet<_>>();
+    let mut ids = std::collections::HashSet::new();
+    let mut reserved_non_heading_ids = std::collections::HashSet::new();
+    for node in doc.select("[id]").nodes() {
+        let Some(id) = node.attr("id").filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let id = id.to_string();
+        let is_heading = node.node_name().is_some_and(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            )
+        });
+        if !is_heading {
+            reserved_non_heading_ids.insert(id.clone());
+        }
+        ids.insert(id);
+    }
     let mut index = 0;
     let mut seen_heading_ids = std::collections::HashSet::new();
     for node in doc.select("h1,h2,h3,h4,h5,h6").nodes() {
         if let Some(existing) = node.attr("id").filter(|id| !id.is_empty())
+            && !reserved_non_heading_ids.contains(existing.as_ref())
             && seen_heading_ids.insert(existing.to_string())
         {
             continue;

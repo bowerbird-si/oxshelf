@@ -35,6 +35,8 @@ struct PageComments {
     parent_local_id: Option<u32>,
     #[locked]
     parent_stack: Vec<DiscussionPosition>,
+    #[locked]
+    drafts: Vec<ComposerDraft>,
     body: String,
 }
 
@@ -42,6 +44,12 @@ struct PageComments {
 struct DiscussionPosition {
     parent: Option<u32>,
     offset: u64,
+}
+
+#[derive(Default, Deserialize, Serialize, oxwire::Wire)]
+struct ComposerDraft {
+    key: String,
+    body: String,
 }
 
 fn actor(host: &WireHost) -> oxwire::Result<&UserContext> {
@@ -68,7 +76,43 @@ impl PageComments {
             .map_err(domain_error)
     }
 
+    fn composer_key(&self) -> String {
+        if let Some(id) = self.editing {
+            format!("edit:{id}")
+        } else if let Some(id) = self.reply_to {
+            format!("reply:{id}")
+        } else {
+            "new".to_owned()
+        }
+    }
+
+    fn stash_current_draft(&mut self) {
+        let key = self.composer_key();
+        self.drafts.retain(|d| d.key != key);
+        if !self.body.is_empty() {
+            if self.drafts.len() >= 16 {
+                self.drafts.remove(0);
+            }
+            let bounded: String = self.body.chars().take(16_000).collect();
+            self.drafts.push(ComposerDraft { key, body: bounded });
+        }
+    }
+
+    fn take_draft(&mut self, key: &str) -> Option<String> {
+        let idx = self.drafts.iter().position(|d| d.key == key)?;
+        Some(self.drafts.remove(idx).body)
+    }
+
+    fn drop_drafts_for(&mut self, id: u32) {
+        let edit_key = format!("edit:{id}");
+        let reply_key = format!("reply:{id}");
+        self.drafts
+            .retain(|d| d.key != edit_key && d.key != reply_key);
+    }
+
     fn reset(&mut self) {
+        let key = self.composer_key();
+        self.drafts.retain(|d| d.key != key);
         self.reply_to = None;
         self.editing = None;
         self.body.clear();
@@ -93,7 +137,6 @@ impl PageComments {
         } else {
             self.offset.saturating_sub(20)
         };
-        self.reset();
     }
 
     pub fn show_archived(&mut self, archived: bool) {
@@ -101,7 +144,6 @@ impl PageComments {
         self.offset = 0;
         self.parent_local_id = None;
         self.parent_stack.clear();
-        self.reset();
     }
 
     pub async fn show_replies(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
@@ -117,7 +159,6 @@ impl PageComments {
         });
         self.parent_local_id = Some(parent.local_id);
         self.offset = 0;
-        self.reset();
         Ok(())
     }
 
@@ -125,7 +166,6 @@ impl PageComments {
         let position = self.parent_stack.pop().unwrap_or_default();
         self.parent_local_id = position.parent;
         self.offset = position.offset;
-        self.reset();
     }
 
     pub async fn reply(&mut self, id: u32, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
@@ -135,8 +175,14 @@ impl PageComments {
             return Err(laravel::abort(403));
         }
         let row = self.target(&host, id).await?;
-        self.reset();
+        if self.editing.is_none() && self.reply_to == Some(row.id) {
+            return Ok(());
+        }
+        self.stash_current_draft();
+        self.editing = None;
         self.reply_to = Some(row.id);
+        let key = self.composer_key();
+        self.body = self.take_draft(&key).unwrap_or_default();
         Ok(())
     }
 
@@ -146,14 +192,23 @@ impl PageComments {
         if !can_edit(actor(&host)?, &row) {
             return Err(laravel::abort(403));
         }
-        self.reset();
+        if self.editing == Some(row.id) {
+            return Ok(());
+        }
+        self.stash_current_draft();
+        self.reply_to = None;
         self.editing = Some(row.id);
-        self.body = row.safe_html;
+        let key = self.composer_key();
+        self.body = self.take_draft(&key).unwrap_or(row.safe_html);
         Ok(())
     }
 
     pub fn cancel(&mut self) {
+        let was_nested = self.editing.is_some() || self.reply_to.is_some();
         self.reset();
+        if was_nested && let Some(saved_new) = self.take_draft("new") {
+            self.body = saved_new;
+        }
     }
 
     pub async fn save(&mut self, #[cx] cx: &mut Cx) -> oxwire::Result<()> {
@@ -195,7 +250,12 @@ impl PageComments {
             )
             .await
             .map_err(domain_error)?;
-        self.reset();
+        if self.editing == Some(row.id) || self.reply_to == Some(row.id) {
+            self.reset();
+            if let Some(saved_new) = self.take_draft("new") {
+                self.body = saved_new;
+            }
+        }
         Ok(())
     }
 
@@ -206,7 +266,13 @@ impl PageComments {
             .change_for_page(actor(&host)?, self.page_id, row.id, CommentChange::Delete)
             .await
             .map_err(domain_error)?;
-        self.reset();
+        self.drop_drafts_for(row.id);
+        if self.editing == Some(row.id) || self.reply_to == Some(row.id) {
+            self.reset();
+            if let Some(saved_new) = self.take_draft("new") {
+                self.body = saved_new;
+            }
+        }
         Ok(())
     }
 
