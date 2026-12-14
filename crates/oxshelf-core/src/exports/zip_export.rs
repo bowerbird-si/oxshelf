@@ -605,11 +605,13 @@ fn deterministic_export_timestamp(root: &ExportRoot) -> String {
 }
 
 /// Collects merged byte ranges of CommonMark/GFM code blocks (including blockquoted and
-/// list-nested fences and indented blocks), inline/multiline code spans, and math spans
-/// so portable include remapping leaves literal examples untouched.
+/// list-nested fences and indented blocks) and inline/multiline code spans using the same
+/// Markdown extensions as [`crate::markdown::render_markdown`] (no math extension), so
+/// portable include remapping leaves literal code examples untouched while rewriting active
+/// includes such as `$x{{@42}}y$`.
 fn markdown_code_ranges(markdown: &str) -> Vec<std::ops::Range<usize>> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-    let options = Options::all() - Options::ENABLE_WIKILINKS;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut code_depth = 0usize;
     for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
@@ -621,7 +623,7 @@ fn markdown_code_ranges(markdown: &str) -> Vec<std::ops::Range<usize>> {
             Event::End(TagEnd::CodeBlock) => {
                 code_depth = code_depth.saturating_sub(1);
             }
-            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+            Event::Code(_) => {
                 ranges.push(range);
             }
             Event::Text(_) if code_depth > 0 => {

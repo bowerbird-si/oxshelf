@@ -376,7 +376,7 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
         .await?;
     let tid = target.entity.key.id;
     let referrer_md = format!(
-        "Active include: {{{{@{tid}}}}}\nSection include: {{{{@{tid}#target-heading}}}}\n\n> Active quote: {{{{@{tid}}}}}\n\n> ```md\n> {{{{@{tid}}}}}\n> ```\n\nInline code: `{{{{@{tid}}}}}`\n\nMultiline code: `first line\n{{{{@{tid}}}}}\nlast line`\n\n```md\n{{{{@{tid}}}}}\n```"
+        "Active include: {{{{@{tid}}}}}\nSection include: {{{{@{tid}#target-heading}}}}\nDollar active: $x{{{{@{tid}}}}}y$\n\n> Active quote: {{{{@{tid}}}}}\n\n> ```md\n> {{{{@{tid}}}}}\n> ```\n\nInline code: `{{{{@{tid}}}}}`\n\nMultiline code: `first line\n{{{{@{tid}}}}}\nlast line`\n\n```md\n{{{{@{tid}}}}}\n```"
     );
     let referrer = repo
         .create_page(
@@ -493,6 +493,13 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
             .markdown
             .contains(&format!("Section include: {{{{@{new_tid}#target-heading}}}}")),
         "section Markdown include must remap to new ID {new_tid}: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer
+            .markdown
+            .contains(&format!("Dollar active: $x{{{{@{new_tid}}}}}y$")),
+        "dollar-delimited active include must remap to new ID {new_tid} (math extension disabled): {}",
         imported_referrer.markdown
     );
     assert!(
@@ -904,6 +911,59 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
     ));
     assert!(matches!(
         repo.destroy_user_draft(&admin, mp_id).await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+
+    // P1-4 (unpublished Markdown draft): Checked replacement of a warning-free unpublished
+    // Markdown draft must keep its managed revision rather than clearing it for unversioned overwrites.
+    let unpub_md_id = repo
+        .create_draft_page(&admin, book.entity.key.id, None)
+        .await?
+        .entity
+        .key
+        .id;
+    let unpub_open = repo.load_page_doc_for_edit(&admin, unpub_md_id).await?;
+    let unpub_gen = repo
+        .save_markdown_doc_draft(
+            &admin,
+            unpub_md_id,
+            &PageInput {
+                name: Some("Unpub MD Managed"),
+                markdown: Some("# Initial Unpublished MD"),
+                editor: Some("markdown"),
+                expected_revision_count: Some(unpub_open.revision_count),
+                ..Default::default()
+            },
+            unpub_open.draft_generation,
+            false,
+        )
+        .await?;
+    repo.save_draft_checked(
+        &admin,
+        unpub_md_id,
+        &PageInput {
+            name: Some("Unpub MD Managed"),
+            markdown: Some("# Checked Unpublished MD"),
+            editor: Some("markdown"),
+            ..Default::default()
+        },
+        Some(unpub_gen),
+    )
+    .await?;
+    assert!(matches!(
+        repo.save_draft(
+            &admin,
+            unpub_md_id,
+            &PageInput {
+                markdown: Some("# Unversioned Unpublished Overwrite"),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+    assert!(matches!(
+        repo.destroy_user_draft(&admin, unpub_md_id).await,
         Err(DomainError::DraftGenerationConflict { .. })
     ));
 
@@ -2357,11 +2417,12 @@ async fn postgres_permanent_deletion_and_uncalled_sequence_cutover() -> Result {
     }
     .await;
 
-    // Clean up temporary prefixed PostgreSQL tables regardless of test outcome.
+    // Clean up temporary prefixed PostgreSQL tables using an exact literal prefix match
+    // (avoiding LIKE `_`/`%` wildcard matching against unrelated tables).
     let drop_names: Vec<String> = query_scalar(AssertSqlSafe(
-        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE ?",
+        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND starts_with(tablename, ?)",
     ))
-    .bind(format!("{}%", prefix.as_str()))
+    .bind(prefix.as_str())
     .fetch_all(&pool)
     .await
     .unwrap_or_default();

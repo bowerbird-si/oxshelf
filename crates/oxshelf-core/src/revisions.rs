@@ -1033,9 +1033,11 @@ impl Repository {
                     && !published_snapshot.html.is_empty();
                 let replaced_page_has_warnings = replaced_page_html && base_has_warnings;
                 let store_in_revision = generation.is_some()
+                    || legacy_expected_generation.is_some()
                     || replaced_page_has_warnings
                     || existing.as_ref().is_some_and(|d| {
-                        d.has_block_only_scene()
+                        d.is_v2_managed()
+                            || d.has_block_only_scene()
                             || d.has_warnings()
                             || d.is_html_backed()
                             || (d.has_doc() && base_has_warnings)
