@@ -600,8 +600,10 @@ mod tests {
         let services = Services::load(&config, tmp.path())?;
         let web_app = WebApp::new(config, repo, services, tmp.path())?;
         let wire_views_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/wire-views");
-        let app =
-            build_application_with(&web_app, Some(wire_views_dir)).map_err(|error| format!("{error}"))?;
+
+        // 1. Check all packaged oxshelf-wire::* templates directly.
+        let app = build_application_with(&web_app, Some(wire_views_dir.clone()))
+            .map_err(|error| format!("{error}"))?;
         let result = app.command("blade:check").await;
         let stdout = result.output();
         let stderr = result.error_output();
@@ -609,11 +611,56 @@ mod tests {
             stdout.contains("0 errors, 0 warnings") && stdout.contains("Checked "),
             "unexpected blade:check summary:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        assert!(
-            stdout.contains("oxwire-dynamic-binding"),
-            "expected oxwire template_check hook to inspect oxshelf-wire views:\nstdout:\n{stdout}"
-        );
         result.assert_successful();
+
+        // 2. Inline the included `nav-page` partial into its owning `nav-tree` component view
+        //    so any literal `wire:` typo added to `nav-page.blade.html` is checked against `NavTree`.
+        let staged = tmp.path().join("staged-wire-views");
+        std::fs::create_dir_all(&staged)?;
+        for entry in std::fs::read_dir(&wire_views_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("html") {
+                std::fs::copy(&path, staged.join(entry.file_name()))?;
+            }
+        }
+        let nav_tree_path = staged.join("nav-tree.blade.html");
+        let nav_tree = std::fs::read_to_string(&nav_tree_path)?;
+        let nav_page = std::fs::read_to_string(staged.join("nav-page.blade.html"))?;
+        let inlined_nav_tree = format!("{nav_tree}\n<ul>{nav_page}</ul>\n");
+        std::fs::write(&nav_tree_path, &inlined_nav_tree)?;
+
+        let inlined_app =
+            build_application_with(&web_app, Some(staged.clone())).map_err(|error| format!("{error}"))?;
+        let inlined_result = inlined_app.command("blade:check").await;
+        assert!(
+            inlined_result.output().contains("0 errors, 0 warnings"),
+            "inlined nav-page partial failed blade:check:\n{}",
+            inlined_result.output()
+        );
+        inlined_result.assert_successful();
+
+        // 3. Negative control: prove oxwire 0.4.0 rejects an unknown literal action and model path.
+        let broken_nav_tree = format!(
+            "{inlined_nav_tree}\n<button type=\"button\" wire:click=\"toggle_pgae(1)\">Broken</button>\n"
+        );
+        std::fs::write(&nav_tree_path, broken_nav_tree)?;
+        let media_path = staged.join("media-manager.blade.html");
+        let media = std::fs::read_to_string(&media_path)?;
+        std::fs::write(
+            &media_path,
+            format!("{media}\n<input type=\"text\" wire:model=\"nonexistent_field\">\n"),
+        )?;
+
+        let broken_app =
+            build_application_with(&web_app, Some(staged)).map_err(|error| format!("{error}"))?;
+        let broken_result = broken_app.command("blade:check").await;
+        let broken_out = broken_result.output();
+        assert!(
+            broken_out.contains("toggle_pgae") && broken_out.contains("nonexistent_field"),
+            "expected oxwire blade:check to reject unknown action and model path:\n{broken_out}"
+        );
+        broken_result.assert_failed();
         Ok(())
     }
 }
