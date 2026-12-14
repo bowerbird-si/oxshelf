@@ -382,6 +382,10 @@ async fn guards_cleanup_and_restart() -> Result {
         assert!(!to.exists("oxshelf_cutover_in_progress_v1").await?);
         from.execute(format!("DELETE FROM {entities} WHERE slug='too-large'"))
             .await?;
+        // Reset InnoDB's AUTO_INCREMENT counter after removing the temporary i64::MAX+1 test row
+        // (InnoDB otherwise retains AUTO_INCREMENT = 9223372036854775809 across DELETE).
+        from.execute(format!("ALTER TABLE {entities} AUTO_INCREMENT = 1"))
+            .await?;
         let marker = to.table("oxshelf_cutover_in_progress_v1");
         to.execute(format!(
             "CREATE TABLE {marker} (cutover_ownership_v1 INTEGER NOT NULL)"
