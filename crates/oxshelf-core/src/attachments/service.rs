@@ -839,8 +839,9 @@ impl<'a> AttachmentService<'a> {
         let table = self.repo.table("attachments");
         for path in created {
             let owned = crate::db::query_scalar::<i64>(AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM {table} WHERE external=0 AND path=?"
+                "SELECT COUNT(*) FROM {table} WHERE external=? AND path=?"
             )))
+            .bind(false)
             .bind(path)
             .fetch_one(&mut *tx)
             .await;

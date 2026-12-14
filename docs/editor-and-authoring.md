@@ -57,7 +57,7 @@ To prevent denial-of-service payloads, `oxshelf_core::doc::parse_and_validate` e
 | Total nodes per document | 10,000 nodes |
 | Maximum nesting depth | 32 levels |
 | Single text node length | 128 KiB |
-| Table dimensions | 500 rows, 64 columns, 4,000 total cells |
+| Table dimensions | 500 rows, 64 columns, 5,000 total cells (subject to the 10,000-node ceiling) |
 | Embedded drawing scene payload | 512 KiB |
 | Mermaid diagram source | 64 KiB |
 

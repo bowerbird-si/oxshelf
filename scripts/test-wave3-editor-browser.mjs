@@ -2411,15 +2411,85 @@ async function run() {
     `A2-12 pasted drawing scene must preserve 64-bit integer 9007199254740993 verbatim: ${rawDocAfterBigInt.slice(0, 400)}`,
   );
 
-  // A2-13 & A2-22: Full-page edit route respects scoped header return link and handles Escape cleanly.
+  // A2-13 & A2-22: Full-page edit route respects scoped header return link and navigates to it on Escape.
   const editHref = await cdp.eval(`document.querySelector('a[data-ox-edit-href]')?.getAttribute('href') || ''`);
   assert.ok(editHref.endsWith('/edit'), `expected /edit link, got ${editHref}`);
   await cdp.send('Page.navigate', { url: new URL(editHref, fixture.base).toString() });
   await cdp.waitFor(visible('.tiptap'), 'full-page edit route mounted');
   const returnLinkHref = await cdp.eval(`document.querySelector('header.ox-top a#ox-editor-return[href]')?.getAttribute('href') ?? ''`);
   assert.ok(returnLinkHref.length > 0 && !returnLinkHref.endsWith('/edit'), `A2-13 scoped return link present: ${returnLinkHref}`);
+  const expectedReturnUrl = new URL(returnLinkHref, fixture.base).toString();
   await keys('Escape', 'Escape');
-  await cdp.waitFor(visible('#prose'), 'A2-22 Escape in full-page edit cleanly returns to page view');
+  await cdp.waitFor(
+    `location.href === ${JSON.stringify(expectedReturnUrl)} && Boolean(document.querySelector('#prose')?.checkVisibility())`,
+    'A2-22 Escape in full-page edit cleanly navigates to the scoped return link and renders prose view',
+  );
+
+  phase = 'P1-3 & P2-4 stale drawing recovery uses wire serialization and atomic rebase without DELETE';
+  await useSession(fixture.coauthor);
+  await navigate(fixture.shared_page, visible('#prose'));
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(`(${visible('.tiptap')}) || (${markdownVisible})`, 'coauthor opens editor for stale drawing recovery');
+  if (await cdp.eval(markdownVisible)) {
+    await clickText('Switch to Blocks');
+    await cdp.waitFor(visible('.tiptap'), 'coauthor switches to Blocks editor for stale drawing recovery');
+  }
+  await cdp.eval(`(() => {
+    const root = document.querySelector('.tiptap');
+    const payload = '{"kind":"excalidraw","src":"/docs/logo.png","alt":"StaleBigInt","scene":{"elements":[{"id":"stale-big-int"}],"seed":9007199254740993}}';
+    const escaped = payload.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+    const html = '<div class="ox-edit-drawing" data-ox-drawing="' + escaped + '"></div>';
+    const dt = new DataTransfer();
+    dt.setData('text/html', html);
+    root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  })()`);
+  await cdp.waitFor(status('Draft saved'), 'stale drawing private draft autosaved');
+  await publishOtherAuthor('Rebase competing tag', false, '# Competing publish before rebase');
+  await navigate(fixture.shared_page, visible('#prose'));
+  await click('a[data-ox-edit-href]');
+  await cdp.waitFor(
+    "document.querySelector('[data-ox-recover-stale]')?.checkVisibility()",
+    'reopening page with stale drawing draft shows View / recover stale draft action',
+  );
+  await click('[data-ox-recover-stale]');
+  await cdp.waitFor(
+    "Boolean(document.querySelector('dialog[open] .ox-recovery-preview')?.checkVisibility())",
+    'stale draft recovery modal opened with preview',
+  );
+  const recoveryPreview = await cdp.eval(`document.querySelector('dialog[open] .ox-recovery-preview')?.textContent ?? ''`);
+  assert.ok(
+    recoveryPreview.includes('9007199254740993'),
+    `P2-4 stale draft recovery preview must preserve exact 64-bit integer 9007199254740993: ${recoveryPreview.slice(0, 400)}`,
+  );
+  assert.ok(
+    !recoveryPreview.includes('rawScene'),
+    `P2-4 stale draft recovery preview must not leak internal rawScene attribute: ${recoveryPreview.slice(0, 400)}`,
+  );
+  const deletesBeforeRebase = requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'DELETE').length;
+  const rebasesBefore = requests.filter(({ url, method }) => url.endsWith('/doc-draft-rebase') && method === 'POST').length;
+  await confirmAction(() => cdp.eval(`(() => {
+    const btn = [...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === 'Restore into editor');
+    if (!btn) throw new Error('missing Restore into editor button');
+    btn.click();
+  })()`), true);
+  await cdp.waitFor(status('Draft saved'), 'P1-3 atomic rebase clears conflict and leaves draft durably saved');
+  assert.equal(
+    requests.filter(({ url, method }) => url.endsWith('/doc-draft-rebase') && method === 'POST').length,
+    rebasesBefore + 1,
+    'P1-3 Restore into editor must invoke atomic POST /doc-draft-rebase',
+  );
+  assert.equal(
+    requests.filter(({ url, method }) => url.endsWith('/doc-draft') && method === 'DELETE').length,
+    deletesBeforeRebase,
+    'P1-3 Restore into editor must NOT delete the durable draft via DELETE /doc-draft',
+  );
+  await clickText('Publish');
+  await cdp.waitFor(visible('#prose'), 'rebased stale drawing draft published cleanly');
+  const rawAfterRebasePublish = await cdp.eval(`fetch(${JSON.stringify(sharedUrl)}, { cache: 'no-store' }).then((r) => r.text())`);
+  assert.ok(
+    rawAfterRebasePublish.includes('9007199254740993'),
+    `P1-3 rebased drawing draft must preserve exact 64-bit integer 9007199254740993 after publish: ${rawAfterRebasePublish.slice(0, 400)}`,
+  );
 
   await cdp.send('Network.deleteCookies', { name: fixture.cookie, url: fixture.base, path: '/docs' });
   await navigate('/login', "document.querySelector('link[href*=\"/dist/v2.css\"]') && document.querySelector('input[type=password]')");

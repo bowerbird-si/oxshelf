@@ -378,8 +378,9 @@ impl<'a> JobWorker<'a> {
                             let owned = async {
                                 let mut tx = self.repo.begin_domain().await?;
                                 let refs: i64 = crate::db::query_scalar(AssertSqlSafe(format!(
-                                    "SELECT COUNT(*) FROM {attachments} WHERE external=0 AND path=?"
+                                    "SELECT COUNT(*) FROM {attachments} WHERE external=? AND path=?"
                                 )))
+                                .bind(false)
                                 .bind(&path)
                                 .fetch_one(&mut *tx)
                                 .await?;

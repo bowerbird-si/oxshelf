@@ -351,42 +351,28 @@ impl ZipExportBuilder<'_> {
         let Some(re) = INCLUDE_RE.as_ref() else {
             return markdown.to_owned();
         };
+        let excluded = markdown_code_ranges(markdown);
         let mut out = String::with_capacity(markdown.len());
-        let mut pos = 0;
-        let bytes = markdown.as_bytes();
-        let mut in_fence = false;
-        let mut fence_char = b'`';
-        let mut fence_len = 0usize;
-        for line in markdown.split_inclusive('\n') {
-            let trimmed = line.trim_start_matches(' ');
-            if !in_fence {
-                if let Some(first) = trimmed.bytes().next().filter(|b| matches!(b, b'`' | b'~')) {
-                    let count = trimmed.bytes().take_while(|&b| b == first).count();
-                    if count >= 3 {
-                        in_fence = true;
-                        fence_char = first;
-                        fence_len = count;
-                        out.push_str(line);
-                        pos += line.len();
-                        continue;
-                    }
-                }
-                let rewritten = rewrite_inline_markdown_includes(line, re, &self.keys);
-                out.push_str(&rewritten);
-            } else {
-                if let Some(first) = trimmed.bytes().next().filter(|&b| b == fence_char) {
-                    let count = trimmed.bytes().take_while(|&b| b == first).count();
-                    if count >= fence_len && trimmed[count..].trim().is_empty() {
-                        in_fence = false;
-                    }
-                }
-                out.push_str(line);
+        let mut last = 0usize;
+        for caps in re.captures_iter(markdown) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            if excluded.iter().any(|r| m.start() < r.end && m.end() > r.start) {
+                continue;
             }
-            pos += line.len();
+            let id = caps.get(1).and_then(|g| g.as_str().parse::<u64>().ok());
+            if let Some(id) = id.filter(|id| self.keys.contains(&EntityKey::new(*id, EntityType::Page))) {
+                let section = caps.get(2).map(|g| g.as_str().trim_start()).unwrap_or("");
+                out.push_str(&markdown[last..m.start()]);
+                out.push_str("{{@");
+                out.push_str(&token("page", id));
+                out.push_str(section);
+                out.push_str("}}");
+                last = m.end();
+            }
         }
-        if pos < bytes.len() {
-            out.push_str(&markdown[pos..]);
-        }
+        out.push_str(&markdown[last..]);
         out
     }
 
@@ -618,63 +604,44 @@ fn deterministic_export_timestamp(root: &ExportRoot) -> String {
     ts.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_string()
 }
 
-fn rewrite_inline_markdown_includes(line: &str, re: &Regex, keys: &HashSet<EntityKey>) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    let bytes = line.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let start = i;
-            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            i += ticks;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    let close_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                    i += close_ticks;
-                    if close_ticks == ticks {
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
+/// Collects merged byte ranges of CommonMark/GFM code blocks (including blockquoted and
+/// list-nested fences and indented blocks), inline/multiline code spans, and math spans
+/// so portable include remapping leaves literal examples untouched.
+fn markdown_code_ranges(markdown: &str) -> Vec<std::ops::Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let options = Options::all() - Options::ENABLE_WIKILINKS;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut code_depth = 0usize;
+    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_depth += 1;
+                ranges.push(range);
             }
-            if closed {
-                out.push_str(&line[start..i]);
-                continue;
+            Event::End(TagEnd::CodeBlock) => {
+                code_depth = code_depth.saturating_sub(1);
             }
-            // Unclosed backtick run: treat as ordinary text.
-            i = start + ticks;
-            out.push_str(&line[start..i]);
-            continue;
-        }
-        let chunk_start = i;
-        while i < bytes.len() && bytes[i] != b'`' {
-            i += 1;
-        }
-        let chunk = &line[chunk_start..i];
-        let mut last = 0;
-        for caps in re.captures_iter(chunk) {
-            let Some(m) = caps.get(0) else {
-                continue;
-            };
-            out.push_str(&chunk[last..m.start()]);
-            let id = caps.get(1).and_then(|g| g.as_str().parse::<u64>().ok());
-            if let Some(id) = id.filter(|id| keys.contains(&EntityKey::new(*id, EntityType::Page))) {
-                let section = caps.get(2).map(|g| g.as_str().trim_start()).unwrap_or("");
-                out.push_str("{{@");
-                out.push_str(&token("page", id));
-                out.push_str(section);
-                out.push_str("}}");
-            } else {
-                out.push_str(m.as_str());
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
+                ranges.push(range);
             }
-            last = m.end();
+            Event::Text(_) if code_depth > 0 => {
+                ranges.push(range);
+            }
+            _ => {}
         }
-        out.push_str(&chunk[last..]);
     }
-    out
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
 }
 
 fn options() -> SimpleFileOptions {

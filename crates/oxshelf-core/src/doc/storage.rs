@@ -7,6 +7,8 @@ use crate::{
     schema::TablePrefix,
 };
 
+const UNMANAGED_LEGACY_DRAFT_VERSION: u32 = 0;
+
 /// Input to an actor's private autosave.
 ///
 /// ```
@@ -543,10 +545,16 @@ impl PrivateDoc {
         self.json.is_some()
     }
 
-    /// True when this private draft was written by a generation-checked v2 editor route
-    /// (Blocks, v2 Markdown, or v2 title-only HTML).
+    /// True when this private draft is protected by generation-checked concurrency control.
+    ///
+    /// Canonical block drafts (`doc IS NOT NULL`), pre-v0.2.3 `oxshelf_revision_docs` rows
+    /// (`doc_schema_version IS NULL` with a recorded `draft_generation`), and v0.2.3+ v2 or
+    /// generation-checked drafts are managed; only explicitly unmanaged unversioned legacy
+    /// drafts (`doc_schema_version = 0`, `doc IS NULL`) or pre-v2 drafts without an
+    /// `oxshelf_revision_docs` row remain unmanaged.
     pub(super) fn is_v2_managed(&self) -> bool {
-        self.version.is_some() || self.json.is_some()
+        self.json.is_some()
+            || (self.generation.is_some() && self.version != Some(UNMANAGED_LEGACY_DRAFT_VERSION))
     }
 
     pub(super) fn is_html_backed(&self) -> bool {
@@ -1172,7 +1180,7 @@ impl Repository {
             db,
             revision,
             None,
-            managed.then_some(0),
+            (!managed).then_some(UNMANAGED_LEGACY_DRAFT_VERSION),
             generation,
             base_revision,
             known_stale,
@@ -1205,11 +1213,18 @@ impl Repository {
                 draft.generation(),
             )
             .await?;
+        let version = if draft.json.is_some() {
+            draft.version
+        } else if managed {
+            None
+        } else {
+            draft.version.or(Some(UNMANAGED_LEGACY_DRAFT_VERSION))
+        };
         self.upsert_revision_doc(
             db,
             draft.revision_id,
             draft.json.as_deref(),
-            draft.version.or_else(|| managed.then_some(0)),
+            version,
             generation,
             base_revision,
             known_stale,
@@ -2008,6 +2023,79 @@ impl Repository {
         let removed = self.clear_update_draft(&mut tx, actor.id(), page_id).await?;
         tx.commit().await?;
         Ok(removed)
+    }
+
+    /// Atomically rebases the caller's stale private autosave onto the current
+    /// published revision when both `expected_revision_count` and
+    /// `expected_draft_generation` match.
+    ///
+    /// Preserves the draft's exact stored representation (canonical block JSON,
+    /// raw Markdown, or raw HTML) in place without deleting the durable copy.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let state = repo.load_page_doc_for_edit(actor, 7).await?;
+    /// let next_gen = repo.rebase_stale_page_doc_draft(actor, 7, state.revision_count, state.draft_generation).await?;
+    /// assert!(next_gen > state.draft_generation);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn rebase_stale_page_doc_draft(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        expected_revision_count: u32,
+        expected_draft_generation: u64,
+    ) -> DomainResult<u64> {
+        let mut tx = self.begin_domain().await?;
+        let (actor, page) = self.block_editor_on(&mut tx, actor, page_id).await?;
+        let private = self.private_doc_on(&mut tx, &actor, &page).await?;
+        let latest_version = if private.is_some() && !page.draft {
+            self.latest_version_on(&mut tx, page_id).await?
+        } else {
+            None
+        };
+        let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+        let actor_high_water = self
+            .actor_draft_generation_on(&mut tx, page_id, actor.id())
+            .await?;
+        let current = effective_generation(&page, private.as_ref(), high_water, actor_high_water);
+        check_revision_count(Some(expected_revision_count), &page)?;
+        check_generation(expected_draft_generation, current)?;
+        let Some(draft) = private.filter(|d| d.is_stale(&page, latest_version)) else {
+            return Err(DomainError::Invalid("no stale private draft to rebase"));
+        };
+        let generation = self
+            .advance_draft_generation(
+                &mut tx,
+                page_id,
+                actor.id(),
+                high_water,
+                actor_high_water,
+                current,
+            )
+            .await?;
+        let revs = self.table("page_revisions");
+        crate::db::query(AssertSqlSafe(format!(
+            "UPDATE {revs} SET updated_at=CURRENT_TIMESTAMP WHERE id=?"
+        )))
+        .bind(draft.revision_id)
+        .execute(&mut *tx)
+        .await?;
+        let version = draft.json.as_ref().and(draft.version);
+        self.upsert_revision_doc(
+            &mut tx,
+            draft.revision_id,
+            draft.json.as_deref(),
+            version,
+            generation,
+            Some(page.revision_count),
+            false,
+            draft.warnings_json.as_deref(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(generation)
     }
 
     /// Publishes a validated document with revision and generation preconditions.

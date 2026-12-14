@@ -173,14 +173,14 @@ fn enforces_resource_limits() -> Result {
             .reason(),
         "unknown or invalid node attribute"
     );
-    // 80 rows * 50 cols = 4,000 cells (8,082 nodes <= 10,000) succeeds; 81 * 50 = 4,050 cells (8,183 nodes)
-    // reaches and triggers the independent table cell limit before the 10,000-node cap.
-    assert!(validate(&table(vec![row(vec![cell(1, 1); 50]); 80])).is_ok());
+    // 81 rows * 50 cols = 4,050 cells (8,183 nodes <= 10,000) succeeds, preserving 0.2.x
+    // compatibility under MAX_CELLS = 5,000; 101 * 50 = 5,050 cells exceeds MAX_NODES = 10,000.
+    assert!(validate(&table(vec![row(vec![cell(1, 1); 50]); 81])).is_ok());
     assert_eq!(
-        validate(&table(vec![row(vec![cell(1, 1); 50]); 81]))
+        validate(&table(vec![row(vec![cell(1, 1); 50]); 101]))
             .unwrap_err()
             .reason(),
-        "table cell limit exceeded"
+        "node count or nesting limit exceeded"
     );
     assert!(validate(&table(vec![row(vec![cell(64, 1)])])).is_ok());
     let html_overflow = validate(&root(vec![p(&"&".repeat(128 * 1024)); 7]))?;

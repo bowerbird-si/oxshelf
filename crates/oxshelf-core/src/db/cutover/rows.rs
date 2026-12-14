@@ -561,8 +561,13 @@ pub(super) async fn allocator_high_water(
                     )))
                     .await?;
                 if let Some(row) = row {
+                    let last_value = row.integer(0)?;
                     let is_called = row.integer(1)? != 0;
-                    if is_called { row.integer(0)? } else { 0 }
+                    if is_called {
+                        last_value
+                    } else {
+                        last_value.saturating_sub(1).max(0)
+                    }
                 } else {
                     0
                 }

@@ -10,7 +10,7 @@ const MAX_SCENE_BYTES = 512 * 1024;
 const MAX_JSON_DEPTH = 32;
 const MAX_TABLE_ROWS = 500;
 const MAX_TABLE_COLS = 64;
-const MAX_TABLE_CELLS = 4000;
+const MAX_TABLE_CELLS = 5000;
 // Match validate.rs (10,000 ProseMirror nodes / 5,000 cells) and the wiki HTML
 // purifier ceilings (8,192 DOM nodes and 8,192 `<` markup tags) with headroom.
 const MAX_DOC_NODES = 8000;

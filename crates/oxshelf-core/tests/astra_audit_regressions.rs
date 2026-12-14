@@ -376,7 +376,7 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
         .await?;
     let tid = target.entity.key.id;
     let referrer_md = format!(
-        "Active include: {{{{@{tid}}}}}\nSection include: {{{{@{tid}#target-heading}}}}\n\nInline code: `{{{{@{tid}}}}}`\n\n```md\n{{{{@{tid}}}}}\n```"
+        "Active include: {{{{@{tid}}}}}\nSection include: {{{{@{tid}#target-heading}}}}\n\n> Active quote: {{{{@{tid}}}}}\n\n> ```md\n> {{{{@{tid}}}}}\n> ```\n\nInline code: `{{{{@{tid}}}}}`\n\nMultiline code: `first line\n{{{{@{tid}}}}}\nlast line`\n\n```md\n{{{{@{tid}}}}}\n```"
     );
     let referrer = repo
         .create_page(
@@ -392,11 +392,14 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
         )
         .await?;
 
-    // A1-9: Attach both an extensionless file and a >10 char extension file (.webmanifest).
+    // A1-9: Attach both an extensionless file and a 20-char extension file (>16-char previous limit).
     let att_svc = AttachmentService::new(&repo, &storage);
     for (fname, data) in [
         ("Makefile", b"all:\n\t@echo ok\n".as_slice()),
-        ("site.webmanifest", b"{\"name\":\"OxShelf\"}".as_slice()),
+        (
+            "bundle.abcdefghijklmnopqrst",
+            b"{\"name\":\"OxShelf\"}".as_slice(),
+        ),
     ] {
         let mut f = tempfile::tempfile()?;
         f.write_all(data)?;
@@ -495,8 +498,29 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
     assert!(
         imported_referrer
             .markdown
+            .contains(&format!("> Active quote: {{{{@{new_tid}}}}}")),
+        "blockquoted active include must remap to new ID {new_tid}: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer
+            .markdown
+            .contains(&format!("> ```md\n> {{{{@{tid}}}}}\n> ```")),
+        "blockquoted fenced code include must stay literal: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer
+            .markdown
             .contains(&format!("Inline code: `{{{{@{tid}}}}}`")),
         "inline code include must stay literal: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer.markdown.contains(&format!(
+            "Multiline code: `first line\n{{{{@{tid}}}}}\nlast line`"
+        )),
+        "multiline code span include must stay literal: {}",
         imported_referrer.markdown
     );
     assert!(
@@ -507,13 +531,27 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
         imported_referrer.markdown
     );
 
-    // Check extensionless and .webmanifest attachments imported cleanly.
+    // Check extensionless and 20-char extension attachments imported cleanly with exact stored extensions.
     let (imported_atts, _) = AttachmentService::new(&dst_repo, &dst_storage)
         .list_page(&dst_admin, new_rid, 25, 0)
         .await?;
     assert_eq!(imported_atts.len(), 2);
-    assert!(imported_atts.iter().any(|a| a.name == "Makefile"));
-    assert!(imported_atts.iter().any(|a| a.name == "site.webmanifest"));
+    let att_summary: Vec<(&str, &str)> = imported_atts
+        .iter()
+        .map(|a| (a.name.as_str(), a.extension.as_str()))
+        .collect();
+    assert!(
+        imported_atts
+            .iter()
+            .any(|a| a.name == "Makefile" && a.extension.is_empty()),
+        "extensionless attachment must store empty extension: {att_summary:?}"
+    );
+    assert!(
+        imported_atts
+            .iter()
+            .any(|a| a.name == "bundle.abcdefghijklmnopqrst" && a.extension == "abcdefghijklmnopqrst"),
+        "20-char extension attachment must survive ZIP roundtrip with exact stored extension: {att_summary:?}"
+    );
 
     close(&dst_pool).await;
     close(&pool).await;
@@ -699,9 +737,63 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
         Some((None, None))
     );
 
-    // Also verify restore_revision preserves the private draft (including a Markdown draft!).
-    repo.discard_page_doc_draft(&admin, pid, stale.draft_generation)
+    // P1-3: Atomic generation-checked rebase preserves the stale Blocks draft in place without deleting it.
+    let rev_table = prefix.quoted_table(pool.kind(), "page_revisions");
+    let before_rebase_rev_id: u32 = query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM {rev_table} WHERE page_id=? AND type='update_draft' LIMIT 1"
+    )))
+    .bind(pid)
+    .fetch_one(&pool)
+    .await?;
+    assert!(matches!(
+        repo.rebase_stale_page_doc_draft(
+            &admin,
+            pid,
+            stale_after_api.revision_count.saturating_sub(1),
+            stale.draft_generation,
+        )
+        .await,
+        Err(DomainError::RevisionConflict { .. })
+    ));
+    assert!(matches!(
+        repo.rebase_stale_page_doc_draft(
+            &admin,
+            pid,
+            stale_after_api.revision_count,
+            stale.draft_generation.saturating_sub(1),
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+    let rebased_gen = repo
+        .rebase_stale_page_doc_draft(
+            &admin,
+            pid,
+            stale_after_api.revision_count,
+            stale.draft_generation,
+        )
         .await?;
+    assert!(rebased_gen > stale.draft_generation);
+    let after_rebase_rev_id: u32 = query_scalar(AssertSqlSafe(format!(
+        "SELECT id FROM {rev_table} WHERE page_id=? AND type='update_draft' LIMIT 1"
+    )))
+    .bind(pid)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        after_rebase_rev_id, before_rebase_rev_id,
+        "atomic stale-draft rebase must update the draft in place without deleting its revision row"
+    );
+    let rebased_state = repo.load_page_doc_for_edit(&admin, pid).await?;
+    assert!(rebased_state.has_draft && rebased_state.stale_draft.is_none());
+    assert_eq!(
+        rebased_state.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "private-keep-scene"
+    );
+
+    // Also verify restore_revision preserves the private draft (including a Markdown draft!),
+    // and that rebasing a stale Markdown draft preserves raw_markdown verbatim.
+    repo.discard_page_doc_draft(&admin, pid, rebased_gen).await?;
     let md_page = repo
         .create_page(
             &admin,
@@ -749,6 +841,120 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
         repo.load_stale_draft_sources(&admin, mp_id).await?,
         Some((Some("# Private Markdown Work".into()), None))
     );
+    let mp_rebased_gen = repo
+        .rebase_stale_page_doc_draft(
+            &admin,
+            mp_id,
+            mp_after_restore.revision_count,
+            mp_after_restore.draft_generation,
+        )
+        .await?;
+    let mp_rebased = repo.load_page_doc_for_edit(&admin, mp_id).await?;
+    assert!(mp_rebased.has_draft && mp_rebased.stale_draft.is_none());
+    assert_eq!(mp_rebased.raw_markdown, "# Private Markdown Work");
+    assert_eq!(mp_rebased.draft_generation, mp_rebased_gen);
+
+    // P1-4: Existing v0.2.2 Markdown drafts (doc=NULL, doc_schema_version=NULL, draft_generation>0)
+    // and checked legacy replacements must enforce generation checks against unversioned writes/deletes.
+    let rev_docs_table = prefix.quoted_table(pool.kind(), "oxshelf_revision_docs");
+    query(AssertSqlSafe(format!(
+        "UPDATE {rev_docs_table} SET doc=NULL, doc_schema_version=NULL
+         WHERE revision_id IN (SELECT id FROM {rev_table} WHERE page_id=? AND type='update_draft')"
+    )))
+    .bind(mp_id)
+    .execute(&pool)
+    .await?;
+    assert!(matches!(
+        repo.save_draft(
+            &admin,
+            mp_id,
+            &PageInput {
+                markdown: Some("# Unversioned Overwrite"),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+    assert!(matches!(
+        repo.destroy_user_draft(&admin, mp_id).await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+    repo.save_draft_checked(
+        &admin,
+        mp_id,
+        &PageInput {
+            markdown: Some("# Checked Replacement"),
+            ..Default::default()
+        },
+        Some(mp_rebased_gen),
+    )
+    .await?;
+    assert!(matches!(
+        repo.save_draft(
+            &admin,
+            mp_id,
+            &PageInput {
+                markdown: Some("# Unversioned After Checked"),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+    assert!(matches!(
+        repo.destroy_user_draft(&admin, mp_id).await,
+        Err(DomainError::DraftGenerationConflict { .. })
+    ));
+
+    // P1-3 (raw HTML): Rebasing a stale raw-HTML private draft preserves html_source and raw_html verbatim.
+    let html_rebase_page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Stale Raw HTML Rebase"),
+                editor: Some("wysiwyg"),
+                html: Some("<p>Base HTML</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let hrid = html_rebase_page.entity.key.id;
+    let unique_stale_html = "<p>Stale <sub>raw</sub> HTML preserved</p>";
+    repo.save_draft(
+        &admin,
+        hrid,
+        &PageInput {
+            html: Some(unique_stale_html),
+            ..Default::default()
+        },
+    )
+    .await?;
+    repo.api_update_page(
+        &admin,
+        hrid,
+        &PageInput {
+            html: Some("<p>Competing published HTML</p>"),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await?;
+    let hr_stale = repo.load_page_doc_for_edit(&admin, hrid).await?;
+    assert!(hr_stale.stale_draft.is_some());
+    assert_eq!(
+        repo.load_stale_draft_sources(&admin, hrid).await?,
+        Some((None, Some(unique_stale_html.into())))
+    );
+    repo.rebase_stale_page_doc_draft(&admin, hrid, hr_stale.revision_count, hr_stale.draft_generation)
+        .await?;
+    let hr_rebased = repo.load_page_doc_for_edit(&admin, hrid).await?;
+    assert!(hr_rebased.has_draft && hr_rebased.stale_draft.is_none());
+    assert!(hr_rebased.html_source);
+    assert_eq!(hr_rebased.raw_html.as_deref(), Some(unique_stale_html));
 
     // A2-4 & A2-6: HTML-backed private drafts on both wysiwyg and wysiwyg2024 report
     // html_source=true and survive save_doc_draft_title verbatim; unversioned legacy calls fail.
@@ -977,6 +1183,8 @@ impl FlexibleProvider {
             v[1 % self.dims] = 1.0;
         } else if lower.contains("copy_sentinel") {
             v[2 % self.dims] = 1.0;
+        } else if lower.contains("zz_zero_lexical_overlap_probe") || lower.contains("snapshot_toggle_vec") {
+            v[3 % self.dims] = 1.0;
         } else {
             // Distinct deterministic direction per page so non-duplicates never cluster.
             let mut h: u64 = 1469598103934665603;
@@ -1392,7 +1600,37 @@ async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates
         "referrer embedding content_revision must match moved-rewrite revision_count"
     );
 
-    // A3-2c: Copy book1 -> copied referrer must get fresh embeddings matching its rewritten revision_count!
+    // A3-2c: Create an internal target + referrer pair inside book1 so copying book1 genuinely
+    // invokes ReferenceUpdater::rewrite on the copied referrer and advances its embedding revision.
+    let copy_target = repo
+        .create_page(
+            &admin,
+            book1.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Copy Internal Target"),
+                html: Some("<p>Internal copy target</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let orig_copy_target_url = format!("/books/{}/page/{}", book1.entity.slug, copy_target.entity.slug);
+    let _copy_referrer = repo
+        .create_page(
+            &admin,
+            book1.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Copy Internal Referrer"),
+                html: Some(&format!(
+                    "<p>copy_sentinel <a href=\"{orig_copy_target_url}\">internal</a></p>"
+                )),
+                ..Default::default()
+            },
+        )
+        .await?;
+    while worker.run_next().await? {}
+
     let copy_updater = ReferenceUpdater::default().with_embeddings_enabled(Arc::clone(&emb_enabled));
     let copied_book = repo
         .copy_entity(
@@ -1407,31 +1645,48 @@ async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates
         )
         .await?;
     while worker.run_next().await? {}
-    let copied_pages: Vec<u64> = repo
-        .visible_book_tree_meta(&admin, copied_book.key.id)
+    let copied_tree = repo.visible_book_tree_meta(&admin, copied_book.key.id).await?;
+    let copied_book_slug = repo
+        .visible_book(&admin, copied_book.key.id)
         .await?
-        .into_iter()
-        .filter(|e| e.entity.key.kind == EntityType::Page)
-        .map(|e| e.entity.key.id)
-        .collect();
-    assert!(!copied_pages.is_empty());
-    for pid in &copied_pages {
-        let copied_page = repo
-            .visible_page(&admin, *pid)
-            .await?
-            .ok_or("missing copied page")?;
-        let emb_rev: i64 = query_scalar(AssertSqlSafe(format!(
-            "SELECT content_revision FROM {emb_table} WHERE page_id=? LIMIT 1"
-        )))
-        .bind(*pid)
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(
-            emb_rev,
-            i64::from(copied_page.revision_count),
-            "copied page {pid} embedding content_revision must match current revision_count"
-        );
+        .ok_or("missing copied book")?
+        .entity
+        .slug;
+    let mut copied_target_slug = None;
+    let mut copied_referrer_id = None;
+    for entry in &copied_tree {
+        if entry.entity.key.kind == EntityType::Page {
+            if entry.entity.name == "Copy Internal Target" {
+                copied_target_slug = Some(entry.entity.slug.clone());
+            } else if entry.entity.name == "Copy Internal Referrer" {
+                copied_referrer_id = Some(entry.entity.key.id);
+            }
+        }
     }
+    let copied_target_slug = copied_target_slug.ok_or("missing copied internal target")?;
+    let copied_referrer_id = copied_referrer_id.ok_or("missing copied internal referrer")?;
+    let copied_referrer = repo
+        .visible_page(&admin, copied_referrer_id)
+        .await?
+        .ok_or("missing copied referrer page")?;
+    let expected_rewritten_url = format!("/books/{copied_book_slug}/page/{copied_target_slug}");
+    assert!(
+        copied_referrer.html.contains(&expected_rewritten_url)
+            && !copied_referrer.html.contains(&orig_copy_target_url),
+        "copy_entity must rewrite internal book link from {orig_copy_target_url} to {expected_rewritten_url}: {}",
+        copied_referrer.html
+    );
+    let copied_emb_rev: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT content_revision FROM {emb_table} WHERE page_id=? LIMIT 1"
+    )))
+    .bind(copied_referrer_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        copied_emb_rev,
+        i64::from(copied_referrer.revision_count),
+        "copied referrer embedding content_revision must match post-rewrite revision_count"
+    );
 
     // A3-5: Tag-only edit must immediately invalidate obsolete vectors even if provider fails,
     // and re-embed cleanly once the provider recovers.
@@ -1576,22 +1831,142 @@ async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates
         dup_report.pairs
     );
 
-    // Hybrid search executes cleanly under a single read snapshot.
-    let runner = SearchRunner::new(&repo, &admin).with_embeddings(Some(provider8.as_ref()));
-    let hybrid = runner
+    // A3-6: Purely semantic hybrid search under concurrent atomic page+embedding mutations
+    // must never return a torn snapshot (zero lexical overlap; hydrated title matches vector chunk).
+    let snap_page = repo
+        .create_page(
+            &admin,
+            dup_book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Snapshot Alpha"),
+                html: Some("<h2 id=\"bkmrk-alpha\">Alpha Heading</h2><p>snapshot_toggle_vec alpha_snapshot_marker</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    while worker8.run_next().await? {}
+    let snap_id = snap_page.entity.key.id;
+
+    // Confirm lexical-only search returns zero hits for the purely semantic probe query.
+    let lexical_only = SearchRunner::new(&repo, &admin)
         .run(
-            &SearchOptions::parse("cluster_alpha", true),
+            &SearchOptions::parse("zz_zero_lexical_overlap_probe", true),
             SearchScope::All,
             1,
             10,
         )
         .await?;
     assert!(
-        hybrid
+        lexical_only.results.is_empty(),
+        "lexical-only search must return zero hits for semantic-only query"
+    );
+
+    let entities_table = prefix.quoted_table(pool.kind(), "entities");
+    let page_data_table = prefix.quoted_table(pool.kind(), "entity_page_data");
+    let vec_bytes: Vec<u8> = provider8
+        .vector_for("snapshot_toggle_vec")
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let writer_commits = Arc::new(AtomicUsize::new(0));
+    let writer_stop = Arc::clone(&stop_writer);
+    let writer_count = Arc::clone(&writer_commits);
+    let writer_pool = pool.clone();
+    let writer_entities = entities_table.clone();
+    let writer_page_data = page_data_table.clone();
+    let writer_emb = emb_table.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut toggle = false;
+        while !writer_stop.load(Ordering::Relaxed) {
+            toggle = !toggle;
+            let (title, heading_id, heading_text, excerpt, rev) = if toggle {
+                (
+                    "Snapshot Beta",
+                    "bkmrk-beta",
+                    "Beta Heading",
+                    "snapshot_toggle_vec beta_snapshot_marker",
+                    20i32,
+                )
+            } else {
+                (
+                    "Snapshot Alpha",
+                    "bkmrk-alpha",
+                    "Alpha Heading",
+                    "snapshot_toggle_vec alpha_snapshot_marker",
+                    21i32,
+                )
+            };
+            if let Ok(mut tx) = writer_pool.begin_write().await {
+                let r1 = query(AssertSqlSafe(format!(
+                    "UPDATE {writer_entities} SET name=? WHERE id=? AND type='page'"
+                )))
+                .bind(title)
+                .bind(snap_id)
+                .execute(&mut *tx)
+                .await;
+                let r2 = query(AssertSqlSafe(format!(
+                    "UPDATE {writer_page_data} SET revision_count=? WHERE page_id=?"
+                )))
+                .bind(rev)
+                .bind(snap_id)
+                .execute(&mut *tx)
+                .await;
+                let r3 = query(AssertSqlSafe(format!(
+                    "UPDATE {writer_emb} SET content_revision=?, heading_id=?, heading_text=?, chunk_excerpt=?, vector_f32=?, vector_norm=1.0 WHERE page_id=?"
+                )))
+                .bind(rev)
+                .bind(heading_id)
+                .bind(heading_text)
+                .bind(excerpt)
+                .bind(&vec_bytes)
+                .bind(snap_id)
+                .execute(&mut *tx)
+                .await;
+                if r1.is_ok() && r2.is_ok() && r3.is_ok() && tx.commit().await.is_ok() {
+                    writer_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let runner = SearchRunner::new(&repo, &admin).with_embeddings(Some(provider8.as_ref()));
+    let probe_opts = SearchOptions::parse("zz_zero_lexical_overlap_probe", true);
+    for _ in 0..25 {
+        let hybrid = runner.run(&probe_opts, SearchScope::All, 1, 10).await?;
+        let hit = hybrid
             .results
             .iter()
-            .any(|r| r.entity.key == EntityKey::new(dup_ids[0], EntityType::Page)),
-        "hybrid search must return embedded alpha page"
+            .find(|r| r.entity.key == EntityKey::new(snap_id, EntityType::Page))
+            .ok_or("purely semantic hybrid search must return snapshot-toggled page")?;
+        assert!(hit.score.is_some(), "hybrid hit must carry RRF score");
+        match hit.entity.name.as_str() {
+            "Snapshot Alpha" => {
+                assert_eq!(hit.matched_heading.as_deref(), Some("Alpha Heading"));
+                assert!(
+                    hit.excerpt.contains("alpha_snapshot_marker"),
+                    "torn snapshot: Alpha title paired with excerpt {:?}",
+                    hit.excerpt
+                );
+            }
+            "Snapshot Beta" => {
+                assert_eq!(hit.matched_heading.as_deref(), Some("Beta Heading"));
+                assert!(
+                    hit.excerpt.contains("beta_snapshot_marker"),
+                    "torn snapshot: Beta title paired with excerpt {:?}",
+                    hit.excerpt
+                );
+            }
+            other => return Err(format!("unexpected snapshot page title: {other}").into()),
+        }
+    }
+    stop_writer.store(true, Ordering::Relaxed);
+    let _ = writer_task.await;
+    assert!(
+        writer_commits.load(Ordering::Relaxed) > 0,
+        "concurrent snapshot writer must commit updates during hybrid search loop"
     );
 
     close(&pool).await;
@@ -1798,4 +2173,206 @@ async fn watch_digests_drain_over_500_dedup_retry_and_surface_prune_failure() ->
     close(&pool).await;
     ns.clean().await?;
     Ok(())
+}
+
+/// P1-1 & P2-1: Live PostgreSQL regression verifying boolean `external` binding during
+/// permanent page deletion + AttachmentCleanup worker execution, and preservation of an
+/// uncalled PostgreSQL sequence restart value (`is_called = false`) during cutover.
+#[tokio::test]
+#[ignore = "requires live PostgreSQL via TEST_POSTGRES_URL"]
+async fn postgres_permanent_deletion_and_uncalled_sequence_cutover() -> Result {
+    let url = std::env::var("TEST_POSTGRES_URL")
+        .map_err(|_| "TEST_POSTGRES_URL is required for ignored PostgreSQL audit regression")?;
+    let pool = DbPool::connect(DbKind::Postgres, &url, 4).await?;
+    let unique = format!(
+        "pg_a_{:04x}_",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .subsec_nanos()
+            & 0xffff
+    );
+    let prefix = TablePrefix::new(&unique)?;
+    schema::migrate_db(&pool, &prefix).await?;
+
+    let test_result: Result = async {
+        let dir = tempfile::tempdir()?;
+        let config = OxShelfConfig::from_pairs([
+            ("APP_ENV", "testing"),
+            ("APP_URL", "http://localhost:8080"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("DB_TABLE_PREFIX", prefix.as_str()),
+            ("STORAGE_TYPE", "local_secure"),
+        ])?;
+        let storage = MediaStorage::new(&config, dir.path())?;
+        let repo = Repository::new(pool.clone(), prefix.clone())
+            .with_domain_hook(SearchIndex)
+            .with_domain_hook(ReferenceUpdater::default());
+        let admin = repo.user_context(1).await?;
+
+        let book = repo
+            .create_book(
+                &admin,
+                &ContainerInput {
+                    name: "PG Permanent Delete Book",
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let trash = TrashCan::new(&repo);
+
+        // 1. Page with NO attachments permanently deletes cleanly on PostgreSQL (previously failed on external=0).
+        let empty_page = repo
+            .create_page(
+                &admin,
+                book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("PG Empty Page"),
+                    html: Some("<p>No attachments</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let empty_del = trash.soft_destroy(&admin, empty_page.entity.key).await?;
+        trash.destroy_from_deletion(&admin, empty_del).await?;
+
+        // 2. Page with an uploaded file attachment + external link permanently deletes cleanly on PostgreSQL,
+        //    and AttachmentCleanup worker executes cleanly with boolean binding and removes the stored file.
+        let att_page = repo
+            .create_page(
+                &admin,
+                book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some("PG Attached Page"),
+                    html: Some("<p>Has attachment</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let att_svc = AttachmentService::new(&repo, &storage);
+        let mut f = tempfile::tempfile()?;
+        f.write_all(b"postgres attachment payload")?;
+        f.rewind()?;
+        let uploaded = att_svc
+            .upload(
+                &admin,
+                att_page.entity.key.id,
+                AttachmentUpload {
+                    name: "pg-note.txt".into(),
+                    file: f.into(),
+                    len: 27,
+                },
+            )
+            .await?;
+        att_svc
+            .link(
+                &admin,
+                att_page.entity.key.id,
+                "External Link",
+                "https://example.test/doc",
+            )
+            .await?;
+        let attachments_table = prefix.quoted_table(DbKind::Postgres, "attachments");
+        let rel_path: String = query_scalar(AssertSqlSafe(format!(
+            "SELECT path FROM {attachments_table} WHERE id=?"
+        )))
+        .bind(uploaded.id)
+        .fetch_one(&pool)
+        .await?;
+        let file_disk_path = dir.path().join("storage").join(rel_path.trim_start_matches('/'));
+        assert!(file_disk_path.exists(), "uploaded file must exist before destroy");
+
+        let att_del = trash.soft_destroy(&admin, att_page.entity.key).await?;
+        trash.destroy_from_deletion(&admin, att_del).await?;
+        let validator = SsrUrlValidator::new("", false);
+        let worker = JobWorker::new(&repo, &validator, &LogTransport).with_import_storage(&storage);
+        while worker.run_next().await? {}
+        assert!(
+            !file_disk_path.exists(),
+            "AttachmentCleanup job on PostgreSQL must delete orphaned file after destroy"
+        );
+
+        // 3. P2-1: Uncalled PostgreSQL sequence restart value (RESTART WITH 1001, is_called=false)
+        //    must be preserved across cutover onto SQLite.
+        let tags_quoted = prefix.quoted_table(DbKind::Postgres, "tags");
+        let seq_name: String = query_scalar(AssertSqlSafe(
+            "SELECT pg_get_serial_sequence(?, 'id')::text",
+        ))
+        .bind(&tags_quoted)
+        .fetch_one(&pool)
+        .await?;
+        query(AssertSqlSafe(format!("ALTER SEQUENCE {seq_name} RESTART WITH 1001")))
+            .execute(&pool)
+            .await?;
+        let last_val: i64 = query_scalar(AssertSqlSafe(format!(
+            "SELECT last_value::bigint FROM {seq_name}"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        let is_called: bool = query_scalar(AssertSqlSafe(format!(
+            "SELECT is_called FROM {seq_name}"
+        )))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((last_val, is_called), (1001, false));
+
+        let dst_ns = Namespace::create(DbKind::Sqlite).await?;
+        let dst_prefix = TablePrefix::new("sq_dst_")?;
+        let parser = CrossLinkParser::from_app_url("http://localhost:8080")?;
+        cutover(
+            Some((&url, &prefix)),
+            (dst_ns.url.as_str(), &dst_prefix),
+            Mode::Copy {
+                confirm_offline_source: true,
+                verify: true,
+            },
+            &parser,
+        )
+        .await?;
+        let dst_pool = DbPool::connect(DbKind::Sqlite, dst_ns.url.as_str(), 4).await?;
+        let dst_tags = dst_prefix.quoted_table(DbKind::Sqlite, "tags");
+        query(AssertSqlSafe(format!(
+            "INSERT INTO {dst_tags} (entity_id,entity_type,name,value,\"order\",created_at,updated_at) VALUES (?,?,?,?,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )))
+        .bind(book.entity.key.id)
+        .bind("book")
+        .bind("seq")
+        .bind("restarted")
+        .execute(&dst_pool)
+        .await?;
+        let new_tag_id: i64 = query_scalar(AssertSqlSafe(format!(
+            "SELECT MAX(id) FROM {dst_tags}"
+        )))
+        .fetch_one(&dst_pool)
+        .await?;
+        assert!(
+            new_tag_id >= 1001,
+            "uncalled PostgreSQL sequence RESTART WITH 1001 must survive cutover; got {new_tag_id}"
+        );
+        close(&dst_pool).await;
+        dst_ns.clean().await?;
+        Ok(())
+    }
+    .await;
+
+    // Clean up temporary prefixed PostgreSQL tables regardless of test outcome.
+    let drop_names: Vec<String> = query_scalar(AssertSqlSafe(
+        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE ?",
+    ))
+    .bind(format!("{}%", prefix.as_str()))
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+    for table in drop_names {
+        let escaped = table.replace('"', "\"\"");
+        let _ = query(AssertSqlSafe(format!(
+            "DROP TABLE IF EXISTS \"{escaped}\" CASCADE"
+        )))
+        .execute(&pool)
+        .await;
+    }
+    close(&pool).await;
+    test_result
 }

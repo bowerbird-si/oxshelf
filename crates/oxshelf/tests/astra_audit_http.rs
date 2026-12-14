@@ -384,6 +384,44 @@ async fn ajax_doc_stale_draft_and_legacy_draft_generation_guards() -> Result {
         json!("# Unpublished Private MD")
     );
 
+    // P1-3 HTTP: Atomic POST /doc-draft-rebase rejects mismatched revision/generation with 409,
+    // and succeeds with 200 preserving raw_markdown verbatim without deleting the draft.
+    let md_rev = md_json["revision_count"].as_u64().ok_or("missing md revision")?;
+    let md_gen = md_json["draft_generation"].as_u64().ok_or("missing md gen")?;
+    let (bad_rebase_status, _) = h
+        .send(
+            Method::POST,
+            &format!("/ajax/pages/{mid}/doc-draft-rebase"),
+            &[("content-type", "application/json"), ("x-csrf-token", CSRF)],
+            json!({
+                "expected_revision_count": md_rev.saturating_sub(1),
+                "expected_draft_generation": md_gen,
+            })
+            .to_string(),
+        )
+        .await?;
+    assert_eq!(bad_rebase_status, StatusCode::CONFLICT);
+    let (rebase_status, rebase_body) = h
+        .send(
+            Method::POST,
+            &format!("/ajax/pages/{mid}/doc-draft-rebase"),
+            &[("content-type", "application/json"), ("x-csrf-token", CSRF)],
+            json!({
+                "expected_revision_count": md_rev,
+                "expected_draft_generation": md_gen,
+            })
+            .to_string(),
+        )
+        .await?;
+    assert_eq!(rebase_status, StatusCode::OK, "rebase failed: {rebase_body}");
+    let rebase_json: Value = serde_json::from_str(&rebase_body)?;
+    assert_eq!(rebase_json["rebased"], json!(true));
+    assert_eq!(rebase_json["page"]["private_draft_stale"], json!(false));
+    assert_eq!(
+        rebase_json["page"]["raw_markdown"],
+        json!("# Unpublished Private MD")
+    );
+
     // A2-6: Unversioned legacy save-draft and DELETE user-drafts return 409 on v2-managed draft.
     let v2_page = h
         .repo
@@ -723,6 +761,38 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
     assert_eq!(st, StatusCode::OK);
     let snap_after_arch: Value = serde_json::from_str(&comments_snap)?;
     assert_eq!(snap_after_arch["data"]["body"], json!("Draft for comment one"));
+
+    // P2-3: Saving a reply must immediately restore the stashed top-level composer draft,
+    // and switching to another composer afterward must not erase it.
+    let (st, _, _) = h
+        .wire_call(&mut comments_snap, "save", json!([]), json!({}))
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let snap_after_reply_save: Value = serde_json::from_str(&comments_snap)?;
+    assert_eq!(
+        snap_after_reply_save["data"]["body"],
+        json!("Unsaved main composer draft"),
+        "saving a nested reply must immediately restore the stashed top-level composer draft"
+    );
+    let (st, _, _) = h
+        .wire_call(
+            &mut comments_snap,
+            "begin_edit",
+            json!([comment_ids[0]]),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h
+        .wire_call(&mut comments_snap, "cancel", json!([]), json!({}))
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let snap_after_edit_cancel: Value = serde_json::from_str(&comments_snap)?;
+    assert_eq!(
+        snap_after_edit_cancel["data"]["body"],
+        json!("Unsaved main composer draft"),
+        "switching to edit after saving a reply must preserve the restored top-level composer draft"
+    );
 
     // --- A2-17: ox-page-menu reflects inherited book watch & persists Ignore on toggle_watch ---
     let mut menu_snap = snapshot_for(&html, "ox-page-menu")?;

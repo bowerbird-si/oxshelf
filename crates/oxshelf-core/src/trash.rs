@@ -792,9 +792,10 @@ impl<'a> TrashCan<'a> {
             // storage cleanup within the same transaction so rollbacks never lose files.
             let attachments = prefix.quoted_table(db.kind(), "attachments");
             let attachment_paths: Vec<String> = crate::db::query_scalar(AssertSqlSafe(format!(
-                "SELECT path FROM {attachments} WHERE uploaded_to=? AND external=0"
+                "SELECT path FROM {attachments} WHERE uploaded_to=? AND external=?"
             )))
             .bind(key.id)
+            .bind(false)
             .fetch_all(&mut *db)
             .await?;
             for path in attachment_paths {

@@ -195,11 +195,12 @@ export async function mountEditor(options) {
   const stateUrl = withVariant(endpoint);
   let state = await request(stateUrl);
   signal.throwIfAborted();
-  const sourceEnabled = (page) => page.editor === 'markdown' || initialMode === 'markdown';
+  const sourceEnabled = (page) => page.editor === 'markdown' || initialMode === 'markdown' || mode === 'markdown';
   const defaultMode = (page) => initialMode || (page.editor === 'markdown' ? page.draft_mode ?? 'markdown' : 'blocks');
   let mode = defaultMode(state);
   if (!validPageState(state, mode)) throw new Error('Invalid editor page state.');
   const draftUrl = `${endpoint}-draft`;
+  const rebaseUrl = `${endpoint}-draft-rebase`;
   const publishUrl = `${endpoint}-publish`;
   const lossySourceSwitch = () => mode === 'markdown' && state.editor !== 'markdown' && !state.lossless;
   let blocks;
@@ -616,7 +617,8 @@ export async function mountEditor(options) {
   function openStaleDraftRecovery() {
     const stale = state.stale_draft;
     if (!stale || dialog?.open) return;
-    const previewText = stale.raw_markdown ?? stale.raw_html ?? stringifyLosslessJson(stale.doc);
+    const wireStaleDoc = toWire(stale.doc);
+    const previewText = stale.raw_markdown ?? stale.raw_html ?? stringifyLosslessJson(wireStaleDoc);
     const baseLabel = stale.base_revision_count == null ? 'an earlier revision' : `revision ${stale.base_revision_count}`;
     modal('Recover stale private draft', (layout, modalEl) => {
       layout.append(element('p', {}, `Saved title: "${stale.title}" (based on ${baseLabel}; current published revision is ${state.revision_count}).`));
@@ -640,7 +642,7 @@ export async function mountEditor(options) {
           const payload = stringifyLosslessJson({
             title: stale.title,
             base_revision_count: stale.base_revision_count,
-            doc: stale.doc,
+            doc: wireStaleDoc,
             ...(stale.raw_markdown != null && { raw_markdown: stale.raw_markdown }),
             ...(stale.raw_html != null && { raw_html: stale.raw_html }),
           });
@@ -663,41 +665,37 @@ export async function mountEditor(options) {
 
   async function restoreStaleDraftIntoEditor(stale) {
     if (busy || navigating) return;
-    const confirmed = window.confirm('Discard the stale draft lock on the server and load this recovered content into the editor against the latest published revision?');
+    const confirmed = window.confirm('Rebase your stale private draft onto the latest published revision and load it into the editor?');
     if (!confirmed) return;
     busy = true;
     editing.inert = title.inert = settings.inert = toolbar.inert = true;
     setStatus('Saving…');
     try {
       if (flight) await flight;
-      const result = await request(withVariant(draftUrl), 'DELETE', {
+      const result = await request(withVariant(rebaseUrl), 'POST', {
+        expected_revision_count: state.revision_count,
         expected_draft_generation: state.draft_generation,
       });
       signal.throwIfAborted();
-      const targetMode = mode === 'markdown' && typeof stale.raw_markdown === 'string' ? 'markdown' : 'blocks';
+      const targetMode = (typeof stale.raw_markdown === 'string' && !result.page?.html_draft)
+        || (mode === 'markdown' && result.page?.draft_mode === 'markdown' && !result.page?.html_draft)
+        ? 'markdown'
+        : 'blocks';
       if (!validPageState(result.page, targetMode)) {
-        throw new Error('Incomplete discard response.');
+        throw new Error('Incomplete rebase response.');
       }
-      const recoveredState = {
-        ...result.page,
-        name: stale.title,
-        doc: stale.doc,
-        ...(typeof stale.raw_markdown === 'string' && { raw_markdown: stale.raw_markdown }),
-      };
-      renderEditor(recoveredState, targetMode);
+      renderEditor(result.page, targetMode);
       adoptState(result.page);
       mode = targetMode;
-      title.value = stale.title;
-      conflict = state.private_draft_stale ? 'Discard the stale private draft to continue editing.' : undefined;
+      title.value = state.name;
+      conflict = state.private_draft_stale ? 'Discard or recover the stale private draft to continue editing.' : undefined;
       failed = false;
-      blockBodyDirty = targetMode === 'blocks';
-      markdownBodyDirty = targetMode === 'markdown';
+      blockBodyDirty = false;
+      markdownBodyDirty = false;
       version += 1;
-      setStatus(conflict ? 'Conflict' : 'Unsaved');
-      if (!conflict) {
-        clearTimeout(timer);
-        timer = setTimeout(() => { void save(); }, 2000);
-      }
+      saved = version;
+      clearTimeout(timer);
+      setStatus(conflict ? 'Conflict' : 'Draft saved');
     } catch (error) {
       if (!signal.aborted) captureConflict(error);
     } finally {

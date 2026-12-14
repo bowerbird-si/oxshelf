@@ -993,7 +993,7 @@ impl Repository {
                     draft,
                     draft.base_revision(),
                     draft.is_known_stale(),
-                    generation.is_some(),
+                    generation.is_some() || legacy_expected_generation.is_some() || draft.is_v2_managed(),
                 )
                 .await?;
                 self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
@@ -1095,7 +1095,11 @@ impl Repository {
                             base,
                             (&page.markdown, replaced_html),
                             preflight_base.as_ref(),
-                            generation.is_some(),
+                            generation.is_some()
+                                || legacy_expected_generation.is_some()
+                                || existing
+                                    .as_ref()
+                                    .is_some_and(block_doc::PrivateDoc::is_v2_managed),
                         )
                         .await?;
                     self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
@@ -1182,7 +1186,7 @@ impl Repository {
                             (Some(published_snapshot.revision_count), false),
                             (&draft_page.markdown, None),
                             preflight_base.as_ref(),
-                            generation.is_some(),
+                            generation.is_some() || legacy_expected_generation.is_some(),
                         )
                         .await?;
                     id
@@ -1332,7 +1336,7 @@ impl Repository {
                     draft,
                     base_revision,
                     known_stale,
-                    generation.is_some(),
+                    generation.is_some() || legacy_expected_generation.is_some() || draft.is_v2_managed(),
                 )
                 .await?;
                 id
@@ -1379,7 +1383,11 @@ impl Repository {
                         (base_revision, known_stale),
                         (&page.markdown, replaced_html),
                         preflight_base.as_ref(),
-                        generation.is_some(),
+                        generation.is_some()
+                            || legacy_expected_generation.is_some()
+                            || existing
+                                .as_ref()
+                                .is_some_and(block_doc::PrivateDoc::is_v2_managed),
                     )
                     .await?;
                 id

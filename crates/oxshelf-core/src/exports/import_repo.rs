@@ -278,8 +278,7 @@ impl<'a> ImportRepo<'a> {
         let result = async {
             let mut tx = self
                 .repo
-                .pool
-                .begin_write()
+                .begin_domain()
                 .await
                 .map_err(|e| StoreOutcome::PreCommit(e.into()))?;
             let inserted = crate::db::query(AssertSqlSafe(format!(
@@ -462,7 +461,7 @@ impl<'a> ImportRepo<'a> {
     pub async fn delete(&self, actor: &UserContext, id: u32) -> DomainResult<()> {
         ensure_import(actor)?;
         let table = self.repo.table("imports");
-        let mut tx = self.repo.pool.begin_write().await?;
+        let mut tx = self.repo.begin_domain().await?;
         let (path, name): (String, String) = crate::db::query_as(AssertSqlSafe(format!(
             "SELECT path,name FROM {table} WHERE id=? AND (? OR created_by=?) FOR UPDATE"
         )))

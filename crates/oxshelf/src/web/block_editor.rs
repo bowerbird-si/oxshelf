@@ -21,6 +21,7 @@ pub(super) fn allowed(segments: &[&str]) -> Option<&'static str> {
         | ["ajax", "editor", "wikilinks" | "mentions" | "templates"]
         | ["ajax", "editor", "templates", _] => Some("GET, HEAD"),
         ["ajax", "pages", _, "doc-draft"] => Some("POST, DELETE"),
+        ["ajax", "pages", _, "doc-draft-rebase"] => Some("POST"),
         ["ajax", "pages", _, "doc-publish"] => Some("POST"),
         _ => None,
     }
@@ -49,6 +50,13 @@ struct Discard {
     expected_draft_generation: u64,
     #[serde(default)]
     unpublished: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rebase {
+    expected_revision_count: u32,
+    expected_draft_generation: u64,
 }
 
 fn body<T: serde::de::DeserializeOwned>(req: &WebRequest<'_>) -> Result<T> {
@@ -546,6 +554,29 @@ pub(super) async fn dispatch(req: &WebRequest<'_>, segments: &[&str]) -> Result<
                             let page = repo.load_page_doc_for_edit(actor, id).await?;
                             Ok(Json(json!({
                                 "discarded": discarded, "draft_generation": page.draft_generation,
+                                "page": state(req, id, &page).await?
+                            }))
+                            .into_response())
+                        }
+                        Err(error) => conflict(req, id, error).await,
+                    }
+                }
+                ("doc-draft-rebase", &Method::POST) => {
+                    let input: Rebase = body(req)?;
+                    match repo
+                        .rebase_stale_page_doc_draft(
+                            actor,
+                            id,
+                            input.expected_revision_count,
+                            input.expected_draft_generation,
+                        )
+                        .await
+                    {
+                        Ok(draft_generation) => {
+                            let page = repo.load_page_doc_for_edit(actor, id).await?;
+                            Ok(Json(json!({
+                                "rebased": true,
+                                "draft_generation": draft_generation,
                                 "page": state(req, id, &page).await?
                             }))
                             .into_response())

@@ -62,7 +62,7 @@ jobs:
           TMPDIR: "/tmp"
           XDG_RUNTIME_DIR: "/tmp"
         run: |
-          cargo test --locked -p oxshelf --test integration -- --nocapture \
+          cargo test --locked -p oxshelf --test integration -- --nocapture --test-threads=1 \
             wave0_headless_chromium_strict_csp_and_wire_navigate \
             wave1a_browser_shell_end_to_end \
             chromium_strict_csp_knowledge_graph \
@@ -134,6 +134,23 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Enable pgvector extension in oxshelf_pgv
+        env:
+          PGPASSWORD: root
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+          psql -h 127.0.0.1 -p 5433 -U postgres -d oxshelf_pgv -v ON_ERROR_STOP=1 \
+            -c "CREATE EXTENSION IF NOT EXISTS vector;"
+          EXT="$(psql -h 127.0.0.1 -p 5433 -U postgres -d oxshelf_pgv -tAc \
+            "SELECT extname FROM pg_extension WHERE extname = 'vector';")"
+          if [ "$EXT" != "vector" ]; then
+            echo "::error::pgvector extension failed to activate in oxshelf_pgv"
+            exit 1
+          fi
+
       - name: Run ignored live multi-database suites
         env:
           TEST_MYSQL_URL: "mysql://root:root@127.0.0.1:3306/oxshelf_test"
@@ -142,6 +159,7 @@ jobs:
           TEST_PGVECTOR_URL: "postgres://postgres:root@127.0.0.1:5433/oxshelf_pgv"
         run: |
           cargo test --locked -p oxshelf-core \
+            --test astra_audit_regressions \
             --test migrate_db \
             --test wave2_knowledge_graph \
             --test wave3_block_doc \

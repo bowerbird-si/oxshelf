@@ -218,6 +218,8 @@ impl PageComments {
             cx.add_error("body", "Enter a comment.");
             return Ok(());
         }
+        let was_nested = self.editing.is_some() || self.reply_to.is_some();
+        let saved_key = self.composer_key();
         if let Some(id) = self.editing {
             let row = self.target(&host, id).await?;
             repo.change_for_page(actor, self.page_id, row.id, CommentChange::Edit(&self.body))
@@ -233,7 +235,11 @@ impl PageComments {
                 .await
                 .map_err(domain_error)?;
         }
+        self.take_draft(&saved_key);
         self.reset();
+        if was_nested && let Some(saved_new) = self.take_draft("new") {
+            self.body = saved_new;
+        }
         Ok(())
     }
 
