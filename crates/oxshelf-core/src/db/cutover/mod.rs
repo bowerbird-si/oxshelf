@@ -752,6 +752,7 @@ async fn allocators(db: &mut DbConn, prefix: &TablePrefix, tables: &[&'static st
     Ok(state)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import(
     from: &mut DbConn,
     target: &DbPool,
@@ -782,8 +783,8 @@ async fn import(
         // Transfer edge keys only, never the derived surrogate IDs.
         rows::copy(from, &mut tx, prefixes, "references", SEMANTIC[1].1).await?;
         if !tx.kind().mysql_family() {
-            for table in owned_tables()
-                .filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
+            for table in
+                owned_tables().filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
             {
                 let hwm = source_allocators.get(table).copied().unwrap_or(0);
                 rows::set_allocator_high_water(&mut tx, prefixes.to, table, hwm).await?;
@@ -799,8 +800,8 @@ async fn import(
     tx.commit().await?;
     if to.kind().mysql_family() {
         // MySQL/MariaDB ALTER TABLE ... AUTO_INCREMENT implicitly commits; apply outside the data tx.
-        for table in owned_tables()
-            .filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
+        for table in
+            owned_tables().filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
         {
             let hwm = source_allocators.get(table).copied().unwrap_or(0);
             rows::set_allocator_high_water(to, prefixes.to, table, hwm).await?;
@@ -810,7 +811,9 @@ async fn import(
         schema::migrate_db_for_cutover(target, prefixes.to)
             .await
             .map_err(|_| {
-                Error::new("could not apply the OxShelf additive migrations to the imported BookStack database")
+                Error::new(
+                    "could not apply the OxShelf additive migrations to the imported BookStack database",
+                )
             })?;
         for table in ADDITIVE {
             let hwm = source_allocators.get(table).copied().unwrap_or(0);

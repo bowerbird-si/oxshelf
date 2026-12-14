@@ -30,4 +30,7 @@ cmp "$reference/public/dist/export-styles.css" "$assets/public/dist/export-style
 for file in book_default_cover.png icon.ico icon.png icon-32.png icon-64.png icon-128.png icon-180.png loading.gif loading_error.png logo.png user_avatar.png; do
     cmp "$reference/public/$file" "$assets/public/$file"
 done
-echo "BookStack v26.09.3 export stylesheet and root images match byte for byte."
+cmp "$root/NOTICE" "$assets/NOTICE"
+test -s "$assets/resources/licenses/editor-dist-js.txt"
+test -s "$assets/LICENSES/OFL-1.1.txt"
+echo "BookStack v26.09.3 export stylesheet, root images, and attribution notices match."

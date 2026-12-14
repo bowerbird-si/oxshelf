@@ -13,7 +13,7 @@ pub(super) const MAX_DEPTH: usize = 32;
 pub(super) const MAX_TEXT_NODE: usize = 128 * 1024;
 pub(super) const MAX_TABLE_ROWS: usize = 500;
 pub(super) const MAX_TABLE_COLS: usize = 64;
-pub(super) const MAX_CELLS: usize = 5_000;
+pub(super) const MAX_CELLS: usize = 4_000;
 pub(super) const MAX_SCENE: usize = 512 * 1024;
 pub(super) const MAX_MERMAID: usize = 64 * 1024;
 

@@ -15,7 +15,7 @@ The upstream pin (`v26.09.3`, commit `bf680915b6dbaf93eee5234ec72dc33bc5abafbf`,
 | `conformance/bookstack/Dockerfile`, `check-permissions.sh`, & `rehearse-upgrade.sh` | Build and tag the PHP oracle image `oxshelf-bookstack-oracle:<tag>` (verifying `git rev-parse HEAD` matches the pinned SHA). Both `check-permissions.sh` and `rehearse-upgrade.sh` reference that tag — bump it together with `Dockerfile` so `rehearse-upgrade.sh` does not reuse a cached image from an older tag. |
 | `conformance/bookstack/regenerate-baseline.sh` | Default `KIT_UPSTREAM_COMMIT` (and `parity.toml` `version` lookup) passed to `capture-baseline.php` and `run-permission-scenarios.php --with-provenance`. |
 | `conformance/bookstack/capture-baseline.php` & `run-permission-scenarios.php` | Derive SQL header and JSON `generated_by` provenance from `KIT_UPSTREAM_VERSION` / `KIT_UPSTREAM_COMMIT`, with fallback constants that should track the pinned tag and SHA for standalone runs. |
-| `scripts/verify-assets.sh` | Pinned commit used to compare all 62 TinyMCE files, 7 `public/dist/` bundles, and 11 root images byte for byte. |
+| `scripts/verify-assets.sh` | Pinned commit used to compare BookStack's export stylesheet (`public/dist/export-styles.css`) and 11 root images byte for byte (and verify OxShelf's bundled frontend attribution inventory is present). |
 
 See [`conformance/README.md`](../conformance/README.md) for the fixture counting rule and [`conformance/bookstack/README.md`](../conformance/bookstack/README.md) for oracle harness details.
 
@@ -75,6 +75,8 @@ scripts/verify-assets.sh /path/to/BookStack
 ```
 
 The script archives the pinned commit, runs `npm ci && npm run production` in the temporary checkout, and compares `export-styles.css` and the 11 root images byte for byte.
+
+OxShelf's own v2 frontend bundles (`public/dist/v2.css`, `public/dist/editor.js`, `public/dist/mermaid*.js`, and `public/dist/scalar.*`) are built independently from `frontend/` via `cd frontend && npm ci && npm run build` and attributed in `crates/oxshelf/resources/licenses/editor-dist-js.txt` and `crates/oxshelf/NOTICE`.
 
 ## Updating to a newer BookStack release tag
 

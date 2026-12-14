@@ -83,7 +83,7 @@ Runtime behavior:
 
 **Goal:** Serve OxShelf behind nginx at `https://wiki.example.test/kb` while keeping OAuth 2.1 MCP discovery working at the origin's `/.well-known/` paths.
 
-**Setup:** Set `APP_URL=https://wiki.example.test/kb`, `OXSHELF_LISTEN=127.0.0.1:8080`, and `SESSION_SECURE_COOKIE=true` in `.env`. Keep `FILE_UPLOAD_SIZE_LIMIT` (default `50` MiB) aligned with nginx's `client_max_body_size`.
+**Setup:** Set `APP_URL=https://wiki.example.test/kb`, `OXSHELF_LISTEN=127.0.0.1:8080`, and `SESSION_SECURE_COOKIE=true` in `.env`. Size nginx's `client_max_body_size` at least 4 MiB above `FILE_UPLOAD_SIZE_LIMIT` (for example `54m` for the default `50` MiB upload limit) to accommodate multipart framing overhead.
 
 **Complete configuration:**
 
@@ -95,7 +95,7 @@ server {
     ssl_certificate     /etc/ssl/certs/wiki.example.test.pem;
     ssl_certificate_key /etc/ssl/private/wiki.example.test.key;
 
-    client_max_body_size 50m;
+    client_max_body_size 54m;
 
     # Mount-aware OAuth 2.1 discovery for MCP sits at origin /.well-known/
     location = /.well-known/oauth-protected-resource/kb/mcp {

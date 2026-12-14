@@ -62,14 +62,13 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
              FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?
              ORDER BY column_name",
         ),
-        DbKind::Sqlite => {
-            Sql::new("SELECT name,lower(type),CASE WHEN pk=1 THEN 'pk' ELSE '' END FROM pragma_table_info(?, 'main') ORDER BY name")
-        }
+        DbKind::Sqlite => Sql::new(
+            "SELECT name,lower(type),CASE WHEN pk=1 THEN 'pk' ELSE '' END FROM pragma_table_info(?, 'main') ORDER BY name",
+        ),
     };
     let sqlite_autoincrement = if kind == DbKind::Sqlite {
         db.fetch_optional(
-            Sql::new("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?")
-                .bind(name.as_str()),
+            Sql::new("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?").bind(name.as_str()),
         )
         .await?
         .and_then(|row| row.text(0).ok().map(str::to_owned))
@@ -111,8 +110,7 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
             };
             let identity = match kind {
                 DbKind::Sqlite => {
-                    (table == "entities" && name == "id")
-                        || (sqlite_autoincrement && row.text(2)? == "pk")
+                    (table == "entities" && name == "id") || (sqlite_autoincrement && row.text(2)? == "pk")
                 }
                 _ => row.text(2)? == "sequence",
             };
@@ -520,13 +518,11 @@ pub(super) async fn allocator_high_water(
     let seq_hwm = match kind {
         DbKind::Sqlite if table == "entities" => {
             let seq_table = prefix.quoted_table(kind, "oxshelf_entity_sequence");
-            db.fetch_optional(sql(format!(
-                "SELECT last_id FROM {seq_table} WHERE singleton=1"
-            )))
-            .await?
-            .map(|row| row.integer(0))
-            .transpose()?
-            .unwrap_or(0)
+            db.fetch_optional(sql(format!("SELECT last_id FROM {seq_table} WHERE singleton=1")))
+                .await?
+                .map(|row| row.integer(0))
+                .transpose()?
+                .unwrap_or(0)
         }
         DbKind::Sqlite => {
             let has_seq = db
@@ -538,8 +534,7 @@ pub(super) async fn allocator_high_water(
             if has_seq {
                 let raw_name = format!("{}{table}", prefix.as_str());
                 db.fetch_optional(
-                    Sql::new("SELECT seq FROM main.sqlite_sequence WHERE name=?")
-                        .bind(raw_name.as_str()),
+                    Sql::new("SELECT seq FROM main.sqlite_sequence WHERE name=?").bind(raw_name.as_str()),
                 )
                 .await?
                 .map(|row| row.integer(0))
@@ -657,17 +652,14 @@ pub(super) async fn set_allocator_high_water(
                 let raw_name = format!("{}{table}", prefix.as_str());
                 let exists = db
                     .fetch_optional(
-                        Sql::new("SELECT seq FROM main.sqlite_sequence WHERE name=?")
-                            .bind(raw_name.as_str()),
+                        Sql::new("SELECT seq FROM main.sqlite_sequence WHERE name=?").bind(raw_name.as_str()),
                     )
                     .await?;
                 if exists.is_some() {
                     db.execute(
-                        Sql::new(
-                            "UPDATE main.sqlite_sequence SET seq=MAX(seq,?) WHERE name=?",
-                        )
-                        .bind(effective)
-                        .bind(raw_name.as_str()),
+                        Sql::new("UPDATE main.sqlite_sequence SET seq=MAX(seq,?) WHERE name=?")
+                            .bind(effective)
+                            .bind(raw_name.as_str()),
                     )
                     .await?;
                 } else {

@@ -554,10 +554,7 @@ impl ReferenceUpdater {
     /// let updater = ReferenceUpdater::default().with_embeddings_enabled(Arc::new(AtomicBool::new(true)));
     /// let _ = updater;
     /// ```
-    pub fn with_embeddings_enabled(
-        mut self,
-        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    pub fn with_embeddings_enabled(mut self, enabled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.embeddings_enabled = Some(enabled);
         self
     }
@@ -751,24 +748,25 @@ impl ReferenceUpdater {
             } else {
                 None
             };
-            let (new_doc, html_owned, md_owned, text_owned) = if let Some((doc, h, m, t)) = rewritten_canonical {
-                (Some(doc), h, m, t)
-            } else if canonical_doc.is_some() {
-                // Canonical doc exists and had no matching links to rewrite.
-                return Ok(());
-            } else {
-                let html = self.parser.rewrite_html(&source.html, paths);
-                let markdown = self.parser.rewrite_markdown(&source.markdown, paths);
-                if html.is_none() && markdown.is_none() {
+            let (new_doc, html_owned, md_owned, text_owned) =
+                if let Some((doc, h, m, t)) = rewritten_canonical {
+                    (Some(doc), h, m, t)
+                } else if canonical_doc.is_some() {
+                    // Canonical doc exists and had no matching links to rewrite.
                     return Ok(());
-                }
-                (
-                    None,
-                    html.unwrap_or_else(|| source.html.clone()),
-                    markdown.unwrap_or_else(|| source.markdown.clone()),
-                    source.text.clone(),
-                )
-            };
+                } else {
+                    let html = self.parser.rewrite_html(&source.html, paths);
+                    let markdown = self.parser.rewrite_markdown(&source.markdown, paths);
+                    if html.is_none() && markdown.is_none() {
+                        return Ok(());
+                    }
+                    (
+                        None,
+                        html.unwrap_or_else(|| source.html.clone()),
+                        markdown.unwrap_or_else(|| source.markdown.clone()),
+                        source.text.clone(),
+                    )
+                };
             let revision = count
                 .checked_add(1)
                 .and_then(|n| i32::try_from(n).ok())

@@ -1436,21 +1436,14 @@ impl EmbeddingIndex {
             .bind(page_id)
             .fetch_optional(&mut *db)
             .await?;
-            has_vectors.is_some()
-                || JobQueue::has_pending_embed_page_on_prefix(db, prefix, page_id).await?
+            has_vectors.is_some() || JobQueue::has_pending_embed_page_on_prefix(db, prefix, page_id).await?
         };
         if !should_enqueue {
             return Ok(());
         }
         let content_hash = page_content_hash(&snapshot.name, &snapshot.html, &snapshot.tags);
-        JobQueue::enqueue_embed_page_on_prefix(
-            db,
-            prefix,
-            page_id,
-            snapshot.revision_count,
-            content_hash,
-        )
-        .await?;
+        JobQueue::enqueue_embed_page_on_prefix(db, prefix, page_id, snapshot.revision_count, content_hash)
+            .await?;
         Ok(())
     }
 }

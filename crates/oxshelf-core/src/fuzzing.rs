@@ -538,8 +538,21 @@ pub fn url_mount_confinement(data: &[u8]) {
 /// and asserts that parsed elements, attributes, and URL-bearing properties contain no
 /// active markup, DTDs, foreign objects, or remote URLs.
 pub fn svg_sanitizer(data: &[u8]) {
+    let _ = svg_sanitizer_accepts(data);
+}
+
+/// Exercises the export passive-SVG sanitizer, asserts all passive-output invariants,
+/// and returns `true` when the input produced a sanitized SVG document.
+///
+/// ```
+/// assert!(oxshelf_core::fuzzing::svg_sanitizer_accepts(
+///     br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>"#
+/// ));
+/// assert!(!oxshelf_core::fuzzing::svg_sanitizer_accepts(b"<html></html>"));
+/// ```
+pub fn svg_sanitizer_accepts(data: &[u8]) -> bool {
     if data.len() > 256 * 1024 {
-        return;
+        return false;
     }
     if let Some(clean) = crate::exports::sanitize_svg(data) {
         assert!(clean.len() <= 1024 * 1024);
@@ -629,7 +642,9 @@ pub fn svg_sanitizer(data: &[u8]) {
                 }
             }
         }
+        return true;
     }
+    false
 }
 
 fn is_valid_svg_local_fragment(value: &str) -> bool {

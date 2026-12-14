@@ -1150,12 +1150,12 @@ impl<'a> SearchRunner<'a> {
             // Materialize dimension-compatible vectors before distance evaluation and guard `<=>`
             // with `vector_dims` so mixed-dimension online reindexing can never trigger a
             // pgvector dimension-mismatch error under any PostgreSQL join plan.
-            let mut q = QueryBuilder::new(format!(
+            let mut q = QueryBuilder::new(
                 "WITH compatible AS MATERIALIZED ( \
                  SELECT eligible.page_id, c.chunk_index, c.heading_id, c.heading_text, \
                   c.chunk_excerpt, v.embedding \
-                 FROM (SELECT e.id AS page_id, p.revision_count"
-            ));
+                 FROM (SELECT e.id AS page_id, p.revision_count",
+            );
             self.append_eligible_filter(&mut q, options, scope, false, now);
             q.push(format!(
                 " AND e.type='page') eligible \

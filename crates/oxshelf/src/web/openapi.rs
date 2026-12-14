@@ -586,8 +586,7 @@ fn build_request_body(path: &str, raw_method: &str, endpoint: &Value) -> Option<
         content.insert("multipart/form-data".into(), json!({ "schema": schema }));
         // ZIP import upload (`POST /api/imports`) and gallery image creation (`POST /api/image-gallery`)
         // require a multipart file upload and reject application/json payloads.
-        let multipart_only = path == "/api/imports"
-            || (path == "/api/image-gallery" && raw_method == "POST");
+        let multipart_only = path == "/api/imports" || (path == "/api/image-gallery" && raw_method == "POST");
         if !multipart_only {
             let mut json_properties = schema["properties"].as_object().cloned().unwrap_or_default();
             for field in &binary_fields {

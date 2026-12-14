@@ -3424,14 +3424,8 @@ async fn v2_prose_for_actor_inner(
     raw_html: &str,
     resolve_heading_anchors: bool,
 ) -> Result<(String, Vec<Value>, String)> {
-    let html = graph::page_prose_for_actor_with_anchors(
-        app,
-        actor,
-        page,
-        raw_html,
-        resolve_heading_anchors,
-    )
-    .await?;
+    let html =
+        graph::page_prose_for_actor_with_anchors(app, actor, page, raw_html, resolve_heading_anchors).await?;
     let doc = dom_query::Document::fragment(html.as_str());
     let mut ids = std::collections::HashSet::new();
     let mut reserved_non_heading_ids = std::collections::HashSet::new();

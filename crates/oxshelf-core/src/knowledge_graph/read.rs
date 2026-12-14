@@ -370,11 +370,7 @@ impl Repository {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn has_visible_nav_sub_pages(
-        &self,
-        viewer: &UserContext,
-        parent: u64,
-    ) -> DomainResult<bool> {
+    pub async fn has_visible_nav_sub_pages(&self, viewer: &UserContext, parent: u64) -> DomainResult<bool> {
         let mut db = self.pool.begin_snapshot().await?;
         let mut parent_q = QueryBuilder::new("SELECT e.id");
         self.graph_from(&mut parent_q, viewer, true);

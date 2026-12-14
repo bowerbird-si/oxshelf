@@ -96,32 +96,92 @@ fn rejects_unknown_fields_and_types_and_unsafe_values() {
 
 #[test]
 fn enforces_resource_limits() -> Result {
-    assert!(parse_and_validate(&vec![b' '; 2 * 1024 * 1024 + 1]).is_err());
+    // Valid JSON padded with spaces to the exact 2 MiB byte cap succeeds; +1 byte hits byte limit.
+    let base = br#"{"type":"doc","content":[]}"#;
+    let mut at_cap = Vec::with_capacity(2 * 1024 * 1024);
+    at_cap.extend_from_slice(base);
+    at_cap.resize(2 * 1024 * 1024, b' ');
+    assert!(parse_and_validate(&at_cap).is_ok());
+    let mut over_cap = at_cap;
+    over_cap.push(b' ');
+    assert_eq!(
+        parse_and_validate(&over_cap).unwrap_err().reason(),
+        "JSON byte limit exceeded"
+    );
+
     let nested = (0..32).fold(p("x"), |child, _| json!({"type":"blockquote","content":[child]}));
-    assert!(validate(&root(vec![nested])).is_err());
-    assert!(validate(&root(vec![p("x"); 5_000])).is_err());
-    assert!(validate(&root(vec![p(&"é".repeat(65_537))])).is_err());
-    assert!(validate(&root(vec![p(&"x".repeat(128 * 1024)); 17])).is_err());
-    assert!(
+    assert_eq!(
+        validate(&root(vec![nested])).unwrap_err().reason(),
+        "node count or nesting limit exceeded"
+    );
+    assert_eq!(
+        validate(&root(vec![p("x"); 5_000])).unwrap_err().reason(),
+        "node count or nesting limit exceeded"
+    );
+    assert_eq!(
+        validate(&root(vec![p(&"é".repeat(65_537))]))
+            .unwrap_err()
+            .reason(),
+        "text byte limit exceeded"
+    );
+    assert_eq!(
+        validate(&root(vec![p(&"x".repeat(128 * 1024)); 17]))
+            .unwrap_err()
+            .reason(),
+        "JSON byte limit exceeded"
+    );
+    assert_eq!(
         validate(&root(vec![
             json!({"type":"mermaid","attrs":{"code":"x".repeat(64*1024+1)}})
         ]))
-        .is_err()
+        .unwrap_err()
+        .reason(),
+        "unknown or invalid node attribute"
     );
-    assert!(
+    assert_eq!(
         validate(&root(vec![
             json!({"type":"drawing","attrs":{"kind":"drawio","scene":{"data":"x".repeat(512*1024)}}})
         ]))
-        .is_err()
+        .unwrap_err()
+        .reason(),
+        "unknown or invalid node attribute"
     );
     let cell = |colspan, rowspan| json!({"type":"tableCell","attrs":{"colspan":colspan,"rowspan":rowspan},"content":[{"type":"paragraph"}]});
     let row = |cells| json!({"type":"tableRow","content":cells});
     let table = |rows| root(vec![json!({"type":"table","content":rows})]);
-    assert!(validate(&table(vec![row(vec![cell(1, 1)]); 501])).is_err());
-    assert!(validate(&table(vec![row(vec![cell(1, 1); 65])])).is_err());
-    assert!(validate(&table(vec![row(vec![cell(65, 1)])])).is_err());
-    assert!(validate(&table(vec![row(vec![cell(1, 65)]); 65])).is_err());
-    assert!(validate(&table(vec![row(vec![cell(1, 1); 51]); 99])).is_err());
+    assert_eq!(
+        validate(&table(vec![row(vec![cell(1, 1)]); 501]))
+            .unwrap_err()
+            .reason(),
+        "table row limit exceeded"
+    );
+    assert_eq!(
+        validate(&table(vec![row(vec![cell(1, 1); 65])]))
+            .unwrap_err()
+            .reason(),
+        "table geometry exceeds bounds"
+    );
+    assert_eq!(
+        validate(&table(vec![row(vec![cell(65, 1)])]))
+            .unwrap_err()
+            .reason(),
+        "unknown or invalid node attribute"
+    );
+    assert_eq!(
+        validate(&table(vec![row(vec![cell(1, 65)]); 65]))
+            .unwrap_err()
+            .reason(),
+        "unknown or invalid node attribute"
+    );
+    // 80 rows * 50 cols = 4,000 cells (8,082 nodes <= 10,000) succeeds; 81 * 50 = 4,050 cells (8,183 nodes)
+    // reaches and triggers the independent table cell limit before the 10,000-node cap.
+    assert!(validate(&table(vec![row(vec![cell(1, 1); 50]); 80])).is_ok());
+    assert_eq!(
+        validate(&table(vec![row(vec![cell(1, 1); 50]); 81]))
+            .unwrap_err()
+            .reason(),
+        "table cell limit exceeded"
+    );
     assert!(validate(&table(vec![row(vec![cell(64, 1)])])).is_ok());
     let html_overflow = validate(&root(vec![p(&"&".repeat(128 * 1024)); 7]))?;
     assert!(matches!(

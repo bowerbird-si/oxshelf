@@ -30,9 +30,8 @@ use oxshelf_core::{
     roles::RoleInput,
     schema::{self, TablePrefix},
     search::{
-        DuplicateDetector, DuplicateOptions, EmbedFuture, EmbeddingError, EmbeddingIndex,
-        EmbeddingIndexHook, EmbeddingProvider, SearchIndex, SearchOptions, SearchRunner,
-        SearchScope, chunk_page_html,
+        DuplicateDetector, DuplicateOptions, EmbedFuture, EmbeddingError, EmbeddingIndex, EmbeddingIndexHook,
+        EmbeddingProvider, SearchIndex, SearchOptions, SearchRunner, SearchScope, chunk_page_html,
     },
     settings::SettingsRepo,
     ssr::SsrUrlValidator,
@@ -40,7 +39,9 @@ use oxshelf_core::{
     users::UserInput,
     webhooks::{WebhookInput, WebhookRepo},
 };
-use oxshelf_mail::{ArrayTransport, EmailMessage, LogTransport, MailConfig, MailError, MailTransport, SendFuture};
+use oxshelf_mail::{
+    ArrayTransport, EmailMessage, LogTransport, MailConfig, MailError, MailTransport, SendFuture,
+};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use std::io::{Read, Seek, Write};
@@ -284,11 +285,12 @@ async fn trash_enqueues_attachment_cleanup_and_handles_extreme_lifetime() -> Res
     .bind(attached.id)
     .fetch_one(&pool)
     .await?;
-    let disk_file = dir
-        .path()
-        .join("storage")
-        .join(rel_path.trim_start_matches('/'));
-    assert!(disk_file.exists(), "expected stored attachment at {}", disk_file.display());
+    let disk_file = dir.path().join("storage").join(rel_path.trim_start_matches('/'));
+    assert!(
+        disk_file.exists(),
+        "expected stored attachment at {}",
+        disk_file.display()
+    );
 
     // Permanent delete removes DB row and enqueues Job::AttachmentCleanup; file stays until worker runs.
     let trash = TrashCan::new(&repo);
@@ -347,10 +349,7 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
     let (ns, pool, _prefix, repo) = sqlite_fixture("a1zip_").await?;
     let admin = repo.user_context(1).await?;
     let dir = tempfile::tempdir()?;
-    let config = OxShelfConfig::from_pairs([
-        ("APP_ENV", "local"),
-        ("APP_URL", "http://localhost:8080"),
-    ])?;
+    let config = OxShelfConfig::from_pairs([("APP_ENV", "local"), ("APP_URL", "http://localhost:8080")])?;
     let storage = MediaStorage::new(&config, dir.path())?;
 
     let book = repo
@@ -426,7 +425,10 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
     let mut zip2 = formatter.zip(&doc2).await?;
     let mut bytes2 = Vec::new();
     zip2.file.read_to_end(&mut bytes2)?;
-    assert_eq!(bytes1, bytes2, "ZIP export must be deterministic across identical snapshots");
+    assert_eq!(
+        bytes1, bytes2,
+        "ZIP export must be deterministic across identical snapshots"
+    );
 
     // Import into a clean second database (allocating fresh page IDs!) and verify A1-5 & A1-9.
     let (dst_ns, dst_pool, _dst_prefix, dst_repo) = sqlite_fixture("a1zipdst_").await?;
@@ -447,9 +449,13 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
     let imports = ImportRepo::new(&dst_repo, &dst_storage, 50 * 1024 * 1024);
     let stored = imports.store(&dst_admin, bytes1).await?;
     let imported = imports.run(&dst_admin, stored.id, None, &config).await?;
-    let imported_book_id = imported.attributes["id"].as_u64().ok_or("missing imported book id")?;
+    let imported_book_id = imported.attributes["id"]
+        .as_u64()
+        .ok_or("missing imported book id")?;
 
-    let tree = dst_repo.visible_book_tree_meta(&dst_admin, imported_book_id).await?;
+    let tree = dst_repo
+        .visible_book_tree_meta(&dst_admin, imported_book_id)
+        .await?;
     let mut new_target_id = None;
     let mut new_referrer_id = None;
     for row in tree {
@@ -463,14 +469,19 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
     }
     let new_tid = new_target_id.ok_or("missing imported target page")?;
     let new_rid = new_referrer_id.ok_or("missing imported referrer page")?;
-    assert_ne!(new_tid, tid, "destination page ID must differ from source page ID");
+    assert_ne!(
+        new_tid, tid,
+        "destination page ID must differ from source page ID"
+    );
 
     let imported_referrer = dst_repo
         .visible_page(&dst_admin, new_rid)
         .await?
         .ok_or("missing imported referrer")?;
     assert!(
-        imported_referrer.markdown.contains(&format!("Active include: {{{{@{new_tid}}}}}")),
+        imported_referrer
+            .markdown
+            .contains(&format!("Active include: {{{{@{new_tid}}}}}")),
         "active Markdown include must remap to new ID {new_tid}: {}",
         imported_referrer.markdown
     );
@@ -482,12 +493,16 @@ async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parse
         imported_referrer.markdown
     );
     assert!(
-        imported_referrer.markdown.contains(&format!("Inline code: `{{{{@{tid}}}}}`")),
+        imported_referrer
+            .markdown
+            .contains(&format!("Inline code: `{{{{@{tid}}}}}`")),
         "inline code include must stay literal: {}",
         imported_referrer.markdown
     );
     assert!(
-        imported_referrer.markdown.contains(&format!("```md\n{{{{@{tid}}}}}\n```")),
+        imported_referrer
+            .markdown
+            .contains(&format!("```md\n{{{{@{tid}}}}}\n```")),
         "fenced code include must stay literal: {}",
         imported_referrer.markdown
     );
@@ -559,7 +574,10 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
     )))
     .fetch_one(&pool)
     .await?;
-    assert_eq!(rev_jobs, 1, "publish_page_doc with tags must emit exactly 1 EmbedPage job");
+    assert_eq!(
+        rev_jobs, 1,
+        "publish_page_doc with tags must emit exactly 1 EmbedPage job"
+    );
 
     // Publish v2 so v1 is a historical revision, then save a private block draft with old URL + scene.
     let doc_v2 = excalidraw_doc("Visit old v2", Some("https://old.example/docs/v2"), "scene-v2");
@@ -594,7 +612,10 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
             .await?;
         tx.commit().await?;
         assert_eq!(pages_rewritten, 1);
-        assert!(revs_rewritten >= 3, "expected v1, v2, and private draft rewritten");
+        assert!(
+            revs_rewritten >= 3,
+            "expected v1, v2, and private draft rewritten"
+        );
     }
 
     // Verify private draft kept its scene AND rewrote its URL.
@@ -673,7 +694,10 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
         "private-keep-scene"
     );
     assert_eq!(stale.draft_generation, saved_priv.draft_generation);
-    assert_eq!(repo.load_stale_draft_sources(&admin, pid).await?, Some((None, None)));
+    assert_eq!(
+        repo.load_stale_draft_sources(&admin, pid).await?,
+        Some((None, None))
+    );
 
     // Also verify restore_revision preserves the private draft (including a Markdown draft!).
     repo.discard_page_doc_draft(&admin, pid, stale.draft_generation)
@@ -806,7 +830,9 @@ async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> 
             },
         )
         .await?;
-    let bt_open = repo.load_page_doc_for_edit(&admin, book_tpl.entity.key.id).await?;
+    let bt_open = repo
+        .load_page_doc_for_edit(&admin, book_tpl.entity.key.id)
+        .await?;
     let mut bt_pub = PageDocPublishInput::new(
         excalidraw_doc("Book template body", None, "book-tpl-scene"),
         bt_open.revision_count,
@@ -941,9 +967,13 @@ impl FlexibleProvider {
     fn vector_for(&self, text: &str) -> Vec<f32> {
         let lower = text.to_ascii_lowercase();
         let mut v = vec![0.0f32; self.dims];
-        if lower.contains("cluster_alpha") || lower.contains("tag_alpha") || lower.contains("target-renamed") {
+        if lower.contains("cluster_alpha") || lower.contains("tag_alpha") || lower.contains("target-renamed")
+        {
             v[0] = 1.0;
-        } else if lower.contains("cluster_beta") || lower.contains("tag_beta") || lower.contains("target-moved") {
+        } else if lower.contains("cluster_beta")
+            || lower.contains("tag_beta")
+            || lower.contains("target-moved")
+        {
             v[1 % self.dims] = 1.0;
         } else if lower.contains("copy_sentinel") {
             v[2 % self.dims] = 1.0;
@@ -1008,7 +1038,8 @@ impl MailTransport for FailingMailTransport {
 #[tokio::test]
 async fn wikilink_html_entities_watches_and_nav_draft_subpages() -> Result {
     // A2-15: HTML character references decode per component while preserving source byte spans.
-    let html = "<p>See [[R&amp;D]] and [[Core &amp; Ops/R&#38;D#Goals &amp; Plans|Read &quot;R&#x26;D&quot;]]</p>";
+    let html =
+        "<p>See [[R&amp;D]] and [[Core &amp; Ops/R&#38;D#Goals &amp; Plans|Read &quot;R&#x26;D&quot;]]</p>";
     let spans = wikilink_spans(html, false);
     assert_eq!(spans.len(), 2);
     assert_eq!(&html[spans[0].0.clone()], "[[R&amp;D]]");
@@ -1061,10 +1092,12 @@ async fn wikilink_html_entities_watches_and_nav_draft_subpages() -> Result {
             },
         )
         .await?;
-    let backlinks = ReferenceStore::new(&repo)
-        .incoming(&admin, rd.entity.key)
-        .await?;
-    assert_eq!(backlinks.len(), 1, "HTML entity wikilink must resolve to R&D page");
+    let backlinks = ReferenceStore::new(&repo).incoming(&admin, rd.entity.key).await?;
+    assert_eq!(
+        backlinks.len(),
+        1,
+        "HTML entity wikilink must resolve to R&D page"
+    );
     assert_eq!(backlinks[0].0.key, linker.entity.key);
 
     // A2-17: Inherited watch levels (book -> chapter -> page) and explicit Ignore override.
@@ -1091,9 +1124,7 @@ async fn wikilink_html_entities_watches_and_nav_draft_subpages() -> Result {
         )
         .await?;
     let watches = Watches::new(&repo);
-    watches
-        .set(&admin, book.entity.key, WatchLevel::Updates)
-        .await?;
+    watches.set(&admin, book.entity.key, WatchLevel::Updates).await?;
     assert_eq!(
         watches.inherited_level(&admin, &watched_page.entity).await?,
         WatchLevel::Updates
@@ -1459,7 +1490,10 @@ async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates
     .bind(tagged_page.entity.key.id)
     .fetch_one(&pool)
     .await?;
-    assert!(rows_after_recovery > 0, "page must re-embed after provider recovers");
+    assert!(
+        rows_after_recovery > 0,
+        "page must re-embed after provider recovers"
+    );
 
     // A3-3: Switching from explicit 4 dims to native-dim (None -> 8 dims) with force=false
     // must detect the dimension mismatch via a single probe and re-embed every published page!
@@ -1523,16 +1557,24 @@ async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates
             },
         )
         .await?;
-    let has_alpha = dup_report
-        .pairs
-        .iter()
-        .any(|p| (p.left.id == dup_ids[0] && p.right.id == dup_ids[18]) || (p.left.id == dup_ids[18] && p.right.id == dup_ids[0]));
-    let has_beta = dup_report
-        .pairs
-        .iter()
-        .any(|p| (p.left.id == dup_ids[1] && p.right.id == dup_ids[19]) || (p.left.id == dup_ids[19] && p.right.id == dup_ids[1]));
-    assert!(has_alpha, "cross-batch pair (0, 18) must be detected: {:?}", dup_report.pairs);
-    assert!(has_beta, "cross-batch pair (1, 19) must be detected: {:?}", dup_report.pairs);
+    let has_alpha = dup_report.pairs.iter().any(|p| {
+        (p.left.id == dup_ids[0] && p.right.id == dup_ids[18])
+            || (p.left.id == dup_ids[18] && p.right.id == dup_ids[0])
+    });
+    let has_beta = dup_report.pairs.iter().any(|p| {
+        (p.left.id == dup_ids[1] && p.right.id == dup_ids[19])
+            || (p.left.id == dup_ids[19] && p.right.id == dup_ids[1])
+    });
+    assert!(
+        has_alpha,
+        "cross-batch pair (0, 18) must be detected: {:?}",
+        dup_report.pairs
+    );
+    assert!(
+        has_beta,
+        "cross-batch pair (1, 19) must be detected: {:?}",
+        dup_report.pairs
+    );
 
     // Hybrid search executes cleanly under a single read snapshot.
     let runner = SearchRunner::new(&repo, &admin).with_embeddings(Some(provider8.as_ref()));
@@ -1545,7 +1587,10 @@ async fn embeddings_rewrite_tags_native_dims_direct_text_and_portable_duplicates
         )
         .await?;
     assert!(
-        hybrid.results.iter().any(|r| r.entity.key == EntityKey::new(dup_ids[0], EntityType::Page)),
+        hybrid
+            .results
+            .iter()
+            .any(|r| r.entity.key == EntityKey::new(dup_ids[0], EntityType::Page)),
         "hybrid search must return embedded alpha page"
     );
 

@@ -32,7 +32,7 @@ v1 = hex_lowercase(HMAC-SHA256(secret, signed_payload))
 1. Open `/settings/webhooks/{id}` and click **Rotate secret**, choosing an overlap window between **1 and 168 hours** (default `24`).
 2. Copy the new `oxwhsec_…` secret shown once and add it alongside the old secret in your receiver.
 3. During the overlap window, OxShelf signs every delivery with **both** secrets (`t=<ts>,v1=<new>,v1=<old>`).
-4. Once all receivers accept the new secret, click **Finalize rotation** (or wait for the overlap window to expire) to drop the old secret immediately.
+4. After the overlap window expires, OxShelf stops sending the old signature, while the encrypted previous secret stays stored and validated until you click **Finalize rotation** to clear it immediately.
 5. Click **Revoke secret** to disable signing and return the webhook to unsigned mode.
 
 ## Verifying `X-OxShelf-Signature` in your receiver
@@ -198,7 +198,7 @@ func VerifyOxShelfSignature(header string, rawBody []byte, secret string, tolera
 	if !hasTS || len(signatures) == 0 {
 		return false
 	}
-	now := time.Now()
+	now := time.Now().Truncate(time.Second)
 	signedAt := time.Unix(ts, 0)
 	if signedAt.Before(now.Add(-tolerance)) || signedAt.After(now.Add(tolerance)) {
 		return false

@@ -715,9 +715,20 @@ async fn wave0_cross_component_batch_acl_concurrent_mounts_and_logout_isolation(
 
 #[tokio::test]
 async fn wave0_headless_chromium_strict_csp_and_wire_navigate() -> Result {
-    let Ok(chromium) = std::env::var("CHROMIUM") else {
-        return Ok(());
+    let required = std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_STRICT_CSP_TESTS").as_deref() == Ok("1");
+    let chromium = match std::env::var("CHROMIUM") {
+        Ok(path) if !path.trim().is_empty() => path,
+        _ if required => return Err("CHROMIUM env var is required when browser tests are enabled".into()),
+        _ => return Ok(()),
     };
+    if required
+        && std::env::var("TEST_MYSQL_URL")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return Err("TEST_MYSQL_URL is required when browser tests are enabled".into());
+    }
     live(|f| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

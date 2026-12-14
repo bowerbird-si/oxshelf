@@ -12,9 +12,12 @@ use std::{
 };
 
 use oxshelf_core::{
-    access::mfa::{AppKeyEncrypter, MAX_MFA_ENVELOPE_BYTES, parse_php_serialized_string},
+    access::{
+        group_sync::{normalize_group_name, role_matches_group_names},
+        mfa::{AppKeyEncrypter, MAX_MFA_ENVELOPE_BYTES, OXSHELF_MFA_V1_PREFIX, parse_php_serialized_string},
+    },
     config::AppKey,
-    fuzzing,
+    doc, fuzzing,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -89,28 +92,46 @@ fn fuzz_targets_and_corpora_inventory_match() -> TestResult {
 fn replay_mfa_legacy_envelope_corpus() -> TestResult {
     let key = AppKey::from_bytes(*b"0123456789abcdef0123456789abcdef");
     let enc = AppKeyEncrypter::new(&key);
-    let mut decrypted_totp = 0usize;
-    let mut decrypted_codes = 0usize;
+    let mut legacy_totp = 0usize;
+    let mut legacy_codes = 0usize;
+    let mut v1_totp = 0usize;
+    let mut v1_codes = 0usize;
+    let mut saw_corrupt_v1 = false;
 
-    for (_name, data) in load_corpus("mfa_legacy_envelope")? {
+    for (name, data) in load_corpus("mfa_legacy_envelope")? {
         fuzzing::mfa_legacy_envelope(&data);
         if let Ok(text) = std::str::from_utf8(&data) {
-            if enc.decrypt_totp(7, text).is_ok() {
-                decrypted_totp += 1;
+            let is_v1 = text.starts_with(OXSHELF_MFA_V1_PREFIX);
+            let totp_ok = enc.decrypt_totp(7, text).is_ok();
+            let codes_ok = enc.decrypt_backup_codes(7, text).is_ok();
+            if name == "09_v1_prefix_corrupt.txt" {
+                saw_corrupt_v1 = true;
+                assert!(!totp_ok && !codes_ok, "corrupt v1 seed must fail both decryptors");
             }
-            if enc.decrypt_backup_codes(7, text).is_ok() {
-                decrypted_codes += 1;
+            if totp_ok {
+                if is_v1 {
+                    v1_totp += 1;
+                } else {
+                    legacy_totp += 1;
+                }
+            }
+            if codes_ok {
+                if is_v1 {
+                    v1_codes += 1;
+                } else {
+                    legacy_codes += 1;
+                }
             }
         }
     }
+    assert!(saw_corrupt_v1, "missing corrupt v1 negative control");
+    assert!(legacy_totp >= 1, "expected at least one valid legacy TOTP seed");
     assert!(
-        decrypted_totp >= 1,
-        "expected at least one valid legacy TOTP seed"
-    );
-    assert!(
-        decrypted_codes >= 1,
+        legacy_codes >= 1,
         "expected at least one valid legacy backup-codes seed"
     );
+    assert!(v1_totp >= 1, "expected at least one valid v1 TOTP seed");
+    assert!(v1_codes >= 1, "expected at least one valid v1 backup-codes seed");
 
     // Exercise an input just above MAX_MFA_ENVELOPE_BYTES (still within MFA_FUZZ_INPUT_LIMIT)
     // and an oversized input above MFA_FUZZ_INPUT_LIMIT.
@@ -206,9 +227,36 @@ fn replay_ssr_url_validator_corpus() -> TestResult {
 
 #[test]
 fn replay_group_sync_matching_corpus() -> TestResult {
-    for (_name, data) in load_corpus("group_sync_matching")? {
+    let expected: BTreeMap<&str, bool> = BTreeMap::from([
+        ("01_basic.txt", true),
+        ("02_escaped_comma.txt", true),
+        ("03_spaces_not_hyphenated.txt", false),
+        ("04_numeric_strict.txt", true),
+        ("05_unicode_turkish.txt", true),
+        ("06_falsy_zero_fallback.txt", true),
+        ("07_backslashes_and_nulls.txt", true),
+        ("08_empty_and_commas.txt", true),
+    ]);
+    let mut seen = BTreeSet::new();
+    for (name, data) in load_corpus("group_sync_matching")? {
         fuzzing::group_sync_matching(&data);
+        let text = std::str::from_utf8(&data)?;
+        let mut lines = text.split('\n');
+        let ext_id = lines.next().unwrap_or("");
+        let display_name = lines.next().unwrap_or("");
+        let groups: Vec<String> = lines.map(normalize_group_name).collect();
+        let matched = role_matches_group_names(ext_id, Some(display_name), &groups);
+        let want = expected
+            .get(name.as_str())
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("unexpected group_sync seed: {name}")))?;
+        assert_eq!(
+            matched, want,
+            "group_sync seed {name}: expected {want}, got {matched}"
+        );
+        seen.insert(name);
     }
+    assert_eq!(seen.len(), expected.len());
     Ok(())
 }
 
@@ -222,39 +270,140 @@ fn replay_url_mount_confinement_corpus() -> TestResult {
 
 #[test]
 fn replay_svg_sanitizer_corpus() -> TestResult {
-    for (_name, data) in load_corpus("svg_sanitizer")? {
-        fuzzing::svg_sanitizer(&data);
+    let expected: BTreeMap<&str, bool> = BTreeMap::from([
+        ("01_valid_rect_gradient.svg", true),
+        ("02_script_and_onload.svg", true),
+        ("03_foreign_object_and_html.svg", true),
+        ("04_doctype_entity_xxe.svg", false),
+        ("05_deep_nesting.svg", false),
+        ("06_external_use_and_style.svg", true),
+        ("07_text_and_unicode.svg", true),
+        ("08_not_svg_root.xml", false),
+        ("09_passive_text_keywords.svg", true),
+    ]);
+    let mut seen = BTreeSet::new();
+    for (name, data) in load_corpus("svg_sanitizer")? {
+        let accepted = fuzzing::svg_sanitizer_accepts(&data);
+        let want = expected
+            .get(name.as_str())
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("unexpected svg seed: {name}")))?;
+        assert_eq!(
+            accepted, want,
+            "SVG seed {name}: expected accepted={want}, got {accepted}"
+        );
+        seen.insert(name);
     }
+    assert_eq!(seen.len(), expected.len());
     Ok(())
 }
 
 #[test]
 fn replay_wikilinks_corpus() -> TestResult {
-    for (_name, data) in load_corpus("wikilinks")? {
-        if let Ok(input) = std::str::from_utf8(&data) {
-            let links = oxshelf_core::knowledge_graph::parse_wikilinks(input);
-            assert!(links.len() <= 256);
-            for link in links {
-                assert!(!link.page_name().is_empty());
-                assert!(link.raw_target().len() <= 512);
-            }
+    let expected_non_empty: BTreeMap<&str, bool> = BTreeMap::from([
+        ("code-and-escapes", true),
+        ("html-code-inline-close", true),
+        ("html-code-ref-def", true),
+        ("html-raw-text", true),
+        ("multiline-html-code", true),
+        ("multiline-inline-code", false),
+        ("nested-openers", true),
+        ("oversized-unicode", true),
+        ("quoted-fence", false),
+        ("unclosed-code", false),
+        ("unicode-qualification", true),
+    ]);
+    let mut seen = BTreeSet::new();
+    for (name, data) in load_corpus("wikilinks")? {
+        let input = std::str::from_utf8(&data)?;
+        let links = oxshelf_core::knowledge_graph::parse_wikilinks(input);
+        assert!(links.len() <= 256);
+        for link in &links {
+            assert!(!link.page_name().is_empty());
+            assert!(link.raw_target().len() <= 512);
         }
+        let want = expected_non_empty
+            .get(name.as_str())
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("unexpected wikilinks seed: {name}")))?;
+        assert_eq!(
+            !links.is_empty(),
+            want,
+            "wikilinks seed {name}: expected non_empty={want}, got {links:?}"
+        );
+        seen.insert(name);
     }
+    assert_eq!(seen.len(), expected_non_empty.len());
     Ok(())
 }
 
 #[test]
 fn replay_doc_validate_render_corpus() -> TestResult {
-    for (_, data) in load_corpus("doc_validate_render")? {
+    let expected: BTreeMap<&str, bool> = BTreeMap::from([
+        ("bookmarks.json", true),
+        ("callout-details.json", true),
+        ("drawing-mermaid.json", true),
+        ("nested-table.json", true),
+        ("nested-too-deep.json", false),
+        ("task-list.json", true),
+        ("text-too-long.json", false),
+        ("unsafe-link.json", false),
+    ]);
+    let mut seen = BTreeSet::new();
+    for (name, data) in load_corpus("doc_validate_render")? {
         fuzzing::doc_validate_render(&data);
+        let parsed = doc::parse_and_validate(&data);
+        let want = expected
+            .get(name.as_str())
+            .copied()
+            .ok_or_else(|| io::Error::other(format!("unexpected doc_validate_render seed: {name}")))?;
+        assert_eq!(
+            parsed.is_ok(),
+            want,
+            "doc_validate_render seed {name}: expected valid={want}, got {parsed:?}"
+        );
+        if let Ok(valid_doc) = parsed {
+            let html = doc::render_html(&valid_doc)?;
+            assert!(!html.is_empty(), "valid seed {name} must render non-empty HTML");
+        }
+        seen.insert(name);
     }
+    assert_eq!(seen.len(), expected.len());
     Ok(())
 }
 
 #[test]
 fn replay_doc_roundtrip_corpus() -> TestResult {
-    for (_, data) in load_corpus("doc_roundtrip")? {
+    let mut saw_lossy_unsupported = false;
+    let mut rendered_valid = 0usize;
+    for (name, data) in load_corpus("doc_roundtrip")? {
         fuzzing::doc_roundtrip(&data);
+        let input = std::str::from_utf8(&data)?;
+        let converted = if name.ends_with(".md") {
+            doc::from_markdown(input)
+        } else {
+            doc::from_html(input)
+        };
+        if name == "unsupported.html" {
+            saw_lossy_unsupported = true;
+            assert!(
+                !converted.lossless,
+                "unsupported.html must report lossy conversion"
+            );
+        }
+        if matches!(
+            name.as_str(),
+            "lexical.html" | "markdown.md" | "tables.html" | "tinymce.html"
+        ) {
+            let html = doc::render_html(&converted.doc)?;
+            assert!(
+                !html.is_empty(),
+                "valid roundtrip seed {name} must render non-empty HTML"
+            );
+            rendered_valid += 1;
+        }
     }
+    assert!(saw_lossy_unsupported, "missing unsupported.html lossy control");
+    assert_eq!(rendered_valid, 4, "all four positive roundtrip seeds must render");
     Ok(())
 }

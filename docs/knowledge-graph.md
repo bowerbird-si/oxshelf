@@ -14,11 +14,12 @@ BookStack organizes content into **Shelves → Books → Chapters → Pages**. O
 
 ### Child-under-hidden-parent visibility policy
 
-OxShelf enforces a strict, consistent hierarchy visibility rule across **every** surface (direct page reads, navigation tree, breadcrumbs, backlinks, hover previews, graph APIs, search, attachments, restricted images, and exports):
+OxShelf enforces a strict hierarchy visibility rule across all web/UI surfaces, knowledge-graph APIs, navigation trees, breadcrumbs, backlinks, hover previews, web search, attachments, restricted images, and exports:
 
 - Parent book visibility is always required.
 - If an intermediate chapter or ancestor page is restricted from the viewer, the descendant subtree is not disclosed and hidden ancestor titles are never exposed in breadcrumbs, hover previews, or backlinks.
 - Revoking access to an ancestor chapter or parent page immediately hides descendants and their private media/attachments (`Cache-Control: private, no-store`) as well as hover previews (`Cache-Control: private, no-cache` with permission-checked ETags and `Vary: Cookie`) on subsequent requests.
+- **BookStack API compatibility exception:** To stay compatible with BookStack's REST API, `/api/search`, `/api/search/book/{id}`, `/api/search/chapter/{id}`, and MCP `search_wiki` use flat entity visibility (`joint_permissions` on each entity directly, without requiring parent-book or ancestor-chapter visibility). Direct page/media fetches still enforce the surface's full permission rules.
 
 ## First-class `[[wikilinks]]`
 

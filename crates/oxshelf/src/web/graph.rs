@@ -259,15 +259,9 @@ async fn wiki_markup(
         && let Some(mut url) = entity_location_for_actor(app, actor, entity).await?
     {
         if let Some(heading) = link.heading() {
-            let fragment = resolve_heading_fragment(
-                app,
-                actor,
-                entity.key.id,
-                heading,
-                heading_cache,
-                resolve_anchors,
-            )
-            .await?;
+            let fragment =
+                resolve_heading_fragment(app, actor, entity.key.id, heading, heading_cache, resolve_anchors)
+                    .await?;
             if !fragment.is_empty() {
                 url.push('#');
                 url.push_str(&fragment);

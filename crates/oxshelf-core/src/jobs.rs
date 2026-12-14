@@ -10,9 +10,8 @@ use crate::{
     search::{EmbeddingIndex, EmbeddingProvider},
     ssr::{SsrError, SsrUrlValidator},
     webhooks::{
-        DEFAULT_WEBHOOK_MAX_ATTEMPTS, DELIVERY_HEADER, MAX_WEBHOOK_ATTEMPTS_CAP,
-        MAX_WEBHOOK_EVENT_LEN, NewWebhookDelivery, SIGNATURE_HEADER, WebhookRepo,
-        sign_webhook_payload,
+        DEFAULT_WEBHOOK_MAX_ATTEMPTS, DELIVERY_HEADER, MAX_WEBHOOK_ATTEMPTS_CAP, MAX_WEBHOOK_EVENT_LEN,
+        NewWebhookDelivery, SIGNATURE_HEADER, WebhookRepo, sign_webhook_payload,
     },
 };
 use oxshelf_mail::MailTransport;

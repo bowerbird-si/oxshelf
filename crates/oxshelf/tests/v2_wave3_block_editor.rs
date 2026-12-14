@@ -2913,8 +2913,14 @@ async fn chromium_nonce_only_styles() -> Result {
 }
 
 async fn chromium(strict: bool) -> Result {
-    let Some(browser) = std::env::var_os("CHROMIUM") else {
-        return Ok(());
+    let required = std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_STRICT_CSP_TESTS").as_deref() == Ok("1");
+    let browser = match std::env::var_os("CHROMIUM") {
+        Some(path) if !path.is_empty() => path,
+        _ if required => {
+            return Err("CHROMIUM env var is required when Wave 3 browser tests are enabled".into());
+        }
+        _ => return Ok(()),
     };
     let wiki = Wiki::new(strict).await?;
     let normal = wiki

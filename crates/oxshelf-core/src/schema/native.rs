@@ -53,9 +53,7 @@ pub(super) async fn migrate(
         .iter()
         .map(|row| row.text(0).map(str::to_owned))
         .collect::<sqlx::Result<_>>()?;
-    if !allow_cutover_marker
-        && tables.contains(&format!("{}{}", prefix.as_str(), super::CUTOVER_MARKER))
-    {
+    if !allow_cutover_marker && tables.contains(&format!("{}{}", prefix.as_str(), super::CUTOVER_MARKER)) {
         return Err(MigrationError::Incompatible);
     }
     let existing = super::table_names()

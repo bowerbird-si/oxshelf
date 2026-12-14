@@ -62,7 +62,7 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   field-bound upload grants, and zero `'unsafe-eval'` under `'nonce-...' 'strict-dynamic'` CSP.
 - **Knowledge graph:** Added additive tables (`oxshelf_page_extensions`, `oxshelf_page_ancestors`,
   `oxshelf_wikilinks`) supporting nested sub-pages up to depth 16, `[[wikilinks]]`,
-  permission-filtered backlinks, optional workflow status tracking, and YAML frontmatter.
+  permission-filtered backlinks, optional workflow status tracking, and structured JSON frontmatter.
 - **Structured block editor and document contract (`oxshelf_core::doc`):** Added a validated
   ProseMirror JSON document schema with deterministic HTML rendering, lazy-loaded inline MIT Tiptap
   block editing, CodeMirror 6 Markdown editing, strict-mode Mermaid diagrams, draft-isolated

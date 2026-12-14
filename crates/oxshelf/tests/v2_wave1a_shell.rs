@@ -1421,11 +1421,22 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
 
 #[tokio::test]
 async fn wave1a_browser_shell_end_to_end() -> Result {
-    if std::env::var("OXSHELF_WAVE1A_BROWSER").ok().as_deref() != Some("1") {
+    let enabled = std::env::var("OXSHELF_WAVE1A_BROWSER").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_STRICT_CSP_TESTS").as_deref() == Ok("1");
+    if !enabled {
         return Ok(());
     }
     let chromium = std::env::var("CHROMIUM")
-        .unwrap_or_else(|_| "/home/ruttydm/.cache/ms-playwright/chromium-1252/chrome-linux64/chrome".into());
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or("CHROMIUM env var is required when Wave 1A browser tests are enabled")?;
+    if std::env::var("TEST_MYSQL_URL")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err("TEST_MYSQL_URL is required when Wave 1A browser tests are enabled".into());
+    }
     live(|f| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

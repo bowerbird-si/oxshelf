@@ -445,10 +445,7 @@ impl<'a> AttachmentService<'a> {
             self.update_row(&mut tx, &row, actor, &name, Some((&path, &ext, false)))
                 .await
                 .map_err(WriteOutcome::pre)?;
-            let out = self
-                .row(&mut tx, id, false)
-                .await
-                .map_err(WriteOutcome::pre)?;
+            let out = self.row(&mut tx, id, false).await.map_err(WriteOutcome::pre)?;
             tx.commit().await.map_err(WriteOutcome::uncertain)?;
             Ok(out)
         }
@@ -796,10 +793,7 @@ impl<'a> AttachmentService<'a> {
                 .await
                 .map_err(WriteOutcome::pre)?;
             }
-            let updated = self
-                .row(&mut tx, id, false)
-                .await
-                .map_err(WriteOutcome::pre)?;
+            let updated = self.row(&mut tx, id, false).await.map_err(WriteOutcome::pre)?;
             tx.commit().await.map_err(WriteOutcome::uncertain)?;
             Ok(updated)
         }

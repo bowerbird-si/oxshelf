@@ -66,11 +66,7 @@ where
     validate(&value).map(Some)
 }
 
-fn rewrite_node_value<F, T>(
-    node: &mut serde_json::Value,
-    rewrite_url: &mut F,
-    rewrite_text: &mut T,
-) -> bool
+fn rewrite_node_value<F, T>(node: &mut serde_json::Value, rewrite_url: &mut F, rewrite_text: &mut T) -> bool
 where
     F: FnMut(&str) -> Option<String>,
     T: FnMut(&str) -> Option<String>,

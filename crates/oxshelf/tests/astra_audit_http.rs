@@ -15,6 +15,7 @@ use dom_query::Document;
 use oxshelf::{Services, WebApp, cli};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
+    api_tokens::ApiTokenRepo,
     attachments::{AttachmentService, AttachmentUpload},
     auth::UserContext,
     collaboration::{CommentRepo, Tag, TagRepo, WatchLevel, Watches},
@@ -23,7 +24,7 @@ use oxshelf_core::{
     doc::{PageDocDraftInput, PageDocPublishInput},
     entities::ContainerInput,
     media::MediaStorage,
-    permissions::Permission,
+    permissions::{EntityPermissionRule, Permission, PermissionsUpdater},
     references::ReferenceUpdater,
     repository::Repository,
     revisions::PageInput,
@@ -92,8 +93,7 @@ impl Harness {
         let app_config = OxShelfConfig::from_pairs(pairs)?;
         let sessions_dir = storage_root.path().join("storage/framework/sessions");
         let sessions = FileSessions::new(&sessions_dir, Duration::from_secs(3600));
-        let mut services =
-            Services::load(&config, storage_root.path()).map_err(|e| e.to_string())?;
+        let mut services = Services::load(&config, storage_root.path()).map_err(|e| e.to_string())?;
         services.sessions = Box::new(FileSessions::new(&sessions_dir, Duration::from_secs(3600)));
 
         let repo = Repository::new(pool.clone(), prefix.clone())
@@ -102,7 +102,12 @@ impl Harness {
             .with_domain_hook(ReferenceUpdater::from_config(&config));
         let admin = repo.user_context(1).await?;
         let cookie_name = config.session_cookie_name().to_owned();
-        let app = Arc::new(WebApp::new(app_config, repo.clone(), services, storage_root.path())?);
+        let app = Arc::new(WebApp::new(
+            app_config,
+            repo.clone(),
+            services,
+            storage_root.path(),
+        )?);
         let h = Self {
             router: app.manual_queue_router(),
             repo,
@@ -152,11 +157,7 @@ impl Harness {
         for &(k, v) in headers {
             req = req.header(k, v);
         }
-        let resp = self
-            .router
-            .clone()
-            .oneshot(req.body(Body::from(body))?)
-            .await?;
+        let resp = self.router.clone().oneshot(req.body(Body::from(body))?).await?;
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 8 * 1024 * 1024).await?;
         Ok((status, String::from_utf8(bytes.to_vec())?))
@@ -195,10 +196,10 @@ impl Harness {
             )
             .await?;
         let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        if status == StatusCode::OK {
-            if let Some(next_snap) = parsed["components"][0]["snapshot"].as_str() {
-                *snapshot = next_snap.to_owned();
-            }
+        if status == StatusCode::OK
+            && let Some(next_snap) = parsed["components"][0]["snapshot"].as_str()
+        {
+            *snapshot = next_snap.to_owned();
         }
         let html = parsed["components"][0]["effects"]["html"]
             .as_str()
@@ -547,7 +548,10 @@ async fn wikilink_heading_anchors_and_non_heading_id_reservation() -> Result {
     );
 
     let (ref_status, ref_html) = h
-        .get(&format!("/books/{}/page/{}", book.entity.slug, referrer.entity.slug))
+        .get(&format!(
+            "/books/{}/page/{}",
+            book.entity.slug, referrer.entity.slug
+        ))
         .await?;
     assert_eq!(ref_status, StatusCode::OK);
     let ref_doc = Document::from(ref_html.as_str());
@@ -608,7 +612,13 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
     let mut comment_ids = Vec::new();
     for i in 1..=14usize {
         let c = comments_repo
-            .create(&h.admin, page.entity.key.id, &format!("<p>Comment {i}</p>"), None, "")
+            .create(
+                &h.admin,
+                page.entity.key.id,
+                &format!("<p>Comment {i}</p>"),
+                None,
+                "",
+            )
             .await?;
         comment_ids.push(c.id);
     }
@@ -763,9 +773,16 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
             json!({"attachment_name": "Draft Link Title", "attachment_url": "https://example.test/spec"}),
         )
         .await?;
-    assert_eq!(st, StatusCode::OK, "ox-media-manager page_attachments failed: {media_res}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "ox-media-manager page_attachments failed: {media_res}"
+    );
     let media_snap_p2: Value = serde_json::from_str(&media_snap)?;
-    assert_eq!(media_snap_p2["data"]["attachment_name"], json!("Draft Link Title"));
+    assert_eq!(
+        media_snap_p2["data"]["attachment_name"],
+        json!("Draft Link Title")
+    );
     assert_eq!(media_snap_p2["data"]["attachment_offset"], json!(25));
     assert!(
         media_p2_html.contains("file-01.txt") && media_p2_html.contains("file-26.txt"),
@@ -780,7 +797,11 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
             json!({}),
         )
         .await?;
-    assert_eq!(st, StatusCode::OK, "ox-media-manager delete_attachment failed: {del_res}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "ox-media-manager delete_attachment failed: {del_res}"
+    );
     let media_snap_after_del: Value = serde_json::from_str(&media_snap)?;
     assert_eq!(
         media_snap_after_del["data"]["attachment_offset"],
@@ -947,9 +968,13 @@ async fn openapi_contract_and_digest_cli_regressions() -> Result {
     );
 
     // A3-13: Scoped search 422, imports 422/500 StatusErrorEnvelope, exports 403 & zip 206/416.
-    assert!(spec["paths"]["/api/search"]["get"]["responses"].get("422").is_some());
-    let imports_422 = &spec["paths"]["/api/imports"]["post"]["responses"]["422"]["content"]
-        ["application/json"]["schema"]["oneOf"];
+    assert!(
+        spec["paths"]["/api/search"]["get"]["responses"]
+            .get("422")
+            .is_some()
+    );
+    let imports_422 = &spec["paths"]["/api/imports"]["post"]["responses"]["422"]["content"]["application/json"]
+        ["schema"]["oneOf"];
     assert!(
         imports_422.as_array().is_some_and(|arr| arr
             .iter()
@@ -964,8 +989,7 @@ async fn openapi_contract_and_digest_cli_regressions() -> Result {
     );
     let book_zip_resps = &spec["paths"]["/api/books/{id}/export/zip"]["get"]["responses"];
     assert!(book_zip_resps.get("206").is_some() && book_zip_resps.get("416").is_some());
-    let export_403 =
-        &book_zip_resps["403"]["content"]["application/json"]["schema"]["oneOf"];
+    let export_403 = &book_zip_resps["403"]["content"]["application/json"]["schema"]["oneOf"];
     assert!(
         export_403.as_array().is_some_and(|arr| arr
             .iter()
@@ -1065,12 +1089,236 @@ async fn openapi_contract_and_digest_cli_regressions() -> Result {
     )
     .await?;
     assert_eq!(
-        code, 1,
+        code,
+        1,
         "notifications:send-digests must exit 1 when delivery_failures > 0 (stdout={})",
         String::from_utf8_lossy(&stdout)
     );
     let cli_json: Value = serde_json::from_slice(&stdout)?;
     assert_eq!(cli_json["delivery_failures"], json!(1));
     assert_eq!(cli_json["emails_sent"], json!(0));
+    Ok(())
+}
+
+/// A4-1, A4-4, and A4-17:
+/// - Documented `migrate-db` CLI invocations (omitting empty prefix flags) succeed for copy+verify,
+///   verify-only, and abort-cleanup.
+/// - Documented BookStack REST search flat-entity visibility vs strict web hierarchy visibility.
+/// - `/licenses` renders full embedded OFL-1.1 text and root `NOTICE` matches `crates/oxshelf/NOTICE`.
+#[tokio::test]
+async fn documented_migrate_db_invocations_licenses_ofl_and_api_search_compatibility() -> Result {
+    // A4-1: Exercise exact documented `migrate-db` invocations without empty prefix arguments.
+    let tmp = tempfile::tempdir()?;
+    let src_url = format!("sqlite://{}/src.sqlite?mode=rwc", tmp.path().display());
+    let dst_url = format!("sqlite://{}/dst.sqlite?mode=rwc", tmp.path().display());
+    let src_pool = DbPool::connect(DbKind::Sqlite, &src_url, 4).await?;
+    schema::migrate_db(&src_pool, &TablePrefix::default()).await?;
+    drop(src_pool);
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let copy_code = cli::run_migrate_db(
+        &[
+            format!("--from={src_url}"),
+            format!("--to={dst_url}"),
+            "--app-url=https://wiki.example.test/kb".into(),
+            "--confirm-offline-source".into(),
+            "--verify".into(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .await?;
+    assert_eq!(
+        copy_code,
+        0,
+        "documented copy+verify invocation must exit 0: stderr={}",
+        String::from_utf8_lossy(&err)
+    );
+    let copy_report: Value = serde_json::from_slice(&out)?;
+    assert_eq!(copy_report["matched"], json!(true));
+
+    out.clear();
+    err.clear();
+    let verify_code = cli::run_migrate_db(
+        &[
+            format!("--from={src_url}"),
+            format!("--to={dst_url}"),
+            "--app-url=https://wiki.example.test/kb".into(),
+            "--verify-only".into(),
+        ],
+        &mut out,
+        &mut err,
+    )
+    .await?;
+    assert_eq!(
+        verify_code,
+        0,
+        "documented verify-only invocation must exit 0: stderr={}",
+        String::from_utf8_lossy(&err)
+    );
+
+    // Interrupt target by inserting the cutover marker, then verify documented `--abort-cleanup`.
+    let dst_pool = DbPool::connect(DbKind::Sqlite, &dst_url, 4).await?;
+    dst_pool
+        .acquire()
+        .await?
+        .execute(Sql::new(AssertSqlSafe(
+            "CREATE TABLE oxshelf_cutover_in_progress_v1 (cutover_ownership_v1 INTEGER NOT NULL)".to_owned(),
+        )))
+        .await?;
+    drop(dst_pool);
+
+    out.clear();
+    err.clear();
+    let abort_code = cli::run_migrate_db(
+        &[format!("--to={dst_url}"), "--abort-cleanup".into()],
+        &mut out,
+        &mut err,
+    )
+    .await?;
+    assert_eq!(
+        abort_code,
+        0,
+        "documented abort-cleanup invocation must exit 0: stderr={}",
+        String::from_utf8_lossy(&err)
+    );
+    Ok(())
+}
+
+/// A4-4 and A4-17:
+/// - `/licenses` renders full embedded OFL-1.1 text and root `NOTICE` matches `crates/oxshelf/NOTICE`.
+/// - Documented BookStack REST search flat-entity visibility vs strict web hierarchy visibility.
+#[tokio::test]
+async fn licenses_ofl_and_api_search_flat_vs_web_hierarchy_compatibility() -> Result {
+    // A4-17: `/licenses` embeds full SIL Open Font License 1.1 text and notices stay synchronized.
+    let h = Harness::new(&[]).await?;
+    let (lic_status, lic_html) = h.get("/licenses").await?;
+    assert_eq!(lic_status, StatusCode::OK);
+    assert!(
+        lic_html.contains("SIL OPEN FONT LICENSE Version 1.1"),
+        "/licenses must render full OFL-1.1 text"
+    );
+    let root_notice = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../NOTICE"))?;
+    let crate_notice = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/NOTICE"))?;
+    assert_eq!(
+        root_notice, crate_notice,
+        "root NOTICE and crates/oxshelf/NOTICE must match byte for byte"
+    );
+
+    // A4-4: Compatibility fixture proving BookStack REST `/api/search` uses flat entity visibility
+    // while web `/search` enforces strict parent-book visibility on a page under a hidden book.
+    let hidden_book = h
+        .repo
+        .create_book(
+            &h.admin,
+            &ContainerInput {
+                name: "Restricted Parent Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let child_page = h
+        .repo
+        .create_page(
+            &h.admin,
+            hidden_book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("FlatVisibilitySentinelPage"),
+                html: Some("<p>unique_flat_visibility_marker_42</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let api_role = h
+        .repo
+        .create_role(
+            &h.admin,
+            &RoleInput {
+                name: "Flat Search Compatibility Role",
+                description: "No book view; explicit page grant only",
+                external_auth_id: "",
+                mfa_enforced: false,
+                permissions: &[Permission::AccessApi],
+            },
+        )
+        .await?;
+    let api_user = h
+        .repo
+        .create_user(
+            &h.admin,
+            &UserInput {
+                name: "Flat Search Reader",
+                email: "flat-search@example.test",
+                password: Some("fixture-only-pass-12345"),
+                role_ids: &[api_role.id],
+            },
+        )
+        .await?;
+    // Deny book view, grant explicit page view to `api_role`.
+    let updater = PermissionsUpdater::new(&h.repo);
+    updater
+        .update_entity_permissions(
+            &h.admin,
+            hidden_book.entity.key,
+            &[EntityPermissionRule {
+                role_id: api_role.id,
+                view: false,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+    updater
+        .update_entity_permissions(
+            &h.admin,
+            child_page.entity.key,
+            &[EntityPermissionRule {
+                role_id: api_role.id,
+                view: true,
+                create: false,
+                update: false,
+                delete: false,
+            }],
+            None,
+        )
+        .await?;
+
+    let api_ctx = h.repo.user_context(api_user.id).await?;
+    let created_token = ApiTokenRepo::new(&h.repo)
+        .create(&api_ctx, api_user.id, "Flat Search Token", None)
+        .await?;
+    let auth_header = format!("Token {}:{}", created_token.token.token_id, created_token.secret);
+
+    // REST /api/search returns the explicitly granted page (BookStack flat API compatibility).
+    let (api_status, api_body) = h
+        .send(
+            Method::GET,
+            "/api/search?query=unique_flat_visibility_marker_42",
+            &[("authorization", &auth_header)],
+            String::new(),
+        )
+        .await?;
+    assert_eq!(api_status, StatusCode::OK);
+    let api_json: Value = serde_json::from_str(&api_body)?;
+    assert!(
+        api_json["data"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["id"] == json!(child_page.entity.key.id))),
+        "REST /api/search must return explicitly granted page under BookStack flat compatibility: {api_json}"
+    );
+
+    // Web /search enforces strict parent-book hierarchy visibility and hides the page.
+    h.sign_in(api_user.id).await?;
+    let (web_status, web_html) = h.get("/search?term=unique_flat_visibility_marker_42").await?;
+    assert_eq!(web_status, StatusCode::OK);
+    assert!(
+        !web_html.contains("FlatVisibilitySentinelPage"),
+        "web /search must hide pages whose parent book is restricted"
+    );
     Ok(())
 }

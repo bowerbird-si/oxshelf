@@ -89,26 +89,84 @@ fn target(s: &str) -> Option<WikiLink> {
     target_with_decode(s, false)
 }
 
-fn target_with_decode(s: &str, decode_html: bool) -> Option<WikiLink> {
-    let decoded = if decode_html {
-        decode_html_text(s)
+fn is_numeric_char_ref_hash(s: &str, hash_idx: usize) -> bool {
+    if hash_idx == 0 || s.as_bytes().get(hash_idx - 1) != Some(&b'&') {
+        return false;
+    }
+    let rest = &s[hash_idx + 1..];
+    let (digits, hex) = if let Some(after_x) = rest.strip_prefix(['x', 'X']) {
+        (after_x, true)
     } else {
-        std::borrow::Cow::Borrowed(s)
+        (rest, false)
     };
-    let s = decoded.as_ref();
-    let (raw, alias) = match s.split_once('|') {
-        Some((raw, alias)) => (raw, Some(part(alias)?.to_owned())),
+    let Some(semi) = digits.find(';') else {
+        return false;
+    };
+    let body = &digits[..semi];
+    !body.is_empty()
+        && body.len() <= 8
+        && if hex {
+            body.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            body.bytes().all(|b| b.is_ascii_digit())
+        }
+}
+
+fn split_once_heading(s: &str, decode_html: bool) -> (&str, Option<&str>) {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && !(decode_html && is_numeric_char_ref_hash(s, idx)) {
+            return (&s[..idx], Some(&s[idx + 1..]));
+        }
+    }
+    (s, None)
+}
+
+fn maybe_decode(input: &str, decode_html: bool) -> std::borrow::Cow<'_, str> {
+    if decode_html {
+        decode_html_text(input)
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
+}
+
+fn target_with_decode(s: &str, decode_html: bool) -> Option<WikiLink> {
+    let (raw_part, alias_part) = match s.split_once('|') {
+        Some((raw, alias)) => (raw, Some(alias)),
         None => (s, None),
     };
-    let raw = part(raw)?.to_owned();
-    let (path, heading) = match raw.split_once('#') {
-        Some((path, heading)) => (path, Some(part(heading)?.to_owned())),
-        None => (raw.as_str(), None),
+    let (path_part, heading_part) = split_once_heading(raw_part, decode_html);
+    let (book_part, page_part) = match path_part.split_once('/') {
+        Some((book, page)) => (Some(book), page),
+        None => (None, path_part),
     };
-    let (book, page) = match path.split_once('/') {
-        Some((book, page)) => (Some(part(book)?.to_owned()), part(page)?.to_owned()),
-        None => (None, part(path)?.to_owned()),
+
+    let raw_dec = maybe_decode(raw_part, decode_html);
+    let raw = part(&raw_dec)?.to_owned();
+    let alias = match alias_part {
+        Some(a) => Some(part(&maybe_decode(a, decode_html))?.to_owned()),
+        None => None,
     };
+    let heading = match heading_part {
+        Some(h) => Some(part(&maybe_decode(h, decode_html))?.to_owned()),
+        None => None,
+    };
+    let book = match book_part {
+        Some(b) => Some(part(&maybe_decode(b, decode_html))?.to_owned()),
+        None => None,
+    };
+    let page = part(&maybe_decode(page_part, decode_html))?.to_owned();
+
+    // Prevent HTML character references (&sol;, &num;, &vert;) from silently turning
+    // ordinary text into structural wikilink delimiters.
+    if decode_html
+        && (raw.contains('|')
+            || book.as_deref().is_some_and(|b| b.contains(['/', '#', '|']))
+            || page.contains(['/', '#', '|']))
+    {
+        return None;
+    }
+
     if raw.len() + alias.as_ref().map_or(0, |a| a.len() + 1) > MAX_TARGET {
         return None;
     }

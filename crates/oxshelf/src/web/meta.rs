@@ -396,6 +396,7 @@ async fn licenses(app: &WebApp, headers: &HeaderMap, nonce: &str) -> Response {
     for (title, path) in [
         ("OxShelf MIT License", "LICENSE"),
         ("BookStack MIT License", "NOTICE"),
+        ("SIL Open Font License 1.1 (Geist Fonts)", "LICENSES/OFL-1.1.txt"),
         (
             "OxShelf Editor JavaScript",
             "resources/licenses/editor-dist-js.txt",
@@ -410,12 +411,15 @@ async fn licenses(app: &WebApp, headers: &HeaderMap, nonce: &str) -> Response {
             .and_then(|file| file.take(limit + 1).read_to_string(&mut contents));
         match result {
             Ok(size) if size as u64 <= limit => {}
-            // The crate's notices are compiled separately from the three asset trees.
+            // The crate's notices and standalone licenses are compiled separately from asset trees.
             Err(error) if error.kind() == io::ErrorKind::NotFound && path == "LICENSE" => {
                 contents = include_str!("../../LICENSE").to_owned();
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && path == "NOTICE" => {
                 contents = include_str!("../../NOTICE").to_owned();
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && path == "LICENSES/OFL-1.1.txt" => {
+                contents = include_str!("../../LICENSES/OFL-1.1.txt").to_owned();
             }
             _ => return StatusCode::NOT_FOUND.into_response(),
         }

@@ -12,21 +12,21 @@ OxShelf ships a strict-CSP v2 reading and authoring shell powered by `oxblade-ba
 | --- | --- | --- |
 | Reading a page | `E` | Enter inline edit mode in place |
 | Reading a page | `Cmd+K` / `Ctrl+K` | Open quick-jump command palette |
-| Reading a page | `[` / `]` | Toggle left navigation rail / right TOC and backlinks drawer |
+| Reading a page | `[` | Toggle left navigation rail |
 | Editing a page | `/` | Open block slash command menu |
 | Editing a page | `[[` | Open permission-filtered wikilink picker |
 | Editing a page | `@` | Open user mention picker |
 | Editing a page | `Cmd+Enter` / `Ctrl+Enter` | Publish changes |
 | Editing a page | `Esc` | Cancel editing (prompts if unsaved edits exist) |
 
-Inside the block editor, a left block handle lets you drag, reorder, or change block types, and selecting text opens a floating formatting toolbar without cluttering the page with a persistent chrome bar.
+Inside the block editor, a left block handle opens a block action menu (turn blocks into headings, lists, callouts, quotes, or code blocks, insert below, duplicate, or delete), and selecting text opens a floating formatting toolbar without cluttering the page with a persistent chrome bar.
 
 ## Switching between Blocks and Markdown
 
 Pages authored in Markdown can switch freely between the Tiptap **Blocks** editor and **CodeMirror 6 Markdown** source mode:
 
 - **Blocks mode** edits the canonical ProseMirror JSON document (`oxshelf_core::doc`, `doc_schema_version = 1`) and renders clean HTML on save.
-- **Markdown mode** edits verbatim Markdown source with syntax highlighting and live preview, keeping Markdown the authoritative source on publish.
+- **Markdown mode** edits verbatim Markdown source with syntax highlighting (switch to **Blocks** mode to inspect rendered blocks), keeping Markdown the authoritative source on publish.
 - **Conversion-loss guard:** If switching modes or publishing from Markdown would drop a block feature that Markdown cannot represent losslessly (such as an embedded drawing scene), OxShelf pauses and asks for explicit confirmation before committing the conversion.
 
 ## Legacy BookStack editor compatibility
@@ -57,11 +57,11 @@ To prevent denial-of-service payloads, `oxshelf_core::doc::parse_and_validate` e
 | Total nodes per document | 10,000 nodes |
 | Maximum nesting depth | 32 levels |
 | Single text node length | 128 KiB |
-| Table dimensions | 500 rows, 64 columns, 5,000 total cells |
+| Table dimensions | 500 rows, 64 columns, 4,000 total cells |
 | Embedded drawing scene payload | 512 KiB |
 | Mermaid diagram source | 64 KiB |
 
-After validation, `doc::render_html` produces deterministic Basecoat-styled HTML and passes it through `laravel-rust-purifier` (unless `APP_CONTENT_FILTERING` is explicitly disabled) before storing the derived `entity_page_data.html` projection.
+After validation, `doc::render_html` produces deterministic Basecoat-styled HTML and passes it unconditionally through `laravel-rust-purifier` before storing the derived `entity_page_data.html` projection (`APP_CONTENT_FILTERING=false` applies only to legacy raw HTML routes, not canonical block documents).
 
 ## Viewer-aware page includes (`{{@id#section}}`)
 

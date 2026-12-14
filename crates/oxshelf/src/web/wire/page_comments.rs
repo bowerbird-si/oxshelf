@@ -106,8 +106,7 @@ impl PageComments {
     fn drop_drafts_for(&mut self, id: u32) {
         let edit_key = format!("edit:{id}");
         let reply_key = format!("reply:{id}");
-        self.drafts
-            .retain(|d| d.key != edit_key && d.key != reply_key);
+        self.drafts.retain(|d| d.key != edit_key && d.key != reply_key);
     }
 
     fn reset(&mut self) {

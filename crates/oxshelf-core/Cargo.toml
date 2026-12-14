@@ -12,6 +12,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+exclude = [
+    "tests/fuzz_corpora.rs",
+    "tests/permission_scenarios.rs",
+]
 
 [dependencies]
 dotenvy.workspace = true

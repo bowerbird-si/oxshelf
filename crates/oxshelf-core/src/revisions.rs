@@ -544,14 +544,9 @@ impl Repository {
                 .fetch_optional(&mut *db)
                 .await?
             {
-                let canonical = block_doc::load_canonical_doc_on_prefix(
-                    db,
-                    &self.prefix,
-                    template_id,
-                    &html,
-                    &markdown,
-                )
-                .await?;
+                let canonical =
+                    block_doc::load_canonical_doc_on_prefix(db, &self.prefix, template_id, &html, &markdown)
+                        .await?;
                 return Ok((html, markdown, canonical));
             }
         }
@@ -956,7 +951,10 @@ impl Repository {
                             actual: current,
                         });
                     }
-                } else if existing.as_ref().is_some_and(block_doc::PrivateDoc::is_v2_managed) {
+                } else if existing
+                    .as_ref()
+                    .is_some_and(block_doc::PrivateDoc::is_v2_managed)
+                {
                     return Err(DomainError::DraftGenerationConflict {
                         expected: 0,
                         actual: current,
@@ -1302,7 +1300,10 @@ impl Repository {
                             actual: current,
                         });
                     }
-                } else if existing.as_ref().is_some_and(block_doc::PrivateDoc::is_v2_managed) {
+                } else if existing
+                    .as_ref()
+                    .is_some_and(block_doc::PrivateDoc::is_v2_managed)
+                {
                     return Err(DomainError::DraftGenerationConflict {
                         expected: 0,
                         actual: current,

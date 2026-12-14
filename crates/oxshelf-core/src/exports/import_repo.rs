@@ -376,10 +376,7 @@ impl<'a> ImportRepo<'a> {
             CommitUncertain(DomainError),
         }
         let result = async {
-            let entity = runner
-                .run(&mut tx, parent)
-                .await
-                .map_err(RunOutcome::PreCommit)?;
+            let entity = runner.run(&mut tx, parent).await.map_err(RunOutcome::PreCommit)?;
             crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
                 .bind(id)
                 .execute(&mut *tx)

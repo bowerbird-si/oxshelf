@@ -1130,7 +1130,9 @@ async fn config_secret_scrubbing_and_strict_egress_boundaries() -> TestResult {
     let sink_hits = Arc::new(AtomicUsize::new(0));
     let sink_hits_bg = Arc::clone(&sink_hits);
     let sink_task = tokio::spawn(async move {
-        if sink_listener.accept().await.is_ok() {
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), sink_listener.accept()).await
+        {
             sink_hits_bg.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -1156,7 +1158,8 @@ async fn config_secret_scrubbing_and_strict_egress_boundaries() -> TestResult {
         .err()
         .ok_or("redirects must be rejected")?;
     assert!(matches!(err, EmbeddingError::Transport(SsrError::Redirect)));
-    sink_task.abort();
+    // Wait for the bounded observation window to complete before asserting zero hits (no race).
+    sink_task.await?;
     assert_eq!(
         sink_hits.load(Ordering::SeqCst),
         0,

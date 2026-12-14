@@ -885,18 +885,21 @@ async fn mysql_status_library_and_sub_page_edits() -> Result {
 
 #[tokio::test]
 async fn chromium_strict_csp_knowledge_graph() -> Result {
-    if std::env::var("OXSHELF_WAVE2_BROWSER").as_deref() != Ok("1") {
+    let enabled = std::env::var("OXSHELF_WAVE2_BROWSER").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_STRICT_CSP_TESTS").as_deref() == Ok("1");
+    if !enabled {
         return Ok(());
     }
     let browser = std::env::var_os("CHROMIUM")
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| {
-                Path::new(&home)
-                    .join(".cache/ms-playwright/chromium-1252/chrome-linux64/chrome")
-                    .into_os_string()
-            })
-        })
-        .ok_or("set CHROMIUM to the browser binary")?;
+        .filter(|path| !path.is_empty())
+        .ok_or("CHROMIUM env var is required when Wave 2 browser tests are enabled")?;
+    if std::env::var("TEST_MYSQL_URL")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err("TEST_MYSQL_URL is required when Wave 2 browser tests are enabled".into());
+    }
     live(move |f| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/wiki", listener.local_addr()?);

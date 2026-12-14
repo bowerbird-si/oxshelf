@@ -708,7 +708,7 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         }
     });
 
-    let (h, pool, _prefix) = AppHarness::sqlite("https://wiki.example.test/kb", "http://127.0.0.1:*").await?;
+    let (h, pool, prefix) = AppHarness::sqlite("https://wiki.example.test/kb", "http://127.0.0.1:*").await?;
     let endpoint = format!("http://127.0.0.1:{port}/hook");
     let webhook_id = WebhookRepo::new(&h.repo)
         .save(
@@ -770,7 +770,7 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
     // process (distinct in-process session locks), and race two concurrent GET requests!
     let peer_config = AppHarness::make_config(&h.app_url, &h.allowed_ssr_hosts)?;
     let peer_services = Services::load(&peer_config, h._tmp.path()).map_err(|e| e.to_string())?;
-    let peer_repo = Repository::new(pool.clone(), _prefix.clone())
+    let peer_repo = Repository::new(pool.clone(), prefix.clone())
         .with_auth_options(&peer_config)
         .with_domain_hook(SearchIndex);
     let peer_app = Arc::new(WebApp::new(peer_config, peer_repo, peer_services, h._tmp.path())?);
@@ -914,10 +914,32 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         300
     ));
 
+    // Seed a failed delivery alongside the succeeded one so filter assertions prove both
+    // inclusion of the selected status and exclusion of the opposite status.
+    let failed_delivery_id = "01JFAILINGWEBHOOKDELIVERY000";
+    let deliveries_table = prefix.quoted_table(DbKind::Sqlite, "oxshelf_webhook_deliveries");
+    pool.acquire()
+        .await?
+        .execute(
+            Sql::new(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {deliveries_table} (webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary) VALUES (?,?,?,?,?,?,?,?)"
+            )))
+            .bind(i64::from(webhook_id))
+            .bind(failed_delivery_id)
+            .bind("page_update")
+            .bind(1i64)
+            .bind("failed")
+            .bind(502i64)
+            .bind(42i64)
+            .bind("upstream bad gateway"),
+        )
+        .await?;
+
     // Mount OxWire webhook-deliveries inspector on /kb/settings/webhooks/{id} and exercise filter + clear.
     let (ins_status, ins_html) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
     assert_eq!(ins_status, StatusCode::OK);
     assert!(ins_html.contains(delivery_id));
+    assert!(ins_html.contains(failed_delivery_id));
     assert!(ins_html.contains("page_create"));
     let snapshot = extract_wire_snapshot(&ins_html, "webhook-deliveries")?;
 
@@ -936,12 +958,39 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
     let filtered_html = filter_val
         .pointer("/components/0/effects/html")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .ok_or("missing rendered HTML from set_status('failed')")?;
+    assert!(!filtered_html.is_empty());
+    assert!(
+        filtered_html.contains(failed_delivery_id),
+        "filtering to failed must display the failed delivery"
+    );
     assert!(
         !filtered_html.contains(delivery_id),
         "filtering to failed must hide succeeded delivery"
     );
-    let next_snap = filter_val
+    let failed_snap = filter_val
+        .pointer("/components/0/snapshot")
+        .and_then(Value::as_str)
+        .ok_or("missing updated snapshot after failed filter")?
+        .to_owned();
+
+    let (ok_filter_status, ok_filter_val) = h
+        .wire_update(json!([{
+            "snapshot": failed_snap,
+            "updates": {},
+            "calls": [{"method": "set_status", "params": ["succeeded"]}]
+        }]))
+        .await?;
+    assert_eq!(ok_filter_status, StatusCode::OK);
+    let ok_filtered_html = ok_filter_val
+        .pointer("/components/0/effects/html")
+        .and_then(Value::as_str)
+        .ok_or("missing rendered HTML from set_status('succeeded')")?;
+    assert!(
+        ok_filtered_html.contains(delivery_id) && !ok_filtered_html.contains(failed_delivery_id),
+        "filtering to succeeded must show succeeded delivery and hide failed delivery"
+    );
+    let next_snap = ok_filter_val
         .pointer("/components/0/snapshot")
         .and_then(Value::as_str)
         .ok_or("missing updated snapshot")?
@@ -958,18 +1007,35 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
     let cleared_html = clear_val
         .pointer("/components/0/effects/html")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert!(cleared_html.contains("Cleared 1 delivery record(s)."));
+        .ok_or("missing rendered HTML from clear_history")?;
+    assert!(cleared_html.contains("Cleared 2 delivery record(s)."));
+    let persisted_after_clear: i64 = oxshelf_core::db::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {deliveries_table} WHERE webhook_id=?"
+    )))
+    .bind(webhook_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        persisted_after_clear, 0,
+        "clear_history must remove all persisted delivery rows for this webhook"
+    );
 
-    // Non-admin lacking SettingsManage gets 403 on secret management POST and OxWire update.
+    // Non-admin lacking SettingsManage gets 403 on detail page, secret POST, AND OxWire update.
+    // Mint a legitimately signed viewer snapshot while viewer briefly holds SettingsManage, then
+    // revoke SettingsManage so the OxWire request passes session/MAC verification and hits the
+    // component's authorization guard directly.
     let viewer_role = h
         .repo
         .create_role(
             &h.admin,
             &RoleInput {
                 name: "Viewer Only",
-                description: "No settings manage",
-                permissions: &[Permission::ReceiveNotifications, Permission::PageViewAll],
+                description: "Temporarily holds settings manage before revocation",
+                permissions: &[
+                    Permission::ReceiveNotifications,
+                    Permission::PageViewAll,
+                    Permission::SettingsManage,
+                ],
                 ..Default::default()
             },
         )
@@ -987,6 +1053,26 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         )
         .await?;
     h.sign_in(viewer.id).await?;
+    let (viewer_page_before, viewer_html_before) =
+        h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
+    assert_eq!(viewer_page_before, StatusCode::OK);
+    let viewer_snap = extract_wire_snapshot(&viewer_html_before, "webhook-deliveries")?;
+
+    h.repo
+        .update_role(
+            &h.admin,
+            viewer_role.id,
+            &RoleInput {
+                name: "Viewer Only",
+                description: "No settings manage",
+                permissions: &[Permission::ReceiveNotifications, Permission::PageViewAll],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let (forbid_page, _) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
+    assert_eq!(forbid_page, StatusCode::FORBIDDEN);
     let (forbid_secret, _) = h
         .post_form(
             &format!("/kb/settings/webhooks/{webhook_id}/secret"),
@@ -994,6 +1080,18 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         )
         .await?;
     assert_eq!(forbid_secret, StatusCode::FORBIDDEN);
+    let (forbid_wire, _) = h
+        .wire_update(json!([{
+            "snapshot": viewer_snap,
+            "updates": {},
+            "calls": [{"method": "clear_history", "params": []}]
+        }]))
+        .await?;
+    assert_eq!(
+        forbid_wire,
+        StatusCode::FORBIDDEN,
+        "non-admin must receive 403 on webhook-deliveries OxWire update"
+    );
 
     // 2. /kb/my-account/notifications digest cadence form (legacy PUT compatible + new cadence).
     let (legacy_put, _) = h
@@ -1155,8 +1253,14 @@ async fn scalar_reference_strict_csp_subpath_chromium() -> Result {
         assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {asset}");
     }
 
-    let Some(browser) = find_chromium() else {
-        return Ok(());
+    let required = std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() == Ok("1")
+        || std::env::var("OXSHELF_STRICT_CSP_TESTS").as_deref() == Ok("1");
+    let browser = match find_chromium() {
+        Some(path) => path,
+        None if required => {
+            return Err("CHROMIUM env var is required when Wave 5 browser tests are enabled".into());
+        }
+        None => return Ok(()),
     };
 
     let router = h.router.clone();

@@ -28,7 +28,7 @@ use oxshelf_core::{
     api_tokens::ApiTokenRepo,
     config::OxShelfConfig,
     db::{
-        DbKind, DbPool, Sql,
+        DbBackend, DbKind, DbPool, Sql,
         cutover::{Mode, cutover},
     },
     entities::ContainerInput,
@@ -44,9 +44,10 @@ use oxshelf_core::{
     webhooks::{WebhookInput, WebhookRepo},
 };
 use serde_json::{Value, json};
-use sqlx::AssertSqlSafe;
+use sha2::{Digest as _, Sha256};
+use sqlx::{AssertSqlSafe, Row as _, ValueRef as _};
 use tower::ServiceExt;
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 use zip::ZipArchive;
 
 use crate::common::{Fixture, Result, live_bookstack};
@@ -68,6 +69,84 @@ fn prefix_of(f: &Fixture) -> String {
         .trim_matches('`')
         .trim_end_matches("users")
         .to_owned()
+}
+
+/// Computes a deterministic SHA-256 fingerprint over both the schema (`information_schema.COLUMNS`)
+/// and every row of every table in `src_prefix` so rollback assertions prove the entire source
+/// database remained bit-for-bit untouched.
+async fn mysql_namespace_fingerprint(pool: &sqlx::MySqlPool, src_prefix: &str) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let cols: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND LEFT(TABLE_NAME, CHAR_LENGTH(?)) = ?
+         ORDER BY TABLE_NAME ASC, ORDINAL_POSITION ASC",
+    )
+    .bind(src_prefix)
+    .bind(src_prefix)
+    .fetch_all(pool)
+    .await?;
+
+    let mut tables: Vec<(String, Vec<String>)> = Vec::new();
+    for (table, col, col_type, nullable, default) in &cols {
+        hasher.update(b"COL\0");
+        hasher.update(table.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(col.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(col_type.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(nullable.as_bytes());
+        hasher.update(b"\0");
+        if let Some(d) = default {
+            hasher.update(d.as_bytes());
+        }
+        hasher.update(b"\n");
+        if tables.last().is_some_and(|(t, _)| t == table) {
+            if let Some((_, list)) = tables.last_mut() {
+                list.push(col.clone());
+            }
+        } else {
+            tables.push((table.clone(), vec![col.clone()]));
+        }
+    }
+
+    for (table, col_names) in &tables {
+        hasher.update(b"TBL\0");
+        hasher.update(table.as_bytes());
+        hasher.update(b"\n");
+        let select_cols = col_names
+            .iter()
+            .map(|c| format!("HEX(CAST(`{c}` AS BINARY))"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {select_cols} FROM `{table}`");
+        let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(pool).await?;
+        let mut encoded_rows: Vec<String> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut line = String::new();
+            for idx in 0..row.columns().len() {
+                if idx > 0 {
+                    line.push('|');
+                }
+                let raw = row.try_get_raw(idx)?;
+                if raw.is_null() {
+                    line.push_str("NULL");
+                } else {
+                    let val: Option<String> = row.try_get(idx)?;
+                    line.push_str(val.as_deref().unwrap_or("NULL"));
+                }
+            }
+            encoded_rows.push(line);
+        }
+        encoded_rows.sort();
+        for line in encoded_rows {
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 struct CookieClient<'a> {
@@ -522,6 +601,7 @@ async fn v2_bookstack_mysql_cutover_to_sqlite_rehearsal() -> Result {
         let src_prefix = prefix_of(&f);
         let src_url = std::env::var("TEST_MYSQL_URL")?;
         let seeded = seed_bookstack_rehearsal_source(&f).await?;
+        let src_fp_before = mysql_namespace_fingerprint(&f.pool, &src_prefix).await?;
 
         // Cut over directly from raw BookStack MySQL -> SQLite via `oxshelf migrate-db` CLI.
         let sqlite_dir = tempfile::tempdir()?;
@@ -553,15 +633,11 @@ async fn v2_bookstack_mysql_cutover_to_sqlite_rehearsal() -> Result {
         let report: Value = serde_json::from_slice(&out)?;
         assert_eq!(report["matched"], true, "SQLite cutover report: {report}");
 
-        // Verify rollback safety: source MySQL BookStack database was NOT mutated (no oxshelf_migrations).
-        let src_tables: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{src_prefix}oxshelf_migrations'"
-        )))
-        .fetch_all(&f.pool)
-        .await?;
-        assert!(
-            src_tables.is_empty(),
-            "migrate-db must leave source BookStack MySQL untouched for instant rollback"
+        // Verify rollback safety: full source MySQL schema + every row fingerprint is bit-for-bit identical.
+        let src_fp_after = mysql_namespace_fingerprint(&f.pool, &src_prefix).await?;
+        assert_eq!(
+            src_fp_after, src_fp_before,
+            "migrate-db must leave source BookStack MySQL schema and rows bit-for-bit untouched for rollback"
         );
 
         // Boot live v2 WebApp on the cut-over SQLite target and exercise all migrated + v2 features.
@@ -613,79 +689,217 @@ async fn v2_bookstack_mysql_cutover_to_postgres_rehearsal() -> Result {
         let src_prefix = prefix_of(&f);
         let src_url = std::env::var("TEST_MYSQL_URL")?;
         let seeded = seed_bookstack_rehearsal_source(&f).await?;
+        let src_fp_before = mysql_namespace_fingerprint(&f.pool, &src_prefix).await?;
 
-        let suffix: u32 = rand::random();
-        let pg_prefix = format!("w6p{:06x}_", suffix & 0x00ff_ffff);
-        let mut pg_out = Vec::new();
-        let mut pg_err = Vec::new();
-        let pg_code = cli::run_migrate_db(
-            &[
-                format!("--from={src_url}"),
-                format!("--to={pg_url}"),
-                format!("--from-prefix={src_prefix}"),
-                format!("--to-prefix={pg_prefix}"),
-                format!("--app-url={APP_URL}"),
-                "--confirm-offline-source".into(),
-                "--verify".into(),
-            ],
-            &mut pg_out,
-            &mut pg_err,
-        )
-        .await?;
-        assert_eq!(
-            pg_code,
-            0,
-            "migrate-db MySQL->Postgres failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&pg_out),
-            String::from_utf8_lossy(&pg_err)
-        );
-        let pg_report: Value = serde_json::from_slice(&pg_out)?;
-        assert_eq!(pg_report["matched"], true, "Postgres cutover report: {pg_report}");
+        // Provision a dedicated isolated PostgreSQL schema so cleanup never touches unrelated tables.
+        let suffix: u64 = rand::random();
+        let pg_schema = format!("w6p_{suffix:016x}");
+        let mut isolated_url = Url::parse(&pg_url)?;
+        isolated_url
+            .query_pairs_mut()
+            .append_pair("options[search_path]", &pg_schema);
+        let admin_pg = DbPool::connect(DbKind::Postgres, &pg_url, 2).await?;
+        admin_pg
+            .acquire()
+            .await?
+            .execute(Sql::new(AssertSqlSafe(format!("CREATE SCHEMA {pg_schema}"))))
+            .await?;
 
-        // Verify rollback safety: source MySQL BookStack database was NOT mutated.
-        let src_tables: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{src_prefix}oxshelf_migrations'"
-        )))
-        .fetch_all(&f.pool)
-        .await?;
-        assert!(
-            src_tables.is_empty(),
-            "migrate-db must leave source BookStack MySQL untouched for instant rollback"
-        );
+        let run_result: Result = async {
+            let pg_prefix = "w6p_";
+            let mut pg_out = Vec::new();
+            let mut pg_err = Vec::new();
+            let pg_code = cli::run_migrate_db(
+                &[
+                    format!("--from={src_url}"),
+                    format!("--to={isolated_url}"),
+                    format!("--from-prefix={src_prefix}"),
+                    format!("--to-prefix={pg_prefix}"),
+                    format!("--app-url={APP_URL}"),
+                    "--confirm-offline-source".into(),
+                    "--verify".into(),
+                ],
+                &mut pg_out,
+                &mut pg_err,
+            )
+            .await?;
+            assert_eq!(
+                pg_code,
+                0,
+                "migrate-db MySQL->Postgres failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&pg_out),
+                String::from_utf8_lossy(&pg_err)
+            );
+            let pg_report: Value = serde_json::from_slice(&pg_out)?;
+            assert_eq!(pg_report["matched"], true, "Postgres cutover report: {pg_report}");
 
-        let pg_pool = DbPool::connect(DbKind::Postgres, &pg_url, 4).await?;
-        let pg_verify = verify_v2_target_runtime(
-            pg_pool.clone(),
-            TablePrefix::new(&pg_prefix)?,
-            TargetFixture {
-                conn: "pgsql",
-                db_database: "unused",
-                restricted_image_rel_path: seeded.rel_path,
-                png_bytes: &seeded.png_bytes,
-                page_id: seeded.page_id,
-                book_id: seeded.book_id,
-            },
-        )
+            // Verify rollback safety: full source MySQL schema + row fingerprint is bit-for-bit identical.
+            let src_fp_after = mysql_namespace_fingerprint(&f.pool, &src_prefix).await?;
+            assert_eq!(
+                src_fp_after, src_fp_before,
+                "migrate-db must leave source BookStack MySQL schema and rows bit-for-bit untouched for rollback"
+            );
+
+            let pg_pool = DbPool::connect(DbKind::Postgres, isolated_url.as_str(), 4).await?;
+            let verify_res = verify_v2_target_runtime(
+                pg_pool.clone(),
+                TablePrefix::new(pg_prefix)?,
+                TargetFixture {
+                    conn: "pgsql",
+                    db_database: "unused",
+                    restricted_image_rel_path: seeded.rel_path,
+                    png_bytes: &seeded.png_bytes,
+                    page_id: seeded.page_id,
+                    book_id: seeded.book_id,
+                },
+            )
+            .await;
+            if let DbBackend::Postgres(raw) = pg_pool.backend() {
+                raw.close().await;
+            }
+            verify_res
+        }
         .await;
 
-        // Clean up isolated Postgres rehearsal tables regardless of verification outcome.
-        let drop_tables: Vec<String> = oxshelf_core::db::query_scalar(AssertSqlSafe(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_name LIKE ?",
-        ))
-        .bind(format!("{pg_prefix}%"))
-        .fetch_all(&pg_pool)
-        .await?;
-        for table in drop_tables {
-            let _ = pg_pool
+        let cleanup_res = admin_pg
+            .acquire()
+            .await?
+            .execute(Sql::new(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {pg_schema} CASCADE"
+            ))))
+            .await;
+        if let DbBackend::Postgres(raw) = admin_pg.backend() {
+            raw.close().await;
+        }
+        cleanup_res?;
+        run_result
+    })
+    .await
+}
+
+/// Real MySQL-family OxShelf v0.1.1 -> v2 cutover rehearsal preserving an explicitly revoked
+/// `access-mcp` permission (paired with the synthetic SQLite ledger test below).
+#[tokio::test]
+async fn v2_oxshelf_v011_mysql_cutover_preserves_revoked_access_mcp() -> Result {
+    live_bookstack(|f| async move {
+        let src_prefix_str = prefix_of(&f);
+        let src_prefix = TablePrefix::new(&src_prefix_str)?;
+        let src_url = std::env::var("TEST_MYSQL_URL")?;
+        let src_pool = DbPool::from(f.pool.clone());
+
+        // Advance BookStack MySQL to current OxShelf, create & revoke access-mcp, then roll the
+        // MySQL schema/ledger back to the exact v0.1.1 MySQL footprint (MCP batches only).
+        schema::migrate_db(&src_pool, &src_prefix).await?;
+        let src_repo =
+            Repository::new(src_pool.clone(), src_prefix.clone()).with_domain_hook(SearchIndex);
+        let admin = src_repo.user_context(1).await?;
+
+        let api_only_role = src_repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "MySQL API Without MCP",
+                    description: "Granted access-mcp in v0.1.1 then explicitly revoked",
+                    permissions: &[
+                        Permission::AccessApi,
+                        Permission::AccessMcp,
+                        Permission::BookViewAll,
+                        Permission::PageViewAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+        src_repo
+            .update_role(
+                &admin,
+                api_only_role.id,
+                &RoleInput {
+                    name: "MySQL API Without MCP",
+                    description: "Revoked access-mcp before v2 cutover",
+                    permissions: &[
+                        Permission::AccessApi,
+                        Permission::BookViewAll,
+                        Permission::PageViewAll,
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        for table in [
+            "oxshelf_watch_digest_events",
+            "oxshelf_webhook_deliveries",
+            "oxshelf_webhook_secrets",
+            "oxshelf_page_embeddings",
+            "oxshelf_draft_generations",
+            "oxshelf_revision_docs",
+            "oxshelf_wikilinks",
+            "oxshelf_page_ancestors",
+            "oxshelf_page_extensions",
+        ] {
+            let quoted = src_prefix.quoted_table(DbKind::MySql, table);
+            src_pool
                 .acquire()
                 .await?
-                .execute(Sql::new(AssertSqlSafe(format!(
-                    r#"DROP TABLE IF EXISTS "{table}" CASCADE"#
-                ))))
-                .await;
+                .execute(Sql::new(AssertSqlSafe(format!("DROP TABLE {quoted}"))))
+                .await?;
         }
-        drop(pg_pool);
-        pg_verify
+        let ledger = src_prefix.quoted_table(DbKind::MySql, "oxshelf_migrations");
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+            "DELETE FROM {ledger} WHERE migration IN (
+                '2026_12_10_000001_create_knowledge_graph_tables',
+                '2026_12_10_000002_add_page_extension_status_audit',
+                '2026_12_10_000003_add_block_editor_docs',
+                '2026_12_11_000001_create_page_embeddings_table',
+                '2026_12_11_000002_add_signed_webhooks_and_digests'
+            )"
+        )))
+        .execute(&src_pool)
+        .await?;
+
+        let tmp = tempfile::tempdir()?;
+        let dst_url = format!("sqlite://{}/v011-mysql-dst.sqlite?mode=rwc", tmp.path().display());
+        let dst_prefix = TablePrefix::new("v2m_")?;
+        let parser = CrossLinkParser::from_config(&OxShelfConfig::from_pairs([
+            ("APP_ENV", "local"),
+            ("APP_URL", APP_URL),
+        ])?);
+        let report = cutover(
+            Some((src_url.as_str(), &src_prefix)),
+            (dst_url.as_str(), &dst_prefix),
+            Mode::Copy {
+                confirm_offline_source: true,
+                verify: true,
+            },
+            &parser,
+        )
+        .await?;
+        assert_eq!(report["matched"], true, "MySQL v0.1.1 -> v2 cutover report: {report}");
+        assert_eq!(report["source"], "oxshelf");
+
+        let dst_pool = DbPool::connect(DbKind::Sqlite, &dst_url, 4).await?;
+        let dst_perms = dst_prefix.quoted_table(DbKind::Sqlite, "role_permissions");
+        let dst_pivot = dst_prefix.quoted_table(DbKind::Sqlite, "permission_role");
+        let has_api: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {dst_pivot} pr JOIN {dst_perms} p ON p.id=pr.permission_id WHERE pr.role_id=? AND p.name='access-api'"
+        )))
+        .bind(api_only_role.id)
+        .fetch_one(&dst_pool)
+        .await?;
+        let has_mcp: i64 = oxshelf_core::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {dst_pivot} pr JOIN {dst_perms} p ON p.id=pr.permission_id WHERE pr.role_id=? AND p.name='access-mcp'"
+        )))
+        .bind(api_only_role.id)
+        .fetch_one(&dst_pool)
+        .await?;
+        assert_eq!(has_api, 1, "access-api grant must survive MySQL v0.1.1 -> v2 cutover");
+        assert_eq!(
+            has_mcp, 0,
+            "revoked access-mcp grant must NEVER be re-seeded during MySQL v0.1.1 -> v2 cutover"
+        );
+        drop(dst_pool);
+        Ok(())
     })
     .await
 }

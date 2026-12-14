@@ -1652,16 +1652,16 @@ impl Repository {
         let replace = |value: &str| value.contains(old).then(|| value.replace(old, new));
         let ext_table = self.table("oxshelf_page_extensions");
         let page_table = self.table("entity_page_data");
-        let page_rows: Vec<(u64, String, Option<u32>, Option<String>, String, String, String)> =
-            crate::db::query_as(AssertSqlSafe(format!(
-                "SELECT e.page_id, e.doc, e.doc_schema_version, e.doc_source_hash,
+        type PageDocRewriteRow = (u64, String, Option<u32>, Option<String>, String, String, String);
+        let page_rows: Vec<PageDocRewriteRow> = crate::db::query_as(AssertSqlSafe(format!(
+            "SELECT e.page_id, e.doc, e.doc_schema_version, e.doc_source_hash,
                         p.html, p.markdown, p.text
                  FROM {ext_table} e
                  JOIN {page_table} p ON p.page_id = e.page_id
                  WHERE e.doc IS NOT NULL"
-            )))
-            .fetch_all(&mut *db)
-            .await?;
+        )))
+        .fetch_all(&mut *db)
+        .await?;
         let mut pages_updated = 0u64;
         for (page_id, raw_doc, schema_ver, stored_hash, html, markdown, text) in page_rows {
             let active = stored_hash
@@ -1670,7 +1670,11 @@ impl Repository {
             if active {
                 let parsed = schema_ver.and_then(|v| read_doc(v, &raw_doc));
                 let Some(doc) = parsed else {
-                    if html.contains(old) || markdown.contains(old) || text.contains(old) || raw_doc.contains(old) {
+                    if html.contains(old)
+                        || markdown.contains(old)
+                        || text.contains(old)
+                        || raw_doc.contains(old)
+                    {
                         return Err(DomainError::Invalid(
                             "canonical page document could not be decoded for lossless URL migration",
                         ));
@@ -1738,7 +1742,8 @@ impl Repository {
         for (revision_id, raw_doc, schema_ver, html, markdown, text) in rev_rows {
             let parsed = schema_ver.and_then(|v| read_doc(v, &raw_doc));
             let Some(doc) = parsed else {
-                if html.contains(old) || markdown.contains(old) || text.contains(old) || raw_doc.contains(old) {
+                if html.contains(old) || markdown.contains(old) || text.contains(old) || raw_doc.contains(old)
+                {
                     return Err(DomainError::Invalid(
                         "canonical revision document could not be decoded for lossless URL migration",
                     ));

@@ -298,9 +298,7 @@ impl ZipExportBuilder<'_> {
         let name = if kind == "attachment" && ext.is_empty() {
             format!("{kind}-{id}")
         } else {
-            let ext = if !ext.is_empty()
-                && ext.len() <= 20
-                && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+            let ext = if !ext.is_empty() && ext.len() <= 20 && ext.bytes().all(|c| c.is_ascii_alphanumeric())
             {
                 ext
             } else {
@@ -620,11 +618,7 @@ fn deterministic_export_timestamp(root: &ExportRoot) -> String {
     ts.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_string()
 }
 
-fn rewrite_inline_markdown_includes(
-    line: &str,
-    re: &Regex,
-    keys: &HashSet<EntityKey>,
-) -> String {
+fn rewrite_inline_markdown_includes(line: &str, re: &Regex, keys: &HashSet<EntityKey>) -> String {
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     let bytes = line.as_bytes();
@@ -662,7 +656,9 @@ fn rewrite_inline_markdown_includes(
         let chunk = &line[chunk_start..i];
         let mut last = 0;
         for caps in re.captures_iter(chunk) {
-            let m = caps.get(0).unwrap();
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
             out.push_str(&chunk[last..m.start()]);
             let id = caps.get(1).and_then(|g| g.as_str().parse::<u64>().ok());
             if let Some(id) = id.filter(|id| keys.contains(&EntityKey::new(*id, EntityType::Page))) {

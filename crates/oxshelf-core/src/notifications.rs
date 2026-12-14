@@ -392,9 +392,7 @@ impl<'a> NotificationManager<'a> {
         translate: &(dyn Fn(&str, &str) -> String + Sync),
         mail: &dyn MailTransport,
     ) -> DomainResult<DigestFlushSummary> {
-        let (summary, prune_error) = self
-            .flush_digests_with_report(cadence, translate, mail)
-            .await?;
+        let (summary, prune_error) = self.flush_digests_with_report(cadence, translate, mail).await?;
         if let Some(err) = prune_error {
             log::warn!("watch digest retention cleanup failed after delivery: {err}");
         }

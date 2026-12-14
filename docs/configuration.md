@@ -48,7 +48,7 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 | `AVATAR_FETCH` | `true` | Enables or disables external avatar fetching for `bookstack:refresh-avatar` and new users. |
 | `AVATAR_URL` | Gravatar template (unless external services disabled) | Custom avatar URL template supporting `${hash}` and `${size}`; set to `false` or `0` to disable. |
 | `BCRYPT_ROUNDS` | `12` | Password hashing cost for `$2y$` bcrypt hashes (valid bcrypt cost range). |
-| `RECYCLE_BIN_LIFETIME` | `30` | Days before trashed items are auto-cleared (database setting `recycle-bin-lifetime` takes precedence). |
+| `RECYCLE_BIN_LIFETIME` | `30` | Days before trashed items are eligible for automatic clearing during REST API entity deletions (database setting `recycle-bin-lifetime` takes precedence; there is no background auto-purge daemon). |
 | `IP_ADDRESS_PRECISION` | `4` | Clamped to `0..=4`; controls IPv4/IPv6 octet/group retention in `activities.ip` (`0` masks fully, `4` keeps full address). |
 
 ## Database
@@ -222,7 +222,7 @@ Supported driver prefixes `<P>`: `GOOGLE`, `GITHUB`, `FACEBOOK`, `SLACK`, `TWITT
 | `LDAP_ID_ATTRIBUTE` | `uid` | Attribute mapped to `users.external_auth_id` (prefix with `BIN;` for binary attributes such as `BIN;objectGUID`). |
 | `LDAP_EMAIL_ATTRIBUTE` | `mail` | Email attribute name. |
 | `LDAP_DISPLAY_NAME_ATTRIBUTE` | `cn` | `|`-separated attribute list joined for display names. |
-| `LDAP_FOLLOW_REFERRALS` | `false` | Follow LDAP search referrals. |
+| `LDAP_FOLLOW_REFERRALS` | `false` | Parsed for BookStack configuration compatibility; the underlying LDAP transport rejects cross-server referrals as errors rather than following them automatically. |
 | `LDAP_USER_TO_GROUPS` | `false` | Enables `GroupSyncService` from recursive group DNs (capped at 32 levels and 1024 groups). |
 | `LDAP_GROUP_ATTRIBUTE` | `memberOf` | Attribute containing group DNs. |
 | `LDAP_REMOVE_FROM_GROUPS` | `false` | Detaches unmatched roles on login. |

@@ -65,9 +65,8 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
     let mut changes = Vec::new();
     let repo = oxshelf_core::repository::Repository::new(ctx.pool.clone(), ctx.config.table_prefix().clone());
     let mut tx = repo.begin_domain_transaction().await?;
-    let (canonical_pages, canonical_revisions) = repo
-        .rewrite_canonical_docs_urls_on(tx.conn(), old, new)
-        .await?;
+    let (canonical_pages, canonical_revisions) =
+        repo.rewrite_canonical_docs_urls_on(tx.conn(), old, new).await?;
     let ext_table = ctx.table("oxshelf_page_extensions");
     let rev_docs_table = ctx.table("oxshelf_revision_docs");
     for (name, columns) in URL_COLUMNS {

@@ -1,0 +1,150 @@
+# Extended CI matrix covering strict-CSP Chromium browser tests and the 4-engine
+# (+ pgvector) live database cutover and parity suites.
+name: Extended CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extended-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    name: browser (strict-CSP Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: oxshelf_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: Check out oxshelf
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify Node.js and Chromium prerequisites
+        run: |
+          node --version
+          CHROME="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME" ]; then
+            echo "::error::Chromium/Google Chrome binary not found on runner"
+            exit 1
+          fi
+          echo "CHROMIUM=$CHROME" >> "$GITHUB_ENV"
+          "$CHROME" --version
+
+      - name: Run all 6 Chromium strict-CSP browser suites
+        env:
+          OXSHELF_RUN_BROWSER_TESTS: "1"
+          OXSHELF_STRICT_CSP_TESTS: "1"
+          TEST_MYSQL_URL: "mysql://root:root@127.0.0.1:3306/oxshelf_test"
+          TMPDIR: "/tmp"
+          XDG_RUNTIME_DIR: "/tmp"
+        run: |
+          cargo test --locked -p oxshelf --test integration -- --nocapture \
+            wave0_headless_chromium_strict_csp_and_wire_navigate \
+            wave1a_browser_shell_end_to_end \
+            chromium_strict_csp_knowledge_graph \
+            chromium_default_csp \
+            chromium_nonce_only_styles \
+            scalar_reference_strict_csp_subpath_chromium
+
+  live-db-matrix:
+    name: live multi-DB matrix (MySQL, MariaDB, PostgreSQL, pgvector)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: oxshelf_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: oxshelf_test
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: root
+          POSTGRES_DB: oxshelf_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d oxshelf_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      pgvector:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: root
+          POSTGRES_DB: oxshelf_pgv
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d oxshelf_pgv"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: Check out oxshelf
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run ignored live multi-database suites
+        env:
+          TEST_MYSQL_URL: "mysql://root:root@127.0.0.1:3306/oxshelf_test"
+          TEST_MARIADB_URL: "mysql://root:root@127.0.0.1:3307/oxshelf_test"
+          TEST_POSTGRES_URL: "postgres://postgres:root@127.0.0.1:5432/oxshelf_test"
+          TEST_PGVECTOR_URL: "postgres://postgres:root@127.0.0.1:5433/oxshelf_pgv"
+        run: |
+          cargo test --locked -p oxshelf-core \
+            --test migrate_db \
+            --test wave2_knowledge_graph \
+            --test wave3_block_doc \
+            --test wave4_hybrid_search \
+            --test wave5_webhooks_digests \
+            -- --ignored --test-threads=2

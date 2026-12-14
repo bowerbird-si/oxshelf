@@ -76,14 +76,12 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 2. **Provision an empty target:** Create a blank PostgreSQL database (or empty schema), MySQL/MariaDB database (`utf8mb4` / `utf8mb4_unicode_ci`), or non-existent SQLite file path on local storage.
 3. **Copy and verify in one pass:**
 
-   MySQL/MariaDB to PostgreSQL:
+   MySQL/MariaDB to PostgreSQL (omit `--from-prefix` / `--to-prefix` when tables are unprefixed; pass them only for non-empty prefixes):
 
    ```sh
    oxshelf migrate-db \
      --from="mysql://bookstack:<pw>@127.0.0.1:3306/bookstack" \
      --to="postgres://oxshelf:<pw>@127.0.0.1:5432/oxshelf?sslmode=verify-full&sslrootcert=/srv/oxshelf/pg-ca.pem" \
-     --from-prefix="" \
-     --to-prefix="" \
      --app-url="https://wiki.example.test/kb" \
      --confirm-offline-source \
      --verify
@@ -95,8 +93,6 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
    oxshelf migrate-db \
      --from="mysql://bookstack:<pw>@127.0.0.1:3306/bookstack" \
      --to="sqlite:///srv/oxshelf/oxshelf.sqlite?mode=rwc" \
-     --from-prefix="" \
-     --to-prefix="" \
      --app-url="https://wiki.example.test/kb" \
      --confirm-offline-source \
      --verify
@@ -122,8 +118,9 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 If `migrate-db` is interrupted mid-copy (for example by power loss or `SIGKILL`), the target retains the `oxshelf_cutover_in_progress_v1` marker and refuses subsequent `--verify-only` or `--confirm-offline-source` runs until cleaned up:
 
 ```sh
-oxshelf migrate-db --to="postgres://..." --to-prefix="" --abort-cleanup
+oxshelf migrate-db --to="postgres://..." --abort-cleanup
 ```
+(Add `--to-prefix="<prefix>"` only if the interrupted target used a non-empty `DB_TABLE_PREFIX`.)
 
 `--abort-cleanup` removes **only** OxShelf tables belonging to a marked, unfinished target namespace, leaving unrelated tables untouched.
 

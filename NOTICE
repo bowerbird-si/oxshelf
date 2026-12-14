@@ -37,3 +37,31 @@ under the Apache License, Version 2.0 (resources/licenses/material-icons.txt).
 Additional license texts shipped with the oxshelf crate:
 
 - Apache-2.0 (Google Material Icons): LICENSES/Apache-2.0.txt
+- OFL-1.1 (Geist and Geist Mono fonts, copyright 2023 Vercel): LICENSES/OFL-1.1.txt
+
+OxShelf v2 UI assets
+--------------------
+- Basecoat UI (basecoat-css) v1.3.0 (https://github.com/hunvreus/basecoat,
+  tag 1.3.0, commit 90f3646482571326725038cc93f5ab7c9feb02af):
+  MIT License, Copyright (c) 2025 Ronan Berder.
+- Tailwind CSS v4.3.5 (https://tailwindcss.com, compiled CSS runtime embedded
+  in public/dist/v2.css):
+  MIT License, Copyright (c) Tailwind Labs, Inc.
+- Lucide / Feather SVG icons (data URIs embedded in Basecoat CSS and Lucide
+  1.66.0 inline icons rendered via oxblade-lucide; https://lucide.dev):
+  Copyright (c) 2026 Lucide Icons and Contributors (ISC License) and
+  Copyright (c) 2013-present Cole Bemis (MIT License, Feather icons).
+  Verbatim dual-license text is in resources/licenses/lucide.txt.
+- Geist and Geist Mono variable fonts (https://vercel.com/font):
+  Copyright 2023 Vercel, SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt).
+
+OxShelf v2 block editor, diagram viewer, and API reference
+----------------------------------------------------------
+The prebuilt editor.js, mermaid*.js, and scalar.js/scalar.css modules use
+Tiptap, ProseMirror, CodeMirror, Mermaid, @scalar/api-reference, and the
+dependencies listed by exact npm version in resources/licenses/editor-dist-js.txt.
+That inventory includes each package's verbatim license and any distributed root
+notices. DOMPurify is used under its Apache-2.0 option. BSD-3-Clause text is
+additionally available at LICENSES/BSD-3-Clause.txt.
+The v2 stylesheet includes Livewire v4.4.11 directive defaults (MIT).
+See resources/licenses/livewire-css.txt.

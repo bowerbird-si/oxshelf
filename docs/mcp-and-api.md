@@ -54,7 +54,7 @@ Create a page and query filtered collections with an API token:
 
 ```sh
 # Filter books updated after a date, sorted newest first
-curl -fsS -H "Authorization: Token <token-id>:<token-secret>" \
+curl -fsS --globoff -H "Authorization: Token <token-id>:<token-secret>" \
   "https://wiki.example.test/api/books?filter[updated_at:gte]=2026-01-01&sort=-updated_at&count=25"
 
 # Create a page inside book 7
@@ -118,7 +118,7 @@ Calling a tool without its required scope returns HTTP `403` with `WWW-Authentic
 | `mcp:write` | `create_shelf`, `update_shelf`, `create_book`, `update_book`, `create_chapter`, `update_chapter`, `create_page`, `update_page`, `restore_page_revision`, `create_comment`, `update_comment`, `update_entity_tags` |
 | `mcp:delete` | `delete_shelf`, `delete_book`, `delete_chapter`, `delete_page`, `delete_comment` |
 
-All list and search tools cap `limit` at `50` items (default `20`). When optional [hybrid search](hybrid-search.md) is enabled, `search_wiki` blends permission-filtered lexical and semantic RRF rankings and returns matching section anchors. No MCP tool performs outbound HTTP fetches or filesystem reads, and submitted HTML/Markdown passes through `laravel-rust-purifier` while keeping `oxshelf_page_extensions.doc` synchronized.
+All list and search tools cap `limit` at `50` items (default `20`). When optional [hybrid search](hybrid-search.md) is enabled (`EMBEDDINGS_PROVIDER=ollama` or `openai_compatible`), `search_wiki` sends the caller's query text to the configured embeddings provider over OxShelf's SSRF-hardened, no-redirect HTTP client to blend permission-filtered lexical and semantic RRF rankings and return matching section anchors (falling back to lexical results if the provider request fails). With embeddings disabled (`EMBEDDINGS_PROVIDER=none`, the default), MCP tools perform zero outbound HTTP traffic. No MCP tool performs arbitrary caller-supplied URL fetches or local filesystem reads, and submitted HTML/Markdown passes through `laravel-rust-purifier` while keeping `oxshelf_page_extensions.doc` synchronized.
 
 ### Optimistic concurrency (`expected_revision_count`)
 

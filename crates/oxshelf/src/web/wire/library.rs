@@ -807,9 +807,7 @@ impl Library {
             let mut tag_pairs = Vec::new();
             for t in entity_tags {
                 let label = format_tag_label(&t.name, &t.value);
-                *tag_counts
-                    .entry((t.name.clone(), t.value.clone()))
-                    .or_insert(0) += 1;
+                *tag_counts.entry((t.name.clone(), t.value.clone())).or_insert(0) += 1;
                 tag_pairs.push((t.name, t.value));
                 tag_labels.push(label);
             }
@@ -1301,16 +1299,10 @@ fn parse_tag_filter(raw: &str) -> Option<TagFilter> {
     if raw.starts_with('[')
         && let Ok([name, value]) = serde_json::from_str::<[String; 2]>(raw)
     {
-        return Some(TagFilter::Structured(
-            name.to_lowercase(),
-            value.to_lowercase(),
-        ));
+        return Some(TagFilter::Structured(name.to_lowercase(), value.to_lowercase()));
     }
     if let Some((name, value)) = raw.split_once(": ") {
-        return Some(TagFilter::Structured(
-            name.to_lowercase(),
-            value.to_lowercase(),
-        ));
+        return Some(TagFilter::Structured(name.to_lowercase(), value.to_lowercase()));
     }
     Some(TagFilter::Label(raw.to_lowercase()))
 }
