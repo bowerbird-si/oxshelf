@@ -18,8 +18,8 @@
 
                 <h5 class="mt-xl">{{ php::echo(trans('settings.system_version')) }}</h5>
                 <div class="py-xs">
-                    <a target="_blank" rel="noopener noreferrer" href="https://codeberg.org/bookstack/bookstack/releases">
-                        BookStack @if(!(version.starts_with('v'))) version @endif {{ php::echo(version) }}
+                    <a target="_blank" rel="noopener noreferrer" href="https://github.com/bowerbird-si/oxshelf/releases">
+                        OxShelf @if(!(version.starts_with('v'))) version @endif {{ php::echo(version) }}
                     </a>
                     <br>
                     <a target="_blank" href="{{ php::echo(url(context('app_url'), '/licenses')) }}" class="text-muted">{{ php::echo(trans('settings.license_details')) }}</a>

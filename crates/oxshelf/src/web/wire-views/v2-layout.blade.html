@@ -233,7 +233,7 @@
                     <div id="ox-editor-topbar" class="ox-editor-topbar" hidden wire:ignore></div>
                 @endif
                 @if(screen_kind == 'page' && screen.can_manage_media)
-                    <button class="btn" data-variant="outline" type="button" data-ox-media-open="images" aria-haspopup="dialog">Media</button>
+                    <button class="btn" data-variant="outline" data-size="sm" type="button" data-hide="edit" data-ox-media-open="images" aria-haspopup="dialog">Media</button>
                 @endif
                 @if(edit_url != '')
                     <a

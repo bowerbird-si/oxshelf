@@ -477,6 +477,104 @@ function view(make) {
   };
 }
 
+function extractJsonObjectMemberRaw(raw, targetKey) {
+  if (typeof raw !== 'string') return null;
+  let i = 0;
+  const len = raw.length;
+  const skipWs = () => {
+    while (i < len) {
+      const c = raw.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) i += 1;
+      else break;
+    }
+  };
+  const scanString = () => {
+    if (raw.charCodeAt(i) !== 34) return null;
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const c = raw.charCodeAt(i);
+      if (c === 92) {
+        i += 2;
+      } else if (c === 34) {
+        i += 1;
+        return raw.slice(start, i);
+      } else {
+        i += 1;
+      }
+    }
+    return null;
+  };
+  const scanValue = (depth) => {
+    skipWs();
+    if (i >= len || depth > MAX_JSON_DEPTH) return null;
+    const start = i;
+    const c = raw.charCodeAt(i);
+    if (c === 34) {
+      return scanString();
+    }
+    if (c === 123 || c === 91) {
+      let open = 1;
+      let d = depth + 1;
+      i += 1;
+      while (i < len && open > 0) {
+        const ch = raw.charCodeAt(i);
+        if (ch === 34) {
+          if (!scanString()) return null;
+          continue;
+        }
+        if (ch === 123 || ch === 91) {
+          open += 1;
+          d += 1;
+          if (d > MAX_JSON_DEPTH) return null;
+        } else if (ch === 125 || ch === 93) {
+          open -= 1;
+          d -= 1;
+        }
+        i += 1;
+      }
+      return open === 0 ? raw.slice(start, i) : null;
+    }
+    while (i < len) {
+      const tc = raw.charCodeAt(i);
+      if (tc === 32 || tc === 9 || tc === 10 || tc === 13 || tc === 44 || tc === 125 || tc === 93) break;
+      i += 1;
+    }
+    return i > start ? raw.slice(start, i) : null;
+  };
+
+  skipWs();
+  if (raw.charCodeAt(i) !== 123) return null;
+  i += 1;
+  let found = null;
+  while (i < len) {
+    skipWs();
+    if (raw.charCodeAt(i) === 125) return found;
+    const keyToken = scanString();
+    if (!keyToken) return null;
+    let decodedKey;
+    try {
+      decodedKey = JSON.parse(keyToken);
+    } catch {
+      return null;
+    }
+    skipWs();
+    if (raw.charCodeAt(i) !== 58) return null;
+    i += 1;
+    const valToken = scanValue(0);
+    if (valToken === null) return null;
+    if (decodedKey === targetKey) found = valToken;
+    skipWs();
+    if (raw.charCodeAt(i) === 44) {
+      i += 1;
+      continue;
+    }
+    if (raw.charCodeAt(i) === 125) return found;
+    return null;
+  }
+  return null;
+}
+
 function parseJsonAttr(element, attr) {
   const raw = element.getAttribute(attr);
   if (!raw) return null;
@@ -1724,9 +1822,13 @@ export function schemaExtensions(renderMermaid) {
         tag: 'div[data-ox-drawing]',
         priority: 60,
         getAttrs: (e) => {
+          const rawAttr = e.getAttribute('data-ox-drawing');
           const p = parseJsonAttr(e, 'data-ox-drawing');
           if (!p) return false;
-          const { scene, rawScene } = safeDrawingScene(p.scene, p.rawScene);
+          const rawSceneCandidate = typeof p.rawScene === 'string'
+            ? p.rawScene
+            : (rawAttr ? extractJsonObjectMemberRaw(rawAttr, 'scene') : null);
+          const { scene, rawScene } = safeDrawingScene(p.scene, rawSceneCandidate);
           return {
             id: safeId(typeof p.id === 'string' && p.id ? p.id : e.getAttribute('id')),
             kind: p.kind === 'drawio' ? 'drawio' : 'excalidraw',
@@ -1739,7 +1841,10 @@ export function schemaExtensions(renderMermaid) {
       }],
       renderHTML: ({ node: n }) => ['div', {
         class: 'ox-edit-drawing',
-        'data-ox-drawing': JSON.stringify(n.attrs),
+        'data-ox-drawing': stringifyLosslessJson({
+          ...n.attrs,
+          ...(typeof n.attrs.rawScene === 'string' ? { scene: new RawJson(n.attrs.rawScene) } : {}),
+        }),
         ...(n.attrs.id ? { id: n.attrs.id } : {}),
       }, n.attrs.alt || 'Drawing'],
       addNodeView: view((n, apply) => {

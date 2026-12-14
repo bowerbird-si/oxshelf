@@ -165,9 +165,19 @@ async function run() {
       brokenStreamRequestIds.add(params.requestId);
     }
   });
+  let darkToggleResponses = 0;
+  let loadEvents = 0;
+  cdp.on('Page.loadEventFired', () => {
+    loadEvents += 1;
+  });
   cdp.on('Network.responseReceived', (params) => {
-    if (params.response?.status >= 400) {
-      failedRequests.push(`HTTP ${params.response.status}: ${params.response.url}`);
+    const status = params.response?.status ?? 0;
+    const url = params.response?.url || '';
+    if (status >= 200 && status < 300 && url.includes('/preferences/toggle-dark-mode')) {
+      darkToggleResponses += 1;
+    }
+    if (status >= 400) {
+      failedRequests.push(`HTTP ${status}: ${url}`);
     }
   });
   cdp.on('Network.loadingFailed', (params) => {
@@ -257,15 +267,38 @@ async function run() {
   await cdp.waitFor(`!document.querySelector('#lib-toolbar')?.hasAttribute('data-selected')`, 'Clear selection hid bulk bar');
 
   // 4. Test Dark Mode 'd' shortcut -> instant class toggle + persists across full reload!
+  const beforeDarkPatch = darkToggleResponses;
   await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true }))`);
   await cdp.waitFor(`document.documentElement.classList.contains('dark')`, 'dark mode toggled on client');
-  await new Promise((r) => setTimeout(r, 250)); // let PATCH complete
+  {
+    const deadline = Date.now() + 10000;
+    while (darkToggleResponses <= beforeDarkPatch) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for dark-mode PATCH response');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  const beforeReloadLoads = loadEvents;
   await cdp.send('Page.reload', {});
+  {
+    const deadline = Date.now() + 10000;
+    while (loadEvents <= beforeReloadLoads) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for reload lifecycle after dark mode');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
   await cdp.waitFor(`window.Livewire && window.__oxShelfShellReady`, 'reloaded after dark mode');
   assert.equal(await cdp.eval(`document.documentElement.classList.contains('dark')`), true, 'dark mode must persist server-side without FOUC');
-  // Toggle back to light mode
+  // Toggle back to light mode and await PATCH completion
+  const beforeLightPatch = darkToggleResponses;
   await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true }))`);
   await cdp.waitFor(`!document.documentElement.classList.contains('dark')`, 'light mode restored');
+  {
+    const deadline = Date.now() + 10000;
+    while (darkToggleResponses <= beforeLightPatch) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for light-mode PATCH response');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
 
   // 5. Test Sidebar lazy tree expand (Shelf -> Book -> Chapter -> Page) + negative ACL
   await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="shelf"]').click()`);

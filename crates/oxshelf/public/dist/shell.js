@@ -261,6 +261,11 @@
         text: () => Promise.resolve(bodyText),
       };
     } catch (err) {
+      if (inlineEditor && entry.boundSeq !== null && inlineEditor.navSeq === entry.boundSeq) {
+        inlineEditor.navigating = false;
+        inlineEditor.navSeq = null;
+        inlineEditor.editor?.setNavigating?.(false);
+      }
       if (isSuperseded()) {
         markSupersededRetry(entry.key);
         throw new DOMException('Superseded OxShelf navigation failed and ignored.', 'AbortError');
@@ -268,6 +273,16 @@
       throw err;
     } finally {
       unregisterInFlight(entry);
+      if (inlineEditor && entry.boundSeq !== null && inlineEditor.navSeq === entry.boundSeq) {
+        const bound = entry.boundSeq;
+        setTimeout(() => {
+          if (inlineEditor && inlineEditor.navSeq === bound && inFlightNavFetches.size === 0) {
+            inlineEditor.navigating = false;
+            inlineEditor.navSeq = null;
+            inlineEditor.editor?.setNavigating?.(false);
+          }
+        }, 0);
+      }
     }
   };
 
@@ -385,7 +400,8 @@
   function findProseHeading(targetId) {
     if (!targetId) return null;
     const prose = $('article.ox-article > #prose');
-    return prose?.querySelector(`[id="${CSS.escape(targetId)}"]`) ?? document.getElementById(targetId);
+    if (!prose) return null;
+    return prose.querySelector(`:is(h1,h2,h3,h4,h5,h6)[id="${CSS.escape(targetId)}"]`);
   }
 
   function ensureUniqueDrawerTabIds(drawer, prose) {
@@ -676,6 +692,7 @@
     active.link.removeAttribute('aria-busy');
     active.prose.hidden = false;
     active.title.hidden = false;
+    delete root.dataset.mode;
     document.querySelector('.ox-article')?.removeAttribute('data-ox-editing');
     if (!force) active.link.focus();
     return true;
@@ -946,7 +963,8 @@
     }
     if (inlineEditor) return;
     const fullPage = host.hasAttribute('data-auto-open');
-    const active = { controller: new AbortController(), link, host, topbar, title, prose };
+    const finish = () => { if (stopInlineEditor() && fullPage) location.assign(link.href); };
+    const active = { controller: new AbortController(), link, host, topbar, title, prose, finish, navigating: false, navSeq: null };
     inlineEditor = active;
     link.setAttribute('aria-busy', 'true');
     try {
@@ -955,6 +973,7 @@
       topbar.textContent = 'Loading editor…';
       host.hidden = topbar.hidden = false;
       link.hidden = title.hidden = prose.hidden = true;
+      root.dataset.mode = 'edit';
       document.querySelector('.ox-article')?.setAttribute('data-ox-editing', '');
       active.editor = await mountEditor({
         host, topbar, nonce: PAGE_NONCE, signal: active.controller.signal, initialMode: host.dataset.initialMode, editorVariant: host.dataset.editorVariant,
@@ -962,7 +981,7 @@
         endpoint: new URL(`../ajax/pages/${host.dataset.pageId}/doc`, SHELL_URL).href,
         pickers: new URL('../ajax/editor', SHELL_URL).href,
         loadMermaid,
-        onFinish: () => { if (stopInlineEditor() && fullPage) location.assign(link.href); },
+        onFinish: finish,
         onPublish: fullPage ? (result) => {
           stopInlineEditor(true);
           location.assign(result.page_url);
@@ -972,6 +991,9 @@
           location.assign(link.href);
         } : undefined,
       });
+      if (active.navigating && inlineEditor === active) {
+        active.editor.setNavigating?.(true);
+      }
     } catch (error) {
       if (active.controller.signal.aborted) return;
       stopInlineEditor(true);
@@ -1015,8 +1037,9 @@
     bindDialogFocusRestore();
     bindLibraryHeaderSync();
     showServerFlash();
-    const returnLink = $('#ox-editor-return');
-    if (returnLink && !inlineEditor) void beginInlineEditor(returnLink);
+    const returnLink = $('header.ox-top a#ox-editor-return[href]');
+    const autoHost = $('article.ox-article > #ox-editor-host[data-auto-open]');
+    if (returnLink && autoHost && !inlineEditor) void beginInlineEditor(returnLink);
     const create = $('#ox-create-draft[data-auto-start]');
     if (create && !create.dataset.submitted) {
       create.dataset.submitted = 'true';
@@ -1247,10 +1270,10 @@
     if (inlineEditor && !document.querySelector('dialog[open]')) {
       if (key === 'escape' && !event.defaultPrevented) {
         event.preventDefault();
-        stopInlineEditor();
+        inlineEditor.finish();
         return;
       }
-      if (mod && key === 'enter' && inlineEditor.editor) {
+      if (mod && key === 'enter' && !event.defaultPrevented && !event.isComposing && inlineEditor.editor) {
         event.preventDefault();
         void inlineEditor.editor.publish();
         return;
@@ -1371,6 +1394,11 @@
     removeUnusedNavigationStyle();
     saveSidebarUi();
     activeNavigateSeq += 1;
+    if (inlineEditor) {
+      inlineEditor.navigating = true;
+      inlineEditor.navSeq = activeNavigateSeq;
+      inlineEditor.editor?.setNavigating?.(true);
+    }
     if (!event.detail?.cached && event.detail?.url?.href) {
       const href = event.detail.url.href;
       const key = withoutHash(href);
