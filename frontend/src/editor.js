@@ -1453,11 +1453,18 @@ export async function mountEditor(options) {
   }
 
   region.addEventListener('keydown', (event) => {
-    if (dialog?.open) return;
-    if (event.key === 'Escape' && !commands.hidden) {
+    if (dialog?.open || document.querySelector('dialog[open]')) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.isComposing) {
       event.preventDefault();
       event.stopPropagation();
-      dismiss();
+      void submit();
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!commands.hidden) dismiss();
+      else onFinish();
     } else if (event.key === 'ArrowDown' && !commands.hidden && !commands.contains(event.target)) {
       event.preventDefault();
       commands.querySelector('button')?.focus();

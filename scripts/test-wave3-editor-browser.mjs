@@ -387,12 +387,21 @@ async function run() {
   );
   await click('a[data-ox-edit-href]');
   await cdp.waitFor(markdownVisible, 'reopen Markdown page to remove heading');
+  const mdDocUrl = requests.findLast(({ url }) => url.endsWith('/doc'))?.url || '';
+  assert.ok(mdDocUrl.endsWith('/doc'), `expected captured Markdown /doc URL, got ${mdDocUrl}`);
   await cdp.eval(`${markdownContent}.focus()`);
   await keys('a', 'KeyA', 2);
   await cdp.send('Input.insertText', { text: 'Markdown **body** without headings' });
   await cdp.waitFor(status('Draft saved'), 'heading-removed Markdown autosave');
-  await clickText('Publish');
-  await cdp.waitFor(visible('#prose'), 'heading-removed Markdown published');
+  // A2-8: Ctrl+Enter inside CodeMirror Markdown mode publishes verbatim Markdown without inserting a blank line.
+  await keys('Enter', 'Enter', 2);
+  await cdp.waitFor(visible('#prose'), 'heading-removed Markdown published via Ctrl+Enter');
+  const mdAfterCtrlEnter = await cdp.eval(`fetch(${JSON.stringify(mdDocUrl)}, { cache: 'no-store' }).then((r) => r.json())`);
+  assert.equal(
+    mdAfterCtrlEnter.raw_markdown,
+    'Markdown **body** without headings',
+    `A2-8 Ctrl+Enter in Markdown mode must publish verbatim without spurious blank lines: ${JSON.stringify(mdAfterCtrlEnter.raw_markdown)}`,
+  );
   await cdp.waitFor(
     "document.querySelectorAll('#ox-cmdk-dialog [id^=\"ox-cmdk-heading-\"]').length === 0",
     'command palette cleared removed heading after inline publish',
@@ -2377,68 +2386,39 @@ async function run() {
     if (action === 'remove') assert.equal(await cdp.eval("document.querySelector('header.ox-head [data-ox-reader-tag]')"), null);
   }
 
-  phase = 'Astra audit editor UI regressions (Markdown Ctrl+Enter, 64-bit drawing paste, Escape, stale recovery)';
-  // A2-8: Ctrl+Enter in Markdown mode publishes verbatim Markdown directly without going through Blocks.
-  await click('a[data-ox-edit-href]');
-  await cdp.waitFor(visible('.tiptap'), 'open editor for A2-8 Markdown Ctrl+Enter');
-  await clickText('Markdown');
-  await cdp.waitFor(visible('.cm-content'), 'switched to Markdown mode for A2-8');
-  await cdp.eval(`(() => {
-    const cm = document.querySelector('.cm-content');
-    const view = cm?.cmView?.view;
-    if (view) {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '# Shortcut Heading\\n\\nVerbatim *markdown* via Ctrl+Enter' } });
-    } else {
-      cm.focus();
-      document.execCommand('selectAll');
-      document.execCommand('insertText', false, '# Shortcut Heading\\n\\nVerbatim *markdown* via Ctrl+Enter');
-    }
-    cm.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
-  })()`);
-  await cdp.waitFor(visible('#prose'), 'Ctrl+Enter in Markdown mode published and returned to prose');
-  const afterShortcutMd = await cdp.eval(`document.querySelector('#prose')?.textContent ?? ''`);
-  assert.ok(
-    afterShortcutMd.includes('Shortcut Heading') && afterShortcutMd.includes('Verbatim markdown via Ctrl+Enter'),
-    `A2-8 Markdown Ctrl+Enter must publish verbatim Markdown: ${afterShortcutMd}`,
-  );
-
+  phase = 'Astra audit editor UI regressions (64-bit drawing paste, scoped return link, Escape)';
   // A2-12: Pasting drawing HTML without rawScene preserves exact 64-bit integer 9007199254740993.
   await click('a[data-ox-edit-href]');
-  await cdp.waitFor(visible('.cm-content'), 'reopen Markdown page for A2-12');
-  await clickText('Blocks');
-  await cdp.waitFor(visible('.tiptap'), 'switched to Blocks mode for A2-12');
+  await cdp.waitFor(visible('.tiptap'), 'open Blocks page for A2-12');
+  const readerDocUrl = requests.findLast(({ url }) => url.endsWith('/doc'))?.url || '';
+  assert.ok(readerDocUrl.endsWith('/doc'), `expected captured Blocks /doc URL, got ${readerDocUrl}`);
   await cdp.eval(`(() => {
     const root = document.querySelector('.tiptap');
-    const sceneJson = '{"elements":[{"id":"big-int-el"}],"seed":9007199254740993}';
-    const escaped = sceneJson.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-    const html = '<figure data-ox-node="drawing" data-ox-kind="excalidraw" data-ox-scene="' + escaped + '"><img src="/docs/logo.png" alt="BigInt"></figure>';
+    const payload = '{"kind":"excalidraw","src":"/docs/logo.png","alt":"BigInt","scene":{"elements":[{"id":"big-int-el"}],"seed":9007199254740993}}';
+    const escaped = payload.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+    const html = '<div class="ox-edit-drawing" data-ox-drawing="' + escaped + '"></div>';
     const dt = new DataTransfer();
     dt.setData('text/html', html);
     root.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   })()`);
-  await cdp.waitFor("document.querySelectorAll('.tiptap figure[data-ox-node=\"drawing\"], .tiptap .ox-edit-drawing').length >= 1",
+  await cdp.waitFor("document.querySelectorAll('.tiptap .ox-edit-drawing').length >= 1",
     'pasted drawing node rendered in Blocks mode');
   await clickText('Publish');
   await cdp.waitFor(visible('#prose'), 'published pasted 64-bit drawing scene');
-  const rawDocAfterBigInt = await cdp.eval(`(async () => {
-    const pageId = document.querySelector('a[data-ox-edit-href]')?.getAttribute('data-ox-page-id')
-      || document.querySelector('[data-ox-page-id]')?.getAttribute('data-ox-page-id');
-    const docUrl = ${JSON.stringify(`${fixture.base}/ajax/pages/`)} + pageId + '/doc';
-    return await fetch(docUrl, { cache: 'no-store' }).then((r) => r.text());
-  })()`);
+  const rawDocAfterBigInt = await cdp.eval(`fetch(${JSON.stringify(readerDocUrl)}, { cache: 'no-store' }).then((r) => r.text())`);
   assert.ok(
     rawDocAfterBigInt.includes('9007199254740993'),
     `A2-12 pasted drawing scene must preserve 64-bit integer 9007199254740993 verbatim: ${rawDocAfterBigInt.slice(0, 400)}`,
   );
 
   // A2-13 & A2-22: Full-page edit route respects scoped header return link and handles Escape cleanly.
-  const editHref = await cdp.eval(`document.querySelector('a[data-ox-edit-href]')?.getAttribute('data-ox-edit-href') || ''`);
+  const editHref = await cdp.eval(`document.querySelector('a[data-ox-edit-href]')?.getAttribute('href') || ''`);
   assert.ok(editHref.endsWith('/edit'), `expected /edit link, got ${editHref}`);
   await cdp.send('Page.navigate', { url: new URL(editHref, fixture.base).toString() });
   await cdp.waitFor(visible('.tiptap'), 'full-page edit route mounted');
   const returnLinkHref = await cdp.eval(`document.querySelector('header.ox-top a#ox-editor-return[href]')?.getAttribute('href') ?? ''`);
   assert.ok(returnLinkHref.length > 0 && !returnLinkHref.endsWith('/edit'), `A2-13 scoped return link present: ${returnLinkHref}`);
-  await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }))`);
+  await keys('Escape', 'Escape');
   await cdp.waitFor(visible('#prose'), 'A2-22 Escape in full-page edit cleanly returns to page view');
 
   await cdp.send('Network.deleteCookies', { name: fixture.cookie, url: fixture.base, path: '/docs' });

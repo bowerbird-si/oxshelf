@@ -3932,7 +3932,17 @@ async fn reactive_large_discussions_and_attachments_remain_bounded_and_actionabl
     wire_result(&wiki, &mut manager, "show_tab", json!([true]), json!({})).await?;
     wire_result(&wiki, &mut manager, "page_attachments", json!([true]), json!({})).await?;
     let last = wire_result(&wiki, &mut manager, "page_attachments", json!([true]), json!({})).await?;
-    assert!(last.contains("Attachment row 062") && !last.contains("Attachment row 001"));
+    let last_dom = dom_query::Document::fragment(last.as_str());
+    let dialog_list = last_dom.select("ul.ox-media-items").text();
+    let summary_list = last_dom.select("ul.ox-panel-list").text();
+    assert!(
+        dialog_list.contains("Attachment row 062") && !dialog_list.contains("Attachment row 001"),
+        "dialog list must paginate to page 3: {dialog_list}"
+    );
+    assert!(
+        summary_list.contains("Attachment row 001"),
+        "summary panel must preserve page-1 attachments while dialog paginates: {summary_list}"
+    );
     wire_result(
         &wiki,
         &mut manager,
