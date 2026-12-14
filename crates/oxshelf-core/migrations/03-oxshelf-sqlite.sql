@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_page_ancestors" (
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_ancestor_depth_idx" ON "__PREFIX__oxshelf_page_ancestors" (descendant_page_id, depth);
 
 CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_wikilinks" (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     from_page_id INTEGER NOT NULL,
     raw_target TEXT COLLATE BINARY NOT NULL,
     target_book_slug TEXT COLLATE BINARY,
@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_webhook_secrets" (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_webhook_deliveries" (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     webhook_id INTEGER NOT NULL,
     delivery_id TEXT COLLATE BINARY NOT NULL,
     event TEXT COLLATE BINARY NOT NULL,
@@ -272,7 +272,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wh_deliv_dedup_uq" ON "__PR
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_wh_deliv_hook_idx" ON "__PREFIX__oxshelf_webhook_deliveries" (webhook_id, created_at, id);
 
 CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_watch_digest_events" (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     recipient_user_id INTEGER NOT NULL,
     initiator_user_id INTEGER NOT NULL,
     kind TEXT COLLATE BINARY NOT NULL CHECK (kind IN ('page_creation','page_update','comment_creation','comment_mention')),

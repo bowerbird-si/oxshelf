@@ -1254,7 +1254,7 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace, target_kind: DbKind) -> Resu
             &parser,
         )
         .await?;
-        assert_eq!(report["matched"], true);
+        assert_eq!(report["matched"], true, "{report}");
         for table in GRAPH_TABLES {
             assert_eq!(report["authoritative"][table]["source"]["rows"], 1);
             assert_eq!(report["authoritative"][table]["matched"], true);

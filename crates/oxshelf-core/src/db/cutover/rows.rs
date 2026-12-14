@@ -26,6 +26,7 @@ pub(super) struct Column {
     pub(super) name: String,
     ty: Type,
     identity: bool,
+    sqlite_autoincrement: bool,
 }
 
 impl Column {
@@ -110,7 +111,8 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
             };
             let identity = match kind {
                 DbKind::Sqlite => {
-                    (table == "entities" && name == "id") || (sqlite_autoincrement && row.text(2)? == "pk")
+                    (table == "entities" && name == "id")
+                        || (row.text(2)? == "pk" && (sqlite_autoincrement || name == "id"))
                 }
                 _ => row.text(2)? == "sequence",
             };
@@ -118,6 +120,7 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
                 name: name.to_owned(),
                 ty,
                 identity,
+                sqlite_autoincrement,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -660,7 +663,7 @@ pub(super) async fn set_allocator_high_water(
             }
         }
         DbKind::Sqlite => {
-            if effective >= 1 {
+            if effective >= 1 && id_col.sqlite_autoincrement {
                 let effective = i64::try_from(effective)
                     .map_err(|_| Error::table("allocator high-water mark overflow", table))?;
                 let raw_name = format!("{}{table}", prefix.as_str());
