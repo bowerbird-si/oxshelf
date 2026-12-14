@@ -112,7 +112,9 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
             let identity = match kind {
                 DbKind::Sqlite => {
                     (table == "entities" && name == "id")
-                        || (row.text(2)? == "pk" && (sqlite_autoincrement || name == "id"))
+                        || (ty == Type::Integer
+                            && row.text(2)? == "pk"
+                            && (sqlite_autoincrement || name == "id"))
                 }
                 _ => row.text(2)? == "sequence",
             };
