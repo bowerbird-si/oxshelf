@@ -501,7 +501,7 @@ pub(super) async fn allocator_high_water(
     db: &mut DbConn,
     prefix: &TablePrefix,
     table: &str,
-) -> Result<Option<i64>> {
+) -> Result<Option<u64>> {
     let kind = db.kind();
     let cols = columns(db, prefix, table).await?;
     let Some(id_col) = cols.into_iter().find(|c| c.identity) else {
@@ -509,13 +509,16 @@ pub(super) async fn allocator_high_water(
     };
     let quoted = prefix.quoted_table(kind, table);
     let q_col = id_col.quoted(kind);
-    let max_row: i64 = db
-        .fetch_optional(sql(format!("SELECT COALESCE(MAX({q_col}), 0) FROM {quoted}")))
-        .await?
-        .map(|row| row.integer(0))
-        .transpose()?
-        .unwrap_or(0);
-    let seq_hwm = match kind {
+    // Avoid COALESCE(MAX(id), 0): MySQL/MariaDB widen COALESCE(BIGINT UNSIGNED, 0)
+    // to DECIMAL, which fails integer decoding, and u64 preserves unsigned IDs > i64::MAX
+    // until row-copy range validation reports the exact column/row overflow error.
+    let max_row: u64 = crate::db::query_scalar::<Option<u64>>(sqlx::AssertSqlSafe(format!(
+        "SELECT MAX({q_col}) FROM {quoted}"
+    )))
+    .fetch_one(&mut *db)
+    .await?
+    .unwrap_or(0);
+    let seq_hwm: u64 = match kind {
         DbKind::Sqlite if table == "entities" => {
             let seq_table = prefix.quoted_table(kind, "oxshelf_entity_sequence");
             db.fetch_optional(sql(format!("SELECT last_id FROM {seq_table} WHERE singleton=1")))
@@ -523,6 +526,7 @@ pub(super) async fn allocator_high_water(
                 .map(|row| row.integer(0))
                 .transpose()?
                 .unwrap_or(0)
+                .max(0) as u64
         }
         DbKind::Sqlite => {
             let has_seq = db
@@ -540,6 +544,7 @@ pub(super) async fn allocator_high_water(
                 .map(|row| row.integer(0))
                 .transpose()?
                 .unwrap_or(0)
+                .max(0) as u64
             } else {
                 0
             }
@@ -564,9 +569,9 @@ pub(super) async fn allocator_high_water(
                     let last_value = row.integer(0)?;
                     let is_called = row.integer(1)? != 0;
                     if is_called {
-                        last_value
+                        last_value.max(0) as u64
                     } else {
-                        last_value.saturating_sub(1).max(0)
+                        last_value.saturating_sub(1).max(0) as u64
                     }
                 } else {
                     0
@@ -588,21 +593,21 @@ pub(super) async fn allocator_high_water(
     Ok(Some(max_row.max(seq_hwm)))
 }
 
-fn parse_mysql_auto_increment(create_sql: &str) -> Option<i64> {
+fn parse_mysql_auto_increment(create_sql: &str) -> Option<u64> {
     let tail = create_sql.rsplit_once(')').map_or(create_sql, |(_, t)| t);
     let idx = tail.find("AUTO_INCREMENT=")?;
     let digits: String = tail[idx + "AUTO_INCREMENT=".len()..]
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
-    digits.parse::<i64>().ok()
+    digits.parse::<u64>().ok()
 }
 
 pub(super) async fn set_allocator_high_water(
     db: &mut DbConn,
     prefix: &TablePrefix,
     table: &str,
-    hwm: i64,
+    hwm: u64,
 ) -> Result<()> {
     let kind = db.kind();
     let cols = columns(db, prefix, table).await?;
@@ -611,16 +616,18 @@ pub(super) async fn set_allocator_high_water(
     };
     let quoted = prefix.quoted_table(kind, table);
     let q_col = id_col.quoted(kind);
-    let max_row: i64 = db
-        .fetch_optional(sql(format!("SELECT COALESCE(MAX({q_col}), 0) FROM {quoted}")))
-        .await?
-        .map(|row| row.integer(0))
-        .transpose()?
-        .unwrap_or(0);
+    let max_row: u64 = crate::db::query_scalar::<Option<u64>>(sqlx::AssertSqlSafe(format!(
+        "SELECT MAX({q_col}) FROM {quoted}"
+    )))
+    .fetch_one(&mut *db)
+    .await?
+    .unwrap_or(0);
     let effective = hwm.max(max_row);
     match kind {
         DbKind::Postgres => {
             if effective >= 1 {
+                let effective = i64::try_from(effective)
+                    .map_err(|_| Error::table("allocator high-water mark overflow", table))?;
                 db.execute(
                     sql("SELECT setval(pg_get_serial_sequence(?, ?), ?, TRUE)".into())
                         .bind(quoted.as_str())
@@ -639,6 +646,8 @@ pub(super) async fn set_allocator_high_water(
         }
         DbKind::Sqlite if table == "entities" => {
             if effective >= 1 {
+                let effective = i64::try_from(effective)
+                    .map_err(|_| Error::table("allocator high-water mark overflow", table))?;
                 let seq_table = prefix.quoted_table(kind, "oxshelf_entity_sequence");
                 db.execute(
                     sql(format!(
@@ -652,6 +661,8 @@ pub(super) async fn set_allocator_high_water(
         }
         DbKind::Sqlite => {
             if effective >= 1 {
+                let effective = i64::try_from(effective)
+                    .map_err(|_| Error::table("allocator high-water mark overflow", table))?;
                 let raw_name = format!("{}{table}", prefix.as_str());
                 let exists = db
                     .fetch_optional(

@@ -740,7 +740,7 @@ async fn semantics(db: &mut DbConn, prefix: &TablePrefix) -> Result<Semantics> {
     Ok(state)
 }
 
-type Allocators = BTreeMap<&'static str, i64>;
+type Allocators = BTreeMap<&'static str, u64>;
 
 async fn allocators(db: &mut DbConn, prefix: &TablePrefix, tables: &[&'static str]) -> Result<Allocators> {
     let mut state = BTreeMap::new();
