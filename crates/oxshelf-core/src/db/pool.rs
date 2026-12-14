@@ -168,6 +168,27 @@ impl DbConn {
         }
         Ok(())
     }
+
+    pub(crate) async fn show_create_table_mysql(
+        &mut self,
+        quoted_table: &str,
+    ) -> sqlx::Result<Option<String>> {
+        use sqlx::Row;
+        let Session::MySql(db) = &mut self.session else {
+            return Ok(None);
+        };
+        let row = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SHOW CREATE TABLE {quoted_table}")))
+            .fetch_optional(&mut **db)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let create_sql = row.try_get::<String, _>(1).or_else(|_| {
+            row.try_get::<Vec<u8>, _>(1)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        })?;
+        Ok(Some(create_sql))
+    }
 }
 
 impl DbTx {

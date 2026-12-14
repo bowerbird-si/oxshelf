@@ -907,8 +907,21 @@ async fn chromium_strict_csp_knowledge_graph() -> Result {
         let book = wiki.book("Browser Manual").await?;
         wiki.book("Empty Manual").await?;
         let parent = wiki.page(&book, "Browser Parent", "<p>Parent</p>").await?;
-        let _target = wiki
+        let target = wiki
             .page(&book, "Browser Target", &format!("<p>{XSS_ESCAPED}</p>"))
+            .await?;
+        // Pin updated_at outside the 60-second per-second relative-time window so
+        // hover + focus ETag revalidation deterministically produces [200, 304].
+        DbPool::from(f.pool.clone())
+            .acquire()
+            .await?
+            .execute(
+                Sql::new(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {} SET updated_at='2026-01-01 00:00:00' WHERE id=? AND type='page'",
+                    f.table("entities")
+                )))
+                .bind(i64::try_from(target.key.id)?),
+            )
             .await?;
         let source = wiki
             .page(

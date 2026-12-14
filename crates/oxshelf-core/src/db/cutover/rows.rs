@@ -577,12 +577,9 @@ pub(super) async fn allocator_high_water(
         }
         DbKind::MySql | DbKind::MariaDb => {
             // SHOW CREATE TABLE reflects the live InnoDB auto-increment counter rather than
-            // cached information_schema statistics.
-            let create_sql = db
-                .fetch_optional(sql(format!("SHOW CREATE TABLE {quoted}")))
-                .await?
-                .and_then(|row| row.text(1).ok().map(str::to_owned))
-                .unwrap_or_default();
+            // cached information_schema statistics; MySQL/MariaDB require the text protocol
+            // (unprepared raw SQL) for SHOW CREATE TABLE.
+            let create_sql = db.show_create_table_mysql(&quoted).await?.unwrap_or_default();
             parse_mysql_auto_increment(&create_sql)
                 .map(|next| next.saturating_sub(1))
                 .unwrap_or(0)
@@ -592,8 +589,9 @@ pub(super) async fn allocator_high_water(
 }
 
 fn parse_mysql_auto_increment(create_sql: &str) -> Option<i64> {
-    let idx = create_sql.find("AUTO_INCREMENT=")?;
-    let digits: String = create_sql[idx + "AUTO_INCREMENT=".len()..]
+    let tail = create_sql.rsplit_once(')').map_or(create_sql, |(_, t)| t);
+    let idx = tail.find("AUTO_INCREMENT=")?;
+    let digits: String = tail[idx + "AUTO_INCREMENT=".len()..]
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
