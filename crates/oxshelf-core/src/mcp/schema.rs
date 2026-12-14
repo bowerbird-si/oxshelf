@@ -64,6 +64,14 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
     let applied: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT migration FROM {ledger}")))
         .fetch_all(&mut *db)
         .await?;
+    let (known, _) = migration_names();
+    let known_set: std::collections::BTreeSet<&str> = known.iter().copied().collect();
+    let applied_set: std::collections::BTreeSet<&str> = applied.iter().map(String::as_str).collect();
+    if applied_set.len() != applied.len() || !applied_set.is_subset(&known_set) {
+        return Err(sqlx::Error::Protocol(
+            "oxshelf_migrations ledger contains unknown or duplicate migration rows".into(),
+        ));
+    }
     let record = format!("INSERT INTO {ledger} (migration) VALUES (?)");
     if !applied.iter().any(|name| name == PERMISSION) {
         let permissions = prefix.table("role_permissions");

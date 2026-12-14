@@ -1,0 +1,907 @@
+//! Regressions for the Astra 6.3 full-codebase audit (storage, cutover, exports,
+//! canonical document authority, drafts, webhooks, and embedding job coalescing).
+
+#[path = "common/multi_engine.rs"]
+mod multi_engine;
+
+use multi_engine::{Namespace, close};
+use oxshelf_core::{
+    DomainError,
+    attachments::{AttachmentService, AttachmentUpload},
+    collaboration::Tag,
+    config::OxShelfConfig,
+    db::{
+        DbKind, DbPool, Sql,
+        cutover::{Mode, cutover},
+        query_scalar,
+    },
+    doc::{PageDocDraftInput, PageDocPublishInput},
+    entities::{ContainerInput, FieldUpdate},
+    exports::{ExportFormat, ExportFormatter, ImportRepo},
+    jobs::{JobQueue, JobWorker},
+    media::MediaStorage,
+    models::EntityType,
+    references::{CrossLinkParser, ReferenceUpdater},
+    repository::Repository,
+    revisions::PageInput,
+    schema::{self, TablePrefix},
+    search::{EmbeddingIndexHook, SearchIndex},
+    ssr::SsrUrlValidator,
+    trash::TrashCan,
+    webhooks::{WebhookInput, WebhookRepo},
+};
+use oxshelf_mail::LogTransport;
+use serde_json::{Value, json};
+use sqlx::AssertSqlSafe;
+use std::io::{Read, Seek, Write};
+use std::sync::{Arc, atomic::AtomicBool};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn sqlite_fixture(prefix: &str) -> Result<(Namespace, DbPool, TablePrefix, Repository)> {
+    let ns = Namespace::create(DbKind::Sqlite).await?;
+    let pool = DbPool::connect(ns.kind, ns.url.as_str(), 4).await?;
+    let prefix = TablePrefix::new(prefix)?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool.clone(), prefix.clone())
+        .with_domain_hook(SearchIndex)
+        .with_domain_hook(ReferenceUpdater::default());
+    Ok((ns, pool, prefix, repo))
+}
+
+fn excalidraw_doc(text: &str, href: Option<&str>, scene_id: &str) -> Value {
+    let paragraph = if let Some(url) = href {
+        json!({
+            "type": "paragraph",
+            "content": [{
+                "type": "text",
+                "text": text,
+                "marks": [{"type": "link", "attrs": {"href": url}}]
+            }]
+        })
+    } else {
+        json!({
+            "type": "paragraph",
+            "content": [{"type": "text", "text": text}]
+        })
+    };
+    json!({
+        "type": "doc",
+        "content": [
+            paragraph,
+            {
+                "type": "drawing",
+                "attrs": {
+                    "kind": "excalidraw",
+                    "src": "/uploads/images/drawings/scene.png",
+                    "alt": "Architecture",
+                    "scene": {
+                        "elements": [{"id": scene_id, "type": "rectangle", "label": "nonnumeric-scene"}],
+                        "seed": 9007199254740993u64
+                    }
+                }
+            }
+        ]
+    })
+}
+
+/// A1-2, A1-3, and A1-10: Cutover preserves sequence/auto-increment high-water marks after
+/// trailing deletion, refuses normal migration while the cutover marker is present, and
+/// rejects unknown or duplicate ledger rows.
+#[tokio::test]
+async fn cutover_sequences_marker_guard_and_exact_ledger_validation() -> Result {
+    let (src_ns, src_pool, src_prefix, src_repo) = sqlite_fixture("a1src_").await?;
+    let (dst_ns, dst_pool, dst_prefix, _) = sqlite_fixture("a1dst_").await?;
+    let admin = src_repo.user_context(1).await?;
+
+    let book = src_repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Seq Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let keep = src_repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Keep"),
+                html: Some("<p>Keep</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let tail = src_repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Tail To Delete"),
+                html: Some("<p>Tail</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let tail_id = tail.entity.key.id;
+    let deletion_id = TrashCan::new(&src_repo)
+        .soft_destroy(&admin, tail.entity.key)
+        .await?;
+    TrashCan::new(&src_repo)
+        .destroy_from_deletion(&admin, deletion_id)
+        .await?;
+
+    // Cutover from source into a fresh destination namespace.
+    let fresh_ns = Namespace::create(DbKind::Sqlite).await?;
+    let fresh_prefix = TablePrefix::new("a1fresh_")?;
+    cutover(
+        Some((src_ns.url.as_str(), &src_prefix)),
+        (fresh_ns.url.as_str(), &fresh_prefix),
+        Mode::Copy {
+            confirm_offline_source: true,
+            verify: true,
+        },
+        &CrossLinkParser::default(),
+    )
+    .await?;
+
+    let fresh_pool = DbPool::connect(fresh_ns.kind, fresh_ns.url.as_str(), 4).await?;
+    let fresh_repo = Repository::new(fresh_pool.clone(), fresh_prefix.clone());
+    let fresh_admin = fresh_repo.user_context(1).await?;
+    let after_cutover = fresh_repo
+        .create_page(
+            &fresh_admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Allocated After Cutover"),
+                html: Some("<p>Fresh</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        after_cutover.entity.key.id > tail_id,
+        "new page ID {} must exceed deleted tail ID {} (keep={})",
+        after_cutover.entity.key.id,
+        tail_id,
+        keep.entity.key.id
+    );
+
+    // A1-3: Normal migrate_db must refuse a database carrying the cutover-in-progress marker.
+    let marker = dst_prefix.quoted_table(dst_pool.kind(), "oxshelf_cutover_in_progress_v1");
+    dst_pool
+        .acquire()
+        .await?
+        .execute(Sql::new(AssertSqlSafe(format!(
+            "CREATE TABLE {marker} (id INTEGER PRIMARY KEY)"
+        ))))
+        .await?;
+    assert!(
+        schema::migrate_db(&dst_pool, &dst_prefix).await.is_err(),
+        "normal migrate_db must fail when cutover marker table exists"
+    );
+
+    // A1-10: Unknown ledger rows must fail migration recognition.
+    dst_pool
+        .acquire()
+        .await?
+        .execute(Sql::new(AssertSqlSafe(format!("DROP TABLE {marker}"))))
+        .await?;
+    let ledger = dst_prefix.quoted_table(dst_pool.kind(), "oxshelf_migrations");
+    dst_pool
+        .acquire()
+        .await?
+        .execute(Sql::new(AssertSqlSafe(format!(
+            "INSERT INTO {ledger} (migration) VALUES ('2099_01_01_000000_unknown_row')"
+        ))))
+        .await?;
+    assert!(
+        schema::migrate_db(&dst_pool, &dst_prefix).await.is_err(),
+        "migrate_db must reject unknown migration rows"
+    );
+
+    close(&fresh_pool).await;
+    close(&dst_pool).await;
+    close(&src_pool).await;
+    fresh_ns.clean().await?;
+    dst_ns.clean().await?;
+    src_ns.clean().await?;
+    Ok(())
+}
+
+/// A1-4 and A1-8: Permanent deletion enqueues post-commit AttachmentCleanup jobs, cleans up
+/// unreferenced files in JobWorker, and handles extreme RECYCLE_BIN_LIFETIME without panicking.
+#[tokio::test]
+async fn trash_enqueues_attachment_cleanup_and_handles_extreme_lifetime() -> Result {
+    let (ns, pool, _prefix, repo) = sqlite_fixture("a1trash_").await?;
+    let admin = repo.user_context(1).await?;
+    let dir = tempfile::tempdir()?;
+    let config = OxShelfConfig::from_pairs([
+        ("APP_ENV", "local"),
+        ("APP_URL", "http://localhost:8080"),
+        ("STORAGE_TYPE", "local_secure"),
+    ])?;
+    let storage = MediaStorage::new(&config, dir.path())?;
+
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Trash Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Attachment Page"),
+                html: Some("<p>Body</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let mut tmp = tempfile::tempfile()?;
+    tmp.write_all(b"attachment payload bytes")?;
+    tmp.rewind()?;
+    let attached = AttachmentService::new(&repo, &storage)
+        .upload(
+            &admin,
+            page.entity.key.id,
+            AttachmentUpload {
+                name: "notes.txt".into(),
+                file: tmp.into(),
+                len: 24,
+            },
+        )
+        .await?;
+    let attachments_table = _prefix.quoted_table(pool.kind(), "attachments");
+    let rel_path: String = query_scalar(AssertSqlSafe(format!(
+        "SELECT path FROM {attachments_table} WHERE id=?"
+    )))
+    .bind(attached.id)
+    .fetch_one(&pool)
+    .await?;
+    let disk_file = dir
+        .path()
+        .join("storage")
+        .join(rel_path.trim_start_matches('/'));
+    assert!(disk_file.exists(), "expected stored attachment at {}", disk_file.display());
+
+    // Permanent delete removes DB row and enqueues Job::AttachmentCleanup; file stays until worker runs.
+    let trash = TrashCan::new(&repo);
+    let deletion_id = trash.soft_destroy(&admin, page.entity.key).await?;
+    trash.destroy_from_deletion(&admin, deletion_id).await?;
+    assert!(
+        disk_file.exists(),
+        "attachment file should be cleaned asynchronously by JobWorker after commit"
+    );
+
+    // Running JobWorker deletes the now-unreferenced file cleanly.
+    let validator = SsrUrlValidator::new("", false);
+    let worker = JobWorker::new(&repo, &validator, &LogTransport).with_import_storage(&storage);
+    assert!(worker.run_next().await?);
+    assert!(
+        !disk_file.exists(),
+        "AttachmentCleanup job must remove unreferenced file"
+    );
+
+    // A1-8: Extreme RECYCLE_BIN_LIFETIME values must never panic or delete fresh trash entries.
+    let other_page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Fresh Trash"),
+                html: Some("<p>Keep</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    trash.soft_destroy(&admin, other_page.entity.key).await?;
+    for days in [i32::MAX, 365_000_000, -1, i32::MIN] {
+        trash.auto_clear_old(days).await?;
+    }
+    assert_eq!(trash.list_deletions(&admin).await?.len(), 1);
+
+    close(&pool).await;
+    ns.clean().await?;
+    Ok(())
+}
+
+/// A1-5, A1-6, A1-7, A1-9: Portable ZIP rewrites active Markdown {{@id}} includes (leaving
+/// code spans/fences literal), produces deterministic bytes across repeated exports,
+/// preserves extensionless and long-extension attachment names, and CrossLinkParser::from_app_url
+/// accepts plain local http URLs independently of MCP config.
+#[tokio::test]
+async fn portable_zip_markdown_includes_determinism_extensions_and_app_url_parser() -> Result {
+    // A1-7: CrossLinkParser::from_app_url works independent of production/MCP checks.
+    assert!(CrossLinkParser::from_app_url("http://localhost:8080/wiki").is_ok());
+    assert!(CrossLinkParser::from_app_url("https://docs.example.test/kb").is_ok());
+    assert!(CrossLinkParser::from_app_url("ftp://example.test").is_err());
+    assert!(CrossLinkParser::from_app_url("https://user:pass@example.test").is_err());
+
+    let (ns, pool, _prefix, repo) = sqlite_fixture("a1zip_").await?;
+    let admin = repo.user_context(1).await?;
+    let dir = tempfile::tempdir()?;
+    let config = OxShelfConfig::from_pairs([
+        ("APP_ENV", "local"),
+        ("APP_URL", "http://localhost:8080"),
+    ])?;
+    let storage = MediaStorage::new(&config, dir.path())?;
+
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Portable Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let target = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Included Target"),
+                markdown: Some("# Target Heading\n\nIncluded paragraph."),
+                editor: Some("markdown"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let tid = target.entity.key.id;
+    let referrer_md = format!(
+        "Active include: {{{{@{tid}}}}}\nSection include: {{{{@{tid}#target-heading}}}}\n\nInline code: `{{{{@{tid}}}}}`\n\n```md\n{{{{@{tid}}}}}\n```"
+    );
+    let referrer = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Referrer Page"),
+                markdown: Some(&referrer_md),
+                editor: Some("markdown"),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // A1-9: Attach both an extensionless file and a >10 char extension file (.webmanifest).
+    let att_svc = AttachmentService::new(&repo, &storage);
+    for (fname, data) in [
+        ("Makefile", b"all:\n\t@echo ok\n".as_slice()),
+        ("site.webmanifest", b"{\"name\":\"OxShelf\"}".as_slice()),
+    ] {
+        let mut f = tempfile::tempfile()?;
+        f.write_all(data)?;
+        f.rewind()?;
+        att_svc
+            .upload(
+                &admin,
+                referrer.entity.key.id,
+                AttachmentUpload {
+                    name: fname.into(),
+                    file: f.into(),
+                    len: data.len() as u64,
+                },
+            )
+            .await?;
+    }
+
+    // A1-6: Two consecutive ZIP exports of unchanged content must be byte-for-byte identical.
+    let formatter = ExportFormatter::new(&repo, &admin, &storage, &config);
+    let doc1 = formatter.load(book.entity.key, ExportFormat::Zip).await?;
+    let mut zip1 = formatter.zip(&doc1).await?;
+    let mut bytes1 = Vec::new();
+    zip1.file.read_to_end(&mut bytes1)?;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let doc2 = formatter.load(book.entity.key, ExportFormat::Zip).await?;
+    let mut zip2 = formatter.zip(&doc2).await?;
+    let mut bytes2 = Vec::new();
+    zip2.file.read_to_end(&mut bytes2)?;
+    assert_eq!(bytes1, bytes2, "ZIP export must be deterministic across identical snapshots");
+
+    // Import into a clean second database (allocating fresh page IDs!) and verify A1-5 & A1-9.
+    let (dst_ns, dst_pool, _dst_prefix, dst_repo) = sqlite_fixture("a1zipdst_").await?;
+    let dst_admin = dst_repo.user_context(1).await?;
+    let dst_dir = tempfile::tempdir()?;
+    let dst_storage = MediaStorage::new(&config, dst_dir.path())?;
+    for i in 0..5 {
+        dst_repo
+            .create_book(
+                &dst_admin,
+                &ContainerInput {
+                    name: &format!("Offset Book {i}"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+    let imports = ImportRepo::new(&dst_repo, &dst_storage, 50 * 1024 * 1024);
+    let stored = imports.store(&dst_admin, bytes1).await?;
+    let imported = imports.run(&dst_admin, stored.id, None, &config).await?;
+    let imported_book_id = imported.attributes["id"].as_u64().ok_or("missing imported book id")?;
+
+    let tree = dst_repo.visible_book_tree_meta(&dst_admin, imported_book_id).await?;
+    let mut new_target_id = None;
+    let mut new_referrer_id = None;
+    for row in tree {
+        if row.entity.key.kind == EntityType::Page {
+            if row.entity.name == "Included Target" {
+                new_target_id = Some(row.entity.key.id);
+            } else if row.entity.name == "Referrer Page" {
+                new_referrer_id = Some(row.entity.key.id);
+            }
+        }
+    }
+    let new_tid = new_target_id.ok_or("missing imported target page")?;
+    let new_rid = new_referrer_id.ok_or("missing imported referrer page")?;
+    assert_ne!(new_tid, tid, "destination page ID must differ from source page ID");
+
+    let imported_referrer = dst_repo
+        .visible_page(&dst_admin, new_rid)
+        .await?
+        .ok_or("missing imported referrer")?;
+    assert!(
+        imported_referrer.markdown.contains(&format!("Active include: {{{{@{new_tid}}}}}")),
+        "active Markdown include must remap to new ID {new_tid}: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer
+            .markdown
+            .contains(&format!("Section include: {{{{@{new_tid}#target-heading}}}}")),
+        "section Markdown include must remap to new ID {new_tid}: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer.markdown.contains(&format!("Inline code: `{{{{@{tid}}}}}`")),
+        "inline code include must stay literal: {}",
+        imported_referrer.markdown
+    );
+    assert!(
+        imported_referrer.markdown.contains(&format!("```md\n{{{{@{tid}}}}}\n```")),
+        "fenced code include must stay literal: {}",
+        imported_referrer.markdown
+    );
+
+    // Check extensionless and .webmanifest attachments imported cleanly.
+    let (imported_atts, _) = AttachmentService::new(&dst_repo, &dst_storage)
+        .list_page(&dst_admin, new_rid, 25, 0)
+        .await?;
+    assert_eq!(imported_atts.len(), 2);
+    assert!(imported_atts.iter().any(|a| a.name == "Makefile"));
+    assert!(imported_atts.iter().any(|a| a.name == "site.webmanifest"));
+
+    close(&dst_pool).await;
+    close(&pool).await;
+    dst_ns.clean().await?;
+    ns.clean().await?;
+    Ok(())
+}
+
+/// A2-1/A3-1, A2-3, A2-4, A2-5, A2-6, A2-11, A3-9, A3-15:
+/// Canonical URL migration, REST/MCP/restore private draft preservation, HTML-backed private
+/// draft preservation across wysiwyg & wysiwyg2024, stale draft sources, default template
+/// canonical scenes, webhook event clamping, and embedding job coalescing.
+#[tokio::test]
+async fn canonical_docs_drafts_templates_webhooks_and_embedding_coalescing() -> Result {
+    let (ns, pool, prefix, base_repo) = sqlite_fixture("a2core_").await?;
+    let emb_enabled = Arc::new(AtomicBool::new(true));
+    let repo = base_repo.with_domain_hook(EmbeddingIndexHook::shared(Arc::clone(&emb_enabled)));
+    let admin = repo.user_context(1).await?;
+
+    let book = repo
+        .create_book(
+            &admin,
+            &ContainerInput {
+                name: "Audit Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // A2-1 / A3-1: Canonical URL migration across published page, historical revision, and private draft.
+    let page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("URL Migration Page"),
+                html: Some("<p>seed</p>"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let pid = page.entity.key.id;
+    let opened = repo.load_page_doc_for_edit(&admin, pid).await?;
+    let doc_v1 = excalidraw_doc("Visit old v1", Some("https://old.example/docs/v1"), "scene-v1");
+    let mut pub1 = PageDocPublishInput::new(doc_v1, opened.revision_count, opened.draft_generation);
+    // A3-15: publishing with tags must coalesce duplicate EmbedPage jobs into one.
+    pub1.tags = Some(vec![Tag {
+        name: "topic".into(),
+        value: "migration".into(),
+    }]);
+    let p1 = repo.publish_page_doc(&admin, pid, &pub1).await?;
+
+    let jobs_table = prefix.quoted_table(pool.kind(), "jobs");
+    let rev_jobs: i64 = query_scalar(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {jobs_table} WHERE payload LIKE '%\"page_id\":{pid},\"expected_revision\":{},%'",
+        p1.page.revision_count
+    )))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(rev_jobs, 1, "publish_page_doc with tags must emit exactly 1 EmbedPage job");
+
+    // Publish v2 so v1 is a historical revision, then save a private block draft with old URL + scene.
+    let doc_v2 = excalidraw_doc("Visit old v2", Some("https://old.example/docs/v2"), "scene-v2");
+    let p2 = repo
+        .publish_page_doc(
+            &admin,
+            pid,
+            &PageDocPublishInput::new(doc_v2, p1.page.revision_count, p1.draft_generation),
+        )
+        .await?;
+    let doc_draft = excalidraw_doc(
+        "Visit old draft",
+        Some("https://old.example/docs/draft"),
+        "scene-draft",
+    );
+    repo.save_page_doc_draft(
+        &admin,
+        pid,
+        &PageDocDraftInput::new(
+            doc_draft,
+            i32::try_from(p2.page.revision_count)?,
+            p2.draft_generation,
+        ),
+    )
+    .await?;
+
+    // Run canonical URL rewrite inside a transaction.
+    {
+        let mut tx = repo.begin_domain_transaction().await?;
+        let (pages_rewritten, revs_rewritten) = repo
+            .rewrite_canonical_docs_urls_on(tx.conn(), "https://old.example", "https://new.example")
+            .await?;
+        tx.commit().await?;
+        assert_eq!(pages_rewritten, 1);
+        assert!(revs_rewritten >= 3, "expected v1, v2, and private draft rewritten");
+    }
+
+    // Verify private draft kept its scene AND rewrote its URL.
+    let after_url = repo.load_page_doc_for_edit(&admin, pid).await?;
+    assert!(after_url.has_draft && after_url.block_source && after_url.lossless);
+    assert_eq!(
+        after_url.doc.as_json()["content"][0]["content"][0]["marks"][0]["attrs"]["href"],
+        "https://new.example/docs/draft"
+    );
+    assert_eq!(
+        after_url.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "scene-draft"
+    );
+    // Discard draft and verify published v2 kept its scene AND rewrote its URL.
+    assert!(
+        repo.discard_page_doc_draft(&admin, pid, after_url.draft_generation)
+            .await?
+    );
+    let published_v2 = repo.load_page_doc_for_edit(&admin, pid).await?;
+    assert!(published_v2.block_source && published_v2.lossless);
+    assert_eq!(
+        published_v2.doc.as_json()["content"][0]["content"][0]["marks"][0]["attrs"]["href"],
+        "https://new.example/docs/v2"
+    );
+    assert_eq!(
+        published_v2.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "scene-v2"
+    );
+
+    // Restore historical v1 revision and verify its canonical scene + rewritten URL survive restore!
+    let revs = repo.list_revisions(&admin, pid).await?;
+    let v1_rev = revs
+        .iter()
+        .find(|r| r.html.contains("https://new.example/docs/v1"))
+        .ok_or("missing rewritten v1 revision")?;
+    repo.restore_revision(&admin, pid, v1_rev.id).await?;
+    let restored = repo.load_page_doc_for_edit(&admin, pid).await?;
+    assert!(restored.block_source && restored.lossless);
+    assert_eq!(
+        restored.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "scene-v1"
+    );
+
+    // A2-3 & A2-5: Same-account REST/MCP (api_update_page) and restore_revision must preserve
+    // an existing private block+scene draft as a recoverable stale draft!
+    let draft_before_api = excalidraw_doc("Unpublished private scene", None, "private-keep-scene");
+    let saved_priv = repo
+        .save_page_doc_draft(
+            &admin,
+            pid,
+            &PageDocDraftInput::new(
+                draft_before_api,
+                i32::try_from(restored.revision_count)?,
+                restored.draft_generation,
+            ),
+        )
+        .await?;
+    repo.api_update_page(
+        &admin,
+        pid,
+        &PageInput {
+            html: Some("<p>External API publish</p>"),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .await?;
+    let stale_after_api = repo.load_page_doc_for_edit(&admin, pid).await?;
+    let stale = stale_after_api
+        .stale_draft
+        .as_ref()
+        .ok_or("same-account API update must preserve private draft as stale")?;
+    assert_eq!(
+        stale.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "private-keep-scene"
+    );
+    assert_eq!(stale.draft_generation, saved_priv.draft_generation);
+    assert_eq!(repo.load_stale_draft_sources(&admin, pid).await?, Some((None, None)));
+
+    // Also verify restore_revision preserves the private draft (including a Markdown draft!).
+    repo.discard_page_doc_draft(&admin, pid, stale.draft_generation)
+        .await?;
+    let md_page = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Restore Draft Preserve"),
+                markdown: Some("# Rev 1"),
+                editor: Some("markdown"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let mp_id = md_page.entity.key.id;
+    let first_rev = repo.list_revisions(&admin, mp_id).await?[0].id;
+    repo.update_page(
+        &admin,
+        mp_id,
+        &PageInput {
+            markdown: Some("# Rev 2"),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mp_open = repo.load_page_doc_for_edit(&admin, mp_id).await?;
+    repo.save_markdown_doc_draft(
+        &admin,
+        mp_id,
+        &PageInput {
+            markdown: Some("# Private Markdown Work"),
+            expected_revision_count: Some(mp_open.revision_count),
+            ..Default::default()
+        },
+        mp_open.draft_generation,
+        false,
+    )
+    .await?;
+    repo.restore_revision(&admin, mp_id, first_rev).await?;
+    let mp_after_restore = repo.load_page_doc_for_edit(&admin, mp_id).await?;
+    assert!(
+        mp_after_restore.stale_draft.is_some(),
+        "restore_revision must preserve acting author's private Markdown draft as stale"
+    );
+    assert_eq!(
+        repo.load_stale_draft_sources(&admin, mp_id).await?,
+        Some((Some("# Private Markdown Work".into()), None))
+    );
+
+    // A2-4 & A2-6: HTML-backed private drafts on both wysiwyg and wysiwyg2024 report
+    // html_source=true and survive save_doc_draft_title verbatim; unversioned legacy calls fail.
+    for legacy_editor in ["wysiwyg", "wysiwyg2024"] {
+        let lp = repo
+            .create_page(
+                &admin,
+                book.entity.key.id,
+                None,
+                &PageInput {
+                    name: Some(&format!("Legacy {legacy_editor}")),
+                    editor: Some(legacy_editor),
+                    html: Some("<p>Published base</p>"),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let lid = lp.entity.key.id;
+        let unique_html = "<p>Keep <sub>subscript</sub> verbatim</p>";
+        repo.save_draft(
+            &admin,
+            lid,
+            &PageInput {
+                html: Some(unique_html),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let state = repo.load_page_doc_for_edit(&admin, lid).await?;
+        assert!(
+            state.html_source,
+            "{legacy_editor} HTML-backed private draft must set html_source=true"
+        );
+        assert_eq!(state.raw_html.as_deref(), Some(unique_html));
+        let next_gen = repo
+            .save_doc_draft_title(
+                &admin,
+                lid,
+                &format!("Renamed {legacy_editor}"),
+                state.revision_count,
+                state.draft_generation,
+            )
+            .await?;
+        assert!(next_gen > state.draft_generation);
+        let reloaded = repo.load_page_doc_for_edit(&admin, lid).await?;
+        assert_eq!(reloaded.title, format!("Renamed {legacy_editor}"));
+        assert_eq!(reloaded.raw_html.as_deref(), Some(unique_html));
+        assert!(matches!(
+            repo.save_draft(
+                &admin,
+                lid,
+                &PageInput {
+                    html: Some("<p>Stale</p>"),
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(DomainError::DraftGenerationConflict { .. })
+        ));
+        assert!(matches!(
+            repo.destroy_user_draft(&admin, lid).await,
+            Err(DomainError::DraftGenerationConflict { .. })
+        ));
+        repo.destroy_user_draft_checked(&admin, lid, Some(next_gen))
+            .await?;
+    }
+
+    // A2-11: Book default template and chapter override preserve canonical drawing scenes.
+    let book_tpl = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Book Drawing Template"),
+                html: Some("<p>seed</p>"),
+                template: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let bt_open = repo.load_page_doc_for_edit(&admin, book_tpl.entity.key.id).await?;
+    let mut bt_pub = PageDocPublishInput::new(
+        excalidraw_doc("Book template body", None, "book-tpl-scene"),
+        bt_open.revision_count,
+        bt_open.draft_generation,
+    );
+    bt_pub.template = Some(true);
+    repo.publish_page_doc(&admin, book_tpl.entity.key.id, &bt_pub)
+        .await?;
+    repo.update_container(
+        &admin,
+        book.entity.key,
+        &ContainerInput {
+            name: "Audit Book",
+            default_template_id: FieldUpdate::Set(Some(book_tpl.entity.key.id)),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let draft_from_book_tpl = repo.create_draft_page(&admin, book.entity.key.id, None).await?;
+    let loaded_book_tpl = repo
+        .load_page_doc_for_edit(&admin, draft_from_book_tpl.entity.key.id)
+        .await?;
+    assert!(loaded_book_tpl.block_source && loaded_book_tpl.lossless);
+    assert_eq!(
+        loaded_book_tpl.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "book-tpl-scene"
+    );
+
+    // Chapter override with a different canonical drawing scene.
+    let chapter_tpl = repo
+        .create_page(
+            &admin,
+            book.entity.key.id,
+            None,
+            &PageInput {
+                name: Some("Chapter Drawing Template"),
+                html: Some("<p>seed</p>"),
+                template: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ct_open = repo
+        .load_page_doc_for_edit(&admin, chapter_tpl.entity.key.id)
+        .await?;
+    let mut ct_pub = PageDocPublishInput::new(
+        excalidraw_doc("Chapter template body", None, "chapter-tpl-scene"),
+        ct_open.revision_count,
+        ct_open.draft_generation,
+    );
+    ct_pub.template = Some(true);
+    repo.publish_page_doc(&admin, chapter_tpl.entity.key.id, &ct_pub)
+        .await?;
+    let chapter = repo
+        .create_chapter(
+            &admin,
+            book.entity.key.id,
+            &ContainerInput {
+                name: "Override Chapter",
+                default_template_id: FieldUpdate::Set(Some(chapter_tpl.entity.key.id)),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let draft_from_chapter = repo
+        .create_draft_page(&admin, book.entity.key.id, Some(chapter.entity.key.id))
+        .await?;
+    let loaded_ch_tpl = repo
+        .load_page_doc_for_edit(&admin, draft_from_chapter.entity.key.id)
+        .await?;
+    assert_eq!(
+        loaded_ch_tpl.doc.as_json()["content"][1]["attrs"]["scene"]["elements"][0]["id"],
+        "chapter-tpl-scene"
+    );
+
+    // A3-9: Webhook event lengths 100, 101, and 120 clamp safely to <= 100 chars on enqueue.
+    let hook_id = WebhookRepo::new(&repo)
+        .save(
+            &admin,
+            None,
+            WebhookInput {
+                name: "Audit Hook",
+                endpoint: "https://example.test/hook",
+                events: &["all"],
+                active: true,
+                timeout: 10,
+            },
+        )
+        .await?;
+    let queue = JobQueue::new(&repo);
+    for len in [100usize, 101, 120] {
+        let ev = "e".repeat(len);
+        let jid = queue
+            .enqueue_webhook(hook_id, json!({"event": ev, "text": "test"}))
+            .await?;
+        let payload: String = query_scalar(AssertSqlSafe(format!(
+            "SELECT payload FROM {jobs_table} WHERE id=?"
+        )))
+        .bind(jid)
+        .fetch_one(&pool)
+        .await?;
+        let parsed: Value = serde_json::from_str(&payload)?;
+        let stored_event = parsed["event"].as_str().unwrap_or_default();
+        assert_eq!(stored_event.chars().count(), 100);
+    }
+
+    close(&pool).await;
+    ns.clean().await?;
+    Ok(())
+}

@@ -267,6 +267,7 @@ pub async fn cutover(
     require_empty(&mut to, prefixes.to).await?;
     let verify_copy = matches!(mode, Mode::Copy { verify: true, .. });
     let before = watermark(&mut from, prefixes.from, &tables).await?;
+    let before_allocators = allocators(&mut from, prefixes.from, &tables).await?;
     let source_semantic = semantics(&mut from, prefixes.from).await?;
     ensure_drained(&mut from, prefixes.from).await?;
 
@@ -281,6 +282,7 @@ pub async fn cutover(
         &mut to,
         &prefixes,
         &tables,
+        &before_allocators,
         source_version,
         parser,
     )
@@ -298,6 +300,7 @@ pub async fn cutover(
         )
         .await?;
         if before != watermark(&mut from, prefixes.from, &tables).await?
+            || before_allocators != allocators(&mut from, prefixes.from, &tables).await?
             || source_semantic != semantics(&mut from, prefixes.from).await?
             || source_version != classify(&mut from, prefixes.from).await?
         {
@@ -683,15 +686,16 @@ async fn check_source_ledger(
     expected: impl Iterator<Item = &'static str>,
 ) -> Result<()> {
     let applied = ledger(db, prefix, table).await?;
-    let expected: BTreeSet<_> = expected.collect();
+    let expected_vec: Vec<&'static str> = expected.collect();
+    let expected_set: BTreeSet<_> = expected_vec.iter().copied().collect();
     let actual: BTreeSet<_> = applied.iter().map(String::as_str).collect();
-    if !actual.is_subset(&expected) {
+    if !actual.is_subset(&expected_set) {
         return Err(Error::table(
             "source ledger contains unknown applied migrations",
             table,
         ));
     }
-    if actual != expected || actual.len() != applied.len() {
+    if !schema::validate_ledger_exact(&applied, expected_vec) {
         return Err(Error::table(
             "source ledger has missing or duplicate migration batches",
             table,
@@ -736,12 +740,25 @@ async fn semantics(db: &mut DbConn, prefix: &TablePrefix) -> Result<Semantics> {
     Ok(state)
 }
 
+type Allocators = BTreeMap<&'static str, i64>;
+
+async fn allocators(db: &mut DbConn, prefix: &TablePrefix, tables: &[&'static str]) -> Result<Allocators> {
+    let mut state = BTreeMap::new();
+    for &table in tables {
+        if let Some(hwm) = rows::allocator_high_water(db, prefix, table).await? {
+            state.insert(table, hwm);
+        }
+    }
+    Ok(state)
+}
+
 async fn import(
     from: &mut DbConn,
     target: &DbPool,
     to: &mut DbConn,
     prefixes: &Endpoints<'_>,
-    tables: &[&str],
+    tables: &[&'static str],
+    source_allocators: &Allocators,
     source: Source,
     parser: &CrossLinkParser,
 ) -> Result<()> {
@@ -764,10 +781,13 @@ async fn import(
         // The resolver can use an existing edge to disambiguate a reused slug.
         // Transfer edge keys only, never the derived surrogate IDs.
         rows::copy(from, &mut tx, prefixes, "references", SEMANTIC[1].1).await?;
-        for table in
-            owned_tables().filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
-        {
-            rows::reset_sequences(&mut tx, prefixes.to, table).await?;
+        if !tx.kind().mysql_family() {
+            for table in owned_tables()
+                .filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
+            {
+                let hwm = source_allocators.get(table).copied().unwrap_or(0);
+                rows::set_allocator_high_water(&mut tx, prefixes.to, table, hwm).await?;
+            }
         }
         Ok::<(), Error>(())
     }
@@ -777,12 +797,24 @@ async fn import(
         return Err(error);
     }
     tx.commit().await?;
+    if to.kind().mysql_family() {
+        // MySQL/MariaDB ALTER TABLE ... AUTO_INCREMENT implicitly commits; apply outside the data tx.
+        for table in owned_tables()
+            .filter(|t| tables.contains(t) || SEMANTIC.iter().any(|(name, _)| name == t))
+        {
+            let hwm = source_allocators.get(table).copied().unwrap_or(0);
+            rows::set_allocator_high_water(to, prefixes.to, table, hwm).await?;
+        }
+    }
     if source != Source::OxShelf {
-        schema::migrate_db(target, prefixes.to).await.map_err(|_| {
-            Error::new("could not apply the OxShelf additive migrations to the imported BookStack database")
-        })?;
+        schema::migrate_db_for_cutover(target, prefixes.to)
+            .await
+            .map_err(|_| {
+                Error::new("could not apply the OxShelf additive migrations to the imported BookStack database")
+            })?;
         for table in ADDITIVE {
-            rows::reset_sequences(to, prefixes.to, table).await?;
+            let hwm = source_allocators.get(table).copied().unwrap_or(0);
+            rows::set_allocator_high_water(to, prefixes.to, table, hwm).await?;
         }
     }
     let repo = Repository::new(target.clone(), prefixes.to.clone());
@@ -858,7 +890,7 @@ async fn verify(
     from: &mut DbConn,
     to: &mut DbConn,
     prefixes: &Endpoints<'_>,
-    tables: &[&str],
+    tables: &[&'static str],
     source: Source,
     source_semantic: Option<&Semantics>,
     mode: &str,
@@ -993,10 +1025,24 @@ async fn verify(
         }
         Some(valid)
     };
+    let src_allocators = allocators(from, prefixes.from, tables).await?;
+    let dst_allocators = allocators(to, prefixes.to, tables).await?;
+    let mut allocator_report = BTreeMap::new();
+    for (&table, &src_hwm) in &src_allocators {
+        let dst_hwm = dst_allocators.get(table).copied().unwrap_or(0);
+        let ok = dst_hwm >= src_hwm;
+        if !ok && !mismatches.contains(&table) {
+            mismatches.push(table);
+        }
+        allocator_report.insert(
+            table,
+            json!({"matched": ok, "source": src_hwm, "target": dst_hwm}),
+        );
+    }
     Ok(json!({
         "mode": mode, "source": source_kind(source), "verified": true,
         "semantic_verified": source_semantic.is_some(),
         "matched": mismatches.is_empty(), "mismatch_count": mismatches.len(), "mismatches": mismatches,
-        "authoritative": authoritative, "semantic": semantic, "bookstack_additive_seed_matched": raw_additions,
+        "authoritative": authoritative, "allocators": allocator_report, "semantic": semantic, "bookstack_additive_seed_matched": raw_additions,
     }))
 }

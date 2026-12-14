@@ -1336,6 +1336,48 @@ impl EmbeddingIndexHook {
     }
 }
 
+impl EmbeddingIndex {
+    /// Schedules an embedding refresh for a published page inside an active database
+    /// transaction whenever semantic embeddings are enabled, the page already has indexed
+    /// vectors, or an unreserved `EmbedPage` job is already queued for that page.
+    pub(crate) async fn schedule_refresh_on_prefix(
+        db: &mut DbConn,
+        prefix: &TablePrefix,
+        page_id: u64,
+        force_enabled: bool,
+    ) -> DomainResult<()> {
+        let Some(snapshot) = load_published_page_on(db, prefix, page_id).await? else {
+            return Self::delete_page_on(db, prefix, page_id).await;
+        };
+        let should_enqueue = if force_enabled {
+            true
+        } else {
+            let table = prefix.quoted_table(db.kind(), "oxshelf_page_embeddings");
+            let has_vectors: Option<i32> = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT 1 FROM {table} WHERE page_id=? LIMIT 1"
+            )))
+            .bind(page_id)
+            .fetch_optional(&mut *db)
+            .await?;
+            has_vectors.is_some()
+                || JobQueue::has_pending_embed_page_on_prefix(db, prefix, page_id).await?
+        };
+        if !should_enqueue {
+            return Ok(());
+        }
+        let content_hash = page_content_hash(&snapshot.name, &snapshot.html, &snapshot.tags);
+        JobQueue::enqueue_embed_page_on_prefix(
+            db,
+            prefix,
+            page_id,
+            snapshot.revision_count,
+            content_hash,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 impl DomainHook for EmbeddingIndexHook {
     fn on_entity_event<'a>(
         &'a self,

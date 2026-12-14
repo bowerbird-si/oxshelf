@@ -1863,8 +1863,20 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
             )
                 .into_response());
         }
+        let expected_generation = match req
+            .form
+            .get("expected_draft_generation")
+            .or_else(|| req.query.get("expected_draft_generation"))
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                raw.parse::<u64>()
+                    .map_err(|_| Failure::Invalid("Invalid expected_draft_generation"))?,
+            ),
+            None => None,
+        };
         let draft = match repo
-            .save_draft(
+            .save_draft_checked(
                 actor,
                 id,
                 &PageInput {
@@ -1873,6 +1885,7 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
                     markdown: req.form.get("markdown"),
                     ..Default::default()
                 },
+                expected_generation,
             )
             .await
         {
@@ -1885,6 +1898,19 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
                         "code": "conversion_loss_confirmation_required",
                         "message": list.join(" "),
                         "warnings": list
+                    })),
+                )
+                    .into_response());
+            }
+            Err(oxshelf_core::DomainError::DraftGenerationConflict { expected, actual }) => {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "status": "error",
+                        "code": "draft_generation_conflict",
+                        "message": "A newer draft exists. Reload the editor before saving.",
+                        "expected_draft_generation": expected,
+                        "draft_generation": actual
                     })),
                 )
                     .into_response());
@@ -2349,8 +2375,38 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         ["ajax", "page", id, "save-draft"] => ajax_page(req, number(id)?, true).await,
         ["page-revisions", "user-drafts", id] if req.method == Method::DELETE => {
             let id = number(id)?;
-            req.app.repo.destroy_user_draft(req.actor()?, id).await?;
-            Ok(StatusCode::OK.into_response())
+            let expected_generation = match req
+                .form
+                .get("expected_draft_generation")
+                .or_else(|| req.query.get("expected_draft_generation"))
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| Failure::Invalid("Invalid expected_draft_generation"))?,
+                ),
+                None => None,
+            };
+            match req
+                .app
+                .repo
+                .destroy_user_draft_checked(req.actor()?, id, expected_generation)
+                .await
+            {
+                Ok(()) => Ok(StatusCode::OK.into_response()),
+                Err(oxshelf_core::DomainError::DraftGenerationConflict { expected, actual }) => Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "status": "error",
+                        "code": "draft_generation_conflict",
+                        "message": "A newer draft exists. Reload the editor before discarding.",
+                        "expected_draft_generation": expected,
+                        "draft_generation": actual
+                    })),
+                )
+                    .into_response()),
+                Err(error) => Err(error.into()),
+            }
         }
         ["permissions", "form-row", kind, id] if get(req) => {
             let actor = req.actor()?;

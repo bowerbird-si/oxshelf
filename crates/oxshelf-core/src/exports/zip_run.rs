@@ -29,6 +29,7 @@ use super::{
 #[derive(Default)]
 struct ZipImportReferences {
     urls: HashMap<(&'static str, i64), String>,
+    page_ids: HashMap<i64, u64>,
     drawings: HashMap<i64, i64>,
 }
 
@@ -39,14 +40,54 @@ impl ZipImportReferences {
         }
     }
 
+    fn insert_page_id(&mut self, source_id: Option<i64>, target_id: u64) {
+        if let Some(id) = source_id {
+            self.page_ids.insert(id, target_id);
+        }
+    }
+
     fn rewrite(&self, input: Option<&str>) -> String {
         ZipReferenceParser::parse_references(input.unwrap_or_default(), |kind, id| {
             self.urls.get(&(kind, id)).cloned()
         })
     }
 
+    fn rewrite_includes(&self, input: &str) -> String {
+        if self.page_ids.is_empty() || !input.contains("{{@[[bsexport:page:") {
+            return input.to_owned();
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(pos) = rest.find("{{@[[bsexport:page:") {
+            out.push_str(&rest[..pos]);
+            let after_prefix = &rest[pos + "{{@[[bsexport:page:".len()..];
+            if let Some(close_tok) = after_prefix.find("]]") {
+                let id_part = &after_prefix[..close_tok];
+                let after_tok = &after_prefix[close_tok + 2..];
+                if let Some(close_inc) = after_tok.find("}}") {
+                    let tail = &after_tok[..close_inc];
+                    if (tail.is_empty() || (tail.starts_with('#') && !tail.contains(['\r', '\n', '}'])))
+                        && let Ok(src_id) = id_part.parse::<i64>()
+                        && let Some(&new_id) = self.page_ids.get(&src_id)
+                    {
+                        out.push_str(&format!("{{{{@{new_id}{tail}}}}}"));
+                        rest = &after_tok[close_inc + 2..];
+                        continue;
+                    }
+                }
+            }
+            out.push_str("{{@[[bsexport:page:");
+            rest = after_prefix;
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn rewrite_page(&self, input: Option<&str>) -> String {
-        ZipReferenceParser::replace_drawing_ids(&self.rewrite(input), |id| self.drawings.get(&id).copied())
+        let includes_rewritten = self.rewrite_includes(input.unwrap_or_default());
+        ZipReferenceParser::replace_drawing_ids(&self.rewrite(Some(&includes_rewritten)), |id| {
+            self.drawings.get(&id).copied()
+        })
     }
 }
 
@@ -141,6 +182,7 @@ impl<'a> ZipImportRunner<'a> {
                 self.entity_url(db, entity).await?,
             );
             if let Body::Page(page) = item.body {
+                refs.insert_page_id(page.id, entity.key.id);
                 self.page_media(db, entity.key.id, page, &mut refs).await?;
             }
         }

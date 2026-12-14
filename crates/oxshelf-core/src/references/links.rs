@@ -100,6 +100,36 @@ impl CrossLinkParser {
         }
     }
 
+    /// Configures the origin and mount directly from an `http://` or `https://` application URL,
+    /// without invoking server startup or transport-security validation.
+    ///
+    /// ```
+    /// use oxshelf_core::references::{CrossLinkParser, CrossLinkTarget};
+    /// let parser = CrossLinkParser::from_app_url("http://localhost:8080/kb").unwrap();
+    /// assert_eq!(
+    ///     parser.parse_target("http://localhost:8080/kb/link/42"),
+    ///     Some(CrossLinkTarget::Permalink(42))
+    /// );
+    /// ```
+    pub fn from_app_url(raw: &str) -> Result<Self, &'static str> {
+        let trimmed = raw.trim();
+        let url = Url::parse(trimmed).map_err(|_| "invalid application URL")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("invalid application URL");
+        }
+        let mount = url.path().trim_end_matches('/').to_owned();
+        Ok(Self {
+            origin: Some(url),
+            mount,
+        })
+    }
+
     /// Lists the hrefs of anchors that use a supported local entity URL shape.
     ///
     /// The reference store additionally resolves these paths to published rows.
@@ -221,6 +251,10 @@ impl CrossLinkParser {
             replacement.path(),
             parsed.suffix
         ))
+    }
+
+    pub(super) fn rewrite_href(&self, href: &str, paths: &HashMap<Target, Target>) -> Option<String> {
+        self.rewrite(href, paths)
     }
 
     pub(super) fn rewrite_html(&self, html: &str, paths: &HashMap<Target, Target>) -> Option<String> {

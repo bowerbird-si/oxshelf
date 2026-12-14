@@ -1,7 +1,6 @@
 use std::io::{self, Write};
 
 use oxshelf_core::{
-    config::OxShelfConfig,
     db::cutover::{Mode, cutover},
     references::CrossLinkParser,
     schema::TablePrefix,
@@ -59,10 +58,10 @@ pub(super) async fn execute(
     let parser = if matches!(mode, Mode::Copy { .. }) {
         let env_url = std::env::var("APP_URL").ok();
         if let Some(app_url) = args.value("app-url").or(env_url.as_deref()) {
-            let Ok(config) = OxShelfConfig::from_pairs([("APP_URL", app_url)]) else {
+            let Ok(parser) = CrossLinkParser::from_app_url(app_url) else {
                 return usage(err, "invalid application URL");
             };
-            CrossLinkParser::from_config(&config)
+            parser
         } else {
             CrossLinkParser::default()
         }

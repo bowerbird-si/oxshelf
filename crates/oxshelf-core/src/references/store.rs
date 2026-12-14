@@ -532,6 +532,7 @@ async fn slug(db: &mut DbConn, prefix: &TablePrefix, book: Option<u64>) -> Domai
 pub struct ReferenceUpdater {
     parser: CrossLinkParser,
     content: ContentOptions,
+    embeddings_enabled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ReferenceUpdater {
@@ -540,7 +541,25 @@ impl ReferenceUpdater {
         Self {
             parser: CrossLinkParser::from_config(config),
             content: ContentOptions::from_config(config),
+            embeddings_enabled: None,
         }
+    }
+
+    /// Links this updater to a shared semantic-embeddings toggle so rewritten pages
+    /// schedule embedding refreshes atomically whenever embeddings are active.
+    ///
+    /// ```
+    /// use std::sync::{Arc, atomic::AtomicBool};
+    /// use oxshelf_core::references::ReferenceUpdater;
+    /// let updater = ReferenceUpdater::default().with_embeddings_enabled(Arc::new(AtomicBool::new(true)));
+    /// let _ = updater;
+    /// ```
+    pub fn with_embeddings_enabled(
+        mut self,
+        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.embeddings_enabled = Some(enabled);
+        self
     }
 
     /// Remaps the links between copies after every new entity exists.
@@ -699,16 +718,57 @@ impl ReferenceUpdater {
         paths: &HashMap<Target, Target>,
         actor: Option<u32>,
     ) -> DomainResult<()> {
-        let html = self.parser.rewrite_html(&source.html, paths);
-        let markdown = self.parser.rewrite_markdown(&source.markdown, paths);
-        if html.is_none() && markdown.is_none() {
-            return Ok(());
-        }
-        let html = html.as_deref().unwrap_or(&source.html);
         let id = source.entity.key.id;
         let entities = prefix.quoted_table(db.kind(), "entities");
         if let Some(count) = source.revision_count {
-            let markdown = markdown.as_deref().unwrap_or(&source.markdown);
+            let canonical_doc = crate::doc::storage::load_canonical_doc_on_prefix(
+                db,
+                prefix,
+                id,
+                &source.html,
+                &source.markdown,
+            )
+            .await?;
+            let rewritten_canonical = if let Some(doc) = canonical_doc.as_ref() {
+                match crate::doc::rewrite_doc_urls(
+                    doc,
+                    |href| self.parser.rewrite_href(href, paths),
+                    |_| None,
+                ) {
+                    Ok(Some(updated)) => {
+                        let new_html = crate::doc::render_html(&updated)?;
+                        let new_md = crate::doc::render_markdown(&updated)?;
+                        let new_text = crate::doc::render_plain_text(&updated);
+                        Some((updated, new_html, new_md, new_text))
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        return Err(DomainError::Invalid(
+                            "canonical page document could not be rewritten losslessly",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let (new_doc, html_owned, md_owned, text_owned) = if let Some((doc, h, m, t)) = rewritten_canonical {
+                (Some(doc), h, m, t)
+            } else if canonical_doc.is_some() {
+                // Canonical doc exists and had no matching links to rewrite.
+                return Ok(());
+            } else {
+                let html = self.parser.rewrite_html(&source.html, paths);
+                let markdown = self.parser.rewrite_markdown(&source.markdown, paths);
+                if html.is_none() && markdown.is_none() {
+                    return Ok(());
+                }
+                (
+                    None,
+                    html.unwrap_or_else(|| source.html.clone()),
+                    markdown.unwrap_or_else(|| source.markdown.clone()),
+                    source.text.clone(),
+                )
+            };
             let revision = count
                 .checked_add(1)
                 .and_then(|n| i32::try_from(n).ok())
@@ -716,33 +776,70 @@ impl ReferenceUpdater {
             let pages = prefix.quoted_table(db.kind(), "entity_page_data");
             let versions = prefix.quoted_table(db.kind(), "page_revisions");
             crate::db::query(AssertSqlSafe(format!(
-                "UPDATE {pages} SET html=?,markdown=?,revision_count=? WHERE page_id=?"
+                "UPDATE {pages} SET html=?,text=?,markdown=?,revision_count=? WHERE page_id=?"
             )))
-            .bind(html)
-            .bind(markdown)
+            .bind(&html_owned)
+            .bind(&text_owned)
+            .bind(&md_owned)
             .bind(revision)
             .bind(id)
             .execute(&mut *db)
             .await?;
-            crate::doc::storage::invalidate_page_doc(db, prefix, id).await?;
-            crate::db::query(AssertSqlSafe(format!(
+            if let Some(doc) = new_doc.as_ref() {
+                crate::doc::storage::write_canonical_doc_on_prefix(
+                    db,
+                    prefix,
+                    id,
+                    doc,
+                    &html_owned,
+                    &md_owned,
+                )
+                .await?;
+            } else {
+                crate::doc::storage::invalidate_page_doc(db, prefix, id).await?;
+            }
+            let rev_id = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {versions} (page_id,name,html,text,created_by,created_at,updated_at,slug,book_slug,type,markdown,summary,revision_number)
                  VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,?,'version',?,'System auto-update of internal links',?)"
-            ))).bind(id).bind(&source.entity.name).bind(html).bind(&source.text).bind(actor)
-                .bind(&source.entity.slug).bind(source.book_slug.as_deref().unwrap_or_default())
-                .bind(markdown).bind(revision).execute(&mut *db).await?;
+            )))
+            .bind(id)
+            .bind(&source.entity.name)
+            .bind(&html_owned)
+            .bind(&text_owned)
+            .bind(actor)
+            .bind(&source.entity.slug)
+            .bind(source.book_slug.as_deref().unwrap_or_default())
+            .bind(&md_owned)
+            .bind(revision)
+            .insert_id(&mut *db)
+            .await?;
+            if let Some(doc) = new_doc.as_ref() {
+                let rev_u32 = u32::try_from(rev_id)
+                    .map_err(|_| DomainError::Invalid("revision ID exceeds storage range"))?;
+                crate::doc::storage::write_revision_doc_on_prefix(db, prefix, rev_u32, doc).await?;
+            }
             if let Some(limit) = self.content.revision_limit {
                 crate::db::query(AssertSqlSafe(format!(
                     "DELETE FROM {versions} WHERE id IN (SELECT id FROM
                      (SELECT id FROM {versions} WHERE page_id=? AND type='version' ORDER BY created_at{},id DESC LIMIT 10 OFFSET ?) excess)", db.kind().desc()
                 ))).bind(id).bind(limit).execute(&mut *db).await?;
             }
+            // Keep semantic embeddings aligned with the bumped page revision inside the same tx.
+            let embeddings_enabled = self
+                .embeddings_enabled
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+            crate::search::EmbeddingIndex::schedule_refresh_on_prefix(db, prefix, id, embeddings_enabled)
+                .await?;
         } else {
+            let Some(html) = self.parser.rewrite_html(&source.html, paths) else {
+                return Ok(());
+            };
             let containers = prefix.quoted_table(db.kind(), "entity_container_data");
             crate::db::query(AssertSqlSafe(format!(
                 "UPDATE {containers} SET description_html=? WHERE entity_id=? AND entity_type=?"
             )))
-            .bind(html)
+            .bind(&html)
             .bind(id)
             .bind(source.entity.key.kind.as_str())
             .execute(&mut *db)

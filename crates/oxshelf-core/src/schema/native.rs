@@ -32,7 +32,11 @@ pub(super) fn additive_ddl(kind: DbKind) -> &'static str {
     }
 }
 
-pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
+pub(super) async fn migrate(
+    pool: &DbPool,
+    prefix: &TablePrefix,
+    allow_cutover_marker: bool,
+) -> Result<Baseline, MigrationError> {
     let kind = pool.kind();
     let mut tx = pool.begin_write().await?;
     if kind == DbKind::Postgres {
@@ -49,6 +53,11 @@ pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Basel
         .iter()
         .map(|row| row.text(0).map(str::to_owned))
         .collect::<sqlx::Result<_>>()?;
+    if !allow_cutover_marker
+        && tables.contains(&format!("{}{}", prefix.as_str(), super::CUTOVER_MARKER))
+    {
+        return Err(MigrationError::Incompatible);
+    }
     let existing = super::table_names()
         .filter(|table| tables.contains(&format!("{}{table}", prefix.as_str())))
         .count();
@@ -80,9 +89,9 @@ pub(super) async fn migrate(pool: &DbPool, prefix: &TablePrefix) -> Result<Basel
             .await?;
         let names = ledger
             .iter()
-            .map(|row| row.text(0))
-            .collect::<sqlx::Result<BTreeSet<_>>>()?;
-        if names.len() != LEDGER.lines().count() || !LEDGER.lines().all(|name| names.contains(name)) {
+            .map(|row| row.text(0).map(str::to_owned))
+            .collect::<sqlx::Result<Vec<_>>>()?;
+        if !super::validate_ledger_exact(&names, LEDGER.lines()) {
             return Err(MigrationError::Incompatible);
         }
         Baseline::Existing
@@ -138,7 +147,7 @@ async fn seed(tx: &mut DbTx, prefix: &TablePrefix) -> sqlx::Result<()> {
     Ok(())
 }
 
-async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Result<()> {
+async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> Result<(), MigrationError> {
     let kind = tx.kind();
     let ledger = prefix.quoted_table(kind, "oxshelf_migrations");
     let applied = if exists {
@@ -148,11 +157,16 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
         create_ledger(tx, prefix).await?;
         Vec::new()
     };
-    let applied = applied
+    let applied_vec = applied
         .iter()
-        .map(|row| row.text(0))
-        .collect::<sqlx::Result<BTreeSet<_>>>()?;
+        .map(|row| row.text(0).map(str::to_owned))
+        .collect::<sqlx::Result<Vec<_>>>()?;
     let (batches, permission_batch) = super::additive_migrations();
+    let allowed: BTreeSet<&str> = batches.iter().copied().collect();
+    let applied: BTreeSet<&str> = applied_vec.iter().map(String::as_str).collect();
+    if applied.len() != applied_vec.len() || !applied.is_subset(&allowed) {
+        return Err(MigrationError::Incompatible);
+    }
     let record = format!("INSERT INTO {ledger} (migration) VALUES (?)");
     if !applied.contains(permission_batch) {
         let permissions = prefix.quoted_table(kind, "role_permissions");
@@ -175,7 +189,9 @@ async fn additive(tx: &mut DbTx, prefix: &TablePrefix, exists: bool) -> sqlx::Re
     }
     let ddl: Vec<_> = additive_ddl(kind).split("-- batch").collect();
     if ddl.len() != batches.len() - 1 {
-        return Err(sqlx::Error::Protocol("invalid additive DDL batch count".into()));
+        return Err(MigrationError::Database(sqlx::Error::Protocol(
+            "invalid additive DDL batch count".into(),
+        )));
     }
     for (name, ddl) in batches
         .iter()

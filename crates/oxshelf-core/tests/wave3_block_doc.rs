@@ -1886,10 +1886,31 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
             },
         )
         .await?;
-    let link = from_html("<p><a href=\"/books/document-notes/page/target\">Read target</a></p>")
-        .doc
-        .as_json()
-        .clone();
+    let scene = json!({
+        "elements": [{"id": "scene-node-1", "type": "rectangle", "text": "Keep me across rename"}]
+    });
+    let link = json!({
+        "type": "doc",
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [{
+                    "type": "text",
+                    "text": "Read target",
+                    "marks": [{"type": "link", "attrs": {"href": "/books/document-notes/page/target"}}]
+                }]
+            },
+            {
+                "type": "drawing",
+                "attrs": {
+                    "kind": "excalidraw",
+                    "src": "/uploads/images/drawings/diagram.png",
+                    "alt": "Diagram",
+                    "scene": scene
+                }
+            }
+        ]
+    });
     let draft = repo
         .save_page_doc_draft(actor, id, &autosave(link.clone(), unchanged.revision_count, 0)?)
         .await?;
@@ -1925,11 +1946,47 @@ async fn source_authority(f: &Fixture, book: u64) -> Result {
     let table = f.table("oxshelf_page_extensions");
     assert_eq!(
         f.scalar(format!(
-            "SELECT COUNT(*) FROM {table} WHERE page_id={id} AND doc IS NULL"
+            "SELECT COUNT(*) FROM {table} WHERE page_id={id} AND doc IS NOT NULL"
         ))
         .await?,
         1
     );
+    let after_rename = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(after_rename.block_source && after_rename.lossless);
+    assert_eq!(
+        after_rename.doc.as_json()["content"][0]["content"][0]["marks"][0]["attrs"]["href"],
+        "/books/document-notes/page/renamed-target"
+    );
+    assert_eq!(
+        after_rename.doc.as_json()["content"][1]["attrs"]["scene"],
+        scene,
+        "automatic internal-link rewrite must preserve canonical drawing scene verbatim"
+    );
+
+    // Move the target to another book and verify canonical doc + scene survive move too.
+    let other_book = repo
+        .create_book(
+            actor,
+            &ContainerInput {
+                name: "Moved Target Book",
+                ..Default::default()
+            },
+        )
+        .await?;
+    repo.move_page(actor, target.entity.key.id, other_book.entity.key.id, None)
+        .await?;
+    let after_move = repo.load_page_doc_for_edit(actor, id).await?;
+    assert!(after_move.block_source && after_move.lossless);
+    assert_eq!(
+        after_move.doc.as_json()["content"][0]["content"][0]["marks"][0]["attrs"]["href"],
+        "/books/moved-target-book/page/renamed-target"
+    );
+    assert_eq!(
+        after_move.doc.as_json()["content"][1]["attrs"]["scene"],
+        scene,
+        "target move link rewrite must preserve canonical drawing scene verbatim"
+    );
+    let changed = repo.visible_page(actor, id).await?.ok_or("lost link source")?;
 
     // Direct external changes, even ones that bypass the repository's hooks,
     // are detected by the stored source hash during an editor read.
@@ -2578,16 +2635,37 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
             assert_eq!(reopened2.doc.as_json(), &block2);
             assert_eq!(reopened2.title, "Private Legacy Title v2");
             assert!(!reopened2.lossless && !reopened2.conversion_warnings.is_empty());
-            // A title-only legacy save on a published page with an active block
-            // draft must preserve the private block doc and its conversion
+            // An unversioned legacy save or discard must refuse to overwrite/delete an
+            // active v2-managed draft.
+            assert!(matches!(
+                repo.save_draft(
+                    actor,
+                    id,
+                    &PageInput {
+                        name: Some("Unversioned Overwrite"),
+                        ..Default::default()
+                    },
+                )
+                .await,
+                Err(DomainError::DraftGenerationConflict { expected: 0, actual })
+                    if actual == saved2.draft_generation
+            ));
+            assert!(matches!(
+                repo.destroy_user_draft(actor, id).await,
+                Err(DomainError::DraftGenerationConflict { expected: 0, actual })
+                    if actual == saved2.draft_generation
+            ));
+            // A generation-checked title-only legacy save on a published page with an
+            // active block draft must preserve the private block doc and its conversion
             // warnings while updating the title and advancing the generation.
-            repo.save_draft(
+            repo.save_draft_checked(
                 actor,
                 id,
                 &PageInput {
                     name: Some("Private Legacy Title v3"),
                     ..Default::default()
                 },
+                Some(saved2.draft_generation),
             )
             .await?;
             let reopened3 = repo.load_page_doc_for_edit(actor, id).await?;
@@ -2595,16 +2673,17 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
             assert_eq!(reopened3.title, "Private Legacy Title v3");
             assert_eq!(reopened3.doc.as_json(), &block2);
             assert!(!reopened3.lossless && !reopened3.conversion_warnings.is_empty());
-            // A subsequent body-only legacy save (name omitted) must preserve
-            // the existing private draft title rather than reverting to the
+            // A subsequent generation-checked body-only legacy save (name omitted) must
+            // preserve the existing private draft title rather than reverting to the
             // published page title.
-            repo.save_draft(
+            repo.save_draft_checked(
                 actor,
                 id,
                 &PageInput {
                     html: Some("<p style=\"color:red\">Body-only legacy update</p>"),
                     ..Default::default()
                 },
+                Some(reopened3.draft_generation),
             )
             .await?;
             let reopened4 = repo.load_page_doc_for_edit(actor, id).await?;
@@ -2779,15 +2858,30 @@ async fn legacy_draft_upgrade(f: &Fixture) -> Result {
     assert_eq!(reopened_unpublished.doc.as_json(), &block_unpublished);
     assert!(!reopened_unpublished.lossless && !reopened_unpublished.conversion_warnings.is_empty());
 
-    // Title-only legacy save on an unpublished page with a block autosave must
-    // advance the generation and surface the new title on reopen.
-    repo.save_draft(
+    // Unversioned legacy save must refuse to overwrite an unpublished v2 block draft.
+    assert!(matches!(
+        repo.save_draft(
+            actor,
+            draft_id,
+            &PageInput {
+                name: Some("Unversioned Unpublished Overwrite"),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(DomainError::DraftGenerationConflict { expected: 0, actual })
+            if actual == saved_unpublished.draft_generation
+    ));
+    // Generation-checked title-only legacy save on an unpublished page with a block
+    // autosave must advance the generation and surface the new title on reopen.
+    repo.save_draft_checked(
         actor,
         draft_id,
         &PageInput {
             name: Some("Renamed Unpublished Draft"),
             ..Default::default()
         },
+        Some(saved_unpublished.draft_generation),
     )
     .await?;
     let after_title_only = repo.load_page_doc_for_edit(actor, draft_id).await?;

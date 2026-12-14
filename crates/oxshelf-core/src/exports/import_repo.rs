@@ -271,8 +271,17 @@ impl<'a> ImportRepo<'a> {
             return Err(DomainError::Storage.into());
         }
         let table = self.repo.table("imports");
+        enum StoreOutcome {
+            PreCommit(DomainError),
+            CommitUncertain(DomainError),
+        }
         let result = async {
-            let mut tx = self.repo.pool.begin_write().await?;
+            let mut tx = self
+                .repo
+                .pool
+                .begin_write()
+                .await
+                .map_err(|e| StoreOutcome::PreCommit(e.into()))?;
             let inserted = crate::db::query(AssertSqlSafe(format!(
                 "INSERT INTO {table} (name,size,type,path,metadata,created_by,created_at,updated_at)
              VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
@@ -284,17 +293,28 @@ impl<'a> ImportRepo<'a> {
             .bind(metadata)
             .bind(actor.id())
             .insert_id(&mut *tx)
-            .await?;
+            .await
+            .map_err(|e| StoreOutcome::PreCommit(e.into()))?;
             let id = inserted as u32;
-            let event = self.audit(&mut tx, actor, "import_create", id, &name).await?;
-            self.repo.commit_with_activities(tx, [&event]).await?;
-            Ok::<_, DomainError>(id)
+            let event = self
+                .audit(&mut tx, actor, "import_create", id, &name)
+                .await
+                .map_err(|e| StoreOutcome::PreCommit(e.into()))?;
+            self.repo
+                .commit_with_activities(tx, [&event])
+                .await
+                .map_err(StoreOutcome::CommitUncertain)?;
+            Ok::<_, StoreOutcome>(id)
         }
         .await;
         let id = match result {
             Ok(id) => id,
-            Err(error) => {
+            Err(StoreOutcome::PreCommit(error)) => {
                 let _ = self.storage.delete(Disk::Import, &path).await;
+                return Err(error.into());
+            }
+            Err(StoreOutcome::CommitUncertain(error)) => {
+                self.reconcile_import_after_uncertain_commit(&path).await;
                 return Err(error.into());
             }
         };
@@ -351,23 +371,39 @@ impl<'a> ImportRepo<'a> {
             attachments: Vec::new(),
             activities: Vec::new(),
         };
+        enum RunOutcome {
+            PreCommit(DomainError),
+            CommitUncertain(DomainError),
+        }
         let result = async {
-            let entity = runner.run(&mut tx, parent).await?;
+            let entity = runner
+                .run(&mut tx, parent)
+                .await
+                .map_err(RunOutcome::PreCommit)?;
             crate::db::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
                 .bind(id)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(|e| RunOutcome::PreCommit(e.into()))?;
             let job = JobQueue::new(self.repo)
                 .enqueue_import_cleanup_on(&mut tx, path.clone())
-                .await?;
-            runner
-                .activities
-                .push(self.audit(&mut tx, actor, "import_delete", id, &name).await?);
-            runner
-                .activities
-                .push(self.audit(&mut tx, actor, "import_run", id, &name).await?);
-            self.repo.commit_with_activities(tx, &runner.activities).await?;
-            Ok::<_, DomainError>((entity, job))
+                .await
+                .map_err(|e| RunOutcome::PreCommit(e.into()))?;
+            runner.activities.push(
+                self.audit(&mut tx, actor, "import_delete", id, &name)
+                    .await
+                    .map_err(|e| RunOutcome::PreCommit(e.into()))?,
+            );
+            runner.activities.push(
+                self.audit(&mut tx, actor, "import_run", id, &name)
+                    .await
+                    .map_err(|e| RunOutcome::PreCommit(e.into()))?,
+            );
+            self.repo
+                .commit_with_activities(tx, &runner.activities)
+                .await
+                .map_err(RunOutcome::CommitUncertain)?;
+            Ok::<_, RunOutcome>((entity, job))
         }
         .await;
         match result {
@@ -375,7 +411,7 @@ impl<'a> ImportRepo<'a> {
                 self.try_cleanup(job, &path).await;
                 Ok(entity)
             }
-            Err(error) => {
+            Err(RunOutcome::PreCommit(error)) => {
                 crate::media::ImageService::new(self.repo, self.storage)
                     .clean_created(&runner.images)
                     .await;
@@ -385,6 +421,42 @@ impl<'a> ImportRepo<'a> {
                     }
                 }
                 Err(error.into())
+            }
+            Err(RunOutcome::CommitUncertain(error)) => {
+                crate::media::ImageService::new(self.repo, self.storage)
+                    .clean_created_after_uncertain_commit(&runner.images)
+                    .await;
+                crate::attachments::AttachmentService::new(self.repo, self.storage)
+                    .clean_created_after_uncertain_commit(&runner.attachments)
+                    .await;
+                Err(error.into())
+            }
+        }
+    }
+
+    async fn reconcile_import_after_uncertain_commit(&self, path: &str) {
+        let Ok(mut tx) = self.repo.pool.begin_write().await else {
+            log::warn!("Retaining staged import archive after uncertain commit: database unavailable");
+            return;
+        };
+        if let Err(error) = self.repo.lock_domain(&mut tx).await {
+            log::warn!("Retaining staged import archive after uncertain commit: {error}");
+            return;
+        }
+        let table = self.repo.table("imports");
+        match crate::db::query_scalar::<i64>(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE path=?"
+        )))
+        .bind(path)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(0) => {
+                let _ = self.storage.delete(Disk::Import, path).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("Retaining staged import archive after reconciliation error: {error}");
             }
         }
     }

@@ -235,6 +235,17 @@ pub enum MigrationError {
     Database(#[from] sqlx::Error),
 }
 
+pub(crate) const CUTOVER_MARKER: &str = "oxshelf_cutover_in_progress_v1";
+
+pub(crate) fn validate_ledger_exact(
+    applied: &[String],
+    expected: impl IntoIterator<Item = &'static str>,
+) -> bool {
+    let expected: BTreeSet<&'static str> = expected.into_iter().collect();
+    let actual: BTreeSet<&str> = applied.iter().map(String::as_str).collect();
+    actual.len() == applied.len() && actual == expected
+}
+
 /// Installs a fresh baseline or recognizes an already migrated BookStack database.
 ///
 /// Holds a MySQL advisory lock on a dedicated connection. DDL auto-commits on
@@ -251,7 +262,7 @@ pub enum MigrationError {
 /// ```
 pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
     let mut conn = migration_lock(pool, prefix).await?;
-    migrate_locked(&mut conn, prefix).await
+    migrate_locked(&mut conn, prefix, false).await
 }
 
 /// Applies OxShelf-only additions without changing the BookStack migration ledger.
@@ -268,6 +279,7 @@ pub async fn migrate(pool: &MySqlPool, prefix: &TablePrefix) -> Result<Baseline,
 /// ```
 pub async fn migrate_oxshelf(pool: &MySqlPool, prefix: &TablePrefix) -> Result<(), MigrationError> {
     let mut conn = migration_lock(pool, prefix).await?;
+    reject_cutover_marker_mysql(&mut conn, prefix).await?;
     crate::mcp::schema::migrate(&mut conn, prefix).await?;
     Ok(())
 }
@@ -285,15 +297,50 @@ pub async fn migrate_oxshelf(pool: &MySqlPool, prefix: &TablePrefix) -> Result<(
 /// # }
 /// ```
 pub async fn migrate_db(pool: &DbPool, prefix: &TablePrefix) -> Result<Baseline, MigrationError> {
+    migrate_db_inner(pool, prefix, false).await
+}
+
+pub(crate) async fn migrate_db_for_cutover(
+    pool: &DbPool,
+    prefix: &TablePrefix,
+) -> Result<Baseline, MigrationError> {
+    migrate_db_inner(pool, prefix, true).await
+}
+
+async fn migrate_db_inner(
+    pool: &DbPool,
+    prefix: &TablePrefix,
+    allow_cutover_marker: bool,
+) -> Result<Baseline, MigrationError> {
     match pool.backend() {
         DbBackend::MySql(pool) | DbBackend::MariaDb(pool) => {
             let mut conn = migration_lock(pool, prefix).await?;
-            let result = migrate_locked(&mut conn, prefix).await?;
+            let result = migrate_locked(&mut conn, prefix, allow_cutover_marker).await?;
             crate::mcp::schema::migrate(&mut conn, prefix).await?;
             Ok(result)
         }
-        DbBackend::Postgres(_) | DbBackend::Sqlite(_) => native::migrate(pool, prefix).await,
+        DbBackend::Postgres(_) | DbBackend::Sqlite(_) => {
+            native::migrate(pool, prefix, allow_cutover_marker).await
+        }
     }
+}
+
+async fn reject_cutover_marker_mysql(
+    conn: &mut MySqlConnection,
+    prefix: &TablePrefix,
+) -> Result<(), MigrationError> {
+    let marker = format!("{}{CUTOVER_MARKER}", prefix.as_str());
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?)",
+    )
+    .bind(marker)
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists {
+        return Err(MigrationError::Incompatible);
+    }
+    Ok(())
 }
 
 pub(crate) fn cutover_ddl(kind: DbKind, prefix: &TablePrefix) -> Vec<String> {
@@ -366,12 +413,16 @@ async fn migration_lock(
 async fn migrate_locked(
     conn: &mut MySqlConnection,
     prefix: &TablePrefix,
+    allow_cutover_marker: bool,
 ) -> Result<Baseline, MigrationError> {
     let tables: BTreeSet<_> = sqlx::query_scalar::<_, String>(
         "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
     )
     .fetch_all(&mut *conn).await?
     .into_iter().collect();
+    if !allow_cutover_marker && tables.contains(&format!("{}{CUTOVER_MARKER}", prefix.as_str())) {
+        return Err(MigrationError::Incompatible);
+    }
     let existing = table_names()
         .filter(|name| tables.contains(&format!("{}{name}", prefix.as_str())))
         .count();
@@ -381,15 +432,11 @@ async fn migrate_locked(
         if existing != expected {
             return Err(MigrationError::Incompatible);
         }
-        let ledger: BTreeSet<_> =
-            sqlx::query_scalar::<_, String>(AssertSqlSafe(format!("SELECT migration FROM {ledger_name}")))
+        let ledger: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT migration FROM {ledger_name}")))
                 .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .collect();
-        if ledger.len() != LEDGER.lines().count()
-            || !LEDGER.lines().all(|migration| ledger.contains(migration))
-        {
+                .await?;
+        if !validate_ledger_exact(&ledger, LEDGER.lines()) {
             return Err(MigrationError::Incompatible);
         }
         return Ok(Baseline::Existing);

@@ -74,7 +74,7 @@ impl ExportFormatter<'_> {
             archive: Some(ArchiveWriter::new(ARCHIVE_CAP, MAX_ENTRIES)?),
         };
         builder.register_tree(&doc.root).await?;
-        let timestamp = jiff::Timestamp::now().to_string();
+        let timestamp = deterministic_export_timestamp(&doc.root);
         let instance = ZipExportInstance {
             id: SettingsRepo::new(self.repo)
                 .get("instance-id")
@@ -133,8 +133,12 @@ impl ExportFormatter<'_> {
         let (pages, descriptions) = bodies(&mut envelope);
         for page in pages {
             let owner = page.id.and_then(|id| u64::try_from(id).ok());
-            for content in [&mut page.html, &mut page.markdown].into_iter().flatten() {
-                *content = builder.rewrite(content, owner).await?;
+            if let Some(html) = page.html.as_mut() {
+                *html = builder.rewrite(html, owner).await?;
+            }
+            if let Some(markdown) = page.markdown.as_mut() {
+                let with_includes = builder.rewrite_markdown_includes(markdown);
+                *markdown = builder.rewrite(&with_includes, owner).await?;
             }
         }
         for content in descriptions {
@@ -291,12 +295,19 @@ impl ZipExportBuilder<'_> {
     }
 
     async fn file(&mut self, kind: &str, id: u32, ext: &str, object: StoredObject) -> DomainResult<String> {
-        let ext = if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
-            ext
+        let name = if kind == "attachment" && ext.is_empty() {
+            format!("{kind}-{id}")
         } else {
-            "bin"
+            let ext = if !ext.is_empty()
+                && ext.len() <= 20
+                && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+            {
+                ext
+            } else {
+                "bin"
+            };
+            format!("{kind}-{id}.{ext}")
         };
-        let name = format!("{kind}-{id}.{ext}");
         if self.files.insert(name.clone()) {
             let mut archive = self.archive.take().ok_or(DomainError::Storage)?;
             let len = object.metadata().len;
@@ -331,6 +342,54 @@ impl ZipExportBuilder<'_> {
             );
         }
         Ok(name)
+    }
+
+    fn rewrite_markdown_includes(&self, markdown: &str) -> String {
+        if !markdown.contains("{{@") {
+            return markdown.to_owned();
+        }
+        static INCLUDE_RE: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r"\{\{@\s?([0-9]+)(\s*#[^}\r\n]*)?\s*\}\}").ok());
+        let Some(re) = INCLUDE_RE.as_ref() else {
+            return markdown.to_owned();
+        };
+        let mut out = String::with_capacity(markdown.len());
+        let mut pos = 0;
+        let bytes = markdown.as_bytes();
+        let mut in_fence = false;
+        let mut fence_char = b'`';
+        let mut fence_len = 0usize;
+        for line in markdown.split_inclusive('\n') {
+            let trimmed = line.trim_start_matches(' ');
+            if !in_fence {
+                if let Some(first) = trimmed.bytes().next().filter(|b| matches!(b, b'`' | b'~')) {
+                    let count = trimmed.bytes().take_while(|&b| b == first).count();
+                    if count >= 3 {
+                        in_fence = true;
+                        fence_char = first;
+                        fence_len = count;
+                        out.push_str(line);
+                        pos += line.len();
+                        continue;
+                    }
+                }
+                let rewritten = rewrite_inline_markdown_includes(line, re, &self.keys);
+                out.push_str(&rewritten);
+            } else {
+                if let Some(first) = trimmed.bytes().next().filter(|&b| b == fence_char) {
+                    let count = trimmed.bytes().take_while(|&b| b == first).count();
+                    if count >= fence_len && trimmed[count..].trim().is_empty() {
+                        in_fence = false;
+                    }
+                }
+                out.push_str(line);
+            }
+            pos += line.len();
+        }
+        if pos < bytes.len() {
+            out.push_str(&markdown[pos..]);
+        }
+        out
     }
 
     async fn rewrite(&mut self, content: &str, page: Option<u64>) -> DomainResult<String> {
@@ -524,8 +583,108 @@ impl ArchiveWriter {
     }
 }
 
+fn deterministic_export_timestamp(root: &ExportRoot) -> String {
+    let mut latest: Option<time::OffsetDateTime> = None;
+    let mut consider = |entity: &Entity| {
+        for ts in [entity.updated_at, entity.created_at].into_iter().flatten() {
+            latest = Some(match latest {
+                Some(prev) if prev >= ts => prev,
+                _ => ts,
+            });
+        }
+    };
+    match root {
+        ExportRoot::Book(book, tree) => {
+            consider(&book.entity);
+            for child in &tree.items {
+                match child {
+                    BookContent::Chapter(ch) => {
+                        consider(&ch.chapter.entity);
+                        for page in &ch.pages {
+                            consider(&page.entity);
+                        }
+                    }
+                    BookContent::Page(page) => consider(&page.entity),
+                }
+            }
+        }
+        ExportRoot::Chapter(ch) => {
+            consider(&ch.chapter.entity);
+            for page in &ch.pages {
+                consider(&page.entity);
+            }
+        }
+        ExportRoot::Page(page) => consider(&page.entity),
+    }
+    let ts = latest.and_then(|dt| jiff::Timestamp::from_second(dt.unix_timestamp()).ok());
+    ts.unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_string()
+}
+
+fn rewrite_inline_markdown_includes(
+    line: &str,
+    re: &Regex,
+    keys: &HashSet<EntityKey>,
+) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            i += ticks;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let close_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                    i += close_ticks;
+                    if close_ticks == ticks {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if closed {
+                out.push_str(&line[start..i]);
+                continue;
+            }
+            // Unclosed backtick run: treat as ordinary text.
+            i = start + ticks;
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        let chunk_start = i;
+        while i < bytes.len() && bytes[i] != b'`' {
+            i += 1;
+        }
+        let chunk = &line[chunk_start..i];
+        let mut last = 0;
+        for caps in re.captures_iter(chunk) {
+            let m = caps.get(0).unwrap();
+            out.push_str(&chunk[last..m.start()]);
+            let id = caps.get(1).and_then(|g| g.as_str().parse::<u64>().ok());
+            if let Some(id) = id.filter(|id| keys.contains(&EntityKey::new(*id, EntityType::Page))) {
+                let section = caps.get(2).map(|g| g.as_str().trim_start()).unwrap_or("");
+                out.push_str("{{@");
+                out.push_str(&token("page", id));
+                out.push_str(section);
+                out.push_str("}}");
+            } else {
+                out.push_str(m.as_str());
+            }
+            last = m.end();
+        }
+        out.push_str(&chunk[last..]);
+    }
+    out
+}
+
 fn options() -> SimpleFileOptions {
-    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+    SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default())
 }
 
 fn io_error(error: io::Error) -> DomainError {

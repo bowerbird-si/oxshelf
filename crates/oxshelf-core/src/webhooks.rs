@@ -35,6 +35,8 @@ pub const DEFAULT_WEBHOOK_MAX_ATTEMPTS: u8 = 5;
 pub const MAX_WEBHOOK_ATTEMPTS_CAP: u8 = 10;
 /// Maximum number of recent delivery log rows retained per webhook.
 pub const MAX_DELIVERIES_PER_WEBHOOK: u32 = 100;
+/// Maximum stored character length for webhook delivery event names across all database engines.
+pub(crate) const MAX_WEBHOOK_EVENT_LEN: usize = 100;
 /// Default secret rotation overlap window in hours.
 pub const DEFAULT_ROTATION_OVERLAP_HOURS: u32 = 24;
 /// Maximum allowed secret rotation overlap window in hours (7 days).
@@ -1061,7 +1063,7 @@ impl<'a> WebhookRepo<'a> {
                 "INSERT INTO {table} (webhook_id,delivery_id,event,attempt,status,http_status,duration_ms,error_summary,response_excerpt,next_retry_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT (webhook_id,delivery_id,attempt) DO NOTHING"
             ),
         };
-        let event: String = record.event.chars().take(120).collect();
+        let event: String = record.event.chars().take(MAX_WEBHOOK_EVENT_LEN).collect();
         let error_summary: String = record.error_summary.chars().take(500).collect();
         let excerpt: Option<String> = record
             .response_excerpt

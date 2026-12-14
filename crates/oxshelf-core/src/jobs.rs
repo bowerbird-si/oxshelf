@@ -10,8 +10,9 @@ use crate::{
     search::{EmbeddingIndex, EmbeddingProvider},
     ssr::{SsrError, SsrUrlValidator},
     webhooks::{
-        DEFAULT_WEBHOOK_MAX_ATTEMPTS, DELIVERY_HEADER, MAX_WEBHOOK_ATTEMPTS_CAP, NewWebhookDelivery,
-        SIGNATURE_HEADER, WebhookRepo, sign_webhook_payload,
+        DEFAULT_WEBHOOK_MAX_ATTEMPTS, DELIVERY_HEADER, MAX_WEBHOOK_ATTEMPTS_CAP,
+        MAX_WEBHOOK_EVENT_LEN, NewWebhookDelivery, SIGNATURE_HEADER, WebhookRepo,
+        sign_webhook_payload,
     },
 };
 use oxshelf_mail::MailTransport;
@@ -29,6 +30,9 @@ const LEASE_SECONDS: u32 = 1200;
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Job {
     ImportCleanup {
+        path: String,
+    },
+    AttachmentCleanup {
         path: String,
     },
     Webhook {
@@ -75,7 +79,7 @@ impl<'a> JobQueue<'a> {
         let event = body
             .get("event")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+            .map(|value| value.chars().take(MAX_WEBHOOK_EVENT_LEN).collect());
         self.enqueue_on(
             db,
             Job::Webhook {
@@ -98,6 +102,7 @@ impl<'a> JobQueue<'a> {
         event: String,
         max_attempts: u8,
     ) -> sqlx::Result<u64> {
+        let event: String = event.chars().take(MAX_WEBHOOK_EVENT_LEN).collect();
         self.enqueue_on(
             db,
             Job::Webhook {
@@ -123,6 +128,36 @@ impl<'a> JobQueue<'a> {
         self.enqueue_on(db, Job::ImportCleanup { path }).await
     }
 
+    pub(crate) async fn enqueue_attachment_cleanup_on(
+        &self,
+        db: &mut DbConn,
+        path: String,
+    ) -> sqlx::Result<u64> {
+        self.enqueue_on(db, Job::AttachmentCleanup { path }).await
+    }
+
+    pub(crate) async fn has_pending_embed_page_on_prefix(
+        db: &mut DbConn,
+        prefix: &TablePrefix,
+        page_id: u64,
+    ) -> sqlx::Result<bool> {
+        let table = prefix.quoted_table(db.kind(), "jobs");
+        let pattern = format!("%\"embed_page\"%\"page_id\":{page_id}%");
+        let payloads: Vec<String> = crate::db::query_scalar(AssertSqlSafe(format!(
+            "SELECT payload FROM {table} WHERE queue=? AND payload LIKE ?"
+        )))
+        .bind(QUEUE)
+        .bind(pattern)
+        .fetch_all(&mut *db)
+        .await?;
+        Ok(payloads.into_iter().any(|raw| {
+            matches!(
+                serde_json::from_str::<Job>(&raw),
+                Ok(Job::EmbedPage { page_id: pid, .. }) if pid == page_id
+            )
+        }))
+    }
+
     pub(crate) async fn enqueue_embed_page_on_prefix(
         db: &mut DbConn,
         prefix: &TablePrefix,
@@ -137,6 +172,17 @@ impl<'a> JobQueue<'a> {
             expected_content_hash,
         })
         .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        // Coalesce identical unreserved embedding jobs for the same page, revision and content hash.
+        if let Some(existing_id) = crate::db::query_scalar::<u64>(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE queue=? AND reserved_at IS NULL AND payload=? LIMIT 1"
+        )))
+        .bind(QUEUE)
+        .bind(&payload)
+        .fetch_optional(&mut *db)
+        .await?
+        {
+            return Ok(existing_id);
+        }
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (queue,payload,attempts,available_at,created_at) VALUES (?,?,0,?,?)"
@@ -321,6 +367,36 @@ impl<'a> JobWorker<'a> {
                             .await
                             .map_err(|_| "Import archive cleanup failed".into()),
                         None => Err("Import storage is unavailable".into()),
+                    },
+                    false,
+                    None,
+                    None,
+                ),
+                Ok(Job::AttachmentCleanup { path }) => (
+                    match self.storage {
+                        Some(storage) => {
+                            let attachments = self.repo.table("attachments");
+                            let owned = async {
+                                let mut tx = self.repo.begin_domain().await?;
+                                let refs: i64 = crate::db::query_scalar(AssertSqlSafe(format!(
+                                    "SELECT COUNT(*) FROM {attachments} WHERE external=0 AND path=?"
+                                )))
+                                .bind(&path)
+                                .fetch_one(&mut *tx)
+                                .await?;
+                                Ok::<_, sqlx::Error>(refs > 0)
+                            }
+                            .await;
+                            match owned {
+                                Ok(true) => Ok(()),
+                                Ok(false) => storage
+                                    .delete(Disk::Attachment, &path)
+                                    .await
+                                    .map_err(|_| "Attachment object cleanup failed".into()),
+                                Err(_) => Err("Attachment cleanup ownership check failed".into()),
+                            }
+                        }
+                        None => Err("Attachment storage is unavailable".into()),
                     },
                     false,
                     None,
@@ -513,13 +589,16 @@ impl DispatchWebhookJob {
             delivery_id,
             event,
         } = self;
-        let event_name = event
+        let event_name: String = event
             .or_else(|| {
                 body.get("event")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .chars()
+            .take(MAX_WEBHOOK_EVENT_LEN)
+            .collect();
         let webhook_repo = WebhookRepo::new(repo);
         match webhook_repo.has_succeeded_delivery(id, &delivery_id).await {
             Ok(true) => return WebhookRunOutcome::Skipped,

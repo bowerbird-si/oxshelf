@@ -111,6 +111,23 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
     let tags = TagRepo::new(&req.app.repo)
         .for_entity(actor, link.page.entity.key)
         .await?;
+    let stale_sources = if page.stale_draft.is_some() {
+        req.app.repo.load_stale_draft_sources(actor, id).await?
+    } else {
+        None
+    };
+    let stale_draft = page.stale_draft.as_ref().map(|stale| {
+        json!({
+            "title": stale.title,
+            "doc": stale.doc.as_json(),
+            "raw_markdown": stale_sources.as_ref().and_then(|(md, _)| md.as_deref()),
+            "raw_html": stale_sources.as_ref().and_then(|(_, html)| html.as_deref()),
+            "base_revision_count": stale.base_revision_count,
+            "draft_generation": stale.draft_generation,
+            "lossless": stale.lossless,
+            "conversion_warnings": stale.conversion_warnings.iter().map(|w| w.message()).collect::<Vec<_>>(),
+        })
+    });
     Ok(json!({
         "page_id": id,
         "editor_variant": variant,
@@ -124,6 +141,7 @@ async fn state(req: &WebRequest<'_>, id: u64, page: &PageDocEditorState) -> Resu
         "draft_generation": page.draft_generation,
         "has_private_draft": page.has_draft,
         "private_draft_stale": page.stale_draft.is_some(),
+        "stale_draft": stale_draft,
         "conversion_warnings": warnings(page),
         "lossless": page.lossless,
         "raw_markdown": markdown,

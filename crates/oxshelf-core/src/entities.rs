@@ -2093,9 +2093,16 @@ impl Repository {
             return Err(DomainError::NotFound);
         }
         if source.kind == EntityType::Page {
+            let source_page = self.page_on(db, source.id).await?;
+            let source_canonical = self.canonical_doc_on(db, &source_page).await?;
             let page = self.page_on(db, id).await?;
-            self.insert_revision(db, actor.id(), &page, "version", Some("Initial publish"))
+            let rev_id = self
+                .insert_revision(db, actor.id(), &page, "version", Some("Initial publish"))
                 .await?;
+            if let Some(doc) = source_canonical.as_ref() {
+                self.write_canonical_doc(db, &page, doc).await?;
+                self.write_revision_doc(db, rev_id, doc, 0).await?;
+            }
         }
         let tags = self.table("tags");
         crate::db::query(AssertSqlSafe(format!(

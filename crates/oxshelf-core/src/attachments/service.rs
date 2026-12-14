@@ -336,8 +336,12 @@ impl<'a> AttachmentService<'a> {
             .await
         {
             Ok(record) => Ok(record),
-            Err(error) => {
+            Err(WriteOutcome::PreCommit(error)) => {
                 self.cleanup_file(&path).await;
+                Err(error)
+            }
+            Err(WriteOutcome::CommitUncertain(error)) => {
+                self.clean_created_after_uncertain_commit(&[path]).await;
                 Err(error)
             }
         }
@@ -362,6 +366,7 @@ impl<'a> AttachmentService<'a> {
             false,
         )
         .await
+        .map_err(WriteOutcome::into_error)
     }
 
     async fn insert_with_visibility(
@@ -371,40 +376,52 @@ impl<'a> AttachmentService<'a> {
         name: &str,
         content: NewAttachment<'_>,
         api_scope: bool,
-    ) -> DomainResult<Attachment> {
+    ) -> Result<Attachment, WriteOutcome> {
         let (path, extension, external) = match content {
             NewAttachment::Link(url) => (url, "", true),
             NewAttachment::File { path, extension } => (path, extension, false),
         };
-        let mut tx = self.repo.begin_domain().await?;
+        let mut tx = self.repo.begin_domain().await.map_err(WriteOutcome::pre)?;
         self.repo
             .lock_entity(&mut tx, EntityKey::new(page, EntityType::Page))
-            .await?;
-        let actor = &self.member_on(&mut tx, actor).await?;
-        actor.require(Permission::AttachmentCreateAll)?;
+            .await
+            .map_err(WriteOutcome::pre)?;
+        let actor = &self.member_on(&mut tx, actor).await.map_err(WriteOutcome::pre)?;
+        actor
+            .require(Permission::AttachmentCreateAll)
+            .map_err(WriteOutcome::pre)?;
         let table = self.repo.table("attachments");
         let order = crate::db::query_scalar::<Option<i32>>(AssertSqlSafe(format!(
             "SELECT MAX(\"order\") FROM {table} WHERE uploaded_to=?"
         )))
         .bind(page)
         .fetch_one(&mut *tx)
-        .await?
+        .await
+        .map_err(WriteOutcome::pre)?
         .unwrap_or(0i32);
         let order = order
             .checked_add(1)
-            .ok_or(DomainError::Invalid("too many attachments on this page"))?;
+            .ok_or(DomainError::Invalid("too many attachments on this page"))
+            .map_err(WriteOutcome::pre)?;
         if api_scope {
-            self.api_page_on(&mut tx, actor, page, true).await?;
+            self.api_page_on(&mut tx, actor, page, true)
+                .await
+                .map_err(WriteOutcome::pre)?;
         } else {
-            self.page_on(&mut tx, actor, page, true).await?;
+            self.page_on(&mut tx, actor, page, true)
+                .await
+                .map_err(WriteOutcome::pre)?;
         }
         let result = crate::db::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (name,path,extension,external,uploaded_to,created_by,updated_by,\"order\",created_at,updated_at)
              VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
         ))).bind(name).bind(path).bind(extension).bind(external).bind(page)
-            .bind(actor.id()).bind(actor.id()).bind(order).insert_id(&mut *tx).await?;
-        let row = self.row(&mut tx, result as u32, false).await?;
-        tx.commit().await?;
+            .bind(actor.id()).bind(actor.id()).bind(order).insert_id(&mut *tx).await.map_err(WriteOutcome::pre)?;
+        let row = self
+            .row(&mut tx, result as u32, false)
+            .await
+            .map_err(WriteOutcome::pre)?;
+        tx.commit().await.map_err(WriteOutcome::uncertain)?;
         Ok(row)
     }
 
@@ -426,18 +443,32 @@ impl<'a> AttachmentService<'a> {
         let (name, ext, path) = self.store(input).await?;
         let replacement = async {
             self.update_row(&mut tx, &row, actor, &name, Some((&path, &ext, false)))
-                .await?;
-            let out = self.row(&mut tx, id, false).await?;
-            tx.commit().await?;
+                .await
+                .map_err(WriteOutcome::pre)?;
+            let out = self
+                .row(&mut tx, id, false)
+                .await
+                .map_err(WriteOutcome::pre)?;
+            tx.commit().await.map_err(WriteOutcome::uncertain)?;
             Ok(out)
         }
         .await;
-        if replacement.is_err() {
-            let _ = self.disks.delete(Disk::Attachment, &path).await;
-        } else if !row.external {
-            self.disks.delete(Disk::Attachment, &row.path).await?;
+        match replacement {
+            Ok(out) => {
+                if !row.external {
+                    self.disks.delete(Disk::Attachment, &row.path).await?;
+                }
+                Ok(out)
+            }
+            Err(WriteOutcome::PreCommit(error)) => {
+                self.cleanup_file(&path).await;
+                Err(error)
+            }
+            Err(WriteOutcome::CommitUncertain(error)) => {
+                self.clean_created_after_uncertain_commit(&[path]).await;
+                Err(error)
+            }
         }
-        replacement
     }
 
     /// Updates display details or converts the attachment into an external link.
@@ -682,7 +713,8 @@ impl<'a> AttachmentService<'a> {
             safe_link(link)?;
             return self
                 .insert_with_visibility(actor, page, name, NewAttachment::Link(link.trim()), true)
-                .await;
+                .await
+                .map_err(WriteOutcome::into_error);
         }
         let upload = upload.ok_or(DomainError::Invalid("attachment file is required"))?;
         let (_, ext, path) = self.store(upload).await?;
@@ -700,8 +732,12 @@ impl<'a> AttachmentService<'a> {
             .await
         {
             Ok(row) => Ok(row),
-            Err(error) => {
+            Err(WriteOutcome::PreCommit(error)) => {
                 self.cleanup_file(&path).await;
+                Err(error)
+            }
+            Err(WriteOutcome::CommitUncertain(error)) => {
+                self.clean_created_after_uncertain_commit(&[path]).await;
                 Err(error)
             }
         }
@@ -746,7 +782,9 @@ impl<'a> AttachmentService<'a> {
             let name = name
                 .or_else(|| stored.as_ref().map(|(name, _, _)| name.as_str()))
                 .unwrap_or(&row.name);
-            self.update_row(&mut tx, &row, actor, name, replacement).await?;
+            self.update_row(&mut tx, &row, actor, name, replacement)
+                .await
+                .map_err(WriteOutcome::pre)?;
             if page != row.uploaded_to {
                 let table = self.repo.table("attachments");
                 crate::db::query(AssertSqlSafe(format!(
@@ -755,21 +793,73 @@ impl<'a> AttachmentService<'a> {
                 .bind(page)
                 .bind(id)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(WriteOutcome::pre)?;
             }
-            let updated = self.row(&mut tx, id, false).await?;
-            tx.commit().await?;
+            let updated = self
+                .row(&mut tx, id, false)
+                .await
+                .map_err(WriteOutcome::pre)?;
+            tx.commit().await.map_err(WriteOutcome::uncertain)?;
             Ok(updated)
         }
         .await;
-        if result.is_err() {
-            if let Some((_, _, path)) = stored {
-                self.cleanup_file(&path).await;
+        match result {
+            Ok(updated) => {
+                if replacement.is_some() && !row.external {
+                    self.cleanup_file(&row.path).await;
+                }
+                Ok(updated)
             }
-        } else if replacement.is_some() && !row.external {
-            self.cleanup_file(&row.path).await;
+            Err(WriteOutcome::PreCommit(error)) => {
+                if let Some((_, _, path)) = stored {
+                    self.cleanup_file(&path).await;
+                }
+                Err(error)
+            }
+            Err(WriteOutcome::CommitUncertain(error)) => {
+                if let Some((_, _, path)) = stored {
+                    self.clean_created_after_uncertain_commit(&[path]).await;
+                }
+                Err(error)
+            }
         }
-        result
+    }
+
+    /// Reconciles newly created attachment objects after an uncertain commit by checking
+    /// DB ownership on a fresh connection under the domain lock before deleting anything.
+    pub(crate) async fn clean_created_after_uncertain_commit(&self, created: &[String]) {
+        if created.is_empty() {
+            return;
+        }
+        let Ok(mut tx) = self.repo.pool.begin_write().await else {
+            log::warn!(
+                "Retaining newly created attachment objects after uncertain commit: database unavailable"
+            );
+            return;
+        };
+        if let Err(error) = self.repo.lock_domain(&mut tx).await {
+            log::warn!("Retaining newly created attachment objects after uncertain commit: {error}");
+            return;
+        }
+        let table = self.repo.table("attachments");
+        for path in created {
+            let owned = crate::db::query_scalar::<i64>(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE external=0 AND path=?"
+            )))
+            .bind(path)
+            .fetch_one(&mut *tx)
+            .await;
+            match owned {
+                Ok(0) => self.cleanup_file(path).await,
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!(
+                        "Retaining newly created attachment object after reconciliation error: {error}"
+                    );
+                }
+            }
+        }
     }
 
     async fn cleanup_file(&self, path: &str) {
@@ -914,6 +1004,27 @@ pub(crate) type ImportedAttachment<'a> = (&'a str, Option<&'a str>, Option<(&'a 
 enum NewAttachment<'a> {
     Link(&'a str),
     File { path: &'a str, extension: &'a str },
+}
+
+enum WriteOutcome {
+    PreCommit(DomainError),
+    CommitUncertain(DomainError),
+}
+
+impl WriteOutcome {
+    fn pre(error: impl Into<DomainError>) -> Self {
+        Self::PreCommit(error.into())
+    }
+
+    fn uncertain(error: impl Into<DomainError>) -> Self {
+        Self::CommitUncertain(error.into())
+    }
+
+    fn into_error(self) -> DomainError {
+        match self {
+            Self::PreCommit(error) | Self::CommitUncertain(error) => error,
+        }
+    }
 }
 
 fn name_field(value: &str) -> DomainResult<&str> {

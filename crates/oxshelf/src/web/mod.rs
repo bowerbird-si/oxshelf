@@ -188,8 +188,10 @@ impl WebApp {
                 .with_auth_options(&config)
                 .with_content_options(ContentOptions::from_config(&config))
                 .with_domain_hook(SearchIndex)
-                .with_domain_hook(EmbeddingIndexHook::shared(embeddings_enabled))
-                .with_domain_hook(ReferenceUpdater::from_config(&config)),
+                .with_domain_hook(EmbeddingIndexHook::shared(Arc::clone(&embeddings_enabled)))
+                .with_domain_hook(
+                    ReferenceUpdater::from_config(&config).with_embeddings_enabled(embeddings_enabled),
+                ),
             config,
             activity_queue,
             services,

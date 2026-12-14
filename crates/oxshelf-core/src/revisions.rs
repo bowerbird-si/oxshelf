@@ -259,8 +259,32 @@ impl Repository {
             self.reparent_page_on(&mut tx, id, Some(parent)).await?;
         }
         let mut draft = self.page_on(&mut tx, id).await?;
-        self.apply_page_input(actor, &mut draft, input)?;
-        self.write_page(&mut tx, actor, &draft).await?;
+        let has_canonical_template = self.canonical_doc_on(&mut tx, &draft).await?.is_some();
+        let body_supplied = input.html.is_some() || input.markdown.is_some();
+        if has_canonical_template
+            && (!body_supplied
+                || matches_stored_projection(
+                    &draft.html,
+                    &draft.markdown,
+                    input,
+                    self.content,
+                    self.app_base_url.as_ref(),
+                ))
+        {
+            let meta_only = PageInput {
+                html: None,
+                markdown: None,
+                ..input.clone()
+            };
+            self.apply_page_input(actor, &mut draft, &meta_only)?;
+            self.write_page(&mut tx, actor, &draft).await?;
+        } else {
+            self.apply_page_input(actor, &mut draft, input)?;
+            self.write_page(&mut tx, actor, &draft).await?;
+            if has_canonical_template && body_supplied {
+                block_doc::invalidate_page_doc(&mut tx, &self.prefix, id).await?;
+            }
+        }
         JointPermissionBuilder(self)
             .rebuild(&mut tx, Some(key(id)), None)
             .await?;
@@ -367,11 +391,21 @@ impl Repository {
         let access = PermissionApplicator::new(self, actor);
         access.require(db, &parent, Permission::View).await?;
         access.require(db, &parent, Permission::PageCreate).await?;
-        let content = self
-            .page_template_on(db, actor, parent.key, book, chapter)
+        let (html, markdown, canonical) = self
+            .page_template_with_doc_on(db, actor, parent.key, book, chapter)
             .await?;
-        self.insert_page_draft_on(db, actor, (book, chapter), (&content.0, &content.1))
-            .await
+        let id = self
+            .insert_page_draft_on(db, actor, (book, chapter), (&html, &markdown))
+            .await?;
+        if let Some(doc) = canonical.as_ref() {
+            let mut page = self.page_on(db, id).await?;
+            page.html = crate::doc::render_html(doc)?;
+            page.markdown = crate::doc::render_markdown(doc)?;
+            page.text = crate::doc::render_plain_text(doc);
+            self.write_page(db, actor, &page).await?;
+            self.write_canonical_doc(db, &page, doc).await?;
+        }
+        Ok(id)
     }
 
     // Imports stage a blank draft under the authorization already checked by the
@@ -456,6 +490,20 @@ impl Repository {
         book: u64,
         chapter: Option<u64>,
     ) -> DomainResult<(String, String)> {
+        let (html, markdown, _) = self
+            .page_template_with_doc_on(db, actor, parent, book, chapter)
+            .await?;
+        Ok((html, markdown))
+    }
+
+    async fn page_template_with_doc_on(
+        &self,
+        db: &mut DbConn,
+        actor: &UserContext,
+        parent: EntityKey,
+        book: u64,
+        chapter: Option<u64>,
+    ) -> DomainResult<(String, String, Option<crate::doc::Doc>)> {
         let access = PermissionApplicator::new(self, actor);
         let container = self.table("entity_container_data");
         let entities = self.table("entities");
@@ -480,7 +528,7 @@ impl Repository {
                 continue;
             };
             let mut query = QueryBuilder::new(format!(
-                "SELECT p.html,p.markdown FROM {entities} e JOIN {pages} p ON p.page_id=e.id WHERE e.type="
+                "SELECT e.id,p.html,p.markdown FROM {entities} e JOIN {pages} p ON p.page_id=e.id WHERE e.type="
             ));
             query
                 .push_bind("page")
@@ -491,19 +539,30 @@ impl Repository {
                 .push(" AND p.template=")
                 .push_bind(true);
             access.restrict_entity_sql(&mut query);
-            if let Some(template) = query
-                .build_query_as::<(String, String)>()
+            if let Some((template_id, html, markdown)) = query
+                .build_query_as::<(u64, String, String)>()
                 .fetch_optional(&mut *db)
                 .await?
             {
-                return Ok(template);
+                let canonical = block_doc::load_canonical_doc_on_prefix(
+                    db,
+                    &self.prefix,
+                    template_id,
+                    &html,
+                    &markdown,
+                )
+                .await?;
+                return Ok((html, markdown, canonical));
             }
         }
 
-        Ok((String::new(), String::new()))
+        Ok((String::new(), String::new(), None))
     }
 
     /// Saves an own draft in place or upserts an actor-specific autosave on a published page.
+    ///
+    /// Refuses an unversioned overwrite when a generation-managed v2 private draft already exists;
+    /// use [`Repository::save_draft_checked`] when supplying an observed generation token.
     ///
     /// ```no_run
     /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
@@ -517,7 +576,30 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
     ) -> DomainResult<SavedDraft> {
-        self.save_draft_with_generation(actor, page_id, input, None, false)
+        self.save_draft_checked(actor, page_id, input, None).await
+    }
+
+    /// Saves a legacy draft while honoring an optional caller-observed draft generation.
+    ///
+    /// When `expected_draft_generation` is `Some(gen)`, the save fails with
+    /// [`DomainError::DraftGenerationConflict`] if the actor's draft generation moved.
+    /// When `None`, the save refuses to replace an active v2-managed draft.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let saved = repo.save_draft_checked(actor, 7, &Default::default(), Some(3)).await?;
+    /// let _ = saved;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn save_draft_checked(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+        input: &PageInput<'_>,
+        expected_draft_generation: Option<u64>,
+    ) -> DomainResult<SavedDraft> {
+        self.save_draft_with_generation(actor, page_id, input, None, expected_draft_generation, false)
             .await
             .map(|(saved, _)| saved)
     }
@@ -578,6 +660,7 @@ impl Repository {
                     draft,
                     draft.base_revision().or(Some(page.revision_count)),
                     draft.is_known_stale(),
+                    true,
                 )
                 .await?;
             tx.commit().await?;
@@ -599,6 +682,7 @@ impl Repository {
                 (Some(page.revision_count), false),
                 ("", None),
                 None,
+                true,
             )
             .await?;
         tx.commit().await?;
@@ -771,9 +855,16 @@ impl Repository {
         generation: u64,
         confirm_conversion_loss: bool,
     ) -> DomainResult<u64> {
-        self.save_draft_with_generation(actor, page_id, input, Some(generation), confirm_conversion_loss)
-            .await
-            .map(|(_, generation)| generation)
+        self.save_draft_with_generation(
+            actor,
+            page_id,
+            input,
+            Some(generation),
+            None,
+            confirm_conversion_loss,
+        )
+        .await
+        .map(|(_, generation)| generation)
     }
 
     async fn save_draft_with_generation(
@@ -782,6 +873,7 @@ impl Repository {
         page_id: u64,
         input: &PageInput<'_>,
         generation: Option<u64>,
+        legacy_expected_generation: Option<u64>,
         confirm_conversion_loss: bool,
     ) -> DomainResult<(SavedDraft, u64)> {
         if actor.is_guest() {
@@ -851,6 +943,26 @@ impl Repository {
                     scene_loss_warnings(draft, &published_snapshot, has_canonical, preflight_base.as_ref()),
                 ));
             }
+            if generation.is_none() {
+                let high_water = self.draft_high_water_on(&mut tx, page_id).await?;
+                let actor_high_water = self
+                    .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                    .await?;
+                let current = high_water.max(actor_high_water);
+                if let Some(expected) = legacy_expected_generation {
+                    if expected != current {
+                        return Err(DomainError::DraftGenerationConflict {
+                            expected,
+                            actual: current,
+                        });
+                    }
+                } else if existing.as_ref().is_some_and(block_doc::PrivateDoc::is_v2_managed) {
+                    return Err(DomainError::DraftGenerationConflict {
+                        expected: 0,
+                        actual: current,
+                    });
+                }
+            }
             if let Some(draft) = existing.as_ref().filter(|_| preserves_scene_draft) {
                 let title = if input.name.is_some() {
                     page.entity.name.as_str()
@@ -883,6 +995,7 @@ impl Repository {
                     draft,
                     draft.base_revision(),
                     draft.is_known_stale(),
+                    generation.is_some(),
                 )
                 .await?;
                 self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
@@ -984,6 +1097,7 @@ impl Repository {
                             base,
                             (&page.markdown, replaced_html),
                             preflight_base.as_ref(),
+                            generation.is_some(),
                         )
                         .await?;
                     self.emit_entity_event(&mut tx, EntityEvent::Updated(&previous))
@@ -1050,6 +1164,7 @@ impl Repository {
                         draft,
                         draft.base_revision(),
                         draft.is_known_stale(),
+                        true,
                     )
                     .await?;
                     draft.revision_id()
@@ -1069,6 +1184,7 @@ impl Repository {
                             (Some(published_snapshot.revision_count), false),
                             (&draft_page.markdown, None),
                             preflight_base.as_ref(),
+                            generation.is_some(),
                         )
                         .await?;
                     id
@@ -1172,6 +1288,27 @@ impl Repository {
                     scene_loss_warnings(draft, &published_snapshot, has_canonical, preflight_base.as_ref()),
                 ));
             }
+            if generation.is_none() {
+                let actor_high_water = self
+                    .actor_draft_generation_on(&mut tx, page_id, actor.id())
+                    .await?;
+                let current = existing
+                    .as_ref()
+                    .map_or(actor_high_water, |d| d.generation().max(actor_high_water));
+                if let Some(expected) = legacy_expected_generation {
+                    if expected != current {
+                        return Err(DomainError::DraftGenerationConflict {
+                            expected,
+                            actual: current,
+                        });
+                    }
+                } else if existing.as_ref().is_some_and(block_doc::PrivateDoc::is_v2_managed) {
+                    return Err(DomainError::DraftGenerationConflict {
+                        expected: 0,
+                        actual: current,
+                    });
+                }
+            }
             let id = if let (Some(id), Some(draft)) = (id, existing.as_ref())
                 && (!body_supplied || preserves_scene_draft)
             {
@@ -1194,6 +1331,7 @@ impl Repository {
                     draft,
                     base_revision,
                     known_stale,
+                    generation.is_some(),
                 )
                 .await?;
                 id
@@ -1240,6 +1378,7 @@ impl Repository {
                         (base_revision, known_stale),
                         (&page.markdown, replaced_html),
                         preflight_base.as_ref(),
+                        generation.is_some(),
                     )
                     .await?;
                 id
@@ -1334,7 +1473,21 @@ impl Repository {
             Some(draft) if draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref()) => {
                 draft.validated_doc()
             }
-            _ => None,
+            _ if !body_supplied => self.canonical_doc_on(db, &page).await?,
+            _ => match self.canonical_doc_on(db, &page).await? {
+                Some(doc)
+                    if matches_stored_projection(
+                        &page.html,
+                        &page.markdown,
+                        input,
+                        self.content,
+                        self.app_base_url.as_ref(),
+                    ) =>
+                {
+                    Some(doc)
+                }
+                _ => None,
+            },
         };
         let name = input
             .name
@@ -1687,7 +1840,7 @@ impl Repository {
                 page,
                 &input,
                 VersionUpdate::Publish {
-                    clear_draft: body_supplied,
+                    clear_draft: body_supplied && api.is_none(),
                     record_metadata: generation.is_some(),
                 },
                 source,
@@ -1748,11 +1901,10 @@ impl Repository {
         let restore = matches!(mode, VersionUpdate::Restore);
         let clear_draft = matches!(
             mode,
-            VersionUpdate::Restore
-                | VersionUpdate::Publish {
-                    clear_draft: true,
-                    ..
-                }
+            VersionUpdate::Publish {
+                clear_draft: true,
+                ..
+            }
         );
         if page.draft && restore {
             return Err(DomainError::Invalid("page is not published"));
@@ -2320,13 +2472,55 @@ impl Repository {
     }
 
     /// Removes the actor's autosave for a visible page.
+    ///
+    /// Refuses unversioned removal of a generation-managed v2 private draft; use
+    /// [`Repository::destroy_user_draft_checked`] when supplying an observed generation token.
     pub async fn destroy_user_draft(&self, actor: &UserContext, page: u64) -> DomainResult<()> {
+        self.destroy_user_draft_checked(actor, page, None).await
+    }
+
+    /// Removes the actor's autosave for a visible page while honoring an optional
+    /// caller-observed draft generation.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// repo.destroy_user_draft_checked(actor, 7, Some(3)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn destroy_user_draft_checked(
+        &self,
+        actor: &UserContext,
+        page: u64,
+        expected_draft_generation: Option<u64>,
+    ) -> DomainResult<()> {
         let mut tx = self.begin_domain().await?;
         let current_page = self.editable_page(&mut tx, actor, page, Permission::View).await?;
         if !actor.is_guest() {
-            if let Some(draft) = self.private_doc_on(&mut tx, actor, &current_page).await? {
-                let high_water = self.draft_high_water_on(&mut tx, page).await?;
-                let actor_high_water = self.actor_draft_generation_on(&mut tx, page, actor.id()).await?;
+            let draft = self.private_doc_on(&mut tx, actor, &current_page).await?;
+            let high_water = self.draft_high_water_on(&mut tx, page).await?;
+            let actor_high_water = self.actor_draft_generation_on(&mut tx, page, actor.id()).await?;
+            let current = if current_page.draft {
+                high_water.max(actor_high_water)
+            } else {
+                draft
+                    .as_ref()
+                    .map_or(actor_high_water, |d| d.generation().max(actor_high_water))
+            };
+            if let Some(expected) = expected_draft_generation {
+                if expected != current {
+                    return Err(DomainError::DraftGenerationConflict {
+                        expected,
+                        actual: current,
+                    });
+                }
+            } else if draft.as_ref().is_some_and(block_doc::PrivateDoc::is_v2_managed) {
+                return Err(DomainError::DraftGenerationConflict {
+                    expected: 0,
+                    actual: current,
+                });
+            }
+            if let Some(draft) = draft {
                 self.advance_draft_generation(
                     &mut tx,
                     page,

@@ -63,9 +63,24 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
         return Ok(1);
     }
     let mut changes = Vec::new();
-    let mut tx = ctx.pool.begin_write().await?;
+    let repo = oxshelf_core::repository::Repository::new(ctx.pool.clone(), ctx.config.table_prefix().clone());
+    let mut tx = repo.begin_domain_transaction().await?;
+    let (canonical_pages, canonical_revisions) = repo
+        .rewrite_canonical_docs_urls_on(tx.conn(), old, new)
+        .await?;
+    let ext_table = ctx.table("oxshelf_page_extensions");
+    let rev_docs_table = ctx.table("oxshelf_revision_docs");
     for (name, columns) in URL_COLUMNS {
         let table = ctx.table(name);
+        let skip_canonical = match *name {
+            "entity_page_data" => format!(
+                " AND NOT EXISTS (SELECT 1 FROM {ext_table} ext WHERE ext.page_id={table}.page_id AND ext.doc IS NOT NULL)"
+            ),
+            "page_revisions" => format!(
+                " AND NOT EXISTS (SELECT 1 FROM {rev_docs_table} rdoc WHERE rdoc.revision_id={table}.id AND rdoc.doc IS NOT NULL)"
+            ),
+            _ => String::new(),
+        };
         for col in *columns {
             let q = match ctx.pool.kind() {
                 DbKind::MySql | DbKind::MariaDb => '`',
@@ -80,18 +95,20 @@ pub(super) async fn update_url(ctx: &Context<'_>, args: &Args<'_>, console: &mut
                 DbKind::Sqlite => format!("INSTR({column},?)"),
             };
             let changed = query(AssertSqlSafe(format!(
-                "UPDATE {table} SET {column}=REPLACE({column}, ?, ?) WHERE {contains}>0"
+                "UPDATE {table} SET {column}=REPLACE({column}, ?, ?) WHERE {contains}>0{skip_canonical}"
             )))
             .bind(old)
             .bind(new)
             .bind(old)
-            .execute(&mut *tx)
+            .execute(tx.conn())
             .await?
             .rows_affected();
             changes.push((name, col, changed));
         }
     }
-    let changed = update_settings(ctx, &mut tx, old, new).await?;
+    changes.push((&"oxshelf_page_extensions", &"doc", canonical_pages));
+    changes.push((&"oxshelf_revision_docs", &"doc", canonical_revisions));
+    let changed = update_settings(ctx, tx.conn(), old, new).await?;
     tx.commit().await?;
     for (table, col, count) in changes {
         writeln!(console.out, "Updated {count} row(s) in {table}.{col}.")?;

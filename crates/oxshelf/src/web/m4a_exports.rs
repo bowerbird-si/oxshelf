@@ -310,12 +310,38 @@ async fn zip_download(
     method: &Method,
 ) -> Result<Response> {
     let len = archive.len;
+    let (file, etag) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, String)> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Seek, SeekFrom};
+        let mut file = archive.file;
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        Ok((file, format!("\"sha256-{hex}\"")))
+    })
+    .await
+    .map_err(|_| Failure::Internal)?
+    .map_err(|_| Failure::Internal)?;
     let range = if *method == Method::GET {
         let get = |key| headers.get(key).and_then(|value| value.to_str().ok());
         select_range(
             &ObjectMeta {
                 len,
-                etag: None,
+                etag: Some(etag.clone()),
                 last_modified: None,
             },
             get(header::RANGE),
@@ -343,7 +369,7 @@ async fn zip_download(
     let body = if *method == Method::HEAD || count == 0 {
         Body::empty()
     } else {
-        let mut file = tokio::fs::File::from_std(archive.file);
+        let mut file = tokio::fs::File::from_std(file);
         if start != 0 {
             file.seek(std::io::SeekFrom::Start(start))
                 .await
@@ -355,6 +381,13 @@ async fn zip_download(
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
     if let Some(range) = content_range {
         headers.insert(
             header::CONTENT_RANGE,

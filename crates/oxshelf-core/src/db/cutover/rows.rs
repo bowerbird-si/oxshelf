@@ -51,7 +51,9 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
     let kind = db.kind();
     let query = match kind {
         DbKind::MySql | DbKind::MariaDb => Sql::new(
-            "SELECT column_name,data_type,'' FROM information_schema.columns
+            "SELECT column_name,data_type,
+             CASE WHEN extra LIKE '%auto_increment%' THEN 'sequence' ELSE '' END
+             FROM information_schema.columns
              WHERE table_schema=DATABASE() AND table_name=? ORDER BY column_name",
         ),
         DbKind::Postgres => Sql::new(
@@ -61,8 +63,19 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
              ORDER BY column_name",
         ),
         DbKind::Sqlite => {
-            Sql::new("SELECT name,lower(type),'' FROM pragma_table_info(?, 'main') ORDER BY name")
+            Sql::new("SELECT name,lower(type),CASE WHEN pk=1 THEN 'pk' ELSE '' END FROM pragma_table_info(?, 'main') ORDER BY name")
         }
+    };
+    let sqlite_autoincrement = if kind == DbKind::Sqlite {
+        db.fetch_optional(
+            Sql::new("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?")
+                .bind(name.as_str()),
+        )
+        .await?
+        .and_then(|row| row.text(0).ok().map(str::to_owned))
+        .is_some_and(|ddl| ddl.to_ascii_uppercase().contains("AUTOINCREMENT"))
+    } else {
+        false
     };
     let mut cols = db
         .fetch_all(query.bind(name.as_str()))
@@ -96,10 +109,17 @@ pub(super) async fn columns(db: &mut DbConn, prefix: &TablePrefix, table: &str) 
                 | "char" | "character" => Type::Text,
                 _ => return Err(Error::table("unsupported column type", table)),
             };
+            let identity = match kind {
+                DbKind::Sqlite => {
+                    (table == "entities" && name == "id")
+                        || (sqlite_autoincrement && row.text(2)? == "pk")
+                }
+                _ => row.text(2)? == "sequence",
+            };
             Ok(Column {
                 name: name.to_owned(),
                 ty,
-                identity: row.text(2)? == "sequence",
+                identity,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -479,20 +499,196 @@ pub(super) async fn copy(
     Ok(())
 }
 
-pub(super) async fn reset_sequences(db: &mut DbConn, prefix: &TablePrefix, table: &str) -> Result<()> {
-    if db.kind() != DbKind::Postgres {
-        return Ok(());
-    }
-    let name = prefix.quoted_table(db.kind(), table);
-    for column in columns(db, prefix, table)
+pub(super) async fn allocator_high_water(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    table: &str,
+) -> Result<Option<i64>> {
+    let kind = db.kind();
+    let cols = columns(db, prefix, table).await?;
+    let Some(id_col) = cols.into_iter().find(|c| c.identity) else {
+        return Ok(None);
+    };
+    let quoted = prefix.quoted_table(kind, table);
+    let q_col = id_col.quoted(kind);
+    let max_row: i64 = db
+        .fetch_optional(sql(format!("SELECT COALESCE(MAX({q_col}), 0) FROM {quoted}")))
         .await?
-        .into_iter()
-        .filter(|c| c.identity)
-    {
-        let q = column.quoted(db.kind());
-        db.execute(sql(format!(
-            "SELECT setval(pg_get_serial_sequence(?, ?), GREATEST(COALESCE(MAX({q}),1),1), COALESCE(MAX({q})>=1,FALSE)) FROM {name}"
-        )).bind(name.as_str()).bind(column.name.as_str())).await?;
+        .map(|row| row.integer(0))
+        .transpose()?
+        .unwrap_or(0);
+    let seq_hwm = match kind {
+        DbKind::Sqlite if table == "entities" => {
+            let seq_table = prefix.quoted_table(kind, "oxshelf_entity_sequence");
+            db.fetch_optional(sql(format!(
+                "SELECT last_id FROM {seq_table} WHERE singleton=1"
+            )))
+            .await?
+            .map(|row| row.integer(0))
+            .transpose()?
+            .unwrap_or(0)
+        }
+        DbKind::Sqlite => {
+            let has_seq = db
+                .fetch_optional(Sql::new(
+                    "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='sqlite_sequence'",
+                ))
+                .await?
+                .is_some();
+            if has_seq {
+                let raw_name = format!("{}{table}", prefix.as_str());
+                db.fetch_optional(
+                    Sql::new("SELECT seq FROM main.sqlite_sequence WHERE name=?")
+                        .bind(raw_name.as_str()),
+                )
+                .await?
+                .map(|row| row.integer(0))
+                .transpose()?
+                .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        DbKind::Postgres => {
+            let seq_name: Option<String> = db
+                .fetch_optional(
+                    Sql::new("SELECT pg_get_serial_sequence(?, ?)::text")
+                        .bind(quoted.as_str())
+                        .bind(id_col.name.as_str()),
+                )
+                .await?
+                .and_then(|row| row.try_get::<Option<String>, _>(0).ok().flatten());
+            if let Some(seq) = seq_name {
+                // Sequence identifier comes directly from PostgreSQL's pg_get_serial_sequence.
+                let row = db
+                    .fetch_optional(sql(format!(
+                        "SELECT last_value::bigint, CASE WHEN is_called THEN 1 ELSE 0 END FROM {seq}"
+                    )))
+                    .await?;
+                if let Some(row) = row {
+                    let is_called = row.integer(1)? != 0;
+                    if is_called { row.integer(0)? } else { 0 }
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        DbKind::MySql | DbKind::MariaDb => {
+            // SHOW CREATE TABLE reflects the live InnoDB auto-increment counter rather than
+            // cached information_schema statistics.
+            let create_sql = db
+                .fetch_optional(sql(format!("SHOW CREATE TABLE {quoted}")))
+                .await?
+                .and_then(|row| row.text(1).ok().map(str::to_owned))
+                .unwrap_or_default();
+            parse_mysql_auto_increment(&create_sql)
+                .map(|next| next.saturating_sub(1))
+                .unwrap_or(0)
+        }
+    };
+    Ok(Some(max_row.max(seq_hwm)))
+}
+
+fn parse_mysql_auto_increment(create_sql: &str) -> Option<i64> {
+    let idx = create_sql.find("AUTO_INCREMENT=")?;
+    let digits: String = create_sql[idx + "AUTO_INCREMENT=".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
+pub(super) async fn set_allocator_high_water(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    table: &str,
+    hwm: i64,
+) -> Result<()> {
+    let kind = db.kind();
+    let cols = columns(db, prefix, table).await?;
+    let Some(id_col) = cols.into_iter().find(|c| c.identity) else {
+        return Ok(());
+    };
+    let quoted = prefix.quoted_table(kind, table);
+    let q_col = id_col.quoted(kind);
+    let max_row: i64 = db
+        .fetch_optional(sql(format!("SELECT COALESCE(MAX({q_col}), 0) FROM {quoted}")))
+        .await?
+        .map(|row| row.integer(0))
+        .transpose()?
+        .unwrap_or(0);
+    let effective = hwm.max(max_row);
+    match kind {
+        DbKind::Postgres => {
+            if effective >= 1 {
+                db.execute(
+                    sql("SELECT setval(pg_get_serial_sequence(?, ?), ?, TRUE)".into())
+                        .bind(quoted.as_str())
+                        .bind(id_col.name.as_str())
+                        .bind(effective),
+                )
+                .await?;
+            } else {
+                db.execute(
+                    sql("SELECT setval(pg_get_serial_sequence(?, ?), 1, FALSE)".into())
+                        .bind(quoted.as_str())
+                        .bind(id_col.name.as_str()),
+                )
+                .await?;
+            }
+        }
+        DbKind::Sqlite if table == "entities" => {
+            if effective >= 1 {
+                let seq_table = prefix.quoted_table(kind, "oxshelf_entity_sequence");
+                db.execute(
+                    sql(format!(
+                        "INSERT INTO {seq_table} (singleton,last_id) VALUES (1,?)
+                         ON CONFLICT(singleton) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)"
+                    ))
+                    .bind(effective),
+                )
+                .await?;
+            }
+        }
+        DbKind::Sqlite => {
+            if effective >= 1 {
+                let raw_name = format!("{}{table}", prefix.as_str());
+                let exists = db
+                    .fetch_optional(
+                        Sql::new("SELECT seq FROM main.sqlite_sequence WHERE name=?")
+                            .bind(raw_name.as_str()),
+                    )
+                    .await?;
+                if exists.is_some() {
+                    db.execute(
+                        Sql::new(
+                            "UPDATE main.sqlite_sequence SET seq=MAX(seq,?) WHERE name=?",
+                        )
+                        .bind(effective)
+                        .bind(raw_name.as_str()),
+                    )
+                    .await?;
+                } else {
+                    db.execute(
+                        Sql::new("INSERT INTO main.sqlite_sequence (name,seq) VALUES (?,?)")
+                            .bind(raw_name.as_str())
+                            .bind(effective),
+                    )
+                    .await?;
+                }
+            }
+        }
+        DbKind::MySql | DbKind::MariaDb => {
+            if effective >= 1 {
+                let next = effective
+                    .checked_add(1)
+                    .ok_or_else(|| Error::table("allocator high-water mark overflow", table))?;
+                db.run_ddl(format!("ALTER TABLE {quoted} AUTO_INCREMENT = {next}"))
+                    .await?;
+            }
+        }
     }
     Ok(())
 }

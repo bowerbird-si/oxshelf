@@ -543,6 +543,12 @@ impl PrivateDoc {
         self.json.is_some()
     }
 
+    /// True when this private draft was written by a generation-checked v2 editor route
+    /// (Blocks, v2 Markdown, or v2 title-only HTML).
+    pub(super) fn is_v2_managed(&self) -> bool {
+        self.version.is_some() || self.json.is_some()
+    }
+
     pub(super) fn is_html_backed(&self) -> bool {
         self.json.is_none() && self.markdown.is_empty() && !self.html.is_empty()
     }
@@ -672,6 +678,93 @@ fn lossless_projection(doc: Doc) -> ConversionResult {
         lossless: true,
         rejected: false,
     }
+}
+
+pub(crate) async fn load_canonical_doc_on_prefix(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    page: u64,
+    html: &str,
+    markdown: &str,
+) -> DomainResult<Option<Doc>> {
+    let table = prefix.quoted_table(db.kind(), "oxshelf_page_extensions");
+    let row: Option<CanonicalDoc> = crate::db::query_as(AssertSqlSafe(format!(
+        "SELECT doc,doc_schema_version,doc_source_hash FROM {table}
+         WHERE page_id=? AND doc IS NOT NULL AND doc_schema_version IS NOT NULL AND doc_source_hash IS NOT NULL"
+    )))
+    .bind(page)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(row.and_then(|(json, version, hash)| {
+        (hash == doc::source_hash(html, markdown))
+            .then(|| read_doc(version, &json))
+            .flatten()
+    }))
+}
+
+pub(crate) async fn write_canonical_doc_on_prefix(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    page: u64,
+    doc: &Doc,
+    html: &str,
+    markdown: &str,
+) -> DomainResult<()> {
+    let table = prefix.quoted_table(db.kind(), "oxshelf_page_extensions");
+    let json = doc.as_json().to_string();
+    let hash = doc::source_hash(html, markdown);
+    let ignore = match db.kind() {
+        DbKind::MySql | DbKind::MariaDb => "INSERT IGNORE INTO",
+        DbKind::Sqlite => "INSERT OR IGNORE INTO",
+        DbKind::Postgres => "INSERT INTO",
+    };
+    let suffix = match db.kind() {
+        DbKind::Postgres => " ON CONFLICT (page_id) DO NOTHING",
+        DbKind::MySql | DbKind::MariaDb | DbKind::Sqlite => "",
+    };
+    crate::db::query(AssertSqlSafe(format!(
+        "{ignore} {table} (page_id) VALUES (?){suffix}"
+    )))
+    .bind(page)
+    .execute(&mut *db)
+    .await?;
+    crate::db::query(AssertSqlSafe(format!(
+        "UPDATE {table} SET doc=?,doc_schema_version=?,doc_source_hash=? WHERE page_id=?"
+    )))
+    .bind(json)
+    .bind(DOC_SCHEMA_VERSION)
+    .bind(hash)
+    .bind(page)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn write_revision_doc_on_prefix(
+    db: &mut DbConn,
+    prefix: &TablePrefix,
+    revision: u32,
+    doc: &Doc,
+) -> DomainResult<()> {
+    let table = prefix.quoted_table(db.kind(), "oxshelf_revision_docs");
+    let json = doc.as_json().to_string();
+    let conflict = match db.kind() {
+        DbKind::MySql | DbKind::MariaDb => {
+            "ON DUPLICATE KEY UPDATE doc=VALUES(doc),doc_schema_version=VALUES(doc_schema_version),updated_at=CURRENT_TIMESTAMP"
+        }
+        DbKind::Sqlite | DbKind::Postgres => {
+            "ON CONFLICT (revision_id) DO UPDATE SET doc=excluded.doc,doc_schema_version=excluded.doc_schema_version,updated_at=CURRENT_TIMESTAMP"
+        }
+    };
+    crate::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {table} (revision_id,doc,doc_schema_version,draft_generation,known_stale) VALUES (?,?,?,0,FALSE) {conflict}"
+    )))
+    .bind(revision)
+    .bind(json)
+    .bind(DOC_SCHEMA_VERSION)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn invalidate_page_doc(
@@ -1011,6 +1104,7 @@ impl Repository {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_legacy_draft_generation(
         &self,
         db: &mut DbConn,
@@ -1019,6 +1113,7 @@ impl Repository {
         base: (Option<u32>, bool),
         (new_markdown, replaced_html_draft): (&str, Option<&str>),
         preflight_base: Option<&(String, String, Option<String>)>,
+        managed: bool,
     ) -> DomainResult<(u64, bool)> {
         let (base_revision, known_stale) = base;
         let page_id = page.entity.key.id;
@@ -1077,7 +1172,7 @@ impl Repository {
             db,
             revision,
             None,
-            None,
+            managed.then_some(0),
             generation,
             base_revision,
             known_stale,
@@ -1087,6 +1182,7 @@ impl Repository {
         Ok((generation, preserved_warnings.is_some()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_draft_metadata_generation(
         &self,
         db: &mut DbConn,
@@ -1095,6 +1191,7 @@ impl Repository {
         draft: &PrivateDoc,
         base_revision: Option<u32>,
         known_stale: bool,
+        managed: bool,
     ) -> DomainResult<u64> {
         let high_water = self.draft_high_water_on(db, page).await?;
         let actor_high_water = self.actor_draft_generation_on(db, page, user_id).await?;
@@ -1112,7 +1209,7 @@ impl Repository {
             db,
             draft.revision_id,
             draft.json.as_deref(),
-            draft.version,
+            draft.version.or_else(|| managed.then_some(0)),
             generation,
             base_revision,
             known_stale,
@@ -1130,14 +1227,14 @@ impl Repository {
         ))).bind(page).fetch_optional(db).await?)
     }
 
-    pub(super) async fn canonical_doc_on(&self, db: &mut DbConn, page: &Page) -> DomainResult<Option<Doc>> {
+    pub(crate) async fn canonical_doc_on(&self, db: &mut DbConn, page: &Page) -> DomainResult<Option<Doc>> {
         Ok(read_canonical(
             self.canonical_row_on(db, page.entity.key.id).await?,
             page,
         ))
     }
 
-    pub(super) async fn write_canonical_doc(
+    pub(crate) async fn write_canonical_doc(
         &self,
         db: &mut DbConn,
         page: &Page,
@@ -1173,7 +1270,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) async fn write_revision_doc(
+    pub(crate) async fn write_revision_doc(
         &self,
         db: &mut DbConn,
         revision: u32,
@@ -1380,7 +1477,7 @@ impl Repository {
                     published_markdown,
                     markdown_has_scene_loss: published_has_scene || draft_has_block_only_scene,
                     draft_has_block_only_scene,
-                    html_source: markdown_editor && html_backed_draft,
+                    html_source: html_backed_draft,
                     raw_html: html_backed_draft.then_some(draft.html),
                 })
             }
@@ -1487,6 +1584,213 @@ impl Repository {
         let blocks = self.canonical_doc_on(&mut db, &page).await?.is_some();
         db.commit().await?;
         Ok(blocks)
+    }
+
+    /// Loads raw Markdown and raw HTML for the caller's stale private draft, if present.
+    ///
+    /// Canonical block drafts return `(None, None)` because their validated `Doc` already
+    /// carries the exact source (including any embedded drawing scene).
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, actor: &oxshelf_core::auth::UserContext) -> oxshelf_core::DomainResult<()> {
+    /// let sources = repo.load_stale_draft_sources(actor, 7).await?;
+    /// let _ = sources;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn load_stale_draft_sources(
+        &self,
+        actor: &UserContext,
+        page_id: u64,
+    ) -> DomainResult<Option<(Option<String>, Option<String>)>> {
+        let mut db = self.pool.begin_snapshot().await?;
+        let (actor, page) = self.block_editor_on(&mut db, actor, page_id).await?;
+        let private = self.private_doc_on(&mut db, &actor, &page).await?;
+        let latest_version = if private.is_some() && !page.draft {
+            self.latest_version_on(&mut db, page_id).await?
+        } else {
+            None
+        };
+        db.commit().await?;
+        let Some(draft) = private.filter(|d| d.is_stale(&page, latest_version)) else {
+            return Ok(None);
+        };
+        if draft.has_doc() {
+            Ok(Some((None, None)))
+        } else if !draft.markdown.is_empty() {
+            Ok(Some((Some(draft.markdown), None)))
+        } else if !draft.html.is_empty() {
+            Ok(Some((None, Some(draft.html))))
+        } else {
+            Ok(Some((None, None)))
+        }
+    }
+
+    /// Rewrites `old` to `new` across canonical page documents, revision documents, and
+    /// private block drafts inside an active database transaction, keeping projections and
+    /// `doc_source_hash` consistent. Fails closed if any active canonical document cannot
+    /// be decoded or rewritten losslessly.
+    ///
+    /// Returns `(pages_updated, revisions_updated)`.
+    ///
+    /// ```no_run
+    /// # async fn example(repo: &oxshelf_core::repository::Repository, tx: &mut oxshelf_core::db::DbConn) -> oxshelf_core::DomainResult<()> {
+    /// let (pages, revisions) = repo.rewrite_canonical_docs_urls_on(tx, "https://old.example", "https://new.example").await?;
+    /// let _ = (pages, revisions);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn rewrite_canonical_docs_urls_on(
+        &self,
+        db: &mut DbConn,
+        old: &str,
+        new: &str,
+    ) -> DomainResult<(u64, u64)> {
+        if old == new || old.is_empty() {
+            return Ok((0, 0));
+        }
+        let replace = |value: &str| value.contains(old).then(|| value.replace(old, new));
+        let ext_table = self.table("oxshelf_page_extensions");
+        let page_table = self.table("entity_page_data");
+        let page_rows: Vec<(u64, String, Option<u32>, Option<String>, String, String, String)> =
+            crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT e.page_id, e.doc, e.doc_schema_version, e.doc_source_hash,
+                        p.html, p.markdown, p.text
+                 FROM {ext_table} e
+                 JOIN {page_table} p ON p.page_id = e.page_id
+                 WHERE e.doc IS NOT NULL"
+            )))
+            .fetch_all(&mut *db)
+            .await?;
+        let mut pages_updated = 0u64;
+        for (page_id, raw_doc, schema_ver, stored_hash, html, markdown, text) in page_rows {
+            let active = stored_hash
+                .as_deref()
+                .is_some_and(|h| h == doc::source_hash(&html, &markdown));
+            if active {
+                let parsed = schema_ver.and_then(|v| read_doc(v, &raw_doc));
+                let Some(doc) = parsed else {
+                    if html.contains(old) || markdown.contains(old) || text.contains(old) || raw_doc.contains(old) {
+                        return Err(DomainError::Invalid(
+                            "canonical page document could not be decoded for lossless URL migration",
+                        ));
+                    }
+                    continue;
+                };
+                match doc::rewrite_doc_urls(&doc, replace, replace) {
+                    Ok(Some(updated)) => {
+                        let proj = Projection::new(&updated)?;
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {page_table} SET html=?,text=?,markdown=? WHERE page_id=?"
+                        )))
+                        .bind(&proj.html)
+                        .bind(&proj.text)
+                        .bind(&proj.markdown)
+                        .bind(page_id)
+                        .execute(&mut *db)
+                        .await?;
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {ext_table} SET doc=?,doc_schema_version=?,doc_source_hash=? WHERE page_id=?"
+                        )))
+                        .bind(&proj.json)
+                        .bind(DOC_SCHEMA_VERSION)
+                        .bind(&proj.hash)
+                        .bind(page_id)
+                        .execute(&mut *db)
+                        .await?;
+                        pages_updated += 1;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return Err(DomainError::Invalid(
+                            "canonical page document could not be rewritten losslessly during URL migration",
+                        ));
+                    }
+                }
+            } else if html.contains(old) || markdown.contains(old) || text.contains(old) {
+                // Already non-canonical (stale sidecar): update projections cleanly as plain text.
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {page_table} SET html=?,text=?,markdown=? WHERE page_id=?"
+                )))
+                .bind(html.replace(old, new))
+                .bind(text.replace(old, new))
+                .bind(markdown.replace(old, new))
+                .bind(page_id)
+                .execute(&mut *db)
+                .await?;
+                pages_updated += 1;
+            }
+        }
+
+        let rev_docs_table = self.table("oxshelf_revision_docs");
+        let rev_table = self.table("page_revisions");
+        let rev_rows: Vec<(u32, String, Option<u32>, String, String, String)> =
+            crate::db::query_as(AssertSqlSafe(format!(
+                "SELECT d.revision_id, d.doc, d.doc_schema_version,
+                        r.html, r.markdown, r.text
+                 FROM {rev_docs_table} d
+                 JOIN {rev_table} r ON r.id = d.revision_id
+                 WHERE d.doc IS NOT NULL"
+            )))
+            .fetch_all(&mut *db)
+            .await?;
+        let mut revisions_updated = 0u64;
+        for (revision_id, raw_doc, schema_ver, html, markdown, text) in rev_rows {
+            let parsed = schema_ver.and_then(|v| read_doc(v, &raw_doc));
+            let Some(doc) = parsed else {
+                if html.contains(old) || markdown.contains(old) || text.contains(old) || raw_doc.contains(old) {
+                    return Err(DomainError::Invalid(
+                        "canonical revision document could not be decoded for lossless URL migration",
+                    ));
+                }
+                continue;
+            };
+            let matches_projection = doc::render_html(&doc).is_ok_and(|rendered| rendered == html)
+                && doc::render_markdown(&doc).is_ok_and(|rendered| rendered == markdown);
+            if matches_projection {
+                match doc::rewrite_doc_urls(&doc, replace, replace) {
+                    Ok(Some(updated)) => {
+                        let proj = Projection::new(&updated)?;
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {rev_table} SET html=?,text=?,markdown=? WHERE id=?"
+                        )))
+                        .bind(&proj.html)
+                        .bind(&proj.text)
+                        .bind(&proj.markdown)
+                        .bind(revision_id)
+                        .execute(&mut *db)
+                        .await?;
+                        crate::db::query(AssertSqlSafe(format!(
+                            "UPDATE {rev_docs_table} SET doc=?,doc_schema_version=?,updated_at=CURRENT_TIMESTAMP WHERE revision_id=?"
+                        )))
+                        .bind(&proj.json)
+                        .bind(DOC_SCHEMA_VERSION)
+                        .bind(revision_id)
+                        .execute(&mut *db)
+                        .await?;
+                        revisions_updated += 1;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return Err(DomainError::Invalid(
+                            "canonical revision document could not be rewritten losslessly during URL migration",
+                        ));
+                    }
+                }
+            } else if html.contains(old) || markdown.contains(old) || text.contains(old) {
+                crate::db::query(AssertSqlSafe(format!(
+                    "UPDATE {rev_table} SET html=?,text=?,markdown=? WHERE id=?"
+                )))
+                .bind(html.replace(old, new))
+                .bind(text.replace(old, new))
+                .bind(markdown.replace(old, new))
+                .bind(revision_id)
+                .execute(&mut *db)
+                .await?;
+                revisions_updated += 1;
+            }
+        }
+        Ok((pages_updated, revisions_updated))
     }
 
     /// Saves a private block autosave without rewriting a published page.

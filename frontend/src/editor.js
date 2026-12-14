@@ -46,7 +46,8 @@ function validStaleDraft(stale) {
   if (typeof stale !== 'object' || Array.isArray(stale)) return false;
   if (typeof stale.title !== 'string') return false;
   if (!validDocNode(stale.doc) || stale.doc.type !== 'doc') return false;
-  if (!validCounter(stale.base_revision_count) || !validCounter(stale.draft_generation)) return false;
+  if (stale.base_revision_count != null && !validCounter(stale.base_revision_count)) return false;
+  if (!validCounter(stale.draft_generation)) return false;
   if (typeof stale.lossless !== 'boolean') return false;
   if (!Array.isArray(stale.conversion_warnings)
     || !stale.conversion_warnings.every((w) => typeof w === 'string')) return false;
@@ -616,8 +617,9 @@ export async function mountEditor(options) {
     const stale = state.stale_draft;
     if (!stale || dialog?.open) return;
     const previewText = stale.raw_markdown ?? stale.raw_html ?? stringifyLosslessJson(stale.doc);
+    const baseLabel = stale.base_revision_count == null ? 'an earlier revision' : `revision ${stale.base_revision_count}`;
     modal('Recover stale private draft', (layout, modalEl) => {
-      layout.append(element('p', {}, `Saved title: "${stale.title}" (based on revision ${stale.base_revision_count}; current published revision is ${state.revision_count}).`));
+      layout.append(element('p', {}, `Saved title: "${stale.title}" (based on ${baseLabel}; current published revision is ${state.revision_count}).`));
       if (!stale.lossless && stale.conversion_warnings?.length) {
         warningList(layout, stale.conversion_warnings);
       }
@@ -644,7 +646,7 @@ export async function mountEditor(options) {
           });
           const blob = new Blob([payload], { type: 'application/json' });
           const url = URL.createObjectURL(blob);
-          const link = element('a', { href: url, download: `oxshelf-stale-draft-rev-${stale.base_revision_count}.json` });
+          const link = element('a', { href: url, download: `oxshelf-stale-draft-rev-${stale.base_revision_count ?? 'unknown'}.json` });
           link.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000);
           feedback.textContent = 'Downloaded stale draft backup.';
@@ -652,7 +654,7 @@ export async function mountEditor(options) {
         button('Restore into editor', async () => {
           modalEl.close();
           await restoreStaleDraftIntoEditor(stale);
-        }, 'primary'),
+        }),
         button('Close', () => modalEl.close(), 'ghost'),
       );
       layout.append(preview, feedback, actions);

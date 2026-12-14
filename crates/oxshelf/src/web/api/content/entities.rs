@@ -33,6 +33,12 @@ pub(super) async fn route(
     if req.method == Method::DELETE {
         let key = key.ok_or(DomainError::NotFound)?;
         visible(req, key).await?;
+        let lifetime = repo
+            .setting("recycle-bin-lifetime")
+            .await?
+            .and_then(|setting| setting.value.parse::<i32>().ok())
+            .or_else(|| req.app.config.get("RECYCLE_BIN_LIFETIME")?.parse().ok())
+            .unwrap_or(30);
         let trash = TrashCan::new(repo);
         trash
             .soft_destroy(&req.actor, key)
@@ -49,12 +55,6 @@ pub(super) async fn route(
                 },
                 _ => err.into(),
             })?;
-        let lifetime = repo
-            .setting("recycle-bin-lifetime")
-            .await?
-            .and_then(|setting| setting.value.parse::<i32>().ok())
-            .or_else(|| req.app.config.get("RECYCLE_BIN_LIFETIME")?.parse().ok())
-            .unwrap_or(30);
         trash.auto_clear_old(lifetime).await?;
         return Ok(no_content());
     }

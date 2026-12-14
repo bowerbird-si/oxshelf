@@ -606,15 +606,20 @@ impl<'a> TrashCan<'a> {
         if lifetime_days < 0 {
             return Ok(());
         }
+        let now = time::OffsetDateTime::now_utc();
+        let Some(base) = now.checked_add(time::Duration::seconds(10)) else {
+            return Ok(());
+        };
+        let Some(cutoff) = base.checked_sub(time::Duration::days(i64::from(lifetime_days))) else {
+            // An extreme lifetime extends before representable timestamps; no deletion row can expire.
+            return Ok(());
+        };
         let mut tx = self.0.begin_domain().await?;
         let table = self.0.table("deletions");
         let ids: Vec<u32> = crate::db::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {table} WHERE created_at < ? ORDER BY id FOR UPDATE"
         )))
-        .bind(
-            time::OffsetDateTime::now_utc() + time::Duration::seconds(10)
-                - time::Duration::days(i64::from(lifetime_days)),
-        )
+        .bind(cutoff)
         .fetch_all(&mut *tx)
         .await?;
         for id in ids {
@@ -783,6 +788,22 @@ impl<'a> TrashCan<'a> {
         let membership = prefix.quoted_table(db.kind(), "bookshelves_books");
 
         if key.kind == EntityType::Page {
+            // Capture owned attachment file paths before deleting rows and schedule durable
+            // storage cleanup within the same transaction so rollbacks never lose files.
+            let attachments = prefix.quoted_table(db.kind(), "attachments");
+            let attachment_paths: Vec<String> = crate::db::query_scalar(AssertSqlSafe(format!(
+                "SELECT path FROM {attachments} WHERE uploaded_to=? AND external=0"
+            )))
+            .bind(key.id)
+            .fetch_all(&mut *db)
+            .await?;
+            for path in attachment_paths {
+                if !path.is_empty() {
+                    crate::jobs::JobQueue::new(self.0)
+                        .enqueue_attachment_cleanup_on(db, path)
+                        .await?;
+                }
+            }
             // The page and revision foreign keys cascade to their v2 sidecars.
             for (table, field) in [
                 ("entity_page_data", "page_id"),
