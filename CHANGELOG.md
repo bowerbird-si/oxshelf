@@ -6,6 +6,41 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-14
+
+### Changed
+
+- **Admin panel and block/Markdown editor UI:** Styled all settings and administration screens
+  (navigation, cards, forms, toggles, tables, and responsive layouts) in the v2 stylesheet and
+  redesigned the inline Tiptap block and CodeMirror 6 Markdown editor layout, sticky toolbar,
+  status bar, and keyboard-shortcut handling (`Mod+Enter` publish and `Escape` cancel).
+- **Documentation wording and accuracy:** Reworded the Socialite provider email row in
+  `docs/migrating-from-php.md` to describe OxShelf behavior neutrally, aligned search, webhook,
+  cutover, and security guides with the implementation, and added multi-engine live database and
+  strict-CSP Chromium CI workflows.
+
+### Fixed
+
+- **Database durability, PostgreSQL queries, and offline cutover (`migrate-db`):** Fixed
+  PostgreSQL boolean comparisons (`external = false`) in permanent deletion and attachment cleanup
+  jobs; serialized ZIP import staging and deletion under the domain lock to prevent premature
+  archive loss on uncertain commits; ran MySQL/MariaDB `SHOW CREATE TABLE` via unprepared SQL;
+  avoided `COALESCE(MAX(id), 0)` decimal widening on `BIGINT UNSIGNED`; preserved uncalled
+  PostgreSQL sequence restarts; added `AUTOINCREMENT` to SQLite v2 ID tables and restricted SQLite
+  identity detection to integer columns.
+- **Draft preservation, stale-draft recovery, and canonical document storage:** Added atomic
+  revision- and generation-checked stale-draft rebasing (`POST /ajax/pages/{id}/doc-draft-rebase`)
+  that preserves Blocks, raw Markdown, and raw HTML drafts without deleting the durable copy; kept
+  pre-existing and checked unpublished Markdown drafts under generation protection; serialized
+  stale drawing recovery snapshots in wire format; and kept canonical document storage and ZIP
+  export page-link remapping (using `pulldown-cmark` code-range skipping) consistent across imports
+  and copies.
+- **Knowledge graph, OxWire state, hybrid search, digests, and OpenAPI:** Preserved stashed
+  top-level comment drafts across nested reply/edit saves, hardened wikilink resolution and hover
+  preview ETags, enforced snapshot-consistent hybrid search scoring and pgvector rebuilds,
+  tightened watch digest and webhook delivery edge cases, and aligned OpenAPI schemas with live
+  route validation.
+
 ## [0.2.2] - 2026-12-13
 
 ### Changed

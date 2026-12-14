@@ -11,7 +11,7 @@ Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackA
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.2.2`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.2.3`.
 <!-- /kit:install -->
 
 For container deployments with persistent `/data` volumes and required database/URL environment variables, follow the [container recipe in CLI and Operations](docs/cli-and-operations.md#container-deployment-with-data-volume).
