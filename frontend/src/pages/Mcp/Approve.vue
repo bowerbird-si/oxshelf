@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useForm } from '@inertiajs/vue3';
-import { AlertTriangle, Check, ShieldCheck, X } from 'lucide-vue-next';
+import { AlertTriangle, Check, LogIn, RefreshCw, ShieldCheck, X } from 'lucide-vue-next';
 import AuthLayout from '@/layouts/AuthLayout.vue';
 import { Badge, Button } from '@/components/ui';
 
@@ -25,7 +25,8 @@ const form = useForm({
   consent_nonce: props.consent_nonce,
 });
 
-function decide(decision: 'approve' | 'deny'): void {
+function decide(decision: 'approve' | 'deny' | 'sign_in' | 'switch'): void {
+  form.consent_nonce = props.consent_nonce;
   form.decision = decision;
   form.post(props.action);
 }
@@ -79,25 +80,47 @@ function decide(decision: 'approve' | 'deny'): void {
         </div>
       </div>
 
-      <div class="flex items-center justify-end gap-2 pt-2">
-        <Button
-          variant="outline"
-          type="button"
-          :disabled="form.processing"
-          @click="decide('deny')"
-        >
-          <X class="size-4" aria-hidden="true" />
-          Deny
-        </Button>
-        <Button
-          v-if="props.can_approve"
-          type="button"
-          :loading="form.processing"
-          @click="decide('approve')"
-        >
-          <Check class="size-4" aria-hidden="true" />
-          Approve access
-        </Button>
+      <div class="flex flex-wrap items-center justify-end gap-2 pt-2">
+        <template v-if="!props.account">
+          <Button
+            type="button"
+            :loading="form.processing"
+            @click="decide('sign_in')"
+          >
+            <LogIn class="size-4" aria-hidden="true" />
+            Sign in to continue
+          </Button>
+        </template>
+        <template v-else>
+          <Button
+            variant="ghost"
+            type="button"
+            class="mr-auto"
+            :disabled="form.processing"
+            @click="decide('switch')"
+          >
+            <RefreshCw class="size-3.5" aria-hidden="true" />
+            Switch account
+          </Button>
+          <Button
+            variant="outline"
+            type="button"
+            :disabled="form.processing"
+            @click="decide('deny')"
+          >
+            <X class="size-4" aria-hidden="true" />
+            Deny
+          </Button>
+          <Button
+            v-if="props.can_approve"
+            type="button"
+            :loading="form.processing"
+            @click="decide('approve')"
+          >
+            <Check class="size-4" aria-hidden="true" />
+            Approve access
+          </Button>
+        </template>
       </div>
     </div>
   </AuthLayout>

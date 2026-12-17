@@ -48,7 +48,9 @@ const props = defineProps<{
   };
   signing?: {
     has_secret?: boolean;
-    has_previous?: boolean;
+    has_previous_secret?: boolean;
+    rotation_active?: boolean;
+    rotation_expires_at?: string | null;
     app_key_configured?: boolean;
     max_attempts?: number;
     store_response_excerpt?: boolean;
@@ -309,7 +311,12 @@ const statusOptions = [
               <Badge :variant="props.signing.has_secret ? 'success' : 'outline'">
                 {{ props.signing.has_secret ? 'Signed deliveries' : 'Unsigned' }}
               </Badge>
-              <Badge v-if="props.signing.has_previous" variant="warning">Rotation overlap active</Badge>
+              <Badge
+                v-if="props.signing.has_previous_secret || props.signing.rotation_active"
+                variant="warning"
+              >
+                Rotation overlap active
+              </Badge>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <Button
@@ -324,7 +331,12 @@ const statusOptions = [
               </Button>
               <template v-else>
                 <Button variant="outline" size="sm" @click="secretAction('rotate')">Rotate secret</Button>
-                <Button v-if="props.signing.has_previous" variant="outline" size="sm" @click="secretAction('finalize')">
+                <Button
+                  v-if="props.signing.has_previous_secret || props.signing.rotation_active"
+                  variant="outline"
+                  size="sm"
+                  @click="secretAction('finalize')"
+                >
                   Finalize rotation
                 </Button>
                 <Button variant="ghost" size="sm" class="text-destructive hover:text-destructive" @click="secretAction('revoke')">

@@ -184,7 +184,14 @@ pub(super) fn redirect_response(req: &WebRequest<'_>, full_location: &str) -> Re
         StatusCode::FOUND
     };
     match HeaderValue::from_str(full_location) {
-        Ok(location) => (status, [(header::LOCATION, location)]).into_response(),
+        Ok(location) => (
+            status,
+            [
+                (header::LOCATION, location),
+                (header::VARY, HeaderValue::from_static("X-Inertia")),
+            ],
+        )
+            .into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -441,15 +448,7 @@ async fn shared_props(req: &WebRequest<'_>, include_nav: bool) -> Result<Map<Str
                     if label.is_empty() || url_raw.is_empty() {
                         return None;
                     }
-                    let url = if url_raw.starts_with('/') && !url_raw.starts_with("//") {
-                        req.app.location(url_raw)
-                    } else {
-                        let parsed = url::Url::parse(url_raw).ok()?;
-                        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-                            return None;
-                        }
-                        parsed.into()
-                    };
+                    let url = safe_image_url(req.app, url_raw)?;
                     Some(json!({ "label": label, "url": url }))
                 })
                 .collect()
@@ -587,15 +586,35 @@ fn effective_version_and_policy(req: &WebRequest<'_>, asset_version: &str) -> (S
         Some(_) => hasher.update(b"guest"),
         None => hasher.update(b"anon"),
     }
-    if let Some(sid) = req.session_id.as_deref() {
+    if !req.session.csrf.is_empty() {
         hasher.update(b"\0");
-        hasher.update(sid.as_bytes());
+        hasher.update(req.session.csrf.as_bytes());
     }
     let digest = hex::encode(hasher.finalize());
     let mode = if strict { "strict" } else { "full" };
     let policy = format!("inertia-{mode}-{}", &digest[..12]);
     let version = format!("{asset_version}:{policy}");
     (version, policy)
+}
+
+/// Returns `true` when an Inertia GET/HEAD request carries a stale `X-Inertia-Version` that will
+/// trigger a `409 Conflict` + `X-Inertia-Location` hard reload rather than rendering props.
+pub(super) fn is_version_mismatch(req: &WebRequest<'_>) -> bool {
+    if !is_inertia_request(req) || !matches!(req.method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    let Some(client_ver) = req
+        .headers
+        .get("x-inertia-version")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    if client_ver.is_empty() {
+        return false;
+    }
+    let (version, _) = effective_version_and_policy(req, &req.app.inertia_assets.version);
+    client_ver != version
 }
 
 /// Renders an Inertia page response (JSON on `X-Inertia: true`, strict-CSP HTML5 root otherwise).
@@ -612,15 +631,7 @@ pub(super) async fn render(
     let current_url = &req.ctx.current_url;
 
     // Asset/policy/session version mismatch on GET/HEAD triggers a full browser reload via 409 + X-Inertia-Location.
-    if is_inertia
-        && matches!(req.method, Method::GET | Method::HEAD)
-        && let Some(client_ver) = req
-            .headers
-            .get("x-inertia-version")
-            .and_then(|value| value.to_str().ok())
-        && !client_ver.is_empty()
-        && client_ver != version
-    {
+    if is_version_mismatch(req) {
         return Ok(external_location(req, current_url));
     }
 
@@ -665,7 +676,12 @@ pub(super) async fn render(
     let mut merged = shared_props(req, need_nav).await?;
     if let Value::Object(map) = page_props {
         for (k, v) in map {
-            merged.insert(k, v);
+            if !matches!(
+                k.as_str(),
+                "app" | "auth" | "flash" | "errors" | "old" | "csrfToken" | "nav"
+            ) {
+                merged.insert(k, v);
+            }
         }
     }
 

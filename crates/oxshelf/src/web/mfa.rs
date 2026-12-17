@@ -239,7 +239,10 @@ pub(super) fn finish_login_outcome_with_confirmation(
             if let Some((kind, message)) = extra_flash {
                 req.flash(kind, &message);
             }
-            Ok(target.map_or_else(|| req.redirect("/"), |target| redirect(&target)))
+            Ok(target.map_or_else(
+                || req.redirect("/"),
+                |target| super::inertia::redirect_response(req, &target),
+            ))
         }
         LoginOutcome::Stopped {
             user,

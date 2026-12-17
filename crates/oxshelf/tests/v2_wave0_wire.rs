@@ -667,3 +667,153 @@ async fn wave0_headless_chromium_strict_csp_and_wire_navigate() -> Result {
     })
     .await
 }
+
+#[tokio::test]
+async fn inertia_fresh_session_409_flash_and_footer_url_regressions() -> Result {
+    live(|f| async move {
+        let h = Harness::new(&f).await?;
+        let settings = oxshelf_core::settings::SettingsRepo::new(&f.repo);
+        settings
+            .set(
+                "app-footer-links",
+                &json!([
+                    {"label": "Bad Backslash", "url": "/\\evil.example"},
+                    {"label": "Already Mounted", "url": "/wiki/docs"},
+                    {"label": "Relative Help", "url": "/help"},
+                ]),
+            )
+            .await?;
+
+        // 1. Fresh session GET /login -> invalid Inertia POST /login -> 303 -> Inertia GET /login
+        // must NOT trigger a spurious 409 and MUST deliver validation errors + old email.
+        let fresh_get = h.send(Method::GET, "/login", &[], String::new()).await?;
+        assert_eq!(fresh_get.status(), StatusCode::OK);
+        let session_cookie = fresh_get
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|raw| raw.split(';').next().filter(|kv| kv.starts_with(&h.cookie_name)))
+            .ok_or("missing fresh session cookie")?
+            .to_owned();
+        let fresh_html = String::from_utf8(to_bytes(fresh_get.into_body(), 4 * 1024 * 1024).await?.to_vec())?;
+        let fresh_page = crate::inertia_test::parse_page(&fresh_html).ok_or("missing fresh Login page")?;
+        let version = fresh_page["version"]
+            .as_str()
+            .ok_or("missing version")?
+            .to_owned();
+        let csrf = fresh_page["props"]["csrfToken"]
+            .as_str()
+            .ok_or("missing csrfToken")?
+            .to_owned();
+
+        let footer_links = fresh_page["props"]["app"]["footerLinks"]
+            .as_array()
+            .ok_or("missing footerLinks")?;
+        assert!(!footer_links.iter().any(|l| l["label"] == "Bad Backslash"));
+        assert!(footer_links.iter().any(|l| l["url"] == "/wiki/docs"));
+        assert!(footer_links.iter().any(|l| l["url"] == "/wiki/help"));
+
+        let post_bad = h
+            .send(
+                Method::POST,
+                "/login",
+                &[
+                    ("cookie", &session_cookie),
+                    ("x-inertia", "true"),
+                    ("x-inertia-version", &version),
+                    ("x-csrf-token", &csrf),
+                    ("content-type", "application/json"),
+                ],
+                json!({"email": "wrong@example.test", "password": "wrong"}).to_string(),
+            )
+            .await?;
+        assert_eq!(post_bad.status(), StatusCode::SEE_OTHER);
+
+        let follow_ok = h
+            .send(
+                Method::GET,
+                "/login",
+                &[
+                    ("cookie", &session_cookie),
+                    ("x-inertia", "true"),
+                    ("x-inertia-version", &version),
+                ],
+                String::new(),
+            )
+            .await?;
+        assert_eq!(
+            follow_ok.status(),
+            StatusCode::OK,
+            "fresh session must not trigger a spurious 409 on first follow-up GET"
+        );
+        let follow_json: Value =
+            serde_json::from_slice(&to_bytes(follow_ok.into_body(), 4 * 1024 * 1024).await?)?;
+        assert_eq!(follow_json["props"]["old"]["email"], "wrong@example.test");
+        assert!(
+            !follow_json["props"]["errors"]
+                .as_object()
+                .is_none_or(|m| m.is_empty()),
+            "expected login validation errors after redirect: {follow_json}"
+        );
+
+        // 2. Genuine stale X-Inertia-Version triggers 409 + X-Inertia-Location WITHOUT draining
+        // flash/errors/old so the subsequent full GET delivers them intact.
+        let post_bad2 = h
+            .send(
+                Method::POST,
+                "/login",
+                &[
+                    ("cookie", &session_cookie),
+                    ("x-inertia", "true"),
+                    ("x-inertia-version", &version),
+                    ("x-csrf-token", &csrf),
+                    ("content-type", "application/json"),
+                ],
+                json!({"email": "keep@example.test", "password": "wrong"}).to_string(),
+            )
+            .await?;
+        assert_eq!(post_bad2.status(), StatusCode::SEE_OTHER);
+
+        let stale_409 = h
+            .send(
+                Method::GET,
+                "/login",
+                &[
+                    ("cookie", &session_cookie),
+                    ("x-inertia", "true"),
+                    ("x-inertia-version", "stale-version:inertia-strict-000000000000"),
+                ],
+                String::new(),
+            )
+            .await?;
+        assert_eq!(stale_409.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            stale_409
+                .headers()
+                .get("x-inertia-location")
+                .and_then(|v| v.to_str().ok()),
+            Some("/wiki/login")
+        );
+
+        let reload_get = h
+            .send(
+                Method::GET,
+                "/login",
+                &[("cookie", &session_cookie)],
+                String::new(),
+            )
+            .await?;
+        assert_eq!(reload_get.status(), StatusCode::OK);
+        let reload_html =
+            String::from_utf8(to_bytes(reload_get.into_body(), 4 * 1024 * 1024).await?.to_vec())?;
+        let reload_props = crate::inertia_test::parse_props(&reload_html).ok_or("missing reload props")?;
+        assert_eq!(reload_props["old"]["email"], "keep@example.test");
+        assert!(
+            !reload_props["errors"].as_object().is_none_or(|m| m.is_empty()),
+            "409 version reload must preserve errors for the subsequent full GET: {reload_props}"
+        );
+        Ok(())
+    })
+    .await
+}

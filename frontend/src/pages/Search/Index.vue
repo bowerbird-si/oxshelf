@@ -19,6 +19,7 @@ interface SearchEntity {
   type: string;
   name: string;
   preview_name?: string;
+  matched_excerpt?: string;
   excerpt?: string;
   url: string;
   book?: { name: string } | null;
@@ -39,12 +40,44 @@ const props = defineProps<{
 }>();
 
 const searchInput = ref(props.term ?? '');
-const activeTypes = ref<string[]>([]);
+const validKinds = new Set(['page', 'chapter', 'book', 'bookshelf']);
+const initialTypes =
+  typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search)
+        .getAll('types[]')
+        .filter((t) => validKinds.has(t))
+    : [];
+const activeTypes = ref<string[]>(initialTypes);
+
+interface ExcerptSegment {
+  text: string;
+  bold: boolean;
+}
+
+function parseExcerptSegments(raw?: string): ExcerptSegment[] {
+  if (!raw) return [];
+  const doc = new DOMParser().parseFromString(raw, 'text/html');
+  const out: ExcerptSegment[] = [];
+  const walk = (node: Node, bold: boolean): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node.textContent ?? '';
+      if (text) out.push({ text, bold });
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as Element;
+      const nextBold = bold || el.tagName === 'STRONG' || el.tagName === 'B' || el.tagName === 'MARK';
+      for (const child of el.childNodes) walk(child, nextBold);
+    }
+  };
+  for (const child of doc.body.childNodes) walk(child, false);
+  return out;
+}
 
 function submitSearch(): void {
   const params = new URLSearchParams();
   if (searchInput.value.trim()) params.set('term', searchInput.value.trim());
-  for (const t of activeTypes.value) params.append('type[]', t);
+  for (const t of activeTypes.value) params.append('types[]', t);
   const qs = params.toString();
   router.visit(mountUrl(qs ? `/search?${qs}` : '/search'));
 }
@@ -155,10 +188,17 @@ const kindOptions = [
           </div>
 
           <p
-            v-if="item.excerpt"
-            class="line-clamp-2 pl-6.5 text-xs leading-relaxed text-muted-foreground [&_strong]:font-semibold [&_strong]:text-foreground"
-            v-html="item.excerpt"
-          />
+            v-if="item.matched_excerpt || item.excerpt"
+            class="line-clamp-2 pl-6.5 text-xs leading-relaxed text-muted-foreground"
+          >
+            <template
+              v-for="(seg, idx) in parseExcerptSegments(item.matched_excerpt || item.excerpt)"
+              :key="idx"
+            >
+              <strong v-if="seg.bold" class="font-semibold text-foreground">{{ seg.text }}</strong>
+              <template v-else>{{ seg.text }}</template>
+            </template>
+          </p>
 
           <div v-if="item.tags?.length" class="flex flex-wrap gap-1 pt-1 pl-6.5">
             <Badge v-for="t in item.tags.slice(0, 5)" :key="`${t.name}-${t.value}`" variant="secondary" size="sm">

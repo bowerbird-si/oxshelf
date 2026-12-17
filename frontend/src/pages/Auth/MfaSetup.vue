@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { Link, useForm } from '@inertiajs/vue3';
 import { Check, Copy, Download, KeyRound, ShieldCheck, Smartphone } from 'lucide-vue-next';
 import AuthLayout from '@/layouts/AuthLayout.vue';
@@ -19,6 +19,9 @@ const props = defineProps<{
 
 const toast = useToast();
 const copied = ref(false);
+const qrDataUrl = computed(() =>
+  props.svg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(props.svg)}` : '',
+);
 
 const totpForm = useForm({ code: '' });
 const backupForm = useForm({});
@@ -60,10 +63,11 @@ async function copyCodes(): Promise<void> {
       </p>
 
       <div
-        v-if="props.svg"
+        v-if="qrDataUrl"
         class="mx-auto flex size-48 items-center justify-center rounded-lg border bg-white p-3"
-        v-html="props.svg"
-      />
+      >
+        <img :src="qrDataUrl" alt="Authenticator QR code" class="size-full object-contain" />
+      </div>
 
       <form class="flex flex-col gap-4" @submit.prevent="confirmTotp">
         <div class="flex flex-col gap-1.5">

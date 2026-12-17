@@ -507,6 +507,7 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             let signing = repo.signing_state(actor, id).await?;
             let app_key = req.app.config.app_key();
             let generated_secret = if req.method == Method::GET
+                && !super::inertia::is_version_mismatch(req)
                 && let (Some(key), Some(session_id)) = (app_key, req.session_id.as_deref())
                 && let Some(candidate) =
                     take_webhook_secret_reveal(&req.app.root, key, session_id, actor.id(), id)

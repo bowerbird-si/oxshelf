@@ -482,7 +482,7 @@ struct Callback<'a> {
 }
 
 impl Callback<'_> {
-    fn respond(&self, pairs: &[(&str, &str)]) -> Response {
+    fn respond_inner(&self, req: Option<&WebRequest<'_>>, pairs: &[(&str, &str)]) -> Response {
         let mut query = Serializer::new(String::new());
         query.extend_pairs(pairs.iter().copied());
         query.append_pair("iss", &self.urls.issuer);
@@ -491,19 +491,44 @@ impl Callback<'_> {
         }
         // Preserve the registered callback bytes, including any pre-existing query.
         let separator = if self.uri.contains('?') { "&" } else { "?" };
-        let mut response = redirect(&format!("{}{separator}{}", self.uri, query.finish()));
+        let target = format!("{}{separator}{}", self.uri, query.finish());
+        let mut response = match req {
+            Some(req) => super::inertia::external_location(req, &target),
+            None => redirect(&target),
+        };
         response
             .headers_mut()
             .insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
         if let Some(location) = response.headers_mut().get_mut(header::LOCATION) {
             location.set_sensitive(true);
         }
+        if let Some(location) = response
+            .headers_mut()
+            .get_mut(header::HeaderName::from_static("x-inertia-location"))
+        {
+            location.set_sensitive(true);
+        }
         approval_headers(&mut response);
         response
     }
 
+    fn respond(&self, pairs: &[(&str, &str)]) -> Response {
+        self.respond_inner(None, pairs)
+    }
+
+    fn respond_web(&self, req: &WebRequest<'_>, pairs: &[(&str, &str)]) -> Response {
+        self.respond_inner(Some(req), pairs)
+    }
+
     fn error(&self, problem: Problem) -> Response {
         self.respond(&[("error", problem.code), ("error_description", problem.message)])
+    }
+
+    fn error_web(&self, req: &WebRequest<'_>, problem: Problem) -> Response {
+        self.respond_web(
+            req,
+            &[("error", problem.code), ("error_description", problem.message)],
+        )
     }
 }
 
@@ -765,9 +790,26 @@ pub(super) async fn approval(req: &mut WebRequest<'_>, segments: &[&str]) -> Res
     let ["oauth", "approve", id] = segments else {
         return Err(missing());
     };
-    Ok(decide(req, id)
-        .await
-        .unwrap_or_else(|error| error.html(req.app, &req.ctx)))
+    match decide(req, id).await {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            let mut response = if super::inertia::is_inertia_request(req) {
+                super::inertia::render(
+                    req,
+                    "Mcp/Problem",
+                    json!({"message": error.message, "pageTitle": "MCP connection problem"}),
+                    error.status,
+                    false,
+                )
+                .await
+                .unwrap_or_else(|_| error.html(req.app, &req.ctx))
+            } else {
+                error.html(req.app, &req.ctx)
+            };
+            approval_headers(&mut response);
+            Ok(response)
+        }
+    }
 }
 
 async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
@@ -896,13 +938,16 @@ async fn decide(req: &mut WebRequest<'_>, id: &str) -> OAuthResult<Response> {
         urls: &urls,
     };
     if let Some(code) = code {
-        Ok(callback.respond(&[("code", code.expose())]))
+        Ok(callback.respond_web(req, &[("code", code.expose())]))
     } else {
-        Ok(callback.error(Problem::new(
-            StatusCode::FORBIDDEN,
-            "access_denied",
-            "The connection was declined.",
-        )))
+        Ok(callback.error_web(
+            req,
+            Problem::new(
+                StatusCode::FORBIDDEN,
+                "access_denied",
+                "The connection was declined.",
+            ),
+        ))
     }
 }
 

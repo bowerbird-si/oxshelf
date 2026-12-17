@@ -1423,6 +1423,9 @@ async fn dynamic(
         || method != Method::GET
         || path.starts_with("/search/")
         || path.starts_with("/permissions/form-row/");
+    let pre_drain_flash = (!keep_flash || method == Method::GET).then(|| session.flash.clone());
+    let pre_drain_old = (!keep_flash).then(|| session.old.clone());
+    let pre_drain_errors = (!keep_flash).then(|| session.errors.clone());
     let api_token_secret = if method == Method::GET {
         api_tokens_web::pull_secret(&mut session, path)
     } else {
@@ -1491,6 +1494,25 @@ async fn dynamic(
         Ok(response) => response,
         Err(error) => req.error(error, ajax).await,
     };
+    // Preserve drained flash/errors/old/one-time secrets if Inertia triggered a 409 hard reload so
+    // the browser sees them on the subsequent full GET rather than losing them.
+    if response.status() == StatusCode::CONFLICT && response.headers().contains_key("x-inertia-location") {
+        if let Some(saved_flash) = pre_drain_flash {
+            for (k, v) in saved_flash {
+                req.session.flash.entry(k).or_insert(v);
+            }
+        }
+        if let Some(saved_old) = pre_drain_old {
+            for (k, v) in saved_old {
+                req.session.old.entry(k).or_insert(v);
+            }
+        }
+        if let Some(saved_errors) = pre_drain_errors {
+            for (k, v) in saved_errors {
+                req.session.errors.entry(k).or_insert(v);
+            }
+        }
+    }
     if fresh
         && (response.status() == StatusCode::NOT_FOUND
             || (!req.rendered.load(Ordering::Relaxed)

@@ -528,9 +528,16 @@ async fn create_comment(req: &WebRequest<'_>, page_id: u64) -> Result<axum::resp
         .or_else(|| field_str(req, "text"))
         .or_else(|| field_str(req, "html"))
         .ok_or(Failure::Invalid("Comment body is required."))?;
-    let is_html = field_str(req, "body").is_none() && field_str(req, "html").is_some();
+    let is_html = field_str(req, "body").is_none()
+        && field_str(req, "text").is_none()
+        && field_str(req, "html").is_some();
     let html = render_comment_body(body, is_html)?;
-    let parent_id = field_u64(req, "parent_id").map(|id| id as i64);
+    let parent_id = match field_u64(req, "parent_id") {
+        Some(id) => Some(i64::from(
+            u32::try_from(id).map_err(|_| Failure::Invalid("Invalid parent comment ID."))?,
+        )),
+        None => None,
+    };
     let content_ref = field_str(req, "content_ref").unwrap_or("");
     let created = CommentRepo::new(&req.app.repo)
         .create(actor, page_id, &html, parent_id, content_ref)
@@ -859,8 +866,10 @@ async fn toggle_theme(req: &mut WebRequest<'_>) -> Result<axum::response::Respon
         .ctx
         .preferences
         .get("dark-mode-enabled")
+        .or_else(|| req.ctx.settings.get("app-dark-mode"))
+        .or_else(|| req.ctx.settings.get("dark-mode-enabled"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or_else(|| req.app.config.default_dark_mode());
     let next = field_bool(req, "dark").unwrap_or(!current);
     if let Some(actor) = req.actor.as_ref().filter(|a| !a.is_guest()) {
         if next != current {
