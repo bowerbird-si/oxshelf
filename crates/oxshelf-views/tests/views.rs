@@ -172,8 +172,8 @@ fn public_files_are_confined_and_typed() -> std::io::Result<()> {
     use std::fs;
     let public = root().join("public");
     for (name, mime) in [
-        ("dist/shell.js", "text/javascript; charset=utf-8"),
-        ("dist/v2.css", "text/css; charset=utf-8"),
+        ("dist/scalar.js", "text/javascript; charset=utf-8"),
+        ("dist/export-styles.css", "text/css; charset=utf-8"),
         ("icon.png", "image/png"),
         ("loading.gif", "image/gif"),
         ("icon.ico", "image/vnd.microsoft.icon"),
@@ -183,7 +183,7 @@ fn public_files_are_confined_and_typed() -> std::io::Result<()> {
         assert!(asset.file.metadata()?.len() > 0);
     }
     for file in [
-        "/dist/shell.js",
+        "/dist/scalar.js",
         "../secret.js",
         "dist/../icon.png",
         "dist//app.js",
