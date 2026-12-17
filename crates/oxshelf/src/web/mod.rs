@@ -1463,6 +1463,7 @@ async fn dynamic(
         },
         ..Default::default()
     };
+    let pending_id = old_id.map(str::to_owned).unwrap_or_else(token);
     let mut req = WebRequest {
         app,
         rendered: AtomicBool::new(false),
@@ -1470,7 +1471,7 @@ async fn dynamic(
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|address| address.0.ip()),
-        session_id: old_id.map(str::to_owned),
+        session_id: Some(pending_id.clone()),
         session,
         api_token_secret,
         rotate: false,
@@ -1527,8 +1528,10 @@ async fn dynamic(
     }
     let _io_guard = app.session_io.read().await;
     let replace = fresh || req.rotate;
-    let id = if replace {
+    let id = if req.rotate {
         token()
+    } else if fresh {
+        pending_id
     } else {
         old_id.unwrap_or_default().to_owned()
     };

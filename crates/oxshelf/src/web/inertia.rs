@@ -586,6 +586,10 @@ fn effective_version_and_policy(req: &WebRequest<'_>, asset_version: &str) -> (S
         Some(_) => hasher.update(b"guest"),
         None => hasher.update(b"anon"),
     }
+    if let Some(sid) = req.session_id.as_deref() {
+        hasher.update(b"\0");
+        hasher.update(sid.as_bytes());
+    }
     if !req.session.csrf.is_empty() {
         hasher.update(b"\0");
         hasher.update(req.session.csrf.as_bytes());
