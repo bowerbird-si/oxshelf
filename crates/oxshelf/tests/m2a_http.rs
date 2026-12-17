@@ -220,24 +220,50 @@ async fn search_ajax_advanced_form_and_page_view_obey_guest_visibility() -> Resu
             "/search/suggest?term=needle".to_owned(),
         ] {
             let result = html(&router, &path, None).await?;
-            assert!(result.contains("entity-list-item-name"), "{path}: {result}");
-            assert!(
-                result.contains(&format!("data-entity-id=\"{}\"", target.id)),
-                "{path}: {result}"
-            );
-            assert!(
-                result.contains("/wiki/books/handbook/page/needle-template"),
-                "{path}: {result}"
-            );
             assert!(!result.contains("Needle hidden"), "{path}");
             assert!(!result.contains("Needle draft"), "{path}");
-            if path.contains("permission=") {
-                assert!(result.contains("disabled"), "{result}");
-            }
-            if path == "/search?term=needle" {
-                assert!(result.contains("<strong>Needle</strong>"), "{result}");
-                assert!(result.contains("&lt;script&gt;"), "{result}");
-                assert!(result.contains("tag-name highlight"), "{result}");
+            if path.starts_with("/search?") {
+                let page = crate::inertia_test::parse_page(&result).ok_or("expected Inertia Search/Index")?;
+                assert_eq!(page["component"], "Search/Index", "{path}");
+                let entities = page["props"]["entities"].as_array().ok_or("missing entities prop")?;
+                let hit = entities
+                    .iter()
+                    .find(|e| e["id"].as_u64() == Some(target.id))
+                    .ok_or("missing target hit in search entities")?;
+                assert_eq!(hit["url"], "/books/handbook/page/needle-template");
+                if path == "/search?term=needle" {
+                    assert!(
+                        hit["matched_name"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("<strong>Needle</strong>")),
+                        "{hit}"
+                    );
+                    assert!(
+                        hit["matched_excerpt"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("&lt;script&gt;")),
+                        "{hit}"
+                    );
+                    assert!(
+                        hit["tags"]
+                            .as_array()
+                            .is_some_and(|tags| tags.iter().any(|t| t["name"] == "Needle tag")),
+                        "{hit}"
+                    );
+                }
+            } else {
+                assert!(result.contains("entity-list-item-name"), "{path}: {result}");
+                assert!(
+                    result.contains(&format!("data-entity-id=\"{}\"", target.id)),
+                    "{path}: {result}"
+                );
+                assert!(
+                    result.contains("/wiki/books/handbook/page/needle-template"),
+                    "{path}: {result}"
+                );
+                if path.contains("permission=") {
+                    assert!(result.contains("disabled"), "{result}");
+                }
             }
         }
         let siblings = html(
@@ -285,7 +311,17 @@ async fn search_ajax_advanced_form_and_page_view_obey_guest_visibility() -> Resu
         assert!(content.contains("Reusable Content"));
         assert!(!content.contains("Hidden Content"));
         let references = html(&router, "/books/handbook/page/needle-template/references", None).await?;
-        assert!(references.contains("/wiki/books/handbook/page/overview"));
+        let ref_props =
+            crate::inertia_test::parse_props(&references).ok_or("expected Inertia EntityReferences props")?;
+        assert!(
+            ref_props["references"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|r| {
+                    r["from"]["url"] == "/books/handbook/page/overview"
+                        || r["from"]["url"] == "/wiki/books/handbook/page/overview"
+                })),
+            "{ref_props}"
+        );
         assert_eq!(
             request(
                 &router,
@@ -598,9 +634,14 @@ async fn entity_details_display_only_visible_backlinks_and_ajax_uses_ordinary_ex
         session(&f, &sessions, ADMIN, 1).await?;
         let router = app(f.repo.clone(), sessions)?;
         for (_, url) in links {
-            let href = format!("href=\"/wiki{url}/references\"");
-            assert!(!html(&router, url, None).await?.contains(&href), "{url}");
-            assert!(html(&router, url, Some(ADMIN)).await?.contains(&href), "{url}");
+            let expected_ref = format!("/wiki{url}/references");
+            let guest_props = crate::inertia_test::parse_props(&html(&router, url, None).await?)
+                .ok_or("expected Inertia props for guest")?;
+            assert_eq!(guest_props["screen"]["reference_count"], 0, "{url}");
+            let admin_props = crate::inertia_test::parse_props(&html(&router, url, Some(ADMIN)).await?)
+                .ok_or("expected Inertia props for admin")?;
+            assert_eq!(admin_props["screen"]["reference_count"], 1, "{url}");
+            assert_eq!(admin_props["screen"]["references_url"], expected_ref, "{url}");
         }
         let source = repo
             .create_page(&admin, book.id, None, &page("Public source", &anchors))
@@ -608,9 +649,12 @@ async fn entity_details_display_only_visible_backlinks_and_ajax_uses_ordinary_ex
             .entity
             .key;
         for (key, url) in links {
-            let href = format!("href=\"/wiki{url}/references\"");
+            let expected_ref = format!("/wiki{url}/references");
             let shown = html(&router, url, None).await?;
-            assert!(shown.contains(&href), "{url}");
+            let shown_props =
+                crate::inertia_test::parse_props(&shown).ok_or("expected Inertia props for public source")?;
+            assert_eq!(shown_props["screen"]["reference_count"], 1, "{url}");
+            assert_eq!(shown_props["screen"]["references_url"], expected_ref, "{url}");
             let rows = oxshelf_core::references::ReferenceStore::new(&repo)
                 .incoming(&repo.public_user().await?, key)
                 .await?;

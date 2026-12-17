@@ -67,6 +67,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     "images": images, "has_more": has_more, "warning": "",
                 }),
             )
+            .await
         }
         (["gallery"], &Method::POST) => {
             req.member()?;
@@ -197,6 +198,7 @@ async fn render_edit(
             "image": image, "warning": "", "dependant_pages": dependant_pages,
         }),
     )
+    .await
 }
 
 pub(super) fn take_upload(req: &mut WebRequest<'_>) -> Result<UploadedFile> {

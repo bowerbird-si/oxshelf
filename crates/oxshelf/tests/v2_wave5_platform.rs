@@ -13,7 +13,6 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use dom_query::Document;
 use oxshelf::{Services, WebApp, cli};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
@@ -181,20 +180,16 @@ impl AppHarness {
         Ok((status, body))
     }
 
-    async fn wire_update(&self, components: Value) -> Result<(StatusCode, Value)> {
-        let payload = serde_json::to_vec(&json!({
-            "_token": CSRF,
-            "components": components,
-        }))?;
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/kb/wire/update")
+    async fn ui_json(&self, method: Method, path: &str) -> Result<(StatusCode, Value)> {
+        let mut req = Request::builder()
+            .method(method.clone())
+            .uri(path)
             .header(header::COOKIE, format!("{}={SESSION}", self.cookie_name))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("X-Livewire", "true")
-            .header("X-CSRF-TOKEN", CSRF)
-            .body(Body::from(payload))?;
-        let resp = self.request(req).await?;
+            .header(header::ACCEPT, "application/json");
+        if method != Method::GET && method != Method::HEAD {
+            req = req.header("X-CSRF-TOKEN", CSRF);
+        }
+        let resp = self.request(req.body(Body::empty())?).await?;
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await?;
         let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -227,21 +222,6 @@ fn assert_error_envelope(val: &Value, expected_code: u64, expect_validation: boo
             "expected validation errors map: {val}"
         );
     }
-}
-
-fn extract_wire_snapshot(html: &str, component_name: &str) -> Result<String> {
-    let doc = Document::from(html);
-    for node in doc.select("[wire\\:snapshot]").iter() {
-        if let Some(raw) = node.attr("wire:snapshot") {
-            let s = raw.to_string();
-            if let Ok(parsed) = serde_json::from_str::<Value>(&s)
-                && parsed.pointer("/memo/name").and_then(Value::as_str) == Some(component_name)
-            {
-                return Ok(s);
-            }
-        }
-    }
-    Err(format!("missing wire:snapshot for component {component_name}").into())
 }
 
 #[tokio::test]
@@ -794,14 +774,13 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
     assert_eq!(resp_b.status(), StatusCode::OK);
     let html_a = String::from_utf8(to_bytes(resp_a.into_body(), 4 * 1024 * 1024).await?.to_vec())?;
     let html_b = String::from_utf8(to_bytes(resp_b.into_body(), 4 * 1024 * 1024).await?.to_vec())?;
-    let secret_a = Document::from(html_a.as_str())
-        .select("[data-webhook-secret-once='true'] code")
-        .text()
-        .to_string();
-    let secret_b = Document::from(html_b.as_str())
-        .select("[data-webhook-secret-once='true'] code")
-        .text()
-        .to_string();
+    let extract_secret = |html: &str| -> String {
+        crate::inertia_test::parse_props(html)
+            .and_then(|p| p["generated_secret"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let secret_a = extract_secret(&html_a);
+    let secret_b = extract_secret(&html_b);
     let revealed: Vec<String> = [secret_a, secret_b]
         .into_iter()
         .filter(|s| s.starts_with("oxwhsec_"))
@@ -837,10 +816,7 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         .await?;
     let (superseded_status, superseded_html) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
     assert_eq!(superseded_status, StatusCode::OK);
-    let superseded_shown = Document::from(superseded_html.as_str())
-        .select("[data-webhook-secret-once='true'] code")
-        .text()
-        .to_string();
+    let superseded_shown = extract_secret(&superseded_html);
     assert!(
         superseded_shown.is_empty(),
         "GET must not reveal a superseded secret after a newer key committed: {superseded_shown:?}"
@@ -935,80 +911,41 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         )
         .await?;
 
-    // Mount OxWire webhook-deliveries inspector on /kb/settings/webhooks/{id} and exercise filter + clear.
+    // Mount Settings/WebhookForm on /kb/settings/webhooks/{id} and exercise delivery filter + clear via /ajax/ui.
     let (ins_status, ins_html) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
     assert_eq!(ins_status, StatusCode::OK);
     assert!(ins_html.contains(delivery_id));
     assert!(ins_html.contains(failed_delivery_id));
     assert!(ins_html.contains("page_create"));
-    let snapshot = extract_wire_snapshot(&ins_html, "webhook-deliveries")?;
 
+    let deliveries_url = format!("/kb/ajax/ui/webhooks/{webhook_id}/deliveries");
     let (filter_status, filter_val) = h
-        .wire_update(json!([{
-            "snapshot": snapshot,
-            "updates": {},
-            "calls": [{"method": "set_status", "params": ["failed"]}]
-        }]))
+        .ui_json(Method::GET, &format!("{deliveries_url}?status=failed"))
         .await?;
-    assert_eq!(
-        filter_status,
-        StatusCode::OK,
-        "wire_update failed: snapshot={snapshot} response={filter_val}"
-    );
-    let filtered_html = filter_val
-        .pointer("/components/0/effects/html")
-        .and_then(Value::as_str)
-        .ok_or("missing rendered HTML from set_status('failed')")?;
-    assert!(!filtered_html.is_empty());
+    assert_eq!(filter_status, StatusCode::OK, "filter failed: {filter_val}");
+    let failed_str = filter_val["deliveries"].to_string();
     assert!(
-        filtered_html.contains(failed_delivery_id),
-        "filtering to failed must display the failed delivery"
+        failed_str.contains(failed_delivery_id),
+        "filtering to failed must display the failed delivery: {failed_str}"
     );
     assert!(
-        !filtered_html.contains(delivery_id),
-        "filtering to failed must hide succeeded delivery"
+        !failed_str.contains(delivery_id),
+        "filtering to failed must hide succeeded delivery: {failed_str}"
     );
-    let failed_snap = filter_val
-        .pointer("/components/0/snapshot")
-        .and_then(Value::as_str)
-        .ok_or("missing updated snapshot after failed filter")?
-        .to_owned();
 
     let (ok_filter_status, ok_filter_val) = h
-        .wire_update(json!([{
-            "snapshot": failed_snap,
-            "updates": {},
-            "calls": [{"method": "set_status", "params": ["succeeded"]}]
-        }]))
+        .ui_json(Method::GET, &format!("{deliveries_url}?status=succeeded"))
         .await?;
     assert_eq!(ok_filter_status, StatusCode::OK);
-    let ok_filtered_html = ok_filter_val
-        .pointer("/components/0/effects/html")
-        .and_then(Value::as_str)
-        .ok_or("missing rendered HTML from set_status('succeeded')")?;
+    let ok_str = ok_filter_val["deliveries"].to_string();
     assert!(
-        ok_filtered_html.contains(delivery_id) && !ok_filtered_html.contains(failed_delivery_id),
-        "filtering to succeeded must show succeeded delivery and hide failed delivery"
+        ok_str.contains(delivery_id) && !ok_str.contains(failed_delivery_id),
+        "filtering to succeeded must show succeeded delivery and hide failed delivery: {ok_str}"
     );
-    let next_snap = ok_filter_val
-        .pointer("/components/0/snapshot")
-        .and_then(Value::as_str)
-        .ok_or("missing updated snapshot")?
-        .to_owned();
 
-    let (clear_status, clear_val) = h
-        .wire_update(json!([{
-            "snapshot": next_snap,
-            "updates": {},
-            "calls": [{"method": "clear_history", "params": []}]
-        }]))
-        .await?;
+    let (clear_status, clear_val) = h.ui_json(Method::DELETE, &deliveries_url).await?;
     assert_eq!(clear_status, StatusCode::OK);
-    let cleared_html = clear_val
-        .pointer("/components/0/effects/html")
-        .and_then(Value::as_str)
-        .ok_or("missing rendered HTML from clear_history")?;
-    assert!(cleared_html.contains("Cleared 2 delivery record(s)."));
+    assert_eq!(clear_val["cleared"], json!(2));
     let persisted_after_clear: i64 = oxshelf_core::db::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {deliveries_table} WHERE webhook_id=?"
     )))
@@ -1017,13 +954,10 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
     .await?;
     assert_eq!(
         persisted_after_clear, 0,
-        "clear_history must remove all persisted delivery rows for this webhook"
+        "clearing delivery history must remove all persisted delivery rows for this webhook"
     );
 
-    // Non-admin lacking SettingsManage gets 403 on detail page, secret POST, AND OxWire update.
-    // Mint a legitimately signed viewer snapshot while viewer briefly holds SettingsManage, then
-    // revoke SettingsManage so the OxWire request passes session/MAC verification and hits the
-    // component's authorization guard directly.
+    // Non-admin lacking SettingsManage gets 403 on detail page, secret POST, AND delivery JSON endpoints.
     let viewer_role = h
         .repo
         .create_role(
@@ -1053,10 +987,10 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         )
         .await?;
     h.sign_in(viewer.id).await?;
-    let (viewer_page_before, viewer_html_before) =
-        h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
+    let (viewer_page_before, _) = h.get(&format!("/kb/settings/webhooks/{webhook_id}")).await?;
     assert_eq!(viewer_page_before, StatusCode::OK);
-    let viewer_snap = extract_wire_snapshot(&viewer_html_before, "webhook-deliveries")?;
+    let (viewer_api_before, _) = h.ui_json(Method::GET, &deliveries_url).await?;
+    assert_eq!(viewer_api_before, StatusCode::OK);
 
     h.repo
         .update_role(
@@ -1080,17 +1014,13 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
         )
         .await?;
     assert_eq!(forbid_secret, StatusCode::FORBIDDEN);
-    let (forbid_wire, _) = h
-        .wire_update(json!([{
-            "snapshot": viewer_snap,
-            "updates": {},
-            "calls": [{"method": "clear_history", "params": []}]
-        }]))
-        .await?;
+    let (forbid_list, _) = h.ui_json(Method::GET, &deliveries_url).await?;
+    assert_eq!(forbid_list, StatusCode::FORBIDDEN);
+    let (forbid_clear, _) = h.ui_json(Method::DELETE, &deliveries_url).await?;
     assert_eq!(
-        forbid_wire,
+        forbid_clear,
         StatusCode::FORBIDDEN,
-        "non-admin must receive 403 on webhook-deliveries OxWire update"
+        "non-admin must receive 403 on webhook deliveries DELETE"
     );
 
     // 2. /kb/my-account/notifications digest cadence form (legacy PUT compatible + new cadence).
@@ -1125,12 +1055,9 @@ async fn webhook_secret_ui_oxwire_inspector_and_digest_account_cli() -> Result {
 
     let (notif_status, notif_html) = h.get("/kb/my-account/notifications").await?;
     assert_eq!(notif_status, StatusCode::OK);
-    let notif_doc = Document::from(notif_html.as_str());
-    let selected_cadence = notif_doc
-        .select("#digest_cadence option[selected]")
-        .attr("value")
-        .map(|s| s.to_string());
-    assert_eq!(selected_cadence.as_deref(), Some("hourly"));
+    let notif_props = crate::inertia_test::parse_props(&notif_html)
+        .ok_or("expected Inertia Account/Notifications props")?;
+    assert_eq!(notif_props["digest_cadence"].as_str(), Some("hourly"));
 
     let (bad_cadence, _) = h
         .post_form(

@@ -261,10 +261,17 @@ impl Harness {
 }
 
 fn assert_clean_html_invariants(path: &str, html: &str) -> Result<()> {
-    assert!(
-        html.contains("/dist/v2.css"),
-        "{path}: missing /dist/v2.css (unstyled HTML stub)"
-    );
+    if path == "/licenses" {
+        assert!(
+            html.contains("<style nonce="),
+            "{path}: missing standalone nonce-tagged stylesheet"
+        );
+    } else {
+        assert!(
+            html.contains("/dist/app/assets/") && html.contains("id=\"app-page\""),
+            "{path}: missing Vite Inertia bundle or page payload (unstyled HTML stub)"
+        );
+    }
     assert!(
         !html.contains("--color-book: ;") && !html.contains("--color-primary-light: ;"),
         "{path}: empty CSS color custom properties rendered"
@@ -278,7 +285,7 @@ fn assert_clean_html_invariants(path: &str, html: &str) -> Result<()> {
         let end = html[start..].find("</title>").ok_or("unterminated <title>")?;
         let title = &html[start + 7..start + end];
         assert!(
-            title.contains('|'),
+            title.contains(" — ") || title.contains('|'),
             "{path}: missing page_title in <title>: {title:?}"
         );
     }
@@ -545,20 +552,24 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
 
         // Verify specific parity assertions on rendered pages:
         let (_, _, home_html) = h.get(ADMIN, "/").await?;
+        let home_props =
+            crate::inertia_test::parse_props(&home_html).ok_or("expected Inertia Wiki/Home props")?;
         assert!(
-            home_html.contains("component=\"shortcuts\"") || home_html.contains("/dist/shell.js"),
-            "shortcuts not enabled on /"
+            home_html.contains("/dist/app/assets/"),
+            "Inertia app bundle missing on /"
         );
         assert!(home_html.contains("https://example.test/docs"), "footer link missing on /");
-        assert!(home_html.contains("rgba(18,52,86,0.15)"), "derived app-color-light missing on /");
         assert!(home_html.contains("/uploads/images/system/"), "custom app-logo missing on /");
         assert!(home_html.contains("/uploads/images/user/"), "custom user avatar missing on /");
+        assert!(home_props["app"]["footerLinks"].to_string().contains("https://example.test/docs"));
 
         let (_, _, books_html) = h.get(ADMIN, "/books?view=grid").await?;
         assert!(books_html.contains("/uploads/images/cover_book/"), "book cover missing on /books");
 
         let (_, _, shelf_grid_html) = h.get(ADMIN, &format!("{shelf_url}?view=grid")).await?;
-        assert!(shelf_grid_html.contains("grid-card"), "shelf ?view=grid ignored");
+        let shelf_props = crate::inertia_test::parse_props(&shelf_grid_html)
+            .ok_or("expected Inertia Wiki/ShelfShow props")?;
+        assert_eq!(shelf_props["screen"]["view_mode"], "grid", "shelf ?view=grid ignored");
         assert!(shelf_grid_html.contains("/uploads/images/cover_book/"), "book cover missing on shelf show");
 
         let (_, _, book_html) = h.get(ADMIN, &book_url).await?;
@@ -566,19 +577,34 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
         assert!(book_html.contains("Admin"), "book entity-meta missing author attribution");
 
         let (_, _, page_html) = h.get(ADMIN, &page_url).await?;
-        assert!(page_html.contains("Initial comment"), "edited comment missing on page");
+        let page_props =
+            crate::inertia_test::parse_props(&page_html).ok_or("expected Inertia Wiki/PageShow props")?;
+        let page_id = page_props["screen"]["id"].as_u64().ok_or("missing page id")?;
+        let (cst, _, comments_body) = h.get(ADMIN, &format!("/ajax/ui/pages/{page_id}/comments")).await?;
+        assert_eq!(cst, StatusCode::OK);
+        assert!(comments_body.contains("Initial comment"), "edited comment missing on page comments API");
 
         let (_, _, tags_html) = h.get(ADMIN, "/tags").await?;
         assert!(tags_html.contains("area"), "/tags missing tag row");
 
         let (_, _, trash_html) = h.get(ADMIN, "/settings/recycle-bin").await?;
         assert!(trash_html.contains("Doomed Book"), "recycle bin missing deleted book");
-        assert!(trash_html.contains("1 Page"), "recycle bin missing child page count");
+        let trash_props =
+            crate::inertia_test::parse_props(&trash_html).ok_or("expected Inertia RecycleBin props")?;
+        assert!(
+            trash_props["deletions"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|d| {
+                    d["deletable"]["pages"].as_array().map(Vec::len) == Some(1)
+                })),
+            "recycle bin missing child page count: {trash_props}"
+        );
 
         // 9. GET /books/{slug}/create-page keeps CSRF-safe read-only GET (200), then Save Draft redirects -> /draft/{id}
         let (st, _, create_html) = h.get(ADMIN, &format!("{book_url}/create-page")).await?;
         assert_eq!(st, StatusCode::OK);
-        assert!(create_html.contains("ox-create-draft"));
+        let create_page = crate::inertia_test::parse_page(&create_html).ok_or("expected Inertia Wiki/PageCreate")?;
+        assert_eq!(create_page["component"], "Wiki/PageCreate");
         let (st, loc, _) = h
             .send(
                 ADMIN,
@@ -593,7 +619,8 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
         assert!(draft_url.starts_with(&format!("{book_url}/draft/")), "unexpected create-page redirect: {draft_url}");
         let (st, _, draft_html) = h.get(ADMIN, &draft_url).await?;
         assert_eq!(st, StatusCode::OK);
-        assert!(draft_html.contains("data-auto-open"));
+        let draft_page = crate::inertia_test::parse_page(&draft_html).ok_or("expected Inertia Wiki/PageEdit")?;
+        assert_eq!(draft_page["component"], "Wiki/PageEdit");
 
         // Verify role edit page renders real assigned users & avatars, and audit log renders real avatars
         let (st, _, role_edit_html) = h.get(ADMIN, "/settings/roles/1").await?;
@@ -741,10 +768,14 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
             "resetting app-icon should restore bundled icon.ico bytes on /favicon.ico"
         );
 
-        // 11. 403 web view renders styled errors.403 template (not plain text fallback)
+        // 11. 403 web view renders styled Inertia Error page (not plain text fallback)
         let (st, _, forbidden_html) = h.get(MEMBER, "/settings/features").await?;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        assert!(forbidden_html.contains("/dist/v2.css"), "403 page did not render errors.403 view");
+        let forbidden_page =
+            crate::inertia_test::parse_page(&forbidden_html).ok_or("expected Inertia Error page")?;
+        assert_eq!(forbidden_page["component"], "Error");
+        assert_eq!(forbidden_page["props"]["statusCode"], "403");
+        assert!(forbidden_html.contains("/dist/app/assets/"), "403 page did not include Vite bundle");
 
         // 11b. Read-only viewer sending invalid cover image to PUT /books/{slug} gets 403 before decode
         let (st, _, _) = h.get(MEMBER, &book_url).await?;
@@ -773,7 +804,16 @@ async fn populated_web_parity_audit_passes() -> Result<()> {
             .get(ADMIN, &format!("/settings/roles/delete/{}", parity_role.id))
             .await?;
         assert_eq!(st, StatusCode::OK);
-        assert!(role_del_html.contains("migrate_role_id"), "role delete missing migration dropdown for assigned users");
+        let role_del_page =
+            crate::inertia_test::parse_page(&role_del_html).ok_or("expected Inertia Settings/RoleForm")?;
+        assert_eq!(role_del_page["component"], "Settings/RoleForm");
+        assert_eq!(role_del_page["props"]["action"], "delete");
+        assert!(
+            role_del_page["props"]["roles"]
+                .as_array()
+                .is_some_and(|roles| !roles.is_empty()),
+            "role delete missing migration role list for assigned users"
+        );
 
         // 13. Member self-delete via DELETE /my-account
         let (st, loc, _) = h

@@ -384,6 +384,12 @@ async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
         .repo
         .visible_book_tree_meta(req.actor()?, book.key.id)
         .await?;
+    let now = jiff::ZonedDateTime::now();
+    let locale = if req.ctx.locale.is_empty() {
+        "en"
+    } else {
+        req.ctx.locale.as_str()
+    };
     let chapter_ids: std::collections::HashSet<_> = nodes
         .iter()
         .filter(|row| row.entity.key.kind == Chapter)
@@ -395,7 +401,10 @@ async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
         if row.entity.key.kind == PageKind
             && let Some(chapter) = row.entity.chapter_id.filter(|id| chapter_ids.contains(id))
         {
-            nested.entry(chapter).or_default().push(meta_view(row));
+            nested
+                .entry(chapter)
+                .or_default()
+                .push(meta_view_with_time(row, &now, locale));
         } else {
             root.push(row);
         }
@@ -403,7 +412,7 @@ async fn tree(req: &WebRequest<'_>, book: &Entity) -> Result<Vec<Value>> {
     Ok(root
         .into_iter()
         .map(|row| {
-            let mut view = meta_view(row);
+            let mut view = meta_view_with_time(row, &now, locale);
             if row.entity.key.kind == Chapter {
                 view["visible_pages"] = json!(nested.remove(&row.entity.key.id).unwrap_or_default());
                 view["book"] = entity_view(book, "", false);
@@ -819,12 +828,15 @@ async fn home(req: &mut WebRequest<'_>) -> Result<Response> {
             {
                 return Err(missing());
             }
-            req.render("home.specific-page",json!({"custom_homepage":rendered_page_data(req,&page).await?,"home_view":"page","view_blocks":home_blocks(req,false).await?}))
+            req.render("home.specific-page",json!({"custom_homepage":rendered_page_data(req,&page).await?,"home_view":"page","view_blocks":home_blocks(req,false).await?})).await
         }
-        _ => req.render(
-            "home.default",
-            json!({"view_blocks":home_blocks(req,true).await?}),
-        ),
+        _ => {
+            req.render(
+                "home.default",
+                json!({"view_blocks":home_blocks(req,true).await?}),
+            )
+            .await
+        }
     }
 }
 
@@ -929,6 +941,7 @@ async fn index(req: &mut WebRequest<'_>, kind: EntityType, home: bool) -> Result
         },
         payload,
     )
+    .await
 }
 
 async fn create_container(
@@ -960,7 +973,7 @@ async fn create_container(
                 Chapter => json!({"book":parent.map(|s| entity_view(s, "", false)),"page_title":"Create New Chapter"}),
                 PageKind => return Err(missing()),
             },
-        );
+        ).await;
     }
     if req.method != Method::POST {
         return Err(method_not_allowed());
@@ -1275,6 +1288,7 @@ async fn show_container(
         &format!("{prefix}.{}", action.first().copied().unwrap_or("show")),
         data,
     )
+    .await
 }
 
 async fn copy_form(req: &mut WebRequest<'_>, row: &Entity, path: &str) -> Result<Response> {
@@ -1299,10 +1313,12 @@ async fn copy_form(req: &mut WebRequest<'_>, row: &Entity, path: &str) -> Result
             }
             _ => return Err(missing()),
         };
-        return req.render(
-            &format!("{}.copy", bucket(kind)),
-            json!({model(kind):item,"page_title":format!("Copy {}", row.name)}),
-        );
+        return req
+            .render(
+                &format!("{}.copy", bucket(kind)),
+                json!({model(kind):item,"page_title":format!("Copy {}", row.name)}),
+            )
+            .await;
     }
     if req.method != Method::POST {
         return Err(method_not_allowed());
@@ -1450,6 +1466,7 @@ async fn move_form(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Resu
         &format!("{}.move", bucket(row.key.kind)),
         json!({ty:item,"page_title":row.name}),
     )
+    .await
 }
 
 fn requested_page_parent(req: &WebRequest<'_>) -> Result<Option<u64>> {
@@ -1553,10 +1570,12 @@ async fn create_page(
         parent_view["book"] = book_view.clone();
     }
     if actor.is_guest() {
-        return req.render(
-            "pages.guest-create",
-            json!({"parent":parent_view,"parent_page":page_parent,"page_title":"New Page"}),
-        );
+        return req
+            .render(
+                "pages.guest-create",
+                json!({"parent":parent_view,"parent_page":page_parent,"page_title":"New Page"}),
+            )
+            .await;
     }
     let (html, markdown) = repo
         .page_template(actor, book.key.id, chapter.map(|row| row.key.id))
@@ -1567,7 +1586,7 @@ async fn create_page(
     let path = format!("{}/create-page", url(parent, &book.slug, false));
     let mut shell = editor_shell(book, chapter_id);
     shell.page_title = "New Page".into();
-    shell.screen = super::wire::v2::V2Screen::CreatePage(json!({
+    shell.screen = super::inertia::V2Screen::CreatePage(json!({
         "action": req.app.location(&path),
         // The read-only page may be reached through a cross-site link.
         // Only a same-origin or address-bar navigation starts a draft automatically.
@@ -1579,11 +1598,11 @@ async fn create_page(
         "markdown": markdown,
         "cancel_url": req.app.location(&url(parent, &book.slug, false)),
     }));
-    super::wire::v2::render_v2(req, &path, shell).await
+    super::inertia::render_shell(req, &path, shell).await
 }
 
-fn editor_shell(book: &Entity, chapter: Option<u64>) -> super::wire::v2::V2ShellData {
-    super::wire::v2::V2ShellData {
+fn editor_shell(book: &Entity, chapter: Option<u64>) -> super::inertia::V2ShellData {
+    super::inertia::V2ShellData {
         page_title: String::new(),
         active_nav: "",
         active_shelf_id: None,
@@ -1597,7 +1616,7 @@ fn editor_shell(book: &Entity, chapter: Option<u64>) -> super::wire::v2::V2Shell
         page_headings: Vec::new(),
         export_pdf_url: None,
         page_id: None,
-        screen: super::wire::v2::V2Screen::Editor(Value::Null),
+        screen: super::inertia::V2Screen::Editor(Value::Null),
     }
 }
 
@@ -1726,6 +1745,7 @@ async fn render_guest_edit(req: &mut WebRequest<'_>, page: &Page) -> Result<Resp
         "is_draft_revision":is_draft_revision,"drafts_enabled":!req.actor()?.is_guest(),"image_types":[],
         "page_title":edit_title,"changelog":""}),
     )
+    .await
 }
 
 async fn render_edit(req: &mut WebRequest<'_>, page: &Page, book: &Entity) -> Result<Response> {
@@ -1784,13 +1804,32 @@ async fn render_edit(req: &mut WebRequest<'_>, page: &Page, book: &Entity) -> Re
     );
     shell.page_id = Some(id);
     shell.active_page_id = (!page.draft).then_some(id);
-    shell.screen = super::wire::v2::V2Screen::Editor(json!({
-        "id": id, "name": state.title, "draft": page.draft, "mode": initial_mode,
+    let can_delete = access(req, &page.entity, Permission::Delete).await?;
+    let can_change_editor = actor.has(Permission::EditorChange);
+    let page_tags = oxshelf_core::collaboration::TagRepo::new(&req.app.repo)
+        .for_entity(actor, page.entity.key)
+        .await?
+        .into_iter()
+        .map(|t| json!({ "name": t.name, "value": t.value }))
+        .collect::<Vec<_>>();
+    shell.screen = super::inertia::V2Screen::Editor(json!({
+        "id": id,
+        "name": state.title,
+        "draft": page.draft,
+        "template": page.template,
+        "mode": initial_mode,
         "editor_variant": requested.as_deref().unwrap_or_default(),
+        "book_id": book.key.id,
+        "book_name": book.name,
+        "book_url": req.app.location(&book_url(&book.slug)),
         "cancel_url": req.app.location(&cancel),
+        "delete_url": can_delete.then(|| req.app.location(&format!("{}/delete", url(&page.entity, &book.slug, page.draft)))),
+        "tags": page_tags,
+        "can_change_editor": can_change_editor,
+        "can_template": actor.has(Permission::TemplatesManage),
     }));
     req.session.page_editor = requested.map(|value| (id, value));
-    super::wire::v2::render_v2(req, &path, shell).await
+    super::inertia::render_shell(req, &path, shell).await
 }
 
 async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]) -> Result<Response> {
@@ -1825,7 +1864,7 @@ async fn draft(req: &mut WebRequest<'_>, book: &Entity, id: u64, action: &[&str]
             req.render(
                 "pages.delete",
                 json!({"page":page_data(req,&page).await?,"used_as_template":false,"page_title":format!("Delete Draft: {}", page.entity.name)}),
-            )
+            ).await
         }
         [] if req.method == Method::DELETE => {
             TrashCan::new(repo).soft_destroy_page(actor, id).await?;
@@ -2030,7 +2069,7 @@ async fn published(
                 .incoming_count(req.actor()?, row.key)
                 .await?;
             add_reference_details(&mut view, PageKind, count);
-            req.render("pages.show", view)
+            req.render("pages.show", view).await
         }
         ["parent"] if req.method == Method::POST => {
             require(req, row, Permission::PageUpdate).await?;
@@ -2060,7 +2099,7 @@ async fn published(
             req.render(
                 "pages.delete",
                 json!({"page":page_data(req,&page).await?,"used_as_template":false,"page_title":format!("Delete Page: {}", row.name)}),
-            )
+            ).await
         }
         [] if req.method == Method::DELETE => {
             TrashCan::new(repo)
@@ -2161,6 +2200,7 @@ async fn revisions_index(req: &mut WebRequest<'_>, row: &Entity, book: &Entity) 
             "list_options":preferred_list_options("page_revisions","id",descending),
             "page_title":format!("Page Revisions for {}", row.name)}),
     )
+    .await
 }
 
 async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: &[&str]) -> Result<Response> {
@@ -2213,7 +2253,7 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
             req.render(
                 "pages.revision",
                 json!({"page":display,"revision":revision,"diff":diff,"page_title":format!("Revision #{}: {}", meta.revision_number, meta.name)}),
-            )
+            ).await
         }
         _ => Err(method_not_allowed()),
     }
@@ -2312,7 +2352,7 @@ async fn permissions(req: &mut WebRequest<'_>, row: &Entity, path: String) -> Re
     req.render(&format!("{}.permissions",bucket(kind)),json!({model(kind):item,"page_title":perm_title,"data":{
         "permissions_with_roles":with,"roles_not_assigned":without,"everyone_else_role":{"id":0,"display_name":"Everyone Else","description":""},
         "everyone_else_permission":rule_view(fallback.unwrap_or_default()),"everyone_else_inheriting":fallback.is_none()
-    }}))
+    }})).await
 }
 
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
@@ -2326,6 +2366,55 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
         }
         ["create-shelf"] if get(req) => create_container(req, Shelf, None).await,
         ["create-book"] if get(req) => create_container(req, Book, None).await,
+        ["graph"] if get(req) => {
+            let actor = req.actor()?;
+            let refs = ReferenceStore::new(&req.app.repo);
+            let candidates = req
+                .app
+                .repo
+                .visible_entities_page(actor, PageKind, (ListingSort::Updated, true), 30, 0)
+                .await?;
+            let mut ranked: Vec<(i64, usize, Value)> = Vec::new();
+            for (idx, row) in candidates.into_iter().filter(|row| !row.draft).enumerate() {
+                let count = refs.incoming_count(actor, row.entity.key).await?.max(0);
+                let book_slug = row.book_slug.as_deref().unwrap_or_default();
+                ranked.push((
+                    count,
+                    idx,
+                    json!({
+                        "id": row.entity.key.id,
+                        "name": row.entity.name,
+                        "book_slug": book_slug,
+                        "links_count": count,
+                        "url": req.app.location(&url(&row.entity, book_slug, false)),
+                        "graph_url": req.app.location(&format!("/ajax/graph/page/{}?hops=2", row.entity.key.id)),
+                    }),
+                ));
+            }
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let recent_pages: Vec<Value> = ranked.into_iter().map(|(_, _, v)| v).collect();
+            super::inertia::render(
+                req,
+                "Wiki/Graph",
+                json!({
+                    "pageTitle": "Knowledge Graph",
+                    "shell": {
+                        "activeNav": "graph",
+                        "breadcrumbs": [{
+                            "label": "Knowledge Graph",
+                            "url": req.app.location("/graph"),
+                            "crumb_kind": "",
+                            "current": true,
+                            "navigable": true,
+                        }],
+                    },
+                    "pages": recent_pages,
+                }),
+                StatusCode::OK,
+                true,
+            )
+            .await
+        }
         ["shelves"] if req.method == Method::POST => create_container(req, Shelf, None).await,
         ["books"] if req.method == Method::POST => create_container(req, Book, None).await,
         ["link", id] if get(req) => {
@@ -2357,7 +2446,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 json!({
                     "title":"Recently Updated Pages","page_title":"Recently Updated Pages","entities":entities,"entities_pagination":pager
                 }),
-            )
+            ).await
         }
         ["search", "entity-selector"] if get(req) => selector(req).await,
         ["search", "users", "select"] if get(req) => admin::select_users(req).await,
@@ -2421,7 +2510,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             }
             let kind = EntityType::try_from((*kind).to_owned()).map_err(|_| missing())?;
             let role = req.app.repo.role(number(id)?).await?.ok_or_else(missing)?;
-            req.render("form.entity-permissions-row",json!({"role":admin::role_view(&role,&[]),"entity_type":kind.as_str(),"permission":rule_view(EntityPermissionRule::default()),"inheriting":false}))
+            req.render("form.entity-permissions-row",json!({"role":admin::role_view(&role,&[]),"entity_type":kind.as_str(),"permission":rule_view(EntityPermissionRule::default()),"inheriting":false})).await
         }
         ["shelves", slug, tail @ ..] => {
             let Some(row) = entity_by_slug(req, Shelf, slug, None).await? else {
@@ -2524,11 +2613,11 @@ async fn selector(req: &WebRequest<'_>) -> Result<Response> {
             };
             entities.push(view);
             if entities.len() == 20 {
-                return req.render("entities.list", json!({"entities":entities}));
+                return req.render("entities.list", json!({"entities":entities})).await;
             }
         }
     }
-    req.render("entities.list", json!({"entities":entities}))
+    req.render("entities.list", json!({"entities":entities})).await
 }
 
 pub(super) fn v2_tag_badges(req: &WebRequest<'_>, raw_tags: Option<&Value>) -> Vec<Value> {
@@ -2583,7 +2672,7 @@ pub(super) async fn v2_author_info(
         return Ok((
             String::new(),
             "U".to_owned(),
-            super::wire::v2::hue_class(0).to_owned(),
+            super::inertia::hue_class(0).to_owned(),
             String::new(),
         ));
     }
@@ -2595,13 +2684,13 @@ pub(super) async fn v2_author_info(
                 .avatar_path
                 .as_deref()
                 .filter(|p| p.trim() != "/user_avatar.png")
-                .and_then(|p| super::wire::v2::safe_image_url(req.app, p))
+                .and_then(|p| super::inertia::safe_image_url(req.app, p))
                 .unwrap_or_default();
             (info.name, avatar)
         },
     );
-    let initials = super::wire::v2::initials(&name);
-    let hue = super::wire::v2::hue_class(u64::from(uid)).to_owned();
+    let initials = super::inertia::initials(&name);
+    let hue = super::inertia::hue_class(u64::from(uid)).to_owned();
     Ok((name, initials, hue, avatar))
 }
 
@@ -2697,7 +2786,7 @@ async fn home_v2(req: &mut WebRequest<'_>) -> Result<Response> {
             let recents: Vec<Value> = recents_rows.iter().map(&map_item).collect();
             let can_create_book =
                 actor.has(Permission::BookCreateAll) || actor.has(Permission::BookCreateOwn);
-            let shell = super::wire::v2::V2ShellData {
+            let shell = super::inertia::V2ShellData {
                 page_title: String::new(),
                 active_nav: "home",
                 active_shelf_id: None,
@@ -2717,14 +2806,14 @@ async fn home_v2(req: &mut WebRequest<'_>) -> Result<Response> {
                 page_headings: Vec::new(),
                 export_pdf_url: None,
                 page_id: None,
-                screen: super::wire::v2::V2Screen::Home(json!({
+                screen: super::inertia::V2Screen::Home(json!({
                     "drafts": drafts,
                     "recently_updated": recently_updated,
                     "recents_heading": recents_heading,
                     "recents": recents,
                 })),
             };
-            super::wire::v2::render_v2(req, "/", shell).await
+            super::inertia::render_shell(req, "/", shell).await
         }
     }
 }
@@ -2764,7 +2853,7 @@ async fn render_v2_library(
     } else {
         "Books".to_owned()
     };
-    let shell = super::wire::v2::V2ShellData {
+    let shell = super::inertia::V2ShellData {
         page_title,
         active_nav: if home { "home" } else { "library" },
         active_shelf_id: None,
@@ -2793,13 +2882,13 @@ async fn render_v2_library(
         page_headings: Vec::new(),
         export_pdf_url: None,
         page_id: None,
-        screen: super::wire::v2::V2Screen::Library {
-            initial_tab: initial_tab.to_owned(),
+        screen: super::inertia::V2Screen::Library {
+            initial_tab: active_tab.to_owned(),
             initial_view: initial_view.to_owned(),
             is_home: home,
         },
     };
-    super::wire::v2::render_v2(req, path, shell).await
+    super::inertia::render_shell(req, path, shell).await
 }
 
 async fn render_v2_container(
@@ -2835,7 +2924,7 @@ async fn render_v2_container(
                             let name = b["name"].as_str().unwrap_or_default();
                             let cover_url = b["cover_url"]
                                 .as_str()
-                                .and_then(|p| super::wire::v2::safe_image_url(req.app, p))
+                                .and_then(|p| super::inertia::safe_image_url(req.app, p))
                                 .unwrap_or_default();
                             let rel = b["updated_at_relative"]
                                 .as_str()
@@ -2844,11 +2933,11 @@ async fn render_v2_container(
                             json!({
                                 "id": id,
                                 "name": name,
-                                "monogram": super::wire::v2::initials(name),
+                                "monogram": super::inertia::initials(name),
                                 "description": b["excerpt"].as_str().unwrap_or_default(),
                                 "url": req.app.location(b["url"].as_str().unwrap_or_default()),
                                 "cover_url": cover_url,
-                                "hue": super::wire::v2::hue_class(id),
+                                "hue": super::inertia::hue_class(id),
                                 "updated_relative": rel,
                             })
                         })
@@ -2857,7 +2946,17 @@ async fn render_v2_container(
                 .unwrap_or_default();
             let can_create_book = access(req, row, Permission::BookCreate).await?
                 && access(req, row, Permission::Update).await?;
-            let shell = super::wire::v2::V2ShellData {
+            let can_edit = access(req, row, Permission::BookshelfUpdate).await?;
+            let can_delete = access(req, row, Permission::BookshelfDelete).await?;
+            let can_permissions = access(req, row, Permission::RestrictionsManage).await?;
+            let is_favourite = if req.actor()?.is_guest() {
+                false
+            } else {
+                oxshelf_core::collaboration::Favourites::new(&req.app.repo)
+                    .contains(req.actor()?, row.key)
+                    .await?
+            };
+            let shell = super::inertia::V2ShellData {
                 page_title: row.name.clone(),
                 active_nav: "library",
                 active_shelf_id: Some(row.key.id),
@@ -2871,13 +2970,15 @@ async fn render_v2_container(
                 ],
                 new_url: can_create_book.then(|| req.app.location(&format!("{path}/create-book"))),
                 new_label: "New book".to_owned(),
-                edit_url: None,
+                edit_url: can_edit.then(|| req.app.location(&format!("{path}/edit"))),
                 page_headings: Vec::new(),
                 export_pdf_url: None,
                 page_id: None,
-                screen: super::wire::v2::V2Screen::Shelf(json!({
+                screen: super::inertia::V2Screen::Shelf(json!({
+                    "id": row.key.id,
                     "name": row.name,
                     "description": shelf["description"].as_str().unwrap_or_default(),
+                    "cover_url": shelf["cover_url"].as_str().and_then(|p| super::inertia::safe_image_url(req.app, p)).unwrap_or_default(),
                     "author_name": author_name,
                     "updated_relative": updated_relative,
                     "tags": v2_tag_badges(req, shelf.get("tags")),
@@ -2886,10 +2987,19 @@ async fn render_v2_container(
                     "view_mode": view_mode,
                     "table_url": req.app.location(&format!("{path}?view=list")),
                     "grid_url": req.app.location(&format!("{path}?view=grid")),
+                    "is_favourite": is_favourite,
+                    "can_edit": can_edit,
+                    "edit_url": req.app.location(&format!("{path}/edit")),
+                    "can_permissions": can_permissions,
+                    "permissions_url": req.app.location(&format!("{path}/permissions")),
+                    "can_copy": req.actor()?.has(Permission::BookshelfCreateAll) || req.actor()?.has(Permission::BookshelfCreateOwn),
+                    "copy_url": req.app.location(&format!("{path}/copy")),
+                    "can_delete": can_delete,
+                    "delete_url": req.app.location(&format!("{path}/delete")),
                     "books": books,
                 })),
             };
-            super::wire::v2::render_v2(req, path, shell).await
+            super::inertia::render_shell(req, path, shell).await
         }
         Book => {
             let book = &data["book"];
@@ -2926,12 +3036,16 @@ async fn render_v2_container(
                             let draft = item["draft"].as_bool().unwrap_or(false);
                             let rel = item["updated_at_relative"]
                                 .as_str()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("recently");
+                                .unwrap_or_default();
+                            let page_count = item["visible_pages"]
+                                .as_array()
+                                .map(Vec::len);
                             json!({
                                 "kind": kind_str,
                                 "kind_label": if kind_str == "chapter" { "Chapter" } else if draft { "Draft" } else { "Page" },
                                 "name": item["name"].as_str().unwrap_or_default(),
+                                "excerpt": item["excerpt"].as_str().unwrap_or_default(),
+                                "page_count": page_count,
                                 "url": req.app.location(item["url"].as_str().unwrap_or_default()),
                                 "navigable": !draft,
                                 "updated_relative": rel,
@@ -2943,7 +3057,17 @@ async fn render_v2_container(
             let can_create_page = access(req, row, Permission::PageCreate).await?;
             let can_create_chapter = access(req, row, Permission::ChapterCreate).await?;
             let can_edit = access(req, row, Permission::BookUpdate).await?;
-            let shell = super::wire::v2::V2ShellData {
+            let can_delete = access(req, row, Permission::BookDelete).await?;
+            let can_permissions = access(req, row, Permission::RestrictionsManage).await?;
+            let can_export = req.actor()?.has(Permission::ContentExport);
+            let is_favourite = if req.actor()?.is_guest() {
+                false
+            } else {
+                oxshelf_core::collaboration::Favourites::new(&req.app.repo)
+                    .contains(req.actor()?, row.key)
+                    .await?
+            };
+            let shell = super::inertia::V2ShellData {
                 page_title: row.name.clone(),
                 active_nav: "",
                 active_shelf_id: parent_shelf.as_ref().map(|(id, _, _)| *id),
@@ -2953,26 +3077,44 @@ async fn render_v2_container(
                 breadcrumbs,
                 new_url: can_create_page.then(|| req.app.location(&format!("{path}/create-page"))),
                 new_label: "New page".to_owned(),
-                edit_url: None,
+                edit_url: can_edit.then(|| req.app.location(&format!("{path}/edit"))),
                 page_headings: Vec::new(),
                 export_pdf_url: Some(req.app.location(&format!("{path}/export/pdf"))),
                 page_id: None,
-                screen: super::wire::v2::V2Screen::Book(json!({
+                screen: super::inertia::V2Screen::Book(json!({
+                    "id": row.key.id,
                     "name": row.name,
                     "description": book["description"].as_str().unwrap_or_default(),
+                    "cover_url": book["cover_url"].as_str().and_then(|p| super::inertia::safe_image_url(req.app, p)).unwrap_or_default(),
                     "author_name": author_name,
                     "updated_relative": updated_relative,
                     "tags": v2_tag_badges(req, book.get("tags")),
                     "reference_count": reference_count,
                     "references_url": references_url,
+                    "is_favourite": is_favourite,
+                    "can_create_page": can_create_page,
+                    "create_page_url": req.app.location(&format!("{path}/create-page")),
                     "can_create_chapter": can_create_chapter,
                     "create_chapter_url": req.app.location(&format!("{path}/create-chapter")),
                     "can_edit": can_edit,
                     "edit_url": req.app.location(&format!("{path}/edit")),
+                    "sort_url": req.app.location(&format!("{path}/sort")),
+                    "can_copy": req.actor()?.has(Permission::BookCreateAll) || req.actor()?.has(Permission::BookCreateOwn),
+                    "copy_url": req.app.location(&format!("{path}/copy")),
+                    "can_permissions": can_permissions,
+                    "permissions_url": req.app.location(&format!("{path}/permissions")),
+                    "can_delete": can_delete,
+                    "delete_url": req.app.location(&format!("{path}/delete")),
+                    "can_export": can_export,
+                    "export_pdf_url": req.app.location(&format!("{path}/export/pdf")),
+                    "export_md_url": req.app.location(&format!("{path}/export/markdown")),
+                    "export_html_url": req.app.location(&format!("{path}/export/html")),
+                    "export_txt_url": req.app.location(&format!("{path}/export/plaintext")),
+                    "export_zip_url": req.app.location(&format!("{path}/export/zip")),
                     "items": items,
                 })),
             };
-            super::wire::v2::render_v2(req, path, shell).await
+            super::inertia::render_shell(req, path, shell).await
         }
         Chapter => {
             let chapter = &data["chapter"];
@@ -3024,7 +3166,17 @@ async fn render_v2_container(
                 .unwrap_or_default();
             let can_create_page = access(req, row, Permission::PageCreate).await?;
             let can_edit = access(req, row, Permission::ChapterUpdate).await?;
-            let shell = super::wire::v2::V2ShellData {
+            let can_delete = access(req, row, Permission::ChapterDelete).await?;
+            let can_permissions = access(req, row, Permission::RestrictionsManage).await?;
+            let can_export = req.actor()?.has(Permission::ContentExport);
+            let is_favourite = if req.actor()?.is_guest() {
+                false
+            } else {
+                oxshelf_core::collaboration::Favourites::new(&req.app.repo)
+                    .contains(req.actor()?, row.key)
+                    .await?
+            };
+            let shell = super::inertia::V2ShellData {
                 page_title: row.name.clone(),
                 active_nav: "",
                 active_shelf_id: parent_shelf.as_ref().map(|(id, _, _)| *id),
@@ -3034,11 +3186,12 @@ async fn render_v2_container(
                 breadcrumbs,
                 new_url: can_create_page.then(|| req.app.location(&format!("{path}/create-page"))),
                 new_label: "New page".to_owned(),
-                edit_url: None,
+                edit_url: can_edit.then(|| req.app.location(&format!("{path}/edit"))),
                 page_headings: Vec::new(),
                 export_pdf_url: Some(req.app.location(&format!("{path}/export/pdf"))),
                 page_id: None,
-                screen: super::wire::v2::V2Screen::Chapter(json!({
+                screen: super::inertia::V2Screen::Chapter(json!({
+                    "id": row.key.id,
                     "name": row.name,
                     "description": chapter["description"].as_str().unwrap_or_default(),
                     "author_name": author_name,
@@ -3046,12 +3199,29 @@ async fn render_v2_container(
                     "tags": v2_tag_badges(req, chapter.get("tags")),
                     "reference_count": reference_count,
                     "references_url": references_url,
+                    "is_favourite": is_favourite,
+                    "can_create_page": can_create_page,
+                    "create_page_url": req.app.location(&format!("{path}/create-page")),
                     "can_edit": can_edit,
                     "edit_url": req.app.location(&format!("{path}/edit")),
+                    "can_copy": req.actor()?.has(Permission::ChapterCreateAll) || req.actor()?.has(Permission::ChapterCreateOwn),
+                    "copy_url": req.app.location(&format!("{path}/copy")),
+                    "can_move": can_edit && can_delete,
+                    "move_url": req.app.location(&format!("{path}/move")),
+                    "can_permissions": can_permissions,
+                    "permissions_url": req.app.location(&format!("{path}/permissions")),
+                    "can_delete": can_delete,
+                    "delete_url": req.app.location(&format!("{path}/delete")),
+                    "can_export": can_export,
+                    "export_pdf_url": req.app.location(&format!("{path}/export/pdf")),
+                    "export_md_url": req.app.location(&format!("{path}/export/markdown")),
+                    "export_html_url": req.app.location(&format!("{path}/export/html")),
+                    "export_txt_url": req.app.location(&format!("{path}/export/plaintext")),
+                    "export_zip_url": req.app.location(&format!("{path}/export/zip")),
                     "pages": pages,
                 })),
             };
-            super::wire::v2::render_v2(req, path, shell).await
+            super::inertia::render_shell(req, path, shell).await
         }
         PageKind => Err(missing()),
     }
@@ -3205,7 +3375,7 @@ async fn render_v2_page(
     let references_url = req.app.location(&format!("{page_base_path}/references"));
     let can_edit = access(req, &page.entity, Permission::PageUpdate).await?;
     let can_create_page = access(req, book, Permission::PageCreate).await?;
-    let shell = super::wire::v2::V2ShellData {
+    let shell = super::inertia::V2ShellData {
         page_title: if is_home {
             String::new()
         } else {
@@ -3223,7 +3393,7 @@ async fn render_v2_page(
         page_headings: headings.clone(),
         export_pdf_url: Some(req.app.location(&format!("{page_base_path}/export/pdf"))),
         page_id: Some(page.entity.key.id),
-        screen: super::wire::v2::V2Screen::Page(json!({
+        screen: super::inertia::V2Screen::Page(json!({
             "id": page.entity.key.id,
             "name": page.entity.name,
             "html": html,
@@ -3250,7 +3420,7 @@ async fn render_v2_page(
             "comments_enabled": comments_enabled,
         })),
     };
-    super::wire::v2::render_v2(req, path, shell).await
+    super::inertia::render_shell(req, path, shell).await
 }
 
 async fn render_v2_recently_updated(
@@ -3285,7 +3455,7 @@ async fn render_v2_recently_updated(
             })
         })
         .collect();
-    let shell = super::wire::v2::V2ShellData {
+    let shell = super::inertia::V2ShellData {
         page_title: "Recently Updated Pages".to_owned(),
         active_nav: "recent",
         active_shelf_id: None,
@@ -3305,7 +3475,7 @@ async fn render_v2_recently_updated(
         page_headings: Vec::new(),
         export_pdf_url: None,
         page_id: None,
-        screen: super::wire::v2::V2Screen::RecentlyUpdated(json!({
+        screen: super::inertia::V2Screen::RecentlyUpdated(json!({
             "pages": pages,
             "page": current_page,
             "has_pagination": has_pagination,
@@ -3313,7 +3483,7 @@ async fn render_v2_recently_updated(
             "next_url": next_url,
         })),
     };
-    super::wire::v2::render_v2(req, "/pages/recently-updated", shell).await
+    super::inertia::render_shell(req, "/pages/recently-updated", shell).await
 }
 
 pub(super) async fn v2_backlinks(req: &WebRequest<'_>, key: EntityKey) -> Result<Vec<Value>> {
@@ -3355,14 +3525,6 @@ async fn v2_prose_with_drawer_prefix(
         data["html"].as_str().unwrap_or_default(),
     )
     .await
-}
-
-pub(super) async fn v2_page_headings_for_actor(
-    app: &WebApp,
-    actor: &oxshelf_core::auth::UserContext,
-    page: &Page,
-) -> Result<Vec<Value>> {
-    v2_page_headings_for_actor_inner(app, actor, page, true).await
 }
 
 pub(super) async fn v2_page_headings_for_anchor_resolution(

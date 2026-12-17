@@ -223,7 +223,7 @@ pub(super) async fn layout(req: &mut WebRequest<'_>, segments: &[&str]) -> Resul
             "location":location,"location_name":named.get(location).and_then(Value::as_str).unwrap_or(location),
             "named_locations":named,"blocks":blocks,
             "page_title":translate(req, "preferences.layout_edit"),
-        }));
+        })).await;
     }
     let settings = SettingsRepo::new(&req.app.repo);
     let flash_key = if reset {

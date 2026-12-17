@@ -990,64 +990,28 @@ async fn rejected_notification_insert_rolls_back_activity_mutation_and_webhook_j
     .await
 }
 
-fn wire_attr(html: &str, name: &str) -> Result<String> {
-    let (_, tail) = html
-        .split_once(&format!(" {name}=\""))
-        .ok_or("missing attribute")?;
-    let (value, _) = tail.split_once('"').ok_or("unterminated attribute")?;
-    Ok(value
-        .replace("&#039;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&"))
-}
-
-async fn audit_update(
+async fn audit_inertia(
     h: &Harness,
     cookie: &str,
-    csrf: &str,
-    snapshot: &str,
-    updates: Value,
-    calls: Value,
+    path: &str,
+    version: Option<&str>,
 ) -> Result<Response<Body>> {
-    let payload =
-        json!({"_token": csrf, "components": [{"snapshot":snapshot,"updates":updates,"calls":calls}]})
-            .to_string();
-    h.send(
-        Method::POST,
-        "/wire/update",
-        &[
-            ("cookie", cookie),
-            ("content-type", "application/json"),
-            ("x-livewire", ""),
-        ],
-        payload,
-    )
-    .await
+    let mut headers = vec![("cookie", cookie), ("x-inertia", "true")];
+    if let Some(ver) = version {
+        headers.push(("x-inertia-version", ver));
+    }
+    h.send(Method::GET, path, &headers, String::new()).await
 }
 
-fn audit_call(method: &str, params: Value) -> Value {
-    json!([{"method":method,"params":params}])
-}
-
-async fn audit_commit(h: &Harness, snapshot: &str, updates: Value, calls: Value) -> Result<(String, String)> {
-    let response = audit_update(h, &h.cookie, CSRF, snapshot, updates, calls).await?;
+async fn audit_inertia_props(h: &Harness, path: &str, version: &str) -> Result<Value> {
+    let response = audit_inertia(h, &h.cookie, path, Some(version)).await?;
     assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
     assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
     assert!(!response.headers().contains_key(header::SET_COOKIE));
-    let payload: Value = serde_json::from_str(&contents(response, StatusCode::OK).await?)?;
-    let component = &payload["components"][0];
-    Ok((
-        component["snapshot"]
-            .as_str()
-            .ok_or("missing next snapshot")?
-            .to_owned(),
-        component["effects"]["html"]
-            .as_str()
-            .ok_or("missing update HTML")?
-            .to_owned(),
-    ))
+    assert_eq!(response.headers()["x-inertia"], "true");
+    let page: Value = serde_json::from_str(&contents(response, StatusCode::OK).await?)?;
+    assert_eq!(page["component"], "Settings/AuditIndex");
+    Ok(page["props"].clone())
 }
 
 #[tokio::test]
@@ -1073,47 +1037,59 @@ async fn audit_wire_preserves_deep_links_and_updates_filters_sort_and_page() -> 
         let path = "/settings/audit?event=book_create&event=page_create&user=1&date_from=2000-01-01&date_to=2099-12-31&ip=203.0.&sort=type&order=asc&page=2";
         let html = h.html(path).await?;
         assert!(html.contains("Audit fixture 100"));
-        assert!(html.contains("<title>Audit Log | "));
+        assert!(html.contains("<title>Audit Log — "));
         assert!(!html.contains("Audit fixture 000") && !html.contains("Audit book fixture"));
         assert!(html.contains("203.0.x.x") && !html.contains("203.0.113.42"));
-        let effects: Value = serde_json::from_str(&wire_attr(&html, "wire:effects")?)?;
-        let snapshot = wire_attr(&html, "wire:snapshot")?;
-        let mounted: Value = serde_json::from_str(&snapshot)?;
+        let page = crate::inertia_test::parse_page(&html).ok_or("expected Inertia Settings/AuditIndex")?;
+        assert_eq!(page["component"], "Settings/AuditIndex");
+        let version = page["version"].as_str().ok_or("missing Inertia version")?.to_owned();
+        let filters = &page["props"]["filters"];
         for (key, value) in [
-            ("event","page_create"), ("user","1"), ("date_from","2000-01-01"), ("date_to","2099-12-31"),
-            ("ip","203.0."), ("sort","type"), ("order","asc"), ("page","2"),
+            ("event", "page_create"),
+            ("user", "1"),
+            ("date_from", "2000-01-01"),
+            ("date_to", "2099-12-31"),
+            ("ip", "203.0."),
         ] {
-            assert_eq!(mounted["data"][key], value, "{key}");
-            assert_eq!(effects["url"][key]["use"], "push", "{key}");
+            assert_eq!(filters[key], value, "{key}");
         }
-        assert!(html.contains("wire:model.change.live=\"user\""));
-        assert!(html.contains("wire:model=\"ip\""));
+        assert_eq!(page["props"]["list_options"]["sort_control"]["sort"], "type");
+        assert_eq!(page["props"]["list_options"]["sort_control"]["order"], "asc");
 
         let literal = h.html("/settings/audit?event=page_create&user=true").await?;
         assert!(!literal.contains("Audit fixture 000"));
-        let literal_snapshot = wire_attr(&literal, "wire:snapshot")?;
-        assert_eq!(serde_json::from_str::<Value>(&literal_snapshot)?["data"]["user"], "true");
-        let (_, literal_update) = audit_commit(&h, &literal_snapshot, json!({}), audit_call("go_to_page", json!([1]))).await?;
-        assert!(!literal_update.contains("Audit fixture 000"));
+        let literal_props = crate::inertia_test::parse_props(&literal).ok_or("missing props")?;
+        assert_eq!(literal_props["filters"]["user"], "true");
 
-        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("go_to_page", json!([1]))).await?;
-        assert!(html.contains("Audit fixture 000") && !html.contains("Audit fixture 100"));
-        assert!(html.contains("203.0.x.x") && !html.contains("203.0.113.42"));
+        // Inertia SPA updates preserve filters, sort, order, and IP redaction cleanly.
+        let p1 = audit_inertia_props(
+            &h,
+            "/settings/audit?event=page_create&user=1&date_from=2000-01-01&date_to=2099-12-31&ip=203.0.&sort=type&order=asc&page=1",
+            &version,
+        )
+        .await?;
+        let p1_str = p1["activities"].to_string();
+        assert!(p1_str.contains("Audit fixture 000") && !p1_str.contains("Audit fixture 100"));
+        assert!(p1_str.contains("203.0.x.x") && !p1_str.contains("203.0.113.42"));
 
-        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("toggle_order", json!([]))).await?;
-        assert!(html.contains("Audit fixture 100") && !html.contains("Audit fixture 000"));
-        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("select_sort", json!(["created_at"]))).await?;
-        assert!(html.contains("Audit fixture 100") && !html.contains("Audit fixture 000"));
-        let sorted: Value = serde_json::from_str(&snapshot)?;
-        assert_eq!(sorted["data"]["sort"], "created_at");
-        assert_eq!(sorted["data"]["order"], "desc");
+        let desc = audit_inertia_props(
+            &h,
+            "/settings/audit?event=page_create&user=1&ip=203.0.&sort=created_at&order=desc&page=1",
+            &version,
+        )
+        .await?;
+        assert_eq!(desc["list_options"]["sort_control"]["sort"], "created_at");
+        assert_eq!(desc["list_options"]["sort_control"]["order"], "desc");
+        assert!(desc["activities"].to_string().contains("Audit fixture 100"));
 
-        let (snapshot, html) = audit_commit(&h, &snapshot, json!({}), audit_call("select_event", json!(["book_create"]))).await?;
-        assert!(html.contains("Audit book fixture") && !html.contains("Audit fixture 100"));
-        let (snapshot, html) = audit_commit(&h, &snapshot, json!({"ip":"198.51."}), audit_call("apply_filters", json!([]))).await?;
-        assert!(!html.contains("Audit book fixture"));
-        let (_, html) = audit_commit(&h, &snapshot, json!({"ip":"203.0.","user":"2"}), json!([])).await?;
-        assert!(!html.contains("Audit book fixture"));
+        let books = audit_inertia_props(&h, "/settings/audit?event=book_create&ip=203.0.", &version).await?;
+        let books_str = books["activities"].to_string();
+        assert!(books_str.contains("Audit book fixture") && !books_str.contains("Audit fixture 100"));
+
+        let empty_ip = audit_inertia_props(&h, "/settings/audit?event=book_create&ip=198.51.", &version).await?;
+        assert!(!empty_ip["activities"].to_string().contains("Audit book fixture"));
+        let other_user = audit_inertia_props(&h, "/settings/audit?event=book_create&ip=203.0.&user=2", &version).await?;
+        assert!(!other_user["activities"].to_string().contains("Audit book fixture"));
         Ok(())
     }).await
 }
@@ -1143,22 +1119,16 @@ async fn audit_wire_rechecks_both_permissions_before_updates() -> Result {
             .await?;
         let h = Harness::new(&f, "").await?;
         h.sign_in_as(&f, user.id).await?;
-        let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
+        let initial = crate::inertia_test::parse_page(&h.html("/settings/audit").await?)
+            .ok_or("expected Inertia audit page")?;
+        let version = initial["version"].as_str().ok_or("missing version")?.to_owned();
 
         for grants in [&[Permission::UsersManage][..], &[Permission::SettingsManage][..]] {
             role.permissions = grants;
             repo.update_role(&admin, role_id, &role).await?;
-            let response = audit_update(
-                &h,
-                &h.cookie,
-                CSRF,
-                &snapshot,
-                json!({}),
-                audit_call("apply_filters", json!([])),
-            )
-            .await?;
+            let response = audit_inertia(&h, &h.cookie, "/settings/audit?page=1", Some(&version)).await?;
             let body = contents(response, StatusCode::FORBIDDEN).await?;
-            assert!(!body.contains("wire:snapshot") && !body.contains("\"components\""));
+            assert!(!body.contains("\"activities\""));
             assert_eq!(
                 h.web(Method::GET, "/settings/audit", &[]).await?.status(),
                 StatusCode::FORBIDDEN
@@ -1173,51 +1143,45 @@ async fn audit_wire_rechecks_both_permissions_before_updates() -> Result {
 async fn audit_wire_requires_an_actor_even_with_valid_csrf() -> Result {
     live(|f| async move {
         let h = Harness::new(&f, "").await?;
-        let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
+        let initial = crate::inertia_test::parse_page(&h.html("/settings/audit").await?)
+            .ok_or("expected Inertia audit page")?;
+        let version = initial["version"].as_str().ok_or("missing version")?.to_owned();
         let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
-        let wire_state = store
-            .read(SESSION)?
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|session| session.get("wire").cloned())
-            .unwrap_or_else(|| json!({}));
         store.write(
             SESSION,
             &serde_json::to_vec(&json!({"csrf": CSRF, "flash": {}, "old": {}, "errors": {}}))?,
         )?;
 
-        let update = || {
-            audit_update(
-                &h,
-                &h.cookie,
-                CSRF,
-                &snapshot,
-                json!({}),
-                audit_call("apply_filters", json!([])),
+        // Unauthenticated Inertia GET to protected audit log redirects to login (303) rather than leaking data.
+        let unauth = audit_inertia(&h, &h.cookie, "/settings/audit", Some(&version)).await?;
+        assert!(unauth.status().is_redirection());
+        // Unauthenticated /ajax/ui mutation returns 401 JSON even with a valid CSRF token.
+        let ajax_unauth = h
+            .send(
+                Method::POST,
+                "/ajax/ui/preferences/theme",
+                &[
+                    ("cookie", &h.cookie),
+                    ("content-type", "application/json"),
+                    ("x-csrf-token", CSRF),
+                ],
+                "{}".into(),
             )
-        };
-        let body = contents(update().await?, StatusCode::UNAUTHORIZED).await?;
+            .await?;
+        let body = contents(ajax_unauth, StatusCode::UNAUTHORIZED).await?;
         assert_eq!(
             serde_json::from_str::<Value>(&body)?,
             json!({"message": "Unauthenticated"})
         );
 
         SettingsRepo::new(&f.repo).set("app-public", &json!(true)).await?;
-        // Without a matching session binding, the unified endpoint rejects the
-        // replayed snapshot before component dispatch.
-        contents(update().await?, StatusCode::from_u16(419)?).await?;
-        // Even if the session binding is preserved on a guest session, the
-        // component's authorization guard still denies access.
-        store.write(
-            SESSION,
-            &serde_json::to_vec(&json!({
-                "csrf": CSRF,
-                "flash": {},
-                "old": {},
-                "errors": {},
-                "wire": wire_state
-            }))?,
-        )?;
-        contents(update().await?, StatusCode::FORBIDDEN).await?;
+        // Guest session with stale admin version receives 409 X-Inertia-Location reload (not admin data) or 403.
+        let guest_stale = audit_inertia(&h, &h.cookie, "/settings/audit", Some(&version)).await?;
+        assert!(
+            guest_stale.status() == StatusCode::FORBIDDEN || guest_stale.status() == StatusCode::CONFLICT,
+            "unexpected guest status: {}",
+            guest_stale.status()
+        );
         contents(
             h.web(Method::GET, "/settings/audit", &[]).await?,
             StatusCode::FORBIDDEN,
@@ -1235,7 +1199,6 @@ async fn audit_wire_rejects_sessions_invalidated_during_actor_lookup() -> Result
         let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
         for cause in ["fingerprint mismatch", "password change", "MFA enforcement"] {
             h.sign_in_as(&f, 1).await?;
-            let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
             match cause {
                 "fingerprint mismatch" => {
                     let bytes = store.read(SESSION)?.ok_or("missing session")?;
@@ -1261,18 +1224,25 @@ async fn audit_wire_rejects_sessions_invalidated_during_actor_lookup() -> Result
                 }
                 _ => unreachable!(),
             }
-            let response = audit_update(
-                &h,
-                &h.cookie,
-                CSRF,
-                &snapshot,
-                json!({}),
-                audit_call("apply_filters", json!([])),
-            )
-            .await?;
+            let response = h
+                .send(
+                    Method::POST,
+                    "/ajax/ui/preferences/theme",
+                    &[
+                        ("cookie", &h.cookie),
+                        ("content-type", "application/json"),
+                        ("x-csrf-token", CSRF),
+                    ],
+                    "{}".into(),
+                )
+                .await?;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{cause}");
             let body = contents(response, StatusCode::UNAUTHORIZED).await?;
-            assert_eq!(serde_json::from_str::<Value>(&body)?, json!({"message": "Unauthenticated"}), "{cause}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body)?,
+                json!({"message": "Unauthenticated"}),
+                "{cause}"
+            );
             assert!(store.read(SESSION)?.is_none(), "{cause}");
         }
         Ok(())
@@ -1297,21 +1267,17 @@ async fn shared_form_inputs_remain_unbound_on_book_screens() -> Result {
             .await?;
 
         let create = h.html("/create-book").await?;
-        let name_field = create
-            .split('<')
-            .filter_map(|tag| tag.split_once('>').map(|(attributes, _)| attributes))
-            .find(|tag| tag.starts_with(r#"input type="text" id="name" name="name""#))
-            .ok_or("missing book name input")?;
-        assert!(name_field.split_whitespace().any(|attr| attr == "autofocus"));
-        assert!(!name_field.contains("wire:"));
+        let create_page = crate::inertia_test::parse_page(&create).ok_or("expected Inertia BookForm")?;
+        assert_eq!(create_page["component"], "Wiki/BookForm");
+        assert!(!create.contains("wire:"));
 
         let permissions = h
             .html(&format!("/books/{}/permissions", book.entity.slug))
             .await?;
-        assert!(
-            permissions
-                .contains(r#"<input refs="user-select@input" type="hidden" name="owned_by" value="1">"#)
-        );
+        let perm_page =
+            crate::inertia_test::parse_page(&permissions).ok_or("expected Inertia EntityPermissions")?;
+        assert_eq!(perm_page["component"], "Wiki/EntityPermissions");
+        assert_eq!(perm_page["props"]["book"]["owned_by"]["id"], 1);
         assert!(!permissions.contains("wire:model"));
         Ok(())
     })
@@ -1322,18 +1288,30 @@ async fn shared_form_inputs_remain_unbound_on_book_screens() -> Result {
 async fn audit_wire_checks_csrf_and_expires_snapshots_when_sessions_change() -> Result {
     live(|f| async move {
         let h = Harness::new(&f, "").await?;
-        let snapshot = wire_attr(&h.html("/settings/audit").await?, "wire:snapshot")?;
-        let calls = audit_call("apply_filters", json!([]));
+        let initial = crate::inertia_test::parse_page(&h.html("/settings/audit").await?)
+            .ok_or("expected Inertia audit page")?;
+        let version = initial["version"].as_str().ok_or("missing version")?.to_owned();
+
+        // Wrong CSRF token on /ajax/ui mutation returns 419.
         assert_eq!(
-            audit_update(&h, &h.cookie, "wrong", &snapshot, json!({}), calls.clone())
-                .await?
-                .status()
-                .as_u16(),
+            h.send(
+                Method::POST,
+                "/ajax/ui/preferences/theme",
+                &[
+                    ("cookie", &h.cookie),
+                    ("content-type", "application/json"),
+                    ("x-csrf-token", "wrong"),
+                ],
+                "{}".into(),
+            )
+            .await?
+            .status()
+            .as_u16(),
             419
         );
 
-        // A second authenticated session with the same user and even the same
-        // CSRF token cannot use a snapshot from the original session.
+        // A second authenticated session for the same user gets its own Inertia version so stale
+        // cross-session X-Inertia-Version triggers a hard 409 X-Inertia-Location reload.
         let other_id = "cccccccccccccccccccccccccccccccccccccccc";
         let (name, _) = h.cookie.split_once('=').ok_or("cookie name")?;
         let store = FileSessions::new(h.tmp.path(), Duration::from_secs(3600));
@@ -1345,21 +1323,11 @@ async fn audit_wire_checks_csrf_and_expires_snapshots_when_sessions_change() -> 
             }))?,
         )?;
         let other_cookie = format!("{name}={other_id}");
-        let other = h
-            .send(
-                Method::GET,
-                "/settings/audit",
-                &[("cookie", &other_cookie)],
-                String::new(),
-            )
-            .await?;
-        contents(other, StatusCode::OK).await?;
+        let cross_session = audit_inertia(&h, &other_cookie, "/settings/audit", Some(&version)).await?;
+        assert_eq!(cross_session.status(), StatusCode::CONFLICT);
         assert_eq!(
-            audit_update(&h, &other_cookie, CSRF, &snapshot, json!({}), calls.clone())
-                .await?
-                .status()
-                .as_u16(),
-            419
+            cross_session.headers()["x-inertia-location"],
+            "/wiki/settings/audit"
         );
 
         assert_eq!(
@@ -1368,10 +1336,19 @@ async fn audit_wire_checks_csrf_and_expires_snapshots_when_sessions_change() -> 
         );
         assert!(store.read(SESSION)?.is_none());
         assert_eq!(
-            audit_update(&h, &h.cookie, CSRF, &snapshot, json!({}), calls)
-                .await?
-                .status()
-                .as_u16(),
+            h.send(
+                Method::POST,
+                "/ajax/ui/preferences/theme",
+                &[
+                    ("cookie", &h.cookie),
+                    ("content-type", "application/json"),
+                    ("x-csrf-token", CSRF),
+                ],
+                "{}".into(),
+            )
+            .await?
+            .status()
+            .as_u16(),
             419
         );
         Ok(())
@@ -1401,24 +1378,21 @@ async fn audit_wire_serves_only_the_mounted_csp_client_with_the_response_nonce()
             format!("script-src http: https: 'nonce-{nonce}' 'strict-dynamic'")
         );
         let html = contents(response, StatusCode::OK).await?;
-        let mut wire_scripts = 0;
+        let mut entry_scripts = 0;
         for tag in html.split("<script").skip(1) {
             let (attrs, rest) = tag.split_once('>').ok_or("invalid script tag")?;
+            if attrs.contains("type=\"application/json\"") {
+                assert!(attrs.contains("id=\"app-page\""));
+                continue;
+            }
             assert!(attrs.contains("src=\"") && attrs.contains(&format!("nonce=\"{nonce}\"")));
             assert!(rest.starts_with("</script>"), "unexpected inline script");
-            if attrs.contains("/wiki/wire/livewire.csp.min.js") {
-                wire_scripts += 1;
-                assert!(attrs.contains("integrity=\"sha384-"));
-                assert!(attrs.contains("data-update-uri=\"https://example.test/wiki/wire/update\""));
-                assert!(attrs.contains("data-module-url=\"https://example.test/wiki/wire\""));
+            if attrs.contains("/wiki/dist/app/assets/") {
+                entry_scripts += 1;
             }
         }
-        assert_eq!(wire_scripts, 1);
+        assert_eq!(entry_scripts, 1);
         assert!(!html.contains(" onclick=") && !html.contains(" onchange=") && !html.contains(" onsubmit="));
-        let asset = h
-            .send(Method::GET, "/wire/livewire.csp.min.js", &[], String::new())
-            .await?;
-        assert!(contents(asset, StatusCode::OK).await?.contains("the CSP build"));
         for path in ["/settings/audit", "/wire/update", "/wire/livewire.csp.min.js"] {
             let response = h
                 .router

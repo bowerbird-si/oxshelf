@@ -33,7 +33,7 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
         assert_eq!(staging.metadata()?.permissions().mode() & 0o777, 0o700);
         assert_eq!(
             staging
-                .join("public/dist/shell.js")
+                .join("public/dist/mermaid.js")
                 .metadata()?
                 .permissions()
                 .mode()
@@ -49,12 +49,12 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
     for (url, source) in [
         ("/wiki/licenses", None),
         (
-            "/wiki/dist/shell.js",
-            Some(include_bytes!("../public/dist/shell.js").as_slice()),
+            "/wiki/dist/mermaid.js",
+            Some(include_bytes!("../public/dist/mermaid.js").as_slice()),
         ),
         (
-            "/wiki/dist/v2.css",
-            Some(include_bytes!("../public/dist/v2.css").as_slice()),
+            "/wiki/dist/scalar.css",
+            Some(include_bytes!("../public/dist/scalar.css").as_slice()),
         ),
     ] {
         let reply = router
@@ -82,6 +82,9 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
     }
     for asset in [
         "dist/app.js",
+        "dist/editor.js",
+        "dist/shell.js",
+        "dist/v2.css",
         "dist/styles.css",
         "dist/wysiwyg.js",
         "dist/markdown.js",
@@ -91,6 +94,7 @@ async fn empty_data_dir_serves_bundled_assets() -> Result<(), Box<dyn std::error
     ] {
         assert!(!staging.join("public").join(asset).exists());
     }
+    assert!(staging.join("public/dist/app/manifest.json").is_file());
     assert!(staging.is_dir());
     assert!(!data.path().join("resources").exists());
     assert!(!staging.join("public/uploads").exists());
@@ -125,7 +129,7 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
     let reply = web_router(app)
         .oneshot(
             Request::builder()
-                .uri("/wiki/dist/shell.js")
+                .uri("/wiki/dist/mermaid.js")
                 .body(Body::empty())?,
         )
         .await?;
@@ -137,7 +141,7 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
         copy_dir_all(crate_root.join(dir), complete.path().join(dir))?;
     }
     let custom_js = b"/* disk-override-marker */";
-    std::fs::write(complete.path().join("public/dist/shell.js"), custom_js)?;
+    std::fs::write(complete.path().join("public/dist/mermaid.js"), custom_js)?;
     let config = OxShelfConfig::from_pairs(pairs)?;
     let services = Services::load(&config, complete.path())?;
     assert_eq!(services.assets.root(), complete.path());
@@ -147,7 +151,7 @@ async fn partial_disk_tree_falls_back_to_embedded_and_complete_override_wins()
     let reply = web_router(app)
         .oneshot(
             Request::builder()
-                .uri("/wiki/dist/shell.js")
+                .uri("/wiki/dist/mermaid.js")
                 .body(Body::empty())?,
         )
         .await?;

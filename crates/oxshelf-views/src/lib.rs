@@ -57,6 +57,13 @@ impl FromIterator<(String, Json)> for OldInput {
     }
 }
 
+impl OldInput {
+    /// Returns the filtered form fields as a JSON map.
+    pub fn as_map(&self) -> &Map<String, Json> {
+        &self.0
+    }
+}
+
 impl From<Map<String, Json>> for OldInput {
     fn from(fields: Map<String, Json>) -> Self {
         fields.into_iter().collect()

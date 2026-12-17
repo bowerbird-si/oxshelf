@@ -1,26 +1,46 @@
 {
-  "name": "oxshelf-v2-frontend",
+  "name": "oxshelf-frontend",
   "private": true,
   "type": "module",
   "scripts": {
-    "build:css": "tailwindcss -i src/v2.css -o ../crates/oxshelf/public/dist/v2.css --minify",
-    "build:editor": "node build-editor.mjs",
-    "build": "npm run build:css && npm run build:editor"
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit",
+    "build:app": "vite build",
+    "build:vendor": "node build-editor.mjs",
+    "build": "npm run build:app && npm run build:vendor"
   },
   "devDependencies": {
-    "@tailwindcss/cli": "4.3.5",
+    "@tailwindcss/typography": "0.5.20",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "22.15.3",
+    "@vitejs/plugin-vue": "6.1.1",
     "esbuild": "0.28.2",
     "geist": "1.9.2",
-    "tailwindcss": "4.3.5"
+    "tailwindcss": "4.3.5",
+    "tw-animate-css": "1.5.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.4",
+    "vue-tsc": "3.4.3"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.2",
     "@codemirror/lang-markdown": "6.5.3",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.3",
+    "@inertiajs/vue3": "3.11.0",
     "@scalar/api-reference": "1.88.0",
     "@tiptap/core": "3.35.2",
+    "@tiptap/extension-placeholder": "3.35.2",
     "@tiptap/pm": "3.35.2",
-    "mermaid": "12.4.1"
+    "@tiptap/vue-3": "3.35.2",
+    "@vueuse/core": "15.1.0",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "lowlight": "3.3.0",
+    "lucide-vue-next": "1.0.0",
+    "mermaid": "12.4.1",
+    "reka-ui": "2.12.0",
+    "tailwind-merge": "3.7.3",
+    "vue": "3.5.47"
   }
 }

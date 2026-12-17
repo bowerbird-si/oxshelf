@@ -76,7 +76,7 @@ scripts/verify-assets.sh /path/to/BookStack
 
 The script archives the pinned commit, runs `npm ci && npm run production` in the temporary checkout, and compares `export-styles.css` and the 11 root images byte for byte.
 
-OxShelf's own v2 frontend bundles (`public/dist/v2.css`, `public/dist/editor.js`, `public/dist/mermaid*.js`, and `public/dist/scalar.*`) are built independently from `frontend/` via `cd frontend && npm ci && npm run build` and attributed in `crates/oxshelf/resources/licenses/editor-dist-js.txt` and `crates/oxshelf/NOTICE`.
+OxShelf's own Inertia.js + Vue 3 frontend bundles (`public/dist/app/*`, `public/dist/mermaid*.js`, and `public/dist/scalar.*`) are built independently from `frontend/` via `cd frontend && npm ci && npm run build` and attributed in `crates/oxshelf/resources/licenses/editor-dist-js.txt` and `crates/oxshelf/NOTICE`.
 
 ## Updating to a newer BookStack release tag
 

@@ -70,7 +70,6 @@ unicode-width = "0.2"
 dom_query = { version = "0.30", default-features = false }
 laravel-rust.workspace = true
 laravel-rust-mcp-oauth.workspace = true
-laravel-http = { package = "laravel-rust-http", version = "0.3", default-features = false }
 laravel-rust-format-core = { version = "0.2", features = ["carbon-locale-all"] }
 laravel-rust-qrcode-core = { version = "0.1", default-features = false }
 laravel-rust-ldap-core.workspace = true
@@ -78,16 +77,11 @@ laravel-rust-oidc-core.workspace = true
 laravel-rust-saml2-core.workspace = true
 laravel-rust-socialite-providers-core.workspace = true
 jiff = "1"
-oxblade-laravel = "0.6.4"
-oxblade-basecoat = { workspace = true, features = ["laravel"] }
-oxblade-icons = { version = "0.5", features = ["laravel"] }
-oxblade-lucide = "0.1"
-oxwire.workspace = true
-oxshelf-core = { path = "../oxshelf-core", version = "0.2.3" }
-oxshelf-lang = { path = "../oxshelf-lang", version = "0.2.3" }
-oxshelf-cache = { path = "../oxshelf-cache", version = "0.2.3" }
-oxshelf-mail = { path = "../oxshelf-mail", version = "0.2.3" }
-oxshelf-views = { path = "../oxshelf-views", version = "0.2.3" }
+oxshelf-core = { path = "../oxshelf-core", version = "0.3.0" }
+oxshelf-lang = { path = "../oxshelf-lang", version = "0.3.0" }
+oxshelf-cache = { path = "../oxshelf-cache", version = "0.3.0" }
+oxshelf-mail = { path = "../oxshelf-mail", version = "0.3.0" }
+oxshelf-views = { path = "../oxshelf-views", version = "0.3.0" }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "signal"] }
 tempfile.workspace = true
 hex = "0.4"
@@ -107,7 +101,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 crc32fast = "1"
 hmac = "0.13"
 laravel-rust-google2fa-core = "0.2"
-laravel-rust-image = "0.3"
+laravel-rust-image = "0.4"
 bcrypt = "0.19"
 ring = "0.17"
 

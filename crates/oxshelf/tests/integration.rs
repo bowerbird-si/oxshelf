@@ -7,6 +7,8 @@
 
 #[path = "../../oxshelf-core/tests/common/mod.rs"]
 mod common;
+#[path = "support/inertia.rs"]
+mod inertia_test;
 
 #[path = "astra_audit_http.rs"]
 mod astra_audit_http;

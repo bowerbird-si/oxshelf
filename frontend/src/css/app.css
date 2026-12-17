@@ -1,0 +1,1826 @@
+/*
+ * OxShelf application stylesheet (Inertia + Vue 3 shell).
+ *
+ * 1. Tailwind v4, fonts, design tokens
+ * 2. Base layer
+ * 3. Shell utilities (progress bar, grid backdrop, scrollbars)
+ * 4. `.ox-prose`: rendered wiki pages and the TipTap editor
+ * 5. Syntax highlighting (`.hljs-*`)
+ * 6. Mermaid: static SVG styling (strict CSP, no inline styles)
+ *
+ * Strict CSP: this file is the only source of styling. Nothing here relies on
+ * inline `style` attributes or runtime `<style>` injection.
+ */
+
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ───────────────────────────── 1. Fonts ───────────────────────────── */
+
+@font-face {
+  font-family: "Geist";
+  src: url("../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist";
+  src: url("../../node_modules/geist/dist/fonts/geist-sans/Geist-Italic[wght].woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ───────────────────────────── 1. Tokens ──────────────────────────── */
+
+:root {
+  color-scheme: light;
+
+  --radius: 0.5rem;
+
+  /* Warm paper neutrals (hue 85) under one blue accent (hue 264). */
+  --background: oklch(0.993 0.0025 85);
+  --foreground: oklch(0.21 0.008 75);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.21 0.008 75);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.21 0.008 75);
+
+  --primary: oklch(0.5 0.21 264);
+  --primary-foreground: oklch(0.99 0.004 264);
+  --link: oklch(0.47 0.2 264);
+
+  --secondary: oklch(0.962 0.004 85);
+  --secondary-foreground: oklch(0.26 0.008 75);
+  --muted: oklch(0.967 0.0035 85);
+  --muted-foreground: oklch(0.5 0.01 75);
+  --accent: oklch(0.954 0.0045 85);
+  --accent-foreground: oklch(0.21 0.008 75);
+
+  --destructive: oklch(0.55 0.215 27);
+  --destructive-foreground: oklch(0.99 0.004 27);
+  --success: oklch(0.5 0.13 155);
+  --warning: oklch(0.56 0.13 65);
+  --info: oklch(0.5 0.15 245);
+
+  --border: oklch(0.918 0.0045 85);
+  --border-strong: oklch(0.87 0.006 85);
+  --input: oklch(0.885 0.0055 85);
+  --ring: oklch(0.58 0.19 264);
+
+  --sidebar: oklch(0.978 0.0035 85);
+  --sidebar-foreground: oklch(0.33 0.008 75);
+  --sidebar-primary: oklch(0.5 0.21 264);
+  --sidebar-primary-foreground: oklch(0.99 0.004 264);
+  --sidebar-accent: oklch(0.945 0.005 85);
+  --sidebar-accent-foreground: oklch(0.21 0.008 75);
+  --sidebar-border: oklch(0.918 0.0045 85);
+  --sidebar-ring: oklch(0.58 0.19 264);
+
+  /* Entity accents. */
+  --entity-shelf: oklch(0.55 0.16 30);
+  --entity-book: oklch(0.52 0.1 185);
+  --entity-chapter: oklch(0.58 0.14 60);
+  --entity-page: oklch(0.52 0.16 255);
+
+  /* Surfaces are flat; only overlays carry elevation. */
+  --elevation-xs: 0 1px 1px oklch(0.2 0.01 75 / 0.05);
+  --elevation-overlay:
+    0 0 0 1px oklch(0.2 0.01 75 / 0.05),
+    0 2px 4px -1px oklch(0.2 0.01 75 / 0.06),
+    0 12px 28px -8px oklch(0.2 0.01 75 / 0.16);
+  --elevation-modal:
+    0 0 0 1px oklch(0.2 0.01 75 / 0.06),
+    0 8px 16px -6px oklch(0.2 0.01 75 / 0.1),
+    0 32px 64px -16px oklch(0.2 0.01 75 / 0.24);
+  --scrim: oklch(0.2 0.01 75 / 0.32);
+
+  /* Syntax palette (light). */
+  --syntax-fg: oklch(0.27 0.01 75);
+  --syntax-comment: oklch(0.56 0.012 75);
+  --syntax-keyword: oklch(0.48 0.19 300);
+  --syntax-string: oklch(0.46 0.12 150);
+  --syntax-number: oklch(0.52 0.15 50);
+  --syntax-function: oklch(0.47 0.18 262);
+  --syntax-type: oklch(0.5 0.11 200);
+  --syntax-variable: oklch(0.5 0.17 20);
+  --syntax-meta: oklch(0.5 0.03 260);
+  --syntax-inserted: oklch(0.5 0.13 155 / 0.14);
+  --syntax-deleted: oklch(0.55 0.215 27 / 0.12);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* Obsidian: cool, deep base; each surface a step lighter than the last. */
+  --background: oklch(0.158 0.006 270);
+  --foreground: oklch(0.945 0.004 270);
+  --card: oklch(0.19 0.007 270);
+  --card-foreground: oklch(0.945 0.004 270);
+  --popover: oklch(0.215 0.008 270);
+  --popover-foreground: oklch(0.945 0.004 270);
+
+  --primary: oklch(0.56 0.2 264);
+  --primary-foreground: oklch(0.99 0.004 264);
+  --link: oklch(0.74 0.13 264);
+
+  --secondary: oklch(0.245 0.008 270);
+  --secondary-foreground: oklch(0.945 0.004 270);
+  --muted: oklch(0.225 0.008 270);
+  --muted-foreground: oklch(0.68 0.012 270);
+  --accent: oklch(0.255 0.009 270);
+  --accent-foreground: oklch(0.97 0.003 270);
+
+  --destructive: oklch(0.62 0.2 25);
+  --destructive-foreground: oklch(0.99 0.004 27);
+  --success: oklch(0.74 0.15 155);
+  --warning: oklch(0.8 0.13 80);
+  --info: oklch(0.74 0.12 240);
+
+  --border: oklch(1 0 0 / 0.09);
+  --border-strong: oklch(1 0 0 / 0.16);
+  --input: oklch(1 0 0 / 0.14);
+  --ring: oklch(0.66 0.17 264);
+
+  --sidebar: oklch(0.138 0.006 270);
+  --sidebar-foreground: oklch(0.8 0.008 270);
+  --sidebar-primary: oklch(0.56 0.2 264);
+  --sidebar-primary-foreground: oklch(0.99 0.004 264);
+  --sidebar-accent: oklch(0.225 0.009 270);
+  --sidebar-accent-foreground: oklch(0.97 0.003 270);
+  --sidebar-border: oklch(1 0 0 / 0.08);
+  --sidebar-ring: oklch(0.66 0.17 264);
+
+  --entity-shelf: oklch(0.74 0.14 30);
+  --entity-book: oklch(0.76 0.11 185);
+  --entity-chapter: oklch(0.8 0.13 75);
+  --entity-page: oklch(0.74 0.13 255);
+
+  --elevation-xs: 0 1px 1px oklch(0 0 0 / 0.3);
+  --elevation-overlay:
+    0 0 0 1px oklch(1 0 0 / 0.08),
+    0 4px 8px -2px oklch(0 0 0 / 0.4),
+    0 16px 32px -8px oklch(0 0 0 / 0.55);
+  --elevation-modal:
+    0 0 0 1px oklch(1 0 0 / 0.09),
+    0 12px 24px -6px oklch(0 0 0 / 0.5),
+    0 40px 80px -16px oklch(0 0 0 / 0.7);
+  --scrim: oklch(0.08 0.005 270 / 0.66);
+
+  --syntax-fg: oklch(0.9 0.006 270);
+  --syntax-comment: oklch(0.6 0.014 270);
+  --syntax-keyword: oklch(0.76 0.14 305);
+  --syntax-string: oklch(0.8 0.13 150);
+  --syntax-number: oklch(0.8 0.12 65);
+  --syntax-function: oklch(0.76 0.12 255);
+  --syntax-type: oklch(0.8 0.1 200);
+  --syntax-variable: oklch(0.76 0.13 20);
+  --syntax-meta: oklch(0.7 0.03 260);
+  --syntax-inserted: oklch(0.74 0.15 155 / 0.16);
+  --syntax-deleted: oklch(0.62 0.2 25 / 0.2);
+}
+
+@theme inline {
+  --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-link: var(--link);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-info: var(--info);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-scrim: var(--scrim);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-shelf: var(--entity-shelf);
+  --color-book: var(--entity-book);
+  --color-chapter: var(--entity-chapter);
+  --color-page: var(--entity-page);
+
+  --radius-xs: calc(var(--radius) - 5px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+
+  --shadow-xs: var(--elevation-xs);
+  --shadow-overlay: var(--elevation-overlay);
+  --shadow-modal: var(--elevation-modal);
+
+  /* Reading measure: about 80 characters of 16px Geist. */
+  --container-measure: 40rem;
+
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --animate-toast-in: toast-in 0.32s var(--ease-out-quint);
+  --animate-shimmer: shimmer 1.6s linear infinite;
+
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(0.75rem) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes shimmer {
+    from {
+      background-position: 200% 0;
+    }
+    to {
+      background-position: -200% 0;
+    }
+  }
+}
+
+/* ───────────────────────────── 2. Base ────────────────────────────── */
+
+@layer base {
+  *,
+  ::before,
+  ::after,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--border);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    font-feature-settings: "ss01", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    scroll-padding-top: 4.5rem;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--background);
+    color: var(--foreground);
+    font-size: 0.875rem;
+    line-height: 1.5;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklab, var(--primary) 22%, transparent);
+  }
+  .dark ::selection {
+    background-color: color-mix(in oklab, var(--primary) 42%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  summary,
+  label[for] {
+    cursor: pointer;
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+    font-feature-settings: "liga" 0;
+  }
+
+  /* Quiet scrollbars that match the surface they sit on. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 32%, transparent) transparent;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* ───────────────────────── 3. Shell utilities ─────────────────────── */
+
+/* Faint architectural grid that fades towards the edges. */
+@utility bg-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--foreground) 6%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--foreground) 6%, transparent) 1px, transparent 1px);
+  background-size: 2.5rem 2.5rem;
+  background-position: center top;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 40%, black 20%, transparent 100%);
+}
+
+/* Soft primary bloom behind a hero or an auth card. */
+@utility bg-bloom {
+  background-image: radial-gradient(
+    ellipse 50% 45% at 50% 0%,
+    color-mix(in oklab, var(--primary) 14%, transparent),
+    transparent 100%
+  );
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility shimmer {
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in oklab, var(--foreground) 7%, transparent) 50%,
+    transparent 70%
+  );
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+}
+
+/* Reka's Select viewport hides its scrollbar with a nonce'd <style>; keep a
+   static copy so the control looks right even if that tag is refused. */
+[data-reka-select-viewport] {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch;
+}
+[data-reka-select-viewport]::-webkit-scrollbar {
+  display: none;
+}
+
+/* Inertia progress bar (`progress.includeCSS: false`). The element is a
+   manual popover in the top layer, so the UA popover box is reset first. */
+#nprogress {
+  position: fixed;
+  inset: unset;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 100;
+}
+#nprogress::backdrop {
+  display: none;
+}
+#nprogress .bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  background: linear-gradient(
+    to right,
+    color-mix(in oklab, var(--primary) 55%, transparent),
+    var(--primary) 60%
+  );
+  border-radius: 0 2px 2px 0;
+}
+#nprogress .peg {
+  position: absolute;
+  right: 0;
+  display: block;
+  width: 6rem;
+  height: 100%;
+  box-shadow:
+    0 0 10px var(--primary),
+    0 0 4px var(--primary);
+  opacity: 0.9;
+  transform: rotate(2.5deg) translate(0, -3px);
+}
+#nprogress .spinner {
+  display: none;
+}
+.nprogress-custom-parent {
+  position: relative;
+  overflow: hidden;
+}
+.nprogress-custom-parent #nprogress .bar {
+  position: absolute;
+}
+
+/* ──────────────────────────── 4. Prose ────────────────────────────── */
+
+.ox-prose {
+  --prose-body: var(--foreground);
+  --prose-quiet: var(--muted-foreground);
+  --prose-rule: var(--border);
+  --prose-flow: 1.25em;
+  --code-surface: var(--muted);
+  --edge-shade: oklch(0.2 0.01 75 / 0.1);
+
+  color: var(--prose-body);
+  font-size: 1rem;
+  line-height: 1.72;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+  font-variant-numeric: proportional-nums;
+  hanging-punctuation: first;
+  tab-size: 2;
+}
+
+.dark .ox-prose {
+  --code-surface: color-mix(in oklab, var(--card) 70%, var(--background));
+  --edge-shade: oklch(0 0 0 / 0.5);
+}
+
+.ox-prose > :first-child {
+  margin-top: 0;
+}
+.ox-prose > :last-child {
+  margin-bottom: 0;
+}
+
+/* Flow */
+.ox-prose :where(p, ul, ol, dl, blockquote, pre, table, figure, details, hr, .tableWrapper, .callout, [data-callout], [data-ox-callout], [data-ox-details], .ox-mermaid-output) {
+  margin-block: var(--prose-flow);
+}
+
+.ox-prose :where(p) {
+  margin-block: 0 var(--prose-flow);
+}
+
+/* Headings */
+.ox-prose :where(h1, h2, h3, h4, h5, h6) {
+  position: relative;
+  color: var(--foreground);
+  font-weight: 600;
+  text-wrap: balance;
+  scroll-margin-top: 5rem;
+}
+.ox-prose :where(h1) {
+  margin: 2.25em 0 0.7em;
+  font-size: 1.875em;
+  line-height: 1.2;
+  letter-spacing: -0.024em;
+}
+.ox-prose :where(h2) {
+  margin: 2.1em 0 0.65em;
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--prose-rule);
+  font-size: 1.4em;
+  line-height: 1.28;
+  letter-spacing: -0.019em;
+}
+.ox-prose :where(h3) {
+  margin: 1.8em 0 0.5em;
+  font-size: 1.175em;
+  line-height: 1.35;
+  letter-spacing: -0.013em;
+}
+.ox-prose :where(h4) {
+  margin: 1.6em 0 0.4em;
+  font-size: 1em;
+  line-height: 1.45;
+  letter-spacing: -0.006em;
+}
+.ox-prose :where(h5, h6) {
+  margin: 1.5em 0 0.35em;
+  color: var(--prose-quiet);
+  font-size: 0.8125em;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.ox-prose :where(h1, h2, h3, h4, h5, h6) + :where(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.75em;
+}
+.ox-prose :where(h1, h2, h3, h4, h5, h6) :where(code) {
+  font-size: 0.9em;
+}
+
+/* Heading anchors: a "#" in the left gutter that appears on hover or focus. */
+.ox-prose :where(h1, h2, h3, h4, h5, h6) > a:where(.heading-anchor, .ox-anchor, [data-anchor]) {
+  position: absolute;
+  top: 0;
+  left: -1.35em;
+  width: 1.35em;
+  color: var(--prose-quiet);
+  font-weight: 400;
+  text-align: center;
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+.ox-prose :where(h1, h2, h3, h4, h5, h6) > a:where(.heading-anchor, .ox-anchor, [data-anchor]):empty::before {
+  content: "#";
+}
+.ox-prose :where(h1, h2, h3, h4, h5, h6):hover > a:where(.heading-anchor, .ox-anchor, [data-anchor]),
+.ox-prose :where(h1, h2, h3, h4, h5, h6) > a:where(.heading-anchor, .ox-anchor, [data-anchor]):focus-visible {
+  opacity: 1;
+}
+.ox-prose :where(h1, h2, h3, h4, h5, h6) > a:where(.heading-anchor, .ox-anchor, [data-anchor]):hover {
+  color: var(--link);
+}
+.ox-prose :where(h1, h2, h3, h4, h5, h6):target {
+  animation: prose-target 1.6s ease-out;
+}
+@keyframes prose-target {
+  from {
+    background-color: color-mix(in oklab, var(--primary) 16%, transparent);
+    box-shadow: 0 0 0 0.3em color-mix(in oklab, var(--primary) 16%, transparent);
+  }
+  to {
+    background-color: transparent;
+    box-shadow: 0 0 0 0.3em transparent;
+  }
+}
+
+/* Inline */
+.ox-prose :where(a) {
+  color: var(--link);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--link) 35%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition: text-decoration-color 0.12s ease, color 0.12s ease;
+}
+.ox-prose :where(a):hover {
+  text-decoration-color: currentColor;
+}
+.ox-prose :where(strong, b) {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.ox-prose :where(mark) {
+  padding: 0.05em 0.2em;
+  border-radius: 0.2em;
+  background-color: color-mix(in oklab, var(--warning) 26%, transparent);
+  color: inherit;
+}
+.ox-prose :where(sub, sup) {
+  font-size: 0.75em;
+  line-height: 0;
+}
+.ox-prose :where(abbr[title]) {
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+  cursor: help;
+}
+.ox-prose :where(kbd) {
+  display: inline-block;
+  padding: 0.1em 0.4em;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 0.3em;
+  background-color: var(--card);
+  color: var(--foreground);
+  font-size: 0.8125em;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.ox-prose :where(hr) {
+  height: 1px;
+  margin-block: 2.5em;
+  border: 0;
+  border-radius: 1px;
+  background-color: var(--prose-rule);
+}
+
+/* Wikilink pills */
+.ox-prose :where(a[data-wikilink], a.ox-wikilink) {
+  display: inline;
+  padding: 0.1em 0.4em 0.14em;
+  border-radius: 0.35em;
+  background-color: color-mix(in oklab, var(--link) 9%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  color: var(--link);
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 0.12s ease;
+}
+.ox-prose :where(a[data-wikilink], a.ox-wikilink):hover {
+  background-color: color-mix(in oklab, var(--link) 17%, transparent);
+}
+.ox-prose :where(a[data-wikilink][data-missing], a[data-wikilink="missing"], a.ox-wikilink.is-missing, a.ox-wikilink[data-missing]) {
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--destructive) 40%, transparent);
+  color: var(--destructive);
+}
+
+/* Mention pills and editor tokens */
+.ox-prose :where(span[data-mention], .ox-mention, .ox-edit-token) {
+  padding: 0.1em 0.4em 0.14em;
+  border-radius: 999px;
+  background-color: var(--accent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  color: var(--foreground);
+  font-size: 0.925em;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ox-prose :where(span[data-mention], .ox-mention)::before {
+  content: "@";
+  margin-right: 0.05em;
+  color: var(--prose-quiet);
+  font-weight: 400;
+}
+.ox-prose :where(span[data-mention][data-self], span[data-mention].is-self) {
+  background-color: color-mix(in oklab, var(--primary) 14%, transparent);
+  color: var(--link);
+}
+
+/* Lists */
+.ox-prose :where(ul, ol) {
+  padding-left: 1.5em;
+}
+.ox-prose :where(ul) {
+  list-style: disc;
+}
+.ox-prose :where(ul ul) {
+  list-style: circle;
+}
+.ox-prose :where(ul ul ul) {
+  list-style: square;
+}
+.ox-prose :where(ol) {
+  list-style: decimal;
+}
+.ox-prose :where(ol ol) {
+  list-style: lower-alpha;
+}
+.ox-prose :where(ol ol ol) {
+  list-style: lower-roman;
+}
+.ox-prose :where(li) {
+  margin-block: 0.3em;
+  padding-left: 0.2em;
+}
+.ox-prose :where(li)::marker {
+  color: var(--prose-quiet);
+  font-variant-numeric: tabular-nums;
+}
+.ox-prose :where(li > p) {
+  margin-block: 0.4em;
+}
+.ox-prose :where(li > ul, li > ol) {
+  margin-block: 0.3em;
+}
+.ox-prose :where(dt) {
+  margin-top: 1em;
+  color: var(--foreground);
+  font-weight: 600;
+}
+.ox-prose :where(dd) {
+  margin: 0.25em 0 0;
+  padding-left: 1.25em;
+  color: var(--prose-quiet);
+}
+
+/*
+ * Task lists. Three shapes share one look:
+ *   - rendered Markdown: `li.task-list-item > input` followed by inline text;
+ *   - the block wire format: `li[data-task-item] > div`, box drawn in CSS;
+ *   - the editor's node view: `ul[data-task-list] > li > input + div`.
+ */
+.ox-prose :where(ul[data-task-list], ul[data-type="taskList"], ul.task-list, ul.contains-task-list, ul:has(> li.task-list-item)) {
+  padding-left: 0;
+  list-style: none;
+}
+
+/* Wire format and editor: a checkbox column beside a block content column. */
+.ox-prose :where(li[data-task-item], ul[data-task-list] > li, ul[data-type="taskList"] > li) {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6em;
+  padding-left: 0;
+}
+.ox-prose :where(li[data-task-item], ul[data-task-list] > li, ul[data-type="taskList"] > li) > :where(div) {
+  flex: 1;
+  min-width: 0;
+}
+.ox-prose :where(li[data-task-item], ul[data-task-list] > li, ul[data-type="taskList"] > li) > :where(div) > :where(:first-child) {
+  margin-top: 0;
+}
+.ox-prose :where(li[data-task-item], ul[data-task-list] > li, ul[data-type="taskList"] > li) > :where(div) > :where(:last-child) {
+  margin-bottom: 0;
+}
+
+/* Rendered Markdown: the text is inline, so the box hangs in the padding. */
+.ox-prose :where(li.task-list-item) {
+  position: relative;
+  padding-left: 1.6em;
+  color: var(--prose-body);
+  list-style: none;
+}
+.ox-prose :where(li.task-list-item) > :where(p:first-child) {
+  margin-top: 0;
+}
+
+/* The box. */
+.ox-prose :where(input[type="checkbox"]),
+.ox-prose :where(li[data-task-item])::before {
+  appearance: none;
+  flex: none;
+  width: 1em;
+  height: 1em;
+  margin: 0;
+  border: 1.5px solid color-mix(in oklab, var(--muted-foreground) 55%, var(--card));
+  border-radius: 0.28em;
+  background-color: var(--card);
+  vertical-align: -0.12em;
+  transition: background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.ox-prose :where(li[data-task-item])::before {
+  content: "";
+}
+.ox-prose :where(input[type="checkbox"]):checked,
+.ox-prose :where(li[data-task-item][data-checked="true"])::before {
+  border-color: var(--primary);
+  background: var(--primary)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 8.4 2.7 2.7L12 5.4'/%3E%3C/svg%3E")
+    center / 100% no-repeat;
+}
+.ox-prose :where(input[type="checkbox"]):enabled {
+  cursor: pointer;
+}
+.ox-prose :where(input[type="checkbox"]):enabled:hover {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 16%, transparent);
+}
+
+/* Centre the box on the first line of text, whatever the line height. */
+.ox-prose :where(li[data-task-item], ul[data-task-list] > li, ul[data-type="taskList"] > li) > :where(input[type="checkbox"], label),
+.ox-prose :where(li[data-task-item])::before {
+  margin-top: 0.36em;
+  margin-top: calc((1lh - 1em) / 2);
+}
+.ox-prose :where(ul[data-type="taskList"] > li) > :where(label) {
+  flex: none;
+  line-height: 0;
+  user-select: none;
+}
+.ox-prose :where(li.task-list-item) > :where(input[type="checkbox"]:first-child),
+.ox-prose :where(li.task-list-item) > :where(p:first-child) > :where(input[type="checkbox"]:first-child) {
+  position: absolute;
+  top: 0.36em;
+  top: calc((1lh - 1em) / 2);
+  left: 0;
+}
+
+/* Done items recede a step; they are not struck out, so a list of shipped
+   work still reads as a list. Nested items keep their own state. */
+.ox-prose :where(li[data-checked="true"]) > :where(div) > :where(p),
+.ox-prose :where(li.task-list-item:has(> input:checked, > p:first-child > input:checked)) {
+  color: var(--prose-quiet);
+}
+
+/* A soft break that the Markdown importer leaves at the start of a task
+   item: collapse it in the editor instead of showing an empty first line. */
+.ox-prose :where(.ox-soft-lead) {
+  white-space: normal;
+}
+
+/* Blockquotes */
+.ox-prose :where(blockquote) {
+  position: relative;
+  padding: 0.05em 0 0.05em 1.15em;
+  color: var(--prose-quiet);
+  font-style: italic;
+}
+.ox-prose :where(blockquote)::before {
+  content: "";
+  position: absolute;
+  inset-block: 0.2em;
+  left: 0;
+  width: 3px;
+  border-radius: 3px;
+  background-color: var(--border-strong);
+}
+.ox-prose :where(blockquote blockquote) {
+  margin-block: 0.75em;
+}
+.ox-prose :where(blockquote) > :where(:first-child) {
+  margin-top: 0;
+}
+.ox-prose :where(blockquote) > :where(:last-child) {
+  margin-bottom: 0;
+}
+.ox-prose :where(blockquote cite, blockquote footer) {
+  display: block;
+  margin-top: 0.6em;
+  font-size: 0.875em;
+  font-style: normal;
+}
+
+/* Callouts */
+.ox-prose :where(.callout, [data-callout], [data-ox-callout]) {
+  --callout: var(--info);
+
+  position: relative;
+  padding: 0.85em 1em 0.85em 2.75em;
+  border: 1px solid color-mix(in oklab, var(--callout) 24%, var(--border));
+  border-radius: var(--radius);
+  background-color: color-mix(in oklab, var(--callout) 6%, var(--background));
+  /* The same accent edge the editor's callout draws. */
+  box-shadow: inset 3px 0 0 var(--callout);
+  color: var(--foreground);
+  font-size: 0.9375em;
+  line-height: 1.6;
+}
+.ox-prose :where(.callout, [data-callout], [data-ox-callout])::before {
+  content: "";
+  position: absolute;
+  top: 1em;
+  left: 0.95em;
+  width: 1.15em;
+  height: 1.15em;
+  background-color: var(--callout);
+  /* lucide: info */
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 16v-4M12 8h.01'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+.ox-prose :where(.callout.success, [data-callout="success"], [data-ox-callout][data-kind="success"]) {
+  --callout: var(--success);
+}
+.ox-prose :where(.callout.success, [data-callout="success"], [data-ox-callout][data-kind="success"])::before {
+  /* lucide: circle-check */
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='m9 12 2 2 4-4'/%3E%3C/svg%3E");
+}
+.ox-prose :where(.callout.warning, [data-callout="warning"], [data-ox-callout][data-kind="warning"]) {
+  --callout: var(--warning);
+}
+.ox-prose :where(.callout.warning, [data-callout="warning"], [data-ox-callout][data-kind="warning"])::before {
+  /* lucide: triangle-alert */
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01'/%3E%3C/svg%3E");
+}
+.ox-prose :where(.callout.danger, [data-callout="danger"], [data-ox-callout][data-kind="danger"]) {
+  --callout: var(--destructive);
+}
+.ox-prose :where(.callout.danger, [data-callout="danger"], [data-ox-callout][data-kind="danger"])::before {
+  /* lucide: octagon-alert */
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 16h.01M12 8v4M15.312 2a2 2 0 0 1 1.414.586l4.688 4.688A2 2 0 0 1 22 8.688v6.624a2 2 0 0 1-.586 1.414l-4.688 4.688a2 2 0 0 1-1.414.586H8.688a2 2 0 0 1-1.414-.586l-4.688-4.688A2 2 0 0 1 2 15.312V8.688a2 2 0 0 1 .586-1.414l4.688-4.688A2 2 0 0 1 8.688 2z'/%3E%3C/svg%3E");
+}
+.ox-prose :where(.callout, [data-callout], [data-ox-callout]) > :where(:first-child) {
+  margin-top: 0;
+}
+.ox-prose :where(.callout, [data-callout], [data-ox-callout]) > :where(:last-child) {
+  margin-bottom: 0;
+}
+.ox-prose :where(.callout, [data-callout], [data-ox-callout]) :where(a) {
+  color: inherit;
+  text-decoration-color: color-mix(in oklab, currentColor 40%, transparent);
+}
+.ox-prose :where(.callout, [data-callout], [data-ox-callout]) :where([data-callout-title], .callout-title) {
+  margin-bottom: 0.2em;
+  font-weight: 600;
+}
+
+/* Collapsible details */
+.ox-prose :where(details, [data-ox-details], div[data-type="details"]) {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--card);
+}
+.ox-prose :where(summary) {
+  display: flex;
+  align-items: center;
+  gap: 0.55em;
+  padding: 0.6em 0.9em;
+  border-radius: calc(var(--radius) - 1px);
+  color: var(--foreground);
+  font-size: 0.9375em;
+  font-weight: 500;
+  list-style: none;
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+.ox-prose :where(summary)::-webkit-details-marker {
+  display: none;
+}
+.ox-prose :where(summary)::before {
+  content: "";
+  flex: none;
+  width: 1em;
+  height: 1em;
+  background-color: var(--prose-quiet);
+  /* lucide: chevron-right */
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  transition: transform 0.16s var(--ease-out-quint);
+}
+.ox-prose :where(summary):hover {
+  background-color: var(--muted);
+}
+.ox-prose :where(details[open]) > :where(summary) {
+  border-bottom: 1px solid var(--border);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.ox-prose :where(details[open]) > :where(summary)::before {
+  transform: rotate(90deg);
+}
+.ox-prose :where(details) > :where(:not(summary)) {
+  margin-inline: 0.9em;
+}
+.ox-prose :where(details) > :where(:not(summary)):first-of-type,
+.ox-prose :where(details) > :where(summary + *) {
+  margin-top: 0.8em;
+}
+.ox-prose :where(details) > :where(:last-child:not(summary)) {
+  margin-bottom: 0.9em;
+}
+/* TipTap details node (button + summary + content). */
+.ox-prose :where(div[data-type="details"]) {
+  display: flex;
+  gap: 0.35em;
+  padding: 0.55em 0.9em;
+}
+.ox-prose :where(div[data-type="details"]) > :where(button) {
+  display: grid;
+  flex: none;
+  width: 1.5em;
+  height: 1.5em;
+  margin-top: 0.08em;
+  place-items: center;
+  border-radius: 0.3em;
+  color: var(--prose-quiet);
+}
+.ox-prose :where(div[data-type="details"]) > :where(button)::before {
+  content: "";
+  width: 1em;
+  height: 1em;
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  transition: transform 0.16s var(--ease-out-quint);
+}
+.ox-prose :where(div[data-type="details"]) > :where(button):hover {
+  background-color: var(--muted);
+}
+.ox-prose :where(div[data-type="details"].is-open) > :where(button)::before {
+  transform: rotate(90deg);
+}
+.ox-prose :where(div[data-type="details"]) > :where(div) {
+  flex: 1;
+  min-width: 0;
+}
+.ox-prose :where(div[data-type="details"]) :where([data-type="detailsContent"]) > :where(:last-child) {
+  margin-bottom: 0.3em;
+}
+/* Block-editor wire format: the summary lives in an attribute. */
+.ox-prose :where([data-ox-details]) {
+  padding: 0 0.9em 0.9em;
+}
+.ox-prose :where([data-ox-details])::before {
+  content: attr(data-summary);
+  display: block;
+  margin: 0 -0.9em 0.8em;
+  padding: 0.6em 0.9em;
+  border-bottom: 1px solid var(--border);
+  color: var(--foreground);
+  font-size: 0.9375em;
+  font-weight: 500;
+}
+
+/* Inline code */
+.ox-prose :where(code):not(:where(pre code)) {
+  padding: 0.14em 0.36em;
+  border: 1px solid var(--border);
+  border-radius: 0.35em;
+  background-color: var(--muted);
+  color: var(--foreground);
+  font-size: 0.86em;
+  font-weight: 450;
+  overflow-wrap: anywhere;
+}
+.ox-prose :where(a code):not(:where(pre code)) {
+  color: inherit;
+}
+
+/* Code blocks */
+.ox-prose :where(pre) {
+  position: relative;
+  padding: 0.95em 1.1em;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--code-surface);
+  color: var(--syntax-fg);
+  font-size: 0.8375em;
+  line-height: 1.65;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  white-space: pre;
+  -webkit-overflow-scrolling: touch;
+}
+.ox-prose :where(pre code) {
+  display: block;
+  min-width: max-content;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 400;
+}
+.ox-prose :where(pre[data-language])::after {
+  content: attr(data-language);
+  position: absolute;
+  top: 0.55em;
+  right: 0.8em;
+  color: var(--prose-quiet);
+  font-family: var(--font-sans);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  pointer-events: none;
+  user-select: none;
+}
+
+/*
+ * Code frames. The reader wraps each block in `[data-ox-code-frame]` and the
+ * editor's node view is `[data-ox-node="code-block"]`. A frame with a header
+ * bar (language, copy) owns the border and surface; the block inside is bare.
+ */
+.ox-prose :where([data-ox-code-frame], [data-ox-node="code-block"]) {
+  position: relative;
+  margin-block: var(--prose-flow);
+}
+.ox-prose :where([data-ox-code-frame], [data-ox-node="code-block"]) > :where(pre) {
+  margin: 0;
+}
+.ox-prose :where([data-ox-code-frame][data-framed], [data-ox-node="code-block"]) {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--code-surface);
+  overflow: hidden;
+}
+.ox-prose :where([data-ox-code-frame][data-framed], [data-ox-node="code-block"]) > :where(pre) {
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.ox-prose :where([data-ox-node="code-block"].ProseMirror-selectednode) {
+  border-color: color-mix(in oklab, var(--ring) 70%, var(--border));
+}
+
+/* Tables */
+.ox-prose :where(.tableWrapper, .table-wrapper, [data-table-wrapper]) {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+/* The reader's frame: it owns the border and shades whichever edge still
+   has columns to scroll to (`data-more` is kept current by PageContent). */
+.ox-prose :where([data-table-frame]) {
+  position: relative;
+  margin-block: var(--prose-flow);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.ox-prose :where([data-table-frame]) > :where([data-table-wrapper]) {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  outline-offset: -2px;
+}
+.ox-prose :where([data-table-frame])::before,
+.ox-prose :where([data-table-frame])::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 1.5rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+.ox-prose :where([data-table-frame])::before {
+  left: 0;
+  background: linear-gradient(to right, var(--edge-shade), transparent);
+}
+.ox-prose :where([data-table-frame])::after {
+  right: 0;
+  background: linear-gradient(to left, var(--edge-shade), transparent);
+}
+.ox-prose :where([data-table-frame]:is([data-more="start"], [data-more="both"]))::before,
+.ox-prose :where([data-table-frame]:is([data-more="end"], [data-more="both"]))::after {
+  opacity: 1;
+}
+.ox-prose :where(table) {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 0.9em;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.ox-prose :where(.tableWrapper, .table-wrapper, [data-table-wrapper]) > :where(table) {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.ox-prose :where(th, td) {
+  position: relative;
+  min-width: 5em;
+  padding: 0.55em 0.85em;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.ox-prose :where(th:last-child, td:last-child) {
+  border-right: 0;
+}
+.ox-prose :where(tr:last-child) > :where(td, th) {
+  border-bottom: 0;
+}
+.ox-prose :where(thead tr:last-child) > :where(th) {
+  border-bottom: 1px solid var(--border);
+}
+.ox-prose :where(th) {
+  background-color: var(--muted);
+  color: var(--foreground);
+  font-size: 0.925em;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ox-prose :where(tbody tr):hover > :where(td) {
+  background-color: color-mix(in oklab, var(--muted) 55%, transparent);
+}
+.ox-prose :where(th, td) > :where(p) {
+  margin: 0;
+}
+/* A token in a cell stays whole; a table that needs the room scrolls. */
+.ox-prose :where(th, td) :where(code):not(pre code) {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+.ox-prose :where(th, td) > :where(p + p) {
+  margin-top: 0.5em;
+}
+.ox-prose :where(th[align="center"], td[align="center"]) {
+  text-align: center;
+}
+.ox-prose :where(th[align="right"], td[align="right"]) {
+  text-align: right;
+}
+.ox-prose :where(table) > :where(caption) {
+  caption-side: bottom;
+  padding-top: 0.6em;
+  color: var(--prose-quiet);
+  font-size: 0.925em;
+}
+
+/* Media */
+.ox-prose :where(img, video) {
+  max-width: 100%;
+  height: auto;
+  border-radius: calc(var(--radius) - 2px);
+}
+.ox-prose :where(figure) {
+  margin-inline: 0;
+}
+.ox-prose :where(figure) > :where(img, video, picture) {
+  display: block;
+  margin-inline: auto;
+  border: 1px solid var(--border);
+}
+.ox-prose :where(figcaption) {
+  margin-top: 0.6em;
+  color: var(--prose-quiet);
+  font-size: 0.875em;
+  line-height: 1.5;
+  text-align: center;
+}
+.ox-prose :where(iframe) {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+/* Footnotes */
+.ox-prose :where(.footnotes, [data-footnotes]) {
+  margin-top: 3em;
+  padding-top: 1em;
+  border-top: 1px solid var(--prose-rule);
+  color: var(--prose-quiet);
+  font-size: 0.875em;
+}
+
+/* Compact variant: comments, previews, popovers. */
+.ox-prose-sm {
+  --prose-flow: 0.85em;
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+/* ── TipTap / ProseMirror ── */
+.ox-prose:where(.tiptap, .ProseMirror),
+.ox-prose :where(.tiptap, .ProseMirror) {
+  min-height: 24rem;
+  padding-bottom: 6rem;
+  outline: none;
+  white-space: pre-wrap;
+  caret-color: var(--primary);
+}
+.ox-prose :where(.tiptap, .ProseMirror) > :first-child {
+  margin-top: 0;
+}
+.ox-prose :where(pre) {
+  white-space: pre;
+}
+
+/* Placeholders (extension-placeholder). */
+.ox-prose :where(.is-editor-empty:first-child, .is-empty[data-placeholder])::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  color: color-mix(in oklab, var(--muted-foreground) 62%, transparent);
+  font-style: normal;
+  font-weight: 400;
+  pointer-events: none;
+}
+
+.ox-prose :where(.ProseMirror-selectednode) {
+  outline: 2px solid color-mix(in oklab, var(--ring) 70%, transparent);
+  outline-offset: 2px;
+  border-radius: calc(var(--radius) - 2px);
+}
+.ox-prose :where(span.ProseMirror-selectednode) {
+  outline-offset: 0;
+}
+.ox-prose :where(.ProseMirror-gapcursor) {
+  position: relative;
+  display: block;
+  pointer-events: none;
+}
+.ox-prose :where(.ProseMirror-gapcursor)::after {
+  content: "";
+  position: absolute;
+  top: -0.2em;
+  display: block;
+  width: 1.25em;
+  border-top: 1.5px solid var(--foreground);
+  animation: prose-caret 1.1s steps(2, start) infinite;
+}
+@keyframes prose-caret {
+  to {
+    visibility: hidden;
+  }
+}
+.ox-prose :where(.ProseMirror-dropcursor) {
+  background-color: var(--primary);
+}
+.ox-prose :where(.ProseMirror-hideselection) *::selection {
+  background: transparent;
+}
+
+/* Table editing */
+.ox-prose :where(.selectedCell) {
+  background-color: color-mix(in oklab, var(--primary) 10%, transparent);
+}
+.ox-prose :where(.selectedCell)::after {
+  content: "";
+  position: absolute;
+  inset: -1px 0 0 -1px;
+  border: 1px solid color-mix(in oklab, var(--primary) 55%, transparent);
+  pointer-events: none;
+  z-index: 1;
+}
+/* A selected rule reads as selected without a box around a hairline. */
+.ox-prose :where(hr.ProseMirror-selectednode) {
+  outline: none;
+  background-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 22%, transparent);
+}
+.ox-prose :where(.tiptap, .ProseMirror) :where(hr) {
+  cursor: default;
+}
+.ox-prose :where(.column-resize-handle) {
+  position: absolute;
+  top: 0;
+  right: -1.5px;
+  bottom: -1px;
+  width: 2px;
+  border-radius: 1px;
+  background-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 18%, transparent);
+  pointer-events: none;
+  z-index: 1;
+}
+.ox-prose:where(.resize-cursor),
+.ox-prose :where(.resize-cursor) {
+  cursor: col-resize;
+}
+
+/* Search matches, comment anchors, collaboration carets. */
+.ox-prose :where(.search-match, [data-search-match]) {
+  border-radius: 0.2em;
+  background-color: color-mix(in oklab, var(--warning) 30%, transparent);
+}
+.ox-prose :where(.search-match-current, [data-search-match="current"]) {
+  background-color: color-mix(in oklab, var(--warning) 60%, transparent);
+  box-shadow: 0 0 0 1px var(--warning);
+}
+.ox-prose :where([data-comment-anchor], .ox-comment-anchor) {
+  border-bottom: 2px solid color-mix(in oklab, var(--warning) 60%, transparent);
+  background-color: color-mix(in oklab, var(--warning) 14%, transparent);
+}
+.ox-prose :where(.collaboration-carets__caret, .collaboration-cursor__caret) {
+  position: relative;
+  margin-inline: -1px;
+  border-inline: 1px solid currentColor;
+  pointer-events: none;
+  word-break: normal;
+}
+.ox-prose :where(.collaboration-carets__label, .collaboration-cursor__label) {
+  position: absolute;
+  top: -1.5em;
+  left: -1px;
+  padding: 0.1em 0.4em;
+  border-radius: 0.3em 0.3em 0.3em 0;
+  background-color: currentColor;
+  font-family: var(--font-sans);
+  font-size: 0.6875rem;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  user-select: none;
+}
+
+@media (max-width: 640px) {
+  .ox-prose {
+    font-size: 0.9675rem;
+    line-height: 1.68;
+  }
+  .ox-prose :where(h1) {
+    font-size: 1.65em;
+  }
+  /* Give each column room to read; the frame scrolls sideways instead of
+     squeezing cells down to one word per line. */
+  .ox-prose :where([data-table-frame][data-cols="3"]) :where(table) {
+    min-width: 30rem;
+  }
+  .ox-prose :where([data-table-frame][data-cols="4"]) :where(table) {
+    min-width: 38rem;
+  }
+  .ox-prose :where([data-table-frame][data-cols="5"]) :where(table) {
+    min-width: 46rem;
+  }
+  .ox-prose :where([data-table-frame][data-cols="many"]) :where(table) {
+    min-width: 54rem;
+  }
+  .ox-prose :where(h1, h2, h3, h4, h5, h6) > a:where(.heading-anchor, .ox-anchor, [data-anchor]) {
+    position: static;
+    display: inline-block;
+    width: auto;
+    margin-left: 0.3em;
+    font-size: 0.7em;
+    opacity: 0.55;
+  }
+}
+
+@media print {
+  .ox-prose {
+    font-size: 11pt;
+    line-height: 1.55;
+  }
+  .ox-prose :where(pre, table, figure, .callout, [data-callout], [data-ox-callout], details) {
+    break-inside: avoid;
+  }
+  .ox-prose :where(h1, h2, h3, h4) {
+    break-after: avoid;
+  }
+  .ox-prose :where(pre) {
+    white-space: pre-wrap;
+  }
+  .ox-prose :where([data-ox-code-tools]) {
+    display: none;
+  }
+  .ox-prose :where([data-table-frame], [data-table-wrapper]) {
+    overflow: visible;
+  }
+  .ox-prose :where([data-table-frame])::before,
+  .ox-prose :where([data-table-frame])::after {
+    display: none;
+  }
+}
+
+/* ─────────────────────── 5. Syntax highlighting ───────────────────── */
+
+.hljs {
+  color: var(--syntax-fg);
+}
+.hljs-comment,
+.hljs-quote,
+.hljs-doctag {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-link,
+.hljs-operator.hljs-keyword {
+  color: var(--syntax-keyword);
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-attribute,
+.hljs-template-tag,
+.hljs-char.escape_ {
+  color: var(--syntax-string);
+}
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-built_in,
+.hljs-variable.constant_ {
+  color: var(--syntax-number);
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-function .hljs-title,
+.hljs-selector-id,
+.hljs-selector-class {
+  color: var(--syntax-function);
+}
+.hljs-type,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-class .hljs-title,
+.hljs-tag .hljs-name,
+.hljs-name {
+  color: var(--syntax-type);
+}
+.hljs-variable,
+.hljs-template-variable,
+.hljs-attr,
+.hljs-selector-attr,
+.hljs-selector-pseudo,
+.hljs-property,
+.hljs-params .hljs-variable {
+  color: var(--syntax-variable);
+}
+.hljs-meta,
+.hljs-meta .hljs-keyword,
+.hljs-punctuation,
+.hljs-tag,
+.hljs-subst,
+.hljs-operator {
+  color: var(--syntax-meta);
+}
+.hljs-meta .hljs-string {
+  color: var(--syntax-string);
+}
+.hljs-params {
+  color: var(--syntax-fg);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
+.hljs-addition,
+.hljs-deletion {
+  display: inline-block;
+  width: 100%;
+}
+.hljs-addition {
+  background-color: var(--syntax-inserted);
+}
+.hljs-deletion {
+  background-color: var(--syntax-deleted);
+  color: var(--destructive);
+}
+
+/* ───────────────────────────── 6. Mermaid ─────────────────────────── */
+
+/*
+ * `src/mermaid.js` sanitises Mermaid's SVG: the embedded <style> block and
+ * every inline style are dropped and only geometry, classes and literal paint
+ * attributes survive. Every rule a diagram needs is therefore restated here,
+ * on the app's own tokens, so diagrams follow the theme with no inline CSS.
+ */
+
+.ox-mermaid-measure {
+  position: fixed;
+  inset-inline-start: -200vw;
+  width: min(60rem, 100vw);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  pointer-events: none;
+}
+.ox-mermaid-font {
+  font-family: var(--font-sans);
+}
+.ox-mermaid-output {
+  --mm-line: color-mix(in oklab, var(--foreground) 55%, var(--background));
+  --mm-node: var(--card);
+  --mm-node-border: color-mix(in oklab, var(--foreground) 32%, var(--background));
+  --mm-group: color-mix(in oklab, var(--muted) 60%, var(--background));
+  --mm-note: color-mix(in oklab, var(--warning) 14%, var(--background));
+  --mm-note-border: color-mix(in oklab, var(--warning) 45%, var(--border));
+  --mm-accent: color-mix(in oklab, var(--primary) 14%, var(--background));
+  --mm-accent-border: color-mix(in oklab, var(--primary) 55%, var(--border));
+
+  display: flex;
+  justify-content: center;
+  margin-block: 1.5em;
+  padding: 1.25em 1em;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: color-mix(in oklab, var(--card) 60%, var(--background));
+  color: var(--foreground);
+  overflow-x: auto;
+}
+.ox-mermaid-measure {
+  --mm-line: currentColor;
+  --mm-node: var(--card);
+  --mm-node-border: currentColor;
+  --mm-group: var(--muted);
+  --mm-note: var(--muted);
+  --mm-note-border: currentColor;
+  --mm-accent: var(--muted);
+  --mm-accent-border: currentColor;
+}
+.ox-mermaid-output > svg {
+  flex: none;
+  max-width: 100%;
+  height: auto;
+}
+.ox-mermaid-output[data-wide] > svg {
+  max-width: none;
+}
+/* Source block shown while a diagram renders, or when it fails. */
+.ox-prose :where(pre.ox-mermaid, pre[data-ox-mermaid]) {
+  color: var(--muted-foreground);
+}
+.ox-mermaid-error {
+  color: var(--destructive);
+  font-size: 0.8125rem;
+}
+
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg {
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg text {
+  fill: currentColor;
+  stroke: none;
+  font-family: var(--font-sans);
+}
+
+/* Flowchart, class, state and ER nodes */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .node :is(rect, circle, ellipse, polygon, path),
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.actor, .classGroup, .stateGroup) > rect,
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(rect.actor, rect.basic, .label-container, .entityBox, .er.entityBox, .relationshipLabelBox) {
+  fill: var(--mm-node);
+  stroke: var(--mm-node-border);
+  stroke-width: 1px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .node :is(.label, .nodeLabel) :is(rect, path),
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .node .label rect {
+  fill: none;
+  stroke: none;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.cluster, .statediagram-cluster, .section) > rect,
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.cluster rect, rect.rect, .statediagram-cluster rect, .composit) {
+  fill: var(--mm-group);
+  stroke: var(--border-strong);
+  stroke-width: 1px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.cluster-label, .cluster text, .sectionTitle, .titleText, .pieTitleText, .classTitle, .state-title) {
+  font-weight: 600;
+}
+
+/* Edges, lines and arrowheads */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.flowchart-link, .edgePath .path, .edgePath path, .messageLine0, .messageLine1, .relation, .transition, .relationshipLine, .er.relationshipLine, .actor-line, .loopLine, .divider, .edge-thickness-normal, .edge-thickness-thick) {
+  fill: none;
+  stroke: var(--mm-line);
+  stroke-width: 1.25px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .edge-thickness-thick {
+  stroke-width: 2.5px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.messageLine1, .edge-pattern-dashed, .loopLine) {
+  stroke-dasharray: 4 3;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .edge-pattern-dotted {
+  stroke-dasharray: 2 3;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .actor-line {
+  stroke: var(--border-strong);
+  stroke-dasharray: 3 3;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg marker :is(path, circle, polygon),
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.arrowheadPath, .arrowMarkerPath, .marker) {
+  fill: var(--mm-line);
+  stroke: var(--mm-line);
+  stroke-width: 1px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg marker :is(.marker.cross, [fill="none"]) {
+  fill: none;
+}
+
+/* Labels on edges sit on a patch of the diagram background. */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.edgeLabel rect, .labelBkg, .edgeLabel .label rect, .background) {
+  fill: var(--background);
+  stroke: none;
+  opacity: 0.92;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.edgeLabel, .messageText, .loopText, .labelText, .relationshipLabel, .transition-label) text,
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(text.messageText, text.loopText, text.labelText, text.relationshipLabel) {
+  fill: var(--muted-foreground);
+  font-size: 12.5px;
+}
+
+/* Sequence diagrams */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.labelBox, .loopLine + .labelBox) {
+  fill: var(--mm-group);
+  stroke: var(--border-strong);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.activation0, .activation1, .activation2) {
+  fill: var(--mm-accent);
+  stroke: var(--mm-accent-border);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.note, .state-note rect, g.note rect) {
+  fill: var(--mm-note);
+  stroke: var(--mm-note-border);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .sequenceNumber {
+  fill: var(--background);
+  font-size: 11px;
+}
+
+/* State diagrams */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.state-start, .start-state, .end-state-inner, .fork-join, .statediagram-state .fork-join) {
+  fill: var(--foreground);
+  stroke: var(--foreground);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.end-state-outer, .state-end) {
+  fill: var(--background);
+  stroke: var(--foreground);
+}
+
+/* ER diagrams */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.attributeBoxOdd, .er.attributeBoxOdd, .row-rect-odd path) {
+  fill: var(--mm-node);
+  stroke: var(--mm-node-border);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.attributeBoxEven, .er.attributeBoxEven, .row-rect-even path) {
+  fill: var(--mm-group);
+  stroke: var(--mm-node-border);
+}
+
+/* Gantt charts */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .grid :is(.tick line, path) {
+  stroke: var(--border);
+  fill: none;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .grid .tick text {
+  fill: var(--muted-foreground);
+  font-size: 11px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.section0, .section2) {
+  fill: var(--mm-group);
+  opacity: 0.6;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.section1, .section3) {
+  fill: transparent;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.task, .task0, .task1, .task2, .task3) {
+  fill: var(--mm-accent);
+  stroke: var(--mm-accent-border);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.active0, .active1, .active2, .active3) {
+  fill: color-mix(in oklab, var(--primary) 36%, var(--background));
+  stroke: var(--primary);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.done0, .done1, .done2, .done3) {
+  fill: var(--mm-group);
+  stroke: var(--border-strong);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.crit0, .crit1, .crit2, .crit3, .activeCrit0, .activeCrit1, .activeCrit2, .activeCrit3) {
+  fill: color-mix(in oklab, var(--destructive) 20%, var(--background));
+  stroke: var(--destructive);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .milestone {
+  fill: var(--foreground);
+  stroke: var(--foreground);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .today {
+  fill: none;
+  stroke: var(--destructive);
+  stroke-width: 1.5px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.taskText, .taskTextOutsideRight, .taskTextOutsideLeft) {
+  font-size: 11.5px;
+}
+
+/* Pie charts: slices cycle through a fixed, theme-aware palette. */
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .pieCircle {
+  stroke: var(--background);
+  stroke-width: 1.5px;
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .pieOuterCircle {
+  fill: none;
+  stroke: var(--border-strong);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.pieCircle:nth-of-type(6n + 1), .legend:nth-of-type(6n + 1) rect) {
+  fill: var(--entity-page);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.pieCircle:nth-of-type(6n + 2), .legend:nth-of-type(6n + 2) rect) {
+  fill: var(--entity-book);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.pieCircle:nth-of-type(6n + 3), .legend:nth-of-type(6n + 3) rect) {
+  fill: var(--entity-chapter);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.pieCircle:nth-of-type(6n + 4), .legend:nth-of-type(6n + 4) rect) {
+  fill: var(--entity-shelf);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.pieCircle:nth-of-type(6n + 5), .legend:nth-of-type(6n + 5) rect) {
+  fill: var(--success);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.pieCircle:nth-of-type(6n + 6), .legend:nth-of-type(6n + 6) rect) {
+  fill: var(--muted-foreground);
+}
+:is(.ox-mermaid-output, .ox-mermaid-measure) svg .slice {
+  fill: var(--background);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.edge-step-dot, .edge-step-highlight, .edge-animation-fast, .edge-animation-slow) {
+    animation: none;
+  }
+  :is(.ox-mermaid-output, .ox-mermaid-measure) svg :is(.edge-step-dot, .edge-step-highlight) {
+    display: none;
+  }
+}

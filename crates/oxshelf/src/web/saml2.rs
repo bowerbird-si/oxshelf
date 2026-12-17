@@ -225,7 +225,7 @@ async fn login(req: &mut WebRequest<'_>) -> Result<Response> {
     };
 
     req.session.saml2_request_id = Some(authn_req.id);
-    Ok(redirect(&authn_req.redirect_url))
+    Ok(req.external_redirect(&authn_req.redirect_url))
 }
 
 async fn process_acs(req: &mut WebRequest<'_>) -> Result<Response> {
@@ -489,7 +489,7 @@ async fn logout(req: &mut WebRequest<'_>) -> Result<Response> {
     match client.build_logout_request(&options) {
         Ok(built) => {
             req.session.saml2_logout_request_id = Some(built.id);
-            Ok(redirect(&built.redirect_url))
+            Ok(req.external_redirect(&built.redirect_url))
         }
         Err(Saml2Error::SingleLogoutNotSupported) => Ok(req.redirect(default_path)),
         Err(err) => {
@@ -559,7 +559,7 @@ async fn sls(req: &mut WebRequest<'_>) -> Result<Response> {
             req.sign_in(None);
 
             match client.build_logout_response(&parsed.id, parsed.relay_state.as_deref(), None) {
-                Ok(built) => Ok(redirect(&built.redirect_url)),
+                Ok(built) => Ok(req.external_redirect(&built.redirect_url)),
                 Err(Saml2Error::SingleLogoutNotSupported) => Ok(req.redirect(default_path)),
                 Err(err) => {
                     log::warn!("SAML2 SLS LogoutResponse build failed: {err}");

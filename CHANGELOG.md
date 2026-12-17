@@ -6,6 +6,45 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### Migration notes
+
+- **Framework and crate upgrade:** Upgraded to `laravel-rust` 0.4, `oxblade` 0.7, `oxblade-basecoat`
+  0.4, `oxblade-icons` 0.6, `laravel-rust-mcp-oauth` 0.4, `laravel-rust-htmldiff` 0.3,
+  `laravel-rust-purifier` 0.3, `laravel-rust-html-to-markdown` 0.3, and `laravel-rust-image` 0.4.
+- **Inertia.js v3 + Vue 3 UI replacing OxWire:** Removed the `oxwire` dependency, `/wire/*`
+  endpoints, and `storage/framework/oxwire-tmp`. All interactive web pages now render via
+  Inertia.js v3 + Vue 3 + Reka UI + Tailwind CSS v4 with same-origin CSRF-protected `/ajax/ui/*`
+  endpoints. Existing databases, REST API routes, MCP server, CLI commands, and exports remain
+  compatible; custom Blade visual themes continue to render for exports, emails, and standalone
+  views.
+
+### Added
+
+- **Unified Inertia.js v3 + Vue 3 + Reka UI web interface:** Rewrote every wiki, reader, library,
+  knowledge graph, search, tags, favourites, imports, user/account settings, administration,
+  webhooks, duplicates, maintenance, recycle bin, auth, MFA, and MCP OAuth consent screen in Vue 3
+  with Reka UI primitives, Tailwind CSS v4 tokens, self-hosted Geist fonts, dark mode without FOUC,
+  and session/CSP-bound Inertia asset versioning (`409 Conflict` + `X-Inertia-Location` hard
+  reloads on policy or account transitions).
+- **TipTap v3 block editor and CodeMirror 6 Markdown workspace:** Added custom Vue node views
+  (syntax-highlighted code blocks, callouts, collapsible details, Mermaid diagrams, images,
+  drawings, and task lists), slash command menu (`/`), wikilink picker (`[[`), user mention picker
+  (`@`), floating bubble menu, table toolbar, media gallery picker, page inspector sheet, and
+  full conflict recovery and lossy conversion guards.
+- **Threaded comments UI:** Rebuilt page comments with nested replies, Markdown write/preview tabs,
+  `@mention` autocomplete, inline editing, archiving, and direct comment anchor links.
+
+### Fixed
+
+- **Strict-CSP nonce compliance and subpath mount fidelity:** Propagated per-request CSP nonces to
+  Reka UI, TipTap v3 (`injectNonce`), and CodeMirror 6 so the full web app and editor run with zero
+  CSP violations even under nonce-only `style-src 'self' 'nonce-...'`; fixed subpath mount prefixes
+  on `/settings/duplicates` pair links and `/api-tokens/{id}/create` back links; fixed
+  `/shelves?tab=books`, `/books?status=...` URL filter initialization, library sort preferences,
+  pointer/keyboard hover previews, and the `/settings/maintenance` dry-run image cleanup warning.
+
 ## [0.2.3] - 2026-12-14
 
 ### Changed

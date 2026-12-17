@@ -257,29 +257,22 @@ impl Wiki {
         Ok(body)
     }
 
-    async fn action(&self, snapshot: &str, method: &str, params: Value) -> Result<(StatusCode, Value)> {
+    async fn ui_post_json(&self, path: &str, payload: Value) -> Result<(StatusCode, Value)> {
         let response = self
             .request(
                 Method::POST,
-                "/wire/update",
+                path,
                 &[
                     ("content-type", "application/json"),
-                    ("x-livewire", "1"),
+                    ("accept", "application/json"),
                     ("x-csrf-token", CSRF),
                 ],
-                json!({"_token": CSRF, "components": [{
-                    "snapshot":snapshot, "updates":{}, "calls":[{"method":method,"params":params}]
-                }]})
-                .to_string(),
+                payload.to_string(),
             )
             .await?;
         let status = response.status();
         let content = body(response).await?;
-        let value = serde_json::from_str(&content).unwrap_or_else(|_| {
-            let memo: Value = serde_json::from_str(snapshot).unwrap_or_default();
-            json!({"method":method, "route":memo["memo"]["path"], "origin":memo["memo"]["origin"],
-                "response":&content[..content.floor_char_boundary(content.len().min(160))]})
-        });
+        let value = serde_json::from_str(&content).unwrap_or(Value::Null);
         Ok((status, value))
     }
 }
@@ -294,12 +287,12 @@ fn path(book: &Entity, page: &Entity) -> String {
     format!("/books/{}/page/{}", book.slug, page.slug)
 }
 
-fn snapshot(html: &str, component: &str) -> String {
-    Document::fragment(html)
-        .select(&format!("[data-ox-component={component}]"))
-        .attr("wire:snapshot")
-        .unwrap_or_else(|| panic!("missing {component} snapshot"))
-        .to_string()
+fn page_prose(html: &str) -> Result<String> {
+    let props = crate::inertia_test::parse_props(html).ok_or("expected Inertia PageShow props")?;
+    Ok(props["screen"]["html"]
+        .as_str()
+        .ok_or("missing screen.html")?
+        .to_owned())
 }
 
 async fn json_body(response: Response<Body>) -> Result<Value> {
@@ -415,20 +408,14 @@ async fn previews(wiki: &Wiki, f: &common::Fixture) -> Result {
         )
         .await?;
     let page_html = wiki.html(&path(&book, &page)).await?;
-    let expanded = snapshot(&page_html, "nav-tree");
-    let status_component = snapshot(&page_html, "page-status");
-    assert!(!wiki.html(&path(&book, &parent)).await?.contains("New sub-page"));
+    assert!(page_html.contains("A Safe Preview"));
+    let parent_props = crate::inertia_test::parse_props(&wiki.html(&path(&book, &parent)).await?)
+        .ok_or("missing parent props")?;
+    assert_eq!(parent_props["screen"]["new_sub_page_url"], json!(""));
     wiki.acl(parent.key, role, false).await?;
-    let (updated, wire) = wiki
-        .action(&expanded, "toggle_page", json!([parent.key.id]))
-        .await?;
-    assert_eq!(updated, StatusCode::OK, "{wire}");
-    let rebound: Value = serde_json::from_str(
-        wire["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing tree snapshot")?,
-    )?;
-    assert_eq!(rebound["data"]["expanded_pages"][0], json!([]));
+    let book_tree = json_body(wiki.get(&format!("/ajax/ui/nav/book/{}", book.key.id)).await?).await?;
+    assert!(!book_tree.to_string().contains("Private Parent"));
+    assert!(!book_tree.to_string().contains("A Safe Preview"));
     assert_eq!(conditional(after_acl).await?.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         json_body(
@@ -476,7 +463,10 @@ async fn previews(wiki: &Wiki, f: &common::Fixture) -> Result {
         );
     }
     let (status, _) = wiki
-        .action(&status_component, "set_status", json!(["verified"]))
+        .ui_post_json(
+            &format!("/ajax/ui/pages/{}/status", page.key.id),
+            json!({"status": "verified"}),
+        )
         .await?;
     assert!(matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN));
     assert!(
@@ -493,11 +483,6 @@ async fn previews(wiki: &Wiki, f: &common::Fixture) -> Result {
     let hidden = wiki.html(&format!("/books/{}", book.slug)).await?;
     assert!(!hidden.contains("Private Parent"));
     assert!(!hidden.contains("A Safe Preview"));
-    assert!(
-        serde_json::from_str::<Value>(&snapshot(&hidden, "nav-tree"))?["data"]["expanded_pages"][0]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-    );
     Ok(())
 }
 
@@ -575,9 +560,9 @@ async fn mysql_wikilinks_backlinks_and_graph_exclude_hidden_hops() -> Result {
         wiki.sign_in(reader).await?;
         let rendered = wiki.html(&path(&book, &source)).await?;
         {
-            let doc = Document::from(rendered.as_str());
-            let prose = doc.select("#prose");
-            assert!(prose.text().contains("[[Target|escaped]]"), "{prose:?}");
+            let prose_html = page_prose(&rendered)?;
+            let prose = Document::fragment(prose_html.as_str());
+            assert!(prose.text().contains("[[Target|escaped]]"), "{prose_html}");
             assert_eq!(prose.select("a.ox-wikilink").length(), 1);
             assert_eq!(prose.select("a.ox-wikilink").text().as_ref(), XSS_TEXT);
             assert_eq!(prose.select("img").length(), 0);
@@ -594,7 +579,8 @@ async fn mysql_wikilinks_backlinks_and_graph_exclude_hidden_hops() -> Result {
         assert!(!graph.to_string().contains("Distant Secret"));
         assert_eq!(wiki.get(&format!("{graph_url}?hops=3")).await?.status(), StatusCode::BAD_REQUEST);
         let target_html = wiki.html(&path(&book, &target)).await?;
-        assert_eq!(Document::from(target_html).select(".ox-backlinks a").length(), 2); // Same backlink in the rail and drawer.
+        let target_props = crate::inertia_test::parse_props(&target_html).ok_or("missing target props")?;
+        assert_eq!(target_props["screen"]["backlinks"].as_array().map(Vec::len), Some(1));
 
         wiki.sign_in(1).await?;
         let mut outgoing = String::new();
@@ -628,8 +614,9 @@ async fn mysql_wikilinks_backlinks_and_graph_exclude_hidden_hops() -> Result {
             html:Some("<p>[[Repeated Name|First]] [[Repeated Name|Second]]</p>"), ..Default::default()
         }).await?;
         let repeated = wiki.html(&path(&book, &source)).await?;
-        let doc = Document::from(repeated);
-        let links = doc.select("#prose a.ox-wikilink");
+        let repeated_prose = page_prose(&repeated)?;
+        let doc = Document::fragment(repeated_prose.as_str());
+        let links = doc.select("a.ox-wikilink");
         assert_eq!(links.length(), 2);
         let ids = links.nodes().iter().map(|a|
             a.attr("data-ox-preview-id").unwrap().parse::<u64>().unwrap()
@@ -678,33 +665,35 @@ async fn mysql_wikilink_states_do_not_reveal_private_matches_or_trash() -> Resul
             }
             let html = wiki.html(&route).await?;
             {
-                let doc = Document::from(html);
-                let states = doc.select("#prose span.ox-wikilink-unresolved[data-state=unresolved]");
+                let prose = page_prose(&html)?;
+                let doc = Document::fragment(prose.as_str());
+                let states = doc.select("span.ox-wikilink-unresolved[data-state=unresolved]");
                 assert_eq!(states.length(), 3);
-                let fallback = doc.select("#prose a.ox-wikilink");
+                let fallback = doc.select("a.ox-wikilink");
                 assert_eq!(fallback.length(), 1);
                 assert_eq!(
                     fallback.attr("data-ox-preview-id").as_deref(),
                     Some(alternative.key.id.to_string().as_str())
                 );
-                let prose = doc.select("#prose").html().to_string();
                 assert_eq!(original_prose.get_or_insert_with(|| prose.clone()), &prose);
             }
             let target = wiki.html(&path(&other_book, &alternative)).await?;
-            assert_eq!(Document::from(target).select(".ox-backlinks a").length(), 2);
+            let target_props = crate::inertia_test::parse_props(&target).ok_or("missing target props")?;
+            assert_eq!(
+                target_props["screen"]["backlinks"].as_array().map(Vec::len),
+                Some(1)
+            );
             assert_eq!(json_body(wiki.get(&graph_url).await?).await?, original_graph);
         }
         wiki.sign_in(1).await?;
         let html = wiki.html(&route).await?;
-        let doc = Document::from(html);
+        let prose_str = page_prose(&html)?;
+        let doc = Document::fragment(prose_str.as_str());
         assert_eq!(
-            doc.select("#prose [data-state=deleted]").text().as_ref(),
+            doc.select("[data-state=deleted]").text().as_ref(),
             "trashedfallback"
         );
-        assert_eq!(
-            doc.select("#prose [data-state=ambiguous]").text().as_ref(),
-            "duplicates"
-        );
+        assert_eq!(doc.select("[data-state=ambiguous]").text().as_ref(), "duplicates");
         Ok(())
     })
     .await
@@ -733,17 +722,8 @@ async fn mysql_status_library_and_sub_page_edits() -> Result {
         assert!(wiki.post(&parent_route, &body).await?.status().is_redirection());
         let html = wiki.html(&leaf_path).await?;
         assert!(html.contains("Start Here"));
-        let tree = snapshot(&html, "nav-tree");
-        let tree_value: Value = serde_json::from_str(&tree)?;
-        assert_eq!(tree_value["data"]["expanded_pages"][0], json!([parent.key.id]));
-        let (status, wire) = wiki.action(&tree, "toggle_page", json!([parent.key.id])).await?;
-        assert_eq!(status, StatusCode::OK, "{wire}");
-        assert!(
-            !wire["components"][0]["effects"]["html"]
-                .as_str()
-                .unwrap()
-                .contains("Acceptance")
-        );
+        let book_tree = json_body(wiki.get(&format!("/ajax/ui/nav/book/{}", book.key.id)).await?).await?;
+        assert!(book_tree.to_string().contains("Start Here") && book_tree.to_string().contains("Acceptance"));
         assert_eq!(
             wiki.post(
                 &format!("{}/parent", path(&book, &parent)),
@@ -780,7 +760,8 @@ async fn mysql_status_library_and_sub_page_edits() -> Result {
         );
         let create = format!("/books/{}/create-page?parent_page={}", book.slug, parent.key.id);
         let form = wiki.html(&create).await?;
-        assert!(form.contains("name=\"parent_page\""));
+        let form_props = crate::inertia_test::parse_props(&form).ok_or("missing create props")?;
+        assert_eq!(form_props["screen"]["parent_page"], json!(parent.key.id));
         let new = wiki
             .post(&create, "name=New+Nested&html=%3Cp%3EHello%3C%2Fp%3E")
             .await?;
@@ -791,9 +772,11 @@ async fn mysql_status_library_and_sub_page_edits() -> Result {
             .await?
             .unwrap();
         assert!(children.iter().any(|e| e.name == "New Nested"));
-        let component = snapshot(&html, "page-status");
-        let (status, wire) = wiki.action(&component, "set_status", json!(["verified"])).await?;
-        assert_eq!(status, StatusCode::OK, "{wire}");
+        let status_url = format!("/ajax/ui/pages/{}/status", page.key.id);
+        let (status, res) = wiki
+            .ui_post_json(&status_url, json!({"status": "verified"}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{res}");
         assert_eq!(
             wiki.repo
                 .page_extension(page.key.id)
@@ -810,11 +793,8 @@ async fn mysql_status_library_and_sub_page_edits() -> Result {
                 .unwrap()
                 .draft
         );
-        let updated = wire["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing status snapshot")?;
-        let (status, wire) = wiki.action(updated, "set_status", json!(["draft"])).await?;
-        assert_eq!(status, StatusCode::OK, "{wire}");
+        let (status, res) = wiki.ui_post_json(&status_url, json!({"status": "draft"})).await?;
+        assert_eq!(status, StatusCode::OK, "{res}");
         assert_eq!(
             wiki.repo
                 .page_extension(page.key.id)
@@ -831,47 +811,41 @@ async fn mysql_status_library_and_sub_page_edits() -> Result {
                 .unwrap()
                 .draft
         );
-        let updated = wire["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing status snapshot")?;
         assert_eq!(
-            wiki.action(updated, "set_status", json!(["verified"])).await?.0,
+            wiki.ui_post_json(&status_url, json!({"status": "verified"}))
+                .await?
+                .0,
             StatusCode::OK
         );
         let library = wiki.html("/books?status=verified").await?;
+        let lib_props = crate::inertia_test::parse_props(&library).ok_or("missing library props")?;
+        let books = lib_props["screen"]["books"]
+            .as_array()
+            .ok_or("missing screen.books")?;
+        let verified_names: Vec<&str> = books
+            .iter()
+            .filter(|b| {
+                b["statuses"]
+                    .as_array()
+                    .is_some_and(|st| st.iter().any(|v| v == "verified"))
+            })
+            .filter_map(|b| b["name"].as_str())
+            .collect();
+        assert_eq!(verified_names, vec!["Quality Manual"]);
         assert!(
-            Document::from(library.as_str())
-                .select("#lib-rows")
-                .text()
-                .contains("Quality Manual")
-        );
-        assert!(
-            !Document::from(library.as_str())
-                .select("#lib-rows")
-                .text()
-                .contains("Other Manual")
-        );
-        let lib = snapshot(&library, "library");
-        let (status, wire) = wiki.action(&lib, "set_status", json!(["outdated"])).await?;
-        assert_eq!(status, StatusCode::OK, "{wire}");
-        assert!(
-            wire["components"][0]["effects"]["html"]
-                .as_str()
-                .unwrap()
+            lib_props["screen"]["statusFacets"]
+                .to_string()
                 .contains("outdated")
         );
         let (reader, _) = wiki.reader().await?;
         wiki.sign_in(reader).await?;
         let readonly = wiki.html(&leaf_path).await?;
-        assert!(!readonly.contains("ox-status-trigger"));
+        let readonly_props = crate::inertia_test::parse_props(&readonly).ok_or("missing readonly props")?;
+        assert_eq!(readonly_props["screen"]["page_menu"]["can_edit"], json!(false));
         assert_eq!(
-            wiki.action(
-                &snapshot(&readonly, "page-status"),
-                "set_status",
-                json!(["draft"])
-            )
-            .await?
-            .0,
+            wiki.ui_post_json(&status_url, json!({"status": "draft"}))
+                .await?
+                .0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
@@ -1030,10 +1004,17 @@ async fn subpage_form_requires_update_and_guest_action_opens_post_form() -> Resu
             }))?,
         )?;
         let page_html = wiki.html(&path(&book, &parent)).await?;
-        assert!(page_html.contains("New sub-page") && page_html.contains(&form));
+        let page_props = crate::inertia_test::parse_props(&page_html).ok_or("missing page props")?;
+        assert_eq!(
+            page_props["screen"]["new_sub_page_url"],
+            json!(format!("/wiki{form}"))
+        );
         let html = wiki.html(&form).await?;
+        let create_page = crate::inertia_test::parse_page(&html).ok_or("missing PageCreate")?;
+        assert_eq!(create_page["component"], "Wiki/PageCreate");
+        assert_eq!(create_page["props"]["guest"], "true");
+        assert_eq!(create_page["props"]["parent_page"], json!(parent.key.id));
         let post = format!("/books/{}/create-guest-page", book.slug);
-        assert!(html.contains(&post) && html.contains("name=\"parent_page\""));
         let response = wiki
             .post(&post, &format!("parent_page={}&name=Guest+Child", parent.key.id))
             .await?;
@@ -1208,7 +1189,13 @@ async fn mysql_recycle_bin_destroy_confirmation_lists_nested_subpages() -> Resul
 
         let index = wiki.html("/settings/recycle-bin").await?;
         assert!(index.contains("Root Deleted Page"), "{index}");
-        assert!(index.contains("2 Pages"), "{index}");
+        let index_props = crate::inertia_test::parse_props(&index).ok_or("missing recycle-bin props")?;
+        assert!(
+            index_props["deletions"].as_array().is_some_and(|list| list
+                .iter()
+                .any(|d| { d["deletable"]["pages"].as_array().map(Vec::len) == Some(2) })),
+            "recycle bin missing 2 nested child pages: {index_props}"
+        );
 
         let restore_all = wiki
             .html(&format!("/settings/recycle-bin/{deletion_id}/restore"))

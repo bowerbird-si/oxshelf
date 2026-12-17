@@ -116,6 +116,7 @@ async fn templates(req: &WebRequest<'_>) -> Result<Response> {
         "pages.parts.template-manager-list",
         json!({"templates":templates,"templates_pagination":pagination}),
     )
+    .await
 }
 
 fn tag_search_url(term: &str) -> String {
@@ -211,6 +212,7 @@ async fn tags(req: &WebRequest<'_>) -> Result<Response> {
             "page_title": "Tags",
         }),
     )
+    .await
 }
 
 async fn users(req: &WebRequest<'_>, kind: &str) -> Result<Response> {
@@ -243,7 +245,7 @@ async fn users(req: &WebRequest<'_>, kind: &str) -> Result<Response> {
     } else {
         "form.user-select-list"
     };
-    req.render(view, json!({"users":users}))
+    req.render(view, json!({"users":users})).await
 }
 
 fn text_input<'a>(req: &'a WebRequest<'_>, name: &str) -> Result<Option<&'a str>> {
@@ -430,7 +432,7 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
             req.render(
                 "comments.comment-branch",
                 json!({"branch":[{"comment":comment_view(&comment, &profiles, &now, &req.ctx.locale)},null],"read_only":false}),
-            )
+            ).await
         }
         (&Method::PUT, []) => {
             let rows = comments
@@ -444,6 +446,7 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
                 "comments.comment",
                 json!({"comment":comment_view(comment, &profiles, &now, &req.ctx.locale),"read_only":false}),
             )
+            .await
         }
         (&Method::PUT, [action @ ("archive" | "unarchive")]) => {
             let id: u32 = number(id)?;
@@ -467,6 +470,7 @@ async fn comment(req: &mut WebRequest<'_>, id: &str, path: &[&str]) -> Result<Re
                 "comments.comment-branch",
                 json!({"branch":branch_view(branch, &profiles, &now, &req.ctx.locale),"read_only":false}),
             )
+            .await
         }
         (&Method::DELETE, []) => {
             comments.change(actor, number(id)?, CommentChange::Delete).await?;
@@ -500,7 +504,7 @@ async fn favourites(req: &WebRequest<'_>) -> Result<Response> {
     req.render(
         "common.detailed-listing-with-more",
         json!({"entities":entities,"title":"My Favourites","page_title":"My Favourites","has_more_link":more}),
-    )
+    ).await
 }
 
 async fn personal_entity(req: &WebRequest<'_>, action: &str) -> Result<Response> {

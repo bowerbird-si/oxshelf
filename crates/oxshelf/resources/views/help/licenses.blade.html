@@ -1,29 +1,66 @@
-@extends('layouts.simple')
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Licenses | {{ php::echo(setting(context('settings'), 'app-name')) }}</title>
+    <style nonce="{{ csp_nonce }}">
+        :root { color-scheme: light dark; }
+        body {
+            margin: 0;
+            font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: #fafafa;
+            color: #111113;
+            line-height: 1.6;
+        }
+        main {
+            max-width: 52rem;
+            margin: 2.5rem auto;
+            padding: 2rem;
+            background: #ffffff;
+            border: 1px solid #e4e4e7;
+            border-radius: 0.75rem;
+        }
+        h1 { font-size: 1.5rem; margin: 0 0 1.5rem; letter-spacing: -0.02em; }
+        h2 { font-size: 1.05rem; margin: 1.75rem 0 0.75rem; padding-top: 1.25rem; border-top: 1px solid #e4e4e7; }
+        pre {
+            margin: 0;
+            padding: 1rem;
+            background: #f4f4f5;
+            border: 1px solid #e4e4e7;
+            border-radius: 0.5rem;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 0.78rem;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+        .muted { color: #71717a; font-size: 0.875rem; margin-top: 1.5rem; }
+        @media (prefers-color-scheme: dark) {
+            body { background: #0a0a0c; color: #f4f4f5; }
+            main { background: #111114; border-color: #27272a; }
+            h2 { border-top-color: #27272a; }
+            pre { background: #18181b; border-color: #27272a; color: #e4e4e7; }
+            .muted { color: #a1a1aa; }
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>Licenses</h1>
 
-@section('body')
-
-    <div class="container small">
-
-        <div class="my-l">&nbsp;</div>
-
-        <main class="card content-wrap auto-height">
-            <h1 class="list-heading">Licenses</h1>
-
-            @foreach(section in sections)
-                <section class="mb-l">
-                    <h2 class="list-heading">{{ php::echo(section.title) }}</h2>
-                    <pre class="text-small whitespace-pre-wrap">{{ php::echo(section.contents) }}</pre>
-                </section>
-            @endforeach
-
-            <p class="text-muted">BookStack&reg; is a UK registered trade mark of Daniel Brown.</p>
-
-            <section class="mt-l">
-                <h2 class="list-heading">Third-party Rust crate licenses</h2>
-                <p>OxShelf incorporates separately licensed Rust crates. See each dependency&rsquo;s license and copyright notices in the corresponding crate source and the pinned dependency versions in Cargo.lock.</p>
+        @foreach(section in sections)
+            <section>
+                <h2>{{ php::echo(section.title) }}</h2>
+                <pre>{{ php::echo(section.contents) }}</pre>
             </section>
-        </main>
+        @endforeach
 
-    </div>
+        <p class="muted">BookStack&reg; is a UK registered trade mark of Daniel Brown.</p>
 
-@stop
+        <section>
+            <h2>Third-party Rust crate licenses</h2>
+            <p>OxShelf incorporates separately licensed Rust crates. See each dependency&rsquo;s license and copyright notices in the corresponding crate source and the pinned dependency versions in Cargo.lock.</p>
+        </section>
+    </main>
+</body>
+</html>

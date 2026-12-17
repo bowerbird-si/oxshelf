@@ -299,12 +299,18 @@ async fn mounted_templates_tags_and_user_pickers_hide_private_data() -> Result {
         let tagged = browser
             .get(VIEWER, "/books/collaboration/page/regular-page", StatusCode::OK)
             .await?;
-        for link in [
-            "/wiki/search?term=%5BR%26D+%2B+caf%C3%A9%2A%5D",
-            "/wiki/search?term=%5BR%26D+%2B+caf%C3%A9%2A%3DA%2FB+%3D+C%5D",
-        ] {
-            assert!(tagged.contains(&format!("href=\"{link}\"")), "missing {link}");
-        }
+        let tagged_props =
+            crate::inertia_test::parse_props(&tagged).ok_or("expected Inertia PageShow props")?;
+        let tag_items = tagged_props["screen"]["tags"]
+            .as_array()
+            .ok_or("missing screen.tags")?;
+        assert!(
+            tag_items.iter().any(|t| {
+                t["name_url"] == "/wiki/search?term=%5BR%26D+%2B+caf%C3%A9%2A%5D"
+                    && t["url"] == "/wiki/search?term=%5BR%26D+%2B+caf%C3%A9%2A%3DA%2FB+%3D+C%5D"
+            }),
+            "missing encoded tag URLs in {tag_items:?}"
+        );
         for kind in ["mention", "select"] {
             let path = format!("/search/users/{kind}?search=Placeholder");
             let html = browser.get(ADMIN, &path, StatusCode::OK).await?;
@@ -418,10 +424,20 @@ async fn mounted_comments_return_the_expected_fragments_and_no_script() -> Resul
             .get(ADMIN, "/books/discussions/page/discussions", StatusCode::OK)
             .await?;
         // The legacy archive action still returns the complete nested
-        // fragment. V2 loads archived roots and replies only on demand.
-        assert!(full.contains("Archived threads"));
+        // fragment. The Inertia page shell loads comments on demand via /ajax/ui.
         assert!(!full.contains("Edited root"));
         assert!(!full.contains("Reply depth 25"));
+        let comments_json: Value = serde_json::from_str(
+            &browser
+                .get(
+                    ADMIN,
+                    &format!("/ajax/ui/pages/{}/comments", page.key.id),
+                    StatusCode::OK,
+                )
+                .await?,
+        )?;
+        assert_eq!(comments_json["active"].as_array().map(Vec::len), Some(0));
+        assert_eq!(comments_json["archived"].as_array().map(Vec::len), Some(1));
         let restored = browser
             .json(
                 ADMIN,
@@ -503,9 +519,13 @@ async fn mounted_sort_rules_personal_actions_and_preference_validation() -> Resu
 
         let target = json!({"type":"book","id":book.key.id});
         browser.json(VIEWER,Method::POST,"/favourites/add",target.clone(),StatusCode::FOUND).await?;
-        assert!(browser.get(VIEWER,"/favourites",StatusCode::OK).await?.contains("Sortable"));
+        let fav_added = crate::inertia_test::parse_props(&browser.get(VIEWER,"/favourites",StatusCode::OK).await?)
+            .ok_or("expected Inertia Favourites/Index props")?;
+        assert!(fav_added["entities"].to_string().contains("Sortable"));
         browser.json(VIEWER,Method::POST,"/favourites/remove",target,StatusCode::FOUND).await?;
-        assert!(!browser.get(VIEWER,"/favourites",StatusCode::OK).await?.contains("Sortable"));
+        let fav_removed = crate::inertia_test::parse_props(&browser.get(VIEWER,"/favourites",StatusCode::OK).await?)
+            .ok_or("expected Inertia Favourites/Index props")?;
+        assert!(!fav_removed["entities"].to_string().contains("Sortable"));
         browser.json(VIEWER,Method::PUT,"/watching/update",json!({"type":"book","id":book.key.id,"level":"updates"}),StatusCode::FORBIDDEN).await?;
         browser.json(ADMIN,Method::PUT,"/watching/update",json!({"type":"book","id":book.key.id,"level":"evil"}),StatusCode::UNPROCESSABLE_ENTITY).await?;
         browser.json(ADMIN,Method::PUT,"/watching/update",json!({"type":"book","id":book.key.id,"level":"comments"}),StatusCode::FOUND).await?;
@@ -694,11 +714,16 @@ async fn tag_and_book_lists_apply_validated_personal_sort_defaults() -> Result {
             ("books", "/books", "name", "usages", "Alpha Book", "Zulu Book"),
         ] {
             let assert_order = |html: &str, a: &str, b: &str| -> Result {
-                let body = html
-                    .split_once(r#"id="main-content""#)
-                    .map_or(html, |(_, rest)| rest);
+                let props =
+                    crate::inertia_test::parse_props(html).ok_or("expected Inertia props for list")?;
+                let list = if kind == "tags" {
+                    props["tags"].to_string()
+                } else {
+                    props["screen"]["books"].to_string()
+                };
                 assert!(
-                    body.find(a).ok_or("first item missing")? < body.find(b).ok_or("second item missing")?
+                    list.find(a).ok_or("first item missing")? < list.find(b).ok_or("second item missing")?,
+                    "{kind}: expected {a} before {b} in {list}"
                 );
                 Ok(())
             };

@@ -76,7 +76,7 @@ async fn admin(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 json!({
                     "category":"sorting","version":crate::version(),"sort_rules":sort_rules,"page_title":"Settings"
                 }),
-            )
+            ).await
         }
         [] if req.method == Method::POST => {
             let mut limits = Vec::new();
@@ -104,6 +104,7 @@ async fn admin(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "settings.sort-rules.create",
                 json!({"configured_ops":[],"available_ops":available,"page_title":"Create Sort Rule"}),
             )
+            .await
         }
         ["rules"] if req.method == Method::POST => save(req, None).await,
         ["rules", id] if *id != "new" => {
@@ -122,7 +123,7 @@ async fn admin(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                         "settings.sort-rules.edit",
                         json!({"rule":data,
                         "configured_ops":data["operations"],"available_ops":available,"page_title":"Edit Sort Rule"}),
-                    )
+                    ).await
                 }
                 Method::PUT => save(req, Some(id)).await,
                 Method::DELETE => {
@@ -231,16 +232,18 @@ async fn book(req: &WebRequest<'_>, slug: &str, action: &str) -> Result<Response
         })
         .collect();
     if action == "sort-item" {
-        return req.render(
-            "books.parts.sort-box",
-            json!({"book":book,"book_children":children}),
-        );
+        return req
+            .render(
+                "books.parts.sort-box",
+                json!({"book":book,"book_children":children}),
+            )
+            .await;
     }
     let sort_rules: Vec<_> = rules.list().await?.iter().map(rule_view).collect();
     req.render(
         "books.sort",
         json!({"book":book,"current":book,"sort_rules":sort_rules,"book_children":children,"page_title":format!("Sort Book {}", row.name)}),
-    )
+    ).await
 }
 
 fn map_from_request(req: &WebRequest<'_>) -> Result<Vec<SortItem>> {

@@ -208,16 +208,18 @@ async fn editors_help_and_own_draft_ajax_contract() -> Result {
             let response = browser.get(&format!("{page_path}/edit?editor={name}")).await?;
             response.status(StatusCode::OK);
             let html = response.text()?;
-            assert!(html.contains("data-auto-open"), "{name}");
-            assert!(html.contains(&format!("data-initial-mode=\"{mode}\"")), "{name}");
+            let edit_page = crate::inertia_test::parse_page(html).ok_or("expected Inertia Wiki/PageEdit")?;
+            assert_eq!(edit_page["component"], "Wiki/PageEdit", "{name}");
+            assert_eq!(edit_page["props"]["screen"]["mode"], mode, "{name}");
             assert!(!html.contains("/wiki/libs/tinymce/"));
-            assert!(html.contains("/wiki/dist/v2.css"));
+            assert!(html.contains("/wiki/dist/app/assets/"));
             let policy = response.1.get(header::CONTENT_SECURITY_POLICY).ok_or("no CSP")?.to_str()?;
             assert!(policy.contains("frame-src 'self' about: https://diagrams.example.test:8443"), "{policy}");
         }
         let gated = browser.send(Some(EDITOR), Method::GET, &format!("{page_path}/edit?editor=markdown-clean"), None).await?;
         gated.status(StatusCode::OK);
-        assert!(gated.text()?.contains("data-initial-mode=\"\""));
+        let gated_props = crate::inertia_test::parse_props(gated.text()?).ok_or("expected Inertia props")?;
+        assert_eq!(gated_props["screen"]["mode"], "");
         for (path, expected) in [("/help/tinymce", "/wiki/licenses"), ("/help/wysiwyg", "Tiptap")] {
             let reply = browser.send(None, Method::GET, path, None).await?;
             reply.status(StatusCode::OK);
@@ -275,15 +277,18 @@ async fn copy_convert_and_diff_use_canonical_mounted_routes() -> Result {
         let browser = Browser::new(&f, None, &[("DRAWIO","false")]).await?;
         let edit = browser.get("/books/handbook/page/start/edit").await?;
         edit.status(StatusCode::OK);
-        assert!(!edit.text()?.contains("drawio-url="));
-        for (path, name) in [
-            ("/books/handbook/copy", "Handbook"),
-            ("/books/handbook/chapter/topics/copy", "Topics"),
-            ("/books/handbook/page/start/copy", "Start"),
+        let edit_props = crate::inertia_test::parse_props(edit.text()?).ok_or("expected Inertia props")?;
+        assert_eq!(edit_props["app"]["drawioEnabled"], false);
+        for (path, key, name) in [
+            ("/books/handbook/copy", "book", "Handbook"),
+            ("/books/handbook/chapter/topics/copy", "chapter", "Topics"),
+            ("/books/handbook/page/start/copy", "page", "Start"),
         ] {
             let reply = browser.get(path).await?;
             reply.status(StatusCode::OK);
-            assert!(reply.text()?.contains(&format!("value=\"{name}\"")));
+            let copy_page = crate::inertia_test::parse_page(reply.text()?).ok_or("expected Inertia Wiki/EntityCopy")?;
+            assert_eq!(copy_page["component"], "Wiki/EntityCopy");
+            assert_eq!(copy_page["props"][key]["name"], name);
         }
         browser.post("/books/handbook/page/start/copy", json!({"name":"Copied page","entity_selection":format!("chapter:{}", chapter.entity.key.id)})).await?.redirects("/books/handbook/page/copied-page")?;
         browser.post("/books/handbook/chapter/topics/copy", json!({"name":"Copied chapter","entity_selection":format!("book:{}", other_book.entity.key.id)})).await?.redirects("/books/destination/chapter/copied-chapter")?;
@@ -294,7 +299,10 @@ async fn copy_convert_and_diff_use_canonical_mounted_routes() -> Result {
         let diff_path = format!("/books/handbook/page/start/revisions/{revision}/changes");
         let diff = browser.get(&diff_path).await?;
         diff.status(StatusCode::OK);
-        assert!(diff.text()?.contains("<del class=\"diff") && diff.text()?.contains("<ins class=\"diff"));
+        let diff_props = crate::inertia_test::parse_props(diff.text()?).ok_or("expected Inertia PageRevisionShow props")?;
+        let diff_html = diff_props["diff"].as_str().ok_or("missing diff prop")?;
+        assert!(diff_html.contains("<del class=\"diff") && diff_html.contains("<ins class=\"diff"));
+        assert!(!diff_html.contains("<script>literal"));
         assert!(!diff.text()?.contains("<script>literal"));
         let invalid = format!("/books/handbook/page/direct/revisions/{revision}/changes");
         browser.get(&invalid).await?.status(StatusCode::NOT_FOUND);
@@ -336,7 +344,8 @@ async fn editor_projects_raw_stored_html_and_keeps_csp_sources_safe() -> Result 
         let stable = format!("{path}/edit?editor=markdown-stable");
         let view = browser.get(&stable).await?;
         view.status(StatusCode::OK);
-        assert!(view.text()?.contains("data-initial-mode=\"markdown\""));
+        let view_props = crate::inertia_test::parse_props(view.text()?).ok_or("expected Inertia props")?;
+        assert_eq!(view_props["screen"]["mode"], "markdown");
         assert!(!view.text()?.contains("legacy source"));
         let policy = view.1.get(header::CONTENT_SECURITY_POLICY).ok_or("missing CSP")?.to_str()?;
         assert_eq!(policy.split("; ").find(|rule| rule.starts_with("frame-src ")),
@@ -422,12 +431,16 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
         for path in [direct, in_chapter] {
             let new_page = browser.get(path).await?;
             new_page.status(StatusCode::OK);
-            assert!(!new_page.text()?.contains("drawio-url="));
-            assert!(!new_page.text()?.contains("data-tab=\"files\""));
-            assert!(new_page.text()?.contains("id=\"ox-create-draft\""));
+            let new_inertia =
+                crate::inertia_test::parse_page(new_page.text()?).ok_or("expected Inertia PageCreate")?;
+            assert_eq!(new_inertia["component"], "Wiki/PageCreate");
+            assert_eq!(new_inertia["props"]["screen"]["action"], format!("/wiki{path}"));
+            assert!(new_inertia["props"]["screen"]["id"].is_null());
             let md_page = browser.get(&format!("{path}?editor=markdown-clean")).await?;
             md_page.status(StatusCode::OK);
-            assert!(md_page.text()?.contains("name=\"editor\" value=\"markdown\""));
+            let md_props = crate::inertia_test::parse_props(md_page.text()?)
+                .ok_or("expected Inertia PageCreate props")?;
+            assert_eq!(md_props["screen"]["editor"], "markdown");
         }
         let pages = f.table("entity_page_data");
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {pages}")))
@@ -462,8 +475,10 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             .await?;
         switched_draft.status(StatusCode::OK);
         let switched_html = switched_draft.text()?;
-        assert!(switched_html.contains("Typed before switch"));
-        assert!(switched_html.contains("data-initial-mode=\"markdown\""));
+        let switched_props =
+            crate::inertia_test::parse_props(switched_html).ok_or("expected Inertia PageEdit props")?;
+        assert_eq!(switched_props["screen"]["name"], "Typed before switch");
+        assert_eq!(switched_props["screen"]["mode"], "markdown");
         let saved = browser.post(in_chapter, json!({
             "name": "Draft with drawing", "editor": "markdown", "markdown": "# Draft body", "save_draft": "1",
         })).await?;
@@ -483,7 +498,10 @@ async fn unsaved_editors_are_read_only_then_persisted_drafts_enable_media_and_ed
             .await?;
         draft.status(StatusCode::OK);
         let html = draft.text()?;
-        assert!(html.contains("data-auto-open") && html.contains("id=\"ox-media-dialog\""));
+        let draft_page = crate::inertia_test::parse_page(html).ok_or("expected Inertia PageEdit")?;
+        assert_eq!(draft_page["component"], "Wiki/PageEdit");
+        assert_eq!(draft_page["props"]["screen"]["id"], id);
+        assert_eq!(draft_page["props"]["app"]["drawioEnabled"], true);
         assert!(!html.contains("/libs/tinymce/"));
         let png = Image::create(32, 24)?.to_png()?.into_bytes();
         let image = browser
@@ -771,7 +789,10 @@ async fn copy_form_rejects_names_longer_than_191_characters_at_the_field() -> Re
         f.repo.create_book(&admin, &container("Handbook")).await?;
         let browser = Browser::new(&f, None, &[]).await?;
         let path = "/books/handbook/copy";
-        assert!(browser.get(path).await?.text()?.contains("maxlength=\"191\""));
+        let form = browser.get(path).await?;
+        form.status(StatusCode::OK);
+        let form_page = crate::inertia_test::parse_page(form.text()?).ok_or("expected Inertia EntityCopy")?;
+        assert_eq!(form_page["component"], "Wiki/EntityCopy");
         browser
             .post(path, json!({"name": "é".repeat(192)}))
             .await?

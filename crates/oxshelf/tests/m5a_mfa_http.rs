@@ -115,25 +115,25 @@ impl Reply {
     }
 
     fn token(&self) -> Result<&str> {
-        let marker = "name=\"_token\" value=\"";
-        let token = self
-            .text
-            .split_once(marker)
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .map(|(token, _)| token)
-            .ok_or("missing CSRF token in HTML")?;
+        let token = crate::inertia_test::extract_csrf(&self.text).ok_or("missing CSRF token in HTML")?;
         assert_eq!(token.len(), 40);
         Ok(token)
     }
 
     fn totp_uri(&self) -> Result<String> {
+        if let Some(url) = crate::inertia_test::parse_props(&self.text)
+            .and_then(|p| p.get("url").and_then(|v| v.as_str()).map(str::to_owned))
+            .filter(|u| u.starts_with("otpauth://totp/"))
+        {
+            return Ok(url);
+        }
         let start = self
             .text
             .find("otpauth://totp/")
             .ok_or("missing otpauth:// URI")?;
         let tail = &self.text[start..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || c == '<')
+            .find(|c: char| c.is_whitespace() || c == '<' || c == '"')
             .unwrap_or(tail.len());
         Ok(tail[..end].replace("&amp;", "&"))
     }
@@ -254,14 +254,23 @@ async fn totp_enrollment_login_dual_rotation_replay_rejection_and_views() -> Res
 
         let auth_page = admin.get("/my-account/auth").await?;
         auth_page.status(200);
-        assert!(auth_page.text.contains("/mfa/setup"));
-        assert!(auth_page.text.contains("0 methods configured"));
+        let auth_inertia =
+            crate::inertia_test::parse_page(&auth_page.text).ok_or("expected Inertia Account/Auth")?;
+        assert_eq!(auth_inertia["component"], "Account/Auth");
+        assert_eq!(
+            auth_inertia["props"]["mfa_methods"]
+                .as_object()
+                .map(serde_json::Map::len),
+            Some(0)
+        );
 
         // Visit /mfa/setup and start TOTP enrollment.
         let setup_page = admin.get("/mfa/setup").await?;
         setup_page.status(200);
-        assert!(setup_page.text.contains("/mfa/totp/generate"));
-        assert!(setup_page.text.contains("/mfa/backup_codes/generate"));
+        let setup_inertia =
+            crate::inertia_test::parse_page(&setup_page.text).ok_or("expected Inertia Auth/MfaSetup")?;
+        assert_eq!(setup_inertia["component"], "Auth/MfaSetup");
+        assert_eq!(setup_inertia["props"]["step"], "overview");
 
         let gen1 = admin.get("/mfa/totp/generate").await?;
         gen1.status(200);
@@ -274,10 +283,12 @@ async fn totp_enrollment_login_dual_rotation_replay_rejection_and_views() -> Res
         );
         let expected_uri = Google2Fa::new().get_qr_code_url("OxShelf", ADMIN_EMAIL, &secret)?;
         assert_eq!(uri1, expected_uri);
-        assert!(gen1.text.contains("<svg "));
-        assert!(gen1.text.contains("width=\"192\" height=\"192\""));
-        assert!(gen1.text.contains("fill=\"#ffffff\""));
-        assert!(gen1.text.contains("fill=\"#206ea7\""));
+        let gen1_props = crate::inertia_test::parse_props(&gen1.text).ok_or("expected Inertia props")?;
+        let svg = gen1_props["svg"].as_str().ok_or("missing totp svg prop")?;
+        assert!(svg.contains("<svg "));
+        assert!(svg.contains("width=\"192\" height=\"192\""));
+        assert!(svg.contains("fill=\"#ffffff\""));
+        assert!(svg.contains("fill=\"#206ea7\""));
         assert_eq!(
             gen1.headers.get(header::CACHE_CONTROL).map(|v| v.as_bytes()),
             Some(&b"private, no-store"[..]),
@@ -316,20 +327,41 @@ async fn totp_enrollment_login_dual_rotation_replay_rejection_and_views() -> Res
         // Session stays signed in and /mfa/setup, /my-account/auth, /settings/users/1 show 1 method.
         let setup_after = admin.get("/mfa/setup").await?;
         setup_after.status(200);
-        assert!(setup_after.text.contains("/mfa/totp/remove"));
+        let setup_after_props =
+            crate::inertia_test::parse_props(&setup_after.text).ok_or("expected Inertia MfaSetup props")?;
+        assert!(setup_after_props["user_methods"].get("totp").is_some());
 
         let auth_after = admin.get("/my-account/auth").await?;
         auth_after.status(200);
-        assert!(auth_after.text.contains("1 method configured"));
+        let auth_after_props = crate::inertia_test::parse_props(&auth_after.text)
+            .ok_or("expected Inertia Account/Auth props")?;
+        assert_eq!(
+            auth_after_props["mfa_methods"]
+                .as_object()
+                .map(serde_json::Map::len),
+            Some(1)
+        );
 
         let edit_user = admin.get("/settings/users/1").await?;
         edit_user.status(200);
-        assert!(edit_user.text.contains("1 method configured"));
-        assert!(edit_user.text.contains("/settings/users/1/mfa"));
+        let edit_user_props =
+            crate::inertia_test::parse_props(&edit_user.text).ok_or("expected Inertia UserForm props")?;
+        assert_eq!(
+            edit_user_props["mfa_methods"]
+                .as_object()
+                .map(serde_json::Map::len),
+            Some(1)
+        );
 
         let users_index = admin.get("/settings/users").await?;
         users_index.status(200);
-        assert!(users_index.text.contains("MFA Configured"));
+        let users_index_props =
+            crate::inertia_test::parse_props(&users_index.text).ok_or("expected Inertia UsersIndex props")?;
+        assert!(
+            users_index_props["users"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|u| u["id"] == 1 && u["mfa_values_count"] == 1))
+        );
 
         // Verify encrypted row uses OxShelf v1 format and stores last_step = Some(step0).
         let table = f.table("mfa_values");
@@ -380,7 +412,10 @@ async fn totp_enrollment_login_dual_rotation_replay_rejection_and_views() -> Res
         // GET /mfa/verify shows TOTP form with a rotated CSRF token.
         let verify_page = browser.get("/mfa/verify").await?;
         verify_page.status(200);
-        assert!(verify_page.text.contains("action=\"/mfa/totp/verify\""));
+        let verify_inertia =
+            crate::inertia_test::parse_page(&verify_page.text).ok_or("expected Inertia Auth/MfaVerify")?;
+        assert_eq!(verify_inertia["component"], "Auth/MfaVerify");
+        assert_eq!(verify_inertia["props"]["method"], "totp");
         let pending_csrf = verify_page.token()?.to_owned();
         assert_ne!(pending_csrf, pre_csrf);
 
@@ -513,13 +548,14 @@ async fn backup_codes_generate_confirm_500_verify_low_warning_and_method_switchi
             Some(&b"private, no-store"[..]),
             "secret-bearing backup-code page must not be cached"
         );
-        let dl_prefix = "href=\"data:application/octet-stream;base64,";
-        let dl_b64 = generated
-            .text
-            .split_once(dl_prefix)
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .map(|(b64, _)| b64)
+        let gen_props =
+            crate::inertia_test::parse_props(&generated.text).ok_or("expected Inertia backup_codes props")?;
+        let dl_url = gen_props["download_url"]
+            .as_str()
             .ok_or("missing backup codes download link")?;
+        let dl_b64 = dl_url
+            .strip_prefix("data:application/octet-stream;base64,")
+            .ok_or("unexpected backup codes download link prefix")?;
         let decoded = String::from_utf8(STANDARD.decode(dl_b64)?)?;
         let codes: Vec<&str> = decoded.split("\n\n").collect();
         assert_eq!(codes.len(), 16);
@@ -554,7 +590,9 @@ async fn backup_codes_generate_confirm_500_verify_low_warning_and_method_switchi
         assert_eq!(r1.location()?, "/mfa/verify");
         let verify_page = browser.get("/mfa/verify").await?;
         verify_page.status(200);
-        assert!(verify_page.text.contains("action=\"/mfa/backup_codes/verify\""));
+        let verify_props =
+            crate::inertia_test::parse_props(&verify_page.text).ok_or("expected Inertia MfaVerify props")?;
+        assert_eq!(verify_props["method"], "backup_codes");
         let v_csrf = verify_page.token()?.to_owned();
 
         // Submitting to /mfa/totp/verify when user has NO TOTP row returns clean validation failure (NOT 500!).
@@ -599,13 +637,25 @@ async fn backup_codes_generate_confirm_500_verify_low_warning_and_method_switchi
             .await?;
         let default_verify = replay.get("/mfa/verify").await?;
         default_verify.status(200);
-        assert!(default_verify.text.contains("action=\"/mfa/totp/verify\""));
-        assert!(default_verify.text.contains("/mfa/verify?method=backup_codes"));
+        let dv_props = crate::inertia_test::parse_props(&default_verify.text)
+            .ok_or("expected Inertia MfaVerify props")?;
+        assert_eq!(dv_props["method"], "totp");
+        assert!(
+            dv_props["other_methods"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "backup_codes"))
+        );
 
         let switched = replay.get("/mfa/verify?method=backup_codes").await?;
         switched.status(200);
-        assert!(switched.text.contains("action=\"/mfa/backup_codes/verify\""));
-        assert!(switched.text.contains("/mfa/verify?method=totp"));
+        let sw_props =
+            crate::inertia_test::parse_props(&switched.text).ok_or("expected Inertia MfaVerify props")?;
+        assert_eq!(sw_props["method"], "backup_codes");
+        assert!(
+            sw_props["other_methods"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "totp"))
+        );
 
         // Low-code warning flash when < 5 codes remain: seed 5 codes, spend 1 -> 4 remain.
         let five_codes: Vec<String> = codes[1..6].iter().map(|s| (*s).to_owned()).collect();

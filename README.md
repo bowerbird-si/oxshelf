@@ -11,7 +11,7 @@ Rust port of [`github.com/BookStackApp/BookStack`](https://github.com/BookStackA
 <!-- kit:install -->
 - Install from crates.io with `cargo install --locked oxshelf`.
 - Download an archive for your platform from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases).
-- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.2.3`.
+- Run the image with `docker run ghcr.io/bowerbird-si/oxshelf:0.3.0`.
 <!-- /kit:install -->
 
 For container deployments with persistent `/data` volumes and required database/URL environment variables, follow the [container recipe in CLI and Operations](docs/cli-and-operations.md#container-deployment-with-data-volume).
@@ -39,13 +39,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 CI builds and runs the [example](crates/oxshelf/examples/quickstart.rs).
 From a checkout with PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+ configured, run `cargo run --locked -p oxshelf -- serve`
 to initialize or recognize the BookStack v26.09.3 baseline and serve the wiki under `APP_URL`. OxShelf
-embeds its templates, icons, 53 locales, and strict-CSP v2 frontend bundles in a single executable and includes standard
+embeds its templates, icons, 53 locales, and strict-CSP Inertia.js + Vue 3 frontend bundles in a single executable and includes standard
 authentication, TOTP and backup-code MFA, OIDC, all 10 Socialite drivers, encrypted LDAP, SAML 2.0,
-inline Tiptap block and CodeMirror 6 Markdown editors (with legacy Lexical/TinyMCE compatibility, strict-CSP Mermaid, and drawings),
-nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, a local knowledge graph, workflow status,
+a TipTap v3 block editor and CodeMirror 6 Markdown source editor (with legacy Lexical/TinyMCE compatibility, strict-CSP Mermaid, and drawings),
+threaded comments, nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, a local knowledge graph, workflow status,
 full-text and optional zero-delta permission-strict RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) plus near-duplicate detection,
 media storage modes, the BookStack REST API with OpenAPI 3.1 (`/api/openapi.json`), self-hosted strict-CSP Scalar (`/api/reference`), and legacy `/api/docs`,
-HMAC-SHA256 signed webhooks with secret rotation and a reactive OxWire delivery inspector, audit logging, queued notifications and watch digests,
+HMAC-SHA256 signed webhooks with secret rotation and a live delivery inspector, audit logging, queued notifications and watch digests,
 HTML/PDF/Markdown/plaintext/ZIP exports, portable ZIP import, visual revision diffs, the Visual Theme System and ViewBlocks,
 a built-in OAuth 2.1 MCP server, `oxshelf migrate-db`, all 16 `bookstack:*` maintenance commands plus `oxshelf:migrate-from-bookstack`,
 `search:reindex-embeddings`, `notifications:send-digests`, and optional OpenTelemetry OTLP/HTTP trace export.
@@ -88,7 +88,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `oxshelf` | `laravel-rust` 0.3 | 0.3.0 | 0.3.0 | 1.99 |
+| `oxshelf` | `laravel-rust` 0.4 | 0.4.0 | 0.4.0 | 1.99 |
 | `oxshelf-cache` | none | — | — | 1.99 |
 | `oxshelf-core` | none | — | — | 1.99 |
 | `oxshelf-lang` | none | — | — | 1.99 |
@@ -97,7 +97,7 @@ See [Migrating from PHP](docs/migrating-from-php.md) for the full comparison tab
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-662 tests · 35 PHP fixtures · 14 fuzz targets (counted by `kit readme`)
+659 tests · 35 PHP fixtures · 14 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

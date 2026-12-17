@@ -803,15 +803,23 @@ async fn docs_and_token_ui_follow_the_mount_and_show_the_secret_once() -> Result
         let response = h.web(ADMIN_SESSION, Method::GET, "/api", None).await?;
         assert_eq!(response.headers()[header::LOCATION], "/wiki/api/docs");
         let page = html(h.web(ADMIN_SESSION, Method::GET, "/api/docs", None).await?).await?;
+        let docs_page = crate::inertia_test::parse_page(&page).ok_or("expected Inertia ApiDocs/Index")?;
+        assert_eq!(docs_page["component"], "ApiDocs/Index");
+        assert!(
+            docs_page["props"]["getting_started_sections"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty()),
+            "docs missing getting_started_sections"
+        );
+        let docs_props_str = docs_page["props"].to_string();
         for text in [
-            "Jump To Section",
-            "Getting Started",
+            "Authentication",
             "Show a JSON view of the API docs data.",
             "/wiki/api/docs.json",
             "content-permissions-update",
             "imports-list",
         ] {
-            assert!(page.contains(text), "docs missing {text}");
+            assert!(docs_props_str.contains(text), "docs missing {text}");
         }
         for path in ["/api", "/api/docs", "/api/docs/download"] {
             let response = h.web(ADMIN_SESSION, Method::POST, path, None).await?;

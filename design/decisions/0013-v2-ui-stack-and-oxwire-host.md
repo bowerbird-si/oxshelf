@@ -1,7 +1,7 @@
 # 0013 — OxShelf v2 UI stack, strict CSP, and multi-component Oxwire host
 
 Date: 2026-12-10
-Status: Accepted
+Status: Superseded by [0016-inertia-vue-ui.md](0016-inertia-vue-ui.md) for interactive web UI
 Linear: GIN-5033
 
 ## Context

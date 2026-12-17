@@ -77,9 +77,10 @@ REQUIRED_PUBLIC_ASSETS = [
     "loading_error.png",
     "logo.png",
     "user_avatar.png",
-    "dist/v2.css",
-    "dist/shell.js",
-    "dist/editor.js",
+    "dist/app/manifest.json",
+    "dist/mermaid.js",
+    "dist/scalar.js",
+    "dist/scalar.css",
     "dist/export-styles.css",
 ]
 
@@ -155,6 +156,24 @@ def run_static_audit(repo_root: Path, report: AuditReport) -> None:
     else:
         report.ok("views", "all literal Rust rendered and HTTP error views exist")
 
+    # 1b. Verify every Inertia component mapped in web/inertia.rs exists in frontend/src/pages/
+    inertia_rs = web_root / "inertia.rs"
+    frontend_pages_root = repo_root / "frontend" / "src" / "pages"
+    if inertia_rs.is_file() and frontend_pages_root.is_dir():
+        inertia_text = inertia_rs.read_text(encoding="utf-8")
+        missing_components: list[str] = []
+        component_names = set(
+            re.findall(r'"([A-Z][A-Za-z0-9]+/[A-Z][A-Za-z0-9]+)"', inertia_text)
+        )
+        for comp in sorted(component_names):
+            if not (frontend_pages_root / f"{comp}.vue").is_file():
+                missing_components.append(comp)
+        if missing_components:
+            for item in missing_components:
+                report.fail("views", f"web/inertia.rs maps missing Vue page component: {item}.vue")
+        else:
+            report.ok("views", f"all {len(component_names)} Inertia Vue page components exist")
+
     # 2. Verify all @extends / @include / @component targets exist
     missing_includes: list[str] = []
     for view_name, path in views.items():
@@ -211,10 +230,12 @@ def run_static_audit(repo_root: Path, report: AuditReport) -> None:
         else:
             report.ok("lang", f"all template translation keys exist across {len(lang_keys)} EN keys")
 
-    # 4. Reject raw unstyled <!doctype html> stubs in web handlers
+    # 4. Reject raw unstyled <!doctype html> stubs in web handlers (web/inertia.rs is the root Inertia shell)
     raw_stubs: list[str] = []
     for rs in sorted(web_root.rglob("*.rs")):
         rel = rs.relative_to(src_root).as_posix()
+        if rel == "web/inertia.rs":
+            continue
         for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), 1):
             if "<!doctype html>" in line.lower():
                 raw_stubs.append(f"{rel}:{lineno}")
@@ -393,6 +414,16 @@ def run_static_audit(repo_root: Path, report: AuditReport) -> None:
             missing_assets.append(f"missing file crates/oxshelf/public/{rel_asset}")
         elif not rel_asset.startswith("dist/") and f'"/{rel_asset}"' not in mod_rs:
             missing_assets.append(f"/{rel_asset} not allowlisted in web/mod.rs")
+    manifest_path = public_root / "dist" / "app" / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entry = manifest.get("src/app.ts", {})
+        entry_js = entry.get("file")
+        entry_css_list = entry.get("css", [])
+        if not entry_js or not (public_root / "dist" / "app" / entry_js).is_file():
+            missing_assets.append(f"missing Vite entry JS referenced by manifest: {entry_js}")
+        if not entry_css_list or not (public_root / "dist" / "app" / entry_css_list[0]).is_file():
+            missing_assets.append(f"missing Vite entry CSS referenced by manifest: {entry_css_list}")
     if missing_assets:
         for item in missing_assets:
             report.fail("assets", item)
@@ -477,7 +508,10 @@ def parse_page_snapshot(base: str, status: int, headers: dict[str, str], html: s
             method = mm.group(1).upper() if mm else "GET"
         forms.append(f"{method} {act}")
     css_empty = re.findall(r"(--[a-z0-9-]+):\s*;", html)
-    has_styles = any(f"/dist/{name}.css" in html for name in ("v2", "styles", "export-styles"))
+    has_styles = (
+        any(f"/dist/{name}.css" in html for name in ("v2", "styles", "export-styles"))
+        or "/dist/app/assets/" in html
+    )
     meta_m = re.search(r'<div class="entity-meta">(.*?)</div>\s*</div>', html, re.S)
     meta = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", meta_m.group(1))).strip() if meta_m else ""
     blank_timestamps = bool(

@@ -387,6 +387,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     "page_title": translate(req, "auth.mfa_setup", &[]),
                 }),
             )
+            .await
         }
         ["mfa", "totp", "generate"] if get => {
             let Some((user, _, _)) = resolve_mfa_setup_actor(req).await? else {
@@ -424,6 +425,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     "page_title": translate(req, "auth.mfa_gen_totp_title", &[]),
                 }),
             )
+            .await
         }
         ["mfa", "totp", "confirm"] if post => {
             let Some((user, is_logged_in, epoch)) = resolve_mfa_setup_actor(req).await? else {
@@ -476,6 +478,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     "page_title": translate(req, "auth.mfa_gen_backup_codes_title", &[]),
                 }),
             )
+            .await
         }
         ["mfa", "backup_codes", "confirm"] if post => {
             let Some((user, is_logged_in, epoch)) = resolve_mfa_setup_actor(req).await? else {
@@ -535,6 +538,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                     "page_title": translate(req, "auth.mfa_verify_access", &[]),
                 }),
             )
+            .await
         }
         ["mfa", "totp", "verify"] if post => {
             if signed_in_member(req).is_some() {

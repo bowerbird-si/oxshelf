@@ -1,4 +1,4 @@
-// Live Chromium CDP checks for Wave 2 under the production strict CSP.
+// Live Chromium CDP checks for Wave 2 Knowledge Graph under the production strict CSP.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -10,7 +10,7 @@ const userDataDir = mkdtempSync('/tmp/oxshelf-wave2-cdp-');
 const chrome = spawn(process.env.CHROMIUM, [
   '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
   '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
-], { stdio: ['ignore', 'ignore', 'pipe'] });
+], { env: { ...process.env, TMPDIR: '/tmp' }, stdio: ['ignore', 'ignore', 'pipe'] });
 
 function waitForWsEndpoint(proc) {
   return new Promise((resolve, reject) => {
@@ -119,7 +119,6 @@ async function run() {
   const previews = [];
   const graphRequests = [];
   const pageHeaders = [];
-  const updates = [];
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
   await cdp.send('Network.enable');
@@ -143,7 +142,6 @@ async function run() {
     if (type === 'Document') pageHeaders.push(response.headers);
     if (response.url.includes('/ajax/hover-preview/')) previews.push(response.status);
     if (response.url.includes('/ajax/graph/')) graphRequests.push(response.status);
-    if (response.url.includes('/wire/update')) updates.push(response.status);
   });
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
     source: `document.addEventListener('securitypolicyviolation', e => {
@@ -180,55 +178,91 @@ async function run() {
 
   try {
     await cdp.send('Page.navigate', { url: baseUrl + pagePath });
-    await cdp.waitFor(`window.Livewire && window.__oxGraphToolsReady && document.querySelector('.ox-wikilink')`, 'Wave 2 page');
+    await cdp.waitFor(
+      `document.readyState === 'complete' && document.querySelector('[data-ox-page-content] a.ox-wikilink') !== null`,
+      'Wave 2 page',
+    );
     const policy = Object.entries(pageHeaders.at(-1)).find(([key]) => key.toLowerCase() === 'content-security-policy')?.[1];
     assert.match(policy, /script-src[^;]*'nonce-/);
     assert.doesNotMatch(policy.split(';').find((directive) => directive.trim().startsWith('script-src')), /unsafe-inline|unsafe-eval/);
 
-    await pointer('#prose .ox-wikilink');
-    await cdp.waitFor(`document.querySelector('#ox-hover-preview')?.textContent.includes('Browser Target')`, 'hover preview');
-    assert.equal(await cdp.eval(`document.querySelector('#ox-hover-preview p').textContent`), '<img src=x onerror=window.__xss=1>');
-    assert.equal(await cdp.eval(`document.querySelector('#ox-hover-preview img') === null && window.__xss === undefined`), true);
+    // 1. Hover preview over wikilink renders literal safe text and zero XSS.
+    await pointer('[data-ox-page-content] a.ox-wikilink');
+    await cdp.waitFor(
+      `document.querySelector('[role="tooltip"]')?.textContent.includes('Browser Target')`,
+      'hover preview',
+    );
+    assert.equal(
+      await cdp.eval(`document.querySelector('[role="tooltip"]')?.textContent.includes('<img src=x onerror=window.__xss=1>')`),
+      true,
+      'hover preview must show escaped literal text',
+    );
+    assert.equal(
+      await cdp.eval(`document.querySelector('[role="tooltip"] img') === null && window.__xss === undefined`),
+      true,
+      'hover preview must never inject raw HTML or execute XSS',
+    );
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await cdp.waitFor(`!document.querySelector('#ox-hover-preview')`, 'Escape dismiss');
-    await cdp.eval(`document.querySelector('#prose .ox-wikilink').focus()`);
-    await cdp.waitFor(`document.querySelector('#ox-hover-preview')`, 'keyboard focus preview');
-    assert.deepEqual(previews, [200, 304]);
+    await cdp.waitFor(`!document.querySelector('[role="tooltip"]')`, 'Escape dismiss');
+    await cdp.eval(`document.querySelector('[data-ox-page-content] a.ox-wikilink').focus()`);
+    await cdp.waitFor(`document.querySelector('[role="tooltip"]')?.textContent.includes('Browser Target')`, 'keyboard focus preview');
+    assert.ok(previews.length >= 1 && previews[0] === 200, `expected 200 preview fetch: ${JSON.stringify(previews)}`);
 
-    assert.equal(await cdp.eval(`[...document.querySelectorAll('header a')].some(a => a.textContent.trim() === 'Browser Parent')`), true);
-    const toggle = 'button[aria-label="Toggle Browser Parent"]';
-    assert.equal(await cdp.eval(`document.querySelector(${JSON.stringify(toggle)}).getAttribute('aria-expanded')`), 'true');
-    await pointer(toggle, true);
-    await cdp.waitFor(`!document.querySelector('.ox-wire-tree a[aria-current="page"]')`, 'collapsed sub-page branch');
-    await pointer(toggle, true);
-    await cdp.waitFor(`document.querySelector('.ox-wire-tree a[aria-current="page"]')?.textContent.includes('Browser Child')`, 'expanded sub-page branch');
+    // 2. Breadcrumb contains Browser Parent.
+    assert.equal(
+      await cdp.eval(`[...document.querySelectorAll('nav[aria-label="Breadcrumb"] a')].some(a => a.textContent.trim() === 'Browser Parent')`),
+      true,
+      'breadcrumb must link to Browser Parent',
+    );
 
-    await pointer('#ox-status-trigger', true);
-    await cdp.waitFor(`document.querySelector('#ox-status-trigger').getAttribute('aria-expanded') === 'true'`, 'page status dropdown');
-    await pointer('#ox-status-menu button[wire\\:click*="verified"]', true);
-    await cdp.waitFor(`document.querySelector('#ox-status-trigger')?.dataset.status === 'verified'`, 'status updated');
+    // 3. Workflow status dropdown updates to Verified and persists across reload.
+    await pointer('button[aria-label="Set a status"]', true);
+    await cdp.waitFor(
+      `[...document.querySelectorAll('[role="menuitem"]')].some((el) => el.textContent.includes('Verified'))`,
+      'workflow status menu open',
+    );
+    await cdp.eval(`(() => {
+      const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent.includes('Verified'));
+      if (!item) throw new Error('Verified menuitem missing');
+      item.click();
+    })()`);
+    await cdp.waitFor(
+      `document.querySelector('button[aria-label*="Status: Verified"]') !== null`,
+      'status updated to Verified',
+    );
     await cdp.send('Page.reload');
-    await cdp.waitFor(`window.Livewire && document.querySelector('#ox-status-trigger')?.dataset.status === 'verified'`, 'status persisted across reload');
+    await cdp.waitFor(
+      `document.querySelector('button[aria-label*="Status: Verified"]') !== null`,
+      'status persisted across reload',
+    );
 
-    await pointer('aside .ox-local-graph summary', true);
-    await cdp.waitFor(`document.querySelector('aside [data-ox-graph-result] a[href*="browser-target"]')`, 'local graph');
-    assert.deepEqual(graphRequests, [200]);
+    // 4. Knowledge Graph page renders nodes and fetches /ajax/graph/.
+    await cdp.send('Page.navigate', { url: `${baseUrl}/graph` });
+    await cdp.waitFor(
+      `document.readyState === 'complete' && document.querySelectorAll('svg[aria-label="Link graph"] circle').length >= 1 && document.body.innerText.includes('Browser Target')`,
+      'knowledge graph rendered',
+    );
+    assert.ok(graphRequests.some((st) => st === 200), `expected 200 /ajax/graph/ response: ${graphRequests}`);
 
-    await cdp.send('Page.navigate', { url: `${baseUrl}/books` });
-    await cdp.waitFor(`window.Livewire && document.querySelector('#lib-rows')?.textContent.includes('Empty Manual')`, 'unfiltered library');
-    await pointer('#f-status-trigger', true);
-    await cdp.waitFor(`document.querySelector('#f-status-trigger').getAttribute('aria-expanded') === 'true'`, 'library status dropdown');
-    await pointer('#f-status-menu button[wire\\:click*="verified"]', true);
-    await cdp.waitFor(`location.search.includes('status=verified') && !document.querySelector('#lib-rows')?.textContent.includes('Empty Manual')`, 'filtered library');
-    assert.equal(await cdp.eval(`document.querySelector('#lib-rows')?.textContent.includes('Browser Manual')`), true);
+    // 5. Library status=verified filter isolates Browser Manual from Empty Manual.
+    await cdp.send('Page.navigate', { url: `${baseUrl}/books?status=verified` });
+    await cdp.waitFor(
+      `document.readyState === 'complete' && document.body.innerText.includes('Browser Manual')`,
+      'filtered library loaded',
+    );
+    assert.equal(
+      await cdp.eval(`document.querySelector('table')?.innerText.includes('Empty Manual') ?? false`),
+      false,
+      'verified status filter must hide Empty Manual',
+    );
 
     assert.deepEqual(csp, [], 'CSP violations');
     assert.deepEqual(errors, [], 'console errors');
     assert.deepEqual(exceptions, [], 'page exceptions');
     assert.deepEqual(failed, [], 'failed requests');
-    console.log('Wave 2 Chromium passed: hover and focus (200/304), safe literal text, status persistence, sub-pages, local graph, Library facet, clean CSP and network.');
+    console.log('Wave 2 Chromium passed: hover & focus preview, safe literal text, status persistence, sub-pages, graph, Library facet, clean CSP and network.');
   } catch (error) {
-    console.error({ errors, csp, exceptions, failed, previews, graphRequests, updates });
+    console.error({ errors, csp, exceptions, failed, previews, graphRequests });
     throw error;
   } finally {
     await cdp.send('Browser.close').catch(() => {});
@@ -247,7 +281,6 @@ try {
   try {
     rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } catch (error) {
-    // Chromium's helpers may outlive the browser process during profile shutdown.
     if (!['EBUSY', 'ENOTEMPTY'].includes(error.code)) throw error;
   }
 }

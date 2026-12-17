@@ -4,7 +4,7 @@ Author wiki pages with OxShelf's inline Tiptap block editor, CodeMirror 6 Markdo
 
 ## Inline authoring experience
 
-OxShelf ships a strict-CSP v2 reading and authoring shell powered by `oxblade-basecoat` and `oxwire`. Reading a page loads **zero editor JavaScript**; the self-hosted ES module (`dist/editor.js`) lazy-loads only when you enter edit mode.
+OxShelf ships a strict-CSP Inertia.js v3 + Vue 3 reading and authoring shell powered by Reka UI, Tailwind CSS v4, and TipTap v3. Reading a page loads **zero editor JavaScript**; the self-hosted `PageEdit` and `MarkdownSourceEditor` ES modules (`public/dist/app/assets/`) lazy-load only when you enter edit mode.
 
 ### Keyboard shortcuts
 
@@ -81,14 +81,14 @@ Non-UI writers (REST API `PUT /api/pages/{id}`, MCP `update_page`, ZIP import, a
 
 - **Mermaid diagrams:** Rendered client-side with the pinned self-hosted Mermaid bundle (`securityLevel: 'strict'`, `htmlLabels: false`) and collision-free render IDs so diagram cleanup can never touch page headings or shell chrome.
 - **Drawings:** Supports legacy BookStack draw.io drawings (controlled by `DRAWIO` and `DISABLE_EXTERNAL_SERVICES`). In the block editor, the `drawing` node displays a drawing's preview image URL and preserves embedded Excalidraw scene JSON losslessly across edits, autosave, and publish (without an embedded interactive Excalidraw canvas editor).
-- **Media and attachments:** Uploaded through reactive `oxwire` components (`WithFileUploads`) honoring `FILE_UPLOAD_SIZE_LIMIT`, `OXSHELF_UPLOAD_SPOOL_LIMIT_MIB`, and all four storage modes (`local`, `local_secure`, `local_secure_restricted`, `s3`). Every upload ticket, ingress byte stream, and preview checks page edit and media permissions live under the domain lock.
+- **Media and attachments:** Uploaded through CSRF-protected `/ajax/ui/pages/{id}/attachments` and `/ajax/images/*` endpoints honoring `FILE_UPLOAD_SIZE_LIMIT`, `OXSHELF_UPLOAD_SPOOL_LIMIT_MIB`, and all four storage modes (`local`, `local_secure`, `local_secure_restricted`, `s3`). Every upload, deletion, and preview checks page edit and media permissions live under the domain lock.
 
 ## Workflow status and frontmatter
 
 Each page can carry an optional editorial **workflow status** (`verified`, `in_review`, `outdated`, or `draft`) and structured JSON **frontmatter** in `oxshelf_page_extensions`:
 
 - Editorial `workflow_status` is completely separate from BookStack's owner-private `entity_page_data.draft` flag (an unpublished page draft remains private to its author regardless of workflow status).
-- Editors update status inline from the page metadata strip via OxWire, and readers can filter books and libraries by workflow status.
+- Editors update status inline from the page metadata strip via `/ajax/ui/pages/{id}/status`, and readers can filter books and libraries by workflow status.
 
 ## Next
 

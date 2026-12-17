@@ -54,19 +54,26 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
     } else {
         "/my-account/auth#api_tokens".to_owned()
     };
+    let back_url = req.app.location(&back);
     let url = token_id.map_or_else(
         || format!("/api-tokens/{user_id}/create"),
         |id| format!("/api-tokens/{user_id}/{id}"),
     );
     match (api_token, deleting, &req.method) {
-        (None, false, _) if read => req.render(
-            "users.api-tokens.create",
-            json!({"user":user,"back":back,"page_title":"Create API Token"}),
-        ),
-        (Some(token), true, _) if read => req.render(
-            "users.api-tokens.delete",
-            json!({"user":user,"token":token_view(&token),"page_title":"Delete API Token"}),
-        ),
+        (None, false, _) if read => {
+            req.render(
+                "users.api-tokens.create",
+                json!({"user":user,"back":back_url,"page_title":"Create API Token"}),
+            )
+            .await
+        }
+        (Some(token), true, _) if read => {
+            req.render(
+                "users.api-tokens.delete",
+                json!({"user":user,"token":token_view(&token),"page_title":"Delete API Token"}),
+            )
+            .await
+        }
         (Some(token), false, _) if read => {
             let token_url = token_view(&token);
             let secret = if req.method == Method::GET {
@@ -76,8 +83,8 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
             };
             req.render(
                 "users.api-tokens.edit",
-                json!({"user":user,"token":token_url,"model":token_url,"secret":secret,"back":back,"page_title":"Edit API Token"}),
-            )
+                json!({"user":user,"token":token_url,"model":token_url,"secret":secret,"back":back_url,"page_title":"Edit API Token"}),
+            ).await
         }
         (None, false, &Method::POST) => {
             match repo

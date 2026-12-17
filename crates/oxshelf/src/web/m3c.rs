@@ -233,7 +233,14 @@ pub(super) fn disallowed_method(path: &[&str], method: &Method) -> Option<&'stat
 
 pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
     match path {
-        ["settings", "audit"] => super::wire::audit::mount(req).await,
+        ["settings", "audit"] => {
+            let actor = req.member()?;
+            if !actor.has(Permission::SettingsManage) {
+                return Err(forbidden());
+            }
+            let data = audit_data(&req.app.repo, actor, &req.query, &req.ctx.locale).await?;
+            req.render("settings.audit", data).await
+        }
         ["settings", "webhooks", rest @ ..] => webhooks(req, rest).await,
         ["my-account", "notifications"] => account(req).await,
         _ => Err(missing()),
@@ -458,11 +465,15 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
                 "page_title":"Webhooks",
                 "list_options":list_options,
             }))
+            .await
         }
-        ["create"] if get => req.render(
-            "settings.webhooks.create",
-            json!({"activity_types":types,"model":{"timeout":3,"active":true},"page_title":"Create New Webhook"}),
-        ),
+        ["create"] if get => {
+            req.render(
+                "settings.webhooks.create",
+                json!({"activity_types":types,"model":{"timeout":3,"active":true},"page_title":"Create New Webhook"}),
+            )
+            .await
+        }
         ["create"] if req.method == Method::POST => save_webhook(req, None).await,
         [id, "secret"] if req.method == Method::POST => {
             let id: u32 = id.parse().map_err(|_| missing())?;
@@ -486,10 +497,12 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             let webhook = repo.get(actor, id).await?;
             let webhook_json = webhook_view(&webhook, repo.events(actor, id).await?);
             if rest.len() == 2 {
-                return req.render(
-                    "settings.webhooks.delete",
-                    json!({"webhook": webhook_json, "activity_types": types, "page_title": "Delete Webhook"}),
-                );
+                return req
+                    .render(
+                        "settings.webhooks.delete",
+                        json!({"webhook": webhook_json, "activity_types": types, "page_title": "Delete Webhook"}),
+                    )
+                    .await;
             }
             let signing = repo.signing_state(actor, id).await?;
             let app_key = req.app.config.app_key();
@@ -506,14 +519,36 @@ async fn webhooks(req: &mut WebRequest<'_>, rest: &[&str]) -> Result<Response> {
             } else {
                 None
             };
-            let data = json!({
-                "webhook": webhook_json,
-                "signing": signing_view(&signing, app_key.is_some()),
-                "generated_secret": generated_secret,
-                "activity_types": types,
-                "page_title": "Edit Webhook",
-            });
-            super::wire::webhook_deliveries::mount(req, id, data).await
+            let deliveries: Vec<Value> = repo
+                .list_deliveries(actor, id, None, 50)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "delivery_id": row.delivery_id,
+                        "event": row.event,
+                        "attempt": row.attempt,
+                        "status": row.status,
+                        "http_status": row.http_status,
+                        "duration_ms": row.duration_ms,
+                        "error_summary": row.error_summary,
+                        "next_retry_at": row.next_retry_at.map(|t| t.to_string()),
+                        "response_excerpt": row.response_excerpt,
+                    })
+                })
+                .collect();
+            req.render(
+                "settings.webhooks.edit",
+                json!({
+                    "webhook": webhook_json,
+                    "signing": signing_view(&signing, app_key.is_some()),
+                    "generated_secret": generated_secret,
+                    "deliveries": deliveries,
+                    "activity_types": types,
+                    "page_title": "Edit Webhook",
+                }),
+            )
+            .await
         }
         _ => Err(missing()),
     }
@@ -750,4 +785,5 @@ async fn account(req: &mut WebRequest<'_>) -> Result<Response> {
             "page_title":"Notification Preferences"
         }),
     )
+    .await
 }

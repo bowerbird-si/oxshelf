@@ -49,21 +49,25 @@ fn signed_in_member<'a>(req: &'a WebRequest<'_>) -> Option<&'a UserContext> {
     req.actor.as_ref().filter(|actor| !actor.is_guest())
 }
 
-fn driver_not_found(req: &WebRequest<'_>) -> Result<Response> {
+async fn driver_not_found(req: &WebRequest<'_>) -> Result<Response> {
     let msg = translate(req, "errors.social_driver_not_found", &[]);
-    let mut resp = req.render("errors.404", json!({"message": msg, "page_title": "Not Found"}))?;
+    let mut resp = req
+        .render("errors.404", json!({"message": msg, "page_title": "Not Found"}))
+        .await?;
     *resp.status_mut() = StatusCode::NOT_FOUND;
     Ok(resp)
 }
 
-fn driver_not_configured(req: &WebRequest<'_>, driver: SocialDriver) -> Result<Response> {
+async fn driver_not_configured(req: &WebRequest<'_>, driver: SocialDriver) -> Result<Response> {
     let title = driver_title_name(driver);
     let msg = translate(
         req,
         "errors.social_driver_not_configured",
         &[("socialAccount", title)],
     );
-    let mut resp = req.render("errors.500", json!({"message": msg, "page_title": "Error"}))?;
+    let mut resp = req
+        .render("errors.500", json!({"message": msg, "page_title": "Error"}))
+        .await?;
     *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
     Ok(resp)
 }
@@ -78,17 +82,17 @@ fn ensure_registration_allowed(req: &WebRequest<'_>) -> bool {
             == Some(true)
 }
 
-fn resolve_active_driver(
+async fn resolve_active_driver(
     req: &WebRequest<'_>,
     raw_driver: &str,
 ) -> std::result::Result<SocialDriver, Result<Response>> {
     let normalized = normalize_driver(raw_driver);
     let Some(driver) = SocialDriver::parse(&normalized) else {
-        return Err(driver_not_found(req));
+        return Err(driver_not_found(req).await);
     };
     let cfg = req.app.config.social().driver(driver);
     if !cfg.active {
-        return Err(driver_not_configured(req, driver));
+        return Err(driver_not_configured(req, driver).await);
     }
     Ok(driver)
 }
@@ -129,7 +133,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
 }
 
 async fn start_auth(req: &mut WebRequest<'_>, raw_driver: &str, action: &str) -> Result<Response> {
-    let driver = match resolve_active_driver(req, raw_driver) {
+    let driver = match resolve_active_driver(req, raw_driver).await {
         Ok(found) => found,
         Err(resp) => return resp,
     };
@@ -142,11 +146,11 @@ async fn start_auth(req: &mut WebRequest<'_>, raw_driver: &str, action: &str) ->
             laravel_rust_socialite_providers_core::Error::DriverNotConfigured(_)
             | laravel_rust_socialite_providers_core::Error::InvalidConfig { .. },
         ) => {
-            return driver_not_configured(req, driver);
+            return driver_not_configured(req, driver).await;
         }
         Err(err) => {
             log::warn!("Social driver `{}` initialization failed: {err}", driver.as_str());
-            return driver_not_configured(req, driver);
+            return driver_not_configured(req, driver).await;
         }
     };
 
@@ -176,7 +180,7 @@ async fn start_auth(req: &mut WebRequest<'_>, raw_driver: &str, action: &str) ->
             req.session.social_driver = Some(driver.as_str().to_owned());
             req.session.social_oauth2_state = auth.state.map(|s| s.expose().to_owned());
             req.session.social_pkce_verifier = auth.pkce_verifier.map(|s| s.expose().to_owned());
-            Ok(redirect(&auth.url))
+            Ok(req.external_redirect(&auth.url))
         }
         ResolvedSocialDriver::OAuth1(provider) => {
             let auth = match provider.request_token().await {
@@ -203,7 +207,7 @@ async fn start_auth(req: &mut WebRequest<'_>, raw_driver: &str, action: &str) ->
             req.session.social_oauth1_token = Some(auth.request_token.token);
             req.session.social_oauth1_token_secret =
                 Some(auth.request_token.token_secret.expose().to_owned());
-            Ok(redirect(&auth.url))
+            Ok(req.external_redirect(&auth.url))
         }
     }
 }
@@ -247,7 +251,7 @@ async fn callback(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response
         return Ok(req.redirect("/login"));
     }
 
-    let driver = match resolve_active_driver(req, raw_driver) {
+    let driver = match resolve_active_driver(req, raw_driver).await {
         Ok(found) => found,
         Err(resp) => return resp,
     };
@@ -269,7 +273,7 @@ async fn callback(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response
         .map_err(|_| Failure::Internal)?;
     let resolved = match manager.driver(driver.as_str()) {
         Ok(d) => d,
-        Err(_) => return driver_not_configured(req, driver),
+        Err(_) => return driver_not_configured(req, driver).await,
     };
 
     let social_user = match resolved {
@@ -608,7 +612,7 @@ async fn detach(req: &mut WebRequest<'_>, raw_driver: &str) -> Result<Response> 
     };
     let normalized = normalize_driver(raw_driver);
     let Some(driver) = SocialDriver::parse(&normalized) else {
-        return driver_not_found(req);
+        return driver_not_found(req).await;
     };
 
     SocialAccountRepo::new(&req.app.repo)

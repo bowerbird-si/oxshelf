@@ -1,10 +1,9 @@
-// Real headless Chromium CDP verifier for Wave 0 strict-CSP + Oxwire + wire:navigate.
+// Real headless Chromium CDP verifier for Wave 0 strict-CSP + Inertia v3 + subpath mount.
 // Invoked by tests/v2_wave0_wire.rs or manually:
 //   TMPDIR=/tmp CHROMIUM=/path/to/chrome node scripts/test-wave0-browser.mjs <baseUrl> <cookieName> <cookieValue>
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
 
 const [baseUrl, cookieName, cookieValue] = process.argv.slice(2);
 assert.ok(baseUrl && cookieName && cookieValue, 'usage: test-wave0-browser.mjs <baseUrl> <cookieName> <cookieValue>');
@@ -129,10 +128,17 @@ async function run() {
   const consoleErrors = [];
   const exceptions = [];
   const failedRequests = [];
+  const pageHeaders = [];
 
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
   await cdp.send('Network.enable');
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: 1440,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
 
   cdp.on('Runtime.exceptionThrown', (params) => {
     exceptions.push(params.exceptionDetails?.text || JSON.stringify(params));
@@ -140,6 +146,12 @@ async function run() {
   cdp.on('Runtime.consoleAPICalled', (params) => {
     if (params.type === 'error') {
       consoleErrors.push(params.args.map((a) => a.value ?? a.description).join(' '));
+    }
+  });
+  cdp.on('Network.responseReceived', ({ type, response }) => {
+    if (type === 'Document') pageHeaders.push(response.headers);
+    if (response.status >= 400) {
+      failedRequests.push(`HTTP ${response.status}: ${response.url}`);
     }
   });
   cdp.on('Network.loadingFailed', (params) => {
@@ -172,86 +184,124 @@ async function run() {
     sameSite: 'Lax',
   });
 
-  // 1. Navigate to /wiki/_v2/shell and verify strict CSP + Livewire boot + styles nonce + module run.
-  await cdp.send('Page.navigate', { url: `${baseUrl}/_v2/shell` });
-  await cdp.waitFor('document.readyState === "complete" && typeof window.Livewire === "object"', 'Livewire boot');
-  await cdp.waitFor('document.querySelector(\'[data-ox-component="cmd-palette"]\')?.[Symbol.for("oxshelf.palette.bound")] === true', 'component JS module execution');
+  // 1. Navigate to /wiki/books under subpath mount and verify strict CSP + Vue/Inertia boot.
+  await cdp.send('Page.navigate', { url: `${baseUrl}/books` });
+  await cdp.waitFor(
+    `document.readyState === 'complete' && document.querySelector('ul[role="tree"][aria-label="Shelves"]') !== null && document.body.innerText.includes('Platform Docs')`,
+    'Inertia Vue app boot on /wiki/books',
+  );
+
+  const policyHeader = Object.entries(pageHeaders.at(-1) || {}).find(
+    ([k]) => k.toLowerCase() === 'content-security-policy',
+  )?.[1] || '';
+  assert.match(policyHeader, /script-src[^;]*'nonce-/);
+  assert.match(policyHeader, /'strict-dynamic'/);
+  assert.ok(!policyHeader.includes("'unsafe-eval'"), 'CSP must not allow unsafe-eval');
 
   const initialCheck = await cdp.eval(`(() => {
-    const style = document.querySelector('style[data-livewire-style]');
-    const script = document.querySelector('script[src*="/wire/livewire.csp.min.js"]');
-    const bcScript = document.querySelector('script[src*="/vendor/basecoat/js/oxblade-basecoat.min.js"]');
-    const preload = document.querySelector('link[rel="modulepreload"][href*="/wire/js/ox-cmd-palette.js"]');
-    const cmd = document.querySelector('#ox-cmdk-dialog .command');
+    const entryScript = document.querySelector('script[type="module"][src*="/wiki/dist/app/assets/"]');
+    const cssLink = document.querySelector('link[rel="stylesheet"][href*="/wiki/dist/app/assets/"]');
+    const navText = document.querySelector('aside')?.innerText || '';
     return {
-      title: document.querySelector('h1.ox-title')?.textContent?.trim(),
-      hasStyleNonce: Boolean(style && style.nonce),
-      hasScriptNonce: Boolean(script && script.nonce),
-      hasBasecoatNonce: Boolean(bcScript && bcScript.nonce && bcScript.hasAttribute('data-navigate-once')),
-      hasManualFilter: cmd?.dataset.filter === 'manual',
-      hasPreload: Boolean(preload),
-      bodyText: document.body.innerText,
+      hasScriptNonce: Boolean(entryScript && entryScript.nonce),
+      hasCssLink: Boolean(cssLink),
+      hasShelf: navText.includes('Engineering'),
+      leakedSecret: document.body.innerText.includes('Secret Runbook'),
       cspViolations: window.__oxCspViolations,
     };
   })()`);
-  assert.equal(initialCheck.title, 'Workspace Shell');
-  assert.equal(initialCheck.hasStyleNonce, true, 'style[data-livewire-style] must carry nonce');
-  assert.equal(initialCheck.hasScriptNonce, true, 'livewire.csp.min.js script must carry nonce');
-  assert.equal(initialCheck.hasBasecoatNonce, true, 'oxblade-basecoat.min.js must carry nonce + data-navigate-once');
-  assert.equal(initialCheck.hasManualFilter, true, 'command-dialog must carry data-filter="manual"');
-  assert.equal(initialCheck.hasPreload, true, 'component modulepreload must be emitted');
-  assert.ok(initialCheck.bodyText.includes('Engineering'), 'tree should render visible shelf');
-  assert.ok(!initialCheck.bodyText.includes('Secret Runbook'), 'tree must not leak restricted book');
-  assert.ok(!initialCheck.bodyText.includes('Platform Docs'), 'collapsed shelved book must not duplicate in loose_books');
+  assert.equal(initialCheck.hasScriptNonce, true, 'Vite module script must carry CSP nonce');
+  assert.equal(initialCheck.hasCssLink, true, 'Vite stylesheet link must load under /wiki mount');
+  assert.equal(initialCheck.hasShelf, true, 'sidebar tree should render visible shelf');
+  assert.equal(initialCheck.leakedSecret, false, 'page must not leak restricted book');
   assert.deepEqual(initialCheck.cspViolations, [], 'zero CSP violations on initial load');
 
-  // 2. Click Engineering shelf button -> live POST /wiki/wire/update expands Platform Docs.
-  await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="shelf"]').click()`);
-  await cdp.waitFor(`document.querySelector('[data-ox-component="nav-tree"]').innerText.includes('Platform Docs')`, 'shelf expansion');
-  const treeText = await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"]').innerText`);
-  assert.ok(!treeText.includes('Secret Runbook'), 'expanded shelf must not leak restricted book');
-
-  // 3. Open Basecoat command-dialog via data-bc-dialog-open and type into sibling ox-cmd-palette.
-  await cdp.eval(`document.querySelector('[data-bc-dialog-open="ox-cmdk-dialog"]').click()`);
-  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog')?.open === true`, 'command-dialog open');
+  // 2. Small library auto-expands Engineering -> Platform Docs is visible; toggle collapse & re-expand works; expand Platform Docs -> lazy book nav.
+  await cdp.waitFor(
+    `document.querySelector('ul[role="tree"][aria-label="Shelves"]')?.innerText.includes('Platform Docs')`,
+    'auto-expanded shelf shows Platform Docs',
+  );
   await cdp.eval(`(() => {
-    const input = document.querySelector('#ox-cmdk-dialog input[data-ox-cmdk-input="1"]');
+    const shelfBtn = [...document.querySelectorAll('ul[role="tree"][aria-label="Shelves"] button')]
+      .find((b) => b.closest('li')?.innerText.includes('Engineering'));
+    if (!shelfBtn) throw new Error('Engineering shelf toggle not found');
+    shelfBtn.click();
+  })()`);
+  await cdp.waitFor(
+    `!document.querySelector('ul[role="tree"][aria-label="Shelves"]')?.innerText.includes('Platform Docs')`,
+    'shelf collapse hides Platform Docs',
+  );
+  await cdp.eval(`(() => {
+    const shelfBtn = [...document.querySelectorAll('ul[role="tree"][aria-label="Shelves"] button')]
+      .find((b) => b.closest('li')?.innerText.includes('Engineering'));
+    if (!shelfBtn) throw new Error('Engineering shelf toggle not found');
+    shelfBtn.click();
+  })()`);
+  await cdp.waitFor(
+    `document.querySelector('ul[role="tree"][aria-label="Shelves"]')?.innerText.includes('Platform Docs')`,
+    'shelf re-expansion shows Platform Docs',
+  );
+  assert.equal(
+    await cdp.eval(`document.querySelector('aside')?.innerText.includes('Secret Runbook')`),
+    false,
+    'expanded shelf must not leak restricted book',
+  );
+
+  await cdp.eval(`(() => {
+    const bookToggle = [...document.querySelectorAll('ul[role="tree"][aria-label="Shelves"] button[aria-label*="Expand"], ul[role="tree"][aria-label="Shelves"] button[aria-expanded]')]
+      .find((b) => b.closest('li')?.innerText.includes('Platform Docs') && !b.closest('li')?.innerText.includes('Engineering\\n'));
+    if (bookToggle) bookToggle.click();
+  })()`);
+
+  // 3. Open Command Palette via topbar Search button -> query 'Deployment' finds Deployment Guide; 'Secret' finds nothing.
+  await cdp.eval(`document.querySelector('button[aria-label="Search"]').click()`);
+  await cdp.waitFor(`document.querySelector('[data-slot="command-palette"] input') !== null`, 'command palette open');
+  await cdp.eval(`(() => {
+    const input = document.querySelector('[data-slot="command-palette"] input');
+    input.focus();
     input.value = 'Deployment';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog [role="menu"]')?.innerText.includes('Deployment Guide')`, 'palette search hit');
-  const stayedOpen = await cdp.eval(`document.querySelector('#ox-cmdk-dialog')?.open === true`);
-  assert.equal(stayedOpen, true, 'command-dialog must stay open across Oxwire morph');
-
+  await cdp.waitFor(
+    `document.querySelector('#palette-listbox')?.innerText.includes('Deployment Guide')`,
+    'palette search finds Deployment Guide',
+  );
   await cdp.eval(`(() => {
-    const input = document.querySelector('#ox-cmdk-dialog input[data-ox-cmdk-input="1"]');
+    const input = document.querySelector('[data-slot="command-palette"] input');
     input.value = 'Secret';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog [role="menu"]')?.dataset.resultsCount === '0'`, 'palette hides restricted hit');
-  await cdp.eval(`document.querySelector('#ox-cmdk-dialog').close()`);
+  await cdp.waitFor(
+    `!document.querySelector('#palette-listbox')?.innerText.includes('Deployment Guide') && !document.querySelector('#palette-listbox')?.innerText.includes('Secret Runbook') && !document.querySelector('#palette-listbox')?.innerText.includes('Secret Incident')`,
+    'palette hides restricted hits',
+  );
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await cdp.waitFor(`!document.querySelector('[data-slot="command-palette"]')`, 'Escape closed command palette');
 
-  // 4. Click wire:navigate link to Secondary Shell and confirm zero CSP errors + live Basecoat + Oxwire after swap.
-  await cdp.eval(`document.querySelector('header.ox-top a[wire\\\\:navigate]').click()`);
-  await cdp.waitFor(`location.pathname.endsWith('/_v2/shell/other') && document.querySelector('h1.ox-title')?.textContent?.trim() === 'Secondary Shell'`, 'wire:navigate swap to page B');
-  const postNavViolations = await cdp.eval(`window.__oxCspViolations`);
-  assert.deepEqual(postNavViolations, [], 'zero CSP violations after wire:navigate');
+  // 4. Inertia SPA navigation from /wiki/books to /wiki/shelves/engineering (no full page reload) + history.back().
+  await cdp.eval(`window.__oxInertiaNavMarker = 'kept-across-inertia'`);
+  await cdp.eval(`(() => {
+    const link = [...document.querySelectorAll('aside a')].find((a) => a.getAttribute('href')?.includes('/shelves/engineering'));
+    if (!link) throw new Error('engineering shelf link not found');
+    link.click();
+  })()`);
+  await cdp.waitFor(
+    `location.pathname.includes('/wiki/shelves/engineering') && document.body.innerText.includes('Engineering')`,
+    'Inertia SPA visit to /wiki/shelves/engineering',
+  );
+  assert.equal(
+    await cdp.eval(`window.__oxInertiaNavMarker === 'kept-across-inertia'`),
+    true,
+    'Inertia SPA navigation must not trigger full document reload',
+  );
+  assert.deepEqual(await cdp.eval(`window.__oxCspViolations`), [], 'zero CSP violations after Inertia visit');
 
-  // Confirm Basecoat dialog trigger AND ox-nav-tree work on page B after wire:navigate swap.
-  await cdp.eval(`document.querySelector('[data-bc-dialog-open="ox-cmdk-dialog"]').click()`);
-  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog')?.open === true`, 'command-dialog opens after wire:navigate');
-  await cdp.eval(`document.querySelector('#ox-cmdk-dialog').close()`);
-  await cdp.eval(`document.querySelector('[data-ox-component="nav-tree"] button[data-kind="shelf"]').click()`);
-  await cdp.waitFor(`document.querySelector('[data-ox-component="nav-tree"]').innerText.includes('Platform Docs')`, 'nav-tree interactive after wire:navigate');
-
-  // 5. History Back restores page A with zero CSP violations and live Basecoat controls.
   await cdp.eval(`history.back()`);
-  await cdp.waitFor(`location.pathname.endsWith('/_v2/shell') && document.querySelector('h1.ox-title')?.textContent?.trim() === 'Workspace Shell'`, 'history back to page A');
-  await cdp.eval(`document.querySelector('[data-bc-dialog-open="ox-cmdk-dialog"]').click()`);
-  await cdp.waitFor(`document.querySelector('#ox-cmdk-dialog')?.open === true`, 'command-dialog opens after history.back()');
-  await cdp.eval(`document.querySelector('#ox-cmdk-dialog').close()`);
-  const afterBackViolations = await cdp.eval(`window.__oxCspViolations`);
-  assert.deepEqual(afterBackViolations, [], 'zero CSP violations after history.back()');
+  await cdp.waitFor(
+    `location.pathname.endsWith('/wiki/books') && document.body.innerText.includes('Platform Docs')`,
+    'history.back() restores /wiki/books',
+  );
+  assert.deepEqual(await cdp.eval(`window.__oxCspViolations`), [], 'zero CSP violations after history.back()');
 
   assert.deepEqual(exceptions, [], `unexpected page exceptions: ${exceptions.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);

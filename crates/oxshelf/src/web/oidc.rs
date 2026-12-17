@@ -133,7 +133,7 @@ async fn login(req: &mut WebRequest<'_>) -> Result<Response> {
     req.session.oidc_state = Some(format_oidc_state(mfa::now_unix(), &auth_req.state.state));
     req.session.oidc_pkce_code = auth_req.state.code_verifier.clone();
     req.session.oidc_nonce = auth_req.state.nonce.clone();
-    Ok(redirect(auth_req.url.as_str()))
+    Ok(req.external_redirect(auth_req.url.as_str()))
 }
 
 async fn callback(req: &mut WebRequest<'_>) -> Result<Response> {
@@ -389,7 +389,7 @@ async fn logout(req: &mut WebRequest<'_>) -> Result<Response> {
 
     if let Some(endpoint) = endpoint {
         match build_oidc_end_session_url(&endpoint, id_token.as_deref(), &default_url) {
-            Ok(url) => return Ok(redirect(url.as_str())),
+            Ok(url) => return Ok(req.external_redirect(url.as_str())),
             Err(err) => {
                 log::warn!("OIDC end_session_endpoint URL invalid: {err}");
             }

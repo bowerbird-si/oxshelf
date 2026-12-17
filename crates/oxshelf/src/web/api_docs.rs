@@ -35,14 +35,14 @@ pub(super) fn matches_route(path: &[&str]) -> bool {
     )
 }
 
-pub(super) fn dispatch(req: &WebRequest<'_>, path: &[&str]) -> Option<Result<Response>> {
+pub(super) async fn dispatch(req: &WebRequest<'_>, path: &[&str]) -> Option<Result<Response>> {
     if !matches_route(path) {
         return None;
     }
-    Some(serve(req, path))
+    Some(serve(req, path).await)
 }
 
-fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
+async fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
     let actor = req.member()?;
     if !actor.has(Permission::AccessApi) {
         return Err(forbidden());
@@ -58,14 +58,16 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         .and_then(Value::as_str)
         .unwrap_or("OxShelf");
     if path == ["api", "reference"] {
-        let mut response = req.render(
-            "api-docs.reference",
-            json!({
-                "page_title": "API Reference",
-                "app_name": app_name,
-                "base_url": req.ctx.base_url,
-            }),
-        )?;
+        let mut response = req
+            .render(
+                "api-docs.reference",
+                json!({
+                    "page_title": "API Reference",
+                    "app_name": app_name,
+                    "base_url": req.ctx.base_url,
+                }),
+            )
+            .await?;
         let nonce = &req.ctx.csp_nonce;
         let policy = format!(
             "default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'self' 'nonce-{nonce}'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
@@ -95,7 +97,7 @@ fn serve(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
         ],
     });
     if path == ["api", "docs"] {
-        return req.render("api-docs.index", data);
+        return req.render("api-docs.index", data).await;
     }
     let render = |view, data| {
         req.app

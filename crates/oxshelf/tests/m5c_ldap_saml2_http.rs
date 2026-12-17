@@ -448,13 +448,7 @@ impl Reply {
     }
 
     fn token(&self) -> Result<&str> {
-        let marker = "name=\"_token\" value=\"";
-        let token = self
-            .text
-            .split_once(marker)
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .map(|(token, _)| token)
-            .ok_or("missing CSRF token in HTML")?;
+        let token = crate::inertia_test::extract_csrf(&self.text).ok_or("missing CSRF token in HTML")?;
         assert_eq!(token.len(), 40);
         Ok(token)
     }
@@ -703,12 +697,13 @@ async fn ldap_full_login_hex_filter_bin_id_email_needed_and_no_email_linking() -
         bad_saml.status(302);
         assert_eq!(bad_saml.location()?, "/");
 
-        // GET /login renders login-form-ldap without request-email initially.
+        // GET /login renders Auth/Login with auth_method=ldap.
         let login_page = c.get("/login").await?;
         login_page.status(200);
-        assert!(login_page.text.contains("name=\"username\""));
-        assert!(login_page.text.contains("name=\"password\""));
-        assert!(!login_page.text.contains("name=\"email\""));
+        let login_props =
+            crate::inertia_test::parse_props(&login_page.text).ok_or("expected Inertia login props")?;
+        assert_eq!(login_props["auth_method"], "ldap");
+        assert_eq!(login_props["mode"], "standard");
         let csrf = login_page.token()?.to_owned();
 
         // Filter injection attempt is full-byte hex-escaped and never matches wildcard.
@@ -777,12 +772,13 @@ async fn ldap_full_login_hex_filter_bin_id_email_needed_and_no_email_linking() -
         // Header menu posts to /logout when AUTH_METHOD=ldap.
         let home = c.get("/").await?;
         home.status(200);
-        assert!(home.text.contains("action=\"/logout\""));
+        let home_props = crate::inertia_test::parse_props(&home.text).ok_or("expected Inertia home props")?;
+        assert_eq!(home_props["app"]["logoutUrl"], "/logout");
         let logout_csrf = home.token()?.to_owned();
         let out = c.post_form("/logout", &[("_token", &logout_csrf)]).await?;
         out.status(302);
 
-        // First login with missing LDAP email -> LoginAttemptEmailNeeded -> re-shows /login with request-email.
+        // First login with missing LDAP email -> LoginAttemptEmailNeeded -> re-shows /login with request_email.
         let mut c2 = srv.client();
         let p2 = c2.get("/login").await?;
         let csrf2 = p2.token()?.to_owned();
@@ -801,8 +797,10 @@ async fn ldap_full_login_hex_filter_bin_id_email_needed_and_no_email_linking() -
 
         let reprompt = c2.get("/login").await?;
         reprompt.status(200);
-        assert!(reprompt.text.contains("name=\"email\""));
-        assert!(reprompt.text.contains("value=\"noemail\""));
+        let reprompt_props =
+            crate::inertia_test::parse_props(&reprompt.text).ok_or("expected Inertia login props")?;
+        assert_eq!(reprompt_props["request_email"].as_bool(), Some(true));
+        assert_eq!(reprompt_props["old"]["username"], "noemail");
         assert!(!reprompt.text.contains("noemail-secret"));
         let csrf2b = reprompt.token()?.to_owned();
 
@@ -1450,16 +1448,19 @@ async fn saml2_sp_initiated_login_acs_handoff_replay_cache_and_views() -> Result
         assert!(meta.text.contains("AuthnRequestsSigned=\"true\""));
         assert!(meta.text.contains(&sp_cert()?.to_base64()));
 
-        // AUTH_AUTO_INITIATE renders login-initiate with auto-submit; ?prevent_auto_init=true suppresses it.
+        // AUTH_AUTO_INITIATE renders Auth/Login with mode=initiate; ?prevent_auto_init=true suppresses it.
         let auto = c.get("/login").await?;
         auto.status(200);
-        assert!(auto.text.contains("document.forms['login-form'].submit()"));
-        assert!(auto.text.contains("/saml2/login\""));
+        let auto_props = crate::inertia_test::parse_props(&auto.text).ok_or("expected Inertia props")?;
+        assert_eq!(auto_props["mode"], "initiate");
+        assert_eq!(auto_props["auth_method"], "saml2");
 
         let prevented = c.get("/login?prevent_auto_init=true").await?;
         prevented.status(200);
-        assert!(!prevented.text.contains("document.forms['login-form'].submit()"));
-        assert!(prevented.text.contains("Corp SAML"));
+        let prevented_props =
+            crate::inertia_test::parse_props(&prevented.text).ok_or("expected Inertia props")?;
+        assert_eq!(prevented_props["mode"], "standard");
+        assert_eq!(prevented_props["app"]["saml2Name"], "Corp SAML");
 
         // Failed ACS flashes an error -> next /login skips auto-initiate (no infinite redirect loop!).
         let bad_acs = c.get("/saml2/acs?id=doesnotexist1234").await?;
@@ -1467,11 +1468,14 @@ async fn saml2_sp_initiated_login_acs_handoff_replay_cache_and_views() -> Result
         assert_eq!(bad_acs.location()?, "/login");
         let after_err = c.get("/login").await?;
         after_err.status(200);
-        assert!(!after_err.text.contains("document.forms['login-form'].submit()"));
-        assert!(after_err.text.contains("Corp SAML"));
+        let after_props =
+            crate::inertia_test::parse_props(&after_err.text).ok_or("expected Inertia props")?;
+        assert_eq!(after_props["mode"], "standard");
+        assert_eq!(after_props["app"]["saml2Name"], "Corp SAML");
         let again = c.get("/login").await?;
         again.status(200);
-        assert!(again.text.contains("document.forms['login-form'].submit()"));
+        let again_props = crate::inertia_test::parse_props(&again.text).ok_or("expected Inertia props")?;
+        assert_eq!(again_props["mode"], "initiate");
 
         // Active Socialite driver also suppresses AUTH_AUTO_INITIATE for SAML2.
         let social_srv = Server::start(
@@ -1488,8 +1492,10 @@ async fn saml2_sp_initiated_login_acs_handoff_replay_cache_and_views() -> Result
         let mut cs = social_srv.client();
         let no_auto = cs.get("/login").await?;
         no_auto.status(200);
-        assert!(!no_auto.text.contains("document.forms['login-form'].submit()"));
-        assert!(no_auto.text.contains("Corp SAML"));
+        let no_auto_props =
+            crate::inertia_test::parse_props(&no_auto.text).ok_or("expected Inertia props")?;
+        assert_eq!(no_auto_props["mode"], "standard");
+        assert_eq!(no_auto_props["app"]["saml2Name"], "Corp SAML");
 
         // Empty SAMLResponse on stateless POST /saml2/acs redirects to /login with no Set-Cookie.
         let empty_acs = c.post_form_stateless("/saml2/acs", &[]).await?;

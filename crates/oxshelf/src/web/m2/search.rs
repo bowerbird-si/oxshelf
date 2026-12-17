@@ -54,6 +54,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "search.list",
                 json!({"entities": result_views(results, false, false), "show_path": false}),
             )
+            .await
         }
         ["search", "entity", "siblings"] => siblings(req, &runner).await,
         ["search", "entity-selector"] => {
@@ -95,6 +96,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "search.selector",
                 json!({"entities": entities, "suggestions": false}),
             )
+            .await
         }
         ["search", "entity-selector-templates"] => {
             let results = runner.fragment(&options, SearchScope::Templates).await?;
@@ -102,6 +104,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "search.selector",
                 json!({"entities": result_views(results, false, false), "suggestions": false}),
             )
+            .await
         }
         ["search", "suggest"] => {
             let results = runner.suggest(&options).await?;
@@ -109,6 +112,7 @@ async fn handle(req: &WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "search.selector",
                 json!({"entities": result_views(results, true, false), "suggestions": true}),
             )
+            .await
         }
         _ => Err(missing()),
     }
@@ -153,6 +157,7 @@ async fn siblings(req: &WebRequest<'_>, runner: &SearchRunner<'_>) -> Result<Res
         "entities.list-basic",
         json!({"entities": entities, "style": "compact"}),
     )
+    .await
 }
 
 async fn full(req: &WebRequest<'_>, runner: &SearchRunner<'_>, signed_in: bool) -> Result<Response> {
@@ -248,5 +253,5 @@ async fn full(req: &WebRequest<'_>, runner: &SearchRunner<'_>, signed_in: bool) 
         "sort_by_comment": field("filters[sort_by]") == "last_commented",
         "pagination": {"links": links,
             "previous": (page > 1).then(|| link(page - 1)), "next": more.then(|| link(page.saturating_add(1)))},
-    }))
+    })).await
 }

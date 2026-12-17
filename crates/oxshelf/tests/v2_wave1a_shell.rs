@@ -138,66 +138,24 @@ impl Harness {
         Ok((resp, html))
     }
 
-    async fn wire_update(&self, components: Value) -> Result<(StatusCode, Value)> {
-        let payload = json!({
-            "_token": CSRF,
-            "components": components,
-        })
-        .to_string();
-        let resp = self
-            .send(
-                Method::POST,
-                "/wire/update",
-                &[
-                    ("content-type", "application/json"),
-                    ("x-livewire", "1"),
-                    ("x-csrf-token", CSRF),
-                ],
-                payload,
-            )
-            .await?;
+    async fn ui_json(&self, method: Method, path: &str, body: Option<Value>) -> Result<(StatusCode, Value)> {
+        let mut hdrs = vec![("accept", "application/json")];
+        let payload = if let Some(val) = body {
+            hdrs.push(("content-type", "application/json"));
+            hdrs.push(("x-csrf-token", CSRF));
+            val.to_string()
+        } else {
+            if method != Method::GET && method != Method::HEAD {
+                hdrs.push(("x-csrf-token", CSRF));
+            }
+            String::new()
+        };
+        let resp = self.send(method, path, &hdrs, payload).await?;
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await?;
         let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         Ok((status, body))
     }
-}
-
-fn extract_snapshots(html: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let needle = "wire:snapshot=\"";
-    let mut cursor = 0;
-    while let Some(pos) = html[cursor..].find(needle) {
-        let start = cursor + pos + needle.len();
-        let Some(end_rel) = html[start..].find('"') else {
-            break;
-        };
-        let escaped = &html[start..start + end_rel];
-        let unescaped = escaped
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&#39;", "'");
-        if let Ok(parsed) = serde_json::from_str::<Value>(&unescaped)
-            && let Some(name) = parsed
-                .get("memo")
-                .and_then(|m| m.get("name"))
-                .and_then(Value::as_str)
-        {
-            out.push((name.to_owned(), unescaped));
-        }
-        cursor = start + end_rel + 1;
-    }
-    out
-}
-
-fn snapshot_for(html: &str, name: &str) -> Result<String> {
-    extract_snapshots(html)
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, s)| s)
-        .ok_or_else(|| format!("missing snapshot for {name}").into())
 }
 
 #[tokio::test]
@@ -536,7 +494,7 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             .ok_or("missing x-oxshelf-shell-policy")?
             .to_owned();
         assert!(
-            strict_policy.starts_with("v2-strict-"),
+            strict_policy.starts_with("inertia-strict-"),
             "unexpected strict policy tag: {strict_policy}"
         );
         let csp = resp
@@ -546,26 +504,28 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
             .ok_or("missing CSP")?;
         assert!(csp.contains("'strict-dynamic'") && !csp.contains("unsafe-eval"));
         assert!(!books_html.contains("class=\"dark\""));
-        assert!(books_html.contains(&format!("/wiki/dist/v2.css?policy={strict_policy}")));
-        assert!(books_html.contains("/wiki/dist/shell.js"));
+        assert!(books_html.contains("/wiki/dist/app/assets/"));
         assert!(!books_html.contains("Ask the Wiki"), "must omit Ask the Wiki");
         assert!(!books_html.contains("Git sync"), "must omit Git sync");
         assert!(books_html.contains("Platform Handbook"));
         assert!(!books_html.contains("Secret Playbook"), "negative ACL on library");
+
         // Tag inside hidden book (even on directly-granted page) must NEVER leak into Cmd+K!
+        let (pal_st, pal_default) = h.ui_json(Method::GET, "/ajax/ui/search?q=", None).await?;
+        assert_eq!(pal_st, StatusCode::OK);
+        let pal_default_str = pal_default.to_string();
         assert!(
-            !books_html.contains("secret-tag") && !books_html.contains("classified"),
+            !pal_default_str.contains("secret-tag") && !pal_default_str.contains("classified"),
             "palette tag list leaked tag from page under hidden book"
         );
-        assert!(
-            books_html.contains("id=\"ox-cmdk-tag-database-\"")
-                && books_html.contains(">1</span>"),
-            "shared tag count must exclude page under hidden book"
-        );
-        assert!(
-            !books_html.contains("id=\"ox-cmdk-tag-database-\"")
-                || !books_html.contains("<span>database</span><span class=\"badge\" data-variant=\"outline\">2</span>"),
-            "shared tag count included hidden-book page"
+        let db_tag = pal_default["tags"]
+            .as_array()
+            .and_then(|tags| tags.iter().find(|t| t["name"] == "database"))
+            .ok_or("missing database tag in palette")?;
+        assert_eq!(
+            db_tag["count"],
+            json!(1),
+            "shared tag count must exclude page under hidden book: {db_tag}"
         );
 
         // Toggle dark mode via JSON PATCH -> returns {"dark": true} and persists server-side.
@@ -592,22 +552,25 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         let page_path = format!("/books/{}/page/{}", handbook.entity.slug, target_page.entity.slug);
         let (page_resp, page_html) = h.get_html(&page_path).await?;
         assert_eq!(page_resp.status(), StatusCode::OK);
-        assert!(page_html.contains("Zero-downtime migrations | OxShelf"));
-        assert!(page_html.contains("Expand phase") && page_html.contains("#expand"));
-        assert!(page_html.contains("Contract phase") && page_html.contains("#contract"));
+        let page_props =
+            crate::inertia_test::parse_props(&page_html).ok_or("expected Inertia PageShow props")?;
+        assert!(page_html.contains("Zero-downtime migrations — OxShelf"));
+        assert!(page_html.contains("Expand phase") && page_html.contains("expand"));
+        assert!(page_html.contains("Contract phase") && page_html.contains("contract"));
         assert!(page_html.contains("Release checklist"), "visible backlink missing");
         assert!(
             !page_html.contains("Hidden Incident Note"),
             "restricted backlink leaked into page rail"
         );
-        assert!(page_html.contains("wire:navigate"), "v2 links carry wire:navigate under strict CSP");
-        // Reader lacks RevisionViewAll: page menu must hide both Revisions link and revision count!
+        // Reader lacks RevisionViewAll: page_menu must hide Revisions link/count!
         assert!(
-            !page_html.contains("id=\"pm-4\"") && !page_html.contains("/revisions"),
+            page_props["screen"]["page_menu"]["can_revisions"] == json!(false)
+                && page_props["screen"]["page_menu"]["revisions_url"] == json!("")
+                && !page_html.contains("/revisions"),
             "page menu exposed Revisions link/count without RevisionViewAll"
         );
 
-        // Verify visible page under a hidden chapter never leaks hidden chapter ID in breadcrumbs or ox-nav-tree snapshot!
+        // Verify visible page under a hidden chapter never leaks hidden chapter ID in breadcrumbs or shell props!
         let hidden_ch_page_path = format!(
             "/books/{}/page/{}",
             handbook.entity.slug, page_under_hidden_chapter.entity.slug
@@ -615,154 +578,87 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         let (hc_resp, hc_html) = h.get_html(&hidden_ch_page_path).await?;
         assert_eq!(hc_resp.status(), StatusCode::OK);
         assert!(!hc_html.contains("Hidden Chapter Secret"));
-        let hc_tree_snap: Value = serde_json::from_str(&snapshot_for(&hc_html, "ox-nav-tree")?)?;
-        assert_eq!(
-            hc_tree_snap["data"]["active_chapter_id"],
-            json!(0),
-            "hidden chapter ID leaked into ox-nav-tree active_chapter_id: {hc_tree_snap}"
-        );
-        let expanded_chapters = hc_tree_snap["data"]["expanded_chapters"]
-            .to_string();
+        let hc_props = crate::inertia_test::parse_props(&hc_html).ok_or("missing hc props")?;
         assert!(
-            !expanded_chapters.contains(&hidden_chapter.entity.key.id.to_string()),
-            "hidden chapter ID leaked into ox-nav-tree expanded_chapters: {hc_tree_snap}"
+            hc_props["shell"]["activeChapterId"].is_null(),
+            "hidden chapter ID leaked into shell.activeChapterId: {}",
+            hc_props["shell"]
         );
 
-        // Verify live Favourite & Watch toggle via ox-page-menu + toast dispatch.
-        let menu_snap = snapshot_for(&page_html, "ox-page-menu")?;
+        // Verify live Favourite & Watch toggle via /ajax/ui!
         let (st, fav_body) = h
-            .wire_update(json!([{
-                "snapshot": menu_snap,
-                "updates": {},
-                "calls": [
-                    {"method": "toggle_favourite", "params": []},
-                    {"method": "toggle_watch", "params": []}
-                ]
-            }]))
+            .ui_json(
+                Method::POST,
+                "/ajax/ui/favourites/toggle",
+                Some(json!({"type": "page", "id": target_page.entity.key.id})),
+            )
             .await?;
         assert_eq!(st, StatusCode::OK);
-        let fav_html = fav_body["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(fav_html.contains("Remove from favourites"));
-        assert!(fav_html.contains("Stop watching"));
+        assert_eq!(fav_body["active"], json!(true));
+        let (st, watch_body) = h
+            .ui_json(
+                Method::POST,
+                "/ajax/ui/watches/update",
+                Some(json!({"type": "page", "id": target_page.entity.key.id, "level": "updates"})),
+            )
+            .await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(watch_body["is_watching"], json!(true));
 
-        // 3. Verify ox-nav-tree lazy Shelf -> Book -> Chapter -> Page expand + negative ACL.
-        let tree_snap = snapshot_for(&books_html, "ox-nav-tree")?;
-        let (st, shelf_body) = h
-            .wire_update(json!([{
-                "snapshot": tree_snap,
-                "updates": {},
-                "calls": [{"method": "toggle_shelf", "params": [eng_shelf.entity.key.id]}]
-            }]))
+        // 3. Verify lazy nav tree (/ajax/ui/nav/book/{id}) + negative ACL.
+        let books_props = crate::inertia_test::parse_props(&books_html).ok_or("missing books props")?;
+        let nav_shelves = books_props["nav"]["shelves"].to_string();
+        assert!(nav_shelves.contains(&eng_shelf.entity.key.id.to_string()));
+        assert!(!nav_shelves.contains(&secret_book.entity.key.id.to_string()));
+        let (st, book_tree) = h
+            .ui_json(
+                Method::GET,
+                &format!("/ajax/ui/nav/book/{}", handbook.entity.key.id),
+                None,
+            )
             .await?;
         assert_eq!(st, StatusCode::OK);
-        let tree_html_1 = shelf_body["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(tree_html_1.contains("Platform Handbook"));
-        assert!(!tree_html_1.contains("Secret Playbook"));
-        let tree_snap_2 = shelf_body["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing tree snap 2")?;
-        let (st, chapter_body) = h
-            .wire_update(json!([{
-                "snapshot": tree_snap_2,
-                "updates": {},
-                "calls": [
-                    {"method": "toggle_book", "params": [handbook.entity.key.id]},
-                    {"method": "toggle_chapter", "params": [chapter.entity.key.id]}
-                ]
-            }]))
+        let tree_str = book_tree.to_string();
+        assert!(tree_str.contains("Deployments"));
+        assert!(tree_str.contains("Zero-downtime migrations"));
+        assert!(!tree_str.contains("Hidden Incident Note"));
+        let (st_secret, _) = h
+            .ui_json(
+                Method::GET,
+                &format!("/ajax/ui/nav/book/{}", secret_book.entity.key.id),
+                None,
+            )
             .await?;
-        assert_eq!(st, StatusCode::OK);
-        let tree_html_2 = chapter_body["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(tree_html_2.contains("Deployments"));
-        assert!(tree_html_2.contains("Zero-downtime migrations"));
-        assert!(!tree_html_2.contains("Hidden Incident Note"));
+        assert_eq!(st_secret, StatusCode::NOT_FOUND);
 
-        // 4. Verify ox-cmd-palette monotonic sequencing & headings/actions/negative ACL.
-        let pal_snap = snapshot_for(&page_html, "ox-cmd-palette")?;
-        assert!(page_html.contains("Expand phase"));
-        // Send seq=5 first ("Zero"), then out-of-order seq=3 ("Release") -> seq=3 MUST be ignored!
-        let (st, pal_res_1) = h
-            .wire_update(json!([{
-                "snapshot": pal_snap,
-                "updates": {},
-                "calls": [{"method": "set_query_seq", "params": ["Zero", 5]}]
-            }]))
+        // 4. Verify Cmd+K search palette (/ajax/ui/search) & negative ACL.
+        let (st, pal_zero) = h.ui_json(Method::GET, "/ajax/ui/search?q=Zero", None).await?;
+        assert_eq!(st, StatusCode::OK);
+        assert!(pal_zero.to_string().contains("Zero-downtime migrations"));
+        let (st, pal_hidden) = h
+            .ui_json(Method::GET, "/ajax/ui/search?q=Hidden+Incident", None)
             .await?;
         assert_eq!(st, StatusCode::OK);
-        let pal_snap_2 = pal_res_1["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing pal snap 2")?;
-        let (st, pal_res_2) = h
-            .wire_update(json!([{
-                "snapshot": pal_snap_2,
-                "updates": {},
-                "calls": [{"method": "set_query_seq", "params": ["Release", 3]}]
-            }]))
+        assert!(!pal_hidden.to_string().contains("Hidden Incident Note"));
+        assert_eq!(pal_hidden["results"].as_array().map(Vec::len), Some(0));
+        let (st, pal_secret_tag) = h
+            .ui_json(Method::GET, "/ajax/ui/search?q=secret-tag", None)
             .await?;
         assert_eq!(st, StatusCode::OK);
-        let pal_html_2 = pal_res_2["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
         assert!(
-            pal_html_2.contains("Zero-downtime migrations")
-                && pal_html_2.contains("data-seq=\"5\""),
-            "stale out-of-order seq=3 overwrote seq=5: {pal_html_2}"
-        );
-        // Searching for hidden page returns 0 hits.
-        let pal_snap_3 = pal_res_2["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing pal snap 3")?;
-        let (st, pal_res_3) = h
-            .wire_update(json!([{
-                "snapshot": pal_snap_3,
-                "updates": {},
-                "calls": [{"method": "set_query_seq", "params": ["Hidden Incident", 6]}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let pal_html_3 = pal_res_3["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(!pal_html_3.contains("Hidden Incident Note"));
-        assert!(pal_html_3.contains("data-results-count=\"0\""));
-
-        // Searching for tag belonging only to hidden-book page must return zero tag hits!
-        let pal_snap_4 = pal_res_3["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing pal snap 4")?;
-        let (st, pal_res_4) = h
-            .wire_update(json!([{
-                "snapshot": pal_snap_4,
-                "updates": {},
-                "calls": [{"method": "set_query_seq", "params": ["secret-tag", 7]}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let pal_html_4 = pal_res_4["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            !pal_html_4.contains("secret-tag") && !pal_html_4.contains("classified"),
-            "palette query leaked hidden-book tag: {pal_html_4}"
+            pal_secret_tag["results"] == json!([])
+                && pal_secret_tag["tags"] == json!([])
+                && !pal_secret_tag.to_string().contains("classified"),
+            "palette query leaked hidden-book tag: {pal_secret_tag}"
         );
 
-        // 5. Verify ox-library filter, sort, view toggle, Shelves tab, and negative-ACL bulk delete/move!
-        let lib_snap = snapshot_for(&books_html, "ox-library")?;
-        let (st, lib_res) = h
-            .wire_update(json!([{
-                "snapshot": lib_snap,
-                "updates": {},
-                "calls": [
-                    {"method": "toggle_select", "params": [handbook.entity.key.id]},
-                    {"method": "bulk_delete", "params": []}
-                ]
-            }]))
+        // 5. Verify Library negative-ACL bulk delete/move via /ajax/ui/library/*!
+        let (st, _) = h
+            .ui_json(
+                Method::POST,
+                "/ajax/ui/library/bulk-delete",
+                Some(json!({"book_ids": [handbook.entity.key.id]})),
+            )
             .await?;
         assert_eq!(st, StatusCode::OK);
         // Reader lacks BookDelete, so handbook MUST still exist!
@@ -772,49 +668,31 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
                 .is_some(),
             "reader without BookDelete must not bulk-delete book"
         );
-        let lib_snap_2 = lib_res["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing lib snap 2")?;
-        let (st, lib_grid) = h
-            .wire_update(json!([{
-                "snapshot": lib_snap_2,
-                "updates": {},
-                "calls": [{"method": "set_view", "params": ["grid"]}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        assert!(
-            lib_grid["components"][0]["effects"]["html"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("id=\"lib-grid\"")
-        );
 
-        // Switch to admin -> verify Revisions IS visible with RevisionViewAll, and bulk_move_to_shelf works!
+        // Switch to admin -> verify Revisions IS visible with RevisionViewAll, and bulk-move works!
         h.sign_in_as(&f, 1).await?;
         let (_, admin_page_html) = h.get_html(&page_path).await?;
+        let admin_page_props =
+            crate::inertia_test::parse_props(&admin_page_html).ok_or("missing admin page props")?;
         assert!(
-            admin_page_html.contains("id=\"pm-4\"") && admin_page_html.contains("/revisions"),
-            "admin with RevisionViewAll should see Revisions link in page menu"
+            admin_page_props["screen"]["page_menu"]["revisions_url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/revisions")),
+            "admin with RevisionViewAll should see revisions_url in screen.page_menu"
         );
-        let (_, admin_books_html) = h.get_html("/books").await?;
-        let admin_lib_snap = snapshot_for(&admin_books_html, "ox-library")?;
         let (st, move_res) = h
-            .wire_update(json!([{
-                "snapshot": admin_lib_snap,
-                "updates": {},
-                "calls": [
-                    {"method": "toggle_select", "params": [handbook.entity.key.id]},
-                    {"method": "bulk_move_to_shelf", "params": [ops_shelf.entity.key.id]}
-                ]
-            }]))
+            .ui_json(
+                Method::POST,
+                "/ajax/ui/library/bulk-move",
+                Some(json!({"shelf_id": ops_shelf.entity.key.id, "book_ids": [handbook.entity.key.id]})),
+            )
             .await?;
         assert_eq!(st, StatusCode::OK);
         let ops_books = repo.shelf_books_meta(&admin, ops_shelf.entity.key.id).await?;
         assert!(ops_books.iter().any(|b| b.entity.key.id == handbook.entity.key.id));
         let _ = (linking_page, secret_page, move_res);
 
-        // Verify home, shelves, book, chapter, recently-updated all return 200 on v2 shell.
+        // Verify home, shelves, book, chapter, recently-updated all return 200 on Inertia shell.
         for route in [
             "/",
             "/shelves",
@@ -825,7 +703,7 @@ async fn wave1a_shell_routes_dark_mode_tree_palette_library_and_backlinks() -> R
         ] {
             let (r, body) = h.get_html(route).await?;
             assert_eq!(r.status(), StatusCode::OK, "route {route} failed");
-            assert!(body.contains("/wiki/dist/v2.css"), "route {route} missing v2.css");
+            assert!(body.contains("/wiki/dist/app/assets/"), "route {route} missing Vite bundle");
             assert!(!body.contains("Ask the Wiki"), "route {route} leaked Ask the Wiki");
         }
         Ok(())
@@ -841,7 +719,7 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
         let repo = f.repo.clone();
         let perms = PermissionsUpdater::new(&repo);
 
-        let (base_resp, _) = h.get_html("/books").await?;
+        let (base_resp, base_html) = h.get_html("/books").await?;
         assert_eq!(base_resp.status(), StatusCode::OK);
         let strict_policy = base_resp
             .headers()
@@ -849,17 +727,19 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
             .and_then(|v| v.to_str().ok())
             .ok_or("missing x-oxshelf-shell-policy")?
             .to_owned();
-        assert!(strict_policy.starts_with("v2-strict-"));
+        assert!(strict_policy.starts_with("inertia-strict-"));
+        let base_page = crate::inertia_test::parse_page(&base_html).ok_or("missing base Inertia page")?;
+        let strict_version = base_page["version"].as_str().ok_or("missing version")?.to_owned();
 
-        // 1. Verify ALLOW_CONTENT_SCRIPTS=true disables wire:navigate (forcing full document loads)
-        //    and emits X-OxShelf-Shell-Policy: v2-full-<hash> + versioned v2.css?policy=...
+        // 1. ALLOW_CONTENT_SCRIPTS=true emits inertia-full-<hash> and changes the Inertia version so
+        //    an existing strict tab receives 409 X-Inertia-Location forcing a full document reload!
         let relaxed = Harness::new_with_extra(
             &f,
             "https://example.test/wiki",
             &[("ALLOW_CONTENT_SCRIPTS", "true")],
         )
         .await?;
-        let (rel_resp, relaxed_html) = relaxed.get_html("/books").await?;
+        let (rel_resp, _) = relaxed.get_html("/books").await?;
         assert_eq!(rel_resp.status(), StatusCode::OK);
         let relaxed_policy = rel_resp
             .headers()
@@ -867,36 +747,42 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
             .and_then(|v| v.to_str().ok())
             .ok_or("missing relaxed policy header")?;
         assert!(
-            relaxed_policy.starts_with("v2-full-"),
+            relaxed_policy.starts_with("inertia-full-"),
             "unexpected relaxed policy tag: {relaxed_policy}"
         );
-        assert!(
-            !relaxed_html.contains("wire:navigate"),
-            "ALLOW_CONTENT_SCRIPTS=true must force full document navigation without wire:navigate"
-        );
-        assert!(relaxed_html.contains(&format!("content=\"{relaxed_policy}\"")));
-        assert!(relaxed_html.contains(&format!("/wiki/dist/v2.css?policy={relaxed_policy}")));
+        let stale_spa = relaxed
+            .send(
+                Method::GET,
+                "/books",
+                &[
+                    ("x-inertia", "true"),
+                    ("x-inertia-version", strict_version.as_str()),
+                ],
+                String::new(),
+            )
+            .await?;
+        assert_eq!(stale_spa.status(), StatusCode::CONFLICT);
+        assert_eq!(stale_spa.headers()["x-inertia-location"], "/wiki/books");
 
         // 2. Tightening other CSP directives (e.g. ALLOWED_IMAGE_SOURCES) while keeping strict scripts
-        //    MUST produce a distinct v2-strict policy fingerprint so open tabs reload instead of swapping!
+        //    MUST produce a distinct inertia-strict policy fingerprint so open tabs hard-reload!
         let tighter =
             Harness::new_with_extra(&f, "https://example.test/wiki", &[("ALLOWED_IMAGE_SOURCES", "")])
                 .await?;
-        let (tight_resp, tight_html) = tighter.get_html("/books").await?;
+        let (tight_resp, _) = tighter.get_html("/books").await?;
         assert_eq!(tight_resp.status(), StatusCode::OK);
         let tight_policy = tight_resp
             .headers()
             .get("x-oxshelf-shell-policy")
             .and_then(|v| v.to_str().ok())
             .ok_or("missing tight policy header")?;
-        assert!(tight_policy.starts_with("v2-strict-"));
+        assert!(tight_policy.starts_with("inertia-strict-"));
         assert_ne!(
             tight_policy, strict_policy,
-            "tightening ALLOWED_IMAGE_SOURCES must change the v2-strict policy marker"
+            "tightening ALLOWED_IMAGE_SOURCES must change the inertia-strict policy marker"
         );
-        assert!(tight_html.contains(&format!("/wiki/dist/v2.css?policy={tight_policy}")));
 
-        // 3. Session / account switch under identical CSP MUST change the shell policy marker
+        // 3. Session / account switch under identical CSP MUST change the shell policy marker & Inertia version
         //    so a stale tab cannot SPA-swap across an authentication boundary!
         let rev_reader_role = repo
             .create_role(
@@ -931,13 +817,25 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
             .get("x-oxshelf-shell-policy")
             .and_then(|v| v.to_str().ok())
             .ok_or("missing reader policy header")?;
-        assert!(reader_policy.starts_with("v2-strict-"));
+        assert!(reader_policy.starts_with("inertia-strict-"));
         assert_ne!(
             reader_policy, strict_policy,
             "account/session switch must change shell policy marker even under identical CSP"
         );
+        let cross_account_spa = h
+            .send(
+                Method::GET,
+                "/books",
+                &[
+                    ("x-inertia", "true"),
+                    ("x-inertia-version", strict_version.as_str()),
+                ],
+                String::new(),
+            )
+            .await?;
+        assert_eq!(cross_account_spa.status(), StatusCode::CONFLICT);
 
-        // 4. Already-open ox-page-menu MUST return 404 after parent-book access is revoked,
+        // 4. Page & comments endpoints MUST return 404 after parent-book access is revoked,
         //    even when the viewer retains a direct page grant and RevisionViewAll!
         let rev_book = repo
             .create_book(
@@ -964,8 +862,12 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
         let rev_page_path = format!("/books/{}/page/{}", rev_book.entity.slug, rev_page.entity.slug);
         let (rp_resp, rp_html) = h.get_html(&rev_page_path).await?;
         assert_eq!(rp_resp.status(), StatusCode::OK);
-        assert!(rp_html.contains("id=\"pm-4\""));
-        let open_menu_snap = snapshot_for(&rp_html, "ox-page-menu")?;
+        let rp_props = crate::inertia_test::parse_props(&rp_html).ok_or("missing rp props")?;
+        assert!(
+            rp_props["screen"]["page_menu"]["revisions_url"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
 
         // Revoke view on rev_book while explicitly granting direct view on rev_page.
         perms
@@ -1021,29 +923,31 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
                 None,
             )
             .await?;
-        let (revoked_st, revoked_body) = h
-            .wire_update(json!([{
-                "snapshot": open_menu_snap,
-                "updates": {},
-                "calls": []
-            }]))
+        let (revoked_st, _) = h
+            .ui_json(
+                Method::GET,
+                &format!("/ajax/ui/pages/{}/comments", rev_page.entity.key.id),
+                None,
+            )
             .await?;
         assert_eq!(
             revoked_st,
             StatusCode::NOT_FOUND,
-            "open ox-page-menu leaked metadata after parent-book revocation: {revoked_body}"
+            "comments API leaked metadata after parent-book revocation"
         );
+        let (revoked_page_resp, _) = h.get_html(&rev_page_path).await?;
+        assert_eq!(revoked_page_resp.status(), StatusCode::NOT_FOUND);
 
-        // Legacy routes emit X-OxShelf-Shell-Policy: legacy.
+        // Settings routes also render through the unified Inertia shell with inertia-strict-* policy.
         h.sign_in_as(&f, 1).await?;
         let (settings_resp, _) = h.get_html("/settings/features").await?;
         assert_eq!(settings_resp.status(), StatusCode::OK);
-        assert_eq!(
+        assert!(
             settings_resp
                 .headers()
                 .get("x-oxshelf-shell-policy")
-                .and_then(|v| v.to_str().ok()),
-            Some("legacy")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("inertia-strict-"))
         );
 
         // 7. Verify Settings shortcut routes UsersManage-only & UserRolesManage-only managers to destinations they can open!
@@ -1070,13 +974,11 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
             .await?;
         h.sign_in_as(&f, users_mgr.id).await?;
         let (_, um_html) = h.get_html("/books").await?;
-        assert!(
-            um_html.contains("href=\"/wiki/settings/users\""),
+        let um_props = crate::inertia_test::parse_props(&um_html).ok_or("missing um props")?;
+        assert_eq!(
+            um_props["auth"]["user"]["settings_url"],
+            json!("/wiki/settings/users"),
             "UsersManage-only manager must link to /wiki/settings/users"
-        );
-        assert!(
-            !um_html.contains("href=\"/wiki/settings\""),
-            "UsersManage-only manager must not link to 403 /wiki/settings"
         );
         let (um_dest, _) = h.get_html("/settings/users").await?;
         assert_eq!(um_dest.status(), StatusCode::OK);
@@ -1104,13 +1006,11 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
             .await?;
         h.sign_in_as(&f, roles_mgr.id).await?;
         let (_, rm_html) = h.get_html("/books").await?;
-        assert!(
-            rm_html.contains("href=\"/wiki/settings/roles\""),
+        let rm_props = crate::inertia_test::parse_props(&rm_html).ok_or("missing rm props")?;
+        assert_eq!(
+            rm_props["auth"]["user"]["settings_url"],
+            json!("/wiki/settings/roles"),
             "UserRolesManage-only manager must link to /wiki/settings/roles"
-        );
-        assert!(
-            !rm_html.contains("href=\"/wiki/settings\""),
-            "UserRolesManage-only manager must not link to 403 /wiki/settings"
         );
         let (rm_dest, _) = h.get_html("/settings/roles").await?;
         assert_eq!(rm_dest.status(), StatusCode::OK);
@@ -1128,12 +1028,20 @@ async fn wave1a_policy_permissions_and_url_security() -> Result {
             .set("app-logo", &json!("https://cdn.example.test/brand.png"))
             .await?;
         let (_, https_logo_html) = h.get_html("/books").await?;
-        assert!(https_logo_html.contains("src=\"https://cdn.example.test/brand.png\""));
+        let https_props = crate::inertia_test::parse_props(&https_logo_html).ok_or("missing props")?;
+        assert_eq!(
+            https_props["app"]["logo"],
+            json!("https://cdn.example.test/brand.png")
+        );
         settings
             .set("app-logo", &json!("/uploads/images/system/brand.png"))
             .await?;
         let (_, local_logo_html) = h.get_html("/books").await?;
-        assert!(local_logo_html.contains("src=\"/wiki/uploads/images/system/brand.png\""));
+        let local_props = crate::inertia_test::parse_props(&local_logo_html).ok_or("missing props")?;
+        assert_eq!(
+            local_props["app"]["logo"],
+            json!("/wiki/uploads/images/system/brand.png")
+        );
         Ok(())
     })
     .await
@@ -1176,170 +1084,40 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
             .await?;
         }
 
-        // Full authorized count (205) and default BookStack page size (18/page -> 12 pages) must work!
+        // Full authorized catalog (205 books, including oldest & 204th) must be loaded without a 200-book cutoff!
         let (resp, books_html) = h.get_html("/books").await?;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(
-            books_html.contains("205 books"),
-            "Library summary must count all 205 authorized books"
-        );
-        assert!(
-            books_html.contains("Page 1 of 12") && books_html.contains("id=\"lib-book-pager\""),
-            "Library must preserve default 18/page pagination controls"
-        );
-
-        // Exact-title filter must find the oldest (205th by updated_at) book!
-        let lib_snap = snapshot_for(&books_html, "ox-library")?;
-        let (st, search_res) = h
-            .wire_update(json!([{
-                "snapshot": lib_snap,
-                "updates": {},
-                "calls": [{"method": "set_query", "params": ["Archive Zero Oldest"]}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let search_html = search_res["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            search_html.contains("Archive Zero Oldest") && search_html.contains("1 of 205 books"),
-            "Library filter missed book past offset 200: {search_html}"
-        );
-
-        // Paginating to page 12 renders the final books (using name sort default).
-        let (st, page12_res) = h
-            .wire_update(json!([{
-                "snapshot": lib_snap,
-                "updates": {},
-                "calls": [{"method": "go_to_page", "params": [12]}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let page12_html = page12_res["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            page12_html.contains("Page 12 of 12") && page12_html.contains("Catalog Book 204"),
-            "Library page 12 missing expected books"
-        );
-
-        // On a 205-book single page (>200), Select All must select ALL 205 books and toggle back to 0!
-        SettingsRepo::new(&repo)
-            .set("lists-page-count-books", &json!(205))
-            .await?;
-        let (_, big_page_html) = h.get_html("/books").await?;
-        let big_snap = snapshot_for(&big_page_html, "ox-library")?;
-        let (st, sel_all_res) = h
-            .wire_update(json!([{
-                "snapshot": big_snap,
-                "updates": {},
-                "calls": [{"method": "toggle_select_all", "params": []}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let sel_all_html = sel_all_res["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            sel_all_html.contains("205 selected"),
-            "Select all on 205-book page must select all 205 books, got: {sel_all_html}"
-        );
-        let sel_snap_2 = sel_all_res["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("missing sel_snap_2")?;
-        let (st, clear_all_res) = h
-            .wire_update(json!([{
-                "snapshot": sel_snap_2,
-                "updates": {},
-                "calls": [{"method": "toggle_select_all", "params": []}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let clear_all_html = clear_all_res["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            clear_all_html.contains("0 selected"),
-            "Second Select all click on 205-book page must clear all selections"
-        );
-
-        // Switching to Books tab from /shelves must encode tab=books and sync header/title/create button!
-        let (_, shelves_html) = h.get_html("/shelves").await?;
-        assert!(shelves_html.contains("id=\"lib-tabs-panel-2\""));
-        assert!(
-            shelves_html.contains("<title>Shelves | OxShelf</title>")
-                && shelves_html.contains("id=\"crumb-title\">Shelves<")
-                && shelves_html.contains("href=\"/wiki/create-shelf\"")
-                && shelves_html.contains("New shelf"),
-            "/shelves must render Shelves title, breadcrumb, and New shelf CTA"
-        );
-        let shelves_snap = snapshot_for(&shelves_html, "ox-library")?;
-        let (st, to_books_res) = h
-            .wire_update(json!([{
-                "snapshot": shelves_snap,
-                "updates": {},
-                "calls": [{"method": "switch_tab", "params": ["books"]}]
-            }]))
-            .await?;
-        assert_eq!(st, StatusCode::OK);
-        let to_books_snap: Value = serde_json::from_str(
-            to_books_res["components"][0]["snapshot"]
-                .as_str()
-                .ok_or("missing to_books snapshot")?,
-        )?;
-        assert_eq!(
-            to_books_snap["data"]["tab"],
-            json!("books"),
-            "switching to Books from /shelves must encode tab=books in URL state"
-        );
-        let dispatches = to_books_res["components"][0]["effects"]["dispatches"]
+        let books_props = crate::inertia_test::parse_props(&books_html).ok_or("missing books props")?;
+        let catalog = books_props["screen"]["books"]
             .as_array()
-            .cloned()
-            .unwrap_or_default();
-        assert!(
-            dispatches.iter().any(|ev| {
-                ev.get("name").and_then(Value::as_str) == Some("ox-library-tab")
-                    && ev["params"]["breadcrumb"] == json!("Books")
-                    && ev["params"]["title"] == json!("Books | OxShelf")
-                    && ev["params"]["new_url"] == json!("/wiki/create-book")
-                    && ev["params"]["new_label"] == json!("New book")
-            }),
-            "switch_tab('books') must dispatch ox-library-tab with Books header metadata: {dispatches:?}"
-        );
-        let to_books_html = to_books_res["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            to_books_html.contains("data-ox-lib-crumb=\"Books\"")
-                && to_books_html.contains("data-ox-lib-title=\"Books | OxShelf\"")
-                && to_books_html.contains("data-ox-lib-new-url=\"/wiki/create-book\"")
-                && to_books_html.contains("data-ox-lib-new-label=\"New book\""),
-            "switch_tab('books') render must embed synced Books header metadata"
-        );
+            .ok_or("missing screen.books")?;
+        assert_eq!(catalog.len(), 205, "Library must include all 205 authorized books");
+        assert!(catalog.iter().any(|b| b["name"] == "Archive Zero Oldest"));
+        assert!(catalog.iter().any(|b| b["name"] == "Catalog Book 204"));
+
+        // /shelves, /shelves?tab=books, and /books?tab=shelves sync tab, title, breadcrumb, and create CTA!
+        let (_, shelves_html) = h.get_html("/shelves").await?;
+        let shelves_props = crate::inertia_test::parse_props(&shelves_html).ok_or("missing shelves props")?;
+        assert_eq!(shelves_props["screen"]["initialTab"], json!("shelves"));
+        assert!(shelves_html.contains("<title>Shelves — OxShelf</title>"));
+        assert_eq!(shelves_props["shell"]["newUrl"], json!("/wiki/create-shelf"));
+        assert_eq!(shelves_props["shell"]["newLabel"], json!("New shelf"));
+
         let (_, restored_books_html) = h.get_html("/shelves?tab=books").await?;
-        assert!(
-            restored_books_html.contains("id=\"lib-tabs-panel-1\"")
-                && restored_books_html.contains("id=\"lib-table\""),
-            "reloading /shelves?tab=books must restore Books tab"
-        );
-        assert!(
-            restored_books_html.contains("<title>Books | OxShelf</title>")
-                && restored_books_html.contains("id=\"crumb-title\">Books<")
-                && restored_books_html.contains("href=\"/wiki/create-book\"")
-                && restored_books_html.contains("New book")
-                && !restored_books_html.contains("New shelf"),
-            "reloading /shelves?tab=books must render Books title, breadcrumb, and New book CTA"
-        );
+        let restored_books_props =
+            crate::inertia_test::parse_props(&restored_books_html).ok_or("missing restored books props")?;
+        assert_eq!(restored_books_props["screen"]["initialTab"], json!("books"));
+        assert!(restored_books_html.contains("<title>Books — OxShelf</title>"));
+        assert_eq!(restored_books_props["shell"]["newUrl"], json!("/wiki/create-book"));
+        assert_eq!(restored_books_props["shell"]["newLabel"], json!("New book"));
+
         let (_, restored_shelves_html) = h.get_html("/books?tab=shelves").await?;
-        assert!(
-            restored_shelves_html.contains("id=\"lib-tabs-panel-2\"")
-                && restored_shelves_html.contains("<title>Shelves | OxShelf</title>")
-                && restored_shelves_html.contains("id=\"crumb-title\">Shelves<")
-                && restored_shelves_html.contains("href=\"/wiki/create-shelf\"")
-                && restored_shelves_html.contains("New shelf")
-                && !restored_shelves_html.contains("New book"),
-            "loading /books?tab=shelves must render Shelves title, breadcrumb, and New shelf CTA"
-        );
+        let restored_shelves_props =
+            crate::inertia_test::parse_props(&restored_shelves_html).ok_or("missing restored shelves props")?;
+        assert_eq!(restored_shelves_props["screen"]["initialTab"], json!("shelves"));
+        assert!(restored_shelves_html.contains("<title>Shelves — OxShelf</title>"));
+        assert_eq!(restored_shelves_props["shell"]["newUrl"], json!("/wiki/create-shelf"));
+        assert_eq!(restored_shelves_props["shell"]["newLabel"], json!("New shelf"));
 
         // Batch APIs must deduplicate repeated input IDs across 500-ID chunk boundaries.
         let shelf = repo
@@ -1404,15 +1182,24 @@ async fn wave1a_library_full_catalog_and_pagination() -> Result {
         }
         let (r1, recent1) = h.get_html("/pages/recently-updated").await?;
         assert_eq!(r1.status(), StatusCode::OK);
+        let recent1_props = crate::inertia_test::parse_props(&recent1).ok_or("missing recent1 props")?;
         assert!(
-            recent1.contains("rel=\"next\"") && recent1.contains("page=2"),
-            "Recently Updated page 1 must render Next link"
+            recent1_props["screen"]["next_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("page=2")),
+            "Recently Updated page 1 must provide next_url with page=2: {}",
+            recent1_props["screen"]
         );
         let (r2, recent2) = h.get_html("/pages/recently-updated?page=2").await?;
         assert_eq!(r2.status(), StatusCode::OK);
+        let recent2_props = crate::inertia_test::parse_props(&recent2).ok_or("missing recent2 props")?;
         assert!(
-            recent2.contains("rel=\"prev\"") && recent2.contains("page=1") && recent2.contains("Page 2"),
-            "Recently Updated page 2 must render Previous link"
+            recent2_props["screen"]["prev_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("page=1"))
+                && recent2_props["screen"]["page"] == json!(2),
+            "Recently Updated page 2 must provide prev_url with page=1: {}",
+            recent2_props["screen"]
         );
         Ok(())
     })

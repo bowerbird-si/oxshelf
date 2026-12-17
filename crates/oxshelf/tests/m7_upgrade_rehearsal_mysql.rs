@@ -135,14 +135,9 @@ impl HttpReply {
 
     fn csrf(&self) -> Result<String> {
         let html = self.text()?;
-        let marker = r#"name="_token" value=""#;
-        let (_, tail) = html
-            .split_once(marker)
-            .ok_or_else(|| io::Error::other("missing CSRF token"))?;
-        let (token, _) = tail
-            .split_once('"')
-            .ok_or_else(|| io::Error::other("unterminated CSRF token"))?;
-        Ok(token.to_owned())
+        crate::inertia_test::extract_csrf(html)
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("missing CSRF token").into())
     }
 }
 
@@ -766,7 +761,7 @@ async fn sequential_bookstack_to_oxshelf_upgrade_rehearsal() -> Result {
             ("/books/shared-book", "CI Rehearsal Book 1"),
             ("/books/shared-book/chapter/shared-chapter", "CI Rehearsal Chapter 1"),
             ("/books/shared-book/page/shared-page", "CI Rehearsal Page One"),
-            ("/books/shared-book/page/shared-page", "CI rehearsal comment"),
+            ("/ajax/ui/pages/1/comments", "CI rehearsal comment"),
             ("/books/shared-book/chapter/shared-chapter/references", "CI Rehearsal Page 1"),
         ] {
             let rep = viewer.get(path).await?;

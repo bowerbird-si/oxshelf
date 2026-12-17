@@ -85,6 +85,7 @@ async fn show(req: &WebRequest<'_>, book: Option<&str>, kind: EntityType, slug: 
         view,
         json!({name: data, "references": references, "page_title": target.name}),
     )
+    .await
 }
 
 async fn maintenance(req: &WebRequest<'_>) -> Result<Response> {
@@ -96,10 +97,21 @@ async fn maintenance(req: &WebRequest<'_>) -> Result<Response> {
         return Err(forbidden());
     }
     let counts = TrashCan::new(&req.app.repo).trashed_counts(actor).await?;
+    let cleanup_images_warning = req
+        .ctx
+        .session
+        .get("cleanup-images-warning")
+        .and_then(serde_json::Value::as_str);
     req.render(
         "settings.maintenance",
-        json!({"recycle_stats": counts, "version": crate::version(), "page_title": "Maintenance"}),
+        json!({
+            "recycle_stats": counts,
+            "version": crate::version(),
+            "page_title": "Maintenance",
+            "cleanup_images_warning": cleanup_images_warning,
+        }),
     )
+    .await
 }
 
 async fn cleanup_images(req: &mut WebRequest<'_>) -> Result<Response> {

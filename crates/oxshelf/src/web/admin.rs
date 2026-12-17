@@ -271,7 +271,7 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             req.render(
                 "settings.roles.index",
                 json!({"roles":list,"list_options":preferred_list_options("roles", field, descending),"page_title":"Roles"}),
-            )
+            ).await
         }
         ["new"] if get(req) => {
             let source = if let Some(id) = req.query.get("copy_from").and_then(|v| v.parse().ok()) {
@@ -286,6 +286,7 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "settings.roles.create",
                 json!({"role":source,"page_title":"Create New Role"}),
             )
+            .await
         }
         ["delete", id] => {
             let id = number(id)?;
@@ -348,6 +349,7 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "settings.roles.delete",
                 json!({"role":role_data,"roles":options,"page_title":"Delete Role"}),
             )
+            .await
         }
         ["new"] | [_] => {
             let id = if path[0] == "new" {
@@ -378,10 +380,12 @@ async fn roles(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 let mut role_data = role_view(&role, &repo.role_grants(actor, id).await?);
                 role_data["users_count"] = json!(assigned_users.len());
                 role_data["users"] = json!(assigned_users);
-                return req.render(
-                    "settings.roles.edit",
-                    json!({"role":role_data,"page_title":"Edit Role"}),
-                );
+                return req
+                    .render(
+                        "settings.roles.edit",
+                        json!({"role":role_data,"page_title":"Edit Role"}),
+                    )
+                    .await;
             }
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
                 return Err(method_not_allowed());
@@ -487,17 +491,22 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "settings.users.index",
                 json!({"users":list,"list_options":list_options,"page_title":"Users"}),
             )
+            .await
         }
-        ["create"] if get(req) => req.render(
-            "users.create",
-            json!({"roles":options,"auth_method":standard,"page_title":"Create User"}),
-        ),
+        ["create"] if get(req) => {
+            req.render(
+                "users.create",
+                json!({"roles":options,"auth_method":standard,"page_title":"Create User"}),
+            )
+            .await
+        }
         [id, "delete"] if get(req) => {
             let user = repo.user(number(id)?).await?.ok_or_else(missing)?;
             req.render(
                 "users.delete",
                 json!({"user":user_view(&user,&[]),"page_title":"Delete User"}),
             )
+            .await
         }
         [id] if req.method == Method::DELETE && *id != "create" => {
             let id = number(id)?;
@@ -569,7 +578,7 @@ async fn users(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 user["api_tokens"] = json!(tokens);
                 let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
                 return req.render("users.edit",json!({"user":user,"model":user,"roles":options,"resend_invite":resend_invite,
-                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":super::social::active_drivers_map(req.app),"mfa_methods":mfa_methods,"can_manage_api_tokens":tokens.is_some(),"page_title":"User Profile"}));
+                    "auth_method":if target.is_guest() {"system"} else {standard},"active_social_drivers":super::social::active_drivers_map(req.app),"mfa_methods":mfa_methods,"can_manage_api_tokens":tokens.is_some(),"page_title":"User Profile"})).await;
             }
             if !matches!((id, &req.method), (None, &Method::POST) | (Some(_), &Method::PUT)) {
                 return Err(method_not_allowed());
@@ -736,7 +745,7 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         ["delete"] if get(req) => req.render(
             "users.account.delete",
             json!({"category":"profile","page_title":"Delete My Account"}),
-        ),
+        ).await,
         ["shortcuts"] if get(req) => {
             let enabled = settings
                 .get_user(id, "ui-shortcuts-enabled")
@@ -758,7 +767,7 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                     "shortcuts": shortcuts,
                     "page_title": "UI Shortcut Preferences",
                 }),
-            )
+            ).await
         }
         ["shortcuts"] if req.method == Method::PUT => {
             let enabled = checked(req.form.text("enabled"));
@@ -785,17 +794,24 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             req.render(
                 "users.account.profile",
                 json!({"model":model,"category":"profile","page_title":"Profile Details"}),
-            )
+            ).await
         }
         ["interface"] if get(req) => req.render(
             "users.account.interface",
             json!({"category":"interface","named_locations":super::m4c_themes::named_locations(req),"page_title":"Interface Preferences"}),
-        ),
+        ).await,
         ["auth"] if get(req) => {
             let mut user = user_view(member.user(), &[]);
             if member.has(Permission::AccessApi) {
                 user["api_tokens"] = json!(super::api_tokens_web::listing(req, id).await?);
             }
+            let connected_social: Vec<String> = SocialAccountRepo::new(repo)
+                .list_for_user(id)
+                .await?
+                .into_iter()
+                .map(|row| row.driver)
+                .collect();
+            user["social_accounts"] = json!(connected_social);
             let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
             let mcp_connections = if req.app.config.mcp().enabled {
                 let origin_name = req
@@ -823,9 +839,10 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "users.account.auth",
                 json!({
                     "category":"auth","mfa_methods":mfa_methods,"auth_method":auth_method,"active_social_drivers":super::social::active_drivers_map(req.app),
+                    "social_accounts":connected_social,
                     "token_user":user,"mcp_enabled":req.app.config.mcp().enabled,"mcp_connections":mcp_connections,"page_title":"Access & Security",
                 }),
-            )
+            ).await
         }
         ["mcp-connections", grant_id, "revoke"] if req.app.config.mcp().enabled => {
             if req.method != Method::POST {
@@ -1042,7 +1059,7 @@ async fn settings(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
         } else {
             Vec::new()
         };
-        return req.render(&view,json!({"category":category,"version":crate::version(),"guest_user":user_view(guest.user(),&[]),"roles":roles,"page_title":"Settings"}));
+        return req.render(&view,json!({"category":category,"version":crate::version(),"guest_user":user_view(guest.user(),&[]),"roles":roles,"page_title":"Settings"})).await;
     }
     if req.method != Method::POST {
         return Err(method_not_allowed());
@@ -1395,6 +1412,7 @@ async fn recycle(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 "settings.recycle-bin.index",
                 json!({"deletions":deletions,"page_title":"Recycle Bin"}),
             )
+            .await
         }
         ["empty"] if req.method == Method::POST => {
             trash.empty_recycle_bin(actor).await?;
@@ -1415,6 +1433,7 @@ async fn recycle(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 &format!("settings.recycle-bin.{action}"),
                 json!({"deletion":deletion,"parent_deletion":parent_deletion,"page_title":"Recycle Bin"}),
             )
+            .await
         }
         [id, "restore"] if req.method == Method::POST => {
             trash.restore_from_deletion(actor, number(id)?).await?;
@@ -1499,6 +1518,7 @@ pub(super) async fn dispatch(req: &mut WebRequest<'_>, path: &[&str]) -> Result<
                 json!({"user":profile, "activity":activity,
                 "asset_counts":counts,"recently_created":recent,"page_title":user.name}),
             )
+            .await
         }
         _ => Err(missing()),
     }
@@ -1513,5 +1533,5 @@ pub(super) async fn select_users(req: &WebRequest<'_>) -> Result<Response> {
         .iter()
         .map(|user| user_view(user, &[]))
         .collect();
-    req.render("form.user-select-list", json!({"users":users}))
+    req.render("form.user-select-list", json!({"users":users})).await
 }

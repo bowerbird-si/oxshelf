@@ -650,15 +650,9 @@ fn session_cookie(headers: &axum::http::HeaderMap) -> Result<String> {
 }
 
 fn extract_csrf(html: &str) -> Result<String> {
-    let needle = r#"name="_token" value=""#;
-    let start = html
-        .find(needle)
-        .ok_or_else(|| io::Error::other("missing CSRF input"))?
-        + needle.len();
-    let end = html[start..]
-        .find('"')
-        .ok_or_else(|| io::Error::other("unterminated CSRF input"))?;
-    Ok(html[start..start + end].to_owned())
+    crate::inertia_test::extract_csrf(html)
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("missing CSRF input").into())
 }
 
 #[tokio::test]

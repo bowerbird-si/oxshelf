@@ -1114,13 +1114,7 @@ impl Reply {
     }
 
     fn token(&self) -> Result<&str> {
-        let marker = "name=\"_token\" value=\"";
-        let token = self
-            .text
-            .split_once(marker)
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .map(|(token, _)| token)
-            .ok_or("missing CSRF token in HTML")?;
+        let token = crate::inertia_test::extract_csrf(&self.text).ok_or("missing CSRF token in HTML")?;
         assert_eq!(token.len(), 40);
         Ok(token)
     }
@@ -1345,8 +1339,11 @@ async fn oidc_guard_login_views_auto_initiate_and_methods() -> Result<()> {
         let mut oc = oidc_srv.client();
         let page = oc.get("/login").await?;
         page.status(200);
-        assert!(page.text.contains("/oidc/login"));
-        assert!(page.text.contains("Corp SSO"));
+        let page_props =
+            crate::inertia_test::parse_props(&page.text).ok_or("expected Inertia login props")?;
+        assert_eq!(page_props["auth_method"], "oidc");
+        assert_eq!(page_props["mode"], "standard");
+        assert_eq!(page_props["app"]["oidcName"], "Corp SSO");
         let csrf = page.token()?.to_owned();
         let blocked_pw = oc
             .post_form(
@@ -1373,13 +1370,17 @@ async fn oidc_guard_login_views_auto_initiate_and_methods() -> Result<()> {
         let mut ac = auto_srv.client();
         let auto_page = ac.get("/login").await?;
         auto_page.status(200);
-        assert!(auto_page.text.contains("document.forms['login-form'].submit()"));
-        assert!(auto_page.text.contains("/oidc/login"));
+        let auto_props =
+            crate::inertia_test::parse_props(&auto_page.text).ok_or("expected Inertia initiate props")?;
+        assert_eq!(auto_props["mode"], "initiate");
+        assert_eq!(auto_props["auth_method"], "oidc");
         assert!(auto_page.text.contains("nonce=\""));
         let prevented = ac.get("/login?prevent_auto_init=true").await?;
         prevented.status(200);
-        assert!(!prevented.text.contains("document.forms['login-form'].submit()"));
-        assert!(prevented.text.contains("Corp SSO"));
+        let prevented_props =
+            crate::inertia_test::parse_props(&prevented.text).ok_or("expected Inertia props")?;
+        assert_eq!(prevented_props["mode"], "standard");
+        assert_eq!(prevented_props["app"]["oidcName"], "Corp SSO");
 
         // A failed callback flashes an error; the next /login must show it instead of
         // auto-submitting to the IdP again (no /login -> IdP -> /login loop).
@@ -1388,12 +1389,15 @@ async fn oidc_guard_login_views_auto_initiate_and_methods() -> Result<()> {
         assert_eq!(failed.location()?, "/login");
         let after_error = ac.get("/login").await?;
         after_error.status(200);
-        assert!(!after_error.text.contains("document.forms['login-form'].submit()"));
-        assert!(after_error.text.contains("Corp SSO"));
+        let after_props =
+            crate::inertia_test::parse_props(&after_error.text).ok_or("expected Inertia props")?;
+        assert_eq!(after_props["mode"], "standard");
+        assert_eq!(after_props["app"]["oidcName"], "Corp SSO");
         // The error is consumed once; a later visit auto-initiates again.
         let again = ac.get("/login").await?;
         again.status(200);
-        assert!(again.text.contains("document.forms['login-form'].submit()"));
+        let again_props = crate::inertia_test::parse_props(&again.text).ok_or("expected Inertia props")?;
+        assert_eq!(again_props["mode"], "initiate");
 
         // Active Socialite driver disables auto-initiate.
         let auto_with_social = Server::start(
@@ -1410,9 +1414,10 @@ async fn oidc_guard_login_views_auto_initiate_and_methods() -> Result<()> {
         let mut sc = auto_with_social.client();
         let both_page = sc.get("/login").await?;
         both_page.status(200);
-        assert!(!both_page.text.contains("document.forms['login-form'].submit()"));
-        assert!(both_page.text.contains("/oidc/login"));
-        assert!(both_page.text.contains("/login/service/google"));
+        let both_props = crate::inertia_test::parse_props(&both_page.text).ok_or("expected Inertia props")?;
+        assert_eq!(both_props["mode"], "standard");
+        assert_eq!(both_props["auth_method"], "oidc");
+        assert!(both_props["social_drivers"].get("google").is_some());
 
         Ok(())
     })
@@ -2423,10 +2428,12 @@ async fn socialite_all_ten_drivers_end_to_end() -> Result<()> {
             "google", "github", "slack", "facebook", "azure", "okta", "gitlab", "twitch", "discord",
             "twitter",
         ];
+        let login_props =
+            crate::inertia_test::parse_props(&login_html.text).ok_or("expected Inertia login props")?;
         for driver in drivers {
             assert!(
-                login_html.text.contains(&format!("/login/service/{driver}")),
-                "missing login button for {driver}"
+                login_props["social_drivers"].get(driver).is_some(),
+                "missing login driver prop for {driver}"
             );
         }
 
@@ -2604,8 +2611,15 @@ async fn socialite_matrix_errors_csrf_escaping_register_hardening_and_ui() -> Re
         bad.status(302);
         assert_eq!(bad.location()?, "/login");
         let err_html = err_client.get("/login").await?;
-        assert!(err_html.text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!err_html.text.contains("<script>alert(1)</script>"));
+        let err_props =
+            crate::inertia_test::parse_props(&err_html.text).ok_or("expected Inertia login props")?;
+        assert!(
+            err_props["flash"]["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("<script>alert(1)</script>")),
+            "expected flash error prop containing provider description"
+        );
 
         // 8d. OAuth 2.0 state mismatch / replay, wrong driver callback, and Twitter OAuth 1.0a token replay.
         let mut csrf_c = srv.client();
@@ -2650,11 +2664,17 @@ async fn socialite_matrix_errors_csrf_escaping_register_hardening_and_ui() -> Re
         let mut admin_c = srv.client();
         admin_c.login_standard(ADMIN_EMAIL, ADMIN_PASS).await?.status(302);
 
-        // Before linking: `/my-account/auth` shows Connect for google, no Disconnect form.
+        // Before linking: `/my-account/auth` exposes google in active_social_drivers and not in connected_social.
         let acct_before = admin_c.get("/my-account/auth").await?;
         acct_before.status(200);
-        assert!(acct_before.text.contains("/login/service/google\""));
-        assert!(!acct_before.text.contains("/login/service/google/detach"));
+        let before_props = crate::inertia_test::parse_props(&acct_before.text)
+            .ok_or("expected Inertia Account/Auth props")?;
+        assert!(before_props["active_social_drivers"].get("google").is_some());
+        assert!(
+            !before_props["social_accounts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "google"))
+        );
 
         // Row 2: Signed-in + unlinked -> attaches with avatar="" and redirects `/my-account/auth#social_accounts` (underscore).
         let start_attach = admin_c.get("/login/service/google").await?;
@@ -2670,13 +2690,25 @@ async fn socialite_matrix_errors_csrf_escaping_register_hardening_and_ui() -> Re
         attached.status(302);
         assert_eq!(attached.location()?, "/my-account/auth#social_accounts");
 
-        // UI after linking: `/my-account/auth` shows Disconnect form; `/settings/users/1` shows Connected.
+        // UI after linking: `/my-account/auth` and `/settings/users/1` list google as connected.
         let acct_after = admin_c.get("/my-account/auth").await?;
         acct_after.status(200);
-        assert!(acct_after.text.contains("/login/service/google/detach"));
+        let after_props = crate::inertia_test::parse_props(&acct_after.text)
+            .ok_or("expected Inertia Account/Auth props")?;
+        assert!(
+            after_props["social_accounts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "google"))
+        );
         let edit_user = admin_c.get("/settings/users/1").await?;
         edit_user.status(200);
-        assert!(edit_user.text.contains("Connected"));
+        let edit_props =
+            crate::inertia_test::parse_props(&edit_user.text).ok_or("expected Inertia UserForm props")?;
+        assert!(
+            edit_props["user"]["social_accounts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "google"))
+        );
 
         // Row 3: Signed-in + already linked to THIS user -> errors.social_account_existing -> `#social_accounts`.
         let start_r3 = admin_c.get("/login/service/google").await?;
@@ -2806,7 +2838,9 @@ async fn socialite_matrix_errors_csrf_escaping_register_hardening_and_ui() -> Re
             .await?;
         let reg_view = srv.client().get("/register").await?;
         reg_view.status(200);
-        assert!(reg_view.text.contains("/register/service/google"));
+        let reg_props =
+            crate::inertia_test::parse_props(&reg_view.text).ok_or("expected Inertia Auth/Register props")?;
+        assert!(reg_props["social_drivers"]["google"].is_string());
 
         // Empty name falls back to local part `noname`.
         social_mock.set_profile(

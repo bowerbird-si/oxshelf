@@ -49,10 +49,11 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 )
                 .await?;
             req.render("attachments.manager-link-form", json!({"page_id": page}))
+                .await
         }
         (["edit", id], &Method::GET) => {
             let row = service.editable(req.member()?, record_id(id)?).await?;
-            render_edit(req, row)
+            render_edit(req, row).await
         }
         ([id], &Method::PUT) => {
             let row = service
@@ -66,7 +67,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                         .filter(|s| !s.is_empty()),
                 )
                 .await?;
-            render_edit(req, row)
+            render_edit(req, row).await
         }
         (["get", "page", id], &Method::GET) => {
             let rows = service.list(req.actor()?, page_id(id)?).await?;
@@ -90,6 +91,7 @@ async fn manage(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
             req.ctx.permissions.extend(grants);
             let attachments: Vec<Value> = rows.iter().map(|row| list_item(req, row)).collect();
             req.render("attachments.manager-list", json!({"attachments": attachments}))
+                .await
         }
         (["sort", "page", id], &Method::PUT) => {
             let order = req
@@ -134,10 +136,11 @@ fn field<'a>(req: &'a WebRequest<'_>, bookstack: &str, alias: &str) -> &'a str {
     req.form.get(bookstack).unwrap_or_else(|| req.form.text(alias))
 }
 
-fn render_edit(req: &WebRequest<'_>, row: Attachment) -> Result<Response> {
+async fn render_edit(req: &WebRequest<'_>, row: Attachment) -> Result<Response> {
     let mut data = json!(row);
     data["path"] = json!(row.external_url());
     req.render("attachments.manager-edit-form", json!({"attachment": data}))
+        .await
 }
 
 fn list_item(req: &WebRequest<'_>, row: &Attachment) -> Value {

@@ -34,7 +34,7 @@ DB_SSL_CA=/srv/oxshelf/db-ca.pem
 | `APP_ENV` | `production` | Unset or blank defaults to `production`. Non-`local`/non-`testing` environments enforce HTTPS for `APP_URL` when `MCP_ENABLED=true`. `demo` enables demo restrictions on admin API endpoints. |
 | `APP_URL` | `http://localhost` | Must be canonical `http://` or `https://` with a host, no userinfo, no query or fragment, no backslashes or percent-encoded path tricks, no `//`, and no `.` or `..` segments. Its path becomes both the URL base and the router mount prefix (for example `/kb`). |
 | `APP_NAME` | `BookStack` (in DB settings) | Used as a fallback OpenTelemetry service name and protected against MCP look-alike client names. |
-| `APP_KEY` | unset | 32-byte key as `base64:<44 chars>` or 32 raw bytes. Required for MFA (`mfa_values`), SAML2 ACS handoffs, signed webhook secret encryption and one-time reveals, and multi-worker OxWire snapshot verification. Invalid lengths or base64 return `ConfigError::Invalid("APP_KEY")`. |
+| `APP_KEY` | unset | 32-byte key as `base64:<44 chars>` or 32 raw bytes. Required for MFA (`mfa_values`), SAML2 ACS handoffs, and signed webhook secret encryption and one-time reveals. Invalid lengths or base64 return `ConfigError::Invalid("APP_KEY")`. |
 | `APP_TIMEZONE` | `UTC` | IANA timezone name (validated via `jiff`) used for calendar dates and API token expiry checks. |
 | `APP_DISPLAY_TIMEZONE` | `APP_TIMEZONE` | IANA timezone name for displayed timestamps. |
 | `APP_LANG` | `en` | Default locale code across the 53 bundled BookStack catalogs. |

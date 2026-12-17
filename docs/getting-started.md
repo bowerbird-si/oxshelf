@@ -16,13 +16,13 @@ Install OxShelf, configure a SQLite, PostgreSQL, MySQL 8.0+, or MariaDB 10.6+ da
 Install the single binary from crates.io:
 
 ```sh
-cargo install --locked oxshelf@0.2
+cargo install --locked oxshelf@0.3
 ```
 
 Or use one of the prebuilt distribution channels:
 
 - **Prebuilt Linux archives (`x86_64` and `aarch64`):** Download a verified tarball from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases) and extract the `oxshelf` binary.
-- **OCI container image:** Pull `ghcr.io/bowerbird-si/oxshelf:0.2.3` (see [Container deployment with `/data` volume](cli-and-operations.md#container-deployment-with-data-volume)).
+- **OCI container image:** Pull `ghcr.io/bowerbird-si/oxshelf:0.3.0` (see [Container deployment with `/data` volume](cli-and-operations.md#container-deployment-with-data-volume)).
 - **From source:**
   ```sh
   git clone https://github.com/bowerbird-si/oxshelf.git
@@ -40,7 +40,7 @@ Generate a 32-byte base64 `APP_KEY` first:
 printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)"
 ```
 
-`APP_KEY` is required for MFA enrollment and verification, SAML 2.0 ACS handoffs, signed webhook encryption and one-time secret reveals, and multi-worker OxWire snapshot verification.
+`APP_KEY` is required for MFA enrollment and verification, SAML 2.0 ACS handoffs, and signed webhook encryption and one-time secret reveals.
 
 ### Option 1: SQLite (single node, zero external database)
 
@@ -156,7 +156,7 @@ Once signed in, press `Cmd+K` / `Ctrl+K` to open the command palette, `E` on any
 
 ## Embedded runtime assets and `OXSHELF_DATA_DIR`
 
-The compiled `oxshelf` binary embeds read-only Blade views, SVG icons, 53 JSON translation catalogs, and license texts. It also embeds the Basecoat v2 shell, the lazy Tiptap/CodeMirror/Mermaid editor bundle, the self-hosted Scalar OpenAPI reference bundle, the BookStack export stylesheet, and root images.
+The compiled `oxshelf` binary embeds read-only Blade views, SVG icons, 53 JSON translation catalogs, and license texts. It also embeds the Inertia.js + Vue 3 application bundle (with code-split TipTap v3 / CodeMirror 6 / Mermaid chunks), the self-hosted Scalar OpenAPI reference bundle, the BookStack export stylesheet, and root images.
 
 At startup, `RuntimeAssets::resolve` checks `OXSHELF_DATA_DIR`:
 
@@ -168,7 +168,6 @@ Operator-owned mutable state always stays inside `OXSHELF_DATA_DIR`:
 - `.env` — deployment configuration (`0600`)
 - `storage/framework/cache/data` — file cache
 - `storage/framework/sessions` — file sessions
-- `storage/framework/oxwire-tmp` — private temporary upload staging for OxWire media components
 - `storage/framework/webhook-reveals` — ephemeral AEAD-encrypted one-time webhook secret reveals (`0700` dir, `0600` files)
 - `storage/uploads/images` — secure and restricted image uploads (`local_secure`, `local_secure_restricted`)
 - `storage/uploads/files` — private attachments and pending ZIP imports

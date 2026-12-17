@@ -6,6 +6,8 @@ mod auth;
 mod block_editor;
 mod duplicates;
 mod graph;
+mod inertia;
+mod inertia_api;
 mod input;
 mod ldap;
 mod m2;
@@ -23,7 +25,6 @@ mod openapi;
 mod saml2;
 mod social;
 mod wiki;
-mod wire;
 
 use self::input::{Fields, ParsedBody, QueryParams, UploadLimiter, UploadPermit, UploadedFile};
 use crate::Services;
@@ -84,10 +85,9 @@ pub struct WebApp {
     repo: Repository,
     services: Services,
     views: ViewEngine,
+    inertia_assets: inertia::InertiaAssets,
     public: PathBuf,
     theme: m4c_themes::ActiveTheme,
-    wire: tokio::sync::OnceCell<Router>,
-    wire_key: [u8; 32],
     root: PathBuf,
     media_storage: oxshelf_core::media::MediaStorage,
     secure: bool,
@@ -172,7 +172,8 @@ impl WebApp {
                 .ok()
                 .map(Arc::new),
         };
-        let wire_key = config.app_key().map_or_else(rand::random, |key| *key.as_bytes());
+        let public = assets.root().join("public");
+        let inertia_assets = inertia::InertiaAssets::load(&public);
         let embeddings: Option<Arc<dyn EmbeddingProvider>> =
             HttpEmbeddingProvider::from_config(config.embeddings()).map(|p| Arc::new(p) as _);
         let embeddings_enabled = Arc::new(AtomicBool::new(embeddings.is_some()));
@@ -196,10 +197,9 @@ impl WebApp {
             activity_queue,
             services,
             views,
+            inertia_assets,
             theme,
-            wire: Default::default(),
-            wire_key,
-            public: assets.root().join("public"),
+            public,
             root: root.to_path_buf(),
             secure,
             locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -458,8 +458,6 @@ fn maybe_spawn_cache_gc(app: &Arc<WebApp>) {
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
     csrf: String,
-    #[serde(default, alias = "audit_wire", skip_serializing_if = "Map::is_empty")]
-    wire: Map<String, Value>,
     user_id: Option<u32>,
     #[serde(default)]
     security_epoch: u64,
@@ -672,8 +670,6 @@ struct WebRequest<'a> {
     form: Fields,
     // Keep typed JSON alongside the scalar form projection.
     json_body: Option<Value>,
-    wire_body: Option<Bytes>,
-    wire_editable_pages: Vec<u64>,
     editor_body: Option<Bytes>,
     files: Vec<UploadedFile>,
     _upload_permit: Option<UploadPermit>,
@@ -692,7 +688,12 @@ impl WebRequest<'_> {
         self.actor()?.filter_member()
     }
 
-    fn render(&self, view: &str, mut data: Value) -> Result<Response> {
+    async fn render(&self, view: &str, mut data: Value) -> Result<Response> {
+        if self.app.uses_v2_shell()
+            && let Some(response) = inertia::render_view(self, view, &data).await?
+        {
+            return Ok(response);
+        }
         m4c_themes::apply_layout(self, view, &mut data);
         self.app
             .views
@@ -709,7 +710,7 @@ impl WebRequest<'_> {
             })
     }
 
-    fn error(&self, failure: Failure, ajax: bool) -> Response {
+    async fn error(&self, failure: Failure, ajax: bool) -> Response {
         let (status, message) = match failure {
             Failure::Status(status) => (status, status.canonical_reason().unwrap_or("Page Expired")),
             Failure::Invalid(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
@@ -732,7 +733,7 @@ impl WebRequest<'_> {
         } else {
             json!({})
         };
-        match self.render(view, data) {
+        match self.render(view, data).await {
             Ok(mut response) => {
                 *response.status_mut() = status;
                 response
@@ -742,7 +743,11 @@ impl WebRequest<'_> {
     }
 
     fn redirect(&self, path: &str) -> Response {
-        redirect(&self.app.location(path))
+        inertia::redirect_response(self, &self.app.location(path))
+    }
+
+    fn external_redirect(&self, url: &str) -> Response {
+        inertia::external_location(self, url)
     }
 
     fn validation(&mut self, destination: &str, field: &str, message: &str, keep: &[&str]) -> Response {
@@ -777,9 +782,8 @@ impl WebRequest<'_> {
             }
         }
         self.session.old = old;
-        self.session
-            .errors
-            .insert("default".into(), json!({field: [message]}));
+        let bag = inertia::error_bag_name(self).to_owned();
+        self.session.errors.insert(bag, json!({field: [message]}));
         self.session.flash.insert("error".into(), json!(message));
         self.redirect(destination)
     }
@@ -791,7 +795,6 @@ impl WebRequest<'_> {
     fn sign_in(&mut self, actor: Option<&UserContext>) {
         self.rotate = true;
         self.session.csrf = token();
-        wire::seed_binding(&mut self.session.wire, token());
         self.session.user_id = actor.map(UserContext::id);
         self.session.security_epoch = actor.map_or(0, UserContext::security_epoch);
         self.session.context_bookshelf_id = None;
@@ -1074,7 +1077,7 @@ fn static_file(app: &WebApp, file: &str, raw_query: &[u8]) -> Response {
     let Ok((mime, bytes)) = result else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let cache = if input::query_has_version(raw_query) {
+    let cache = if input::query_has_version(raw_query) || file.starts_with("dist/app/assets/") {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
@@ -1237,10 +1240,6 @@ async fn serve_request(app: Arc<WebApp>, request: Request) -> Response {
         let mut response = m4c_themes::public_asset(&app.theme, asset_path, &parts.method).await;
         headers(&mut response, &nonce, false, &app.config);
         response
-    } else if wire::is_asset_path(&path) && (parts.method == Method::GET || head) {
-        let mut response = wire::asset(&app, parts.method.clone(), &path, &raw_query_str).await;
-        headers(&mut response, &nonce, false, &app.config);
-        response
     } else if (parts.method == Method::GET || head)
         && let Some(mut response) = meta::dispatch(&app, &path, &parts.headers, &nonce)
             .await
@@ -1296,36 +1295,15 @@ async fn dynamic(
     query: QueryParams,
     raw_query: String,
 ) -> Response {
-    let is_wire = path.trim_end_matches('/') == wire::UPDATE;
-    let is_wire_upload = path.trim_end_matches('/') == wire::UPLOAD;
-    let ajax = is_wire || is_wire_upload || path.starts_with(wire::PREVIEW) || path.starts_with("/ajax/");
+    let ajax = path.starts_with("/ajax/");
     let changing = matches!(
         parts.method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    let mut wire_body = None;
     let mut editor_body = None;
-    let mut raw_upload = None;
     let segments: Vec<_> = path.trim_matches('/').split('/').collect();
     let editor_methods = block_editor::allowed(&segments);
-    let parsed = if is_wire && parts.method == Method::POST {
-        // Keep the original Livewire envelope so Oxwire can enforce its own
-        // decoding limits and snapshot verification after global CSRF.
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            axum::body::to_bytes(body, wire::MAX_BODY),
-        )
-        .await
-        {
-            Ok(Ok(bytes)) => wire_body = Some(bytes),
-            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
-        }
-        ParsedBody::default()
-    } else if is_wire_upload && parts.method == Method::POST {
-        raw_upload = Some(body);
-        ParsedBody::default()
-    } else if changing && editor_methods.is_some() {
+    let parsed = if changing && editor_methods.is_some() {
         if !parts
             .headers
             .get(header::CONTENT_TYPE)
@@ -1381,7 +1359,7 @@ async fn dynamic(
         api_tokens_web::disallowed_method(route, &method)
     } else {
         m4c_themes::disallowed_method(&segments, &method)
-            .or_else(|| wire::disallowed_method(&segments, &method))
+            .or_else(|| inertia_api::disallowed_method(&segments, &method))
             .or_else(|| m3c::disallowed_method(&segments, &method))
             .or_else(|| mfa::disallowed_method(&segments, &method))
             .or_else(|| oidc::disallowed_method(&segments, &method))
@@ -1411,25 +1389,26 @@ async fn dynamic(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let fresh = existing.is_none();
-    let mut session = existing.unwrap_or_else(|| {
-        let mut session = Session {
-            csrf: token(),
-            ..Default::default()
-        };
-        wire::seed_binding(&mut session.wire, token());
-        session
+    let mut session = existing.unwrap_or_else(|| Session {
+        csrf: token(),
+        ..Default::default()
     });
     if changing {
-        let wire_token = wire_body.as_ref().and_then(wire::token);
         let from_form = parsed.is_form.then(|| parsed.form.get("_token")).flatten();
         let from_header = parts
             .headers
             .get("x-csrf-token")
             .and_then(|value| value.to_str().ok());
+        let from_xsrf: Option<String> = parts
+            .headers
+            .get("x-xsrf-token")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|raw| percent_encoding::percent_decode_str(raw).decode_utf8().ok())
+            .map(std::borrow::Cow::into_owned);
         if fresh
             || !from_form
-                .or(wire_token.as_deref())
                 .or(from_header)
+                .or(from_xsrf.as_deref())
                 .is_some_and(|value| bool::from(session.csrf.as_bytes().ct_eq(value.as_bytes())))
         {
             let status = StatusCode::from_u16(419).unwrap_or(StatusCode::FORBIDDEN);
@@ -1496,8 +1475,6 @@ async fn dynamic(
         ctx,
         form: parsed.form,
         json_body: parsed.json_body,
-        wire_body,
-        wire_editable_pages: Vec::new(),
         editor_body,
         files: parsed.files,
         _upload_permit: parsed.upload_permit,
@@ -1507,29 +1484,13 @@ async fn dynamic(
         method,
     };
     let result = match req.load_context().await {
-        Ok(()) if raw_upload.is_some() => {
-            async {
-                wire::authorize_ingress(&req).await?;
-                req._upload_permit = Some(app.upload_limiter.acquire()?);
-                let max = app.config.file_upload_limit_bytes().saturating_add(1024 * 1024);
-                let max = usize::try_from(max).map_err(|_| Failure::Internal)?;
-                req.wire_body = Some(
-                    tokio::time::timeout(
-                        Duration::from_secs(30),
-                        axum::body::to_bytes(raw_upload.take().ok_or(Failure::Internal)?, max),
-                    )
-                    .await
-                    .map_err(|_| Failure::Status(StatusCode::REQUEST_TIMEOUT))?
-                    .map_err(|_| Failure::Status(StatusCode::PAYLOAD_TOO_LARGE))?,
-                );
-                dispatch(&mut req, path, ajax).await
-            }
-            .await
-        }
         Ok(()) => dispatch(&mut req, path, ajax).await,
         Err(error) => Err(error),
     };
-    let mut response = result.unwrap_or_else(|error| req.error(error, ajax));
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => req.error(error, ajax).await,
+    };
     if fresh
         && (response.status() == StatusCode::NOT_FOUND
             || (!req.rendered.load(Ordering::Relaxed)
@@ -1598,6 +1559,7 @@ async fn dynamic(
     }
     if replace {
         set_session_cookie(&mut response, app, &id);
+        set_xsrf_cookie(&mut response, app, &req.session.csrf);
     }
     response
 }
@@ -1609,7 +1571,17 @@ fn set_session_cookie(response: &mut Response, app: &WebApp, id: &str) {
         "{}={id}; Path={scope}; HttpOnly; SameSite=Lax{secure}",
         app.cookie_name()
     )) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
+fn set_xsrf_cookie(response: &mut Response, app: &WebApp, csrf: &str) {
+    let scope = if app.mount().is_empty() { "/" } else { app.mount() };
+    let secure = if app.secure { "; Secure" } else { "" };
+    if let Ok(value) =
+        HeaderValue::from_str(&format!("XSRF-TOKEN={csrf}; Path={scope}; SameSite=Lax{secure}",))
+    {
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
 }
 
@@ -1620,7 +1592,12 @@ fn clear_session_cookie(response: &mut Response, app: &WebApp) {
         "{}=; Path={scope}; HttpOnly; SameSite=Lax{secure}; Max-Age=0",
         app.cookie_name()
     )) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "XSRF-TOKEN=; Path={scope}; SameSite=Lax{secure}; Max-Age=0",
+    )) {
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
 }
 
@@ -1656,7 +1633,7 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         if !matches!(req.method, Method::GET | Method::HEAD) {
             return Err(method_not_allowed());
         }
-        return req.render(&format!("help.{page}"), json!({}));
+        return req.render(&format!("help.{page}"), json!({})).await;
     }
     // Public disks and system logos are available even on a private wiki.
     if matches!(segments, ["uploads", "images", ..]) {
@@ -1680,7 +1657,7 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
         }
         return Ok(req.redirect("/login"));
     }
-    if let Some(result) = api_docs::dispatch(req, segments) {
+    if let Some(result) = api_docs::dispatch(req, segments).await {
         return result;
     }
     if let ["api-tokens", path @ ..] = segments {
@@ -1689,8 +1666,8 @@ async fn dispatch(req: &mut WebRequest<'_>, path: &str, ajax: bool) -> Result<Re
     if let ["layouts", route @ ..] = segments {
         return m4c_themes::layout(req, route).await;
     }
-    if wire::allowed(segments).is_some() {
-        return wire::dispatch(req, segments).await;
+    if let Some(result) = inertia_api::dispatch(req, segments).await {
+        return result;
     }
     if m3c::allowed(segments).is_some() {
         return m3c::dispatch(req, segments).await;

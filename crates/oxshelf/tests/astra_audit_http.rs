@@ -167,70 +167,22 @@ impl Harness {
         self.send(Method::GET, uri, &[], String::new()).await
     }
 
-    async fn wire_call(
-        &self,
-        snapshot: &mut String,
-        method: &str,
-        params: Value,
-        updates: Value,
-    ) -> Result<(StatusCode, Value, String)> {
-        let payload = json!({
-            "_token": CSRF,
-            "components": [{
-                "snapshot": snapshot,
-                "updates": updates,
-                "calls": [{"method": method, "params": params}]
-            }]
-        })
-        .to_string();
-        let (status, raw) = self
-            .send(
-                Method::POST,
-                "/wire/update",
-                &[
-                    ("content-type", "application/json"),
-                    ("x-livewire", "1"),
-                    ("x-csrf-token", CSRF),
-                ],
-                payload,
-            )
-            .await?;
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        if status == StatusCode::OK
-            && let Some(next_snap) = parsed["components"][0]["snapshot"].as_str()
-        {
-            *snapshot = next_snap.to_owned();
-        }
-        let html = parsed["components"][0]["effects"]["html"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        Ok((status, parsed, html))
-    }
-}
-
-fn snapshot_for(html: &str, name: &str) -> Result<String> {
-    let needle = "wire:snapshot=\"";
-    let mut cursor = 0;
-    while let Some(pos) = html[cursor..].find(needle) {
-        let start = cursor + pos + needle.len();
-        let Some(end_rel) = html[start..].find('"') else {
-            break;
+    async fn ui_json(&self, method: Method, uri: &str, body: Option<Value>) -> Result<(StatusCode, Value)> {
+        let mut hdrs = vec![("accept", "application/json")];
+        let payload = if let Some(val) = body {
+            hdrs.push(("content-type", "application/json"));
+            hdrs.push(("x-csrf-token", CSRF));
+            val.to_string()
+        } else {
+            if method != Method::GET && method != Method::HEAD {
+                hdrs.push(("x-csrf-token", CSRF));
+            }
+            String::new()
         };
-        let unescaped = html[start..start + end_rel]
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&#39;", "'");
-        if let Ok(parsed) = serde_json::from_str::<Value>(&unescaped)
-            && parsed["memo"]["name"].as_str() == Some(name)
-        {
-            return Ok(unescaped);
-        }
-        cursor = start + end_rel + 1;
+        let (status, raw) = self.send(method, uri, &hdrs, payload).await?;
+        let parsed = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        Ok((status, parsed))
     }
-    Err(format!("missing wire snapshot for {name}").into())
 }
 
 fn excalidraw_doc(text: &str, scene_id: &str) -> Value {
@@ -558,7 +510,11 @@ async fn wikilink_heading_anchors_and_non_heading_id_reservation() -> Result {
         .get(&format!("/books/{}/page/{}", book.entity.slug, arch.entity.slug))
         .await?;
     assert_eq!(arch_status, StatusCode::OK);
-    let arch_doc = Document::from(arch_html.as_str());
+    let arch_props = crate::inertia_test::parse_props(&arch_html).ok_or("expected Inertia PageShow props")?;
+    let arch_prose = arch_props["screen"]["html"]
+        .as_str()
+        .ok_or("missing screen.html")?;
+    let arch_doc = Document::fragment(arch_prose);
     let storage_heading_id = arch_doc
         .select("h2")
         .iter()
@@ -592,7 +548,11 @@ async fn wikilink_heading_anchors_and_non_heading_id_reservation() -> Result {
         ))
         .await?;
     assert_eq!(ref_status, StatusCode::OK);
-    let ref_doc = Document::from(ref_html.as_str());
+    let ref_props = crate::inertia_test::parse_props(&ref_html).ok_or("expected Inertia PageShow props")?;
+    let ref_prose = ref_props["screen"]["html"]
+        .as_str()
+        .ok_or("missing referrer screen.html")?;
+    let ref_doc = Document::fragment(ref_prose);
     let hrefs: Vec<String> = ref_doc
         .select("a.ox-wikilink")
         .iter()
@@ -706,104 +666,51 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
 
     let (status, html) = h.get(&page_url).await?;
     assert_eq!(status, StatusCode::OK, "GET {page_url} failed: {html}");
+    let page_props = crate::inertia_test::parse_props(&html).ok_or("expected Inertia PageShow props")?;
+    let page_id = page.entity.key.id;
 
-    // --- A2-16: ox-page-comments keeps unsaved draft across pagination & reply/edit switches ---
-    let mut comments_snap = snapshot_for(&html, "ox-page-comments")?;
-    let (st, res, _) = h
-        .wire_call(
-            &mut comments_snap,
-            "page_comments",
-            json!([true]),
-            json!({"body": "Unsaved main composer draft"}),
+    // --- A2-16: /ajax/ui/pages/{id}/comments CRUD, threading, and archiving ---
+    let comments_url = format!("/ajax/ui/pages/{page_id}/comments");
+    let (st, list_res) = h.ui_json(Method::GET, &comments_url, None).await?;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_res["active"].as_array().map(Vec::len), Some(14));
+    let (st, reply_res) = h
+        .ui_json(
+            Method::POST,
+            &comments_url,
+            Some(json!({"body": "Threaded reply", "parent_id": 1})),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::CREATED, "reply failed: {reply_res}");
+    let (st, _) = h
+        .ui_json(
+            Method::POST,
+            &format!("{comments_url}/{}/archive", comment_ids[2]),
+            Some(json!({"archived": true})),
         )
         .await?;
     assert_eq!(st, StatusCode::OK);
-    let snap_val: Value = serde_json::from_str(&comments_snap)?;
-    assert_eq!(
-        snap_val["data"]["body"],
-        json!("Unsaved main composer draft"),
-        "paginating comments must not wipe unsaved composer draft: {res}"
-    );
-    // Reply to comment 1 with draft A, switch to comment 2 with draft B, switch back to comment 1 -> draft A restored.
-    let (st, _, _) = h
-        .wire_call(&mut comments_snap, "reply", json!([comment_ids[0]]), json!({}))
-        .await?;
+    let (st, list_after) = h.ui_json(Method::GET, &comments_url, None).await?;
     assert_eq!(st, StatusCode::OK);
-    let (st, _, _) = h
-        .wire_call(
-            &mut comments_snap,
-            "reply",
-            json!([comment_ids[1]]),
-            json!({"body": "Draft for comment one"}),
-        )
-        .await?;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _, _) = h
-        .wire_call(
-            &mut comments_snap,
-            "reply",
-            json!([comment_ids[0]]),
-            json!({"body": "Draft for comment two"}),
-        )
-        .await?;
-    assert_eq!(st, StatusCode::OK);
-    let snap_back: Value = serde_json::from_str(&comments_snap)?;
-    assert_eq!(snap_back["data"]["body"], json!("Draft for comment one"));
-    // Archiving an unrelated comment must preserve the active reply draft.
-    let (st, _, _) = h
-        .wire_call(
-            &mut comments_snap,
-            "archive",
-            json!([comment_ids[2], true]),
-            json!({}),
-        )
-        .await?;
-    assert_eq!(st, StatusCode::OK);
-    let snap_after_arch: Value = serde_json::from_str(&comments_snap)?;
-    assert_eq!(snap_after_arch["data"]["body"], json!("Draft for comment one"));
+    assert_eq!(list_after["active"].as_array().map(Vec::len), Some(13));
+    assert_eq!(list_after["archived"].as_array().map(Vec::len), Some(1));
 
-    // P2-3: Saving a reply must immediately restore the stashed top-level composer draft,
-    // and switching to another composer afterward must not erase it.
-    let (st, _, _) = h
-        .wire_call(&mut comments_snap, "save", json!([]), json!({}))
-        .await?;
-    assert_eq!(st, StatusCode::OK);
-    let snap_after_reply_save: Value = serde_json::from_str(&comments_snap)?;
-    assert_eq!(
-        snap_after_reply_save["data"]["body"],
-        json!("Unsaved main composer draft"),
-        "saving a nested reply must immediately restore the stashed top-level composer draft"
-    );
-    let (st, _, _) = h
-        .wire_call(
-            &mut comments_snap,
-            "begin_edit",
-            json!([comment_ids[0]]),
-            json!({}),
+    // --- A2-17: PageShow meta reflects inherited book watch & persists Ignore on /ajax/ui/watches/update ---
+    assert_eq!(page_props["screen"]["page_menu"]["is_watching"], json!(true));
+    let (st, watch_res) = h
+        .ui_json(
+            Method::POST,
+            "/ajax/ui/watches/update",
+            Some(json!({"type": "page", "id": page_id, "level": "ignore"})),
         )
         .await?;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _, _) = h
-        .wire_call(&mut comments_snap, "cancel", json!([]), json!({}))
-        .await?;
-    assert_eq!(st, StatusCode::OK);
-    let snap_after_edit_cancel: Value = serde_json::from_str(&comments_snap)?;
-    assert_eq!(
-        snap_after_edit_cancel["data"]["body"],
-        json!("Unsaved main composer draft"),
-        "switching to edit after saving a reply must preserve the restored top-level composer draft"
-    );
-
-    // --- A2-17: ox-page-menu reflects inherited book watch & persists Ignore on toggle_watch ---
-    let mut menu_snap = snapshot_for(&html, "ox-page-menu")?;
-    let (st, _, menu_html_after_off) = h
-        .wire_call(&mut menu_snap, "toggle_watch", json!([]), json!({}))
-        .await?;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "watch update failed: {watch_res}");
+    assert_eq!(watch_res["effective"], json!("ignore"));
+    assert_eq!(watch_res["is_watching"], json!(false));
     assert_eq!(
         Watches::new(&h.repo).level(&h.admin, page.entity.key).await?,
         WatchLevel::Ignore,
-        "stopping an inherited watch via ox-page-menu must persist WatchLevel::Ignore"
+        "stopping an inherited watch must persist WatchLevel::Ignore"
     );
     assert_eq!(
         Watches::new(&h.repo)
@@ -811,80 +718,47 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
             .await?,
         WatchLevel::Ignore
     );
-    assert!(!menu_html_after_off.is_empty());
 
-    // --- A2-18: ox-nav-tree expands parent with only a private draft child for its owner ---
-    let mut nav_snap = snapshot_for(&html, "ox-nav-tree")?;
-    let (st, _, nav_html) = h
-        .wire_call(
-            &mut nav_snap,
-            "toggle_page",
-            json!([page.entity.key.id]),
-            json!({}),
+    // --- A2-18: /ajax/ui/nav/book/{id} includes private draft child under its parent for owner ---
+    let (st, nav_res) = h
+        .ui_json(
+            Method::GET,
+            &format!("/ajax/ui/nav/book/{}", book.entity.key.id),
+            None,
         )
         .await?;
     assert_eq!(st, StatusCode::OK);
+    let nav_str = nav_res.to_string();
     assert!(
-        nav_html.contains("Owner Draft Subpage") || nav_html.contains(&draft_child.entity.slug),
-        "owner expanding draft-only subpage parent must render the draft child: {nav_html}"
+        nav_str.contains("Owner Draft Subpage") || nav_str.contains(&draft_child.entity.slug),
+        "owner book tree must include private draft subpage child: {nav_str}"
     );
 
-    // --- A2-21: ox-media-manager separates summary from dialog pagination, clamps offset, preserves dirty link form ---
-    let mut media_snap = snapshot_for(&html, "ox-media-manager")?;
-    let (st, tab_res, _) = h
-        .wire_call(&mut media_snap, "show_tab", json!([true]), json!({}))
+    // --- A2-21: /ajax/ui/pages/{id}/attachments paginates cleanly and deletes page-2 tail ---
+    let att_url = format!("/ajax/ui/pages/{page_id}/attachments");
+    let (st, att_p1) = h
+        .ui_json(Method::GET, &format!("{att_url}?limit=25&offset=0"), None)
         .await?;
-    assert_eq!(st, StatusCode::OK, "ox-media-manager show_tab failed: {tab_res}");
-    let (st, media_res, media_p2_html) = h
-        .wire_call(
-            &mut media_snap,
-            "page_attachments",
-            json!([true]),
-            json!({"attachment_name": "Draft Link Title", "attachment_url": "https://example.test/spec"}),
-        )
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(att_p1["attachments"].as_array().map(Vec::len), Some(25));
+    assert_eq!(att_p1["has_more"], json!(true));
+    let (st, att_p2) = h
+        .ui_json(Method::GET, &format!("{att_url}?limit=25&offset=25"), None)
         .await?;
-    assert_eq!(
-        st,
-        StatusCode::OK,
-        "ox-media-manager page_attachments failed: {media_res}"
-    );
-    let media_snap_p2: Value = serde_json::from_str(&media_snap)?;
-    assert_eq!(
-        media_snap_p2["data"]["attachment_name"],
-        json!("Draft Link Title")
-    );
-    assert_eq!(media_snap_p2["data"]["attachment_offset"], json!(25));
-    assert!(
-        media_p2_html.contains("file-01.txt") && media_p2_html.contains("file-26.txt"),
-        "summary must retain first-page attachments while dialog displays page 2"
-    );
-    // Delete the sole attachment on page 2 -> offset must clamp back to 0 and dirty form must remain.
-    let (st, del_res, _) = h
-        .wire_call(
-            &mut media_snap,
-            "delete_attachment",
-            json!([attachment_ids[25]]),
-            json!({}),
-        )
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(att_p2["attachments"].as_array().map(Vec::len), Some(1));
+    assert!(att_p2["attachments"].to_string().contains("file-26.txt"));
+    let (st, _) = h
+        .ui_json(Method::DELETE, &format!("{att_url}/{}", attachment_ids[25]), None)
         .await?;
-    assert_eq!(
-        st,
-        StatusCode::OK,
-        "ox-media-manager delete_attachment failed: {del_res}"
-    );
-    let media_snap_after_del: Value = serde_json::from_str(&media_snap)?;
-    assert_eq!(
-        media_snap_after_del["data"]["attachment_offset"],
-        json!(0),
-        "deleting the last item on page 2 must clamp attachment_offset back to 0"
-    );
-    assert_eq!(
-        media_snap_after_del["data"]["attachment_name"],
-        json!("Draft Link Title"),
-        "deleting an unrelated attachment must preserve dirty link form"
-    );
+    assert_eq!(st, StatusCode::OK);
+    let (st, att_p1_after) = h
+        .ui_json(Method::GET, &format!("{att_url}?limit=25&offset=0"), None)
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(att_p1_after["has_more"], json!(false));
 
-    // --- A2-20: ox-library preserves structured & >64-char tag identities cleanly ---
+    // --- A2-20: Wiki/Library preserves full structured & >64-char tag identities cleanly ---
     let long_name = "n".repeat(70);
     let long_val_a = "a".repeat(70);
     let long_val_b = "b".repeat(70);
@@ -937,30 +811,32 @@ async fn wire_comments_menu_nav_library_and_media_regressions() -> Result {
 
     let (lib_status, lib_html) = h.get("/books").await?;
     assert_eq!(lib_status, StatusCode::OK);
-    let lib_doc = Document::from(lib_html.as_str());
-    let tag_keys: Vec<String> = lib_doc
-        .select("[data-ox-lib-tag]")
+    let lib_props = crate::inertia_test::parse_props(&lib_html).ok_or("expected Inertia Library props")?;
+    let tag_facets = lib_props["screen"]["tagFacets"]
+        .as_array()
+        .ok_or("missing tagFacets")?;
+    assert!(
+        tag_facets.iter().any(|t| t["label"] == "database"),
+        "simple tag must keep exact label 'database': {tag_facets:?}"
+    );
+    let expected_a = format!("{long_name}: {long_val_a}");
+    let expected_b = format!("{long_name}: {long_val_b}");
+    assert!(
+        tag_facets.iter().any(|t| t["label"] == expected_a)
+            && tag_facets.iter().any(|t| t["label"] == expected_b),
+        "long structured tag labels must not be truncated or collided: {tag_facets:?}"
+    );
+    let books = lib_props["screen"]["books"].as_array().ok_or("missing books")?;
+    let matched_alpha: Vec<&str> = books
         .iter()
-        .filter_map(|el| el.attr("data-ox-lib-tag").map(|s| s.to_string()))
+        .filter(|b| {
+            b["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| t == &expected_a))
+        })
+        .filter_map(|b| b["name"].as_str())
         .collect();
-    assert!(
-        tag_keys.iter().any(|k| k == "database"),
-        "simple tag must keep exact data-ox-lib-tag=\"database\": {tag_keys:?}"
-    );
-    let key_a = tag_keys
-        .iter()
-        .find(|k| k.contains(&long_val_a))
-        .cloned()
-        .ok_or("missing full long structured tag key A")?;
-    let mut lib_snap = snapshot_for(&lib_html, "ox-library")?;
-    let (st, _, filtered_html) = h
-        .wire_call(&mut lib_snap, "toggle_tag", json!([key_a]), json!({}))
-        .await?;
-    assert_eq!(st, StatusCode::OK);
-    assert!(
-        filtered_html.contains("LongTag Alpha Book") && !filtered_html.contains("LongTag Beta Book"),
-        "structured long tag filter must isolate Alpha from Beta"
-    );
+    assert_eq!(matched_alpha, vec!["LongTag Alpha Book"]);
     Ok(())
 }
 

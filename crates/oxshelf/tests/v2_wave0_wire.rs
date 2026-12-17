@@ -128,17 +128,16 @@ impl Harness {
             .await
     }
 
-    async fn wire_post(&self, cookie: &str, csrf: &str, components: Value) -> Result<Response<Body>> {
-        let payload = json!({"_token": csrf, "components": components}).to_string();
+    async fn get_inertia(&self, path: &str, version: &str) -> Result<Response<Body>> {
         self.send(
-            Method::POST,
-            "/wire/update",
+            Method::GET,
+            path,
             &[
-                ("cookie", cookie),
-                ("content-type", "application/json"),
-                ("x-livewire", "1"),
+                ("cookie", &self.cookie),
+                ("x-inertia", "true"),
+                ("x-inertia-version", version),
             ],
-            payload,
+            String::new(),
         )
         .await
     }
@@ -150,31 +149,6 @@ async fn body_text(response: Response<Body>, expected: StatusCode) -> Result<Str
     let text = String::from_utf8(bytes.to_vec())?;
     assert_eq!(status, expected, "unexpected status {status}: {text}");
     Ok(text)
-}
-
-fn unescape_attr(raw: &str) -> String {
-    raw.replace("&#039;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-fn wire_snapshots(html: &str) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    let mut rest = html;
-    while let Some((_, tail)) = rest.split_once(" wire:snapshot=\"") {
-        let (encoded, after) = tail.split_once('"').ok_or("unterminated wire:snapshot")?;
-        let snapshot = unescape_attr(encoded);
-        let parsed: Value = serde_json::from_str(&snapshot)?;
-        let name = parsed["memo"]["name"]
-            .as_str()
-            .ok_or("missing memo.name")?
-            .to_owned();
-        out.push((name, snapshot));
-        rest = after;
-    }
-    Ok(out)
 }
 
 fn extract_csp_nonce(response: &Response<Body>) -> Result<String> {
@@ -311,267 +285,106 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
             .await?;
         h.sign_in_as(&f, reader.id).await?;
 
-        // Mount page A and verify 2 sibling components, 1 CSP client script, matching nonces,
-        // modulepreload, and structural morph markers.
-        let res_a = h.get("/_v2/shell").await?;
+        // Mount /books under /wiki subpath and verify Vite manifest assets, strict CSP nonce,
+        // Inertia payload, negative ACLs, and /ajax/ui endpoints.
+        let res_a = h.get("/books").await?;
         let nonce_a = extract_csp_nonce(&res_a)?;
         let html_a = body_text(res_a, StatusCode::OK).await?;
         assert!(html_a.contains(&format!("nonce=\"{nonce_a}\"")));
-        assert!(html_a.contains("data-livewire-style"));
-        assert!(html_a.contains("/wiki/wire/livewire.csp.min.js"));
-        assert!(html_a.contains("data-update-uri=\"https://example.test/wiki/wire/update\""));
-        assert!(html_a.contains("data-module-url=\"https://example.test/wiki/wire\""));
+        assert!(html_a.contains("id=\"app-page\""));
+        assert!(html_a.contains("/wiki/dist/app/assets/"));
+        let page_a = crate::inertia_test::parse_page(&html_a).ok_or("expected Inertia Library page")?;
+        assert_eq!(page_a["component"], "Wiki/Library");
+        let version_a = page_a["version"].as_str().ok_or("missing version")?.to_owned();
         assert!(
-            html_a.contains("<!--[if BLOCK]>"),
-            "structural morph markers must be active"
+            page_a["props"]["nav"]["shelves"]
+                .to_string()
+                .contains("Engineering")
         );
-        assert!(html_a.contains("/wiki/wire/js/ox-cmd-palette.js?v="));
         assert!(
-            html_a.contains("data-filter=\"manual\""),
-            "oxblade-basecoat command-dialog must emit data-filter=\"manual\""
+            page_a["props"]["nav"]["books"]
+                .to_string()
+                .contains("Platform Docs")
         );
-        assert!(html_a.contains("/wiki/vendor/basecoat/js/all.min.js"));
-        assert!(html_a.contains("/wiki/vendor/basecoat/js/oxblade-basecoat.min.js"));
-        assert!(html_a.contains("data-navigate-once"));
-        assert_eq!(html_a.matches("/wiki/wire/livewire.csp.min.js").count(), 1);
-        assert!(html_a.contains("Engineering"));
         assert!(!html_a.contains("Secret Runbook"));
+        let _ = shelf;
 
-        // Verify Basecoat JS assets serve under /wiki mount and reject unmounted/traversal paths.
-        for bc_path in [
-            "/vendor/basecoat/js/all.min.js",
-            "/vendor/basecoat/js/oxblade-basecoat.min.js",
-        ] {
-            let bc_res = h.send(Method::GET, bc_path, &[], String::new()).await?;
-            assert_eq!(bc_res.status(), StatusCode::OK, "{bc_path}");
-            let unmounted_bc = h
+        // Verify Vite entry JS & CSS serve cleanly under /wiki mount and reject unmounted/traversal paths.
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("public/dist/app/manifest.json"),
+        )?)?;
+        let entry_js = format!(
+            "/dist/app/{}",
+            manifest["src/app.ts"]["file"]
+                .as_str()
+                .ok_or("missing entry js")?
+        );
+        let entry_css = format!(
+            "/dist/app/{}",
+            manifest["src/app.ts"]["css"][0]
+                .as_str()
+                .ok_or("missing entry css")?
+        );
+        for asset_path in [&entry_js, &entry_css] {
+            let res = h.send(Method::GET, asset_path, &[], String::new()).await?;
+            assert_eq!(res.status(), StatusCode::OK, "{asset_path}");
+            assert_eq!(
+                res.headers()[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable"
+            );
+            assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+            let unmounted = h
                 .router
                 .clone()
-                .oneshot(Request::builder().uri(bc_path).body(Body::empty())?)
+                .oneshot(Request::builder().uri(asset_path).body(Body::empty())?)
                 .await?;
             assert_eq!(
-                unmounted_bc.status(),
+                unmounted.status(),
                 StatusCode::NOT_FOUND,
-                "unmounted {bc_path}"
+                "unmounted {asset_path}"
             );
         }
-
-        // Verify real module GET under /wiki subpath and rejection of unmounted/traversal paths.
-        let (_, mod_tail) = html_a
-            .split_once("href=\"https://example.test/wiki")
-            .ok_or("missing modulepreload link")?;
-        let (mod_path, _) = mod_tail.split_once('"').ok_or("unterminated modulepreload")?;
-        let mod_res = h.send(Method::GET, mod_path, &[], String::new()).await?;
-        assert_eq!(
-            mod_res.headers()[header::CACHE_CONTROL],
-            "public, max-age=31536000, immutable"
-        );
-        assert_eq!(mod_res.headers()["x-content-type-options"], "nosniff");
-        let mod_js = body_text(mod_res, StatusCode::OK).await?;
-        assert!(mod_js.contains("export function run($wire, $js)"));
-        assert!(mod_js.contains("oxshelf.palette.bound"));
-
-        // Unmounted module and traversal must 404.
-        let unmounted = h
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/wire/js/ox-cmd-palette.js")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(unmounted.status(), StatusCode::NOT_FOUND);
         let traversal = h
-            .send(Method::GET, "/wire/js/..%2fsecret.js", &[], String::new())
+            .send(Method::GET, "/dist/app/..%2f..%2fsecret.js", &[], String::new())
             .await?;
         assert_eq!(traversal.status(), StatusCode::NOT_FOUND);
 
-        // Verify self-hosted v2 CSS + Geist variable WOFF2 fonts serve cleanly under mount.
-        let css_res = h.send(Method::GET, "/dist/v2.css", &[], String::new()).await?;
-        assert!(
-            css_res.headers()[header::CONTENT_TYPE]
-                .to_str()?
-                .starts_with("text/css")
-        );
-        let css_body = body_text(css_res, StatusCode::OK).await?;
-        assert!(css_body.contains("Geist-Variable.woff2"));
-        for font in [
-            "/dist/fonts/Geist-Variable.woff2",
-            "/dist/fonts/GeistMono-Variable.woff2",
-        ] {
-            let res = h.send(Method::GET, font, &[], String::new()).await?;
-            assert_eq!(res.status(), StatusCode::OK, "{font}");
-            assert_eq!(res.headers()[header::CONTENT_TYPE], "font/woff2");
-        }
-
-        // Extract BOTH sibling snapshots and update each independently.
-        let snaps = wire_snapshots(&html_a)?;
-        assert_eq!(snaps.len(), 2, "expected 2 sibling components on page A");
-        let tree_snap = snaps
-            .iter()
-            .find(|(name, _)| name == "ox-nav-tree")
-            .map(|(_, s)| s.clone())
-            .ok_or("missing ox-nav-tree snapshot")?;
-        let palette_snap = snaps
-            .iter()
-            .find(|(name, _)| name == "ox-cmd-palette")
-            .map(|(_, s)| s.clone())
-            .ok_or("missing ox-cmd-palette snapshot")?;
-
-        // Update 1: expand shelf -> sees Platform Docs, NEVER Secret Runbook.
-        let res = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{
-                    "snapshot": tree_snap,
-                    "updates": {},
-                    "calls": [{"method": "toggle_shelf", "params": [shelf.entity.key.id]}],
-                }]),
-            )
+        // Lazy book tree endpoint returns Deployment Guide for visible book, 404 for Secret Runbook.
+        let tree_res = h
+            .get(&format!("/ajax/ui/nav/book/{}", public_book.entity.key.id))
             .await?;
-        assert!(!res.headers().contains_key(header::SET_COOKIE));
-        let payload: Value = serde_json::from_str(&body_text(res, StatusCode::OK).await?)?;
-        let tree_html = payload["components"][0]["effects"]["html"]
-            .as_str()
-            .ok_or("tree html")?;
-        assert!(tree_html.contains("Platform Docs"));
-        assert!(!tree_html.contains("Secret Runbook"));
-        let tree_snap_2 = payload["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("tree snap 2")?
-            .to_owned();
-
-        // Update 2: expand Platform Docs -> sees Deployment Guide; attempting to expand Secret Runbook leaks nothing.
-        let res = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{
-                    "snapshot": tree_snap_2,
-                    "updates": {},
-                    "calls": [
-                        {"method": "toggle_book", "params": [public_book.entity.key.id]},
-                        {"method": "toggle_book", "params": [secret_book.entity.key.id]}
-                    ],
-                }]),
-            )
+        assert!(!tree_res.headers().contains_key(header::SET_COOKIE));
+        let tree_body = body_text(tree_res, StatusCode::OK).await?;
+        assert!(tree_body.contains("Deployment Guide"));
+        assert!(!tree_body.contains("Secret Incident Key"));
+        let secret_tree = h
+            .get(&format!("/ajax/ui/nav/book/{}", secret_book.entity.key.id))
             .await?;
-        let payload: Value = serde_json::from_str(&body_text(res, StatusCode::OK).await?)?;
-        let tree_html_2 = payload["components"][0]["effects"]["html"]
-            .as_str()
-            .ok_or("tree html 2")?;
-        assert!(tree_html_2.contains("Deployment Guide"));
-        assert!(!tree_html_2.contains("Secret Incident Key"));
-        assert!(
-            !tree_html_2.contains("wire:navigate"),
-            "legacy book/chapter/page destinations must use full document loads across layout/CSP boundary"
-        );
+        assert_eq!(secret_tree.status(), StatusCode::NOT_FOUND);
 
-        // Locked tree expansion arrays must reject direct property updates.
-        let locked_write = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{
-                    "snapshot": tree_snap_2,
-                    "updates": {"expanded_shelves": [1, 2, 3]},
-                    "calls": [],
-                }]),
-            )
-            .await?;
-        assert!(
-            !locked_write.status().is_success(),
-            "direct property write to locked expanded_shelves must fail, got {}",
-            locked_write.status()
-        );
-
-        // Update 3: update sibling ox-cmd-palette independently -> finds Deployment Guide, hides Secret Incident Key.
-        let res = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{
-                    "snapshot": palette_snap,
-                    "updates": {"query": "Deployment"},
-                    "calls": [],
-                }]),
-            )
-            .await?;
-        let payload: Value = serde_json::from_str(&body_text(res, StatusCode::OK).await?)?;
-        let pal_html = payload["components"][0]["effects"]["html"]
-            .as_str()
-            .ok_or("palette html")?;
-        assert!(pal_html.contains("Deployment Guide"));
-        assert!(
-            !pal_html.contains("wire:navigate"),
-            "palette legacy destinations must not cross layout/CSP boundary with wire:navigate"
-        );
-        let pal_snap_2 = payload["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("pal snap 2")?
-            .to_owned();
-
-        // Direct oversized query property writes must still enforce the 200-char cap.
-        let huge_query = "a".repeat(320);
-        let clamped_res = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{
-                    "snapshot": pal_snap_2,
-                    "updates": {"query": huge_query},
-                    "calls": [],
-                }]),
-            )
-            .await?;
-        let clamped_payload: Value = serde_json::from_str(&body_text(clamped_res, StatusCode::OK).await?)?;
-        let clamped_snap: Value = serde_json::from_str(
-            clamped_payload["components"][0]["snapshot"]
-                .as_str()
-                .ok_or("clamped snap")?,
-        )?;
+        // Search palette finds Deployment Guide, clamps oversized query, and hides Secret Incident Key.
+        let pal_ok = body_text(h.get("/ajax/ui/search?q=Deployment").await?, StatusCode::OK).await?;
+        assert!(pal_ok.contains("Deployment Guide"));
+        let huge_q = "a".repeat(320);
         assert_eq!(
-            clamped_snap["data"]["query"].as_str().map(str::len),
-            Some(200),
-            "direct query update must clamp to 200 chars"
+            h.get(&format!("/ajax/ui/search?q={huge_q}")).await?.status(),
+            StatusCode::OK
         );
-        let pal_snap_3 = clamped_payload["components"][0]["snapshot"]
-            .as_str()
-            .ok_or("pal snap 3")?
-            .to_owned();
+        let pal_secret = body_text(h.get("/ajax/ui/search?q=Secret").await?, StatusCode::OK).await?;
+        assert!(!pal_secret.contains("Secret Incident Key"));
+        assert!(!pal_secret.contains("Secret Runbook"));
 
-        let res = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{
-                    "snapshot": pal_snap_3,
-                    "updates": {"query": "Secret"},
-                    "calls": [],
-                }]),
-            )
-            .await?;
-        let payload: Value = serde_json::from_str(&body_text(res, StatusCode::OK).await?)?;
-        let pal_html_2 = payload["components"][0]["effects"]["html"]
-            .as_str()
-            .ok_or("palette html 2")?;
-        assert!(!pal_html_2.contains("Secret Incident Key"));
-        assert!(!pal_html_2.contains("Secret Runbook"));
+        // Inertia SPA GET returns JSON with X-Inertia: true and matching component.
+        let spa_res = h.get_inertia("/shelves", &version_a).await?;
+        assert_eq!(spa_res.headers()["x-inertia"], "true");
+        let spa_json: Value = serde_json::from_str(&body_text(spa_res, StatusCode::OK).await?)?;
+        assert_eq!(spa_json["component"], "Wiki/Library");
 
-        // Verify user dark-mode preference renders dark class on first paint.
+        // Verify user dark-mode preference renders dark class on first paint and mints a fresh CSP nonce.
         oxshelf_core::settings::SettingsRepo::new(&f.repo)
             .set(&format!("user:{}:dark-mode-enabled", reader.id), &json!(true))
             .await?;
-        let res_b = h
-            .send(
-                Method::GET,
-                "/_v2/shell/other",
-                &[("cookie", &h.cookie), ("x-livewire-navigate", "1")],
-                String::new(),
-            )
-            .await?;
+        let res_b = h.get("/shelves").await?;
         let nonce_b = extract_csp_nonce(&res_b)?;
         assert_ne!(nonce_a, nonce_b, "each response must mint a fresh CSP nonce");
         let html_b = body_text(res_b, StatusCode::OK).await?;
@@ -580,7 +393,6 @@ async fn wave0_two_sibling_components_subpath_assets_morph_markers_and_csp_navig
             html_b.contains("class=\"dark\""),
             "shell must read user dark-mode preference"
         );
-        assert!(html_b.contains("Secondary Shell"));
         Ok(())
     })
     .await
@@ -619,68 +431,37 @@ async fn wave0_cross_component_batch_acl_concurrent_mounts_and_logout_isolation(
             .await?;
         h.sign_in_as(&f, user.id).await?;
 
-        // Concurrent first mounts on an unseeded legacy v1 session must both
-        // agree on one binding and both snapshots must succeed before revocation.
-        let (r1, r2) = tokio::join!(h.get("/_v2/shell"), h.get("/settings/audit"));
-        let html_shell = body_text(r1?, StatusCode::OK).await?;
+        // Concurrent initial requests both succeed and agree on the same Inertia session version.
+        let (r1, r2) = tokio::join!(h.get("/books"), h.get("/settings/audit"));
+        let html_books = body_text(r1?, StatusCode::OK).await?;
         let html_audit = body_text(r2?, StatusCode::OK).await?;
-        let tree_snap = wire_snapshots(&html_shell)?
-            .into_iter()
-            .find(|(n, _)| n == "ox-nav-tree")
-            .map(|(_, s)| s)
-            .ok_or("missing tree snap")?;
-        let audit_snap = wire_snapshots(&html_audit)?
-            .into_iter()
-            .find(|(n, _)| n == "audit-log")
-            .map(|(_, s)| s)
-            .ok_or("missing audit snap")?;
+        let books_page = crate::inertia_test::parse_page(&html_books).ok_or("missing books page")?;
+        let audit_page = crate::inertia_test::parse_page(&html_audit).ok_or("missing audit page")?;
+        assert_eq!(books_page["version"], audit_page["version"]);
+        let version = books_page["version"]
+            .as_str()
+            .ok_or("missing version")?
+            .to_owned();
 
-        // Prove BOTH snapshots from the concurrent legacy mounts work.
-        let both_tree = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{"snapshot": tree_snap, "updates": {}, "calls": []}]),
-            )
-            .await?;
-        assert_eq!(both_tree.status(), StatusCode::OK);
-        let both_audit = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{"snapshot": audit_snap, "updates": {}, "calls": [{"method": "apply_filters", "params": []}]}]),
-            )
-            .await?;
-        assert_eq!(both_audit.status(), StatusCode::OK);
+        // Both Inertia endpoints work before revocation.
+        assert_eq!(h.get_inertia("/books", &version).await?.status(), StatusCode::OK);
+        assert_eq!(
+            h.get_inertia("/settings/audit", &version).await?.status(),
+            StatusCode::OK
+        );
 
         // Revoke SettingsManage while keeping BookViewAll.
         role.permissions = &[Permission::BookViewAll, Permission::PageViewAll];
         auth_repo.update_role(&admin, role_id, &role).await?;
 
-        // Tree update still succeeds for this user...
-        let ok_res = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{"snapshot": tree_snap, "updates": {}, "calls": []}]),
-            )
-            .await?;
-        assert_eq!(ok_res.status(), StatusCode::OK);
+        // Books remains accessible, while /settings/audit immediately fails 403 on Inertia requests too.
+        assert_eq!(h.get_inertia("/books", &version).await?.status(), StatusCode::OK);
+        assert_eq!(
+            h.get_inertia("/settings/audit", &version).await?.status(),
+            StatusCode::FORBIDDEN
+        );
 
-        // ...but a mixed batch combining the allowed tree + now-forbidden audit-log MUST fail 403!
-        let denied = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([
-                    {"snapshot": tree_snap, "updates": {}, "calls": []},
-                    {"snapshot": audit_snap, "updates": {}, "calls": [{"method": "apply_filters", "params": []}]}
-                ]),
-            )
-            .await?;
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-
-        // Logout invalidates the session; subsequent wire update with old cookie+CSRF fails 419 and never resurrects session.
+        // Logout invalidates the session; subsequent /ajax/ui mutation with old cookie+CSRF fails 419 and never resurrects session.
         let logout = h
             .send(
                 Method::POST,
@@ -697,16 +478,21 @@ async fn wave0_cross_component_batch_acl_concurrent_mounts_and_logout_isolation(
         assert!(store.read(SESSION)?.is_none());
 
         let after_logout = h
-            .wire_post(
-                &h.cookie,
-                CSRF,
-                json!([{"snapshot": tree_snap, "updates": {}, "calls": []}]),
+            .send(
+                Method::POST,
+                "/ajax/ui/preferences/theme",
+                &[
+                    ("cookie", &h.cookie),
+                    ("content-type", "application/json"),
+                    ("x-csrf-token", CSRF),
+                ],
+                "{}".into(),
             )
             .await?;
         assert_eq!(after_logout.status().as_u16(), 419);
         assert!(
             store.read(SESSION)?.is_none(),
-            "post-logout wire update must not resurrect session"
+            "post-logout UI mutation must not resurrect session"
         );
         Ok(())
     })

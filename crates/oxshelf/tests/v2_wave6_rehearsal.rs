@@ -222,13 +222,9 @@ impl<'a> CookieClient<'a> {
 }
 
 fn extract_csrf(html: &str) -> Result<String> {
-    let needle = r#"name="_token" value=""#;
-    let start = html
-        .find(needle)
-        .ok_or("missing hidden CSRF _token input in HTML")?
-        + needle.len();
-    let end = html[start..].find('"').ok_or("unterminated CSRF _token value")?;
-    Ok(html[start..start + end].to_owned())
+    crate::inertia_test::extract_csrf(html)
+        .map(str::to_owned)
+        .ok_or_else(|| "missing CSRF token in HTML".into())
 }
 
 fn rehearsal_config_for_target(
@@ -479,16 +475,12 @@ async fn verify_v2_target_runtime(pool: DbPool, prefix: TablePrefix, fixture: Ta
         .await?;
     assert_eq!(parent_page_reply.status, StatusCode::OK);
     let parent_html = parent_page_reply.text()?;
-    let backlinks_start = parent_html
-        .find("data-ox-rail-backlinks")
-        .ok_or("v2 parent page missing data-ox-rail-backlinks section")?;
-    let backlinks_section = parent_html[backlinks_start..]
-        .split("</section>")
-        .next()
-        .ok_or("unterminated data-ox-rail-backlinks section")?;
+    let parent_props = crate::inertia_test::parse_props(parent_html)
+        .ok_or("v2 parent page missing Inertia PageShow props")?;
+    let backlinks = parent_props["screen"]["backlinks"].to_string();
     assert!(
-        backlinks_section.contains("ox-backlinks") && backlinks_section.contains("Wave 6 Cutover Child"),
-        "rendered backlinks panel must list Wave 6 Cutover Child on {conn}: {backlinks_section}"
+        backlinks.contains("Wave 6 Cutover Child"),
+        "rendered backlinks prop must list Wave 6 Cutover Child on {conn}: {backlinks}"
     );
 
     let webhooks = WebhookRepo::new(&repo);

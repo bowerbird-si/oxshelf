@@ -173,10 +173,18 @@ async fn mounted_v2_assets_match_the_vendored_bundle() -> Result {
         Path::new(ROOT),
         FileSessions::new(session_dir.path(), Duration::from_secs(3600)),
     )?;
+    let dist_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("public/dist");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dist_root.join("app/manifest.json"))?)?;
+    let entry = &manifest["src/app.ts"];
+    let entry_js = format!("app/{}", entry["file"].as_str().ok_or("missing app entry js")?);
+    let entry_css = format!("app/{}", entry["css"][0].as_str().ok_or("missing app entry css")?);
     for (name, mime) in [
-        ("v2.css", "text/css; charset=utf-8"),
-        ("shell.js", "text/javascript; charset=utf-8"),
-        ("editor.js", "text/javascript; charset=utf-8"),
+        (entry_css.as_str(), "text/css; charset=utf-8"),
+        (entry_js.as_str(), "text/javascript; charset=utf-8"),
+        ("mermaid.js", "text/javascript; charset=utf-8"),
+        ("scalar.js", "text/javascript; charset=utf-8"),
+        ("scalar.css", "text/css; charset=utf-8"),
     ] {
         let uri = format!("/wiki/dist/{name}?types[]=page&version=pinned");
         let response = router
@@ -190,19 +198,17 @@ async fn mounted_v2_assets_match_the_vendored_bundle() -> Result {
             "public, max-age=31536000, immutable"
         );
         assert_eq!(
-            to_bytes(response.into_body(), 2 * MIB).await?.as_ref(),
-            std::fs::read(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("public/dist")
-                    .join(name)
-            )?,
+            to_bytes(response.into_body(), 16 * MIB).await?.as_ref(),
+            std::fs::read(dist_root.join(name))?,
         );
     }
     for path in [
-        "/dist/editor.js",
+        "/dist/mermaid.js",
         "/wiki/dist/app.js",
         "/wiki/dist/styles.css",
-        "/wiki/dist/%2e%2e/editor.js",
+        "/wiki/dist/editor.js",
+        "/wiki/dist/v2.css",
+        "/wiki/dist/%2e%2e/mermaid.js",
     ] {
         let response = router
             .clone()

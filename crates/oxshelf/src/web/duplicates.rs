@@ -91,25 +91,27 @@ async fn index(req: &WebRequest<'_>) -> Result<Response> {
     });
 
     let Some(provider) = req.app.embedding_provider() else {
-        return req.render(
-            "settings.duplicates",
-            json!({
-                "page_title": "Near-duplicate pages",
-                "enabled": false,
-                "provider_label": "none",
-                "model": "",
-                "books": books,
-                "thresholds": thresholds,
-                "selected_book": book_id.map(|id| id.to_string()).unwrap_or_default(),
-                "threshold": format!("{threshold:.2}"),
-                "pairs": [],
-                "scanned_pages": 0,
-                "indexed_pages": 0,
-                "total_visible_pages": 0,
-                "total_pairs": 0,
-                "truncated": false,
-            }),
-        );
+        return req
+            .render(
+                "settings.duplicates",
+                json!({
+                    "page_title": "Near-duplicate pages",
+                    "enabled": false,
+                    "provider_label": "none",
+                    "model": "",
+                    "books": books,
+                    "thresholds": thresholds,
+                    "selected_book": book_id.map(|id| id.to_string()).unwrap_or_default(),
+                    "threshold": format!("{threshold:.2}"),
+                    "pairs": [],
+                    "scanned_pages": 0,
+                    "indexed_pages": 0,
+                    "total_visible_pages": 0,
+                    "total_pairs": 0,
+                    "truncated": false,
+                }),
+            )
+            .await;
     };
 
     let report = DuplicateDetector::new(&req.app.repo, actor)
@@ -128,8 +130,13 @@ async fn index(req: &WebRequest<'_>) -> Result<Response> {
         .pairs
         .iter()
         .map(|pair| {
-            let left_url = format!("/books/{}/page/{}", pair.left.book_slug, pair.left.slug);
-            let right_url = format!("/books/{}/page/{}", pair.right.book_slug, pair.right.slug);
+            let left_url = req
+                .app
+                .location(&format!("/books/{}/page/{}", pair.left.book_slug, pair.left.slug));
+            let right_url = req.app.location(&format!(
+                "/books/{}/page/{}",
+                pair.right.book_slug, pair.right.slug
+            ));
             json!({
                 "left_id": pair.left.id,
                 "left_name": pair.left.name,
@@ -174,6 +181,7 @@ async fn index(req: &WebRequest<'_>) -> Result<Response> {
             "truncated": report.truncated,
         }),
     )
+    .await
 }
 
 async fn reindex(req: &mut WebRequest<'_>) -> Result<Response> {

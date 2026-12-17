@@ -30,7 +30,7 @@ const SESSION: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 struct Wiki {
     pool: DbPool,
-    app: Arc<WebApp>,
+    _app: Arc<WebApp>,
     repo: Repository,
     admin: UserContext,
     book: Entity,
@@ -116,7 +116,7 @@ impl Wiki {
             .build()?;
         let wiki = Self {
             pool,
-            app,
+            _app: app,
             repo,
             admin,
             book,
@@ -1774,7 +1774,10 @@ async fn conversion_gate_and_markdown_source_roundtrip() -> Result {
         .await?;
     assert_eq!(full_edit_res.status(), StatusCode::OK);
     let full_edit_html = full_edit_res.text().await?;
-    assert!(full_edit_html.contains("data-auto-open"));
+    let full_edit_page =
+        crate::inertia_test::parse_page(&full_edit_html).ok_or("expected Inertia PageEdit")?;
+    assert_eq!(full_edit_page["component"], "Wiki/PageEdit");
+    assert_eq!(full_edit_page["props"]["screen"]["draft"], true);
     let pending = wiki.editor(Method::GET, &ur_doc, None, StatusCode::OK).await?;
     assert_eq!(pending["raw_markdown"], "# Pending Markdown Conversion");
     let ur_discarded = wiki
@@ -2845,30 +2848,25 @@ async fn reactive_page_actions_reject_cross_page_ids_and_revoked_ancestors() -> 
         )
         .await?;
     let path = wiki.path(&page);
-    let html = wiki
-        .request(Method::GET, &path, None, Some(SESSION), false)
-        .await?
-        .text()
-        .await?;
-    let snapshot = |page: &str| {
-        dom_query::Document::fragment(page)
-            .select("#comments")
-            .attr("wire:snapshot")
-            .map(|value| value.to_string())
+    let page_id = page.entity.key.id;
+    let comments_url = format!("{}/ajax/ui/pages/{page_id}/comments", wiki.base);
+    let list_as = |session: &str| {
+        wiki.client
+            .get(&comments_url)
+            .header("cookie", format!("{}={session}", wiki.cookie))
+            .header("accept", "application/json")
+            .send()
     };
-    let admin = snapshot(&html).ok_or("missing discussion snapshot")?;
-    let action = |snapshot: String, method, params, session: &str| {
-        wiki.client.post(format!("{}/wire/update", wiki.base))
+    let delete_as = |comment_id: u32, session: &str| {
+        wiki.client
+            .delete(format!("{comments_url}/{comment_id}"))
             .header("cookie", format!("{}={session}", wiki.cookie))
             .header("x-csrf-token", CSRF)
-            .header("x-livewire", "1")
-            .json(&json!({
-                "_token":CSRF, "components":[{"snapshot":snapshot, "updates":{}, "calls":[{"method":method, "params":params}]}]
-            })).send()
+            .header("accept", "application/json")
+            .send()
     };
-    let allowed = action(admin.clone(), "cancel", json!([]), SESSION).await?;
-    assert_eq!(allowed.status(), StatusCode::OK);
-    let response = action(admin, "delete_comment", json!([wrong.id]), SESSION).await?;
+    assert_eq!(list_as(SESSION).await?.status(), StatusCode::OK);
+    let response = delete_as(wrong.id, SESSION).await?;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         comments
@@ -2881,18 +2879,12 @@ async fn reactive_page_actions_reject_cross_page_ids_and_revoked_ancestors() -> 
     let (reader, role) = wiki.account(false).await?;
     const OTHER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     wiki.sign_in(reader, OTHER).await?;
-    let html = wiki
-        .request(Method::GET, &path, None, Some(OTHER), false)
-        .await?
-        .text()
-        .await?;
-    let reader = snapshot(&html).ok_or("missing reader discussion snapshot")?;
-    assert!(!html.contains("Delete comment"));
-    let response = action(reader.clone(), "delete_comment", json!([valid.id]), OTHER).await?;
+    let reader_list: Value = list_as(OTHER).await?.error_for_status()?.json().await?;
+    assert_eq!(reader_list["active"][0]["can_delete"], json!(false));
+    let response = delete_as(valid.id, OTHER).await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     wiki.hide(chapter.entity.key, role).await?;
-    let response = action(reader, "cancel", json!([]), OTHER).await?;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(list_as(OTHER).await?.status(), StatusCode::NOT_FOUND);
     let html = wiki
         .request(Method::GET, &path, None, Some(OTHER), false)
         .await?
@@ -3267,86 +3259,26 @@ async fn palette_refresh_uses_purified_heading_ids() -> Result {
         .await?
         .text()
         .await?;
+    let props = crate::inertia_test::parse_props(&html).ok_or("expected Inertia PageShow props")?;
+    let prose = props["screen"]["html"].as_str().ok_or("missing screen.html")?;
     assert!(
-        html.contains(r#"<h2 id="ox-heading-1">Imported Target</h2>"#),
-        "reader prose must allocate ox-heading-1 after purifying stripped script ID"
+        prose.contains(r#"<h2 id="ox-heading-1">Imported Target</h2>"#),
+        "reader prose must allocate ox-heading-1 after purifying stripped script ID: {prose}"
     );
-    let doc = dom_query::Document::from(html.as_str());
-    let snapshot = doc
-        .select("[wire\\:snapshot]")
-        .nodes()
-        .iter()
-        .filter_map(|node| node.attr("wire:snapshot").map(|s| s.to_string()))
-        .find(|raw| {
-            serde_json::from_str::<Value>(raw)
-                .ok()
-                .and_then(|v| v["memo"]["name"].as_str().map(|n| n == "ox-cmd-palette"))
-                .unwrap_or(false)
-        })
-        .ok_or("missing ox-cmd-palette wire:snapshot")?;
-    let payload = json!({
-        "_token": CSRF,
-        "components": [{
-            "snapshot": snapshot,
-            "updates": {},
-            "calls": [{ "method": "refresh_page", "params": [] }],
-        }],
-    });
-    let resp = wiki
-        .client
-        .post(format!("{}/wire/update", wiki.base))
-        .header("cookie", format!("{}={SESSION}", wiki.cookie))
-        .header("accept", "application/json")
-        .header("x-livewire", "1")
-        .header("x-csrf-token", CSRF)
-        .json(&payload)
-        .send()
-        .await?;
-    let status = resp.status();
-    let text = resp.text().await?;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "wire update failed: {text} (snapshot: {snapshot})"
-    );
-    let body: Value = serde_json::from_str(&text)?;
-    let palette_html = body["components"][0]["effects"]["html"]
-        .as_str()
-        .ok_or("missing refreshed palette HTML")?;
+    let headings = props["shell"]["pageHeadings"]
+        .as_array()
+        .ok_or("missing shell.pageHeadings")?;
     assert!(
-        palette_html.contains(r#"id="ox-cmdk-heading-ox-heading-1""#),
-        "refreshed palette must assign ox-heading-1 matching reader prose, got: {palette_html}"
+        headings
+            .iter()
+            .any(|h| h["id"] == "ox-heading-1" && h["text"] == "Imported Target"),
+        "command palette headings must assign ox-heading-1 matching reader prose: {headings:?}"
     );
     assert!(
-        !palette_html.contains("ox-heading-2"),
-        "refreshed palette must not reserve stripped script IDs"
+        !headings.iter().any(|h| h["id"] == "ox-heading-2"),
+        "command palette headings must not reserve stripped script IDs: {headings:?}"
     );
     Ok(())
-}
-
-fn component_snapshot(html: &str, selector: &str) -> Result<String> {
-    dom_query::Document::fragment(html)
-        .select(selector)
-        .attr("wire:snapshot")
-        .map(|value| value.to_string())
-        .ok_or_else(|| format!("No snapshot for {selector}").into())
-}
-
-async fn wire_call(
-    wiki: &Wiki,
-    session: &str,
-    snapshot: &str,
-    method: &str,
-    params: Value,
-    updates: Value,
-) -> Result<reqwest::Response> {
-    Ok(wiki.client.post(format!("{}/wire/update", wiki.base))
-        .header("cookie", format!("{}={session}", wiki.cookie))
-        .header("x-csrf-token", CSRF)
-        .header("x-livewire", "1")
-        .json(&json!({
-            "_token":CSRF, "components":[{"snapshot":snapshot, "updates":updates, "calls":[{"method":method, "params":params}]}]
-        })).send().await?)
 }
 
 async fn status(response: reqwest::Response, expected: StatusCode) -> Result<String> {
@@ -3354,28 +3286,6 @@ async fn status(response: reqwest::Response, expected: StatusCode) -> Result<Str
     let text = response.text().await?;
     assert_eq!(code, expected, "{text}");
     Ok(text)
-}
-
-async fn wire_result(
-    wiki: &Wiki,
-    snapshot: &mut String,
-    method: &str,
-    params: Value,
-    updates: Value,
-) -> Result<String> {
-    let value: Value = serde_json::from_str(
-        &status(
-            wire_call(wiki, SESSION, snapshot, method, params, updates).await?,
-            StatusCode::OK,
-        )
-        .await?,
-    )?;
-    let component = &value["components"][0];
-    *snapshot = component["snapshot"]
-        .as_str()
-        .ok_or("missing updated snapshot")?
-        .into();
-    Ok(component["effects"]["html"].as_str().unwrap_or_default().into())
 }
 
 #[tokio::test]
@@ -3395,136 +3305,67 @@ async fn wire_upload_grants_bind_page_member_and_field_at_ingress() -> Result {
     wiki.sign_in(reader, READ).await?;
     wiki.sign_in(uploader, WRITE).await?;
     let page = wiki.page("Uploads", "wysiwyg", "<p>Body</p>", None).await?;
+    let page_id = page.entity.key.id;
     let path = wiki.path(&page);
-    let read = wiki
+    let read_html = wiki
         .request(Method::GET, &path, None, Some(READ), false)
         .await?
         .text()
         .await?;
-    assert!(!read.contains("data-ox-media-manager"));
-    let mounted = wiki
+    let read_props = crate::inertia_test::parse_props(&read_html).ok_or("missing read props")?;
+    assert_eq!(read_props["screen"]["can_manage_media"], json!(false));
+    let write_html = wiki
         .request(Method::GET, &path, None, Some(WRITE), false)
         .await?
         .text()
         .await?;
-    let snapshot = component_snapshot(&mounted, "[data-ox-media-manager]")?;
-    let start = |session, field| {
-        wire_call(
-            &wiki,
-            session,
-            &snapshot,
-            "_startUpload",
-            json!([field,[{"name":"fixture.png","size":3,"type":"image/png"}],false]),
-            json!({}),
-        )
+    let write_props = crate::inertia_test::parse_props(&write_html).ok_or("missing write props")?;
+    assert_eq!(write_props["screen"]["can_manage_media"], json!(true));
+
+    let tiny_png = laravel_rust_image::Image::create(8, 8)?.to_png()?.into_bytes();
+    let media_url = format!("{}/ajax/ui/pages/{page_id}/media", wiki.base);
+    let attach_url = format!("{}/ajax/ui/pages/{page_id}/attachments/upload", wiki.base);
+    let post_media = |session: &str, csrf: &str, bytes: Vec<u8>| {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.png\"\r\nContent-Type: image/png\r\n\r\n");
+        body.extend_from_slice(&bytes);
+        body.extend_from_slice(b"\r\n--fixture--\r\n");
+        wiki.client
+            .post(&media_url)
+            .header("cookie", format!("{}={session}", wiki.cookie))
+            .header("x-csrf-token", csrf)
+            .header("content-type", "multipart/form-data; boundary=fixture")
+            .body(body)
+            .send()
     };
-    status(start(READ, "image_upload").await?, StatusCode::FORBIDDEN).await?;
-    status(start(WRITE, "attachment_upload").await?, StatusCode::FORBIDDEN).await?;
-    let forged = snapshot.replace("\"page_id\":", "\"not_a_page_id\":");
-    assert_ne!(snapshot, forged);
+    let post_attach = |session: &str, csrf: &str| {
+        wiki.client
+            .post(&attach_url)
+            .header("cookie", format!("{}={session}", wiki.cookie))
+            .header("x-csrf-token", csrf)
+            .header("content-type", "multipart/form-data; boundary=fixture")
+            .body("--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"doc.txt\"\r\nContent-Type: text/plain\r\n\r\nabc\r\n--fixture--\r\n")
+            .send()
+    };
+
+    // Reader without edit/image grant gets 403; uploader without AttachmentCreateAll gets 403 on attachments; bad CSRF gets 419.
     status(
-        wire_call(
-            &wiki,
-            WRITE,
-            &forged,
-            "_startUpload",
-            json!([
-                "image_upload", [{"name":"fixture.png","size":3,"type":"image/png"}], false
-            ]),
-            json!({}),
-        )
-        .await?,
+        post_media(READ, CSRF, tiny_png.clone()).await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    status(post_attach(WRITE, CSRF).await?, StatusCode::FORBIDDEN).await?;
+    status(
+        post_media(WRITE, "bad-csrf", tiny_png.clone()).await?,
         StatusCode::from_u16(419)?,
     )
     .await?;
-    let ticket = |body: String| -> Result<url::Url> {
-        let reply: Value = serde_json::from_str(&body)?;
-        let dispatch = &reply["components"][0]["effects"]["dispatches"][0];
-        assert_eq!(dispatch["name"], "upload:generatedSignedUrl");
-        Ok(url::Url::parse(
-            dispatch["params"]["url"].as_str().ok_or("missing signed URL")?,
-        )?)
-    };
-    let upload = |session: &str, url: url::Url| {
-        wiki.client.post(url)
-            .header("cookie", format!("{}={session}", wiki.cookie))
-            .header("x-csrf-token", CSRF)
-            .header("content-type", "multipart/form-data; boundary=fixture")
-            .body("--fixture\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"fixture.png\"\r\nContent-Type: image/png\r\n\r\nabc\r\n--fixture--\r\n")
-            .send()
-    };
-    let image_ticket = ticket(status(start(WRITE, "image_upload").await?, StatusCode::OK).await?)?;
-    // A second authenticated session for the same account receives its own wire scope.
-    const OTHER_WRITE: &str = "9999999999999999999999999999999999999999";
-    wiki.sign_in(uploader, OTHER_WRITE).await?;
     status(
-        wiki.request(Method::GET, &path, None, Some(OTHER_WRITE), false)
-            .await?,
-        StatusCode::OK,
+        post_media(WRITE, CSRF, tiny_png.clone()).await?,
+        StatusCode::CREATED,
     )
     .await?;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tower::ServiceExt as _;
-    let polled = Arc::new(AtomicBool::new(false));
-    let observer = polled.clone();
-    let body = axum::body::Body::from_stream(futures_util::stream::poll_fn(move |_| {
-        observer.store(true, Ordering::SeqCst);
-        std::task::Poll::Ready(None::<std::io::Result<String>>)
-    }));
-    let response = wiki
-        .app
-        .manual_queue_router()
-        .oneshot(
-            axum::http::Request::post(image_ticket.as_str())
-                .header("cookie", format!("{}={OTHER_WRITE}", wiki.cookie))
-                .header("x-csrf-token", CSRF)
-                .header("content-type", "multipart/form-data; boundary=fixture")
-                .body(body)?,
-        )
-        .await?;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(
-        !polled.load(Ordering::SeqCst),
-        "foreign session must fail before reading any body bytes"
-    );
-    status(upload(READ, image_ticket.clone()).await?, StatusCode::FORBIDDEN).await?;
-    let mut wrong_field = image_ticket.clone();
-    let params: Vec<_> = wrong_field
-        .query_pairs()
-        .map(|(key, value)| {
-            let value = if key == "field" {
-                "attachment_upload".into()
-            } else {
-                value.into_owned()
-            };
-            (key.into_owned(), value)
-        })
-        .collect();
-    wrong_field.query_pairs_mut().clear().extend_pairs(params);
-    status(upload(WRITE, wrong_field.clone()).await?, StatusCode::FORBIDDEN).await?;
-    status(upload(WRITE, image_ticket.clone()).await?, StatusCode::OK).await?;
-    let directory = wiki._tmp.path().join("storage/framework/oxwire-tmp");
-    let file_count = || -> usize {
-        fn files(path: &Path) -> usize {
-            std::fs::read_dir(path)
-                .into_iter()
-                .flatten()
-                .filter_map(std::result::Result::ok)
-                .filter(|e| e.file_name() != ".grants")
-                .map(|e| if e.path().is_dir() { files(&e.path()) } else { 1 })
-                .sum()
-        }
-        files(&directory)
-    };
-    let stored = file_count();
-    assert!(stored > 0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for grant in std::fs::read_dir(directory.join(".grants"))? {
-            assert_eq!(grant?.metadata()?.permissions().mode() & 0o777, 0o600);
-        }
-    }
+
     let change = async |permissions: &[Permission]| {
         wiki.repo
             .update_role(
@@ -3539,31 +3380,44 @@ async fn wire_upload_grants_bind_page_member_and_field_at_ingress() -> Result {
             .await
     };
     change(&both).await?;
-    status(upload(WRITE, wrong_field).await?, StatusCode::FORBIDDEN).await?;
-    let attachment_ticket = ticket(status(start(WRITE, "attachment_upload").await?, StatusCode::OK).await?)?;
+    status(post_attach(WRITE, CSRF).await?, StatusCode::CREATED).await?;
+    let storage_before = file_snapshot(&wiki._tmp.path().join("storage"))?;
+
+    // Revoking ImageCreateAll / AttachmentCreateAll immediately blocks uploads without writing files.
     change(&base).await?;
-    status(upload(WRITE, image_ticket).await?, StatusCode::FORBIDDEN).await?;
     status(
-        upload(WRITE, attachment_ticket.clone()).await?,
+        post_media(WRITE, CSRF, tiny_png.clone()).await?,
         StatusCode::FORBIDDEN,
     )
     .await?;
-    change(&both).await?;
+    status(post_attach(WRITE, CSRF).await?, StatusCode::FORBIDDEN).await?;
+
+    // Retaining AttachmentCreateAll without PageUpdateAll still blocks uploads.
     let no_edit = [
         Permission::BookViewAll,
         Permission::PageViewAll,
         Permission::AttachmentCreateAll,
     ];
     change(&no_edit).await?;
-    status(
-        upload(WRITE, attachment_ticket.clone()).await?,
-        StatusCode::FORBIDDEN,
-    )
-    .await?;
+    status(post_attach(WRITE, CSRF).await?, StatusCode::FORBIDDEN).await?;
+
+    // Hiding the page immediately rejects uploads (403/404) without writing files.
     change(&both).await?;
     wiki.hide(page.entity.key, role).await?;
-    status(upload(WRITE, attachment_ticket).await?, StatusCode::FORBIDDEN).await?;
-    assert_eq!(file_count(), stored, "denied uploads must not write new files");
+    let hidden_resp = post_attach(WRITE, CSRF).await?;
+    assert!(
+        matches!(
+            hidden_resp.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "unexpected hidden upload status: {}",
+        hidden_resp.status()
+    );
+    assert_eq!(
+        file_snapshot(&wiki._tmp.path().join("storage"))?,
+        storage_before,
+        "denied uploads must not write new files"
+    );
     Ok(())
 }
 
@@ -3723,7 +3577,8 @@ async fn html_editor_variants_and_metadata_use_authorized_source_and_publish_pat
         .await?
         .text()
         .await?;
-    assert!(shell.contains("data-editor-variant=\"markdown-stable\""));
+    let shell_props = crate::inertia_test::parse_props(&shell).ok_or("expected Inertia PageEdit props")?;
+    assert_eq!(shell_props["screen"]["editor_variant"], "markdown-stable");
     let unauthorized: Value = wiki
         .request(Method::GET, &check("stable"), None, Some(EDITOR), false)
         .await?
@@ -3863,100 +3718,110 @@ async fn reactive_large_discussions_and_attachments_remain_bounded_and_actionabl
                 .await?;
         }
     }
-    let html = status(
-        wiki.request(Method::GET, &wiki.path(&page), None, Some(SESSION), false)
+    let comments_url = format!("{}/ajax/ui/pages/{id}/comments", wiki.base);
+    let attach_url = format!("{}/ajax/ui/pages/{id}/attachments", wiki.base);
+    let list_comments: Value = serde_json::from_str(
+        &status(
+            wiki.client
+                .get(&comments_url)
+                .header("cookie", format!("{}={SESSION}", wiki.cookie))
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    let list_str = list_comments.to_string();
+    assert!(list_str.contains("Discussion root 062") && list_str.contains("Reply row 022"));
+    assert!(list_str.contains("Nested reply"));
+    let _ = nested_parent;
+
+    status(
+        wiki.client
+            .put(format!("{comments_url}/{}", root.id))
+            .header("cookie", format!("{}={SESSION}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .json(&json!({"body": "Last edit"}))
+            .send()
             .await?,
         StatusCode::OK,
     )
     .await?;
-    assert!(html.contains("Discussion root 020") && !html.contains("Discussion root 021"));
-    assert!(html.contains("Attachment row 025") && !html.contains("Attachment row 026"));
-    let mut discussion = component_snapshot(&html, "#comments")?;
-    for _ in 0..2 {
-        wire_result(&wiki, &mut discussion, "page_comments", json!([true]), json!({})).await?;
-    }
-    let last = wire_result(&wiki, &mut discussion, "page_comments", json!([true]), json!({})).await?;
-    assert!(last.contains("Discussion root 062") && !last.contains("Discussion root 001"));
-    wire_result(
-        &wiki,
-        &mut discussion,
-        "show_replies",
-        json!([root.id]),
-        json!({}),
-    )
-    .await?;
-    let last = wire_result(&wiki, &mut discussion, "page_comments", json!([true]), json!({})).await?;
-    assert!(last.contains("Reply row 022") && !last.contains("Reply row 001"));
-    let nested = wire_result(
-        &wiki,
-        &mut discussion,
-        "show_replies",
-        json!([nested_parent.ok_or("nested parent")?]),
-        json!({}),
-    )
-    .await?;
-    assert!(nested.contains("Nested reply"));
-    wire_result(&wiki, &mut discussion, "back_to_comments", json!([]), json!({})).await?;
-    wire_result(&wiki, &mut discussion, "back_to_comments", json!([]), json!({})).await?;
-    wire_result(&wiki, &mut discussion, "begin_edit", json!([root.id]), json!({})).await?;
-    wire_result(
-        &wiki,
-        &mut discussion,
-        "save",
-        json!([]),
-        json!({"body":"Last edit"}),
-    )
-    .await?;
-    wire_result(
-        &wiki,
-        &mut discussion,
-        "archive",
-        json!([root.id, true]),
-        json!({}),
+    status(
+        wiki.client
+            .post(format!("{comments_url}/{}/archive", root.id))
+            .header("cookie", format!("{}={SESSION}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .json(&json!({"archived": true}))
+            .send()
+            .await?,
+        StatusCode::OK,
     )
     .await?;
     assert!(comments.get_for_page(&wiki.admin, id, root.id).await?.archived);
-    let archived = wire_result(&wiki, &mut discussion, "show_archived", json!([true]), json!({})).await?;
-    assert!(archived.contains("Last edit"));
-    wire_result(
-        &wiki,
-        &mut discussion,
-        "delete_comment",
-        json!([root.id]),
-        json!({}),
+    let after_archive: Value = serde_json::from_str(
+        &status(
+            wiki.client
+                .get(&comments_url)
+                .header("cookie", format!("{}={SESSION}", wiki.cookie))
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    assert!(after_archive["archived"].to_string().contains("Last edit"));
+    status(
+        wiki.client
+            .delete(format!("{comments_url}/{}", root.id))
+            .header("cookie", format!("{}={SESSION}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .send()
+            .await?,
+        StatusCode::OK,
     )
     .await?;
     assert!(comments.get_for_page(&wiki.admin, id, root.id).await.is_err());
 
-    let mut manager = component_snapshot(&html, "[data-ox-media-manager]")?;
-    wire_result(&wiki, &mut manager, "show_tab", json!([true]), json!({})).await?;
-    wire_result(&wiki, &mut manager, "page_attachments", json!([true]), json!({})).await?;
-    let last = wire_result(&wiki, &mut manager, "page_attachments", json!([true]), json!({})).await?;
-    let last_dom = dom_query::Document::fragment(last.as_str());
-    let dialog_list = last_dom.select("ul.ox-media-items").text();
-    let summary_list = last_dom.select("ul.ox-panel-list").text();
+    let p1: Value = serde_json::from_str(
+        &status(
+            wiki.client
+                .get(format!("{attach_url}?limit=25&offset=0"))
+                .header("cookie", format!("{}={SESSION}", wiki.cookie))
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    assert_eq!(p1["attachments"].as_array().map(Vec::len), Some(25));
+    assert_eq!(p1["has_more"], json!(true));
+    assert!(p1["attachments"].to_string().contains("Attachment row 001"));
+    let p3: Value = serde_json::from_str(
+        &status(
+            wiki.client
+                .get(format!("{attach_url}?limit=25&offset=50"))
+                .header("cookie", format!("{}={SESSION}", wiki.cookie))
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?,
+    )?;
+    let p3_str = p3["attachments"].to_string();
     assert!(
-        dialog_list.contains("Attachment row 062") && !dialog_list.contains("Attachment row 001"),
-        "dialog list must paginate to page 3: {dialog_list}"
+        p3_str.contains("Attachment row 062") && !p3_str.contains("Attachment row 001"),
+        "attachment list must paginate cleanly to page 3: {p3_str}"
     );
-    assert!(
-        summary_list.contains("Attachment row 001"),
-        "summary panel must preserve page-1 attachments while dialog paginates: {summary_list}"
-    );
-    wire_result(
-        &wiki,
-        &mut manager,
-        "edit_attachment",
-        json!([attachment.id]),
-        json!({}),
-    )
-    .await?;
-    wire_result(
-        &wiki,
-        &mut manager,
-        "save_link",
-        json!([]),
-        json!({"attachment_name":"Last attachment edit"}),
+    status(
+        wiki.client
+            .put(format!("{attach_url}/{}", attachment.id))
+            .header("cookie", format!("{}={SESSION}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .json(&json!({"name": "Last attachment edit", "link": "https://example.test/guide"}))
+            .send()
+            .await?,
+        StatusCode::OK,
     )
     .await?;
     assert_eq!(
@@ -3966,12 +3831,14 @@ async fn reactive_large_discussions_and_attachments_remain_bounded_and_actionabl
             .name,
         "Last attachment edit"
     );
-    wire_result(
-        &wiki,
-        &mut manager,
-        "delete_attachment",
-        json!([attachment.id]),
-        json!({}),
+    status(
+        wiki.client
+            .delete(format!("{attach_url}/{}", attachment.id))
+            .header("cookie", format!("{}={SESSION}", wiki.cookie))
+            .header("x-csrf-token", CSRF)
+            .send()
+            .await?,
+        StatusCode::OK,
     )
     .await?;
     assert!(

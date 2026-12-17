@@ -8,7 +8,6 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, Response, StatusCode, header},
 };
-use dom_query::Document;
 use oxshelf::{Services, WebApp, cli};
 use oxshelf_cache::{FileSessions, SessionStore};
 use oxshelf_core::{
@@ -215,23 +214,9 @@ impl AppHarness {
         Ok((status, body))
     }
 
-    async fn wire_update(&self, components: Value) -> Result<(StatusCode, Value)> {
-        let payload = serde_json::to_vec(&json!({
-            "_token": CSRF,
-            "components": components,
-        }))?;
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/kb/wire/update")
-            .header(header::COOKIE, format!("{}={SESSION}", self.cookie_name))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("X-Livewire", "true")
-            .header("X-CSRF-TOKEN", CSRF)
-            .body(Body::from(payload))?;
-        let resp = self.request(req).await?;
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await?;
-        let val: Value = serde_json::from_slice(&bytes)?;
+    async fn get_json(&self, path: &str) -> Result<(StatusCode, Value)> {
+        let (status, body) = self.get(path).await?;
+        let val = serde_json::from_str(&body).unwrap_or(Value::Null);
         Ok((status, val))
     }
 
@@ -344,27 +329,16 @@ impl AppHarness {
     }
 }
 
-fn snapshot_for(html: &str, component_name: &str) -> Result<String> {
-    let doc = Document::from(html);
-    for el in doc.select("[wire\\:snapshot]").iter() {
-        if let Some(raw) = el.attr("wire:snapshot")
-            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-            && parsed["memo"]["name"].as_str() == Some(component_name)
-        {
-            return Ok(raw.to_string());
-        }
-    }
-    Err(format!("missing wire:snapshot for {component_name}").into())
-}
-
 #[tokio::test]
 async fn disabled_embeddings_default_shows_clean_ui_and_refuses_cli_reindex() -> Result {
     let (h, pool, _prefix) = AppHarness::sqlite(false).await?;
 
     let (status, html) = h.get("/kb/settings/duplicates").await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.contains(r#"data-embeddings-status="disabled""#));
-    assert!(html.contains("EMBEDDINGS_PROVIDER=none"));
+    let props =
+        crate::inertia_test::parse_props(&html).ok_or("expected Inertia Settings/Duplicates props")?;
+    assert_eq!(props["enabled"], json!(false));
+    assert_eq!(props["provider_label"], json!("none"));
 
     let (status, _body) = h.post_form("/kb/settings/duplicates/reindex", &[]).await?;
     assert_eq!(status, StatusCode::FOUND);
@@ -524,50 +498,44 @@ async fn hybrid_search_surfaces_and_duplicates_enforce_zero_delta_and_cli_reinde
     h.sign_in(jane.id).await?;
 
     // 1. /kb/search
+    let extract_search_hits = |html: &str| -> Result<Vec<(u64, String, Option<String>)>> {
+        let props = crate::inertia_test::parse_props(html).ok_or("expected Inertia Search/Index props")?;
+        let entities = props["entities"].as_array().ok_or("missing entities prop")?;
+        Ok(entities
+            .iter()
+            .map(|e| {
+                (
+                    e["id"].as_u64().unwrap_or(0),
+                    e["url"].as_str().unwrap_or_default().to_owned(),
+                    e["matched_anchor"].as_str().map(str::to_owned),
+                )
+            })
+            .collect())
+    };
     let (status, base_search_html) = h.get("/kb/search?term=quantum_query").await?;
     assert_eq!(status, StatusCode::OK);
     assert!(base_search_html.contains("Cluster Maintenance"));
     assert!(base_search_html.contains("Quantum Rollout"));
-    assert!(
-        base_search_html.contains("#bkmrk-rollback"),
-        "web search hit must deep-link to matched heading anchor"
-    );
     assert!(base_search_html.contains("Disaster Recovery"));
-    let base_search_hrefs: Vec<String> = Document::from(base_search_html.as_str())
-        .select("a.page.entity-list-item")
-        .iter()
-        .filter_map(|el| el.attr("href").map(|s| s.to_string()))
-        .collect();
+    let base_search_hits = extract_search_hits(&base_search_html)?;
     assert!(
-        base_search_hrefs
+        base_search_hits
             .iter()
-            .any(|href| href.ends_with("#bkmrk-rollback")),
-        "expected #bkmrk-rollback in search result hrefs: {base_search_hrefs:?}"
+            .any(|(_, _, anchor)| anchor.as_deref() == Some("bkmrk-rollback")),
+        "expected matched_anchor bkmrk-rollback in search hits: {base_search_hits:?}"
     );
 
-    // 2. Cmd+K (ox-cmd-palette)
-    let page_url = format!("/kb/books/{public_book_slug}/page/{}", page_both.entity.slug);
-    let (status, page_html) = h.get(&page_url).await?;
+    // 2. Cmd+K (/kb/ajax/ui/search)
+    let _page_url = format!("/kb/books/{public_book_slug}/page/{}", page_both.entity.slug);
+    let (status, base_pal_json) = h.get_json("/kb/ajax/ui/search?q=quantum_query").await?;
     assert_eq!(status, StatusCode::OK);
-    let pal_snap = snapshot_for(&page_html, "ox-cmd-palette")?;
-    let (status, pal_res) = h
-        .wire_update(json!([{
-            "snapshot": pal_snap,
-            "updates": {},
-            "calls": [{"method": "set_query_seq", "params": ["quantum_query", 1]}]
-        }]))
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    let base_pal_html = pal_res["components"][0]["effects"]["html"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    assert!(base_pal_html.contains("Cluster Maintenance"));
+    let base_pal_str = base_pal_json.to_string();
+    assert!(base_pal_str.contains("Cluster Maintenance"));
     assert!(
-        base_pal_html.contains("#bkmrk-rollback"),
-        "Cmd+K palette must link to #bkmrk-rollback: {base_pal_html}"
+        base_pal_str.contains("#bkmrk-rollback"),
+        "Cmd+K palette must link to #bkmrk-rollback: {base_pal_str}"
     );
-    assert!(base_pal_html.contains("Disaster Recovery"));
+    assert!(base_pal_str.contains("Disaster Recovery"));
 
     // 3. MCP search_wiki
     let base_mcp = h.mcp_search_wiki(&jane_token, "quantum_query").await?;
@@ -588,7 +556,9 @@ async fn hybrid_search_surfaces_and_duplicates_enforce_zero_delta_and_cli_reinde
     h.sign_in(scoped_mgr.id).await?;
     let (status, base_dup_html) = h.get("/kb/settings/duplicates?threshold=0.90").await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(base_dup_html.contains(r#"data-embeddings-status="enabled""#));
+    let base_dup_props = crate::inertia_test::parse_props(&base_dup_html)
+        .ok_or("expected Inertia Settings/Duplicates props")?;
+    assert_eq!(base_dup_props["enabled"], json!(true));
     assert!(base_dup_html.contains("Backup Runbook A"));
     assert!(base_dup_html.contains("Backup Runbook B"));
     assert!(base_dup_html.contains(&format!(
@@ -599,14 +569,29 @@ async fn hybrid_search_surfaces_and_duplicates_enforce_zero_delta_and_cli_reinde
         "/kb/books/{public_book_slug}/page/{}",
         page_dup_b.entity.slug
     )));
-    let extract_pairs = |html: &str| -> Vec<(String, String)> {
-        Document::from(html)
-            .select("tr[data-duplicate-pair]")
-            .iter()
+    let extract_pairs = |html: &str| -> Vec<(u64, u64, String)> {
+        let Some(props) = crate::inertia_test::parse_props(html) else {
+            return Vec::new();
+        };
+        props["pairs"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .map(|row| {
                 (
-                    row.attr("data-duplicate-pair").unwrap_or_default().to_string(),
-                    row.attr("data-similarity").unwrap_or_default().to_string(),
+                    row["left_id"]
+                        .as_u64()
+                        .or_else(|| row["page_a_id"].as_u64())
+                        .unwrap_or(0),
+                    row["right_id"]
+                        .as_u64()
+                        .or_else(|| row["page_b_id"].as_u64())
+                        .unwrap_or(0),
+                    row["similarity_pct"]
+                        .as_str()
+                        .or_else(|| row["similarity"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| row["similarity"].to_string()),
                 )
             })
             .collect()
@@ -710,36 +695,14 @@ async fn hybrid_search_surfaces_and_duplicates_enforce_zero_delta_and_cli_reinde
     assert_eq!(status, StatusCode::OK);
     assert!(!after_search_html.contains("Vault Secret Clone"));
     assert!(!after_search_html.contains("Inline Secret Clone"));
-    let after_search_hrefs: Vec<String> = Document::from(after_search_html.as_str())
-        .select("a.page.entity-list-item")
-        .iter()
-        .filter_map(|el| el.attr("href").map(|s| s.to_string()))
-        .collect();
-    assert_eq!(after_search_hrefs, base_search_hrefs);
+    assert_eq!(extract_search_hits(&after_search_html)?, base_search_hits);
 
-    let (status, page_html_2) = h.get(&page_url).await?;
+    let (status, after_pal_json) = h.get_json("/kb/ajax/ui/search?q=quantum_query").await?;
     assert_eq!(status, StatusCode::OK);
-    let pal_snap_2 = snapshot_for(&page_html_2, "ox-cmd-palette")?;
-    let (status, pal_res_2) = h
-        .wire_update(json!([{
-            "snapshot": pal_snap_2,
-            "updates": {},
-            "calls": [{"method": "set_query_seq", "params": ["quantum_query", 1]}]
-        }]))
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    let after_pal_html = pal_res_2["components"][0]["effects"]["html"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(!after_pal_html.contains("Vault Secret Clone"));
-    assert!(!after_pal_html.contains("Inline Secret Clone"));
-    let menu_html = |html: &str| {
-        Document::from(html)
-            .select("#ox-cmdk-dialog-menu")
-            .html()
-            .to_string()
-    };
-    assert_eq!(menu_html(after_pal_html), menu_html(&base_pal_html));
+    let after_pal_str = after_pal_json.to_string();
+    assert!(!after_pal_str.contains("Vault Secret Clone"));
+    assert!(!after_pal_str.contains("Inline Secret Clone"));
+    assert_eq!(after_pal_json, base_pal_json);
 
     let after_mcp = h.mcp_search_wiki(&jane_token, "quantum_query").await?;
     assert_eq!(after_mcp, base_mcp, "MCP search_wiki must have zero delta");

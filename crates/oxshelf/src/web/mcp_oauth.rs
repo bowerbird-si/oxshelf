@@ -731,7 +731,7 @@ async fn render_consent(
         "app": app, "scopes": scopes, "can_approve": can_approve, "changed": changed, "consent_nonce": nonce,
         "action": req.app.location(&format!("/oauth/approve/{}", pending.id)),
         "account": member.map(|actor| &actor.user().name),
-    })).map_err(|_| Problem::unavailable())
+    })).await.map_err(|_| Problem::unavailable())
 }
 
 pub(super) fn attribution(

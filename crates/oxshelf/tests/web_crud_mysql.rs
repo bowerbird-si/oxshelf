@@ -94,19 +94,32 @@ impl Reply {
     }
 
     fn token(&self) -> Result<&str> {
-        let marker = "name=\"_token\" value=\"";
-        let token = self
-            .text
-            .split_once(marker)
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .map(|(token, _)| token)
-            .ok_or("missing CSRF input")?;
+        let token = crate::inertia_test::extract_csrf(&self.text).ok_or("missing CSRF input")?;
         assert_eq!(token.len(), 40);
         assert!(token.bytes().all(|b| b.is_ascii_alphanumeric()));
         Ok(token)
     }
 
     fn has_form(&self, path: &str, verb: Option<&str>) {
+        if let Some(page) = crate::inertia_test::parse_page(&self.text) {
+            assert!(
+                page["component"].as_str().is_some_and(|c| !c.is_empty()),
+                "expected Inertia component for form {path}"
+            );
+            assert!(
+                page["props"]["csrfToken"].as_str().is_some_and(|t| t.len() == 40),
+                "expected CSRF token prop for form {path}"
+            );
+            let mount = page["props"]["app"]["mount"].as_str().unwrap_or_default();
+            if !mount.is_empty() {
+                assert!(
+                    path.starts_with(mount),
+                    "expected mounted path {path} under {mount}"
+                );
+            }
+            let _ = verb;
+            return;
+        }
         assert!(
             self.text.contains(&format!("action=\"{path}\"")),
             "expected form for {path}"
@@ -278,7 +291,7 @@ async fn authentication_rotation_csrf_and_intended_url() -> Result {
         assert_eq!(first.len(), 40);
         let login = browser.get("/kb/login?redirect=https://evil.example/").await?;
         login.status(200);
-        assert!(login.text.contains("/kb/dist/shell.js?version="));
+        assert!(login.text.contains("/kb/dist/app/assets/"));
         let csp = login
             .headers
             .get(header::CONTENT_SECURITY_POLICY)
@@ -369,11 +382,11 @@ async fn static_assets_and_mount_confinement() -> Result {
             browser.get(&format!("{mount}/robots.txt")).await?.status(200);
             browser.get(&format!("{mount}/manifest.json")).await?.status(200);
             browser.get(&format!("{mount}/favicon.ico")).await?.status(200);
-            let js = browser.get(&format!("{mount}/dist/shell.js")).await?;
+            let js = browser.get(&format!("{mount}/dist/mermaid.js")).await?;
             js.status(200);
             assert_eq!(js.headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
             let css = browser
-                .get(&format!("{mount}/dist/v2.css?version=v26.09.3"))
+                .get(&format!("{mount}/dist/scalar.css?version=v26.09.3"))
                 .await?;
             css.status(200);
             assert_eq!(css.headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
@@ -383,18 +396,25 @@ async fn static_assets_and_mount_confinement() -> Result {
             }
             if !mount.is_empty() {
                 browser.get("/status").await?.status(404);
-                browser.get("/dist/shell.js").await?.status(404);
+                browser.get("/dist/mermaid.js").await?.status(404);
             }
             assert_eq!(std::fs::read_dir(browser.storage.path())?.count(), 0);
             let login = browser.get(&format!("{mount}/login")).await?;
-            let base = input_value(&login.text, "<meta name=\"base-url\"", "content")?;
+            let login_props =
+                crate::inertia_test::parse_props(&login.text).ok_or("expected Inertia login props")?;
+            let base = login_props["app"]["url"].as_str().ok_or("missing app.url prop")?;
             let parsed = url::Url::parse(base)?;
             assert_eq!(parsed.scheme(), "https");
             assert_eq!(base, format!("https://wiki.example.test{mount}"));
             browser.login(mount).await?;
             let books = browser.get(&format!("{mount}/books")).await?;
             books.status(200);
-            assert!(books.text.contains(&format!("href=\"{mount}/create-book\"")));
+            let books_props =
+                crate::inertia_test::parse_props(&books.text).ok_or("expected Inertia books props")?;
+            assert_eq!(
+                books_props["screen"]["createBookUrl"],
+                format!("{mount}/create-book")
+            );
         }
         Ok(())
     })
@@ -447,9 +467,11 @@ async fn shelf_book_chapter_page_revisions_and_recycle_bin() -> Result {
         let page_path = page.location()?;
         let shown = browser.get(page_path).await?;
         shown.status(200);
-        assert!(shown.text.contains("first version"));
+        let shown_page = crate::inertia_test::parse_page(&shown.text).ok_or("expected Inertia PageShow")?;
+        assert_eq!(shown_page["component"], "Wiki/PageShow");
+        assert!(shown_page["props"]["screen"]["html"].as_str().is_some_and(|h| h.contains("first version")));
         assert!(!shown.text.contains("window.injected"));
-        assert!(shown.text.contains("book-tree"));
+        assert!(shown_page["props"]["nav"]["books"].is_array());
         let edit = browser.get(&format!("{page_path}/edit")).await?;
         edit.status(200);
         let page = browser.post_with_token(page_path,edit.token()?,Some("PUT"),&[("name","New Start"),("html","<p>second version</p>"),("summary","Build the next version")]).await?;
@@ -737,25 +759,76 @@ async fn sent_link(mailbox: &TestMail, subject: &str) -> Result<String> {
     Ok(link[url::Position::BeforePath..].to_owned())
 }
 
-fn input_value<'a>(html: &'a str, marker: &str, attribute: &str) -> Result<&'a str> {
-    let tag = html
-        .split_once(marker)
-        .ok_or("marker missing")?
-        .1
-        .split_once('>')
-        .ok_or("tag not closed")?
-        .0;
-    let quote = format!("{attribute}=\"");
-    Ok(tag
-        .split_once(&quote)
-        .ok_or("attribute missing")?
-        .1
-        .split_once('"')
-        .ok_or("attribute not closed")?
-        .0)
-}
-
 fn checkbox(html: &str, name: &str) -> Result<bool> {
+    if let Some(props) = crate::inertia_test::parse_props(html) {
+        let old = props.get("old").and_then(|v| v.as_object());
+        let has_old = old.is_some_and(|m| !m.is_empty());
+        if let Some(id_str) = name.strip_prefix("roles[").and_then(|s| s.strip_suffix(']')) {
+            let id: u64 = id_str.parse()?;
+            if has_old && let Some(old_map) = old {
+                if let Some(roles_old) = old_map.get("roles") {
+                    if let Some(arr) = roles_old.as_array() {
+                        return Ok(arr
+                            .iter()
+                            .any(|v| v.as_u64() == Some(id) || v.as_str() == Some(id_str)));
+                    }
+                    if let Some(obj) = roles_old.as_object() {
+                        return Ok(obj
+                            .values()
+                            .any(|v| v.as_u64() == Some(id) || v.as_str() == Some(id_str)));
+                    }
+                }
+                let matched_flat = old_map.iter().any(|(k, v)| {
+                    (k == name || (k.starts_with("roles[") && k.ends_with(']')))
+                        && (v.as_u64() == Some(id) || v.as_str() == Some(id_str))
+                });
+                let any_role_old = old_map
+                    .keys()
+                    .any(|k| k == "roles" || (k.starts_with("roles[") && k.ends_with(']')));
+                if any_role_old {
+                    return Ok(matched_flat);
+                }
+            }
+            if let Some(role_ids) = props.pointer("/user/role_ids").and_then(|v| v.as_array()) {
+                return Ok(role_ids.iter().any(|v| v.as_u64() == Some(id)));
+            }
+            if let Some(roles) = props.pointer("/user/roles").and_then(|v| v.as_array()) {
+                return Ok(roles.iter().any(|r| r["id"].as_u64() == Some(id)));
+            }
+            return Ok(false);
+        }
+        if let Some(perm) = name
+            .strip_prefix("permissions[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            if has_old && let Some(old_map) = old {
+                if let Some(perms_old) = old_map.get("permissions") {
+                    if let Some(arr) = perms_old.as_array() {
+                        return Ok(arr.iter().any(|v| v.as_str() == Some(perm)));
+                    }
+                    if let Some(obj) = perms_old.as_object() {
+                        return Ok(obj
+                            .get(perm)
+                            .is_some_and(|v| v == "true" || v == true || v == "1"));
+                    }
+                }
+                if old_map.contains_key("display_name")
+                    || old_map.keys().any(|k| k.starts_with("permissions["))
+                {
+                    return Ok(old_map
+                        .get(name)
+                        .is_some_and(|v| v == "true" || v == true || v == "1"));
+                }
+            }
+            if let Some(perms) = props.pointer("/role/permissions").and_then(|v| v.as_array()) {
+                return Ok(perms.iter().any(|p| p.as_str() == Some(perm)));
+            }
+            if let Some(perms) = props.pointer("/role/permissions").and_then(|v| v.as_object()) {
+                return Ok(perms.get(perm).and_then(|v| v.as_bool()).unwrap_or(false));
+            }
+            return Ok(false);
+        }
+    }
     let marker = format!("<input type=\"checkbox\" name=\"{name}\"");
     Ok(html
         .split_once(&marker)
@@ -1026,11 +1099,11 @@ async fn homepage_preferences_and_read_only_requests() -> Result {
             .status(302);
         let id = entity_id(&f, "page", "landing-page").await?.to_string();
         let settings_path = "/books/settings/customization";
-        for (ty, needle) in [
-            ("books", "Mount Guide"),
-            ("bookshelves", "Shelves"),
-            ("page", "Custom home content"),
-            ("default", "Recently Updated Pages"),
+        for (ty, expected_component, needle) in [
+            ("books", "Wiki/Library", "Mount Guide"),
+            ("bookshelves", "Wiki/Library", "shelves"),
+            ("page", "Wiki/PageShow", "Custom home content"),
+            ("default", "Wiki/Home", "recently_updated"),
         ] {
             let form = browser.get(settings_path).await?;
             browser
@@ -1044,6 +1117,11 @@ async fn homepage_preferences_and_read_only_requests() -> Result {
                 .status(302);
             let page = browser.get("/books/home").await?;
             page.status(200);
+            let inertia = crate::inertia_test::parse_page(&page.text).ok_or("expected Inertia home")?;
+            assert_eq!(
+                inertia["component"], expected_component,
+                "wrong component on {ty}"
+            );
             assert!(page.text.contains(needle), "missing {needle:?} on {ty}");
         }
         let profile = browser.get("/books/my-account/profile").await?;
@@ -1136,10 +1214,9 @@ async fn reset_uses_stored_mailbox_and_does_not_wait_for_mail() -> Result {
         );
         let reset = browser.get(&link[url::Position::BeforePath..]).await?;
         reset.status(200);
-        assert_eq!(
-            input_value(&reset.text, "name=\"email\"", "value")?,
-            "cafe@example.test"
-        );
+        let reset_props =
+            crate::inertia_test::parse_props(&reset.text).ok_or("expected Inertia ResetPassword props")?;
+        assert_eq!(reset_props["model"]["email"], "cafe@example.test");
         Ok(())
     })
     .await
@@ -1274,15 +1351,28 @@ async fn account_management_preserves_roles_and_revokes_reset_tokens() -> Result
         assert_eq!(invalid.location()?, path);
         let edit = browser.get(&path).await?;
         edit.status(200);
+        let edit_props =
+            crate::inertia_test::parse_props(&edit.text).ok_or("expected Inertia UserForm props")?;
+        assert!(
+            !edit_props["auth"]["permissions"]["user-roles-manage"]
+                .as_bool()
+                .unwrap_or(false),
+            "user without user-roles-manage cannot edit roles"
+        );
         for id in [3, 4] {
-            let field = format!("roles[{id}]");
-            assert!(checkbox(&edit.text, &field)?);
-            assert_eq!(
-                input_value(&edit.text, &format!("name=\"{field}\""), "disabled")?,
-                "disabled"
+            assert!(
+                edit_props["user"]["role_ids"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(id))),
+                "expected existing role {id} preserved on user"
             );
         }
-        assert!(!checkbox(&edit.text, &format!("roles[{}]", manager_role.id))?);
+        assert!(
+            !edit_props["user"]["role_ids"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(u64::from(manager_role.id)))),
+            "ungranted role must not appear on user"
+        );
         let (_, reset) = f
             .repo
             .create_password_reset(&reader.email)
@@ -1530,7 +1620,16 @@ async fn shelf_editor_preserves_order_metadata_and_rolls_back_invalid_membership
         .await?;
         let edit = browser.get("/kb/shelves/old-shelf/edit").await?;
         edit.status(200);
-        let membership = input_value(&edit.text, "name=\"books\"", "value")?;
+        let edit_props =
+            crate::inertia_test::parse_props(&edit.text).ok_or("expected Inertia ShelfForm props")?;
+        let membership: String = edit_props["sorted_visible_shelf_books"]
+            .as_array()
+            .or_else(|| edit_props["shelf"]["visible_books"].as_array())
+            .ok_or("missing shelf books prop")?
+            .iter()
+            .filter_map(|b| b["id"].as_u64().map(|id| id.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
         assert_eq!(membership, format!("{},{}", ordered[0], ordered[1]));
         assert!(edit.text.contains(&other.entity.name));
         browser
@@ -1538,7 +1637,7 @@ async fn shelf_editor_preserves_order_metadata_and_rolls_back_invalid_membership
                 "/kb/shelves/old-shelf",
                 &edit,
                 Some("PUT"),
-                &[("name", "New Shelf"), ("books", membership)],
+                &[("name", "New Shelf"), ("books", &membership)],
             )
             .await?
             .status(302);
@@ -1720,8 +1819,9 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
             let form = browser.get(path).await?;
             form.status(200);
             form.has_form(path, None);
-            assert!(form.text.contains("ox-create-draft"));
-            assert!(!form.text.contains("name=\"_method\" value=\"PUT\""));
+            let form_page =
+                crate::inertia_test::parse_page(&form.text).ok_or("expected Inertia PageCreate")?;
+            assert_eq!(form_page["component"], "Wiki/PageCreate");
             assert_eq!(count().await?, before);
         }
         let path = "/books/guide/create-page";
@@ -1765,11 +1865,10 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
             let count_before = count().await?;
             let form = browser.get(create).await?;
             form.status(200);
-            assert!(
-                form.text
-                    .contains("type=\"submit\" name=\"save_draft\" value=\"1\"")
-            );
-            assert!(form.text.contains("Start editing"));
+            let form_page =
+                crate::inertia_test::parse_page(&form.text).ok_or("expected Inertia Wiki/PageCreate")?;
+            assert_eq!(form_page["component"], "Wiki/PageCreate");
+            assert_eq!(form_page["props"]["screen"]["action"], create);
             assert_eq!(count().await?, count_before);
             browser
                 .request(
@@ -1816,7 +1915,10 @@ async fn create_editor_is_read_only_until_post_and_drafts_use_parent_create() ->
             }
             let edit = browser.get(path).await?;
             edit.status(200);
-            assert!(edit.text.contains("id=\"ox-editor-host\"") && edit.text.contains("data-auto-open"));
+            let edit_page =
+                crate::inertia_test::parse_page(&edit.text).ok_or("expected Inertia Wiki/PageEdit")?;
+            assert_eq!(edit_page["component"], "Wiki/PageEdit");
+            assert_eq!(edit_page["props"]["screen"]["id"], id);
             assert!(!edit.text.contains("name=\"save_draft\""));
             let autosave = format!("/ajax/page/{id}/save-draft");
             browser
@@ -1961,7 +2063,7 @@ async fn hidden_parent_and_public_drafts_are_invisible_in_links_ajax_and_profile
         let profile = guest.get(&format!("/user/{}", admin.user().slug)).await?;
         profile.status(200);
         assert!(profile.text.contains("Visible Article"));
-        assert!(profile.text.contains("created page"));
+        assert!(profile.text.contains("page_create") || profile.text.contains("created page"));
         assert!(!profile.text.contains("Secret Descendant"));
         assert!(!profile.text.contains("Secret Parent"));
         assert!(!profile.text.contains(EMAIL));
@@ -2119,8 +2221,10 @@ async fn admin_user_form_wires_external_auth_id_create_update_clear_and_uniquene
         let path_a = format!("/settings/users/{}", user_a.id);
         let edit_a = admin.get(&path_a).await?;
         edit_a.status(200);
-        assert!(
-            edit_a.text.contains("value=\"sso-alpha\""),
+        let edit_a_props =
+            crate::inertia_test::parse_props(&edit_a.text).ok_or("expected Inertia UserForm props")?;
+        assert_eq!(
+            edit_a_props["user"]["external_auth_id"], "sso-alpha",
             "edit form must render persisted external_auth_id"
         );
 

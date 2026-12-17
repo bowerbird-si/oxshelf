@@ -293,8 +293,10 @@ impl Browser<'_> {
         assert_approval(&page, "same-origin");
         assert_eq!(page.status(), StatusCode::OK);
         let html = page.text().await?;
-        assert!(
-            html.contains("value=\"approve\""),
+        let props = crate::inertia_test::parse_props(&html).ok_or("expected Inertia Mcp/Approve props")?;
+        assert_eq!(
+            props["can_approve"].as_bool(),
+            Some(true),
             "signed-in account cannot approve"
         );
         let result = self.post(pending, &approve_fields(&html)?).await?;
@@ -317,18 +319,16 @@ async fn set_password(f: &Fixture, id: u32, email: &str) -> Result {
 }
 
 fn csrf(html: &str) -> Result<&str> {
-    Ok(html
-        .split_once("name=\"_token\" value=\"")
-        .and_then(|(_, tail)| tail.split_once('"'))
-        .ok_or("missing CSRF input")?
-        .0)
+    crate::inertia_test::extract_csrf(html).ok_or_else(|| "missing CSRF input".into())
 }
 
 fn approve_fields(html: &str) -> Result<[(&str, &str); 3]> {
-    let (_, value) = html
+    let nonce = html
         .split_once("name=\"consent_nonce\" value=\"")
+        .or_else(|| html.split_once("\"consent_nonce\":\""))
+        .and_then(|(_, value)| value.split_once('"'))
+        .map(|(nonce, _)| nonce)
         .ok_or("missing consent nonce")?;
-    let (nonce, _) = value.split_once('"').ok_or("unterminated consent nonce")?;
     Ok([
         ("_token", csrf(html)?),
         ("consent_nonce", nonce),
@@ -649,7 +649,18 @@ async fn wire_tools_write_restore_and_delete_with_durable_attribution() -> Resul
         assert_eq!(s.tool(access,"list_tags",json!({"name":"Team"})).await?["items"][0]["value"],"Content");
 
         let connections = b.get(&s.url("/my-account/auth")).await?.text().await?;
-        assert!(connections.contains("Connected MCP apps") && connections.contains("Notes &lt;sync&gt;"));
+        let conn_props = crate::inertia_test::parse_props(&connections).ok_or("expected Inertia Account/Auth props")?;
+        assert!(
+            conn_props["mcp_connections"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|c| {
+                    c["label"]
+                        .as_str()
+                        .is_some_and(|label| label.contains("Notes <sync>"))
+                })),
+            "expected Notes <sync> in mcp_connections prop"
+        );
+        assert!(!connections.contains("<sync>"));
         let grant = f.repo.mcp_oauth().connections(1).await?.into_iter().next().ok_or("missing grant")?.grant;
         let revoke = s.url(&format!("/my-account/mcp-connections/{}/revoke",grant.id));
         assert_eq!(b.post(&revoke,&[]).await?.status().as_u16(),419);
@@ -658,7 +669,13 @@ async fn wire_tools_write_restore_and_delete_with_durable_attribution() -> Resul
 
         let path = s.url(&format!("/books/handbook/page/{}/revisions",string(&page,"slug")?));
         let html = b.get(&path).await?.text().await?;
-        assert!(html.contains("unverified, claimed &#039;Notes &lt;sync&gt;&#039;"));
+        let rev_props = crate::inertia_test::parse_props(&html).ok_or("expected Inertia PageRevisions props")?;
+        assert!(
+            rev_props["revisions"]
+                .to_string()
+                .contains("unverified, claimed 'Notes <sync>'"),
+            "expected attribution label in revisions prop"
+        );
         assert!(!html.contains("<sync>"));
         let retained = f.repo.revision_attribution(u32::try_from(newest)?).await?.ok_or("missing attribution after revoke")?;
         assert_eq!(retained.client_id,id);
@@ -819,9 +836,9 @@ async fn consent_enforces_mfa_csrf_verdicts_switch_deny_and_per_account_limit() 
         let guest = b.get(path).await?;
         assert_approval(&guest, "same-origin");
         let html = guest.text().await?;
-        assert!(
-            html.contains("Sign In") && html.contains("Lookalike") && !html.contains("value=\"approve\"")
-        );
+        let guest_props = crate::inertia_test::parse_props(&html).ok_or("expected Inertia props")?;
+        assert_eq!(guest_props["can_approve"].as_bool(), Some(false));
+        assert_eq!(guest_props["mcpApp"]["verdict"], "Lookalike");
         let csrf_rejected = b.post(path, &[("decision", "approve")]).await?;
         assert_eq!(csrf_rejected.status().as_u16(), 419);
         assert_approval(&csrf_rejected, "same-origin");
@@ -830,7 +847,9 @@ async fn consent_enforces_mfa_csrf_verdicts_switch_deny_and_per_account_limit() 
             .await?;
         assert_eq!(location(&sign_in)?, "/wiki/login");
         assert_eq!(location(&b.login(EMAIL).await?)?, "/wiki/mfa/verify");
-        assert!(!b.get(path).await?.text().await?.contains("value=\"approve\""));
+        let mid_html = b.get(path).await?.text().await?;
+        let mid_props = crate::inertia_test::parse_props(&mid_html).ok_or("expected Inertia props")?;
+        assert_eq!(mid_props["can_approve"].as_bool(), Some(false));
         let verify = b.get(&s.url("/mfa/verify")).await?.text().await?;
         let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp())?;
         let code = Google2Fa::new().oath_totp(secret, now / 30)?;
@@ -852,13 +871,12 @@ async fn consent_enforces_mfa_csrf_verdicts_switch_deny_and_per_account_limit() 
             .get(s.authorize(claude_doc, claude_callback, None)?)
             .send()
             .await?;
-        assert!(
-            b.get(location(&verified)?)
-                .await?
-                .text()
-                .await?
-                .contains("Claude · claude.ai · Verified")
-        );
+        let verified_html = b.get(location(&verified)?).await?.text().await?;
+        let verified_props =
+            crate::inertia_test::parse_props(&verified_html).ok_or("expected Inertia props")?;
+        assert_eq!(verified_props["mcpApp"]["name"], "Claude");
+        assert_eq!(verified_props["mcpApp"]["host"], "claude.ai");
+        assert_eq!(verified_props["mcpApp"]["verdict"], "Verified");
         let local_doc = "https://claude.ai/oauth/claude-code-client-metadata";
         s.document(local_doc, "Untrusted text", "http://127.0.0.1/callback");
         let local = s
@@ -1039,7 +1057,9 @@ async fn bearer_checks_live_account_state_and_joint_permissions() -> Result {
         let pending = s.http.get(s.authorize(&id,CALLBACK,None)?).send().await?;
         let path = location(&pending)?;
         let html = b.get(path).await?.text().await?;
-        assert!(html.contains("This account cannot approve") && !html.contains("value=\"approve\""));
+        let denied_props = crate::inertia_test::parse_props(&html).ok_or("expected Inertia Mcp/Approve props")?;
+        assert_eq!(denied_props["can_approve"].as_bool(), Some(false));
+        assert!(denied_props["account"].as_str().is_some());
         assert_eq!(b.post(path,&[("_token",csrf(&html)?),("decision","approve")]).await?.status(),StatusCode::FORBIDDEN);
         Ok(())
     }).await
@@ -1696,7 +1716,10 @@ async fn changed_cimd_identity_requires_a_fresh_confirmation() -> Result {
         let pending = s.http.get(s.authorize(AGENT, CALLBACK, None)?).send().await?;
         let path = location(&pending)?;
         let form = b.get(path).await?.text().await?;
-        assert!(form.contains("Test agent · agent.example.test · Unreviewed"));
+        let form_props = crate::inertia_test::parse_props(&form).ok_or("expected Inertia props")?;
+        assert_eq!(form_props["mcpApp"]["name"], "Test agent");
+        assert_eq!(form_props["mcpApp"]["host"], "agent.example.test");
+        assert_eq!(form_props["mcpApp"]["verdict"], "Unreviewed");
         let old_fields = approve_fields(&form)?;
 
         age_cimd(&f).await?;
@@ -1705,9 +1728,12 @@ async fn changed_cimd_identity_requires_a_fresh_confirmation() -> Result {
         assert_eq!(redisplayed.status(), StatusCode::OK);
         assert!(!redisplayed.headers().contains_key(header::LOCATION));
         let updated = redisplayed.text().await?;
-        assert!(updated.contains("OxShelf · agent.example.test · Lookalike"));
-        assert!(updated.contains("uses a name similar to OxShelf"));
-        assert!(updated.contains("Review them and confirm again"));
+        let updated_props = crate::inertia_test::parse_props(&updated).ok_or("expected Inertia props")?;
+        assert_eq!(updated_props["mcpApp"]["name"], "OxShelf");
+        assert_eq!(updated_props["mcpApp"]["host"], "agent.example.test");
+        assert_eq!(updated_props["mcpApp"]["verdict"], "Lookalike");
+        assert_eq!(updated_props["changed"].as_bool(), Some(true));
+        assert_eq!(updated_props["mcpApp"]["imitates"], "OxShelf");
         assert!(f.repo.mcp_oauth().connections(1).await?.is_empty());
         let codes = f.table("mcp_authorization_codes");
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {codes}")))
@@ -1772,7 +1798,10 @@ async fn wiki_rename_requires_fresh_consent(in_flight: bool) -> Result {
         let path = location(&pending)?;
         let pending_id = path.rsplit('/').next().ok_or("missing request id")?;
         let form = browser.get(path).await?.text().await?;
-        assert!(form.contains(&format!("{NAME} · agent.example.test · Unreviewed")));
+        let form_props = crate::inertia_test::parse_props(&form).ok_or("expected Inertia props")?;
+        assert_eq!(form_props["mcpApp"]["name"], NAME);
+        assert_eq!(form_props["mcpApp"]["host"], "agent.example.test");
+        assert_eq!(form_props["mcpApp"]["verdict"], "Unreviewed");
         let fields = approve_fields(&form)?;
         let settings = SettingsRepo::new(&f.repo);
         let reply = if in_flight {
@@ -1800,9 +1829,12 @@ async fn wiki_rename_requires_fresh_consent(in_flight: bool) -> Result {
         assert_eq!(reply.status(), StatusCode::OK);
         assert!(!reply.headers().contains_key(header::LOCATION));
         let updated = reply.text().await?;
-        assert!(updated.contains(&format!("{NAME} · agent.example.test · Lookalike")));
-        assert!(updated.contains(&format!("uses a name similar to {NAME}")));
-        assert!(updated.contains("Review them and confirm again"));
+        let updated_props = crate::inertia_test::parse_props(&updated).ok_or("expected Inertia props")?;
+        assert_eq!(updated_props["mcpApp"]["name"], NAME);
+        assert_eq!(updated_props["mcpApp"]["host"], "agent.example.test");
+        assert_eq!(updated_props["mcpApp"]["verdict"], "Lookalike");
+        assert_eq!(updated_props["changed"].as_bool(), Some(true));
+        assert_eq!(updated_props["mcpApp"]["imitates"], NAME);
         let store = f.repo.mcp_oauth();
         assert!(
             store
