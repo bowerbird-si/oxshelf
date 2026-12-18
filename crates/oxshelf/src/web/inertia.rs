@@ -528,6 +528,7 @@ async fn shared_props(req: &WebRequest<'_>, include_nav: bool) -> Result<Map<Str
             "registrationEnabled": req.ctx.settings.get("registration-enabled").and_then(Value::as_bool).unwrap_or(false),
             "drawioEnabled": req.app.config.drawio().is_some(),
             "embeddingsEnabled": req.app.embedding_provider().is_some(),
+            "mcpEnabled": req.app.config.mcp().enabled,
             "footerLinks": footer_links,
             "colors": {
                 "primary": safe_hex_color(req.ctx.settings.get("app-color")),

@@ -1,25 +1,32 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { Link, router, useForm } from '@inertiajs/vue3';
-import { KeyRound, Link2, Plus, ShieldCheck, Trash2 } from 'lucide-vue-next';
+import { AlertTriangle, Check, Copy, KeyRound, Link2, Plug, Plus, ShieldCheck, Trash2 } from 'lucide-vue-next';
 import AccountLayout from '@/layouts/AccountLayout.vue';
 import {
   Badge,
   Button,
   Card,
   CardContent,
+  CardDescription,
   CardHeader,
   CardTitle,
   Input,
   Label,
+  Separator,
   Table,
   TableBody,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
 } from '@/components/ui';
 import { useAuth } from '@/composables/useAuth';
+import { useToast } from '@/composables/useToast';
 import { mountUrl } from '@/lib/utils';
 
 interface ApiTokenItem {
@@ -45,16 +52,117 @@ const props = defineProps<{
   social_accounts?: string[];
   token_user?: { id: number; api_tokens?: ApiTokenItem[]; social_accounts?: string[] };
   mcp_enabled?: boolean;
+  mcp_can_access?: boolean;
+  mcp_endpoint?: string;
+  mcp_discovery_url?: string;
+  mcp_dcr_enabled?: boolean;
+  mcp_cimd_enabled?: boolean;
   mcp_connections?: McpConnection[];
 }>();
 
-const { can, user } = useAuth();
+const { app, can, user } = useAuth();
+const toast = useToast();
 const isStandard = computed(() => (props.auth_method || 'standard') === 'standard');
 const tokens = computed(() => props.token_user?.api_tokens ?? []);
 const socialEntries = computed(() => Object.entries(props.active_social_drivers ?? {}));
 const connectedSocial = computed(
   () => new Set(props.social_accounts ?? props.token_user?.social_accounts ?? []),
 );
+
+const mcpCanAccess = computed(() => props.mcp_can_access ?? can('access-mcp'));
+const mcpEndpoint = computed(() => {
+  if (props.mcp_endpoint) return props.mcp_endpoint;
+  if (app.value?.url) return `${app.value.url.replace(/\/+$/, '')}/mcp`;
+  const origin = typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : '';
+  const mount = (app.value?.mount || '').replace(/\/+$/, '');
+  return `${origin}${mount}/mcp`;
+});
+const mcpDiscoveryUrl = computed(() => {
+  if (props.mcp_discovery_url) return props.mcp_discovery_url;
+  try {
+    const parsed = new URL(mcpEndpoint.value);
+    const mount = (app.value?.mount || '').replace(/\/+$/, '');
+    return `${parsed.origin}/.well-known/oauth-protected-resource${mount}/mcp`;
+  } catch {
+    return '/.well-known/oauth-protected-resource/mcp';
+  }
+});
+const mcpTab = ref('claude-code');
+const copiedKey = ref<string | null>(null);
+const currentHash = ref(typeof window !== 'undefined' ? window.location.hash : '');
+
+const activeNav = computed(() => {
+  if (currentHash.value === '#mcp-connections' && props.mcp_enabled) return 'mcp';
+  if (currentHash.value === '#api-tokens' && can('access-api')) return 'api-tokens';
+  return 'auth';
+});
+
+function syncHashAndScroll(): void {
+  if (typeof window === 'undefined') return;
+  currentHash.value = window.location.hash;
+  if (currentHash.value && /^#[a-z0-9_-]+$/i.test(currentHash.value)) {
+    const id = currentHash.value.slice(1);
+    void nextTick(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+}
+
+const claudeCodeCmd = computed(() => `claude mcp add --transport http oxshelf ${mcpEndpoint.value}`);
+const codexCmd = computed(() => `codex mcp add oxshelf --url ${mcpEndpoint.value}`);
+const cursorConfig = computed(() =>
+  JSON.stringify(
+    {
+      mcpServers: {
+        oxshelf: {
+          url: mcpEndpoint.value,
+        },
+      },
+    },
+    null,
+    2,
+  ),
+);
+const vscodeConfig = computed(() =>
+  JSON.stringify(
+    {
+      servers: {
+        oxshelf: {
+          type: 'http',
+          url: mcpEndpoint.value,
+        },
+      },
+    },
+    null,
+    2,
+  ),
+);
+
+async function copyText(key: string, value: string, label: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(value);
+    copiedKey.value = key;
+    toast.success(`${label} copied to clipboard`);
+    setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = null;
+    }, 1800);
+  } catch {
+    toast.error('Clipboard access denied. Select and copy manually.');
+  }
+}
+
+let stopNavigate: (() => void) | null = null;
+
+onMounted(() => {
+  syncHashAndScroll();
+  window.addEventListener('hashchange', syncHashAndScroll);
+  stopNavigate = router.on('navigate', () => syncHashAndScroll());
+});
+
+onUnmounted(() => {
+  window.removeEventListener('hashchange', syncHashAndScroll);
+  stopNavigate?.();
+});
 
 const passwordForm = useForm({
   current_password: '',
@@ -83,7 +191,7 @@ function disconnectSocial(driver: string): void {
 
 <template>
   <AccountLayout
-    active="auth"
+    :active="activeNav"
     :title="props.pageTitle || 'Access & Security'"
     description="Manage your password, multi-factor authentication, API tokens, and connected apps."
   >
@@ -189,7 +297,7 @@ function disconnectSocial(driver: string): void {
       </Card>
 
       <!-- API Tokens -->
-      <Card v-if="can('access-api') && user" id="api-tokens">
+      <Card v-if="can('access-api') && user" id="api-tokens" class="scroll-mt-20">
         <CardHeader class="flex flex-row items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <KeyRound class="size-4 text-muted-foreground" aria-hidden="true" />
@@ -231,36 +339,244 @@ function disconnectSocial(driver: string): void {
         </CardContent>
       </Card>
 
-      <!-- MCP Connections -->
-      <Card v-if="props.mcp_enabled" id="mcp-connections">
-        <CardHeader><CardTitle class="text-base">MCP connections</CardTitle></CardHeader>
-        <CardContent>
-          <div v-if="props.mcp_connections?.length" class="divide-y rounded-md border">
-            <div
-              v-for="(conn, idx) in props.mcp_connections"
-              :key="idx"
-              class="flex items-center justify-between gap-3 px-4 py-3 text-sm"
-            >
-              <div class="min-w-0">
-                <div class="font-medium text-foreground">{{ conn.label }}</div>
-                <div class="text-xs text-muted-foreground">
-                  {{ conn.client_host }} · <span class="font-mono">{{ conn.scopes }}</span>
-                </div>
+      <!-- MCP Server & Connections -->
+      <Card v-if="props.mcp_enabled" id="mcp-connections" class="scroll-mt-20">
+        <CardHeader class="flex flex-col gap-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle class="flex items-center gap-2 text-base">
+              <Plug class="size-4 text-primary" aria-hidden="true" />
+              MCP Server &amp; Connections
+            </CardTitle>
+            <Badge :variant="mcpCanAccess ? 'success' : 'warning'" size="sm">
+              {{ mcpCanAccess ? 'Ready' : 'Permission required' }}
+            </Badge>
+          </div>
+          <CardDescription>
+            Connect AI assistants and MCP clients directly to your workspace using OAuth 2.1 — no manual API keys required.
+          </CardDescription>
+        </CardHeader>
+
+        <CardContent class="flex flex-col gap-5">
+          <div
+            v-if="!mcpCanAccess"
+            class="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-warning/35 bg-warning/10 p-3.5 text-xs text-foreground"
+          >
+            <div class="flex items-start gap-2.5">
+              <AlertTriangle class="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+              <div class="space-y-0.5">
+                <div class="font-medium">Your role does not have MCP access enabled</div>
+                <p class="text-muted-foreground">
+                  Ask an administrator to grant <span class="font-mono text-foreground">access-mcp</span> (Access MCP server) in Settings → Roles before connecting a client.
+                </p>
               </div>
-              <Badge v-if="conn.revoked" variant="outline" size="sm">Revoked</Badge>
+            </div>
+            <Button v-if="can('user-roles-manage')" variant="outline" size="xs" as-child>
+              <Link :href="mountUrl('/settings/roles')">Manage roles</Link>
+            </Button>
+          </div>
+
+          <!-- Server URL -->
+          <div class="flex flex-col gap-1.5">
+            <Label for="mcp-endpoint-url">MCP Server URL</Label>
+            <div class="flex items-center gap-2">
+              <Input
+                id="mcp-endpoint-url"
+                :model-value="mcpEndpoint"
+                readonly
+                class="font-mono text-xs"
+                aria-label="MCP Server URL"
+              />
               <Button
-                v-else
+                type="button"
                 variant="outline"
-                size="xs"
-                class="text-destructive hover:text-destructive"
-                @click="revokeMcp(conn.revoke_url)"
+                size="sm"
+                class="shrink-0"
+                @click="copyText('endpoint', mcpEndpoint, 'MCP Server URL')"
               >
-                <Trash2 class="size-3" aria-hidden="true" />
-                Revoke
+                <Check v-if="copiedKey === 'endpoint'" class="size-3.5 text-success" aria-hidden="true" />
+                <Copy v-else class="size-3.5" aria-hidden="true" />
+                {{ copiedKey === 'endpoint' ? 'Copied' : 'Copy' }}
               </Button>
             </div>
+            <p class="text-xs text-muted-foreground">
+              Add this URL in your MCP client. Your browser will open OxShelf to approve requested scopes (default:
+              <span class="font-mono">mcp:read</span>).
+            </p>
           </div>
-          <p v-else class="text-sm text-muted-foreground">No active MCP client authorizations.</p>
+
+          <!-- Client setup tabs -->
+          <div class="flex flex-col gap-2">
+            <div class="text-xs font-medium text-muted-foreground">Client setup</div>
+            <Tabs v-model="mcpTab" class="gap-2.5">
+              <TabsList class="flex h-auto flex-wrap">
+                <TabsTrigger value="claude-code">Claude Code</TabsTrigger>
+                <TabsTrigger value="codex">Codex</TabsTrigger>
+                <TabsTrigger value="cursor">Cursor</TabsTrigger>
+                <TabsTrigger value="vscode">VS Code</TabsTrigger>
+                <TabsTrigger value="oauth">OAuth 2.1</TabsTrigger>
+              </TabsList>
+
+              <TabsContent value="claude-code">
+                <div class="rounded-lg border bg-muted/35 p-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <pre class="overflow-x-auto font-mono text-xs leading-relaxed text-foreground"><code>{{ claudeCodeCmd }}</code></pre>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      class="shrink-0"
+                      @click="copyText('claude-code', claudeCodeCmd, 'Claude Code command')"
+                    >
+                      <Check v-if="copiedKey === 'claude-code'" class="size-3.5 text-success" aria-hidden="true" />
+                      <Copy v-else class="size-3.5" aria-hidden="true" />
+                      {{ copiedKey === 'claude-code' ? 'Copied' : 'Copy' }}
+                    </Button>
+                  </div>
+                  <p class="mt-2 text-xs text-muted-foreground">
+                    Run in your terminal, then authenticate inside Claude Code with <span class="font-mono">/mcp</span>.
+                  </p>
+                </div>
+              </TabsContent>
+
+              <TabsContent value="codex">
+                <div class="rounded-lg border bg-muted/35 p-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <pre class="overflow-x-auto font-mono text-xs leading-relaxed text-foreground"><code>{{ codexCmd }}</code></pre>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      class="shrink-0"
+                      @click="copyText('codex', codexCmd, 'Codex command')"
+                    >
+                      <Check v-if="copiedKey === 'codex'" class="size-3.5 text-success" aria-hidden="true" />
+                      <Copy v-else class="size-3.5" aria-hidden="true" />
+                      {{ copiedKey === 'codex' ? 'Copied' : 'Copy' }}
+                    </Button>
+                  </div>
+                  <p class="mt-2 text-xs text-muted-foreground">
+                    Registers the Streamable HTTP endpoint and completes OAuth 2.1 login automatically.
+                  </p>
+                </div>
+              </TabsContent>
+
+              <TabsContent value="cursor">
+                <div class="rounded-lg border bg-muted/35 p-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <pre class="overflow-x-auto font-mono text-xs leading-relaxed text-foreground"><code>{{ cursorConfig }}</code></pre>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      class="shrink-0"
+                      @click="copyText('cursor', cursorConfig, 'Cursor MCP config')"
+                    >
+                      <Check v-if="copiedKey === 'cursor'" class="size-3.5 text-success" aria-hidden="true" />
+                      <Copy v-else class="size-3.5" aria-hidden="true" />
+                      {{ copiedKey === 'cursor' ? 'Copied' : 'Copy' }}
+                    </Button>
+                  </div>
+                  <p class="mt-2 text-xs text-muted-foreground">
+                    Add to <span class="font-mono">.cursor/mcp.json</span> (or <span class="font-mono">.mcp.json</span>) and click Sign in when prompted.
+                  </p>
+                </div>
+              </TabsContent>
+
+              <TabsContent value="vscode">
+                <div class="rounded-lg border bg-muted/35 p-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <pre class="overflow-x-auto font-mono text-xs leading-relaxed text-foreground"><code>{{ vscodeConfig }}</code></pre>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      class="shrink-0"
+                      @click="copyText('vscode', vscodeConfig, 'VS Code MCP config')"
+                    >
+                      <Check v-if="copiedKey === 'vscode'" class="size-3.5 text-success" aria-hidden="true" />
+                      <Copy v-else class="size-3.5" aria-hidden="true" />
+                      {{ copiedKey === 'vscode' ? 'Copied' : 'Copy' }}
+                    </Button>
+                  </div>
+                  <p class="mt-2 text-xs text-muted-foreground">
+                    Add to <span class="font-mono">.vscode/mcp.json</span> and start the server to sign in via OAuth 2.1.
+                  </p>
+                </div>
+              </TabsContent>
+
+              <TabsContent value="oauth">
+                <div class="flex flex-col gap-3 rounded-lg border bg-muted/35 p-3.5 text-xs">
+                  <div class="grid gap-1 sm:grid-cols-[11rem_1fr]">
+                    <span class="text-muted-foreground">Transport</span>
+                    <span class="font-mono text-foreground">Streamable HTTP (JSON-RPC 2.0)</span>
+                  </div>
+                  <div class="grid gap-1 sm:grid-cols-[11rem_1fr]">
+                    <span class="text-muted-foreground">Protected resource metadata</span>
+                    <span class="break-all font-mono text-foreground">{{ mcpDiscoveryUrl }}</span>
+                  </div>
+                  <div class="grid gap-1 sm:grid-cols-[11rem_1fr]">
+                    <span class="text-muted-foreground">Client registration</span>
+                    <div class="flex flex-wrap gap-1.5">
+                      <Badge variant="secondary" size="sm">PKCE S256</Badge>
+                      <Badge v-if="props.mcp_dcr_enabled !== false" variant="secondary" size="sm">Dynamic Registration (RFC 7591)</Badge>
+                      <Badge v-if="props.mcp_cimd_enabled !== false" variant="secondary" size="sm">Client ID Metadata (CIMD)</Badge>
+                      <Badge
+                        v-if="props.mcp_dcr_enabled === false && props.mcp_cimd_enabled === false"
+                        variant="outline"
+                        size="sm"
+                      >
+                        Pre-registered clients only
+                      </Badge>
+                    </div>
+                  </div>
+                  <div class="grid gap-1 sm:grid-cols-[11rem_1fr]">
+                    <span class="text-muted-foreground">Scopes</span>
+                    <div class="flex flex-wrap gap-1.5">
+                      <Badge variant="outline" size="sm" class="font-mono">mcp:read</Badge>
+                      <Badge variant="outline" size="sm" class="font-mono">mcp:write</Badge>
+                      <Badge variant="outline" size="sm" class="font-mono">mcp:delete</Badge>
+                      <Badge variant="outline" size="sm" class="font-mono">offline_access</Badge>
+                    </div>
+                  </div>
+                </div>
+              </TabsContent>
+            </Tabs>
+          </div>
+
+          <Separator />
+
+          <!-- Connected applications -->
+          <div class="flex flex-col gap-2.5">
+            <div class="text-xs font-medium text-muted-foreground">Connected applications</div>
+            <div v-if="props.mcp_connections?.length" class="divide-y rounded-md border">
+              <div
+                v-for="(conn, idx) in props.mcp_connections"
+                :key="idx"
+                class="flex items-center justify-between gap-3 px-4 py-3 text-sm"
+              >
+                <div class="min-w-0">
+                  <div class="font-medium text-foreground">{{ conn.label }}</div>
+                  <div class="text-xs text-muted-foreground">
+                    {{ conn.client_host }} · <span class="font-mono">{{ conn.scopes }}</span>
+                  </div>
+                </div>
+                <Badge v-if="conn.revoked" variant="outline" size="sm">Revoked</Badge>
+                <Button
+                  v-else
+                  variant="outline"
+                  size="xs"
+                  class="text-destructive hover:text-destructive"
+                  @click="revokeMcp(conn.revoke_url)"
+                >
+                  <Trash2 class="size-3" aria-hidden="true" />
+                  Revoke
+                </Button>
+              </div>
+            </div>
+            <p v-else class="text-sm text-muted-foreground">
+              No MCP clients connected yet. Once you approve a client in your browser, it will appear here so you can inspect its scopes or revoke access anytime.
+            </p>
+          </div>
         </CardContent>
       </Card>
 

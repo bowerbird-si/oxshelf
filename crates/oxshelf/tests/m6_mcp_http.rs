@@ -1931,3 +1931,109 @@ async fn legacy_callback_evidence_matches_between_connections_and_revision_attri
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn account_auth_exposes_mcp_setup_endpoint_and_access_state() -> Result {
+    use oxshelf_core::{permissions::Permission, roles::RoleInput, users::UserInput};
+
+    live(|f| async move {
+        let s_root = Server::start(&f, "", &[]).await?;
+        let mut b_root = s_root.browser();
+        assert_eq!(b_root.login(EMAIL).await?.status(), StatusCode::FOUND);
+        let root_resp = b_root.get(&s_root.url("/my-account/auth")).await?;
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        let root_html = root_resp.text().await?;
+        let root_props =
+            crate::inertia_test::parse_props(&root_html).ok_or("missing root Account/Auth props")?;
+        assert_eq!(root_props["app"]["mcpEnabled"], true);
+        assert_eq!(root_props["mcp_endpoint"], s_root.url("/mcp"));
+        assert_eq!(
+            root_props["mcp_discovery_url"],
+            format!("{}/.well-known/oauth-protected-resource/mcp", s_root.origin)
+        );
+
+        let s = Server::start(&f, "/kb", &[]).await?;
+        let mut b = s.browser();
+        assert_eq!(b.login(EMAIL).await?.status(), StatusCode::FOUND);
+        let admin_resp = b.get(&s.url("/my-account/auth")).await?;
+        assert_eq!(admin_resp.status(), StatusCode::OK);
+        let admin_html = admin_resp.text().await?;
+        let admin_props =
+            crate::inertia_test::parse_props(&admin_html).ok_or("missing Account/Auth props")?;
+        assert_eq!(admin_props["app"]["mcpEnabled"], true);
+        assert_eq!(admin_props["mcp_enabled"], true);
+        assert_eq!(admin_props["mcp_can_access"], true);
+        assert_eq!(admin_props["mcp_dcr_enabled"], true);
+        assert_eq!(admin_props["mcp_cimd_enabled"], true);
+        assert_eq!(admin_props["mcp_endpoint"], s.url("/mcp"));
+        assert_eq!(
+            admin_props["mcp_discovery_url"],
+            format!("{}/.well-known/oauth-protected-resource/kb/mcp", s.origin)
+        );
+
+        let admin = f.repo.user_context(1).await?;
+        let limited_role = f
+            .repo
+            .create_role(
+                &admin,
+                &RoleInput {
+                    name: "No MCP Reader",
+                    description: "",
+                    external_auth_id: "",
+                    mfa_enforced: false,
+                    permissions: &[Permission::BookViewAll],
+                },
+            )
+            .await?;
+        let limited_email = "no-mcp@example.invalid";
+        let limited_user = f
+            .repo
+            .create_user(
+                &admin,
+                &UserInput {
+                    name: "Limited User",
+                    email: limited_email,
+                    password: Some(PASS),
+                    role_ids: &[limited_role.id],
+                },
+            )
+            .await?;
+        set_password(&f, limited_user.id, limited_email).await?;
+        let mut b2 = s.browser();
+        assert_eq!(b2.login(limited_email).await?.status(), StatusCode::FOUND);
+        let limited_resp = b2.get(&s.url("/my-account/auth")).await?;
+        assert_eq!(limited_resp.status(), StatusCode::OK);
+        let limited_html = limited_resp.text().await?;
+        let limited_props =
+            crate::inertia_test::parse_props(&limited_html).ok_or("missing limited Auth props")?;
+        assert_eq!(limited_props["app"]["mcpEnabled"], true);
+        assert_eq!(limited_props["mcp_enabled"], true);
+        assert_eq!(limited_props["mcp_can_access"], false);
+        assert_eq!(limited_props["mcp_endpoint"], s.url("/mcp"));
+
+        let s_disabled = Server::start(
+            &f,
+            "/kb",
+            &[
+                ("MCP_ENABLED", "false"),
+                ("MCP_OAUTH_DCR", "false"),
+                ("MCP_OAUTH_CIMD", "false"),
+            ],
+        )
+        .await?;
+        let mut b3 = s_disabled.browser();
+        assert_eq!(b3.login(EMAIL).await?.status(), StatusCode::FOUND);
+        let disabled_resp = b3.get(&s_disabled.url("/my-account/auth")).await?;
+        assert_eq!(disabled_resp.status(), StatusCode::OK);
+        let disabled_html = disabled_resp.text().await?;
+        let disabled_props =
+            crate::inertia_test::parse_props(&disabled_html).ok_or("missing disabled Auth props")?;
+        assert_eq!(disabled_props["app"]["mcpEnabled"], false);
+        assert_eq!(disabled_props["mcp_enabled"], false);
+        assert_eq!(disabled_props["mcp_dcr_enabled"], false);
+        assert_eq!(disabled_props["mcp_cimd_enabled"], false);
+        assert_eq!(disabled_props["mcp_connections"], json!([]));
+        Ok(())
+    })
+    .await
+}

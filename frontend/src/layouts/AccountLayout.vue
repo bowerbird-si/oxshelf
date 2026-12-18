@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { Bell, Keyboard, KeyRound, MonitorCog, ShieldCheck, Trash2, UserRound } from 'lucide-vue-next';
+import { Bell, Keyboard, KeyRound, MonitorCog, Plug, ShieldCheck, Trash2, UserRound } from 'lucide-vue-next';
 import { useAuth } from '@/composables/useAuth';
 import type { BreadcrumbItem } from '@/types/inertia';
 import SectionLayout, { type SectionNavGroup, type SectionNavItem } from './SectionLayout.vue';
@@ -12,7 +12,7 @@ import SectionLayout, { type SectionNavGroup, type SectionNavItem } from './Sect
  */
 const props = withDefaults(
   defineProps<{
-    /** profile | auth | interface | notifications | shortcuts | api-tokens | delete */
+    /** profile | auth | interface | notifications | shortcuts | api-tokens | mcp | delete */
     active?: string;
     title?: string;
     description?: string;
@@ -22,7 +22,7 @@ const props = withDefaults(
   { active: undefined, title: undefined, description: undefined, breadcrumbs: undefined },
 );
 
-const { can } = useAuth();
+const { app, can } = useAuth();
 
 const groups = computed<SectionNavGroup[]>(() => {
   const account: SectionNavItem[] = [
@@ -41,6 +41,9 @@ const groups = computed<SectionNavGroup[]>(() => {
   if (can('access-api')) {
     // Tokens are managed on the Access & Security page.
     advanced.push({ key: 'api-tokens', label: 'API Tokens', href: '/my-account/auth#api-tokens', icon: KeyRound });
+  }
+  if (app.value?.mcpEnabled) {
+    advanced.push({ key: 'mcp', label: 'MCP Server', href: '/my-account/auth#mcp-connections', icon: Plug });
   }
   advanced.push({
     key: 'delete',

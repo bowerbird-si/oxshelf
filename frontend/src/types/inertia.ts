@@ -28,6 +28,7 @@ export interface AppConfig {
   registrationEnabled: boolean;
   drawioEnabled: boolean;
   embeddingsEnabled: boolean;
+  mcpEnabled?: boolean;
   footerLinks: FooterLink[];
   colors: AppColors;
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { router } from '@inertiajs/vue3';
-import { KeyRound, LogOut, Moon, Settings, Sun, UserRound, UserRoundCog } from 'lucide-vue-next';
+import { KeyRound, LogOut, Moon, Plug, Settings, Sun, UserRound, UserRoundCog } from 'lucide-vue-next';
 import {
   Avatar,
   Button,
@@ -81,6 +81,10 @@ function onThemeSelect(event: Event): void {
       <DropdownMenuItem v-if="can('access-api')" href="/my-account/auth#api-tokens">
         <KeyRound aria-hidden="true" />
         API Tokens
+      </DropdownMenuItem>
+      <DropdownMenuItem v-if="app?.mcpEnabled" href="/my-account/auth#mcp-connections">
+        <Plug aria-hidden="true" />
+        MCP Server
       </DropdownMenuItem>
       <DropdownMenuItem v-if="user.can_settings" href="/settings">
         <Settings aria-hidden="true" />

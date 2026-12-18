@@ -6,6 +6,17 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
+### Added
+
+- **Self-service MCP setup UI and discoverability:** Added an **MCP Server & Connections** setup
+  panel on `/my-account/auth#mcp-connections` showing the canonical MCP server URL with one-click
+  copy, copy-ready setup tabs for Claude Code, Codex, Cursor, VS Code, and OAuth 2.1
+  discovery/scope details, plus live `access-mcp` role-permission status. Added **MCP Server**
+  navigation links in the top-right account menu, Account sidebar, and `Cmd+K` command palette
+  whenever `MCP_ENABLED=true`.
+
 ## [0.3.0] - 2026-12-17
 
 ### Migration notes

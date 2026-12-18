@@ -163,7 +163,7 @@ Every MCP mutation records the authenticated user as the BookStack author while 
 - Attribution is derived strictly from the verified grant and client record (`client_verdict`, `client_host`, `client_name`, `client_id`, `client_family`), never from tool arguments.
 - Clients are classified as `Verified`, `LocalProgram`, `Unreviewed`, or `Lookalike` (detecting Unicode confusables impersonating `"OxShelf"`, `"BookStack"`, `APP_NAME`, or known clients) on both the browser approval page and attribution records.
 - Foreign keys to grants use `ON DELETE SET NULL`, so historical attribution survives token revocation and grant pruning.
-- Users can inspect and revoke connected MCP apps at `<mount>/my-account/auth`; revoking via `POST <mount>/oauth/revoke` or resetting a user's MFA via web or `bookstack:reset-mfa` revokes active grants immediately.
+- Users can open **MCP Server & Connections** at `<mount>/my-account/auth#mcp-connections` (also linked from the user menu, account sidebar, and `Cmd+K` command palette) to copy the instance's MCP endpoint URL, client setup snippets, and OAuth 2.1 discovery metadata, check `access-mcp` permission status, and revoke connected MCP apps. Revoking via `POST <mount>/oauth/revoke` or resetting a user's MFA via web or `bookstack:reset-mfa` revokes active grants immediately.
 
 ## Next steps
 

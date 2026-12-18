@@ -19,6 +19,7 @@ import {
   Hash,
   LibraryBig,
   LoaderCircle,
+  Plug,
   Search,
   Settings,
   Sparkles,
@@ -159,6 +160,16 @@ const actions = computed<Entry[]>(() => {
     { id: 'a-library', group, label: 'Library', detail: 'All books and shelves', icon: LibraryBig, run: () => visit('/books') },
     { id: 'a-graph', group, label: 'Graph', detail: 'How pages link together', icon: Waypoints, run: () => visit('/graph') },
   );
+  if (app.value?.mcpEnabled && user.value) {
+    list.push({
+      id: 'a-mcp',
+      group,
+      label: 'MCP Server',
+      detail: 'Connect AI clients via OAuth 2.1',
+      icon: Plug,
+      run: () => visit('/my-account/auth#mcp-connections'),
+    });
+  }
   if (user.value?.can_settings) {
     list.push({ id: 'a-settings', group, label: 'Settings', icon: Settings, run: () => visit('/settings') });
   }
@@ -182,7 +193,11 @@ const entries = computed<Entry[]>(() => {
         icon: Search,
         run: () => visit(`/search?term=${encodeURIComponent(q)}`),
       },
-      ...actions.value.filter((action) => action.label.toLowerCase().includes(needle)),
+      ...actions.value.filter(
+        (action) =>
+          action.label.toLowerCase().includes(needle) ||
+          (action.detail?.toLowerCase().includes(needle) ?? false),
+      ),
     ];
   }
   const idle = data.value?.query === '' ? data.value : idleCache;

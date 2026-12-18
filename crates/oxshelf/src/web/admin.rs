@@ -813,7 +813,9 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 .collect();
             user["social_accounts"] = json!(connected_social);
             let mfa_methods = mfa::methods_map(&MfaValueRepo::new(repo).list_methods_for_user(id).await?);
-            let mcp_connections = if req.app.config.mcp().enabled {
+            let mcp_cfg = req.app.config.mcp();
+            let mcp_urls = oxshelf_core::mcp::urls(&req.app.config);
+            let mcp_connections = if mcp_cfg.enabled {
                 let origin_name = req
                     .ctx
                     .settings
@@ -840,7 +842,15 @@ async fn account(req: &mut WebRequest<'_>, path: &[&str]) -> Result<Response> {
                 json!({
                     "category":"auth","mfa_methods":mfa_methods,"auth_method":auth_method,"active_social_drivers":super::social::active_drivers_map(req.app),
                     "social_accounts":connected_social,
-                    "token_user":user,"mcp_enabled":req.app.config.mcp().enabled,"mcp_connections":mcp_connections,"page_title":"Access & Security",
+                    "token_user":user,
+                    "mcp_enabled":mcp_cfg.enabled,
+                    "mcp_can_access":member.has(Permission::AccessMcp),
+                    "mcp_endpoint":mcp_urls.resource,
+                    "mcp_discovery_url":mcp_urls.resource_metadata,
+                    "mcp_dcr_enabled":mcp_cfg.dcr,
+                    "mcp_cimd_enabled":mcp_cfg.cimd,
+                    "mcp_connections":mcp_connections,
+                    "page_title":"Access & Security",
                 }),
             ).await
         }

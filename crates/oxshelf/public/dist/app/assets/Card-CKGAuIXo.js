@@ -1,1 +1,0 @@
-import{Ft as e,L as t,Nt as n,it as r,j as i,o as a,tt as o}from"./app-VIVTrHu7.js";var s=t({__name:`Card`,props:{class:{type:[Boolean,null,String,Object,Array]}},setup(t){let s=t;return(t,c)=>(o(),i(`div`,{"data-slot":`card`,class:e(n(a)(`flex flex-col rounded-lg border bg-card text-card-foreground`,s.class))},[r(t.$slots,`default`)],2))}});export{s as t};
