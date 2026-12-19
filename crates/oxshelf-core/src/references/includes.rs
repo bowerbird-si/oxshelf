@@ -94,7 +94,6 @@ impl<'a> PageIncludeParser<'a> {
     /// If expansion exceeds the byte limit, returns the sanitized source without expansion.
     /// If the purified source exceeds the expansion byte limit, returns it without expansion.
     pub async fn render(&self, page: &Page) -> DomainResult<String> {
-        let options = ContentOptions::default();
         let html = ContentOptions::prepare_for_read(&page.html)?;
         if html.len() > MAX_INCLUDED_BYTES {
             return Ok(html);
@@ -141,8 +140,8 @@ impl<'a> PageIncludeParser<'a> {
         let Ok(repaired) = repair_ids(&rendered, MAX_INCLUDED_BYTES) else {
             return Ok(bounded_fallback(&html));
         };
-        match options.prepare(&repaired) {
-            Ok((_, clean)) if clean.len() <= MAX_INCLUDED_BYTES => Ok(clean),
+        match ContentOptions::sanitize_for_read(&repaired) {
+            Ok(clean) if clean.len() <= MAX_INCLUDED_BYTES => Ok(clean),
             Ok(_)
             | Err(DomainError::Html(
                 laravel_rust_purifier::PurifierError::ResourceLimit

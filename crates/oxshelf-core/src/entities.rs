@@ -198,7 +198,7 @@ impl ContentOptions {
     pub fn prepare_for_read(input: &str) -> DomainResult<String> {
         use laravel_rust_purifier::PurifierError::{ResourceLimit, UnstableFragment};
 
-        let clean = match purify_wiki(input) {
+        let clean = match Self::sanitize_for_read(input) {
             Err(DomainError::Html(ResourceLimit)) => {
                 purify_wiki_for_legacy_read(&crate::references::blank_include_tags(input))
             }
@@ -210,6 +210,17 @@ impl ContentOptions {
             }
             result => result,
         }
+    }
+
+    /// Sanitizes HTML for display, returning any sanitizer error to the caller.
+    ///
+    /// ~~~
+    /// use oxshelf_core::entities::ContentOptions;
+    /// assert_eq!(ContentOptions::sanitize_for_read("<p>Notes</p>")?, "<p>Notes</p>");
+    /// # Ok::<(), oxshelf_core::DomainError>(())
+    /// ~~~
+    pub fn sanitize_for_read(input: &str) -> DomainResult<String> {
+        purify_wiki(input)
     }
 
     /// Sanitizes HTML and extracts textual content without interpreting markup as executable code.

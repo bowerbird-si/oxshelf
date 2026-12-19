@@ -347,7 +347,7 @@ async fn container_json(req: &ApiRequest<'_>, key: EntityKey, read: bool) -> Api
     } else {
         data.description_html
     };
-    output["description_html"] = json!(ContentOptions::default().prepare(&description)?.1);
+    output["description_html"] = json!(ContentOptions::sanitize_for_read(&description)?);
     output["tags"] = json!(repo.api_entity_tags(actor, key).await?);
     if key.kind != EntityType::Shelf {
         output["default_template_id"] = json!(visible_default(repo, actor, data.default_template_id).await?);

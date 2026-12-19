@@ -31,10 +31,18 @@ impl Write for Output {
 /// # Ok::<(), oxshelf_core::DomainError>(())
 /// ```
 pub fn render_html(doc: &Doc) -> DomainResult<String> {
+    render_html_with(doc, crate::entities::purify_wiki)
+}
+
+pub(crate) fn render_html_for_comparison(doc: &Doc) -> DomainResult<String> {
+    render_html_with(doc, crate::entities::ContentOptions::sanitize_for_read)
+}
+
+fn render_html_with(doc: &Doc, purify: fn(&str) -> DomainResult<String>) -> DomainResult<String> {
     let mut out = Output::default();
     html(&mut out, &doc.root, false, false, SplitTrailing::default())
         .map_err(|_| DomainError::Invalid("rendered HTML byte limit exceeded"))?;
-    let result = crate::entities::purify_wiki(&out.0).map_err(|err| match err {
+    let result = purify(&out.0).map_err(|err| match err {
         DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit) => {
             DomainError::Invalid("wiki purifier resource limit exceeded")
         }

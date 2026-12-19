@@ -144,7 +144,7 @@ async fn container_view(
     book_slug: &str,
     data: &ContainerData,
 ) -> Result<Value> {
-    let (_, html) = ContentOptions::default().prepare(&data.description_html)?;
+    let html = ContentOptions::sanitize_for_read(&data.description_html)?;
     let mut view = entity_view(entity, book_slug, false);
     view["description"] = json!(data.description);
     view["description_html"] = json!(html);
@@ -1677,7 +1677,7 @@ fn editor_content(
 ) -> Result<(String, String)> {
     let (html, markdown) = editor.content(html, markdown, requested)?;
     let html = if editor != Editor::Markdown && last_editor.is_some_and(|id| id != actor.id()) {
-        ContentOptions::default().prepare(&html)?.1
+        ContentOptions::sanitize_for_read(&html)?
     } else {
         html
     };
@@ -2020,7 +2020,7 @@ async fn ajax_page(req: &WebRequest<'_>, id: u64, save: bool) -> Result<Response
             .updated_by
             .is_some_and(|updated_by| updated_by != actor.id())
     {
-        ContentOptions::default().prepare(&page.html)?.1
+        ContentOptions::sanitize_for_read(&page.html)?
     } else {
         page.html
     };
@@ -2268,7 +2268,7 @@ async fn revisions(req: &mut WebRequest<'_>, page: &Page, location: &str, tail: 
             };
             let revision = rev_view(req, &meta, &display, location).await?;
             display["html"] = if diff.is_null() {
-                json!(ContentOptions::default().prepare(&row.html)?.1)
+                json!(ContentOptions::sanitize_for_read(&row.html)?)
             } else {
                 json!("")
             };

@@ -56,7 +56,7 @@ impl md::NodeRenderer for TaskListItem {
 /// # Ok::<(), oxshelf_core::DomainError>(())
 /// ```
 pub fn markdown_to_html(markdown: &str) -> DomainResult<String> {
-    Ok(ContentOptions::default().prepare(&render_markdown(markdown)?)?.1)
+    ContentOptions::sanitize_for_read(&render_markdown(markdown)?)
 }
 
 pub(crate) fn render_markdown(markdown: &str) -> DomainResult<String> {

@@ -263,13 +263,7 @@ impl Repository {
         let body_supplied = input.html.is_some() || input.markdown.is_some();
         if has_canonical_template
             && (!body_supplied
-                || matches_stored_projection(
-                    &draft.html,
-                    &draft.markdown,
-                    input,
-                    self.content,
-                    self.app_base_url.as_ref(),
-                ))
+                || matches_stored_projection(&draft.html, &draft.markdown, input, self.app_base_url.as_ref()))
         {
             let meta_only = PageInput {
                 html: None,
@@ -933,9 +927,9 @@ impl Repository {
             let markdown_supplied = input
                 .markdown
                 .is_some_and(|md| !md.is_empty() || input.html.is_none_or(str::is_empty));
-            let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
-                draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref())
-            });
+            let preserves_scene_draft = existing
+                .as_ref()
+                .is_some_and(|draft| draft_preserves_scene(draft, input, self.app_base_url.as_ref()));
             if !confirm_conversion_loss
                 && !preserves_scene_draft
                 && body_supplied
@@ -1287,9 +1281,9 @@ impl Repository {
             let markdown_supplied = input
                 .markdown
                 .is_some_and(|md| !md.is_empty() || input.html.is_none_or(str::is_empty));
-            let preserves_scene_draft = existing.as_ref().is_some_and(|draft| {
-                draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref())
-            });
+            let preserves_scene_draft = existing
+                .as_ref()
+                .is_some_and(|draft| draft_preserves_scene(draft, input, self.app_base_url.as_ref()));
             if !confirm_conversion_loss
                 && body_supplied
                 && !preserves_scene_draft
@@ -1497,7 +1491,7 @@ impl Repository {
         let private_draft = self.private_doc_on(db, actor, &page).await?;
         let preserved_doc = match private_draft.as_ref() {
             Some(draft) if !body_supplied => draft.validated_doc(),
-            Some(draft) if draft_preserves_scene(draft, input, self.content, self.app_base_url.as_ref()) => {
+            Some(draft) if draft_preserves_scene(draft, input, self.app_base_url.as_ref()) => {
                 draft.validated_doc()
             }
             _ if !body_supplied => self.canonical_doc_on(db, &page).await?,
@@ -1507,7 +1501,6 @@ impl Repository {
                         &page.html,
                         &page.markdown,
                         input,
-                        self.content,
                         self.app_base_url.as_ref(),
                     ) =>
                 {
@@ -1798,7 +1791,7 @@ impl Repository {
             && body_supplied
             && !private_stale
             && let Some(draft) = private_draft.as_ref()
-            && draft_preserves_scene(draft, &input, self.content, self.app_base_url.as_ref())
+            && draft_preserves_scene(draft, &input, self.app_base_url.as_ref())
         {
             draft.validated_doc()
         } else {
@@ -1826,13 +1819,7 @@ impl Repository {
         if matches!(source, VersionSource::Input)
             && api.is_none()
             && self.canonical_doc_on(&mut tx, &page).await?.is_some()
-            && matches_stored_projection(
-                &page.html,
-                &page.markdown,
-                &input,
-                self.content,
-                self.app_base_url.as_ref(),
-            )
+            && matches_stored_projection(&page.html, &page.markdown, &input, self.app_base_url.as_ref())
         {
             // Publishing unchanged derived Markdown or WYSIWYG HTML over a canonical
             // block page (from v2 or legacy forms) must preserve the canonical document.
@@ -2797,7 +2784,7 @@ pub fn filter_revision_diff(config: &crate::config::OxShelfConfig, html: &str) -
     }
     let html = document.select("html").inner_html().to_string();
     if flags.contains('a') {
-        ContentOptions::default().prepare(&html).map(|(_, html)| html)
+        ContentOptions::sanitize_for_read(&html)
     } else {
         Ok(html)
     }
@@ -2834,7 +2821,6 @@ fn matches_stored_projection(
     stored_html: &str,
     stored_markdown: &str,
     input: &PageInput<'_>,
-    content: ContentOptions,
     app_base_url: Option<&url::Url>,
 ) -> bool {
     if input.html.is_none() && input.markdown.is_none() {
@@ -2867,28 +2853,16 @@ fn matches_stored_projection(
             if crate::doc::html_equivalent(submitted_html, &md_html, app_base_url) {
                 return true;
             }
-            if let Ok((_, purified)) = ContentOptions::default().prepare(&md_html)
-                && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
-            {
-                return true;
-            }
-            if let Ok((_, purified)) = content.prepare(&md_html)
+            if let Ok(purified) = ContentOptions::sanitize_for_read(&md_html)
                 && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
             {
                 return true;
             }
         }
-    } else {
-        if let Ok((_, purified)) = ContentOptions::default().prepare(stored_html)
-            && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
-        {
-            return true;
-        }
-        if let Ok((_, purified)) = content.prepare(stored_html)
-            && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
-        {
-            return true;
-        }
+    } else if let Ok(purified) = ContentOptions::sanitize_for_read(stored_html)
+        && crate::doc::html_equivalent(submitted_html, &purified, app_base_url)
+    {
+        return true;
     }
     false
 }
@@ -2896,11 +2870,10 @@ fn matches_stored_projection(
 fn draft_preserves_scene(
     draft: &block_doc::PrivateDoc,
     input: &PageInput<'_>,
-    content: ContentOptions,
     app_base_url: Option<&url::Url>,
 ) -> bool {
     draft.has_block_only_scene()
-        && matches_stored_projection(draft.html(), draft.markdown(), input, content, app_base_url)
+        && matches_stored_projection(draft.html(), draft.markdown(), input, app_base_url)
 }
 
 fn scene_loss_warnings(

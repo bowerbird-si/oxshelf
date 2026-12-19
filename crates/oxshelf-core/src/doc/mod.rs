@@ -14,6 +14,7 @@ mod validate;
 pub(crate) use crate::revisions::block_doc as storage;
 pub(crate) use convert::rejected;
 pub(crate) use dom::html_equivalent;
+pub(crate) use render::render_html_for_comparison;
 
 pub use convert::{ConversionResult, ConversionWarning, from_html, from_markdown};
 pub use render::{render_html, render_markdown, render_plain_text, source_hash};

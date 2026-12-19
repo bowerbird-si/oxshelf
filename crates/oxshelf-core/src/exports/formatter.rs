@@ -515,8 +515,7 @@ pub(super) fn description_html(data: &crate::models::ContainerData) -> DomainRes
     if !php_truthy(strip_description_tags(&source).trim_matches(PHP_TRIM)) {
         return Ok("<p></p>".into());
     }
-    let (_, clean) = crate::entities::ContentOptions::default().prepare(&source)?;
-    Ok(clean)
+    ContentOptions::sanitize_for_read(&source)
 }
 
 // The PHP presence check strips markup but does not expand character references.
