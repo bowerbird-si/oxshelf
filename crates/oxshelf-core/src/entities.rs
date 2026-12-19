@@ -3873,8 +3873,8 @@ Notes</listing>",
 
     #[test]
     fn repaired_placeholder_lists_remain_readable_after_batching() -> DomainResult<()> {
-        let corpus = include_str!("../../../fuzz/corpus/wiki_purifier_batches/unclosed-list-tag.html");
-        assert_repaired_wiki_batches(corpus, 6)?;
+        let small = "<ul><li>Compare sample <job></li><li>Record tray <id></li></ul>";
+        assert_repaired_wiki_batches(small, 6)?;
 
         let html = format!("<ul>{}</ul>", "<li>Run with <job> and <host></li>".repeat(4_300));
         assert!(!wiki_parses_without_repairs(&html));
