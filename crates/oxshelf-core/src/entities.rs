@@ -433,12 +433,27 @@ fn append_purified_blocks(
     // the purifier's internal reparses. It can reach byte zero after a
     // comment or a disallowed element is removed. Protect it with a space
     // that the wiki policy preserves, then remove only that space.
-    let protect_bom = chain.is_empty() && !output.html.is_empty() && input.contains('\u{feff}');
+    // A serialized text prefix survives both cleaners, including whitespace
+    // and entity escapes. Only markup can disappear and expose a later FEFF.
+    let may_expose_bom = chain.is_empty()
+        && !output.html.is_empty()
+        && (input.starts_with('\u{feff}') || (input.starts_with('<') && input.contains('\u{feff}')));
+    let mut leading_boms = "";
+    if may_expose_bom && input.len() == PURIFIER_BYTES && blocks.len() == 1 && blocks[0].node.is_text() {
+        // For a full-size text piece, keep leading FEFFs out of the byte
+        // stream entirely. The remaining serialized text is safe to purify,
+        // and these characters are interior text in the assembled page.
+        let text = blocks[0].html.as_ref();
+        leading_boms = &text[..text.len() - text.trim_start_matches('\u{feff}').len()];
+        input.drain(..leading_boms.len());
+    }
+    let protect_bom = may_expose_bom && leading_boms.is_empty();
     if protect_bom {
         input.insert(0, ' ');
     }
     match purify(&input) {
-        Ok(clean) => {
+        Ok(mut clean) => {
+            clean.insert_str(0, leading_boms);
             let serialized = if protect_bom {
                 clean.strip_prefix(' ').ok_or(PurifierError::UnstableFragment)?
             } else {
@@ -3565,6 +3580,33 @@ mod tests {
         );
         assert!(wiki_parses_without_repairs(&input));
         assert_eq!(purify_wiki(&input)?.matches('\u{feff}').count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interior_feff_respects_the_text_piece_byte_limit() -> DomainResult<()> {
+        for text in [
+            format!("{}\u{feff}", "a".repeat(PURIFIER_BYTES - 3)),
+            format!("\u{feff}{}", "a".repeat(PURIFIER_BYTES - 3)),
+        ] {
+            let page = format!("<p>Intro</p>{text}");
+            assert!(wiki_parses_without_repairs(&page));
+            assert!(purify_wiki(&page)? == page);
+
+            for oversized in [
+                format!("{page}a"),
+                format!("<p>Intro</p>{}", "a".repeat(PURIFIER_BYTES + 1)),
+            ] {
+                assert!(matches!(
+                    purify_wiki(&oversized),
+                    Err(DomainError::Html(
+                        laravel_rust_purifier::PurifierError::ResourceLimit
+                    ))
+                ));
+            }
+        }
+        let text = format!("{}\u{feff}", "a".repeat(PURIFIER_BYTES - 3));
+        assert!(single_wiki_pass(&text)? == text);
         Ok(())
     }
 
