@@ -165,3 +165,33 @@ fn plans_the_fixture_tree_with_symbolic_links() -> Result<(), Box<dyn std::error
     );
     Ok(())
 }
+
+#[test]
+fn renders_a_large_markdown_table() -> Result<(), Box<dyn std::error::Error>> {
+    use oxshelf_core::mirror::{
+        render::{LinkReport, prepare, rewrite},
+        scan::FolderIndex,
+    };
+
+    let headers = format!("|{}\n|{}\n", " Item |".repeat(10), " ---: |".repeat(10));
+    let row = format!(
+        "|{}\n",
+        " [Guide](https://example.test/guide) `stock` |".repeat(10)
+    );
+    let markdown = format!("{headers}{}", row.repeat(300));
+    let page = prepare("inventory.md", &markdown, None)?;
+    let html = rewrite(
+        "inventory.md",
+        "",
+        &page,
+        &FolderIndex::default(),
+        &BaseUrls::default(),
+        |_| None,
+        &mut LinkReport::default(),
+    )?;
+    let doc = dom_query::Document::fragment(html.as_str());
+    assert_eq!(doc.select("tbody > tr").length(), 300);
+    assert_eq!(doc.select("td > a[href]").length(), 3_000);
+    assert_eq!(doc.select("td > code").length(), 3_000);
+    Ok(())
+}

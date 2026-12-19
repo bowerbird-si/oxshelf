@@ -211,81 +211,225 @@ pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
 }
 
 fn purify_wiki_with_fallback(input: &str, escape_oversized: bool) -> DomainResult<String> {
+    purify_wiki_with(input, escape_oversized, &mut purify_wiki_batch)
+}
+
+fn purify_wiki_with(
+    input: &str,
+    escape_oversized: bool,
+    purify: &mut impl FnMut(&str) -> DomainResult<String>,
+) -> DomainResult<String> {
     use laravel_rust_purifier::PurifierError;
 
     if input.len() <= PURIFIER_BYTES {
-        match purify_wiki_batch(input) {
+        match purify(input) {
             Err(DomainError::Html(PurifierError::ResourceLimit)) => {}
             result => return result,
         }
     }
-    purify_wiki_blocks(input, escape_oversized)
+    let document = dom_query::Document::fragment(input);
+    let output = purify_wiki_children(document.html_root(), &mut Vec::new(), escape_oversized, purify)?;
+    Ok(output.html)
 }
 
-fn purify_wiki_blocks(input: &str, escape_oversized: bool) -> DomainResult<String> {
+struct WikiShell {
+    name: String,
+    start: String,
+    end: String,
+}
+
+struct WikiBlock<'a> {
+    node: dom_query::NodeRef<'a>,
+    html: html5ever::tendril::StrTendril,
+}
+
+#[derive(Default)]
+struct PurifiedWiki {
+    start_tags: Vec<String>,
+    html: String,
+}
+
+impl PurifiedWiki {
+    fn append(&mut self, start_tags: Vec<String>, html: &str) -> DomainResult<()> {
+        if self.start_tags.is_empty() {
+            self.start_tags = start_tags;
+        } else if self.start_tags != start_tags {
+            return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
+        }
+        self.html.push_str(html);
+        Ok(())
+    }
+}
+
+fn purify_wiki_children(
+    parent: dom_query::NodeRef<'_>,
+    chain: &mut Vec<WikiShell>,
+    escape_oversized: bool,
+    purify: &mut impl FnMut(&str) -> DomainResult<String>,
+) -> DomainResult<PurifiedWiki> {
     // Leave room for HTML parser scaffolding and for expansion during the
     // checkbox/diagram transport and the purifier's normalization passes.
     const BATCH_BYTES: usize = PURIFIER_BYTES * 3 / 4;
     const BATCH_NODES: usize = PURIFIER_NODES * 3 / 4;
 
-    let document = dom_query::Document::fragment(input);
-    let mut output = String::new();
+    let mut output = PurifiedWiki::default();
     let mut batch = Vec::new();
     let (mut bytes, mut nodes) = (0, 0);
-    for node in document.html_root().children_it(false) {
-        let block = node
+    for node in parent.children_it(false) {
+        let html = node
             .try_html()
             .ok_or(laravel_rust_purifier::PurifierError::ResourceLimit)?;
         let block_nodes = 1 + node.descendants_it().take(PURIFIER_NODES).count();
-        if !batch.is_empty() && (bytes + block.len() > BATCH_BYTES || nodes + block_nodes > BATCH_NODES) {
-            append_purified_blocks(&batch, escape_oversized, &mut output)?;
+        if !batch.is_empty() && (bytes + html.len() > BATCH_BYTES || nodes + block_nodes > BATCH_NODES) {
+            append_purified_blocks(&batch, chain, escape_oversized, purify, &mut output)?;
             batch.clear();
             (bytes, nodes) = (0, 0);
         }
-        bytes += block.len();
+        bytes += html.len();
         nodes += block_nodes;
-        batch.push(block);
+        batch.push(WikiBlock { node, html });
     }
     if !batch.is_empty() {
-        append_purified_blocks(&batch, escape_oversized, &mut output)?;
+        append_purified_blocks(&batch, chain, escape_oversized, purify, &mut output)?;
     }
     Ok(output)
 }
 
 fn append_purified_blocks(
-    blocks: &[html5ever::tendril::StrTendril],
+    blocks: &[WikiBlock<'_>],
+    chain: &mut Vec<WikiShell>,
     escape_oversized: bool,
-    output: &mut String,
+    purify: &mut impl FnMut(&str) -> DomainResult<String>,
+    output: &mut PurifiedWiki,
 ) -> DomainResult<()> {
     use laravel_rust_purifier::PurifierError;
 
     let mut input = String::new();
-    for block in blocks {
-        input.push_str(block);
+    for shell in chain.iter() {
+        input.push_str(&shell.start);
     }
-    match purify_wiki_batch(&input) {
-        Ok(clean) => output.push_str(&clean),
+    for block in blocks {
+        input.push_str(&block.html);
+    }
+    for shell in chain.iter().rev() {
+        input.push_str(&shell.end);
+    }
+    match purify(&input) {
+        Ok(clean) => {
+            let (start_tags, body) = purified_wiki_context(&clean, chain)?;
+            output.append(start_tags, body)?;
+        }
         // The purifier also has token, depth and output limits; DOM node and
         // byte counts cannot predict every refusal. Retry at block boundaries.
         Err(DomainError::Html(PurifierError::ResourceLimit)) if blocks.len() > 1 => {
             drop(input);
             let (left, right) = blocks.split_at(blocks.len() / 2);
-            append_purified_blocks(left, escape_oversized, output)?;
-            append_purified_blocks(right, escape_oversized, output)?;
+            append_purified_blocks(left, chain, escape_oversized, purify, output)?;
+            append_purified_blocks(right, chain, escape_oversized, purify, output)?;
         }
-        Err(DomainError::Html(PurifierError::ResourceLimit)) if escape_oversized => {
-            for ch in input.chars() {
-                match ch {
-                    '&' => output.push_str("&amp;"),
-                    '<' => output.push_str("&lt;"),
-                    '>' => output.push_str("&gt;"),
-                    _ => output.push(ch),
+        Err(DomainError::Html(PurifierError::ResourceLimit)) => {
+            drop(input);
+            let block = &blocks[0];
+            match split_wiki_element(block, chain, purify) {
+                Ok(clean) => output.append(clean.start_tags, &clean.html)?,
+                Err(_) if escape_oversized => {
+                    for ch in block.html.chars() {
+                        match ch {
+                            '&' => output.html.push_str("&amp;"),
+                            '<' => output.html.push_str("&lt;"),
+                            '>' => output.html.push_str("&gt;"),
+                            _ => output.html.push(ch),
+                        }
+                    }
                 }
+                Err(error) => return Err(error),
             }
         }
         Err(error) => return Err(error),
     }
     Ok(())
+}
+
+// Every joined piece is complete purifier output in the same element context,
+// and every retained start tag comes from the purifier too. Readers purify again.
+fn split_wiki_element(
+    block: &WikiBlock<'_>,
+    chain: &mut Vec<WikiShell>,
+    purify: &mut impl FnMut(&str) -> DomainResult<String>,
+) -> DomainResult<PurifiedWiki> {
+    use laravel_rust_purifier::PurifierError::ResourceLimit;
+
+    const MAX_SHELLS: usize = 8;
+    if chain.len() >= MAX_SHELLS || block.node.children_it(false).next().is_none() {
+        return Err(ResourceLimit.into());
+    }
+    let name = block.node.node_name().ok_or(ResourceLimit)?;
+    let start = wiki_start_tag(&block.html).ok_or(ResourceLimit)?.to_owned();
+    let end = format!("</{name}>");
+    chain.push(WikiShell {
+        name: name.into(),
+        start,
+        end,
+    });
+    let result = purify_wiki_children(block.node, chain, false, purify);
+    let shell = chain.pop().ok_or(ResourceLimit)?;
+    let mut clean = result?;
+    let start = clean.start_tags.pop().ok_or(ResourceLimit)?;
+    clean.html.insert_str(0, &start);
+    clean.html.push_str(&shell.end);
+    Ok(clean)
+}
+
+fn purified_wiki_context<'a>(mut html: &'a str, chain: &[WikiShell]) -> DomainResult<(Vec<String>, &'a str)> {
+    use laravel_rust_purifier::PurifierError::ResourceLimit;
+
+    if chain.is_empty() {
+        return Ok((Vec::new(), html));
+    }
+    let doc = dom_query::Document::fragment(html);
+    let mut parent = doc.html_root();
+    let mut start_tags = Vec::with_capacity(chain.len());
+    for shell in chain {
+        let mut children = parent
+            .children_it(false)
+            .filter(|child| !(child.is_text() && child.text().chars().all(is_html_space)));
+        let element = children.next().ok_or(ResourceLimit)?;
+        if !element.is_element() || !element.has_name(&shell.name) || children.next().is_some() {
+            return Err(ResourceLimit.into());
+        }
+        parent = element;
+
+        // Validate the DOM path above, then retain the purifier's exact bytes.
+        // Checking both ends also rejects implicit or omitted wrapper tags.
+        html = html.trim_matches(is_html_space);
+        let start = wiki_start_tag(html).ok_or(ResourceLimit)?;
+        html = html[start.len()..]
+            .strip_suffix(&shell.end)
+            .ok_or(ResourceLimit)?;
+        start_tags.push(start.to_owned());
+    }
+    Ok((start_tags, html))
+}
+
+fn is_html_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+// Both serializers quote attribute values with double quotes. A greater-than
+// sign inside such a value is part of the parsed attribute, not the tag boundary.
+fn wiki_start_tag(html: &str) -> Option<&str> {
+    if !html.starts_with('<') {
+        return None;
+    }
+    let mut quoted = false;
+    for (index, byte) in html.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b'>' if !quoted => return Some(&html[..=index]),
+            _ => {}
+        }
+    }
+    None
 }
 
 // The published purifier deliberately drops form controls and only accepts custom
@@ -3119,10 +3263,192 @@ mod tests {
     }
 
     #[test]
+    fn purifier_matches_a_single_call_with_lowered_limits() -> DomainResult<()> {
+        for block in [
+            "<table class='stock'><tbody><tr><td><code>Cell</code></td></tr></tbody></table>",
+            "<ul><li>Outer<ul><li>Inner</li><li><em>Another</em></li></ul></li></ul>",
+            "<ol start='3'><li>First<li>Second</ol>",
+            "<figure class='photo'><img src='/sample.png'><figcaption>A &amp; B</figcaption></figure>",
+            "<p><input type='checkbox' checked>Done <input type='checkbox'>Next</p>",
+            "<div drawio-diagram='drawing &amp; label'></div><span data-oxshelf-checkbox='checked'>label</span>",
+        ] {
+            for repeats in [7, 13, 23] {
+                let input = format!("<div class='section'>{}</div>", block.repeat(repeats));
+                let single = purify_wiki_batch(&input)?;
+                assert_eq!(purify_wiki(&input)?, single);
+                let mut splits = 0;
+                let split = purify_wiki_with(&input, false, &mut |html| {
+                    let doc = dom_query::Document::fragment(html);
+                    if doc.html_root().descendants_it().count() > 16 {
+                        splits += 1;
+                        return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
+                    }
+                    purify_wiki_batch(html)
+                })?;
+                assert!(splits > 0);
+                assert_eq!(
+                    dom_query::Document::fragment(split.as_str()).html(),
+                    dom_query::Document::fragment(single.as_str()).html(),
+                    "{block} repeated {repeats} times"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_keeps_hostile_boundary_nodes_in_their_parent_context() -> DomainResult<()> {
+        for (input, selector, wrapper) in [
+            (
+                concat!(
+                    "<table class='outer'><tbody>",
+                    "<tr><td rowspan='2'><table><tbody><tr><td>Nested</td></tr></tbody></table></td>",
+                    "<td title='</tr><script>discard()</script>' onclick='discard()'><b>Left</tr>",
+                    "<tr><td><script>discard()</script><a href='javascript:discard()'>Right</tr>",
+                    "</tbody></table>"
+                ),
+                "table.outer > tbody > tr",
+                r#"<table class="outer"><tbody>"#,
+            ),
+            (
+                concat!(
+                    "<ul>",
+                    "<li title='</li><img onerror=discard()>' onclick='discard()'><b>Left</b>",
+                    "<li><script>discard()</script><a href='javascript:discard()'>Right</li>",
+                    "</ul>"
+                ),
+                "ul > li",
+                "<ul>",
+            ),
+        ] {
+            let single = purify_wiki_batch(input)?;
+            let mut batches = 0;
+            let split = purify_wiki_with(input, false, &mut |html| {
+                let doc = dom_query::Document::fragment(html);
+                let count = doc.select(selector).length();
+                if count > 1 {
+                    return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
+                }
+                assert_eq!(count, 1);
+                assert!(html.starts_with(wrapper), "{html}");
+                batches += 1;
+                purify_wiki_batch(html)
+            })?;
+            assert_eq!(batches, 2);
+            assert_eq!(split, single);
+            for forbidden in ["<script", "onclick", "onerror", "javascript:"] {
+                assert!(!split.contains(forbidden), "{split}");
+            }
+            let doc = dom_query::Document::fragment(split.as_str());
+            assert_eq!(doc.html_root().children_it(false).count(), 1);
+            assert_eq!(doc.select(selector).length(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_rejects_a_missing_wrapper() {
+        let input = format!("<form>{}</form>", "<p>Cell</p>".repeat(4_200));
+        assert!(matches!(
+            purify_wiki(&input),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
+    }
+
+    #[test]
+    fn purifier_splits_a_large_table() -> DomainResult<()> {
+        let cell = r#"<td style="text-align:right"><a href="https://example.test/guide">Guide</a> <code>item</code></td>"#;
+        let row = format!("<tr>{}</tr>", cell.repeat(3));
+        let html = format!(
+            r#"<table class="inventory" id="stock" onclick="discard()"><thead><tr><th>One</th><th>Two</th><th>Three</th></tr></thead><tbody>{}</tbody></table>"#,
+            row.repeat(3_000)
+        );
+        let clean = purify_wiki(&html)?;
+        let doc = dom_query::Document::fragment(clean.as_str());
+        assert_eq!(doc.select("table.inventory#stock").length(), 1);
+        assert_eq!(doc.select("thead th").length(), 3);
+        assert_eq!(doc.select("tbody > tr").length(), 3_000);
+        assert_eq!(doc.select("td[style] > a[href]").length(), 9_000);
+        assert_eq!(doc.select("td > code").length(), 9_000);
+        assert!(!clean.contains("onclick"));
+        assert_eq!(purify_wiki(&clean)?, clean);
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_cleans_large_table_cells_the_same_as_small_ones() -> DomainResult<()> {
+        let hostile = concat!(
+            "<script>discard()</script><a href='javascript:discard()'>link</a>",
+            "<img src=x onerror='discard()'><iframe>frame</iframe><style>body{color:red}</style>"
+        );
+        let row = format!("<tr><td>{hostile}</td></tr>");
+        let small = purify_wiki_batch(&format!("<table><tbody>{row}</tbody></table>"))?;
+        let expected = dom_query::Document::fragment(small.as_str())
+            .select("td")
+            .inner_html();
+        let html = format!("<table><tbody>{}</tbody></table>", row.repeat(3_000));
+        let clean = purify_wiki(&html)?;
+        let doc = dom_query::Document::fragment(clean.as_str());
+        let cells = doc.select("td");
+        assert_eq!(cells.length(), 3_000);
+        assert!(cells.nodes().iter().all(|cell| cell.inner_html() == expected));
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_splits_large_lists() -> DomainResult<()> {
+        let items = format!(
+            "{}{}",
+            "<li>Cell</li>".repeat(4_200),
+            "<li><code>Extra</code></li>".repeat(800)
+        );
+        for (html, selector) in [
+            (format!("<ul>{items}</ul>"), "ul > li"),
+            (
+                format!("<ol><li>Outer<ul>{items}</ul></li></ol>"),
+                "ol > li > ul > li",
+            ),
+        ] {
+            let clean = purify_wiki(&html)?;
+            let doc = dom_query::Document::fragment(clean.as_str());
+            assert_eq!(doc.select(selector).length(), 5_000);
+            assert_eq!(clean.matches("<li>Cell</li>").count(), 4_200);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_bounds_descent_into_oversized_elements() {
+        let html = format!(
+            "{}{}{}",
+            "<div>".repeat(10),
+            "<p>Cell</p>".repeat(4_200),
+            "</div>".repeat(10)
+        );
+        assert!(matches!(
+            purify_wiki(&html),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
+    }
+
+    #[test]
+    fn legacy_read_escapes_the_entire_block_if_a_child_cannot_be_split() -> DomainResult<()> {
+        let block = format!("<div><p>First</p><pre>{}</pre></div>", "x".repeat(PURIFIER_BYTES));
+        let clean = purify_wiki_for_legacy_read(&format!("<p>Before</p>{block}<p>After</p>"))?;
+        assert!(clean.starts_with("<p>Before</p>&lt;div&gt;&lt;p&gt;First&lt;/p&gt;&lt;pre&gt;"));
+        assert!(clean.ends_with("&lt;/pre&gt;&lt;/div&gt;<p>After</p>"));
+        Ok(())
+    }
+
+    #[test]
     fn purifier_rejects_an_oversized_single_block() {
         for html in [
             format!("<p>{}</p>", "x".repeat(1024 * 1024)),
-            format!("<ul>{}</ul>", "<li>Cell</li>".repeat(4_200)),
+            format!("<pre>{}</pre>", "x".repeat(1024 * 1024)),
         ] {
             assert!(matches!(
                 purify_wiki(&html),

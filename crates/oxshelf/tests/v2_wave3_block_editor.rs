@@ -6090,3 +6090,65 @@ async fn markdown_mirror_rest_reads_large_pages_and_rejects_writes() -> Result {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn markdown_mirror_publishes_and_exports_a_large_table() -> Result {
+    let wiki = Wiki::new(true).await?;
+    let folder = tempfile::tempdir()?;
+    let headers = format!("|{}\n|{}\n", " Item |".repeat(10), " ---: |".repeat(10));
+    let row = format!(
+        "|{}\n",
+        " [Guide](https://example.test/guide) `Stock marker` |".repeat(10)
+    );
+    std::fs::write(
+        folder.path().join("inventory.md"),
+        format!("{headers}{}", row.repeat(300)),
+    )?;
+    let report = oxshelf_core::mirror::apply::run(
+        &wiki.repo,
+        &wiki.admin,
+        &wiki.book.slug,
+        folder.path(),
+        &Default::default(),
+    )
+    .await?;
+    assert_eq!(report.pages.created, 1);
+    let pages = wiki
+        .repo
+        .list_visible_entities(&wiki.admin, oxshelf_core::models::EntityType::Page)
+        .await?;
+    let row = pages
+        .iter()
+        .find(|row| row.book_id == Some(wiki.book.key.id))
+        .ok_or("missing mirrored page")?;
+    let page = wiki.repo.page(row.key.id).await?.ok_or("missing mirrored page")?;
+    let response = wiki
+        .client
+        .get(format!("{}/api/pages/{}", wiki.base, row.key.id))
+        .header("authorization", wiki.token().await?)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: Value = response.json().await?;
+    assert_eq!(data["markdown"], "");
+    let html = data["html"].as_str().ok_or("missing HTML")?;
+    assert_eq!(html.matches("<code>Stock marker</code>").count(), 3_000);
+    for format in ["html", "markdown"] {
+        let response = wiki
+            .request(
+                Method::GET,
+                &format!("{}/export/{format}", wiki.path(&page)),
+                None,
+                Some(SESSION),
+                false,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{format} export");
+        assert_eq!(
+            response.text().await?.matches("Stock marker").count(),
+            3_000,
+            "{format} export"
+        );
+    }
+    Ok(())
+}

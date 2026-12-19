@@ -133,3 +133,48 @@ async fn mirror_command_reports_changes_and_exit_codes() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mirror_rejects_a_large_block_whose_wrapper_is_removed() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("wiki.sqlite");
+    let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
+    let prefix = TablePrefix::new("mirror_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool.clone(), prefix);
+    let actor = repo.user_context(1).await?;
+    let book = repo
+        .create_book(
+            &actor,
+            &ContainerInput {
+                name: "Manual",
+                ..Default::default()
+            },
+        )
+        .await?;
+    let folder = tempfile::tempdir()?;
+    std::fs::write(
+        folder.path().join("guide.md"),
+        "# Guide\n\nRead the instructions.",
+    )?;
+    std::fs::write(
+        folder.path().join("invalid.md"),
+        format!("<form>{}</form>", "<p>Cell</p>".repeat(4_200)),
+    )?;
+    let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
+    let failure = invoke(root.path(), &["mirror:markdown", path, "--book=manual"])?;
+    let stderr = String::from_utf8_lossy(&failure.stderr);
+    assert_eq!(failure.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("invalid.md"), "{stderr}");
+    assert!(
+        repo.list_visible_entities(&actor, oxshelf_core::models::EntityType::Page)
+            .await?
+            .iter()
+            .all(|row| row.book_id != Some(book.entity.key.id))
+    );
+    let claims: i64 = oxshelf_core::db::query_scalar("SELECT COUNT(*) FROM mirror_oxshelf_mirrors")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(claims, 0);
+    Ok(())
+}
