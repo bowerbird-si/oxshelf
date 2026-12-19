@@ -757,6 +757,9 @@ impl<'a> TrashCan<'a> {
     pub(crate) async fn delete_rows(&self, db: &mut DbConn, entity: &Entity) -> DomainResult<()> {
         let prefix = &self.0.prefix;
         let key = entity.key;
+        if key.kind == EntityType::Book {
+            crate::mirror_store::delete_mirror(db, prefix, key.id).await?;
+        }
         let activities = prefix.quoted_table(db.kind(), "activities");
         crate::db::query(AssertSqlSafe(format!(
             "UPDATE {activities} SET detail=?,loggable_id=NULL,loggable_type=NULL WHERE loggable_id=? AND loggable_type=?"

@@ -58,7 +58,7 @@ impl Namespace {
         let first = DbPool::connect(self.kind, self.url.as_str(), 4).await?;
         let second = DbPool::connect(self.kind, self.url.as_str(), 4).await?;
         let result = AssertUnwindSafe(async {
-            let prefix = TablePrefix::new("oxv2_")?;
+            let prefix = self.prefix("oxv2_")?;
             if !matches!(case, Case::Install) {
                 assert_eq!(schema::migrate_db(&first, &prefix).await?, Baseline::Installed);
             }
@@ -86,7 +86,7 @@ impl Namespace {
 }
 
 async fn run(kind: DbKind, case: Case) -> TestResult {
-    let isolated = Namespace::create(kind).await?;
+    let isolated = Namespace::create_with_prefix(kind).await?;
     let result = AssertUnwindSafe(isolated.run(case)).catch_unwind().await;
     let cleanup = isolated.clean().await;
     result.unwrap_or_else(|panic| resume_unwind(panic))?;
@@ -203,6 +203,170 @@ async fn installation(first: &DbPool, second: &DbPool, prefix: &TablePrefix) -> 
         0
     );
     assert_eq!(db.fetch_all(sql(ledger_sql)).await?.len(), applied.len());
+    drop(db);
+    mirror_schema_upgrade(first, prefix).await?;
+    Ok(())
+}
+
+const MIRROR_BATCH: &str = "2026_12_19_000001_create_markdown_mirror_tables";
+
+async fn mirror_schema_upgrade(pool: &DbPool, prefix: &TablePrefix) -> TestResult {
+    let kind = pool.kind();
+    let table = |name| prefix.quoted_table(kind, name);
+    let mirrors = table("oxshelf_mirrors");
+    let entries = table("oxshelf_mirror_entries");
+    let ledger = table("oxshelf_migrations");
+    let repo = Repository::new(pool.clone(), prefix.clone());
+    let admin = repo.user_context(1).await?;
+    let book = book(&repo, &admin).await?;
+    let mut db = pool.acquire().await?;
+    let book_id = i64::try_from(book.id)?;
+    let insert = |key: &'static str| {
+        sql(format!("INSERT INTO {mirrors} (book_id,id_key) VALUES (?,?)"))
+            .bind(book_id)
+            .bind(key)
+    };
+    db.execute(insert("Key ")).await?;
+    assert!(db.execute(insert("key")).await.is_err(), "book_id must be unique");
+    let mirror = row(
+        &mut db,
+        sql(format!("SELECT id FROM {mirrors} WHERE id_key=?")).bind("Key "),
+    )
+    .await?
+    .integer(0)?;
+    for key in ["key ", "Key"] {
+        assert!(
+            db.fetch_optional(sql(format!("SELECT id FROM {mirrors} WHERE id_key=?")).bind(key))
+                .await?
+                .is_none()
+        );
+    }
+    let index = "oxshelf_mirror_ent_mirror_idx";
+    let entries_name = format!("{}oxshelf_mirror_entries", prefix.as_str());
+    let index_count = match kind {
+        DbKind::MySql | DbKind::MariaDb => Sql::new(
+            "SELECT COUNT(*) FROM information_schema.statistics
+             WHERE table_schema=DATABASE() AND table_name=? AND index_name=? AND column_name='mirror_id'",
+        ),
+        DbKind::Postgres => Sql::new(
+            "SELECT COUNT(*) FROM pg_indexes
+             WHERE schemaname=current_schema() AND tablename=? AND indexname=? AND indexdef LIKE '%(mirror_id)'",
+        ),
+        DbKind::Sqlite => Sql::new(
+            "SELECT COUNT(*) FROM pragma_index_list(?) AS i JOIN pragma_index_info(i.name) AS c
+             WHERE i.name=? AND c.name='mirror_id'",
+        ),
+    };
+    let index_name = if matches!(kind, DbKind::MySql | DbKind::MariaDb) {
+        index.to_owned()
+    } else {
+        format!("{}{index}", prefix.as_str())
+    };
+    assert_eq!(
+        row(
+            &mut db,
+            index_count.bind(entries_name.as_str()).bind(index_name.as_str())
+        )
+        .await?
+        .integer(0)?,
+        1,
+    );
+    let identity = "path:".to_owned() + &"x".repeat(995);
+    let hash = "a".repeat(64);
+    let source_hash = "b".repeat(64);
+    let entry = |mirror_id, identity_hash: &str, id| {
+        oxshelf_core::db::query(AssertSqlSafe(format!(
+        "INSERT INTO {entries} (mirror_id,identity_hash,identity,entity_type,entity_id,source_path,source_hash)
+         VALUES (?,?,?,'page',?,?,?)"
+    ))).bind(mirror_id).bind(identity_hash).bind(identity.as_str()).bind(id).bind("guide.md").bind(source_hash.as_str())
+    };
+    entry(mirror, hash.as_str(), 42_i64).execute(&mut db).await?;
+    assert!(
+        entry(mirror, &"c".repeat(64), 42_i64)
+            .execute(&mut db)
+            .await
+            .is_err(),
+        "entity key must be unique"
+    );
+    assert!(
+        entry(mirror, hash.as_str(), 43_i64)
+            .execute(&mut db)
+            .await
+            .is_err(),
+        "identity key must be unique"
+    );
+    assert!(
+        entry(mirror, &hash.to_uppercase(), 43_i64)
+            .execute(&mut db)
+            .await
+            .is_err(),
+        "identity hash must be lowercase"
+    );
+    assert!(
+        entry(mirror + 1, hash.as_str(), 43_i64)
+            .execute(&mut db)
+            .await
+            .is_err(),
+        "entry must reference a mirror"
+    );
+    assert_eq!(
+        row(&mut db, sql(format!("SELECT identity FROM {entries}")))
+            .await?
+            .text(0)?,
+        identity
+    );
+    drop(db);
+
+    let trash = oxshelf_core::trash::TrashCan::new(&repo);
+    let deletion = trash.soft_destroy_book(&admin, book.id).await?;
+    let mut db = pool.acquire().await?;
+    assert_eq!(
+        row(&mut db, sql(format!("SELECT COUNT(*) FROM {mirrors}")))
+            .await?
+            .integer(0)?,
+        1
+    );
+    drop(db);
+    trash.destroy_from_deletion(&admin, deletion).await?;
+    let mut db = pool.acquire().await?;
+    for table in [&mirrors, &entries] {
+        assert_eq!(
+            row(&mut db, sql(format!("SELECT COUNT(*) FROM {table}")))
+                .await?
+                .integer(0)?,
+            0
+        );
+    }
+
+    db.execute(sql(format!("DROP TABLE {entries}"))).await?;
+    db.execute(sql(format!("DROP TABLE {mirrors}"))).await?;
+    db.execute(sql(format!("DELETE FROM {ledger} WHERE migration=?")).bind(MIRROR_BATCH))
+        .await?;
+    let ledger_rows = format!("SELECT migration, applied_at FROM {ledger} ORDER BY migration");
+    let read = async |db: &mut DbConn| -> TestResult<Vec<(String, time::OffsetDateTime)>> {
+        db.fetch_all(sql(ledger_rows.clone()))
+            .await?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
+    };
+    let before = read(&mut db).await?;
+    assert_eq!(schema::migrate_db(pool, prefix).await?, Baseline::Existing);
+    let after = read(&mut db).await?;
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(&after[..before.len()], before);
+    assert_eq!(after.last().ok_or("missing migration")?.0, MIRROR_BATCH);
+    assert_eq!(schema::migrate_db(pool, prefix).await?, Baseline::Existing);
+    assert_eq!(read(&mut db).await?, after);
+    for table in [&mirrors, &entries] {
+        db.execute(sql(format!("SELECT 1 FROM {table} WHERE 1=0")))
+            .await?;
+    }
+    db.execute(sql(format!(
+        "INSERT INTO {ledger} (migration) VALUES ('unknown_migration')"
+    )))
+    .await?;
+    assert!(schema::migrate_db(pool, prefix).await.is_err());
     Ok(())
 }
 

@@ -820,6 +820,8 @@ async fn v2_oxshelf_v011_mysql_cutover_preserves_revoked_access_mcp() -> Result 
             .await?;
 
         for table in [
+            "oxshelf_mirror_entries",
+            "oxshelf_mirrors",
             "oxshelf_watch_digest_events",
             "oxshelf_webhook_deliveries",
             "oxshelf_webhook_secrets",
@@ -844,7 +846,8 @@ async fn v2_oxshelf_v011_mysql_cutover_preserves_revoked_access_mcp() -> Result 
                 '2026_12_10_000002_add_page_extension_status_audit',
                 '2026_12_10_000003_add_block_editor_docs',
                 '2026_12_11_000001_create_page_embeddings_table',
-                '2026_12_11_000002_add_signed_webhooks_and_digests'
+                '2026_12_11_000002_add_signed_webhooks_and_digests',
+                '2026_12_19_000001_create_markdown_mirror_tables'
             )"
         )))
         .execute(&src_pool)
@@ -967,6 +970,8 @@ async fn v2_oxshelf_v011_cutover_preserves_revoked_access_mcp() -> Result {
     // Emulate an OxShelf v0.1.1 (`LegacyOxShelf`) database by dropping all v2 additive tables
     // and removing v2 entries from `oxshelf_migrations` (leaving only the v0.1.1 MCP batches).
     for table in [
+        "oxshelf_mirror_entries",
+        "oxshelf_mirrors",
         "oxshelf_watch_digest_events",
         "oxshelf_webhook_deliveries",
         "oxshelf_webhook_secrets",
@@ -991,7 +996,8 @@ async fn v2_oxshelf_v011_cutover_preserves_revoked_access_mcp() -> Result {
             '2026_12_10_000002_add_page_extension_status_audit',
             '2026_12_10_000003_add_block_editor_docs',
             '2026_12_11_000001_create_page_embeddings_table',
-            '2026_12_11_000002_add_signed_webhooks_and_digests'
+            '2026_12_11_000002_add_signed_webhooks_and_digests',
+            '2026_12_19_000001_create_markdown_mirror_tables'
         )"
     )))
     .execute(&src_pool)

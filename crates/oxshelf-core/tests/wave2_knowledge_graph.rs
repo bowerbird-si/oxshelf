@@ -1322,13 +1322,15 @@ async fn cutover_graph(f: &Fixture, ns: &Namespace, target_kind: DbKind) -> Resu
         "oxshelf_page_embeddings",
         "oxshelf_webhook_secrets",
         "oxshelf_webhook_deliveries",
+        "oxshelf_mirror_entries",
+        "oxshelf_mirrors",
         "oxshelf_watch_digest_events",
     ]) {
         f.run(format!("DROP TABLE {}", f.table(table))).await?;
     }
     let ledger = f.table("oxshelf_migrations");
     f.run(format!(
-        "DELETE FROM {ledger} WHERE migration IN ('{GRAPH_BATCH}','{AUDIT_BATCH}','2026_12_10_000003_add_block_editor_docs','2026_12_11_000001_create_page_embeddings_table','2026_12_11_000002_add_signed_webhooks_and_digests')"
+        "DELETE FROM {ledger} WHERE migration IN ('{GRAPH_BATCH}','{AUDIT_BATCH}','2026_12_10_000003_add_block_editor_docs','2026_12_11_000001_create_page_embeddings_table','2026_12_11_000002_add_signed_webhooks_and_digests','2026_12_19_000001_create_markdown_mirror_tables')"
     ))
     .await?;
     let legacy_target = Namespace::create(target_kind).await?;

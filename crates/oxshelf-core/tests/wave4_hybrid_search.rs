@@ -1302,6 +1302,8 @@ async fn wave3_source_without_embeddings_table_cuts_over_cleanly_to_wave4() -> T
     for tbl in [
         "oxshelf_webhook_secrets",
         "oxshelf_webhook_deliveries",
+        "oxshelf_mirror_entries",
+        "oxshelf_mirrors",
         "oxshelf_watch_digest_events",
         "oxshelf_page_embeddings",
     ] {
@@ -1312,7 +1314,7 @@ async fn wave3_source_without_embeddings_table_cuts_over_cleanly_to_wave4() -> T
     }
     let ledger = src_prefix.quoted_table(DbKind::Sqlite, "oxshelf_migrations");
     oxshelf_core::db::query(AssertSqlSafe(format!(
-        "DELETE FROM {ledger} WHERE migration IN ('2026_12_11_000001_create_page_embeddings_table','2026_12_11_000002_add_signed_webhooks_and_digests')"
+        "DELETE FROM {ledger} WHERE migration IN ('2026_12_11_000001_create_page_embeddings_table','2026_12_11_000002_add_signed_webhooks_and_digests','2026_12_19_000001_create_markdown_mirror_tables')"
     )))
     .execute(&src_pool)
     .await?;

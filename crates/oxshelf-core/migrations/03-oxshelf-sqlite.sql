@@ -289,3 +289,33 @@ CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_watch_digest_events" (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_digest_pending_idx" ON "__PREFIX__oxshelf_watch_digest_events" (recipient_user_id, cadence, sent_at, id);
 CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_digest_sent_idx" ON "__PREFIX__oxshelf_watch_digest_events" (sent_at, created_at);
+
+-- batch
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_mirrors" (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id INTEGER NOT NULL,
+    id_key TEXT COLLATE BINARY NOT NULL CHECK (length(id_key) <= 191),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "__PREFIX__oxshelf_mirrors_book_uq" ON "__PREFIX__oxshelf_mirrors" (book_id);
+
+CREATE TABLE IF NOT EXISTS "__PREFIX__oxshelf_mirror_entries" (
+    mirror_id INTEGER NOT NULL,
+    identity_hash TEXT COLLATE BINARY NOT NULL CHECK (length(identity_hash) = 64 AND length(CAST(identity_hash AS BLOB)) = 64
+        AND identity_hash NOT GLOB '*[^0-9a-f]*'),
+    identity TEXT NOT NULL,
+    entity_type TEXT COLLATE BINARY NOT NULL CHECK (entity_type IN ('page','chapter')),
+    entity_id INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    source_url TEXT,
+    source_hash TEXT COLLATE BINARY NOT NULL CHECK (length(source_hash) = 64 AND length(CAST(source_hash AS BLOB)) = 64
+        AND source_hash NOT GLOB '*[^0-9A-Fa-f]*'),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (mirror_id, identity_hash),
+    CONSTRAINT "__PREFIX__oxshelf_mirror_entries_fk" FOREIGN KEY (mirror_id)
+        REFERENCES "__PREFIX__oxshelf_mirrors" (id) ON DELETE CASCADE
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS "__PREFIX__oxshelf_mirror_ent_entity_uq" ON "__PREFIX__oxshelf_mirror_entries" (entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS "__PREFIX__oxshelf_mirror_ent_mirror_idx" ON "__PREFIX__oxshelf_mirror_entries" (mirror_id);

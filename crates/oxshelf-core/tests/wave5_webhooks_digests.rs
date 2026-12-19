@@ -1206,8 +1206,10 @@ async fn wave4_to_wave5_migrate_db_cutover_upgrades_cleanly() -> TestResult {
         let dst_prefix = TablePrefix::new("dst_")?;
         schema::migrate_db(&src_pool, &src_prefix).await?;
 
-        // Emulate a Wave 4 source database (drop the 3 Wave 5 tables + migration marker).
+        // Emulate a Wave 4 source database (drop the later tables and migration markers).
         for table in [
+            "oxshelf_mirror_entries",
+            "oxshelf_mirrors",
             "oxshelf_watch_digest_events",
             "oxshelf_webhook_deliveries",
             "oxshelf_webhook_secrets",
@@ -1221,7 +1223,7 @@ async fn wave4_to_wave5_migrate_db_cutover_upgrades_cleanly() -> TestResult {
         }
         let ledger = src_prefix.quoted_table(DbKind::Sqlite, "oxshelf_migrations");
         oxshelf_core::db::query(AssertSqlSafe(format!(
-            "DELETE FROM {ledger} WHERE migration='2026_12_11_000002_add_signed_webhooks_and_digests'"
+            "DELETE FROM {ledger} WHERE migration IN ('2026_12_11_000002_add_signed_webhooks_and_digests','2026_12_19_000001_create_markdown_mirror_tables')"
         )))
         .execute(&src_pool)
         .await?;

@@ -60,6 +60,8 @@ const ADDITIVE: &[&str] = &[
     "oxshelf_webhook_secrets",
     "oxshelf_webhook_deliveries",
     "oxshelf_watch_digest_events",
+    "oxshelf_mirrors",
+    "oxshelf_mirror_entries",
 ];
 const GRAPH_TABLES: &[&str] = &[
     "oxshelf_page_extensions",
@@ -77,6 +79,8 @@ const WAVE5_TABLES: &[&str] = &[
     "oxshelf_watch_digest_events",
 ];
 const WEBHOOK_SIGNING_DIGESTS: &str = crate::mcp::schema::WEBHOOK_SIGNING_DIGESTS;
+const MIRROR_TABLES: &[&str] = &["oxshelf_mirrors", "oxshelf_mirror_entries"];
+const MARKDOWN_MIRRORS: &str = crate::mcp::schema::MARKDOWN_MIRRORS;
 const WAVE2_EXT_COLUMNS: &[&str] = &[
     "page_id",
     "parent_page_id",
@@ -95,6 +99,7 @@ enum Source {
     Wave2,
     Wave3,
     Wave4,
+    Wave5,
     OxShelf,
 }
 const SEMANTIC: &[(&str, &[&str])] = &[
@@ -389,6 +394,8 @@ fn authority(source: Source) -> Vec<&'static str> {
         .filter(|table| !SEMANTIC.iter().any(|(name, _)| name == table))
         .chain(ADDITIVE.iter().copied().filter(|table| match source {
             Source::OxShelf => true,
+            _ if MIRROR_TABLES.contains(table) => false,
+            Source::Wave5 => true,
             Source::Wave4 => !WAVE5_TABLES.contains(table),
             Source::Wave3 => !WAVE5_TABLES.contains(table) && !EMBEDDING_TABLES.contains(table),
             Source::Wave2 => {
@@ -626,14 +633,17 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
     let docs = applied.iter().any(|name| name == BLOCK_DOCS);
     let embeddings = applied.iter().any(|name| name == PAGE_EMBEDDINGS);
     let wave5 = applied.iter().any(|name| name == WEBHOOK_SIGNING_DIGESTS);
+    let mirrors = applied.iter().any(|name| name == MARKDOWN_MIRRORS);
     if (docs && !graph)
         || (embeddings && !docs)
         || (wave5 && !embeddings)
+        || (mirrors && !wave5)
         || ADDITIVE.iter().any(|t| {
             if (GRAPH_TABLES.contains(t) && !graph)
                 || (DOC_TABLES.contains(t) && !docs)
                 || (EMBEDDING_TABLES.contains(t) && !embeddings)
                 || (WAVE5_TABLES.contains(t) && !wave5)
+                || (MIRROR_TABLES.contains(t) && !mirrors)
             {
                 tables.contains_key(t)
             } else {
@@ -653,7 +663,8 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
             .filter(|name| graph || !matches!(*name, GRAPH_BATCH | STATUS_AUDIT))
             .filter(|name| docs || *name != BLOCK_DOCS)
             .filter(|name| embeddings || *name != PAGE_EMBEDDINGS)
-            .filter(|name| wave5 || *name != WEBHOOK_SIGNING_DIGESTS),
+            .filter(|name| wave5 || *name != WEBHOOK_SIGNING_DIGESTS)
+            .filter(|name| mirrors || *name != MARKDOWN_MIRRORS),
     )
     .await?;
     if docs {
@@ -664,10 +675,15 @@ async fn classify(db: &mut DbConn, prefix: &TablePrefix) -> Result<Source> {
         if !wave5 {
             excluded.extend_from_slice(WAVE5_TABLES);
         }
+        if !mirrors {
+            excluded.extend_from_slice(MIRROR_TABLES);
+        }
         objects::verify_required_columns_excluding(db, prefix, &excluded).await?;
     }
-    Ok(if wave5 {
+    Ok(if mirrors {
         Source::OxShelf
+    } else if wave5 {
+        Source::Wave5
     } else if embeddings {
         Source::Wave4
     } else if docs {
@@ -910,22 +926,29 @@ async fn verify(
             permission_id(to, prefixes.to).await?,
         )
     };
+    let missing_batches: &[&str] = match source {
+        Source::LegacyOxShelf => &[
+            GRAPH_BATCH,
+            STATUS_AUDIT,
+            BLOCK_DOCS,
+            PAGE_EMBEDDINGS,
+            WEBHOOK_SIGNING_DIGESTS,
+            MARKDOWN_MIRRORS,
+        ],
+        Source::Wave2 => &[
+            BLOCK_DOCS,
+            PAGE_EMBEDDINGS,
+            WEBHOOK_SIGNING_DIGESTS,
+            MARKDOWN_MIRRORS,
+        ],
+        Source::Wave3 => &[PAGE_EMBEDDINGS, WEBHOOK_SIGNING_DIGESTS, MARKDOWN_MIRRORS],
+        Source::Wave4 => &[WEBHOOK_SIGNING_DIGESTS, MARKDOWN_MIRRORS],
+        Source::Wave5 => &[MARKDOWN_MIRRORS],
+        Source::OxShelf | Source::BookStack => &[],
+    };
     let ignore = |table, id: Option<i64>, is_source: bool| match (table, id) {
-        ("oxshelf_migrations", _) if source == Source::LegacyOxShelf && !is_source => {
-            format!(
-                " WHERE migration NOT IN ('{GRAPH_BATCH}','{STATUS_AUDIT}','{BLOCK_DOCS}','{PAGE_EMBEDDINGS}','{WEBHOOK_SIGNING_DIGESTS}')"
-            )
-        }
-        ("oxshelf_migrations", _) if source == Source::Wave2 && !is_source => {
-            format!(
-                " WHERE migration NOT IN ('{BLOCK_DOCS}','{PAGE_EMBEDDINGS}','{WEBHOOK_SIGNING_DIGESTS}')"
-            )
-        }
-        ("oxshelf_migrations", _) if source == Source::Wave3 && !is_source => {
-            format!(" WHERE migration NOT IN ('{PAGE_EMBEDDINGS}','{WEBHOOK_SIGNING_DIGESTS}')")
-        }
-        ("oxshelf_migrations", _) if source == Source::Wave4 && !is_source => {
-            format!(" WHERE migration <> '{WEBHOOK_SIGNING_DIGESTS}'")
+        ("oxshelf_migrations", _) if !is_source && !missing_batches.is_empty() => {
+            format!(" WHERE migration NOT IN ('{}')", missing_batches.join("','"))
         }
         ("permission_role", Some(id)) => format!(" WHERE permission_id <> {id}"),
         ("role_permissions", Some(id)) if !is_source && from_id.is_none() => format!(" WHERE id <> {id}"),
@@ -970,36 +993,13 @@ async fn verify(
             semantic.insert(name, json!({"matched": src == dst, "source": src, "target": dst}));
         }
     }
-    if matches!(
-        source,
-        Source::LegacyOxShelf | Source::Wave2 | Source::Wave3 | Source::Wave4
-    ) {
+    if !missing_batches.is_empty() {
         let (batches, _) = schema::additive_migrations();
         let applied = ledger(to, prefixes.to, "oxshelf_migrations").await?;
         if applied.len() != batches.len() || !batches.iter().all(|b| applied.iter().any(|a| a == b)) {
             mismatches.push("oxshelf_additive_upgrade");
         }
-        let missing = WAVE5_TABLES
-            .iter()
-            .copied()
-            .chain(
-                EMBEDDING_TABLES
-                    .iter()
-                    .copied()
-                    .filter(|_| matches!(source, Source::LegacyOxShelf | Source::Wave2 | Source::Wave3)),
-            )
-            .chain(
-                DOC_TABLES
-                    .iter()
-                    .copied()
-                    .filter(|_| matches!(source, Source::LegacyOxShelf | Source::Wave2)),
-            )
-            .chain(
-                GRAPH_TABLES
-                    .iter()
-                    .copied()
-                    .filter(|_| source == Source::LegacyOxShelf),
-            );
+        let missing = ADDITIVE.iter().copied().filter(|table| !tables.contains(table));
         for table in missing {
             let quoted = prefixes.to.quoted_table(to.kind(), table);
             if to

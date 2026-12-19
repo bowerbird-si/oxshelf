@@ -18,6 +18,8 @@ pub(crate) const PAGE_EMBEDDINGS: &str = "2026_12_11_000001_create_page_embeddin
 
 pub(crate) const WEBHOOK_SIGNING_DIGESTS: &str = "2026_12_11_000002_add_signed_webhooks_and_digests";
 
+pub(crate) const MARKDOWN_MIRRORS: &str = "2026_12_19_000001_create_markdown_mirror_tables";
+
 const STATUS_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("status_updated_at", "TIMESTAMP(6) NULL"),
     ("status_updated_by", "INT UNSIGNED NULL"),
@@ -45,6 +47,7 @@ pub(crate) fn migration_names() -> (&'static [&'static str], &'static str) {
             BLOCK_DOCS,
             PAGE_EMBEDDINGS,
             WEBHOOK_SIGNING_DIGESTS,
+            MARKDOWN_MIRRORS,
         ],
         PERMISSION,
     )
@@ -184,6 +187,17 @@ pub(crate) async fn migrate(db: &mut MySqlConnection, prefix: &TablePrefix) -> s
             .execute(&mut *db)
             .await?;
     }
+    if !applied.iter().any(|name| name == MARKDOWN_MIRRORS) {
+        for table in MARKDOWN_MIRRORS_DDL {
+            sqlx::query(AssertSqlSafe(table_ddl(prefix, table, collation)))
+                .execute(&mut *db)
+                .await?;
+        }
+        sqlx::query(AssertSqlSafe(record.as_str()))
+            .bind(MARKDOWN_MIRRORS)
+            .execute(&mut *db)
+            .await?;
+    }
     Ok(())
 }
 
@@ -234,6 +248,11 @@ pub(crate) fn cutover_ddl(prefix: &TablePrefix, kind: DbKind) -> impl Iterator<I
                 .map(move |(name, definition)| {
                     format!("ALTER TABLE {extensions} ADD COLUMN {name} {definition}")
                 }),
+        )
+        .chain(
+            MARKDOWN_MIRRORS_DDL
+                .iter()
+                .map(move |table| table_ddl(prefix, table, kind.exact_collation())),
         )
 }
 
@@ -477,5 +496,36 @@ const WEBHOOK_SIGNING_DIGESTS_DDL: &[&str] = &[
             REFERENCES `__P__users` (id) ON DELETE CASCADE,
         CONSTRAINT `__P__oxshelf_digest_page_fk` FOREIGN KEY (page_id)
             REFERENCES `__P__entity_page_data` (page_id) ON DELETE CASCADE
+    )",
+];
+
+// The identity key takes at most 264 bytes (eight for the mirror ID and 256
+// for the hash under utf8mb4). The full identity stays in an unindexed column.
+const MARKDOWN_MIRRORS_DDL: &[&str] = &[
+    "`__P__oxshelf_mirrors` (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        book_id BIGINT UNSIGNED NOT NULL,
+        id_key VARCHAR(191) NOT NULL,
+        created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        PRIMARY KEY (id),
+        UNIQUE KEY oxshelf_mirrors_book_uq (book_id)
+    )",
+    "`__P__oxshelf_mirror_entries` (
+        mirror_id BIGINT UNSIGNED NOT NULL,
+        identity_hash VARCHAR(64) NOT NULL CHECK (identity_hash REGEXP '^[0-9a-f]{64}$'),
+        identity TEXT NOT NULL,
+        entity_type VARCHAR(16) NOT NULL CHECK (entity_type IN ('page','chapter')),
+        entity_id BIGINT UNSIGNED NOT NULL,
+        source_path TEXT NOT NULL,
+        source_url TEXT NULL,
+        source_hash VARCHAR(64) NOT NULL CHECK (source_hash REGEXP '^[0-9A-Fa-f]{64}$'),
+        created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+        PRIMARY KEY (mirror_id, identity_hash),
+        UNIQUE KEY oxshelf_mirror_ent_entity_uq (entity_type, entity_id),
+        KEY oxshelf_mirror_ent_mirror_idx (mirror_id),
+        CONSTRAINT `__P__oxshelf_mirror_entries_fk` FOREIGN KEY (mirror_id)
+            REFERENCES `__P__oxshelf_mirrors` (id) ON DELETE CASCADE
     )",
 ];

@@ -6,6 +6,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Added
+
+- Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables for Markdown folder mirrors.
+
 ### Fixed
 
 - Pages over the HTML sanitizer’s per-call limits now publish, read, and export when each block fits.

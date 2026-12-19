@@ -37,13 +37,10 @@ struct Site {
 
 impl Site {
     async fn create(kind: DbKind, prefix: &str) -> Result<Self> {
-        let ns = Namespace::create(kind).await?;
+        let ns = Namespace::create_with_prefix(kind).await?;
         let pool = DbPool::connect(ns.kind, ns.url.as_str(), 4).await?;
-        Ok(Self {
-            ns,
-            pool,
-            prefix: TablePrefix::new(prefix)?,
-        })
+        let prefix = ns.prefix(prefix)?;
+        Ok(Self { ns, pool, prefix })
     }
 
     fn endpoint(&self) -> (&str, &TablePrefix) {
@@ -224,7 +221,7 @@ async fn rehearse(from: &Site, to: &Site, upgraded: bool) -> Result {
     assert_eq!(report["source"], if upgraded { "oxshelf" } else { "bookstack" });
     assert_eq!(
         report["authoritative"].as_object().map(|m| m.len()),
-        Some(if upgraded { 56 } else { 38 })
+        Some(if upgraded { 58 } else { 38 })
     );
     for name in ["joint_permissions", "references", "search_terms"] {
         assert_eq!(report["semantic"][name]["matched"], true);
@@ -309,6 +306,112 @@ rehearsal!(raw_mariadb_to_plain_postgres, MariaDb, Postgres, false);
 rehearsal!(upgraded_mariadb_to_file_sqlite, MariaDb, Sqlite, true);
 rehearsal!(upgraded_plain_postgres_to_mysql, Postgres, MySql, true);
 rehearsal!(upgraded_file_sqlite_to_mariadb, Sqlite, MariaDb, true);
+
+const MIRROR_BATCH: &str = "2026_12_19_000001_create_markdown_mirror_tables";
+
+async fn mirror_cutover(from: &Site, to: &Site, has_mirror: bool) -> Result {
+    seed(from, true).await?;
+    let mirrors = from.table("oxshelf_mirrors");
+    let entries = from.table("oxshelf_mirror_entries");
+    let identity = format!("path:{}.md", "a".repeat(992));
+    if has_mirror {
+        from.execute(format!(
+            "INSERT INTO {mirrors} (id,book_id,id_key) VALUES (17,90,'id')"
+        ))
+        .await?;
+        let mut db = from.pool.acquire().await?;
+        for (id, url) in [(90, Some("https://example.test/guide.md")), (93, None)] {
+            oxshelf_core::db::query(AssertSqlSafe(format!(
+                "INSERT INTO {entries} (mirror_id,identity_hash,identity,entity_type,entity_id,source_path,source_url,source_hash)
+                 VALUES (17,?,?,'page',?,?,?,?)"
+            ))).bind(format!("{id:064x}")).bind(identity.as_str()).bind(id).bind("guide.md").bind(url).bind("b".repeat(64)).execute(&mut db).await?;
+        }
+    } else {
+        from.execute(format!("DROP TABLE {entries}")).await?;
+        from.execute(format!("DROP TABLE {mirrors}")).await?;
+        from.execute(format!(
+            "DELETE FROM {} WHERE migration='{MIRROR_BATCH}'",
+            from.table("oxshelf_migrations")
+        ))
+        .await?;
+    }
+
+    for mode in [VERIFIED_COPY, Mode::VerifyOnly] {
+        let report = cutover(Some(from.endpoint()), to.endpoint(), mode, &parser()?).await?;
+        assert_eq!(report["matched"], true, "{report}");
+        for (table, count) in [("oxshelf_mirrors", 1), ("oxshelf_mirror_entries", 2)] {
+            if has_mirror {
+                assert_eq!(report["authoritative"][table]["target"]["rows"], count);
+                assert_eq!(report["authoritative"][table]["matched"], true);
+                assert_eq!(to.count(table).await?, count);
+            } else {
+                assert!(report["authoritative"].get(table).is_none());
+                assert_eq!(to.count(table).await?, 0);
+            }
+        }
+    }
+    let mirror_ledger = to
+        .query(format!(
+            "SELECT migration FROM {} WHERE migration='{MIRROR_BATCH}'",
+            to.table("oxshelf_migrations")
+        ))
+        .await?;
+    assert_eq!(mirror_ledger.len(), 1);
+    if to.pool.kind() == DbKind::Postgres {
+        let rows = to
+            .query(format!(
+                "INSERT INTO {} (book_id,id_key) VALUES (2,'id') RETURNING id",
+                to.table("oxshelf_mirrors")
+            ))
+            .await?;
+        assert_eq!(rows[0].integer(0)?, if has_mirror { 18 } else { 1 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_mirror_sqlite_to_sqlite() -> Result {
+    pair(DbKind::Sqlite, DbKind::Sqlite, async |from, to| {
+        mirror_cutover(from, to, false).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires live database test URLs"]
+async fn pre_mirror_sqlite_to_postgres() -> Result {
+    pair(DbKind::Sqlite, DbKind::Postgres, async |from, to| {
+        mirror_cutover(from, to, false).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires live database test URLs"]
+async fn post_mirror_sqlite_to_postgres() -> Result {
+    pair(DbKind::Sqlite, DbKind::Postgres, async |from, to| {
+        mirror_cutover(from, to, true).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires live database test URLs"]
+async fn post_mirror_sqlite_to_mariadb() -> Result {
+    pair(DbKind::Sqlite, DbKind::MariaDb, async |from, to| {
+        mirror_cutover(from, to, true).await
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires live database test URLs"]
+async fn post_mirror_sqlite_to_mysql() -> Result {
+    pair(DbKind::Sqlite, DbKind::MySql, async |from, to| {
+        mirror_cutover(from, to, true).await
+    })
+    .await
+}
 
 #[tokio::test]
 #[ignore = "requires live database test URLs"]
@@ -565,8 +668,10 @@ async fn rejects_foreign_key_collision(kind: DbKind) -> Result {
     pair(DbKind::Sqlite, kind, async |from, to| {
         seed(from, true).await?;
         let name = format!("{}permission_role_permission_id_foreign", to.prefix.as_str());
-        to.execute("CREATE TABLE unrelated_parent (id INTEGER PRIMARY KEY) ENGINE=InnoDB".into()).await?;
-        to.execute(format!("CREATE TABLE unrelated (id INTEGER, CONSTRAINT {name} FOREIGN KEY (id) REFERENCES unrelated_parent(id)) ENGINE=InnoDB")).await?;
+        let parent = to.table("unrelated_parent");
+        let child = to.table("unrelated");
+        to.execute(format!("CREATE TABLE {parent} (id INTEGER PRIMARY KEY) ENGINE=InnoDB")).await?;
+        to.execute(format!("CREATE TABLE {child} (id INTEGER, CONSTRAINT {name} FOREIGN KEY (id) REFERENCES {parent}(id)) ENGINE=InnoDB")).await?;
         let error = cutover(Some(from.endpoint()), to.endpoint(), VERIFIED_COPY, &parser()?)
             .await.err().ok_or("colliding FK accepted")?;
         let message = error.to_string();
