@@ -135,6 +135,40 @@ async fn mirror_command_reports_changes_and_exit_codes() -> Result<(), Box<dyn s
 }
 
 #[tokio::test]
+async fn mirror_reports_the_file_with_unstable_html() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("wiki.sqlite");
+    let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
+    let prefix = TablePrefix::new("mirror_")?;
+    schema::migrate_db(&pool, &prefix).await?;
+    let repo = Repository::new(pool, prefix);
+    let actor = repo.user_context(1).await?;
+    repo.create_book(
+        &actor,
+        &ContainerInput {
+            name: "Manual",
+            ..Default::default()
+        },
+    )
+    .await?;
+    let folder = tempfile::tempdir()?;
+    // Removing the comment exposes a run of leading BOM characters.
+    std::fs::write(
+        folder.path().join("draft.md"),
+        format!("<!-- draft -->{}Read the instructions.", "\u{feff}".repeat(5)),
+    )?;
+    let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
+    let failure = invoke(root.path(), &["mirror:markdown", path, "--book=manual"])?;
+    let stderr = String::from_utf8_lossy(&failure.stderr);
+    assert_eq!(failure.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("draft.md: the raw HTML in this page is too malformed to sanitize reliably; close any unclosed tags and fix misnested ones"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn mirror_rejects_a_large_block_whose_wrapper_is_removed() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("wiki.sqlite");
