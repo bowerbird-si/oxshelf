@@ -193,6 +193,26 @@ The folder becomes one book, so every relative link between its files can resolv
   written as `<name>` in a list item). A byte round trip (parse the page whole, serialize it, compare):
   it refuses harmless spelling differences, and a structural version of it accepts a repair the first
   parse made.
+- Rechecks may change serialization, never the tree. The batched passes after a repaired join may change
+  how the page is spelled (`<br>` or `<br />`, for example), and nothing else. Once the bytes settle, the
+  final bytes are parsed in the reader's context and compared with the tree verified at the join, and a page
+  whose final bytes give another tree is refused. That comparison enforces the rule; it is not assumed from
+  the purifier's behaviour.
+- One serialization for writing and reading. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute
+  are sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
+  purifier's own form (`<br />`). When sanitizing removes the last of those markers, the output is
+  sanitized once more in the mode it now calls for, so the stored bytes are the bytes the reader returns.
+  Transport mode also puts back the line feed that every HTML parse drops at the start of `<pre>` and
+  `<listing>`, so blank lines at the start of a code block survive writing and reading.
+- Pages stored by 0.3.1, each case with a test:
+  - line feeds: a stored page with a checkbox, diagram or `data-oxshelf-` attribute reads back byte for
+    byte; blank lines that a 0.3.1 save had already dropped stay lost;
+  - serialization: a page that 0.3.1 stored as `<p>A<br>B</p>` reads as `<p>A<br />B</p>`, as it did in
+    0.3.1 (the same tree), and its next save stores that form.
+- A U+FEFF that could reach the start of a later batch is protected by a leading space that the purifier
+  keeps and the join removes. The space never pushes a text piece over the 1 MiB limit: a text piece of
+  exactly 1 MiB carries its leading U+FEFF characters outside the purifier call instead. A markup piece
+  that the space pushes over the limit is split one level further, like any other piece over the limits.
 - Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
   the same rewritten links and heading IDs. Consequences, documented in the guide:
   - REST and MCP page reads return the HTML and an empty `markdown` field;
