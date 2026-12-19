@@ -392,6 +392,66 @@ ADR 0009 records the decisions, the deliberate hardening and the staged PR split
   - An unknown driver returns `404`. An inactive driver shows `errors.social_driver_not_configured`.
   - OAuth2 drivers check single-use session `state`, and use PKCE S256 where the provider supports it.
 
+### GitHub organization sign-in and GitHub-only mode (beyond BookStack; ADR 0018)
+
+BookStack has no such feature. Without the new keys, GitHub sign-in behaves exactly as above.
+
+- **Configuration:**
+  - `GITHUB_ALLOWED_ORGS`: up to 10 comma-separated `<name>:<id>` pairs. The name is a GitHub login and is
+    ASCII-lowercased; the ID is the organization's numeric ID.
+  - `GITHUB_LOGIN_ONLY` (default `false`).
+  - `GITHUB_ORG_RECHECK_MINUTES` (default `480`, range 5 to 10080).
+  - `AUTH_AUTO_INITIATE` also applies in GitHub-only mode.
+  - These stop startup: an invalid value; a set but empty list; a list without an active GitHub driver;
+    GitHub-only mode with `AUTH_METHOD` other than `standard`, without an active GitHub driver, with another
+    social driver active, or without `APP_KEY`.
+- **Scope:** with the list set, the GitHub driver requests `user:email` and `read:org`.
+- **Membership check:**
+  - It runs on every GitHub callback (sign-in, linking and registration), after the state, driver and PKCE
+    checks and before any account is touched.
+  - For each listed organization in order, OxShelf sends
+    `GET https://api.github.com/user/memberships/orgs/{name}`. It stops at the first accepted membership.
+    One 10 s deadline covers all of these requests.
+  - It accepts only `200` with a typed body: `state == "active"`, `role` in `admin` or `member`,
+    `organization.id` and lowercased `organization.login` equal to the configured pair, and `user.id` equal
+    to the raw `/user` `id`, both compared as `u64`.
+  - Refusal reasons: `pending` (a valid pending invitation), `not_member` (every organization answered
+    `404`), or `unverified` (anything else).
+  - A refusal flashes the message for its reason, records an `auth_login_refused` activity and a `warn` log
+    line, and redirects to `/login`.
+- **Registration:**
+  - With the list set, the email is the single `primary`, `verified` entry from OxShelf's own
+    `GET https://api.github.com/user/emails?per_page=100`, under a 10 s deadline.
+  - It's refused when there is no such entry, more than one primary, exactly 100 entries, a failed request,
+    or a driver email that differs.
+  - That address counts as verified for `registration-restrict` and `GITHUB_AUTO_CONFIRM_EMAIL`.
+  - Matching stays by GitHub user ID; there is no email linking.
+- **GitHub-only mode:**
+  - The login page gets `github_only` and shows only GitHub. With auto-initiation, `GET /login` redirects to
+    `/login/service/github`, except when an error is flashed or with `?prevent_auto_init=true`.
+  - These routes answer `404` straight after path normalization, before body parsing, CSRF, throttling and
+    mail, for every method: `POST /login`, `/register`, `/register/service/*`, `/password/email`,
+    `/password/reset` and `/password/reset/*`, and `/register/invite/*`. A pending `register` callback action
+    is refused too.
+  - Admin invitations (web and `send_invite` in the API) are refused, and so is detaching GitHub. Email
+    confirmation routes stay open.
+- **Session evidence:**
+  - A session carries `AuthEvidence { user_id, kind: GithubOrg | SignInCode, at }`. It's carried through
+    pending MFA and confirmation, and across same-user rotations.
+  - One shared check covers web, cookie API, metadata and pending-MFA requests. With the list set, it ends
+    `GithubOrg` sessions at `at + GITHUB_ORG_RECHECK_MINUTES`. With the list and GitHub-only mode both set,
+    it also ends sessions without evidence, and code sessions on the same clock.
+- **Token:** the GitHub access token is used only for the membership and email lookups. It is never
+  logged, stored, flashed or rendered.
+- **`oxshelf:sign-in-code --id=<id>|--email=<email>`:**
+  - It prints a one-time code that is valid for 15 minutes, and the page `<APP_URL>/login/code`. The code
+    is HMAC-SHA256 under an HKDF subkey of `APP_KEY`, over the user ID, expiry, security epoch and a nonce.
+    It never appears in a URL.
+  - `POST /login/code` (CSRF, throttle scope `sign-in-code`) verifies the code. Under the account lock, it
+    checks the expiry again, compares the epoch and bumps it, then signs in through `LoginService` with the
+    method `sign_in_code`. MFA applies.
+  - It works in every mode and skips the organization check.
+
 ### LDAP and SAML2 (`M5c`)
 
 - **LDAP:**
@@ -484,6 +544,7 @@ ADR 0011 and threat-model items T32–T35 govern M7.
 - **All 16 `bookstack:*` commands** honoring `DB_TABLE_PREFIX`, parameterized SQL, and non-interactive `-n`/`--no-interaction` & `-f`/`--force` flags:
   - `bookstack:assign-sort-rule`, `bookstack:cleanup-images`, `bookstack:clear-activity` (`DELETE` instead of `TRUNCATE` to respect `mcp_activity_attributions` FK cascade), `bookstack:clear-revisions`, `bookstack:clear-views`, `bookstack:copy-shelf-permissions`, `bookstack:create-admin` (supporting `--initial` for BookStack and OxShelf seed accounts, using the shared password validator, hiding interactive passwords on Unix terminals, and assigning an undisclosed random password to external-ID-only accounts), `bookstack:delete-users`, `bookstack:install-module` (hardened ZIP + DNS-pinned HTTPS fetch + PHP-only warning), `bookstack:refresh-avatar` (DNS-pinned `AVATAR_URL` fetch + `laravel-rust-image` validation), `bookstack:regenerate-permissions`, `bookstack:regenerate-references`, `bookstack:regenerate-search`, `bookstack:reset-mfa` (domain-locked epoch bump before MFA and session deletion and MCP grant revocation), `bookstack:update-url` (parameterized `REPLACE` for plain fields and decoded string replacement in JSON settings), and `bookstack:db-utf8mb4` (preserving `users.external_auth_id` `utf8mb4_bin` and skipping binary-collated `mcp_*` tables).
 - **`oxshelf:migrate-from-bookstack`:** MySQL/MariaDB only in v1 (rejecting Postgres/SQLite with v2 note). Default `--dry-run` checks for MySQL 8.0+ or MariaDB 10.6+ and the required MCP binary collation, then audits baseline schema/ledger, `users.external_auth_id` collation, `mfa_values` legacy vs OxShelf `v1` vs unreadable row counts (verifying `APP_KEY` without exposing secrets), `access-mcp` seeding preview, `local_secure_restricted` storage readiness, and `APP_THEME` preflight (`--json` supported). `--apply` requires a compatible baseline and executes idempotent one-way `schema::migrate_oxshelf` (and optional `--rebuild-indexes`).
+- **`oxshelf:sign-in-code`** (beyond BookStack, ADR 0018): a one-time sign-in code for an operator, valid for 15 minutes; see the M5b section on GitHub organization sign-in.
 - Existing entrypoints (`serve`, `migrate`, `reindex-search`, `theme-migrate --preflight [path] [--json]`) remain supported.
 
 ### Upgrade rehearsal, fuzzing, and security audit (`M7b`)

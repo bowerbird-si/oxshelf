@@ -272,6 +272,7 @@ This document describes the security boundaries, threats, and mitigations for `o
   - **State and PKCE:** OAuth2 drivers keep a single-use CSPRNG `state` in the server-side session and compare it exactly. They add PKCE S256 where the provider supports it. Twitter uses OAuth 1.0a with session-bound temporary credentials. The session's `social-callback` action (`login` or `register`) is pulled once, and a callback without it fails.
   - **No email linking (BookStack parity):** a provider identity binds only through `social_accounts (driver, driver_id)` or an explicit link made by a signed-in user. Registration **rejects any existing email** (`error_user_exists_different_creds`). An attacker's provider account can't attach to an existing user through matching email.
   - **Verified emails (hardening):** `<P>_AUTO_CONFIRM_EMAIL` confirms only emails the provider marks verified. With `registration-restrict` set, auto-registration needs a verified provider email. Otherwise the normal confirmation flow runs.
+  - **GitHub with an organization list (T39):** with `GITHUB_ALLOWED_ORGS` set, every GitHub callback first checks organization membership, and registration takes the email from OxShelf's own lookup of GitHub's primary verified address, which then counts as provider-verified.
   - **Redirects:** the redirect URI is fixed to `<APP_URL>/login/service/<driver>/callback`. After login, the redirect goes to the same-origin intended URL (T7). Linking outcomes redirect to fixed `/my-account/auth` anchors. There is no request-controlled post-logout target.
   - **Secrets and errors:** driver secrets are redacted in `Debug` and logs. Codes and tokens never reach logs, flash messages, URLs OxShelf generates, or templates. Provider `error_description` is length-capped and HTML-escaped in the flash. Detaching requires `auth` and CSRF.
 
@@ -420,17 +421,84 @@ This document describes the security boundaries, threats, and mitigations for `o
   - OxShelf's HTTP tracing middleware records only `http.request.method`, `url.path` (without query strings), and `http.response.status_code`, omits `/status` liveness probes, redacts the credential segments of reset, invitation, confirmation, and OAuth approval URLs, and never records headers, cookies, query values, or bodies.
   - `--healthcheck` resolves `OXSHELF_LISTEN` strictly to a loopback socket address (rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`, and rejecting any non-loopback address), disables redirects, and enforces a bounded 3-second timeout.
 
+### T39. GitHub organization sign-in bypass, stale membership, password surface in GitHub-only mode, and the sign-in code (beyond BookStack; ADR 0018)
+
+- **Risk:**
+  - A GitHub account outside the listed organizations signs in, through auto-registration, explicit
+    registration, a link made earlier, or the link path of the callback.
+  - A renamed organization's old name is registered by someone else, whose members then match the list.
+  - A billing manager, an outside collaborator, or someone with a pending invitation passes as a member.
+  - Someone removed from the organization keeps signing in with a `social_accounts` link made while they
+    were a member, or before the list existed.
+  - An ambiguous answer is read as membership: SAML SSO enforcement, OAuth App access restrictions, a rate
+    limit, an outage, a timeout, a redirect, an unexpected `2xx`, a duplicated or mistyped JSON field, or an
+    ID compared as a float or a string.
+  - A refusal loops through GitHub forever when auto-initiation is on.
+  - In GitHub-only mode, a password route still signs someone in, recovers an account or creates one: the
+    `POST /login` form, registration, explicit social registration, password reset, invite redemption, or
+    an admin invitation.
+  - A closed route still parses the body, consumes the throttle or sends mail.
+  - Someone removed from the organization stays signed in, because `SESSION_LIFETIME` slides with every
+    request. The cause may be a session from before the mode, evidence lost while MFA is pending, or a
+    request path that skips the shared session check.
+  - The GitHub access token leaks into logs, errors, flash messages, the session or HTML.
+  - The sign-in code is forged, replayed, redeemed twice at once, or leaks through a URL, a `Referer`, a
+    proxy log or a link previewer.
+- **Mitigation:**
+  - **Membership check on every callback:** before sign-in, linking or registration, OxShelf sends
+    `GET /user/memberships/orgs/{name}` for each listed organization, under one 10 s deadline.
+  - **What it accepts:** only `200` with a typed body (duplicated known fields fail), `state == "active"`,
+    `role` in `admin` or `member`, an organization ID and lowercased login equal to the configured pair, and
+    a `user.id` equal to the raw `/user` ID, both as `u64`. Every other answer refuses. Only an all-`404`
+    result is reported as `not_member`.
+  - **Configuration:** organization names are validated as GitHub logins, paired with numeric IDs the
+    operator reads once, and capped at 10. The name is the only text in the API path. Startup refuses a list
+    without an active GitHub driver.
+  - **Refusals:** each one flashes a plain message for its reason, records an `auth_login_refused` audit
+    activity and a `warn` log line, and redirects to `/login`. The flashed error stops auto-initiation.
+  - **Registration:** with the list set, it uses only the single primary and verified address from
+    OxShelf's own `GET /user/emails?per_page=100`. It refuses on ambiguity, a possible further page, or
+    disagreement with the driver. Matching stays by GitHub's numeric user ID, never by email (T23). The
+    domain allowlist in `registration-restrict` still applies.
+  - **GitHub-only mode:**
+    - It needs `AUTH_METHOD=standard`, an active GitHub driver, no other social driver, and `APP_KEY`.
+    - These answer `404` right after path normalization, before body parsing, CSRF, throttle and mail, for
+      every method: `POST /login`, `/register`, `/register/service/*`, `/password/email`,
+      `/password/reset*` and `/register/invite/*`. A pending `register` callback action is refused.
+    - Admin invitations and detaching GitHub are refused. Each closed path has a test.
+  - **Session evidence:** sessions carry `AuthEvidence`, which survives pending MFA and same-user rotations
+    and is checked by one shared function on every cookie path. With the list set, GitHub sessions end
+    `GITHUB_ORG_RECHECK_MINUTES` (default 480) after the check. With GitHub-only mode as well, sessions
+    without evidence end at once, and code sessions end on the same clock.
+  - **The access token** is used only to build the `Authorization` header of the two lookups. Errors carry
+    status categories only, and a test asserts the token appears in no log line.
+  - **The sign-in code:**
+    - It is HMAC-SHA256 under an HKDF subkey of `APP_KEY`, over the user ID, expiry (15 minutes), security
+      epoch and a nonce. Decoding is strict and the tag is compared in constant time.
+    - It is entered in a CSRF-protected, throttled `POST /login/code` form and never appears in a URL.
+    - Redemption locks the account row, checks the expiry again, and compares and bumps the epoch with a
+      checked increment in one transaction. The code therefore works once, even from two sessions at once,
+      and the user's other sessions end. MFA still applies.
+  - **Fuzzing:** the membership, email and sign-in-code parsers have fuzz targets.
+
 ## 4. Residual risks and non-goals (M8 / v1 release scope)
 
 - M4 covers HTML/PDF/Markdown/Plaintext/ZIP exports, portable ZIP import, `laravel-rust-htmldiff` visual revision diffs, all 53 locales with guest auto-detection, the Visual Theme System (`themes/<APP_THEME>/`, modules, `/theme/{theme}/{path}`, `CustomHtmlHeadContentProvider`, `ViewBlock`), and `oxshelf theme-migrate --preflight`.
 - M5 (T19–T24, ADR 0009) covers TOTP and backup-code MFA, OIDC, Socialite, LDAP, SAML2 and group sync. Residual M5 risks:
   - The `mfa_values` migration is one-way, so rolling back to BookStack needs MFA re-enrollment.
   - IdP-initiated SAML2 responses (no pending `InResponseTo`) are accepted for BookStack parity.
-  - `*_AUTO_REGISTER` registers independently of `registration-enabled`.
+  - `*_AUTO_REGISTER` registers independently of `registration-enabled`. For GitHub with `GITHUB_ALLOWED_ORGS` set, it admits only active members of the listed organizations (T39); for other drivers, and GitHub without the list, it admits any account of the provider.
   - Providers that expose no email-verified signal keep BookStack's operator-trusted email semantics.
   - Group sync can grant `admin` by name match unless operators set a distinct `external_auth_id`.
 - M6 (T25–T31, ADR 0010) covers the OAuth 2.1 MCP server, `access-mcp` permission, explicit scopes, optimistic `revision_count` conflict checks, and revision/activity client attribution. Residual M6 risks:
   - Additive OxShelf tables (`oxshelf_migrations`, `mcp_*`) and the `access-mcp` permission are one-way relative to BookStack `v26.09.3`.
   - When an operator enables `MCP_OAUTH_DCR=true` or `MCP_OAUTH_CIMD=true`, users can still choose to approve an unreviewed client despite the approval page warning; operators who want strict allowlisting can disable DCR/CIMD or revoke `access-mcp`.
   - Prompt injection inside wiki content can still influence an authorized user's agent within the scopes and permissions the user explicitly approved; least-privilege `mcp:read` defaults and opt-in `mcp:write`/`mcp:delete` bound the blast radius.
+- GitHub organization sign-in (T39, ADR 0018). Residual risks:
+  - GitHub is the trust anchor: a compromised GitHub account that is still in a listed organization gets in. Role-enforced OxShelf MFA is the second factor under the operator's control.
+  - Access already granted outlives removal from the organization: a browser session lasts until the idle timeout or the re-check time, whichever comes first, and API tokens and MCP grants last until the operator removes them.
+  - `read:org` lets the OAuth App read all of a person's organization memberships. OxShelf asks only about the listed organizations and stores nothing about them.
+  - Behaviour against the live GitHub API (SAML SSO, OAuth App restrictions, GitHub Apps) follows GitHub's documentation and is tested against a fake API until a live check on a private instance.
+  - Anyone with shell access and `APP_KEY` can mint a sign-in code for any account. That is the same trust as database access.
+  - The gate controls sign-in only. Guest access (`app-public`) and public image storage bypass it; a private wiki needs both off (ADR 0018 §9).
 - Operators remain responsible for TLS termination at the reverse proxy, configuring `DB_SSL_MODE=verify_identity` (or `verify_ca`) with `DB_SSL_CA` / `MYSQL_ATTR_SSL_CA` (or a verified private tunnel) for non-loopback database transport encryption, strong `APP_KEY` generation, S3 bucket policies when `s3` storage is enabled, `ALLOWED_SSR_HOSTS` scoping in internal networks, configuring trusted executables if `EXPORT_PDF_COMMAND`/`WKHTMLTOPDF` is opted into, filesystem permissions on `themes/` and storage directories, keeping `APP_KEY` secret and stable (it protects `mfa_values` and the SAML2 handoff), trusting their configured identity providers and directory servers, and leaving every `*_DUMP_USER_DETAILS` / `LDAP_DUMP_USER_GROUPS` flag off in production.
