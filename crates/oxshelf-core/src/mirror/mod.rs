@@ -16,6 +16,10 @@ pub mod slug;
 mod slug_ranges;
 pub(crate) mod store;
 
-fn purify(html: &str) -> crate::DomainResult<String> {
-    crate::entities::purify_wiki(html)
+fn purify(html: &str, allow_batching: bool) -> crate::DomainResult<String> {
+    if allow_batching {
+        crate::entities::purify_wiki(html)
+    } else {
+        crate::entities::purify_wiki_once(html)
+    }
 }

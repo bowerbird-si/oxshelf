@@ -16,6 +16,8 @@ use rand::distr::{Alphanumeric, SampleString};
 use sqlx::{AssertSqlSafe, FromRow};
 use std::collections::{HashMap, HashSet};
 
+mod wiki_fragment;
+
 /// Generates scoped URL slugs.
 pub struct SlugGenerator<'a>(pub(crate) &'a Repository);
 
@@ -204,6 +206,14 @@ pub(crate) fn purify_wiki(input: &str) -> DomainResult<String> {
     purify_wiki_with_fallback(input, false)
 }
 
+pub(crate) fn parse_wiki_source(input: &str) -> (dom_query::Document, bool) {
+    wiki_fragment::parse(input, false)
+}
+
+pub(crate) fn purify_wiki_once(input: &str) -> DomainResult<String> {
+    wiki_batch_cleaner(input)(input)
+}
+
 // Legacy REST reads can contain individual blocks that cannot be sanitized.
 // Keep those blocks as inert text and sanitize the rest of the page normally.
 pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
@@ -211,9 +221,13 @@ pub(crate) fn purify_wiki_for_legacy_read(input: &str) -> DomainResult<String> {
 }
 
 fn purify_wiki_with_fallback(input: &str, escape_oversized: bool) -> DomainResult<String> {
-    purify_wiki_with(input, escape_oversized, &mut purify_wiki_batch)
+    purify_wiki_with(input, escape_oversized, &mut wiki_batch_cleaner(input))
 }
 
+/// Uses a single purifier call when it fits. On overflow, refuses markup that
+/// needs HTML parser repairs, then purifies whole pieces in their original
+/// element context. The first retained occurrence of each ID wins across the
+/// joined output, including the start tags of split elements.
 fn purify_wiki_with(
     input: &str,
     escape_oversized: bool,
@@ -227,9 +241,33 @@ fn purify_wiki_with(
             result => return result,
         }
     }
-    let document = dom_query::Document::fragment(input);
+    let (document, unrepaired) = wiki_fragment::parse(input, true);
+    if !unrepaired {
+        return Err(PurifierError::ResourceLimit.into());
+    }
+    // HTML parsing consumes the first line feed immediately inside pre and
+    // listing, and DOM serialization doesn't put it back.
+    for node in document.select("pre, listing").nodes() {
+        if node
+            .first_child()
+            .is_some_and(|child| child.is_text() && child.text().starts_with('\n'))
+        {
+            node.prepend_child(&document.tree.new_text("\n"));
+        }
+    }
     let output = purify_wiki_children(document.html_root(), &mut Vec::new(), escape_oversized, purify)?;
-    Ok(output.html)
+    Ok(unique_wiki_ids(output.html))
+}
+
+pub(crate) fn purify_wiki_with_test_limit(input: &str, nodes: usize) -> DomainResult<String> {
+    let mut clean = wiki_batch_cleaner(input);
+    purify_wiki_with(input, false, &mut |html| {
+        let doc = dom_query::Document::fragment(html);
+        if doc.html_root().descendants_it().count() > nodes {
+            return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
+        }
+        clean(html)
+    })
 }
 
 struct WikiShell {
@@ -360,7 +398,11 @@ fn split_wiki_element(
     use laravel_rust_purifier::PurifierError::ResourceLimit;
 
     const MAX_SHELLS: usize = 8;
-    if chain.len() >= MAX_SHELLS || block.node.children_it(false).next().is_none() {
+    if chain.len() >= MAX_SHELLS
+        || block.node.has_name("pre")
+        || block.node.has_name("listing")
+        || block.node.children_it(false).next().is_none()
+    {
         return Err(ResourceLimit.into());
     }
     let name = block.node.node_name().ok_or(ResourceLimit)?;
@@ -432,18 +474,60 @@ fn wiki_start_tag(html: &str) -> Option<&str> {
     None
 }
 
+// Purifier 0.3 scopes its ID set to one call and has no ID blacklist. With
+// empty-element removal disabled, dropping a repeated ID only changes the
+// attribute. Walk the joined, already sanitized serialization, so a retained
+// shell is visited once and no DOM reserialization changes unrelated bytes.
+fn unique_wiki_ids(html: String) -> String {
+    if !html.contains(" id=\"") {
+        return html;
+    }
+    let mut ids = HashSet::new();
+    let mut output = String::new();
+    let mut rest = html.as_str();
+    let mut kept = 0;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open..];
+        let Some(tag) = wiki_start_tag(rest) else {
+            break;
+        };
+        let mut quoted = tag.split('"');
+        let mut offset = html.len() - rest.len();
+        while let (Some(prefix), Some(value)) = (quoted.next(), quoted.next()) {
+            offset += prefix.len() + 1;
+            if prefix.ends_with(" id=") && !ids.insert(value) {
+                output.push_str(&html[kept..offset - " id=\"".len()]);
+                kept = offset + value.len() + 1;
+            }
+            offset += value.len() + 1;
+        }
+        rest = &rest[tag.len()..];
+    }
+    if kept == 0 {
+        return html;
+    }
+    output.push_str(&html[kept..]);
+    output
+}
+
 // The published purifier deliberately drops form controls and only accepts custom
 // attributes in inert namespaces. Transport the two wiki data fields and
 // restore fixed disabled controls and serialized DOM attributes after sanitizing.
-fn purify_wiki_batch(input: &str) -> DomainResult<String> {
+pub(crate) fn wiki_batch_cleaner(page: &str) -> impl FnMut(&str) -> DomainResult<String> + use<> {
+    // Use the same serialization in every batch, including those with no
+    // controls of their own.
+    let lowercase = page.to_ascii_lowercase();
+    let transport = ["<input", "drawio-diagram", "data-oxshelf-"]
+        .iter()
+        .any(|needle| lowercase.contains(needle));
+    move |input| purify_wiki_batch(input, transport)
+}
+
+fn purify_wiki_batch(input: &str, transport: bool) -> DomainResult<String> {
     if input.len() > PURIFIER_BYTES {
         return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
     }
-    let lowercase = input.to_ascii_lowercase();
-    if !["<input", "drawio-diagram", "data-oxshelf-"]
-        .iter()
-        .any(|needle| lowercase.contains(needle))
-    {
+    if !transport {
         return Ok(wiki_purifier()?.clean(input, None)?);
     }
     use dom_query::Document;
@@ -3220,6 +3304,10 @@ pub(crate) fn event(kind: EntityType, create: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn single_wiki_pass(input: &str) -> DomainResult<String> {
+        wiki_batch_cleaner(input)(input)
+    }
     #[test]
     fn slugs_and_fallback() {
         assert_eq!(SlugGenerator::slugify("À propos @ Work"), "a-propos-at-work");
@@ -3239,7 +3327,7 @@ mod tests {
             "<pre><code class='language-mermaid'>flowchart LR</code></pre>",
             "Loose <em>text</em><!-- comment --><p>Unclosed <strong>markup",
         ] {
-            assert_eq!(purify_wiki(input)?, purify_wiki_batch(input)?);
+            assert_eq!(purify_wiki(input)?, single_wiki_pass(input)?);
         }
         Ok(())
     }
@@ -3267,32 +3355,150 @@ mod tests {
         for block in [
             "<table class='stock'><tbody><tr><td><code>Cell</code></td></tr></tbody></table>",
             "<ul><li>Outer<ul><li>Inner</li><li><em>Another</em></li></ul></li></ul>",
-            "<ol start='3'><li>First<li>Second</ol>",
+            "<ol start='3' id='section'><li>First</li><li>Second</li></ol>",
+            "<p id='section'>Repeated</p>",
             "<figure class='photo'><img src='/sample.png'><figcaption>A &amp; B</figcaption></figure>",
             "<p><input type='checkbox' checked>Done <input type='checkbox'>Next</p>",
             "<div drawio-diagram='drawing &amp; label'></div><span data-oxshelf-checkbox='checked'>label</span>",
         ] {
             for repeats in [7, 13, 23] {
-                let input = format!("<div class='section'>{}</div>", block.repeat(repeats));
-                let single = purify_wiki_batch(&input)?;
+                let input = format!(
+                    "<div class='section' id='section'>{}</div>",
+                    block.repeat(repeats)
+                );
+                let single = single_wiki_pass(&input)?;
                 assert_eq!(purify_wiki(&input)?, single);
                 let mut splits = 0;
+                let mut clean = wiki_batch_cleaner(&input);
                 let split = purify_wiki_with(&input, false, &mut |html| {
                     let doc = dom_query::Document::fragment(html);
-                    if doc.html_root().descendants_it().count() > 16 {
+                    if doc.html_root().descendants_it().count() > 8 {
                         splits += 1;
                         return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
                     }
-                    purify_wiki_batch(html)
+                    clean(html)
                 })?;
                 assert!(splits > 0);
-                assert_eq!(
-                    dom_query::Document::fragment(split.as_str()).html(),
-                    dom_query::Document::fragment(single.as_str()).html(),
-                    "{block} repeated {repeats} times"
-                );
+                assert_eq!(split, single, "{block} repeated {repeats} times");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_deduplicates_between_top_level_batches() -> DomainResult<()> {
+        let input = "<p id='section'>One</p><p id='section'>Two</p>";
+        assert_eq!(purify_wiki_with_test_limit(input, 3)?, single_wiki_pass(input)?);
+
+        let input = format!(
+            "<p id='section'>{}</p><p id='section'>{}</p>",
+            "a".repeat(530_000),
+            "b".repeat(530_000)
+        );
+        let clean = purify_wiki(&input)?;
+        assert_eq!(clean.matches(r#"id="section""#).count(), 1);
+        assert!(clean.ends_with(&format!("<p>{}</p>", "b".repeat(530_000))));
+        for input in [
+            "<p id='section'>One</p><pre id='section'>\n\n&lt;br&gt;</pre>",
+            "<p id='section'><input type='checkbox'>One</p><p id='section'><img src='/sample.png'></p>",
+        ] {
+            assert_eq!(
+                purify_wiki_with_test_limit(input, 3)?,
+                single_wiki_pass(input)?,
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_matches_a_single_call_on_generated_pages() -> DomainResult<()> {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        use std::fmt::Write as _;
+
+        let mut rng = StdRng::seed_from_u64(0x5E_C710);
+        for case in 0..256 {
+            let mut input = String::new();
+            for _ in 0..rng.random_range(5..12) {
+                let id = rng.random_range(0..5);
+                match rng.random_range(0..5) {
+                    0 => write!(input, "<h2 id='id-{id}'>A &amp; B</h2>"),
+                    1 => write!(input, "<p id='id-{id}' class='x'>&lt;em&gt; id=\"id-{id}\"</p>"),
+                    2 => write!(input, "<ul id='id-{id}'><li>One<ul id='id-2'><li>Two</li></ul></li><li>Three</li></ul>"),
+                    3 => write!(input, "<table id='id-{id}'><tbody><tr><td><table id='id-0'><tbody><tr><td>Cell</td></tr></tbody></table></td></tr><tr><td>More</td></tr></tbody></table>"),
+                    _ => write!(input, "<div id='id-{id}'><p id='id-1'>One</p><p id='id-0'>Two</p></div>"),
+                }.unwrap();
+            }
+            let input = format!("<div id='id-0'>{input}</div>");
+            let split = purify_wiki_with_test_limit(&input, 18)?;
+            assert_eq!(split, single_wiki_pass(&input)?, "case {case}: {input}");
+            assert_eq!(purify_wiki_with_test_limit(&split, 18)?, split, "case {case}");
+
+            let malformed = match rng.random_range(0..5) {
+                0 => "<table>caption<tr><td>cell</table>",
+                1 => "<p><b>first<i>next</b> last</i>",
+                2 => "<ul><li>first<li>second</ul>",
+                3 => "</aside>",
+                _ => "<p>unclosed",
+            };
+            let broken = format!("{input}{malformed}<p>marker</p>");
+            assert!(
+                matches!(
+                    purify_wiki_with_test_limit(&broken, 4),
+                    Err(DomainError::Html(
+                        laravel_rust_purifier::PurifierError::ResourceLimit
+                    ))
+                ),
+                "{broken}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_refuses_parser_repairs_only_when_batching() -> DomainResult<()> {
+        for input in [
+            "<div><table>caption<tr><td>cell</table><p>marker</p></div>",
+            "<div><p><b>first<i>next</b> last</i><p>marker</p></div>",
+            "<div><p>unclosed",
+            "<div><p>one</p></aside><p>two</p></div>",
+            "<table><tr><td>implied table group</td></tr></table><p>marker</p>",
+        ] {
+            assert_eq!(purify_wiki(input)?, single_wiki_pass(input)?);
+            assert!(
+                matches!(
+                    purify_wiki_with_test_limit(input, 2),
+                    Err(DomainError::Html(
+                        laravel_rust_purifier::PurifierError::ResourceLimit
+                    ))
+                ),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_batches_markdown_tables_lists_and_literal_code() -> DomainResult<()> {
+        let markdown = format!(
+            "| Label | Count |\n| --- | --- |\n{}\n{}\n```html\n<table>caption<tr><td>cell</table>\n```",
+            "| Stock | 3 |\n".repeat(1_500),
+            "- [x] Done\n".repeat(1_500)
+        );
+        let html = crate::markdown::render_markdown(&markdown)?;
+        assert!(matches!(
+            single_wiki_pass(&html),
+            Err(DomainError::Html(
+                laravel_rust_purifier::PurifierError::ResourceLimit
+            ))
+        ));
+        let clean = purify_wiki(&html)?;
+        assert_eq!(clean.matches("<td>Stock</td>").count(), 1_500);
+        assert_eq!(
+            clean.matches(r#"checked="checked" disabled="disabled""#).count(),
+            1_500
+        );
+        assert!(clean.contains("&lt;table&gt;caption&lt;tr&gt;&lt;td&gt;cell&lt;/table&gt;"));
         Ok(())
     }
 
@@ -3303,8 +3509,8 @@ mod tests {
                 concat!(
                     "<table class='outer'><tbody>",
                     "<tr><td rowspan='2'><table><tbody><tr><td>Nested</td></tr></tbody></table></td>",
-                    "<td title='</tr><script>discard()</script>' onclick='discard()'><b>Left</tr>",
-                    "<tr><td><script>discard()</script><a href='javascript:discard()'>Right</tr>",
+                    "<td title='</tr><script>discard()</script>' onclick='discard()'><b>Left</b></td></tr>",
+                    "<tr><td><script>discard()</script><a href='javascript:discard()'>Right</a></td></tr>",
                     "</tbody></table>"
                 ),
                 "table.outer > tbody > tr",
@@ -3313,15 +3519,15 @@ mod tests {
             (
                 concat!(
                     "<ul>",
-                    "<li title='</li><img onerror=discard()>' onclick='discard()'><b>Left</b>",
-                    "<li><script>discard()</script><a href='javascript:discard()'>Right</li>",
+                    "<li title='</li><img onerror=discard()>' onclick='discard()'><b>Left</b></li>",
+                    "<li><script>discard()</script><a href='javascript:discard()'>Right</a></li>",
                     "</ul>"
                 ),
                 "ul > li",
                 "<ul>",
             ),
         ] {
-            let single = purify_wiki_batch(input)?;
+            let single = single_wiki_pass(input)?;
             let mut batches = 0;
             let split = purify_wiki_with(input, false, &mut |html| {
                 let doc = dom_query::Document::fragment(html);
@@ -3332,7 +3538,7 @@ mod tests {
                 assert_eq!(count, 1);
                 assert!(html.starts_with(wrapper), "{html}");
                 batches += 1;
-                purify_wiki_batch(html)
+                single_wiki_pass(html)
             })?;
             assert_eq!(batches, 2);
             assert_eq!(split, single);
@@ -3384,7 +3590,7 @@ mod tests {
             "<img src=x onerror='discard()'><iframe>frame</iframe><style>body{color:red}</style>"
         );
         let row = format!("<tr><td>{hostile}</td></tr>");
-        let small = purify_wiki_batch(&format!("<table><tbody>{row}</tbody></table>"))?;
+        let small = single_wiki_pass(&format!("<table><tbody>{row}</tbody></table>"))?;
         let expected = dom_query::Document::fragment(small.as_str())
             .select("td")
             .inner_html();

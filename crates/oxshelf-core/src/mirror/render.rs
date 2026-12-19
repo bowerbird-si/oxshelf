@@ -50,6 +50,7 @@ pub struct Prepared {
     /// ~~~
     pub anchors: Anchors,
     html: String,
+    allow_batching: bool,
 }
 
 /// Rendering and link configuration errors.
@@ -99,7 +100,7 @@ fn root(doc: &Document) -> NodeRef<'_> {
 pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, RenderError> {
     let error = |error| RenderError::Content(path.into(), error);
     let html = crate::markdown::render_markdown(body).map_err(error)?;
-    let doc = Document::fragment(html.as_str());
+    let (doc, allow_batching) = crate::entities::parse_wiki_source(&html);
     let root = root(&doc);
     let leading = root
         .children()
@@ -145,6 +146,7 @@ pub fn prepare(path: &str, body: &str, title: Option<&str>) -> Result<Prepared, 
         name: name.into(),
         anchors,
         html: root.inner_html().to_string(),
+        allow_batching,
     })
 }
 
@@ -697,8 +699,8 @@ pub fn rewrite<'target>(
             }
         }
     }
-    let html =
-        super::purify(&root(&doc).inner_html()).map_err(|error| RenderError::Content(file.into(), error))?;
+    let html = super::purify(&root(&doc).inner_html(), page.allow_batching)
+        .map_err(|error| RenderError::Content(file.into(), error))?;
     if html.len() > MAX_HTML_BYTES {
         return Err(RenderError::HtmlLimit(file.into()));
     }
@@ -725,6 +727,30 @@ mod tests {
             page.html
                 .contains("<span id=\"old\"></span><a href=\"#start-1\">other</a>")
         );
+    }
+
+    #[test]
+    fn oversized_markdown_with_repaired_raw_html_names_the_file() {
+        let body = format!(
+            "# Large\n\n<div><table>caption<tr><td>cell</table></div>\n\n{}",
+            "Paragraph.\n\n".repeat(4_300)
+        );
+        let html = prepare("large.md", &body, None).and_then(|page| {
+            rewrite(
+                "large.md",
+                "",
+                &page,
+                &FolderIndex::default(),
+                &BaseUrls::default(),
+                |_| None,
+                &mut LinkReport::default(),
+            )
+        });
+        assert!(matches!(
+            html,
+            Err(RenderError::Content(path, crate::DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)))
+                if path == "large.md"
+        ));
     }
 
     #[test]

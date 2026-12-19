@@ -920,3 +920,29 @@ pub fn mirror_document(data: &[u8]) {
         assert!(html.len() <= MAX_HTML_BYTES);
     }
 }
+
+/// Compares an accepted batched wiki fragment with the same fragment in one call.
+///
+/// ~~~
+/// oxshelf_core::fuzzing::wiki_purifier_batches(b"<p id='section'>One</p><p id='section'>Two</p>");
+/// ~~~
+pub fn wiki_purifier_batches(data: &[u8]) {
+    use crate::entities::{purify_wiki_with_test_limit, wiki_batch_cleaner};
+
+    if data.len() > 16 * 1024 {
+        return;
+    }
+    let Ok(input) = std::str::from_utf8(data) else {
+        return;
+    };
+    let Ok(single) = wiki_batch_cleaner(input)(input) else {
+        return;
+    };
+    // Small seeds can still force a boundary without making every call fail.
+    for nodes in [3, 18] {
+        if let Ok(split) = purify_wiki_with_test_limit(input, nodes) {
+            assert_eq!(split, single);
+            assert!(matches!(purify_wiki_with_test_limit(&split, nodes), Ok(repeated) if repeated == split));
+        }
+    }
+}
