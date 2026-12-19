@@ -1,4 +1,4 @@
-//! Plans and applies a folder mirror under the shared domain lock.
+//! Plans a folder mirror and applies it under the shared domain lock.
 
 use std::{collections::HashMap, path::Path};
 
@@ -11,7 +11,7 @@ use super::{
     plan::{self, Action, Desired, EntityId, Entry, Field, Fields, Live, LiveEntity, Placement, Report},
     render::{self, BaseUrls},
     scan,
-    store::{self, MirrorEntry},
+    store::{self, MirrorEntry, MirrorRow},
 };
 use crate::{
     DomainError, DomainResult,
@@ -123,6 +123,17 @@ pub async fn run(
     folder: &Path,
     options: &Options<'_>,
 ) -> Result<Report, Error> {
+    run_before_apply(repo, actor, book_slug, folder, options, async { Ok(()) }).await
+}
+
+async fn run_before_apply(
+    repo: &Repository,
+    actor: &UserContext,
+    book_slug: &str,
+    folder: &Path,
+    options: &Options<'_>,
+    before_apply: impl Future<Output = Result<(), Error>>,
+) -> Result<Report, Error> {
     if options.id_key.is_empty()
         || options.id_key.chars().count() > 191
         || options.id_key.chars().any(char::is_control)
@@ -130,55 +141,64 @@ pub async fn run(
         return Err(Error::Usage("invalid --id-key"));
     }
     let bases = BaseUrls::new(options.files_url, options.images_url).map_err(Error::LinkBase)?;
-    let mut repo = repo.clone();
-    repo.mirror_write = true;
-    let mut tx = repo.begin_domain().await?;
-    let actor = repo.user_context_on(&mut tx, actor.id()).await?;
-    let book = target_book(&repo, &mut tx, &actor, book_slug).await?;
-    let book_id = book.key.id;
-    let mirror = store::load_mirror(&mut tx, &repo.prefix, book_id).await?;
-    if let Some(claim) = &mirror {
-        if claim.id_key != options.id_key {
-            return Err(Error::Usage("--id-key does not match the book's mirror"));
-        }
-    } else {
-        PermissionApplicator::new(&repo, &actor)
-            .require(&mut tx, &book, Permission::Update)
-            .await?;
-        check_empty(&repo, &mut tx, book_id).await?;
-    }
+    let observed = {
+        let mut db = repo.pool.acquire().await?;
+        let actor = repo.user_context_on(&mut db, actor.id()).await?;
+        load_state(repo, &mut db, &actor, book_slug, options.id_key).await?
+    };
     let index = scan::scan(folder)?;
     let tree = hierarchy::build(&index, options.id_key)?;
     let desired = Desired::new(&index, &tree, &bases);
-    let records = match &mirror {
-        Some(claim) => store::load_entries(&mut tx, &repo.prefix, claim.id).await?,
-        None => Vec::new(),
-    };
-    let (live, mut slugs) = snapshot(&repo, &mut tx, book_id, &records).await?;
     let root = repo
         .app_base_url
         .as_ref()
         .map_or("", |url| url.as_str().trim_end_matches('/'));
     let page_url = |id| format!("{root}/link/{id}");
-    let chapter_url = |slug| format!("{root}/books/{}/chapter/{slug}", book.slug);
-    let mut initial = plan::build(
-        desired,
-        &live,
-        options.allow_restricted_removal,
-        |kind, id, _| match kind {
-            Kind::Page => page_url(id),
-            Kind::Chapter => chapter_url(slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone)),
-        },
-    )?;
+    let build_plan = |state: &MirrorState| {
+        plan::build(
+            desired,
+            &state.live,
+            options.allow_restricted_removal,
+            |kind, id, _| match kind {
+                Kind::Page => page_url(id),
+                Kind::Chapter => {
+                    let slug = state.slugs.get(&id).map_or_else(|| id.to_string(), Clone::clone);
+                    format!("{root}/books/{}/chapter/{slug}", state.book_slug)
+                }
+            },
+        )
+    };
+    let mut initial = build_plan(&observed)?;
     if options.dry_run {
         initial.describe_preview();
     }
-    if options.dry_run
-        || (initial.removals.is_empty() && initial.entries.iter().all(|e| e.action == Action::Unchanged))
-    {
-        tx.rollback().await?;
+    if options.dry_run || is_unchanged(&initial) {
         return Ok(initial.report);
     }
+
+    before_apply.await?;
+    let mut repo = repo.clone();
+    repo.mirror_write = true;
+    let mut tx = repo.begin_domain().await?;
+    let actor = repo.user_context_on(&mut tx, actor.id()).await?;
+    let current = load_state(&repo, &mut tx, &actor, book_slug, options.id_key).await?;
+    if current != observed {
+        initial = build_plan(&current)?;
+        if is_unchanged(&initial) {
+            tx.rollback().await?;
+            return Ok(initial.report);
+        }
+    }
+    drop(observed);
+    let MirrorState {
+        book_slug,
+        mirror,
+        records,
+        live,
+        mut slugs,
+    } = current;
+    let book_id = live.book;
+    let chapter_url = |slug| format!("{root}/books/{book_slug}/chapter/{slug}");
     let mirror_id = match mirror {
         Some(claim) => claim.id,
         None => store::insert_mirror(&mut tx, &repo.prefix, book_id, options.id_key).await?,
@@ -443,6 +463,51 @@ async fn check_empty(repo: &Repository, db: &mut DbConn, book: u64) -> Result<()
     Ok(())
 }
 
+#[derive(PartialEq)]
+struct MirrorState {
+    book_slug: String,
+    mirror: Option<MirrorRow>,
+    records: Vec<MirrorEntry>,
+    live: Live,
+    slugs: HashMap<EntityId, String>,
+}
+
+async fn load_state(
+    repo: &Repository,
+    db: &mut DbConn,
+    actor: &UserContext,
+    book_slug: &str,
+    id_key: &str,
+) -> Result<MirrorState, Error> {
+    let book = target_book(repo, db, actor, book_slug).await?;
+    let book_id = book.key.id;
+    let mirror = store::load_mirror(db, &repo.prefix, book_id).await?;
+    let records = if let Some(claim) = &mirror {
+        if claim.id_key != id_key {
+            return Err(Error::Usage("--id-key does not match the book's mirror"));
+        }
+        store::load_entries(db, &repo.prefix, claim.id).await?
+    } else {
+        PermissionApplicator::new(repo, actor)
+            .require(db, &book, Permission::Update)
+            .await?;
+        check_empty(repo, db, book_id).await?;
+        Vec::new()
+    };
+    let (live, slugs) = snapshot(repo, db, book_id, &records).await?;
+    Ok(MirrorState {
+        book_slug: book.slug,
+        mirror,
+        records,
+        live,
+        slugs,
+    })
+}
+
+fn is_unchanged(plan: &plan::Plan) -> bool {
+    plan.removals.is_empty() && plan.entries.iter().all(|entry| entry.action == Action::Unchanged)
+}
+
 async fn snapshot(
     repo: &Repository,
     db: &mut DbConn,
@@ -454,11 +519,19 @@ async fn snapshot(
         entities: Vec::with_capacity(records.len()),
     };
     let mut slugs = HashMap::new();
+    let entities = repo.table("entities");
     let permissions = repo.table("entity_permissions");
     let tags = repo.table("tags");
     let containers = repo.table("entity_container_data");
     for entry in records {
-        let row = repo.lock_entity(db, entry.entity).await?;
+        let row: Entity = query_as(AssertSqlSafe(format!(
+            "SELECT * FROM {entities} WHERE id=? AND type=? AND deleted_at IS NULL"
+        )))
+        .bind(entry.entity.id)
+        .bind(entry.entity.kind.as_str())
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(DomainError::NotFound)?;
         let restricted = query_scalar(AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM {permissions} WHERE entity_type=? AND entity_id=?)"
         )))
@@ -682,4 +755,53 @@ fn entity_key(kind: Kind, id: u64) -> EntityKey {
             Kind::Chapter => EntityType::Chapter,
         },
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        db::{DbKind, DbPool},
+        entities::ContainerInput,
+        schema,
+    };
+
+    #[tokio::test]
+    async fn replans_when_another_run_claims_the_book() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = DbPool::connect(DbKind::Sqlite, "sqlite::memory:", 1).await?;
+        let prefix = Default::default();
+        schema::migrate_db(&pool, &prefix).await?;
+        let repo = Repository::new(pool, prefix);
+        let actor = repo.user_context(1).await?;
+        let book = repo
+            .create_book(
+                &actor,
+                &ContainerInput {
+                    name: "Guide",
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let folder = tempfile::tempdir()?;
+        let other_folder = tempfile::tempdir()?;
+        for path in [folder.path(), other_folder.path()] {
+            std::fs::write(path.join("first.md"), "# First")?;
+        }
+        std::fs::write(folder.path().join("second.md"), "# Second")?;
+        let options = Options::default();
+        let slug = &book.entity.slug;
+        let report = run_before_apply(&repo, &actor, slug, folder.path(), &options, async {
+            let competing = run(&repo, &actor, slug, other_folder.path(), &options).await?;
+            assert_eq!(competing.pages.created, 1);
+            Ok(())
+        })
+        .await?;
+        assert_eq!(report.pages.created, 1);
+        assert_eq!(report.pages.unchanged, 1);
+        assert_eq!(
+            repo.list_visible_entities(&actor, EntityType::Page).await?.len(),
+            2
+        );
+        Ok(())
+    }
 }

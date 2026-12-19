@@ -15,7 +15,7 @@ use std::{collections::HashMap, hash::Hash};
 /// let _ = value;
 /// # }
 /// ~~~
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     /// Persisted namespaced identity.
     ///

@@ -202,7 +202,7 @@ pub struct Fields {
 /// let _ = value;
 /// # }
 /// ~~~
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiveEntity {
     /// Last successful record.
     ///
@@ -237,7 +237,7 @@ pub struct LiveEntity {
 /// let _ = value;
 /// # }
 /// ~~~
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
     /// ID of the target book.
     ///

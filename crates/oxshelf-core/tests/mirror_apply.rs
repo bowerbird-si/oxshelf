@@ -102,7 +102,18 @@ async fn exercise(kind: DbKind) -> Result {
         let after_rename = repo.page(guide.key.id).await?.ok_or("guide missing")?;
         assert_eq!(after_rename.html, old.html);
         assert_eq!(after_rename.revision_count, old.revision_count);
-        let repeat = run(&repo, &actor, slug, folder.path(), &options).await?;
+        let repeat = if kind == DbKind::Sqlite {
+            let writer = pool.begin_write().await?;
+            let report = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run(&repo, &actor, slug, folder.path(), &options),
+            )
+            .await??;
+            writer.rollback().await?;
+            report
+        } else {
+            run(&repo, &actor, slug, folder.path(), &options).await?
+        };
         assert_eq!(repeat.pages.unchanged, 2);
         let same = repo.page(guide.key.id).await?.ok_or("guide missing")?;
         assert_eq!(same.entity.updated_at, old.entity.updated_at);
