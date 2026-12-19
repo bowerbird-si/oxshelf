@@ -64,6 +64,8 @@ enum PreparedHtml {
 type AnchorCandidates = BTreeMap<String, Vec<String>>;
 
 const LINK_ATTRIBUTES: &str = "a[href], img[src]";
+const SANITIZER_MAX_BYTES: usize = 1_048_576;
+const SANITIZER_MAX_NODES: usize = 8_192;
 
 /// Rendering and link configuration errors.
 ///
@@ -81,15 +83,25 @@ pub enum RenderError {
     /// ~~~
     #[error("{0}: {1}")]
     Content(String, #[source] crate::DomainError),
-    /// One part of the page exceeded the sanitizer's resource limits.
+    /// The page exceeded a sanitizer resource limit.
     ///
     /// ~~~
-    /// let _ = oxshelf_core::mirror::render::RenderError::TooLarge("guide.md".into());
+    /// let _ = oxshelf_core::mirror::render::RenderError::TooLarge {
+    ///     path: "guide.md".into(), bytes: 1_048_577, nodes: 5,
+    /// };
     /// ~~~
     #[error(
-        "{0}: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"
+        "{path}: too large for the HTML sanitizer: {} bytes (limit 1,048,576) and about {} HTML nodes (limit 8,192){}",
+        grouped(*.bytes), grouped(*.nodes), other_limit(*.bytes, *.nodes)
     )]
-    TooLarge(String),
+    TooLarge {
+        /// Source path relative to the mirror root.
+        path: String,
+        /// Byte length of the HTML passed to the sanitizer.
+        bytes: usize,
+        /// Approximate number of nodes in the sanitizer input.
+        nodes: usize,
+    },
     /// The page's HTML could not be sanitized to stable output.
     ///
     /// ~~~
@@ -275,19 +287,43 @@ fn surviving_anchors(html: &str, candidates: AnchorCandidates) -> Anchors {
         .collect()
 }
 
-fn purification_error(file: &str, error: crate::DomainError) -> RenderError {
+fn grouped(value: usize) -> String {
+    let digits = value.to_string();
+    let mut formatted = String::new();
+    for (index, digit) in digits.bytes().enumerate() {
+        if index != 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(char::from(digit));
+    }
+    formatted
+}
+
+fn other_limit(bytes: usize, nodes: usize) -> &'static str {
+    if bytes <= SANITIZER_MAX_BYTES && nodes <= SANITIZER_MAX_NODES {
+        "; another sanitizer limit, such as nesting depth, was reached"
+    } else {
+        ""
+    }
+}
+
+fn purification_error(file: &str, html: &str, error: crate::DomainError) -> RenderError {
     use crate::DomainError::Html;
     use laravel_rust_purifier::PurifierError;
 
     match error {
-        Html(PurifierError::ResourceLimit) => RenderError::TooLarge(file.into()),
+        Html(PurifierError::ResourceLimit) => RenderError::TooLarge {
+            path: file.into(),
+            bytes: html.len(),
+            nodes: crate::entities::approximate_wiki_nodes(html),
+        },
         Html(PurifierError::UnstableFragment) => RenderError::Unsettled(file.into()),
         error => RenderError::Content(file.into(), error),
     }
 }
 
 fn clean_html(file: &str, html: &str) -> Result<String, RenderError> {
-    let html = crate::entities::purify_wiki(html).map_err(|error| purification_error(file, error))?;
+    let html = crate::entities::purify_wiki(html).map_err(|error| purification_error(file, html, error))?;
     if html.len() > MAX_HTML_BYTES {
         return Err(RenderError::HtmlLimit(file.into()));
     }
@@ -836,51 +872,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn purification_resource_limit_names_the_file() {
-        let error = purification_error(
-            "guide.md",
-            laravel_rust_purifier::PurifierError::ResourceLimit.into(),
+    fn purification_reports_the_byte_limit() {
+        let below_limit = format!("<p>{}</p>", "x".repeat(SANITIZER_MAX_BYTES - 8));
+        assert!(clean_html("guide.md", &below_limit).is_ok());
+
+        let opening = "<p><!-- draft -->";
+        let above_limit = format!(
+            "{opening}{}</p>",
+            "x".repeat(SANITIZER_MAX_BYTES - opening.len() - 3)
         );
-        assert!(matches!(&error, RenderError::TooLarge(file) if file == "guide.md"));
+        let error = clean_html("guide.md", &above_limit).expect_err("page exceeds the byte limit");
+        assert!(matches!(
+            &error,
+            RenderError::TooLarge { path, bytes: 1_048_577, nodes: 6 } if path == "guide.md"
+        ));
         assert_eq!(
             error.to_string(),
-            "guide.md: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"
+            "guide.md: too large for the HTML sanitizer: 1,048,577 bytes (limit 1,048,576) and about 6 HTML nodes (limit 8,192)"
         );
+    }
+
+    #[test]
+    fn purification_reports_the_node_limit() {
+        // The text runs count as nodes, as do the document, context and fragment root.
+        let below_limit = "<p>x</p>".repeat(4_094);
+        assert!(clean_html("inventory.md", &below_limit).is_ok());
+
+        let above_limit = format!("{below_limit}<p>x</p>");
+        let error = clean_html("inventory.md", &above_limit).expect_err("page exceeds the node limit");
+        assert!(matches!(
+            &error,
+            RenderError::TooLarge { path, bytes: 32_760, nodes: 8_193 } if path == "inventory.md"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "inventory.md: too large for the HTML sanitizer: 32,760 bytes (limit 1,048,576) and about 8,193 HTML nodes (limit 8,192)"
+        );
+    }
+
+    #[test]
+    fn purification_reports_other_limits() {
+        let html = format!("{}x{}", "<div>".repeat(256), "</div>".repeat(256));
+        let error = clean_html("guide.md", &html).expect_err("page exceeds the nesting limit");
+        assert!(matches!(
+            &error,
+            RenderError::TooLarge {
+                bytes: 2_817,
+                nodes: 260,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "guide.md: too large for the HTML sanitizer: 2,817 bytes (limit 1,048,576) and about 260 HTML nodes (limit 8,192); another sanitizer limit, such as nesting depth, was reached"
+        );
+    }
+
+    #[test]
+    fn purification_reports_markup_and_attribute_limits() {
+        for html in [
+            "<b></b>".repeat(4_097),
+            format!("<p{}>Note</p>", " title='a'".repeat(129)),
+        ] {
+            let error = clean_html("guide.md", &html).expect_err("page exceeds another sanitizer limit");
+            assert!(matches!(
+                &error,
+                RenderError::TooLarge { bytes, nodes, .. }
+                    if *bytes < SANITIZER_MAX_BYTES && *nodes < SANITIZER_MAX_NODES
+            ));
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("; another sanitizer limit, such as nesting depth, was reached")
+            );
+        }
     }
 
     #[test]
     fn unstable_fragment_names_the_file() {
         let error = purification_error(
             "guide.md",
+            "",
             laravel_rust_purifier::PurifierError::UnstableFragment.into(),
         );
         assert!(matches!(&error, RenderError::Unsettled(file) if file == "guide.md"));
         assert_eq!(
             error.to_string(),
             "guide.md: the HTML sanitizer could not produce a stable version of this page; close any unclosed tags, fix misnested ones, and split very long text, tables or raw HTML blocks"
-        );
-    }
-
-    #[test]
-    fn mirror_refuses_batched_text_that_changes_on_read() {
-        const LIMIT: usize = 1_048_576;
-        // The Markdown renderer terminates the raw HTML block with a newline.
-        let body = format!("<p>Intro</p>x&amp;<!--gap-->\u{feff}{}", "a".repeat(LIMIT - 4));
-        let result = prepare("notes/guide.md", &body, None).and_then(|page| {
-            rewrite(
-                "notes/guide.md",
-                "",
-                &page,
-                &FolderIndex::default(),
-                &BaseUrls::default(),
-                |_| None,
-                &mut LinkReport::default(),
-            )
-        });
-        let error = result.expect_err("the sanitized fragment must change on read");
-        assert!(
-            matches!(&error, RenderError::Unsettled(file) if file == "notes/guide.md"),
-            "{error}"
         );
     }
 
@@ -1013,14 +1091,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_markdown_with_repaired_raw_html_is_accepted() -> Result<(), RenderError> {
-        let body = format!(
-            "# Large\n\n<div><table>caption<tr><td>cell</table></div>\n\n{}",
-            "Paragraph.\n\n".repeat(4_300)
-        );
-        let html = prepare("large.md", &body, None).and_then(|page| {
+    fn repaired_raw_html_respects_the_sanitizer_limit() -> Result<(), RenderError> {
+        let render = |paragraphs| {
+            let body = format!(
+                "# Inventory\n\n<div><table>caption<tr><td>cell</table></div>\n\n{}",
+                "Paragraph.\n\n".repeat(paragraphs)
+            );
+            let page = prepare("inventory.md", &body, None)?;
             rewrite(
-                "large.md",
+                "inventory.md",
                 "",
                 &page,
                 &FolderIndex::default(),
@@ -1028,9 +1107,15 @@ mod tests {
                 |_| None,
                 &mut LinkReport::default(),
             )
-        })?;
-        assert_eq!(html.matches("<p>Paragraph.</p>").count(), 4_300);
+        };
+        let html = render(1_000)?;
+        assert_eq!(html.matches("<p>Paragraph.</p>").count(), 1_000);
         assert!(html.contains("<td>cell</td>"));
+        assert!(matches!(
+            render(4_300),
+            Err(RenderError::TooLarge { path, nodes, .. })
+                if path == "inventory.md" && nodes > SANITIZER_MAX_NODES
+        ));
         Ok(())
     }
 

@@ -396,7 +396,7 @@ This document describes the security boundaries, threats, and mitigations for `o
 - **Risk:**
   - Crafted inputs reaching OxShelf's custom parsers (legacy Laravel MFA envelopes, search queries, `{{@id}}` page includes, cross-links, ZIP import archives, HTTP `Range`/MIME headers, REST listing queries, SSR URL allowlist patterns, IdP group-sync strings, and URL/redirect confinement helpers) could trigger panics, quadratic backtracking, or unbounded allocations.
 - **Mitigation:**
-  - All 20 untrusted parser boundaries (including PDF SVG sanitization in `svg_sanitizer`) have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
+  - All 19 untrusted parser boundaries (including PDF SVG sanitization in `svg_sanitizer`) have dedicated `libfuzzer-sys` fuzz targets in `fuzz/fuzz_targets/` with committed valid, boundary, and adversarial seed corpora in `fuzz/corpus/` replayed in CI (`crates/oxshelf-core/tests/fuzz_corpora.rs`), combined with `#![forbid(unsafe_code)]` and `clippy::unwrap_used`/`expect_used = "deny"`.
 
 ### T36. Embedded runtime asset extraction tampering and path escape (M8)
 
@@ -548,8 +548,7 @@ This document describes the security boundaries, threats, and mitigations for `o
     interleave and a failure rolls everything back with a non-zero exit. The first run claims the book even
     for an empty folder.
   - `mirror_document` and `mirror_front_matter` fuzz targets with committed corpora cover the front matter
-    splitter and YAML mapping, heading slugs and ID encoding, anchor rewriting and link resolution;
-    `wiki_purifier_batches` compares batched sanitizing with one purifier pass.
+    splitter and YAML mapping, heading slugs and ID encoding, anchor rewriting and link resolution.
 
 ## 4. Residual risks and non-goals (M8 / v1 release scope)
 

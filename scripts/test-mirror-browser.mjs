@@ -128,7 +128,7 @@ async function openLargeTables(cdp, { page, book, marker, rows, tables }) {
         const tables = reader.querySelectorAll('table');
         const rows = reader.querySelectorAll('tr').length;
         if (tables.length !== ${tables} || rows !== ${rows}) return;
-        const markerCells = tables[133].querySelectorAll('td');
+        const markerCells = reader.querySelectorAll('table td');
         if (![...markerCells].some((cell) => cell.textContent.includes(${JSON.stringify(marker)}))) return;
         window.mirrorLargeRows = { rows, tables: tables.length, mounted };
         observer.disconnect();

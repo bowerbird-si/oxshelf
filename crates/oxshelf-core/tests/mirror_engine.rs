@@ -167,9 +167,9 @@ fn plans_the_fixture_tree_with_symbolic_links() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn renders_a_large_markdown_table() -> Result<(), Box<dyn std::error::Error>> {
+fn renders_a_markdown_table_only_within_the_sanitizer_limit() -> Result<(), Box<dyn std::error::Error>> {
     use oxshelf_core::mirror::{
-        render::{LinkReport, prepare, rewrite},
+        render::{LinkReport, RenderError, prepare, rewrite},
         scan::FolderIndex,
     };
 
@@ -178,20 +178,24 @@ fn renders_a_large_markdown_table() -> Result<(), Box<dyn std::error::Error>> {
         "|{}\n",
         " [Guide](https://example.test/guide) `stock` |".repeat(10)
     );
-    let markdown = format!("{headers}{}", row.repeat(300));
-    let page = prepare("inventory.md", &markdown, None)?;
-    let html = rewrite(
-        "inventory.md",
-        "",
-        &page,
-        &FolderIndex::default(),
-        &BaseUrls::default(),
-        |_| None,
-        &mut LinkReport::default(),
-    )?;
+    let render = |rows| {
+        let markdown = format!("{headers}{}", row.repeat(rows));
+        let page = prepare("inventory.md", &markdown, None)?;
+        rewrite(
+            "inventory.md",
+            "",
+            &page,
+            &FolderIndex::default(),
+            &BaseUrls::default(),
+            |_| None,
+            &mut LinkReport::default(),
+        )
+    };
+    let html = render(100)?;
     let doc = dom_query::Document::fragment(html.as_str());
-    assert_eq!(doc.select("tbody > tr").length(), 300);
-    assert_eq!(doc.select("td > a[href]").length(), 3_000);
-    assert_eq!(doc.select("td > code").length(), 3_000);
+    assert_eq!(doc.select("tbody > tr").length(), 100);
+    assert_eq!(doc.select("td > a[href]").length(), 1_000);
+    assert_eq!(doc.select("td > code").length(), 1_000);
+    assert!(matches!(render(300), Err(RenderError::TooLarge { path, .. }) if path == "inventory.md"));
     Ok(())
 }

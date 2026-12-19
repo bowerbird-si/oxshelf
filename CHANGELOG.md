@@ -28,7 +28,7 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
   [Markdown folder mirror](docs/markdown-mirror.md).
 - Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration
   `2026_12_19_000001_create_markdown_mirror_tables`), copied and verified by `oxshelf migrate-db`.
-- Added the `mirror_front_matter`, `mirror_document` and `wiki_purifier_batches` fuzz targets with committed
+- Added the `mirror_front_matter` and `mirror_document` fuzz targets with committed
   corpora.
 
 ### Fixed

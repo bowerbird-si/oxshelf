@@ -67,13 +67,14 @@ async fn exercise(kind: DbKind) -> Result {
             "# Second\n\n## Details\n\nHello.",
         )?;
         // An unknown tag the author never closes inside a list item.
+        const INVENTORY_ITEMS: usize = 900;
         let inventory = format!(
             concat!(
                 "# Workshop inventory\n\n{}\n",
                 "| Part | Quantity |\n| --- | --- |\n| Spool | 3 |\n\n",
                 "| Tray | Label |\n| --- | --- |\n| 1 | Thread |\n"
             ),
-            "- Compare sample <job> with tray <n> and record <id>\n".repeat(4_300)
+            "- Compare sample <job> with tray <n> and record <id>\n".repeat(INVENTORY_ITEMS)
         );
         fs::write(folder.path().join("inventory.md"), inventory)?;
         let options = Options::default();
@@ -107,7 +108,7 @@ async fn exercise(kind: DbKind) -> Result {
             .find(|row| row.name == "Workshop inventory")
             .ok_or("inventory missing")?;
         let inventory = repo.page(inventory.key.id).await?.ok_or("inventory missing")?;
-        assert_eq!(inventory.html.matches("<li>").count(), 4_300);
+        assert_eq!(inventory.html.matches("<li>").count(), INVENTORY_ITEMS);
         assert_eq!(inventory.html.matches("<table>").count(), 2);
         assert!(inventory.html.contains("<td>Spool</td>"));
 

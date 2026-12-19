@@ -22,7 +22,7 @@ use oxshelf_core::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const EXPECTED_TARGETS: [&str; 20] = [
+const EXPECTED_TARGETS: [&str; 19] = [
     "mfa_legacy_envelope",
     "search_options",
     "page_includes",
@@ -42,7 +42,6 @@ const EXPECTED_TARGETS: [&str; 20] = [
     "sign_in_code",
     "mirror_front_matter",
     "mirror_document",
-    "wiki_purifier_batches",
 ];
 
 fn fuzz_root() -> PathBuf {
@@ -457,14 +456,6 @@ fn replay_mirror_front_matter_corpus() -> TestResult {
 fn replay_mirror_document_corpus() -> TestResult {
     for (_name, data) in load_corpus("mirror_document")? {
         fuzzing::mirror_document(&data);
-    }
-    Ok(())
-}
-
-#[test]
-fn replay_wiki_purifier_batches_corpus() -> TestResult {
-    for (_name, data) in load_corpus("wiki_purifier_batches")? {
-        fuzzing::wiki_purifier_batches(&data);
     }
     Ok(())
 }

@@ -174,7 +174,8 @@ async fn mirror_reports_the_file_with_unstable_html() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
-async fn mirror_rejects_a_large_block_whose_wrapper_is_removed() -> Result<(), Box<dyn std::error::Error>> {
+async fn mirror_dry_run_reports_every_page_over_the_sanitizer_limits()
+-> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("wiki.sqlite");
     let pool = DbPool::connect(DbKind::Sqlite, &format!("sqlite://{}?mode=rwc", db.display()), 2).await?;
@@ -197,17 +198,26 @@ async fn mirror_rejects_a_large_block_whose_wrapper_is_removed() -> Result<(), B
         "# Guide\n\nRead the instructions.",
     )?;
     std::fs::write(
-        folder.path().join("invalid.md"),
-        format!("<form>{}</form>", "<p>Cell</p>".repeat(4_200)),
+        folder.path().join("bytes.md"),
+        format!("<p>{}</p>\n", "x".repeat(1_048_576)),
+    )?;
+    std::fs::write(
+        folder.path().join("nodes.md"),
+        format!("{}\n", "<p>x</p>".repeat(4_095)),
     )?;
     let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
-    let failure = invoke(root.path(), &["mirror:markdown", path, "--book=manual"])?;
+    let failure = invoke(
+        root.path(),
+        &["mirror:markdown", path, "--book=manual", "--dry-run"],
+    )?;
     let stderr = String::from_utf8_lossy(&failure.stderr);
     assert_eq!(failure.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains("invalid.md: part of this page is too large or too deeply nested for the HTML sanitizer, even after splitting; split long tables, lists or raw HTML blocks into smaller ones"),
-        "{stderr}"
-    );
+    for message in [
+        "bytes.md: too large for the HTML sanitizer: 1,048,584 bytes (limit 1,048,576) and about 6 HTML nodes (limit 8,192)",
+        "nodes.md: too large for the HTML sanitizer: 32,761 bytes (limit 1,048,576) and about 8,194 HTML nodes (limit 8,192)",
+    ] {
+        assert!(stderr.contains(message), "{stderr}");
+    }
     assert!(
         repo.list_visible_entities(&actor, oxshelf_core::models::EntityType::Page)
             .await?

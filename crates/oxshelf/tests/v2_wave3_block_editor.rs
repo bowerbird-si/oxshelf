@@ -4415,51 +4415,55 @@ async fn template_search_and_conversion_keep_visibility_native_source_and_diagno
 }
 
 #[tokio::test]
-async fn large_pages_publish_read_and_export() -> Result {
+async fn large_pages_respect_write_limits_and_legacy_pages_remain_readable() -> Result {
     let wiki = Wiki::new(true).await?;
     let token = wiki.token().await?;
-    wiki.page("Link target", "wysiwyg", "<h2>Destination</h2>", None)
-        .await?;
-    let table = format!(
-        "<table><tbody>{}</tbody></table>",
-        "<tr><td>Row marker</td></tr>".repeat(1_500)
-    );
-    let markdown = format!(
-        "<h2 id=\"outline\">Outline</h2>\n\n[[Link target]]\n\n{}\n```mermaid\nflowchart LR\n  A --> B\n```\n\n## Last section\n\nEnd marker",
-        format!("{}\n\n", "Body text. ".repeat(1_000)).repeat(180),
-    );
-    let markdown_html = oxshelf_core::markdown::markdown_to_html(&markdown)?;
-    assert!((1_048_577..2_097_152).contains(&markdown_html.len()));
-    let tables_html = format!(
-        "<h2 id='outline'>Outline</h2><p>[[Link target]]</p>{table}{table}<pre><code class='language-mermaid'>flowchart LR</code></pre><h2>Last section</h2><p>End marker</p>"
-    );
-    assert!(tables_html.len() < 1_048_576);
+    let paragraph = format!("<p>{}</p>", "x".repeat(1_048_576 / 2 - 7));
+    let bytes = paragraph.repeat(2);
+    let nodes = format!("{}<hr />", "<p>Node marker</p>".repeat(4_094));
 
-    // Publish the rendered Markdown as HTML, matching the storage format of imported pages.
-    for (name, html, tables) in [
-        ("Many nodes", tables_html, true),
-        ("Many bytes", markdown_html, false),
-    ] {
-        let page = wiki.page(name, "wysiwyg", &html, None).await?;
+    for (name, at_limit) in [("Byte limit", bytes), ("Node limit", nodes)] {
+        let page = wiki.page(name, "wysiwyg", &at_limit, None).await?;
+        assert!(page.html == at_limit, "{name} write changed the HTML");
+        let over_limit = format!("{at_limit}<hr />");
+        let failure = wiki
+            .repo
+            .create_page(
+                &wiki.admin,
+                wiki.book.key.id,
+                None,
+                &PageInput {
+                    name: Some("Too large"),
+                    editor: Some("wysiwyg"),
+                    html: Some(&over_limit),
+                    ..Default::default()
+                },
+            )
+            .await;
         assert!(
-            oxshelf_core::entities::ContentOptions::prepare_for_read(&page.html)? == page.html,
-            "{name} stored HTML changed on read"
+            matches!(
+                failure,
+                Err(oxshelf_core::DomainError::Html(error))
+                    if error.to_string() == "purifier resource limit exceeded"
+            ),
+            "{name} write must hit the sanitizer limit"
         );
+
+        // Older imports may have written directly to storage.
+        oxshelf_core::db::query("UPDATE wave3_entity_page_data SET html=? WHERE page_id=?")
+            .bind(&over_limit)
+            .bind(page.entity.key.id)
+            .execute(&wiki.pool)
+            .await?;
         let path = wiki.path(&page);
         let response = wiki
             .request(Method::GET, &path, None, Some(SESSION), false)
             .await?;
         assert_eq!(response.status(), StatusCode::OK, "{name} reader");
         let body = response.text().await?;
-        let props = crate::inertia_test::parse_props(&body).ok_or("expected Inertia PageShow props")?;
-        let prose = props["screen"]["html"].as_str().ok_or("missing screen.html")?;
-        for marker in [r#"id="outline""#, "ox-wikilink", "language-mermaid", "End marker"] {
-            assert!(prose.contains(marker), "{name} reader missing {marker}");
-        }
-        let headings = props["shell"]["pageHeadings"]
-            .as_array()
-            .ok_or("missing headings")?;
-        assert!(headings.iter().any(|heading| heading["text"] == "Last section"));
+        let props = crate::inertia_test::parse_props(&body).ok_or("missing reader props")?;
+        let prose = props["screen"]["html"].as_str().ok_or("missing reader HTML")?;
+        assert!(prose == over_limit.replace("<hr />", "<hr>"), "{name} reader");
 
         let response = wiki
             .client
@@ -4469,43 +4473,35 @@ async fn large_pages_publish_read_and_export() -> Result {
             .await?;
         assert_eq!(response.status(), StatusCode::OK, "{name} REST");
         let payload: Value = response.json().await?;
-        let rest = payload["html"].as_str().ok_or("missing REST HTML")?;
-        for marker in [r#"id="outline""#, "language-mermaid", "End marker"] {
-            assert!(rest.contains(marker), "{name} REST missing {marker}");
-        }
-        assert_eq!(payload["markdown"], "");
-        if tables {
-            assert_eq!(rest.matches("<td>Row marker</td>").count(), 3_000);
-        }
+        assert!(
+            payload["html"].as_str() == Some(over_limit.as_str()),
+            "{name} REST"
+        );
+        assert_eq!(payload["raw_html"], over_limit);
 
-        for format in ["html", "plaintext", "markdown"] {
-            let response = wiki
-                .request(
-                    Method::GET,
-                    &format!("{path}/export/{format}"),
-                    None,
-                    Some(SESSION),
-                    false,
-                )
-                .await?;
-            assert_eq!(response.status(), StatusCode::OK, "{name} {format} export");
-            let body = response.text().await?;
-            for marker in ["Outline", "Last section", "End marker"] {
-                assert!(body.contains(marker), "{name} {format} export missing {marker}");
-            }
-            if format == "html" {
-                assert!(body.contains("language-mermaid"));
-            }
-            if tables {
-                assert_eq!(body.matches("Row marker").count(), 3_000, "{format} export");
-            }
-        }
+        let response = wiki
+            .request(
+                Method::GET,
+                &format!("{path}/export/html"),
+                None,
+                Some(SESSION),
+                false,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{name} export");
+        assert!(
+            response
+                .text()
+                .await?
+                .contains(&over_limit.replace("<hr />", "<hr>")),
+            "{name} export"
+        );
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn large_pages_rest_escapes_only_the_oversized_block() -> Result {
+async fn large_pages_rest_uses_legacy_fragment_sanitizing() -> Result {
     let wiki = Wiki::new(true).await?;
     let token = wiki.token().await?;
     let page = wiki
@@ -4516,7 +4512,7 @@ async fn large_pages_rest_escapes_only_the_oversized_block() -> Result {
         "x".repeat(1_048_576),
     );
     oxshelf_core::db::query("UPDATE wave3_entity_page_data SET html=? WHERE page_id=?")
-        .bind(imported)
+        .bind(&imported)
         .bind(page.entity.key.id)
         .execute(&wiki.pool)
         .await?;
@@ -4529,9 +4525,14 @@ async fn large_pages_rest_escapes_only_the_oversized_block() -> Result {
     assert_eq!(response.status(), StatusCode::OK);
     let payload: Value = response.json().await?;
     let html = payload["html"].as_str().ok_or("missing REST HTML")?;
-    assert!(html.starts_with(r#"<h2 id="outline">Outline</h2>&lt;pre&gt;"#));
-    assert!(html.contains("&lt;script&gt;discard()&lt;/script&gt;&lt;/pre&gt;"));
-    assert!(html.ends_with("<p>End marker</p>"));
+    let split = imported.len() / 2;
+    let first_len = split - "<h2 id='outline'>Outline</h2><pre>".len();
+    let expected = format!(
+        "<h2 id=\"outline\">Outline</h2><pre>{}</pre>{}<p>End marker</p>",
+        "x".repeat(first_len),
+        "x".repeat(1_048_576 - first_len),
+    );
+    assert!(html == expected);
     Ok(())
 }
 
@@ -6070,17 +6071,17 @@ timeline
 }
 
 #[tokio::test]
-async fn chromium_markdown_mirror_large_tables() -> Result {
+async fn chromium_markdown_mirror_multiple_tables() -> Result {
     if std::env::var("OXSHELF_RUN_BROWSER_TESTS").as_deref() != Ok("1") {
         return Ok(());
     }
     let browser = std::env::var_os("CHROMIUM").ok_or("CHROMIUM is required for the mirror browser test")?;
 
     use std::fmt::Write as _;
-    const TABLES: usize = 267;
-    const ROWS: usize = 5_733;
+    const TABLES: usize = 16;
+    const BODY_ROWS: usize = 20;
+    const ROWS: usize = TABLES * (BODY_ROWS + 1);
     const MARKER: &str = "zebracorn";
-    const MIB: usize = 1024 * 1024;
     let marker_label = format!("Tray label: {MARKER}.");
     let mut markdown = String::from("# Large tables\n\n");
     let mut item = 0;
@@ -6093,10 +6094,9 @@ async fn chromium_markdown_mirror_large_tables() -> Result {
             "| Item | Type | Label | Quantity | Date | Packing notes |\n\
              | --- | --- | --- | --- | --- | --- |\n",
         );
-        let body_rows = if table <= 141 { 20 } else { 21 };
-        for quantity in 1..=body_rows {
+        for quantity in 1..=BODY_ROWS {
             item += 1;
-            let label = if table == 134 && quantity == 1 {
+            let label = if table == TABLES / 2 && quantity == 1 {
                 marker_label.as_str()
             } else {
                 "Tray label: standard."
@@ -6109,7 +6109,6 @@ async fn chromium_markdown_mirror_large_tables() -> Result {
         }
         markdown.push('\n');
     }
-    assert!(((95 * MIB).div_ceil(100)..=105 * MIB / 100).contains(&markdown.len()));
     assert_eq!(markdown.matches(MARKER).count(), 1);
     let wiki = Wiki::new(false).await?;
     let folder = tempfile::tempdir()?;
@@ -6203,19 +6202,19 @@ async fn run_mirror_browser(browser: &std::ffi::OsStr, fixtures: &Value) -> Resu
 }
 
 #[tokio::test]
-async fn markdown_mirror_rest_reads_large_pages_and_rejects_writes() -> Result {
+async fn markdown_mirror_rest_reads_pages_and_rejects_writes() -> Result {
     let wiki = Wiki::new(false).await?;
     let folder = tempfile::tempdir()?;
     std::fs::write(
         folder.path().join("bytes.md"),
         format!(
-            "# Large bytes\n\n{}",
-            format!("{}\n\n", "a".repeat(1024)).repeat(1050)
+            "# Many bytes\n\n{}",
+            format!("{}\n\n", "a".repeat(1024)).repeat(500)
         ),
     )?;
     std::fs::write(
         folder.path().join("nodes.md"),
-        format!("# Many nodes\n\n{}", "A **bold** word.\n\n".repeat(3000)),
+        format!("# Many nodes\n\n{}", "A **bold** word.\n\n".repeat(1000)),
     )?;
     oxshelf_core::mirror::apply::run(
         &wiki.repo,
@@ -6242,10 +6241,10 @@ async fn markdown_mirror_rest_reads_large_pages_and_rejects_writes() -> Result {
         let data: Value = response.json().await?;
         assert_eq!(data["markdown"], "");
         let html = data["html"].as_str().ok_or("missing HTML")?;
-        if page.name == "Large bytes" {
-            assert!(html.len() > 1024 * 1024);
+        if page.name == "Many bytes" {
+            assert_eq!(html.matches(&"a".repeat(1024)).count(), 500);
         } else {
-            assert_eq!(html.matches("<strong>").count(), 3000);
+            assert_eq!(html.matches("<strong>").count(), 1000);
         }
         let response = wiki
             .client
@@ -6265,7 +6264,7 @@ async fn markdown_mirror_rest_reads_large_pages_and_rejects_writes() -> Result {
 }
 
 #[tokio::test]
-async fn markdown_mirror_publishes_and_exports_a_large_table() -> Result {
+async fn markdown_mirror_rejects_an_oversized_table_then_exports_a_smaller_table() -> Result {
     let wiki = Wiki::new(true).await?;
     let folder = tempfile::tempdir()?;
     let headers = format!("|{}\n|{}\n", " Item |".repeat(10), " ---: |".repeat(10));
@@ -6276,6 +6275,35 @@ async fn markdown_mirror_publishes_and_exports_a_large_table() -> Result {
     std::fs::write(
         folder.path().join("inventory.md"),
         format!("{headers}{}", row.repeat(300)),
+    )?;
+    let result = oxshelf_core::mirror::apply::run(
+        &wiki.repo,
+        &wiki.admin,
+        &wiki.book.slug,
+        folder.path(),
+        &Default::default(),
+    )
+    .await;
+    let Err(oxshelf_core::mirror::apply::Error::Plan(oxshelf_core::mirror::plan::PlanError::Render(errors))) =
+        result
+    else {
+        return Err("expected the oversized table to fail mirror rendering".into());
+    };
+    assert!(matches!(
+        errors.as_slice(),
+        [oxshelf_core::mirror::render::RenderError::TooLarge { path, bytes, nodes }]
+            if path == "inventory.md" && *bytes < 1_048_576 && *nodes > 8_192
+    ));
+    assert!(
+        wiki.repo
+            .list_visible_entities(&wiki.admin, oxshelf_core::models::EntityType::Page)
+            .await?
+            .is_empty()
+    );
+
+    std::fs::write(
+        folder.path().join("inventory.md"),
+        format!("{headers}{}", row.repeat(100)),
     )?;
     let report = oxshelf_core::mirror::apply::run(
         &wiki.repo,
@@ -6309,7 +6337,7 @@ async fn markdown_mirror_publishes_and_exports_a_large_table() -> Result {
     let data: Value = response.json().await?;
     assert_eq!(data["markdown"], "");
     let html = data["html"].as_str().ok_or("missing HTML")?;
-    assert_eq!(html.matches("<code>Stock marker</code>").count(), 3_000);
+    assert_eq!(html.matches("<code>Stock marker</code>").count(), 1_000);
     for format in ["html", "markdown"] {
         let response = wiki
             .request(
@@ -6323,7 +6351,7 @@ async fn markdown_mirror_publishes_and_exports_a_large_table() -> Result {
         assert_eq!(response.status(), StatusCode::OK, "{format} export");
         assert_eq!(
             response.text().await?.matches("Stock marker").count(),
-            3_000,
+            1_000,
             "{format} export"
         );
     }

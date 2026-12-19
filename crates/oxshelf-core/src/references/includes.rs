@@ -84,7 +84,7 @@ impl<'a> PageIncludeParser<'a> {
 
     /// Renders a page for the REST API, including oversized imported pages.
     ///
-    /// For example, a legacy block that exceeds the purifier limit renders as escaped text.
+    /// For example, an imported page over the purifier limit renders in purified fragments.
     pub async fn render_api(&self, page: &Page) -> DomainResult<String> {
         self.render(page).await
     }
@@ -150,6 +150,49 @@ impl<'a> PageIncludeParser<'a> {
             Err(error) => Err(error),
         }
     }
+}
+
+// The upstream purifier limits each fragment. Split an oversized imported
+// source at nearby block endings where possible, and only concatenate purified,
+// balanced fragments. A fragment that still cannot be purified is inert text.
+pub(crate) fn purify_large_source(source: &str) -> DomainResult<String> {
+    let source = blank_include_tags(source);
+    let mut pending = vec![source.as_ref()];
+    let mut html = String::new();
+    while let Some(fragment) = pending.pop() {
+        match ContentOptions::sanitize_for_read(fragment) {
+            Ok(clean) => html.push_str(&clean),
+            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit))
+                if fragment.len() > 8192 =>
+            {
+                let mut split = fragment.len() / 2;
+                while !fragment.is_char_boundary(split) {
+                    split -= 1;
+                }
+                if let Some((offset, _)) = fragment[..split].rmatch_indices("</").next()
+                    && split - offset <= 4096
+                    && let Some(end) = fragment[offset..split].find('>')
+                {
+                    split = offset + end + 1;
+                }
+                let (left, right) = fragment.split_at(split);
+                pending.push(right);
+                pending.push(left);
+            }
+            Err(DomainError::Html(laravel_rust_purifier::PurifierError::ResourceLimit)) => {
+                for ch in fragment.chars() {
+                    match ch {
+                        '&' => html.push_str("&amp;"),
+                        '<' => html.push_str("&lt;"),
+                        '>' => html.push_str("&gt;"),
+                        _ => html.push(ch),
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(html)
 }
 
 pub(crate) fn blank_include_tags(text: &str) -> Cow<'_, str> {

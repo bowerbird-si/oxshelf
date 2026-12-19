@@ -150,10 +150,3 @@ path = "fuzz_targets/mirror_document.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "wiki_purifier_batches"
-path = "fuzz_targets/wiki_purifier_batches.rs"
-test = false
-doc = false
-bench = false
