@@ -21,6 +21,7 @@ Short flags shared across maintenance commands: `-a` (`--all`), `-f` (`--force`)
 | `notifications:send-digests` | `oxshelf notifications:send-digests --cadence=<hourly\|daily> [--json]` | Flushes queued watch digest events for `hourly` or `daily` subscribers with send-time permission/watch re-verification, `claim_ts`-fenced crash recovery, and JSON summary output. |
 | `theme-migrate` | `oxshelf theme-migrate --preflight [path] [--json]` | Read-only static compatibility scanner for a BookStack theme directory (`APP_THEME` when `path` is omitted). Exits `0` when zero blockers are found and `1` otherwise. Does not require a database when `path` is supplied. |
 | `oxshelf:migrate-from-bookstack` | `oxshelf oxshelf:migrate-from-bookstack [--dry-run\|--apply] [--json] [--rebuild-indexes] [--theme-path=<path>]` | Defaults to `--dry-run`. Audits database engine/collation, baseline schema/ledger, `mfa_values`, additive migrations, `local_secure_restricted` storage, and theme preflight. `--apply` runs additive OxShelf migrations; `--rebuild-indexes` requires `--apply` and rebuilds permissions, references, and search. |
+| `oxshelf:sign-in-code` | `oxshelf oxshelf:sign-in-code --id=<id>\|--email=<address>` | Only with `GITHUB_LOGIN_ONLY=true`. Prints a one-time sign-in code, valid for 15 minutes, to enter at `<APP_URL>/login/code`. Using it signs that user out everywhere else; MFA still applies. Needs `APP_KEY`. See [The way back in](github-sign-in.md#the-way-back-in-sign-in-codes). |
 
 ## All 16 `bookstack:*` maintenance commands
 

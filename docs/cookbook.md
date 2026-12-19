@@ -292,6 +292,13 @@ oxshelf migrate-db \
 
 Confirm `"matched":true` in the JSON report, update `DB_CONNECTION=pgsql` and target credentials in `.env` (keeping `APP_KEY` and `APP_URL` unchanged), and start `oxshelf serve`. See [Multi-database engines and `migrate-db`](multi-database.md) for SQLite targets, `--verify-only`, and `--abort-cleanup`.
 
+## 10. Limit sign-in to members of a GitHub organization
+
+Let only members of your GitHub organizations sign in, with GitHub as the only way in. Follow the
+[members-only reader recipe](github-sign-in.md#recipe-a-members-only-reader). It lists every setting a
+private wiki needs together: the organization list, GitHub-only mode, public access, image storage, MCP and
+the default role.
+
 ## Next steps
 
 - Look up every environment variable in [Configuration](configuration.md).

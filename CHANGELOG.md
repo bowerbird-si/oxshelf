@@ -6,6 +6,26 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Added
+
+- **GitHub sign-in limited to members of GitHub organizations:**
+  - `GITHUB_ALLOWED_ORGS` takes `<name>:<id>` pairs. GitHub sign-in, linking and registration then need an
+    active membership, as member or owner, in one of the listed organizations. OxShelf checks it with
+    GitHub at every sign-in, refuses anything GitHub doesn't clearly confirm, and records each refusal as an
+    `auth_login_refused` audit entry.
+  - New accounts take GitHub's one primary, verified email address.
+  - Sessions end `GITHUB_ORG_RECHECK_MINUTES` (default 480) after their check.
+  - BookStack has no such feature. See
+    [GitHub sign-in for an organization](docs/github-sign-in.md).
+- **GitHub as the only sign-in:**
+  - `GITHUB_LOGIN_ONLY=true` shows only GitHub on the login page and closes the password form, password
+    reset, registration and invitations with `404`.
+  - `AUTH_AUTO_INITIATE=true` then sends `/login` straight to GitHub.
+  - `oxshelf:sign-in-code` gives an operator a one-time, 15-minute code for `/login/code` when GitHub
+    can't be used.
+  - The mode refuses to start while BookStack's seeded `admin@admin.com` still accepts its default
+    password.
+
 ## [0.3.1] - 2026-12-18
 
 ### Added

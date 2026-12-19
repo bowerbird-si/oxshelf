@@ -19,6 +19,7 @@ OxShelf runs as a single executable with embedded views, icons, 53 locales, and 
 | Enable optional semantic RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) and near-duplicate detection | [Hybrid search and near-duplicates](hybrid-search.md) |
 | Sign and rotate outbound webhooks, inspect delivery retries, or schedule hourly/daily watch digests | [Signed webhooks, delivery logs, and watch digests](webhooks-and-digests.md) |
 | Choose between PostgreSQL, SQLite, MySQL, and MariaDB or cut over engines with `oxshelf migrate-db` | [Multi-database engines and `migrate-db`](multi-database.md) |
+| Let only members of your GitHub organizations sign in, or make GitHub the only way in | [GitHub sign-in for an organization](github-sign-in.md) |
 | Look up BookStack-compatible `.env` keys, defaults, and validation errors | [Configuration](configuration.md) |
 | Run maintenance CLI commands, utility routes, OpenTelemetry, proxies, systemd, or containers | [CLI and operations](cli-and-operations.md) |
 | Integrate with the REST API, OpenAPI 3.1 / Scalar, audit log, or OAuth 2.1 MCP server | [MCP and REST API](mcp-and-api.md) |

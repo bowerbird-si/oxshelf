@@ -40,7 +40,8 @@ CI builds and runs the [example](crates/oxshelf/examples/quickstart.rs).
 From a checkout with PostgreSQL, SQLite, MySQL 8.0+, or MariaDB 10.6+ configured, run `cargo run --locked -p oxshelf -- serve`
 to initialize or recognize the BookStack v26.09.3 baseline and serve the wiki under `APP_URL`. OxShelf
 embeds its templates, icons, 53 locales, and strict-CSP Inertia.js + Vue 3 frontend bundles in a single executable and includes standard
-authentication, TOTP and backup-code MFA, OIDC, all 10 Socialite drivers, encrypted LDAP, SAML 2.0,
+authentication, TOTP and backup-code MFA, OIDC, all 10 Socialite drivers, GitHub sign-in limited to members of
+GitHub organizations (optionally the only sign-in), encrypted LDAP, SAML 2.0,
 a TipTap v3 block editor and CodeMirror 6 Markdown source editor (with legacy Lexical/TinyMCE compatibility, strict-CSP Mermaid, and drawings),
 threaded comments, nested sub-pages, `[[wikilinks]]`, backlinks, hover previews, a local knowledge graph, workflow status,
 full-text and optional zero-delta permission-strict RRF hybrid search (`pgvector` / Ollama / OpenAI-compatible) plus near-duplicate detection,
@@ -59,6 +60,7 @@ See the [documentation](docs/index.md) for [getting started](docs/getting-starte
 [signed webhooks and watch digests](docs/webhooks-and-digests.md),
 [multi-database and `migrate-db`](docs/multi-database.md),
 [configuration](docs/configuration.md), [CLI and operations](docs/cli-and-operations.md),
+[GitHub sign-in for an organization](docs/github-sign-in.md),
 [MCP and REST API](docs/mcp-and-api.md), and [migrating from PHP BookStack](docs/migrating-from-php.md).
 
 ## PHP parity

@@ -169,7 +169,7 @@ OxShelf wires MFA and enterprise SSO through the companion crates [laravel-rust-
 | Key | Default | Notes |
 | --- | --- | --- |
 | `AUTH_METHOD` | `standard` | Primary login guard: `standard`, `ldap`, `saml2`, or `oidc`. Unknown values fail with `ConfigError::Invalid("AUTH_METHOD")`. |
-| `AUTH_AUTO_INITIATE` | `false` | Automatically submits the OIDC or SAML2 login form on `GET /login` when no Socialite driver is active and `?prevent_auto_init=true` is absent. |
+| `AUTH_AUTO_INITIATE` | `false` | Automatically submits the OIDC or SAML2 login form on `GET /login` when no Socialite driver is active and `?prevent_auto_init=true` is absent. With `GITHUB_LOGIN_ONLY=true`, `GET /login` redirects to GitHub instead, unless an error is shown or `?prevent_auto_init=true` is present. |
 
 ### OIDC
 
@@ -206,6 +206,9 @@ Supported driver prefixes `<P>`: `GOOGLE`, `GITHUB`, `FACEBOOK`, `SLACK`, `TWITT
 | `AZURE_TENANT` | unset | Microsoft Entra ID / Azure AD tenant identifier. |
 | `OKTA_BASE_URL` | unset | Organization base URL (`http://` or `https://`). |
 | `GITLAB_BASE_URI` | unset | Self-hosted GitLab base URI (`http://` or `https://`). |
+| `GITHUB_ALLOWED_ORGS` | unset | OxShelf's own setting. Up to 10 comma-separated `<name>:<id>` pairs of GitHub organizations; a GitHub sign-in then needs an active membership in one of them, checked at every sign-in. Adds the `read:org` scope. Set but empty, invalid, or set without GitHub sign-in fails startup. See [GitHub sign-in for an organization](github-sign-in.md). |
+| `GITHUB_LOGIN_ONLY` | `false` | OxShelf's own setting. GitHub is the only sign-in: the password form, password reset, registration and invitations are closed. Needs `AUTH_METHOD=standard`, GitHub sign-in, no other Socialite driver, and `APP_KEY`. |
+| `GITHUB_ORG_RECHECK_MINUTES` | `480` | OxShelf's own setting. With `GITHUB_ALLOWED_ORGS`, a session ends this many minutes after its membership check. Integer from 5 to 10080. |
 
 ### LDAP
 
