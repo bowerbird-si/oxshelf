@@ -8,6 +8,7 @@
 pub mod front_matter;
 pub mod hierarchy;
 pub mod matching;
+pub mod plan;
 pub mod render;
 pub mod scan;
 pub mod slug;
