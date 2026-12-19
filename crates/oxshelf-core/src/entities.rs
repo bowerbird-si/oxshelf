@@ -328,13 +328,17 @@ pub(crate) fn wiki_parses_without_repairs(input: &str) -> bool {
 }
 
 pub(crate) fn purify_wiki_with_test_limit(input: &str, nodes: usize) -> DomainResult<String> {
-    purify_wiki_with(input, false, &mut |html, transport| {
+    purify_wiki_with(input, false, &mut wiki_clean_with_node_limit(nodes))
+}
+
+fn wiki_clean_with_node_limit(nodes: usize) -> impl FnMut(&str, bool) -> DomainResult<String> {
+    move |html, transport| {
         let doc = dom_query::Document::fragment(html);
         if doc.html_root().descendants_it().count() > nodes {
             return Err(laravel_rust_purifier::PurifierError::ResourceLimit.into());
         }
         purify_wiki_batch(html, transport)
-    })
+    }
 }
 
 struct WikiShell {
@@ -3746,6 +3750,86 @@ Notes</listing>",
             };
             let broken = format!("{input}{malformed}{}", "<p>marker</p>".repeat(10));
             assert_repaired_wiki_batches(&broken, 18)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn purifier_preserves_read_bytes_and_join_trees_across_mixed_pages() -> DomainResult<()> {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(0xB0_1F_EE);
+        for case in 0..256 {
+            let boms = [
+                "\u{feff}Notes",
+                "No\u{feff}tes",
+                "Notes\u{feff}",
+                "\u{feff}\u{feff}",
+            ];
+            let marker = [
+                "",
+                "<input type='checkbox' checked>",
+                "<div drawio-diagram='Drawing &amp; label'></div>",
+                "<p data-oxshelf-note='draft'>A<br>B</p><input type='text'>",
+            ][case % 4];
+            let repair = if case & 4 == 0 { "" } else { "</aside>" };
+            let mut blocks = [
+                format!(
+                    "<pre id='shared'>{}Notes</pre>",
+                    "\n".repeat(rng.random_range(0..5))
+                ),
+                format!("<listing>{}Sample</listing>", "\n".repeat(rng.random_range(0..5))),
+                format!(
+                    "<textarea>{}Discard</textarea>",
+                    "\n".repeat(rng.random_range(0..5))
+                ),
+                format!("<!-- note -->{}", boms[rng.random_range(0..boms.len())]),
+                "<p id='shared'>Closing<br>notes</p>".into(),
+            ];
+            use rand::seq::SliceRandom;
+            blocks.shuffle(&mut rng);
+            let input = format!("<p id='shared'>Intro</p>{marker}{}{repair}", blocks.concat());
+            assert_eq!(wiki_uses_transport(&input), !marker.is_empty());
+            assert_eq!(
+                wiki_parses_without_repairs(&input),
+                repair.is_empty(),
+                "{input:?}"
+            );
+
+            let (_, stored) = ContentOptions::default().prepare(&input)?;
+            assert_eq!(ContentOptions::prepare_for_read(&stored)?, stored, "{input:?}");
+            let nodes = 6;
+            let split = purify_wiki_with_test_limit(&input, nodes)?;
+            assert_eq!(ContentOptions::prepare_for_read(&split)?, split, "{input:?}");
+            assert_eq!(purify_wiki_with_test_limit(&split, nodes)?, split, "{input:?}");
+            if repair.is_empty() {
+                assert_eq!(split, stored, "{input:?}");
+            } else {
+                let (_, tree) = purify_wiki_pass(&input, false, &mut wiki_clean_with_node_limit(nodes))?;
+                tree.expect("a verified repaired join").verify(&split)?;
+            }
+
+            // Exercise the real byte limit once for each combination of
+            // transport and repair, with a matching unbatched-sized fixture.
+            if case < 8 {
+                let large = format!(
+                    "{input}<p>{}</p><p>{}</p>",
+                    "a".repeat(600_000),
+                    "b".repeat(600_000)
+                );
+                let (_, stored) = ContentOptions::default().prepare(&large)?;
+                assert!(
+                    ContentOptions::prepare_for_read(&stored)? == stored,
+                    "case {case}"
+                );
+                if repair.is_empty() {
+                    let suffix = format!("<p>{}</p><p>{}</p>", "a".repeat(600_000), "b".repeat(600_000));
+                    assert!(stored == format!("{split}{suffix}"), "case {case}");
+                } else {
+                    let (_, tree) = purify_wiki_pass(&large, false, &mut purify_wiki_batch)?;
+                    tree.expect("a verified repaired join").verify(&stored)?;
+                }
+            }
         }
         Ok(())
     }
