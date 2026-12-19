@@ -22,7 +22,7 @@ cargo install --locked oxshelf@0.3
 Or use one of the prebuilt distribution channels:
 
 - **Prebuilt Linux archives (`x86_64` and `aarch64`):** Download a verified tarball from [GitHub Releases](https://github.com/bowerbird-si/oxshelf/releases) and extract the `oxshelf` binary.
-- **OCI container image:** Pull `ghcr.io/bowerbird-si/oxshelf:0.3.1` (see [Container deployment with `/data` volume](cli-and-operations.md#container-deployment-with-data-volume)).
+- **OCI container image:** Pull `ghcr.io/bowerbird-si/oxshelf:0.3.2` (see [Container deployment with `/data` volume](cli-and-operations.md#container-deployment-with-data-volume)).
 - **From source:**
   ```sh
   git clone https://github.com/bowerbird-si/oxshelf.git

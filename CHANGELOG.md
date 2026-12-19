@@ -6,6 +6,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-19
+
 ### Added
 
 - **GitHub sign-in limited to members of GitHub organizations:**
