@@ -7,3 +7,5 @@
 
 pub mod front_matter;
 pub mod scan;
+pub mod slug;
+mod slug_ranges;
