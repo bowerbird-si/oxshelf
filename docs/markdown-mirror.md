@@ -359,8 +359,14 @@ file with one of two reasons:
 
 - part of the page is too large or too deeply nested to sanitize, even after splitting: split long
   tables, lists or raw HTML blocks into smaller ones;
-- the page's raw HTML is too malformed to sanitize reliably: close any unclosed tags and fix misnested
-  ones.
+- the sanitizer could not produce a stable version of the page: close any unclosed tags, fix misnested
+  ones, and split very long text, tables or raw HTML blocks.
+
+The sanitizer handles at most 1 MiB and 8,192 HTML nodes at a time. A larger page is sanitized in parts:
+whole blocks, and the rows or items of a long table or list. Each part is measured as the sanitizer
+writes it, so a non-breaking space counts six bytes (`&nbsp;`). A single block that is still too large,
+such as one very long paragraph or code block, is refused. A page sanitized in parts is stored only if it
+reads back exactly as it was stored.
 
 Large pages work but open slowly. In the test suite, a 1 MB file with 267 tables and 5,733 table rows
 becomes 1.2 MB of HTML, and Chromium needs about 1.6 seconds after the server's response to lay it out.

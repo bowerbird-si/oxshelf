@@ -188,7 +188,7 @@ The folder becomes one book, so every relative link between its files can resolv
   whole is inside the purifier's policy. That rests on every piece being purifier output; a whole-page check
   needs a validate-only entry point, which `laravel-rust-purifier` 0.3 does not offer (its element,
   attribute and scheme rules are private, and a hand-copied list would drift). It costs one more parse of
-  the page, only for pages that were both repaired and split.
+  the page for pages that were both repaired and split, and another when a recheck changed the bytes.
   Two alternatives were rejected. Refusing all repaired input: ordinary Markdown trips it (a placeholder
   written as `<name>` in a list item). A byte round trip (parse the page whole, serialize it, compare):
   it refuses harmless spelling differences, and a structural version of it accepts a repair the first
@@ -198,21 +198,41 @@ The folder becomes one book, so every relative link between its files can resolv
   final bytes are parsed in the reader's context and compared with the tree verified at the join, and a page
   whose final bytes give another tree is refused. That comparison enforces the rule; it is not assumed from
   the purifier's behaviour.
-- One serialization for writing and reading. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute
-  are sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
-  purifier's own form (`<br />`). When sanitizing removes the last of those markers, the output is
-  sanitized once more in the mode it now calls for, so the stored bytes are the bytes the reader returns.
-  Transport mode also puts back the line feed that every HTML parse drops at the start of `<pre>` and
-  `<listing>`, so blank lines at the start of a code block survive writing and reading.
+- What a page over the limits must pass before it is stored: for input that html5ever repaired, the tree
+  comparison above; for every batched page, the read check: the read preparation, applied to the bytes
+  about to be stored, must return exactly those bytes. A page that fails either check is refused, and the
+  error names the file. The read check makes the batched write path enforce its own property instead of
+  relying on a list of cases: a join that only changes on the next read (two text pieces that merge into
+  one block over the limits once a comment between them is removed, for example) is refused at write.
+  It costs one more batched pass, on batched pages only. Writes and reads enter the sanitizer separately:
+  saving goes through `ContentOptions::prepare`, which applies the read check; displaying, exporting and
+  comparing go through `ContentOptions::sanitize_for_read` and `prepare_for_read`, which never do, so the
+  check cannot recurse and a read never refuses a page because of it.
+- Pages within the limits take the 0.3.1 path: one purifier call, no extra check, the same bytes as 0.3.1.
+  The single difference is the line-feed fix below.
+- Transport and ordinary spelling. Pages with a checkbox, a diagram or a `data-oxshelf-` attribute are
+  sanitized in transport mode, which writes void elements without a slash (`<br>`); other pages get the
+  purifier's own form (`<br />`). The mode is chosen from the HTML before sanitizing, so when sanitizing
+  removes the last marker, or entity decoding creates one, the write and later reads can spell the page
+  differently. The tree is the same. This is 0.3.1 behaviour and stays: sanitizing once more in the new
+  mode was tried and withdrawn, because the extra pass escaped oversized blocks twice on read and refused a
+  page that 0.3.1 accepts. A batched page in that situation fails the read check and is refused. A fix
+  that switches modes in neither direction is tracked as package issue #57.
+- Transport mode puts back the line feed that every HTML parse drops at the start of `<pre>` and
+  `<listing>`, so blank lines at the start of a code block survive writing and reading, on pages of any
+  size.
 - Pages stored by 0.3.1, each case with a test:
-  - line feeds: a stored page with a checkbox, diagram or `data-oxshelf-` attribute reads back byte for
-    byte; blank lines that a 0.3.1 save had already dropped stay lost;
-  - serialization: a page that 0.3.1 stored as `<p>A<br>B</p>` reads as `<p>A<br />B</p>`, as it did in
-    0.3.1 (the same tree), and its next save stores that form.
+  - line feeds: a stored page with a checkbox, diagram or `data-oxshelf-` attribute reads with the same
+    text and tree; blank lines that a 0.3.1 save had already dropped stay lost, and a single line feed
+    that the parser ignores may not be spelled out again;
+  - spelling: as in 0.3.1.
+- The limits apply to each block as serialized for the purifier, not to the author's bytes: `&nbsp;` counts
+  six bytes, and the U+FEFF guard below may add one. A block over them that cannot be split (one
+  paragraph, one code block, one run of text) is refused. These are limits, documented in the guide, with
+  tests on both sides.
 - A U+FEFF that could reach the start of a later batch is protected by a leading space that the purifier
-  keeps and the join removes. The space never pushes a text piece over the 1 MiB limit: a text piece of
-  exactly 1 MiB carries its leading U+FEFF characters outside the purifier call instead. A markup piece
-  that the space pushes over the limit is split one level further, like any other piece over the limits.
+  keeps and the join removes. A text piece of exactly 1 MiB carries its leading U+FEFF characters outside
+  the purifier call instead.
 - Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
   the same rewritten links and heading IDs. Consequences, documented in the guide:
   - REST and MCP page reads return the HTML and an empty `markdown` field;

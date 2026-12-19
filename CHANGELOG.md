@@ -10,11 +10,6 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 - **Breaking:** the database gets two new tables. There is no way back to 0.3.x on an upgraded database:
   OxShelf 0.3.x refuses to start on it. Take a database backup before upgrading.
-- A page whose sanitized HTML has no checkbox, diagram or `data-oxshelf-` attribute left is now stored
-  exactly as it is read. Before, such a page could be stored and read in two spellings of the same HTML:
-  `<p data-oxshelf-note='draft'>A<br>B</p>` was stored as `<p>A<br>B</p>` and read as `<p>A<br />B</p>`.
-  It is now stored as `<p>A<br />B</p>`. Both spellings give the same document. Pages that 0.3.1 stored in
-  the old spelling read exactly as before, and their next save stores the read spelling.
 
 ### Added
 
@@ -38,14 +33,16 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ### Fixed
 
-- Pages over the HTML sanitizer’s per-call limits (1 MiB, 8,192 nodes) now publish, read and export. They
-  are sanitized in batches of whole blocks, and a single table or list over the limits is split into its
-  rows or items. Pages within the limits are sanitized exactly as before. A page whose HTML needed repairs
-  is stored only when the joined batches parse to the same structure as their sanitized parts; otherwise
-  the save is refused.
+- Pages over the HTML sanitizer’s per-call limits (1 MiB, 8,192 nodes) now publish, read and export. They are
+  sanitized in batches of whole blocks, and a single table or list over the limits is split into its rows or
+  items. Pages within the limits are sanitized as before, apart from the blank-line fix below. A page over the
+  limits is stored only when it reads back exactly as stored, and a page whose HTML needed repairs also only
+  when the joined batches parse to the same structure as their sanitized parts; otherwise the save is refused.
+  The limits apply to each block as the sanitizer serializes it (`&nbsp;` counts six bytes), and a block over
+  them that cannot be split, such as one paragraph or code block, is still refused.
 - Pages with checkboxes, diagrams or `data-oxshelf-` attributes no longer lose blank lines at the start of a
-  code block (`<pre>` or `<listing>`) when they are saved or read. Pages that 0.3.1 stored read back
-  exactly as stored; blank lines lost before the upgrade do not come back.
+  code block (`<pre>` or `<listing>`) when they are saved or read. Pages that 0.3.1 stored read back with the
+  same text; blank lines lost before the upgrade do not come back.
 
 ### Migration from 0.3
 

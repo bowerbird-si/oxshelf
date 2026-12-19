@@ -523,6 +523,8 @@ This document describes the security boundaries, threats, and mitigations for `o
     purifier-produced start tags, with IDs unique across the page, and is sanitized again in batches until
     the bytes stop changing (at most three more passes); it is then accepted only when the joined bytes,
     parsed once in the reader's context, give the same tree as the accepted pieces, and refused otherwise.
+    Every batched page is also stored only when the read preparation returns exactly the bytes about to be
+    stored, so a join cannot change between write and read.
     Whether the whole page is inside the purifier's policy is not checked separately: the purifier has no
     validate-only entry point yet, and copying its private policy would drift (ADR 0017, section 6).
   - Fragments resolve only against IDs that survive purification, so no link points at an anchor the
