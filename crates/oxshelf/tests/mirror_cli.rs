@@ -242,6 +242,16 @@ async fn mirror_exit_codes_distinguish_saved_changes_from_failed_runs()
         },
     )
     .await?;
+    repo.create_book(
+        &actor,
+        &ContainerInput {
+            name: "Empty",
+            ..Default::default()
+        },
+    )
+    .await?;
+    let empty = tempfile::tempdir()?;
+    let empty_path = empty.path().to_str().ok_or("non-UTF-8 fixture path")?;
     let folder = tempfile::tempdir()?;
     let path = folder.path().to_str().ok_or("non-UTF-8 fixture path")?;
     std::fs::write(
@@ -290,13 +300,40 @@ async fn mirror_exit_codes_distinguish_saved_changes_from_failed_runs()
         ),
         (guide.to_vec(), false, false, 0, "", 1, 1),
         (
+            guide.to_vec(),
+            false,
+            true,
+            3,
+            "The book already matched the folder, but the report could not be written: No space left on device",
+            1,
+            1,
+        ),
+        (
             vec!["mirror:detach", "--book=manual"],
             false,
             true,
             3,
-            "The mirror was detached, but the report could not be written: No space left on device",
+            "The book is detached, but the report could not be written: No space left on device",
             1,
             0,
+        ),
+        (
+            vec!["mirror:detach", "--book=manual"],
+            false,
+            true,
+            3,
+            "The book is detached, but the report could not be written: No space left on device",
+            1,
+            0,
+        ),
+        (
+            vec!["mirror:markdown", empty_path, "--book=empty"],
+            false,
+            true,
+            3,
+            "The mirror changes were saved, but the report could not be written: No space left on device",
+            1,
+            1,
         ),
     ] {
         if invalid_source {

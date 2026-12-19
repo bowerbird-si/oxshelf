@@ -693,6 +693,8 @@ impl Plan {
 /// ~~~
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
+    #[serde(skip)]
+    pub(crate) claimed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) changes: Vec<PreviewEntry>,
     /// Page actions.
@@ -907,6 +909,19 @@ impl Counts {
 }
 
 impl Report {
+    /// Returns whether the report records entity changes or a newly saved mirror claim.
+    ///
+    /// ~~~
+    /// use oxshelf_core::mirror::plan::Report;
+    /// assert!(!Report::default().has_changes());
+    /// ~~~
+    pub fn has_changes(&self) -> bool {
+        self.claimed
+            || [&self.pages, &self.chapters].iter().any(|counts| {
+                counts.created != 0 || counts.updated != 0 || counts.moved != 0 || counts.removed != 0
+            })
+    }
+
     fn counts(&mut self, kind: Kind) -> &mut Counts {
         match kind {
             Kind::Chapter => &mut self.chapters,

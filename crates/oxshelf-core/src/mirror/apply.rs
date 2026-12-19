@@ -199,6 +199,7 @@ async fn run_before_apply(
     } = current;
     let book_id = live.book;
     let chapter_url = |slug| format!("{root}/books/{book_slug}/chapter/{slug}");
+    let claimed = mirror.is_none();
     let mirror_id = match mirror {
         Some(claim) => claim.id,
         None => store::insert_mirror(&mut tx, &repo.prefix, book_id, options.id_key).await?,
@@ -404,7 +405,9 @@ async fn run_before_apply(
         }
     }
     repo.commit_with_activities(tx, activities.iter()).await?;
-    Ok(final_plan.report)
+    let mut report = final_plan.report;
+    report.claimed = claimed;
+    Ok(report)
 }
 
 /// Removes a mirror claim and makes its chapters and pages editable.

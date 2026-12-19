@@ -929,8 +929,8 @@ async fn mirror(ctx: &Context<'_>, command: &str, args: &Args<'_>, console: &mut
             return Ok(if error.is_usage() { 2 } else { 1 });
         }
     };
-    let written = match report {
-        Some(report) if args.has("json") => serde_json::to_writer(&mut console.out, &report)
+    let written = match &report {
+        Some(report) if args.has("json") => serde_json::to_writer(&mut console.out, report)
             .map_err(io::Error::from)
             .and_then(|()| writeln!(console.out)),
         Some(report) => write!(console.out, "{report}"),
@@ -942,10 +942,10 @@ async fn mirror(ctx: &Context<'_>, command: &str, args: &Args<'_>, console: &mut
             let _ = writeln!(console.err, "The mirror preview could not be written: {error}");
             return Ok(1);
         }
-        let status = if command == "mirror:detach" {
-            "The mirror was detached"
-        } else {
-            "The mirror changes were saved"
+        let status = match report {
+            None => "The book is detached",
+            Some(report) if report.has_changes() => "The mirror changes were saved",
+            Some(_) => "The book already matched the folder",
         };
         let _ = writeln!(
             console.err,
