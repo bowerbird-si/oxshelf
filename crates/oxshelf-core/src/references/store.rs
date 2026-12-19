@@ -664,6 +664,14 @@ impl ReferenceUpdater {
             }
         }
         for source_key in sources {
+            // The folder owns these links. A rename elsewhere must not replace
+            // the stored rendering or create a revision for a mirrored item.
+            if crate::mirror::store::mirrored_source_path(db, prefix, source_key)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
             if let Some(source) = content(db, prefix, source_key).await? {
                 if rivals.is_empty() {
                     // Outgoing keys don't change during a rename. Retain the graph

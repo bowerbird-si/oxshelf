@@ -230,7 +230,14 @@ pub async fn run(
             let access = PermissionApplicator::new(&repo, &actor);
             access.require(&mut tx, &before, Permission::View).await?;
             access.require(&mut tx, &before, Permission::Update).await?;
-            if has(entry, Field::Book) || has(entry, Field::Chapter) || has(entry, Field::Parent) {
+            let changes_container = has(entry, Field::Book) || has(entry, Field::Chapter);
+            if changes_container || has(entry, Field::Parent) {
+                let descendants = repo.page_descendants_on(&mut tx, key.id).await?;
+                if !repo.can_reparent_all(&mut tx, &actor, &descendants).await? {
+                    return Err(DomainError::Forbidden.into());
+                }
+            }
+            if changes_container {
                 access.require(&mut tx, &before, Permission::Delete).await?;
                 let parent = repo
                     .lock_parent(
@@ -282,6 +289,7 @@ pub async fn run(
         let chapter = resolve_optional(placement.chapter, &ids)?;
         let parent = resolve_optional(placement.parent, &ids)?;
         if let Some(parent) = parent.filter(|_| has(entry, Field::Parent)) {
+            repo.require_graph_page_on(&mut tx, &actor, parent).await?;
             let target = repo
                 .lock_entity(&mut tx, EntityKey::new(parent, EntityType::Page))
                 .await?;

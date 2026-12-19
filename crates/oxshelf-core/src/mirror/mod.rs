@@ -1,4 +1,4 @@
-//! Pure engine for mirroring a local folder of Markdown files into a book.
+//! Planning and application for mirroring a local folder of Markdown files into a book.
 //!
 //! ```no_run
 //! let index = oxshelf_core::mirror::scan::scan(std::path::Path::new("manual"))?;

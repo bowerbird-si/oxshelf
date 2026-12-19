@@ -15,7 +15,7 @@ use oxshelf_core::{
     mirror::apply::{Options, detach, run},
     models::{EntityKey, EntityType},
     permissions::{EntityPermissionRule, PermissionsUpdater},
-    references::ReferenceUpdater,
+    references::{ReferenceStore, ReferenceUpdater},
     repository::Repository,
     revisions::PageInput,
     schema,
@@ -36,7 +36,10 @@ async fn exercise(kind: DbKind) -> Result {
     let result = AssertUnwindSafe(async {
         let prefix = ns.prefix("mirror_apply_")?;
         schema::migrate_db(&pool, &prefix).await?;
-        let repo = Repository::new(pool.clone(), prefix.clone());
+        let config = OxShelfConfig::from_pairs([("APP_ENV", "testing"), ("APP_URL", "https://wiki.example.test")])?;
+        let repo = Repository::new(pool.clone(), prefix.clone())
+            .with_auth_options(&config)
+            .with_domain_hook(ReferenceUpdater::from_config(&config));
         let actor = repo.user_context(1).await?;
         let book = repo
             .create_book(
@@ -47,10 +50,14 @@ async fn exercise(kind: DbKind) -> Result {
                 },
             )
             .await?;
+        let other_book = repo.create_book(&actor, &ContainerInput { name: "Outside", ..Default::default() }).await?;
+        let destination = repo.create_page(&actor, other_book.entity.key.id, None, &PageInput {
+            name: Some("Destination"), ..Default::default()
+        }).await?;
         let folder = tempfile::tempdir()?;
         std::fs::write(
             folder.path().join("guide.md"),
-            "# Guide\n\n[Second](second.md#details)",
+            "# Guide\n\n[Second](second.md#details)\n\n[Outside](https://wiki.example.test/books/outside/page/destination)",
         )?;
         std::fs::write(
             folder.path().join("second.md"),
@@ -85,6 +92,16 @@ async fn exercise(kind: DbKind) -> Result {
         let old = repo.page(guide.key.id).await?.ok_or("guide missing")?;
         assert!(old.html.contains(&format!("/link/{}#details", second.key.id)));
         assert_eq!(old.revision_count, 1);
+        assert_eq!(
+            ReferenceStore::new(&repo).incoming_count(&actor, destination.entity.key).await?,
+            1
+        );
+        repo.update_page(&actor, destination.entity.key.id, &PageInput {
+            name: Some("Renamed destination"), ..Default::default()
+        }).await?;
+        let after_rename = repo.page(guide.key.id).await?.ok_or("guide missing")?;
+        assert_eq!(after_rename.html, old.html);
+        assert_eq!(after_rename.revision_count, old.revision_count);
         let repeat = run(&repo, &actor, slug, folder.path(), &options).await?;
         assert_eq!(repeat.pages.unchanged, 2);
         let same = repo.page(guide.key.id).await?.ok_or("guide missing")?;
