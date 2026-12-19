@@ -7,7 +7,7 @@ links between files and heading anchors. The files stay the source of truth. Mir
 come from and cannot be edited in OxShelf; to change a page, change its file and run the mirror again.
 
 OxShelf runs no Git command and makes no network request for this. A typical setup keeps a Git checkout
-on the server and runs `git pull` and the mirror on a timer ([recipe](#keep-the-book-current-with-a-timer)).
+on the server, updates it and runs the mirror on a timer ([recipe](#keep-the-book-current-with-a-timer)).
 
 ## Mirror a folder for the first time
 
@@ -25,8 +25,11 @@ on the server and runs `git pull` and the mirror on a timer ([recipe](#keep-the-
    oxshelf mirror:markdown /srv/docs/handbook --book=handbook
    ```
 
-The first run claims the book. It refuses a book that already holds pages or chapters (published, draft
-or in the recycle bin), or that has a sort rule, so the mirror never takes over content someone wrote.
+The first run claims the book, even when the folder is empty. It refuses a book that already holds pages
+or chapters (published, draft or in the recycle bin), or that has a sort rule, so the mirror never takes
+over content someone wrote. The claim is on the book, not on the folder: a run from a different folder
+with the same `--id-key` takes the book over, and pages whose files are not in that folder go to the
+recycle bin.
 
 Run the same command again whenever the folder changes. A run over unchanged files writes nothing: no
 revision, no activity, no index update.
@@ -157,9 +160,11 @@ by its alt text. Nothing points at the wrong page. The report lists each one, wi
 | `outside` | The link leaves the folder, and no base URL takes it. |
 | `root-relative` | The link starts with `/`; the mirror cannot know what it is relative to. |
 | `skipped` | The target is a symbolic link, hidden, or has a name that is not valid UTF-8. |
-| `anchor` | The heading does not exist; the link goes to the top of the page. |
-| `query` | A `?query` on a page link was dropped. |
+| `anchor` | The heading or anchor is not in the stored page, for example because the sanitizer removed the `id` it named. A link to another page loses the fragment and opens at the top of that page; a `#fragment` on the same page stays as written. |
 | `invalid` | The link could not be parsed safely. |
+
+A `?query` on a link to a page is dropped, because pages take no query string. The report lists it as a
+`dropped-query` warning.
 
 Page links are built from `APP_URL`, including a path mount. After changing `APP_URL`, run the mirror again
 to rewrite them.
@@ -243,7 +248,7 @@ A run is one database transaction. It either applies completely or not at all.
 
 ## Keep the book current with a timer
 
-Goal: pull a Git checkout every ten minutes and mirror it, as an unprivileged service user. OxShelf needs
+Goal: update a Git checkout every ten minutes and mirror it, as an unprivileged service user. OxShelf needs
 read access to the checkout and nothing else; Git credentials, if the repository needs any, belong to Git,
 not to OxShelf.
 
@@ -261,7 +266,8 @@ User=oxshelf
 Group=oxshelf
 WorkingDirectory=/srv/oxshelf
 Environment=OXSHELF_DATA_DIR=/srv/oxshelf
-ExecStart=/usr/bin/git -C /srv/docs/handbook-repo pull --ff-only --quiet
+ExecStart=/usr/bin/git -C /srv/docs/handbook-repo fetch --quiet origin main
+ExecStart=/usr/bin/git -C /srv/docs/handbook-repo reset --hard --quiet FETCH_HEAD
 ExecStart=/usr/local/bin/oxshelf mirror:markdown /srv/docs/handbook-repo/docs --book=handbook --files-url=https://git.example.com/acme/handbook/blob/main/docs/ --json
 NoNewPrivileges=true
 PrivateTmp=true
@@ -292,10 +298,10 @@ journalctl -u oxshelf-mirror-handbook.service -n 50
 
 How it works:
 
-- The two `ExecStart` lines run in order. If `git pull` fails, the mirror does not run, and the book keeps
-  its last good state.
-- `--ff-only` refuses a pull that would need a merge, so a rewritten branch shows up as a failed unit
-  rather than a surprise.
+- The `ExecStart` lines run in order. If one fails, the rest do not run, and the book keeps its last good
+  state.
+- `fetch` and `reset --hard` make the checkout match the remote branch exactly, also after the branch was
+  rewritten or rewound. Use a checkout nobody works in: local changes are discarded.
 - A run over an unchanged checkout writes nothing, so a short interval costs only the read.
 - The JSON report lands in the journal. Watch it for unresolved links and for the restricted-removal
   refusal.
