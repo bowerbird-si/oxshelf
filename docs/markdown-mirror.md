@@ -318,6 +318,10 @@ How it works:
 
 Exceeding a limit stops the run before it writes anything.
 
+Large pages work but open slowly. In the test suite, a 1 MB file with 267 tables and 5,733 table rows
+becomes 1.2 MB of HTML, and Chromium needs about 1.6 seconds after the server's response to lay it out.
+Splitting such a file into several pages keeps each one quick.
+
 ## What is stored
 
 Mirrored pages are stored as HTML pages; the Markdown source stays in the folder. As a result:
