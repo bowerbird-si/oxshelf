@@ -28,8 +28,8 @@ oxshelf mirror:detach --book=<slug>
 
 - The target book must already exist. The operator creates it in the web UI and sets its permissions
   first, so mirrored content is never visible under default permissions, not even for one run.
-- The first run claims the book. Under the domain lock, in the same transaction that writes the first
-  content, the book must hold no chapters or pages (published, draft or in the recycle bin) and have no
+- The first run claims the book, also when the folder holds no Markdown file. Under the domain lock, in
+  the same transaction that writes the first content, the book must hold no chapters or pages (published, draft or in the recycle bin) and have no
   sort rule, so the mirror never takes over content someone wrote. A claimed book is recorded in
   `oxshelf_mirrors`.
 - The book itself stays the operator's: name, description, cover, shelves, permissions and deletion. The
@@ -171,6 +171,20 @@ The folder becomes one book, so every relative link between its files can resolv
   or list therefore publishes; only a node that cannot be split (one paragraph or code block over the
   limits) fails, which for a mirrored page is a run error naming the file. Without this, one long table
   in one file would stop every run.
+- What batching guarantees. Pages within the limits use one purifier call, unchanged. Over the limits:
+  - when html5ever parses the input without repairs, the batched output is byte-identical to one purifier
+    pass, IDs included: the first occurrence of an ID is kept across batches, as one pass keeps it;
+  - when html5ever has to repair the input (an unknown tag the author never closes, a table without
+    `<tbody>`), the output cannot equal one pass by construction, because html5ever and the purifier repair
+    markup differently. Then every piece is complete purifier output, purified inside the same chain of
+    parent elements whose start tags the purifier produced, IDs stay unique, and the assembled page is
+    sanitized again in batches until the bytes no longer change (at most three more passes, otherwise the
+    page is refused).
+  Refusing repaired input instead was tried and rejected: ordinary Markdown trips it (a placeholder written
+  as `<name>` in a list item), and the reader, which sanitizes stored pages again, could then refuse a page
+  it had accepted. A further check of the assembled page, parsed whole, against the purifier's allowlist
+  was considered: `laravel-rust-purifier` 0.3 keeps its effective element, attribute and scheme rules
+  private, and a hand-copied list would drift, so it is not done.
 - Mirrored pages are stored as HTML pages: the page's `markdown` column stays empty, so every read path sees
   the same rewritten links and heading IDs. Consequences, documented in the guide:
   - REST and MCP page reads return the HTML and an empty `markdown` field;
@@ -198,6 +212,8 @@ The folder becomes one book, so every relative link between its files can resolv
   clashes with a reserved or earlier ID gets the next free numeric suffix.
 - The removed title heading leaves an empty `<span>` with its ID at the top of the body, so its fragment
   still lands.
+- Fragments resolve against the IDs that survive purification, not the raw input: a raw ID the purifier
+  strips (for example on `<em>` or `<li>`) is no anchor, and a link to it is reported as `anchor`.
 - Each page keeps an anchor map: written fragment (the GitHub slug, or a raw anchor's name) to stored ID.
   Links use it (section 8), so a `#fragment` written the GitHub way lands on the heading.
 - A browser test checks the final scroll position for a rewritten fragment link under an `APP_URL` with a
@@ -280,8 +296,8 @@ The mirror never reads or writes entity permissions, and it must never let a res
 ### 10. Plan, apply and report
 
 - Every run first builds a plan in memory without writing and without the domain lock: scan, parse,
-  render, match, and compare with the database. A plan with nothing to do ends the run there, so an
-  unchanged folder never blocks writers. Pages to be created get symbolic IDs, so the plan (and `--dry-run`) can show links between new
+  render, match, and compare with the database. A plan with nothing to do ends the run there once the book
+  is claimed, so an unchanged folder never blocks writers; a first run always goes on to claim the book. Pages to be created get symbolic IDs, so the plan (and `--dry-run`) can show links between new
   pages, cycles included. Any file error stops the run here, listing every error found, with exit 1.
 - `--dry-run` prints the plan and writes nothing.
 - Applying happens in one domain transaction: under the lock the mirror reads the live state again (the

@@ -6,24 +6,39 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the database gets two new tables. There is no way back to 0.3.x on an upgraded database:
+  OxShelf 0.3.x refuses to start on it. Take a database backup before upgrading.
+
 ### Added
 
 - **Markdown folder mirror:** `oxshelf mirror:markdown <folder> --book=<slug>` makes a book match a local
-  folder of Markdown files, one way: first-level folders become chapters, deeper folders become folder
-  pages with sub-pages, YAML front matter sets names, tags, workflow status and front matter, and relative
-  links and GitHub-style heading anchors resolve to the mirrored pages. Renames keep page and chapter IDs,
-  and so their comments and permissions. A run over unchanged files writes nothing; every run reports
-  what changed and every link it could not resolve, and applies in one transaction or not at all.
-  `--dry-run` previews a run, `mirror:detach` makes the book editable again. Mirrored pages and chapters
-  are read-only in the web UI, the REST API (HTTP 409) and the MCP server. See
-  [Markdown folder mirror](docs/markdown-mirror.md).
+  folder of Markdown files, one way: first-level folders become chapters, deeper folders become folder pages
+  with sub-pages, YAML front matter sets names, tags, workflow status and front matter, and relative links
+  and GitHub-style heading anchors resolve to the mirrored pages. A page keeps its ID, and so its comments
+  and permissions, when its file is renamed or moved and either has an `id` in its front matter or is
+  otherwise unchanged; a chapter keeps its ID when its folder is renamed with most of its files. A run over
+  unchanged files writes nothing; every run reports what changed and every link it could not resolve, and
+  applies in one transaction or not at all. `--dry-run` previews a run, `mirror:detach` makes the book
+  editable again. Mirrored pages and chapters are read-only in the web UI, the REST API (HTTP 409) and the
+  MCP server. See [Markdown folder mirror](docs/markdown-mirror.md).
 - Added the `oxshelf_mirrors` and `oxshelf_mirror_entries` tables (additive migration
   `2026_12_19_000001_create_markdown_mirror_tables`), copied and verified by `oxshelf migrate-db`.
-- Added the `mirror_front_matter` and `mirror_document` fuzz targets with committed corpora.
+- Added the `mirror_front_matter`, `mirror_document` and `wiki_purifier_batches` fuzz targets with committed
+  corpora.
 
 ### Fixed
 
-- Pages over the HTML sanitizer’s per-call limits now publish, read, and export when each block fits.
+- Pages over the HTML sanitizer’s per-call limits (1 MiB, 8,192 nodes) now publish, read and export. They
+  are sanitized in batches of whole blocks, and a single table or list over the limits is split into its
+  rows or items. Pages within the limits are sanitized exactly as before.
+
+### Migration from 0.3
+
+1. Back up the database.
+2. Install 0.4.0 and start it, or run `oxshelf migrate`: the two tables are created.
+3. To return to 0.3.x, restore the backup. OxShelf 0.3.x refuses a database that 0.4.0 has migrated.
 
 ## [0.3.2] - 2026-12-19
 

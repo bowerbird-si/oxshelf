@@ -602,7 +602,7 @@ Icons alongside the OxShelf and BookStack notices.
 `oxshelf mirror:markdown <folder> --book=<slug>` mirrors a local folder of Markdown files into one existing,
 empty book, one way. It is the first slice of Two-Way Git Sync (`GIN-5058`): no Git operation, credential,
 webhook or network request is involved, and keeping the folder current is the operator's job (for example
-`git pull` on a timer, then the mirror).
+a Git checkout updated on a timer, then the mirror).
 
 - **Source of truth:** the files. A run brings the book in line with the folder: added, changed, renamed,
   moved and deleted files are handled. A run over unchanged files writes nothing and creates no revision.
@@ -616,7 +616,7 @@ webhook or network request is involved, and keeping the folder current is the op
   the Markdown editor's dialect, get GitHub-style heading IDs, and always pass the wiki HTML purifier.
   Fenced `mermaid` blocks are drawn by the reader.
 - **Links:** relative links between mirrored files, fragments included, become permalinks to the mirrored
-  pages. Links to other files or outside the folder use `--files-url` / `--images-url` when given;
+  pages. Fragments resolve against the IDs the sanitized page keeps; any other fragment is reported. Links to other files or outside the folder use `--files-url` / `--images-url` when given;
   otherwise they lose their target and are reported. Nothing points at a wrong page.
 - **Read-only:** each write operation refuses mirrored pages and chapters, and new content in a mirrored
   book, after its ordinary authorization, through the web UI, REST API (409) and MCP server, with a message
@@ -629,11 +629,13 @@ webhook or network request is involved, and keeping the folder current is the op
   symbolic links, enforces entry, size and depth limits, and runs no command. Front matter and link
   handling have fuzz targets (T40). Pages over the purifier's per-call limits are sanitized in whole
   top-level blocks, and a single oversized table or list in batches of its rows or items, on every read and
-  write path.
+  write path: byte-identical to one purifier pass when the HTML parses without repairs, otherwise purifier
+  pieces joined inside purifier start tags and sanitized again until stable (ADR 0017, section 6).
 - **Report:** `--dry-run` prints the plan and writes nothing; every run reports created, updated, moved,
   removed and unchanged entries and every unresolved link; errors exit non-zero (`--json` for machines).
   A run plans without the domain lock and applies in one domain transaction, so an unchanged folder never
-  blocks writers and a failure leaves nothing half-done.
+  blocks writers once the book is claimed (the first run claims it, even for an empty folder) and a failure
+  leaves nothing half-done.
 - **Storage:** additive `oxshelf_mirrors` and `oxshelf_mirror_entries` tables in the `oxshelf_migrations`
   ledger on SQLite, PostgreSQL, MySQL and MariaDB.
 

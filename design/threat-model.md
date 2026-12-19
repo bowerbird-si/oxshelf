@@ -518,7 +518,13 @@ This document describes the security boundaries, threats, and mitigations for `o
     per-call limits is purified in whole top-level blocks on every read and write path, and a single block
     over the limits is purified in batches of its children inside a copy of its own start tags (eight
     levels at most), keeping only output whose wrapper path survived; generated IDs are restricted to the
-    purifier's ID alphabet.
+    purifier's ID alphabet. Input that html5ever parses without repairs comes out byte-identical to one
+    purifier pass, IDs included. Input it repairs comes out as complete purifier pieces joined only inside
+    purifier-produced start tags, with IDs unique across the page, and is sanitized again in batches until
+    the bytes stop changing (at most three more passes, otherwise refused). A whole-page check against the
+    purifier's allowlist is not possible without copying its private policy (ADR 0017, section 6).
+  - Fragments resolve only against IDs that survive purification, so no link points at an anchor the
+    stored page lacks.
   - Identity keys are namespaced (`id:`, `path:`, `chapter:`, `folder:`), duplicates fail the run, exact
     matches are reserved before any fallback, and a record is matched at most once. The mirror only touches entities recorded in its own tables, inside the one book it claimed;
     claiming requires an existing, empty book whose permissions the operator set beforehand.
@@ -527,16 +533,19 @@ This document describes the security boundaries, threats, and mitigations for `o
     once and an encoded separator is rejected. Unresolved links lose their `href`.
   - The read-only check runs inside each mutation's transaction after its ordinary authorization (so an
     unauthorized caller never learns a source path), administrators included; only the mirror's
-    crate-private repository flag bypasses it. Tests cover each web, REST and MCP write path, sorting,
-    media, revisions and metadata.
+    crate-private repository flag bypasses it. Domain tests cover the write operations (sorting, media,
+    revisions, metadata, trash, hierarchy, imports); REST and MCP tests cover representative writes over
+    each transport.
   - Renamed folders keep their chapter or folder page (and its permissions) by matching where their files
     came from; a run that would remove content with its own entity permissions fails closed unless
     `--allow-restricted-removal` is given.
-  - Each run plans fully before writing and applies in one domain transaction under the domain lock, so
-    runs, `mirror:detach` and other writers never interleave and a failure rolls everything back with a
-    non-zero exit.
+  - Each run plans fully before writing, then applies in one domain transaction under the domain lock after
+    reloading the state and planning again if it changed, so runs, `mirror:detach` and other writers never
+    interleave and a failure rolls everything back with a non-zero exit. The first run claims the book even
+    for an empty folder.
   - `mirror_document` and `mirror_front_matter` fuzz targets with committed corpora cover the front matter
-    splitter and YAML mapping, heading slugs and ID encoding, anchor rewriting and link resolution.
+    splitter and YAML mapping, heading slugs and ID encoding, anchor rewriting and link resolution;
+    `wiki_purifier_batches` compares batched sanitizing with one purifier pass.
 
 ## 4. Residual risks and non-goals (M8 / v1 release scope)
 
